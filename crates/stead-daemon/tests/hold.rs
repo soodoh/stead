@@ -209,23 +209,18 @@ fn steady_hold_detaches_with_setsid_and_uses_xdg_paths() {
     assert!(wait_until(TIMEOUT, || !process_exists(started.pid)));
 }
 
+/// Helper invoked in a child process by `spool_survives_client_kill_and_holder_keeps_running`
+/// so the test can send a real `SIGKILL` to a live connected client process.
 #[test]
-fn spool_survives_client_kill_and_holder_keeps_running() {
-    let mut scratch = Scratch::new("kill");
-    let trigger = scratch.root.join("go");
-    let script = format!(
-        "printf 'part1\\n'; while [ ! -f '{}' ]; do sleep 0.02; done; printf 'part2\\n'",
-        trigger.display()
-    );
-    let req = scratch.spawn_request("kill-1", sh_spec(&scratch.root, &script));
-    let (mut client1, spawned) = HolderClient::spawn(&req).unwrap();
-    scratch.track(spawned.pid);
-
-    client1.read_from(0).unwrap();
+#[ignore = "helper process invoked by spool_survives_client_kill_and_holder_keeps_running"]
+fn helper_client_process_for_sigkill() {
+    let socket = PathBuf::from(std::env::var_os("STEAD_TEST_HOLDER_SOCKET").unwrap());
+    let ready = PathBuf::from(std::env::var_os("STEAD_TEST_CLIENT_READY").unwrap());
+    let mut client = HolderClient::connect(&socket).unwrap();
+    client.read_from(0).unwrap();
     let mut seen = Vec::new();
     while !String::from_utf8_lossy(&seen).contains("part1\n") {
-        let Some(HolderMessage::Record(rec)) = client1.next_message_timeout(TIMEOUT).unwrap()
-        else {
+        let Some(HolderMessage::Record(rec)) = client.next_message_timeout(TIMEOUT).unwrap() else {
             panic!("expected output record");
         };
         if let Record::Output {
@@ -236,9 +231,45 @@ fn spool_survives_client_kill_and_holder_keeps_running() {
             seen.extend_from_slice(&bytes);
         }
     }
+    fs::write(&ready, b"ready").unwrap();
+    // Stay connected without acknowledging until the parent kills us with SIGKILL.
+    thread::sleep(Duration::from_secs(60));
+}
 
-    // Abruptly terminate client1 without acknowledging anything.
-    drop(client1);
+#[test]
+fn spool_survives_client_kill_and_holder_keeps_running() {
+    let mut scratch = Scratch::new("kill");
+    let trigger = scratch.root.join("go");
+    let client_ready = scratch.root.join("client_ready");
+    let script = format!(
+        "printf 'part1\\n'; while [ ! -f '{}' ]; do sleep 0.02; done; printf 'part2\\n'",
+        trigger.display()
+    );
+    let req = scratch.spawn_request("kill-1", sh_spec(&scratch.root, &script));
+    let spawned = spawn_detached(&req).unwrap();
+    scratch.track(spawned.pid);
+
+    // Launch a real separate OS client process, wait until it has read part1, then SIGKILL it.
+    let mut client_proc = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "helper_client_process_for_sigkill",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("STEAD_TEST_HOLDER_SOCKET", &spawned.paths.socket)
+        .env("STEAD_TEST_CLIENT_READY", &client_ready)
+        .spawn()
+        .expect("spawn helper client process");
+
+    assert!(
+        wait_until(TIMEOUT, || client_ready.exists()),
+        "helper client never received part1"
+    );
+    // Kill the connected client process with SIGKILL before it acknowledges anything.
+    client_proc.kill().unwrap();
+    let status = client_proc.wait().unwrap();
+    assert!(!status.success());
 
     // Holder still holds the spool lock while running.
     assert!(matches!(

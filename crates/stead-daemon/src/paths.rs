@@ -135,14 +135,6 @@ impl Paths {
         self.state.join(LOG_NAME)
     }
 
-    /// Socket and spool paths for the holder identified by `id`.
-    pub fn holder_paths(
-        &self,
-        id: &stead_holder::paths::HolderId,
-    ) -> stead_holder::paths::HolderPaths {
-        stead_holder::paths::HolderPaths::from_dirs(&self.runtime, &self.state, id)
-    }
-
     /// Creates the runtime, data and state directories that don't exist yet, each with
     /// mode 0700. The runtime directory must then be a real directory owned by this user,
     /// not a symlink, because under a shared `/tmp` another user could have made it first;

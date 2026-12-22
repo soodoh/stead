@@ -197,12 +197,21 @@ impl HolderPaths {
     }
 
     /// Creates the parent directories for the socket and spool with mode 0700 and verifies
-    /// that the socket directory is a real directory owned by the effective user.
+    /// that the runtime and socket directories are real directories owned by the effective user.
     pub fn prepare(&self) -> io::Result<()> {
         let uid = effective_uid();
         if let Some(socket_dir) = self.socket.parent()
             && !socket_dir.as_os_str().is_empty()
         {
+            // When the socket sits in `<runtime>/h/`, verify `<runtime>` itself before
+            // creating `h/` so another user cannot pre-create `<runtime>` under `/tmp`.
+            if socket_dir.file_name() == Some(std::ffi::OsStr::new(SOCKETS_SUBDIR))
+                && let Some(runtime_dir) = socket_dir.parent()
+                && !runtime_dir.as_os_str().is_empty()
+            {
+                create_private_dir(runtime_dir)?;
+                check_private_dir(runtime_dir, uid)?;
+            }
             create_private_dir(socket_dir)?;
             check_private_dir(socket_dir, uid)?;
         }
@@ -365,5 +374,18 @@ mod tests {
             paths.spool,
             PathBuf::from("/work/st/stead/holders/h4.spool")
         );
+    }
+
+    #[test]
+    fn prepare_refuses_symlink_runtime_dir() {
+        let root = std::env::temp_dir().join(format!("sh-paths-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("rt")).unwrap();
+        let id = HolderId::new("h5").unwrap();
+        let paths = HolderPaths::from_dirs(&root.join("rt"), &root.join("st"), &id);
+        let err = paths.prepare().unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

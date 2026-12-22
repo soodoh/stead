@@ -49,7 +49,8 @@ fn run_hold(args: &[String]) -> ExitCode {
         println!("{}", hold::USAGE);
         return ExitCode::SUCCESS;
     }
-    match hold::run(args) {
+    // SAFETY: `main` has not spawned any threads before dispatching `steady hold`.
+    match unsafe { hold::run(args) } {
         Ok(started) => match serde_json::to_string(&started) {
             Ok(line) => {
                 println!("{line}");

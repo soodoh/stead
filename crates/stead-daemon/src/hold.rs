@@ -50,7 +50,12 @@ impl From<HoldError> for HoldCliError {
 
 /// Parses `steady hold` arguments (excluding the leading `hold`), starts the detached pipe
 /// holder, and returns the startup metadata.
-pub fn run(args: &[String]) -> Result<HoldStarted, HoldCliError> {
+///
+/// # Safety
+///
+/// Must only be called from `steady`'s single-threaded entry point before any worker threads
+/// are spawned, because [`hold_detached`] forks without `exec`.
+pub unsafe fn run(args: &[String]) -> Result<HoldStarted, HoldCliError> {
     let config = parse_config(args, || {
         let mut raw = Vec::new();
         io::stdin()
@@ -58,7 +63,8 @@ pub fn run(args: &[String]) -> Result<HoldStarted, HoldCliError> {
             .map_err(|err| HoldCliError::Failed(format!("cannot read spec from stdin: {err}")))?;
         Ok(raw)
     })?;
-    Ok(hold_detached(&config)?)
+    // SAFETY: Caller guarantees this process is single-threaded.
+    Ok(unsafe { hold_detached(&config) }?)
 }
 
 fn parse_config(

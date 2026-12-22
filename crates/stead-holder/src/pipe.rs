@@ -165,14 +165,19 @@ impl From<SpoolError> for HoldError {
 
 /// Starts a detached pipe holder by double-forking around `setsid`.
 ///
-/// Must only be called from a single-threaded process (such as `steady hold` before any
-/// worker threads are spawned). The intermediate child exits immediately so the grandchild
-/// is reparented to init, is not a session leader (and therefore cannot acquire a
-/// controlling terminal), and outlives its caller.
+/// The intermediate child exits immediately so the grandchild is reparented to init, is not
+/// a session leader (and therefore cannot acquire a controlling terminal), and outlives its
+/// caller.
 ///
 /// Returns once the grandchild has created its spool, bound its Unix socket, and spawned
 /// the child process, or returns an error if any startup step failed.
-pub fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldError> {
+///
+/// # Safety
+///
+/// Must only be called while the current process is single-threaded (such as at the start
+/// of `steady hold` before any worker threads are spawned), because the detached grandchild
+/// continues running Rust code after `fork` without calling `exec`.
+pub unsafe fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldError> {
     let cwd = std::env::current_dir()?;
     let config = HoldConfig {
         id: config.id.clone(),
@@ -182,10 +187,13 @@ pub fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldError> {
     config.paths.prepare()?;
 
     let (ready_rx, ready_tx) = cloexec_pipe()?;
+    // Keep ready_tx above STDERR_FILENO so redirecting stdio to /dev/null never clobbers it
+    // even when the caller invoked `steady hold` with closed fds 0..=2.
+    let ready_tx = ensure_fd_above_stdio(ready_tx)?;
     let ready_rx_raw = ready_rx.as_raw_fd();
     let ready_tx_raw = ready_tx.as_raw_fd();
 
-    // SAFETY: Caller invokes this from single-threaded `steady hold`.
+    // SAFETY: Caller guarantees the process is single-threaded.
     let first_pid = unsafe { libc::fork() };
     if first_pid < 0 {
         return Err(io::Error::last_os_error().into());
@@ -245,15 +253,6 @@ pub fn hold_detached(config: &HoldConfig) -> Result<HoldStarted, HoldError> {
 
     let exit_code = run_grandchild(&config, ready_tx);
     std::process::exit(exit_code);
-}
-
-/// Runs a pipe holder in the current process until the child exits and Steady acknowledges
-/// the `exit` record. Useful for in-process testing without double-forking.
-pub fn run_pipe_holder(config: &HoldConfig) -> Result<(), HoldError> {
-    ignore_sigpipe();
-    config.paths.prepare()?;
-    let (listener, spool, child) = start_holder_resources(config)?;
-    serve_pipe_holder(listener, spool, child, &config.paths)
 }
 
 fn run_grandchild(config: &HoldConfig, ready_tx: OwnedFd) -> i32 {
@@ -872,6 +871,12 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
                 }
             }
             ClientMessage::WriteInput { command_id, bytes } => {
+                // Reject command ids that cannot be recorded in the frozen v1 spool before
+                // writing anything to child stdin.
+                if command_id.as_str().len() > crate::spool::MAX_RECORD_PAYLOAD_LEN {
+                    close_connection_gen(&shared, generation, &stream);
+                    return;
+                }
                 let should_write = {
                     let mut state = shared.lock_state();
                     if state.shutting_down {
@@ -939,6 +944,7 @@ fn connection_writer(generation: u64, mut stream: UnixStream, shared: Arc<Shared
             last: Seq,
         },
         Records(Vec<crate::spool::SpooledRecord>),
+        SpoolFailed,
     }
 
     loop {
@@ -980,7 +986,7 @@ fn connection_writer(generation: u64, mut stream: UnixStream, shared: Arc<Shared
                 _ => return,
             };
 
-            if let Some(cursor) = pending {
+            let next_cursor = if let Some(cursor) = pending {
                 let Some(spool) = state.spool.as_ref() else {
                     return;
                 };
@@ -992,67 +998,61 @@ fn connection_writer(generation: u64, mut stream: UnixStream, shared: Arc<Shared
                     {
                         conn.streaming_cursor = None;
                     }
-                    Outbound::CursorOutOfRange {
-                        cursor,
-                        acknowledged: ack,
-                        last,
-                    }
+                    Some(Err((cursor, ack, last)))
                 } else {
                     if let Some(conn) = state.active_conn.as_mut()
                         && conn.generation == generation
                     {
                         conn.streaming_cursor = Some(cursor);
                     }
-                    // Immediately fetch the first batch after setting the cursor.
+                    Some(Ok(cursor))
+                }
+            } else {
+                match state.active_conn.as_ref() {
+                    Some(conn) if conn.generation == generation && !conn.closed => {
+                        conn.streaming_cursor.map(Ok)
+                    }
+                    _ => return,
+                }
+            };
+
+            match next_cursor {
+                None => continue,
+                Some(Err((cursor, acknowledged, last))) => Outbound::CursorOutOfRange {
+                    cursor,
+                    acknowledged,
+                    last,
+                },
+                Some(Ok(cursor)) => {
                     let Some(spool) = state.spool.as_mut() else {
                         return;
                     };
-                    let Ok(batch) = spool.read_from(cursor, STREAM_BATCH_RECORDS) else {
-                        return;
-                    };
-                    if let Some(last_rec) = batch.last()
-                        && let Some(conn) = state.active_conn.as_mut()
-                        && conn.generation == generation
-                    {
-                        conn.streaming_cursor = Some(last_rec.seq);
-                    }
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    Outbound::Records(batch)
-                }
-            } else {
-                let cursor = match state.active_conn.as_ref() {
-                    Some(conn) if conn.generation == generation && !conn.closed => {
-                        match conn.streaming_cursor {
-                            Some(c) => c,
-                            None => continue,
+                    let read_cursor = cursor.max(spool.acknowledged());
+                    match spool.read_from(read_cursor, STREAM_BATCH_RECORDS) {
+                        Ok(batch) => {
+                            if let Some(last_rec) = batch.last()
+                                && let Some(conn) = state.active_conn.as_mut()
+                                && conn.generation == generation
+                            {
+                                conn.streaming_cursor = Some(last_rec.seq);
+                            }
+                            if batch.is_empty() {
+                                continue;
+                            }
+                            Outbound::Records(batch)
                         }
+                        Err(_) => Outbound::SpoolFailed,
                     }
-                    _ => return,
-                };
-                let Some(spool) = state.spool.as_mut() else {
-                    return;
-                };
-                let read_cursor = cursor.max(spool.acknowledged());
-                let Ok(batch) = spool.read_from(read_cursor, STREAM_BATCH_RECORDS) else {
-                    return;
-                };
-                if let Some(last_rec) = batch.last()
-                    && let Some(conn) = state.active_conn.as_mut()
-                    && conn.generation == generation
-                {
-                    conn.streaming_cursor = Some(last_rec.seq);
                 }
-                if batch.is_empty() {
-                    continue;
-                }
-                Outbound::Records(batch)
             }
         };
 
         // Perform all socket writes outside the mutex so slow clients never stall spool appends.
         let write_result = match outbound {
+            Outbound::SpoolFailed => {
+                close_connection_gen(&shared, generation, &stream);
+                return;
+            }
             Outbound::CursorOutOfRange {
                 cursor,
                 acknowledged,
@@ -1202,6 +1202,26 @@ fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     set_cloexec(rx.as_raw_fd())?;
     set_cloexec(tx.as_raw_fd())?;
     Ok((rx, tx))
+}
+
+fn ensure_fd_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() > libc::STDERR_FILENO {
+        return Ok(fd);
+    }
+    // SAFETY: `fd` is a valid open descriptor; F_DUPFD_CLOEXEC duplicates it to >= 3.
+    let dup = unsafe {
+        libc::fcntl(
+            fd.as_raw_fd(),
+            libc::F_DUPFD_CLOEXEC,
+            libc::STDERR_FILENO + 1,
+        )
+    };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(fd);
+    // SAFETY: `dup` was just returned by fcntl(F_DUPFD_CLOEXEC).
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
 
 fn nonblocking_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {

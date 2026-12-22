@@ -152,7 +152,16 @@ pub fn spawn_detached(request: &HolderSpawnRequest) -> Result<SpawnedHolder, Cli
         .spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&json)?;
+        match stdin.write_all(&json) {
+            Ok(()) => {}
+            // If `steady hold` exited early, keep going so we reap it and surface stderr.
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(err) => {
+                drop(stdin);
+                let _ = child.wait();
+                return Err(err.into());
+            }
+        }
     }
 
     let output = child.wait_with_output()?;
@@ -245,7 +254,7 @@ impl HolderClient {
                 reason,
             }),
             Some(other) => Err(ClientError::Protocol(ProtocolError::Malformed {
-                tag: 0,
+                tag: other.tag(),
                 detail: format!("expected Welcome or Rejected after Hello, got {other:?}"),
             })),
             None => Err(ClientError::UnexpectedEof),
@@ -353,23 +362,7 @@ impl HolderWriter {
 impl HolderReader {
     /// Blocks until the next message arrives from the holder, or returns `Ok(None)` on EOF.
     pub fn next_message(&mut self) -> Result<Option<HolderMessage>, ClientError> {
-        if let Some(msg) = self.decoder.next_message()? {
-            return Ok(Some(msg));
-        }
-        self.set_timeout(None)?;
-        loop {
-            match self.stream.read(&mut self.buf) {
-                Ok(0) => return Ok(None),
-                Ok(n) => {
-                    self.decoder.push(&self.buf[..n]);
-                    if let Some(msg) = self.decoder.next_message()? {
-                        return Ok(Some(msg));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
+        self.read_until(None)
     }
 
     /// Waits up to `timeout` for the next message from the holder, returning
@@ -378,18 +371,29 @@ impl HolderReader {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<HolderMessage>, ClientError> {
+        self.read_until(Some(Instant::now() + timeout))
+    }
+
+    fn read_until(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<Option<HolderMessage>, ClientError> {
         if let Some(msg) = self.decoder.next_message()? {
             return Ok(Some(msg));
         }
-        let deadline = Instant::now() + timeout;
         loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(ClientError::TimedOut);
-            };
-            if remaining.is_zero() {
-                return Err(ClientError::TimedOut);
+            match deadline {
+                None => self.set_timeout(None)?,
+                Some(deadline) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(ClientError::TimedOut);
+                    };
+                    if remaining.is_zero() {
+                        return Err(ClientError::TimedOut);
+                    }
+                    self.set_timeout(Some(remaining))?;
+                }
             }
-            self.set_timeout(Some(remaining))?;
             match self.stream.read(&mut self.buf) {
                 Ok(0) => return Ok(None),
                 Ok(n) => {
@@ -400,12 +404,13 @@ impl HolderReader {
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
+                    if deadline.is_some()
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
                 {
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Err(ClientError::TimedOut);
                     }
                 }
