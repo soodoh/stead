@@ -12,6 +12,7 @@ name = "steady"
 path = "src/main.rs"
 
 [dependencies]
+stead-holder = { path = "../stead-holder" }
 stead-protocol = { path = "../stead-protocol" }
 getrandom = { version = "0.4.4", features = ["std"] }
 libc = "0.2.191"

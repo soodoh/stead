@@ -10,7 +10,7 @@
 	"scripts": {
 		"lint": "biome check --error-on-warnings .",
 		"lint:fix": "biome check --write --error-on-warnings .",
-		"typecheck": "bun run --filter '*' typecheck",
+		"typecheck": "bun run --filter '*' typecheck && tsc -p tsconfig.scripts.json",
 		"check:skills": "bash scripts/check-skills-lock.sh",
 		"check:changesets": "bash scripts/check-changesets.sh",
 		"check:docs": "bun scripts/check-docs.ts",
