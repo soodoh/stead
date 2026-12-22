@@ -22,14 +22,19 @@ import {
 import { newUuidV7 } from "./uuid.ts";
 
 /** Buffered single-consumer async stream of `ClientEvent`s in the order they happened. */
-export class ClientEventStream implements AsyncIterableIterator<ClientEvent> {
+export interface ClientEventStream
+	extends AsyncIterableIterator<ClientEvent, undefined> {
+	/** Pops the next buffered event without waiting, or `undefined` if empty. */
+	tryNext(): ClientEvent | undefined;
+}
+
+class EventQueue implements ClientEventStream {
 	private readonly buffer: ClientEvent[] = [];
 	private readonly waiters: Array<
 		(result: IteratorResult<ClientEvent, undefined>) => void
 	> = [];
 	private closed = false;
 
-	/** Pops the next buffered event without waiting, or `undefined` if empty. */
 	tryNext(): ClientEvent | undefined {
 		return this.buffer.shift();
 	}
@@ -47,11 +52,10 @@ export class ClientEventStream implements AsyncIterableIterator<ClientEvent> {
 		});
 	}
 
-	[Symbol.asyncIterator](): AsyncIterableIterator<ClientEvent> {
+	[Symbol.asyncIterator](): AsyncIterableIterator<ClientEvent, undefined> {
 		return this;
 	}
 
-	/** @internal Pushes an event into the stream. */
 	push(event: ClientEvent): void {
 		if (this.closed) {
 			return;
@@ -64,7 +68,6 @@ export class ClientEventStream implements AsyncIterableIterator<ClientEvent> {
 		}
 	}
 
-	/** @internal Ends the stream once buffered events have been drained. */
 	close(): void {
 		if (this.closed) {
 			return;
@@ -77,6 +80,7 @@ export class ClientEventStream implements AsyncIterableIterator<ClientEvent> {
 	}
 }
 
+/** Configuration for connecting a `Client`. */
 export interface ClientOptions {
 	config: ClientConfig;
 	dial: TransportDialer;
@@ -98,16 +102,16 @@ interface LiveConnection {
  * stream of `ClientEvent`s.
  */
 export class Client {
+	private readonly eventQueue = new EventQueue();
 	/** The client's one stream of state events, in the order they happened. */
-	readonly events = new ClientEventStream();
+	readonly events: ClientEventStream = this.eventQueue;
 
 	private readonly session: ClientSession;
 	private readonly dial: TransportDialer;
 	private readonly clock: Clock;
 	private generation = 0;
 	private live: LiveConnection | null = null;
-	private tickTimer: unknown = undefined;
-	private hasTickTimer = false;
+	private cancelTick: (() => void) | null = null;
 	private flushing = false;
 
 	private constructor(options: ClientOptions) {
@@ -132,9 +136,7 @@ export class Client {
 	 * that is preserved across reconnects.
 	 */
 	request(body: RequestBody): RequestId {
-		const clientRequestId = isMutatingRequest(body)
-			? newUuidV7(this.clock.now())
-			: undefined;
+		const clientRequestId = isMutatingRequest(body) ? newUuidV7() : undefined;
 		return this.requestWithClientRequestId(body, clientRequestId);
 	}
 
@@ -155,7 +157,7 @@ export class Client {
 		this.clearTickTimer();
 		this.session.close();
 		this.flushOutputs();
-		this.events.close();
+		this.eventQueue.close();
 	}
 
 	private flushOutputs(): void {
@@ -183,7 +185,7 @@ export class Client {
 						this.scheduleTick(output.atMs);
 						break;
 					case "event":
-						this.events.push(output.event);
+						this.eventQueue.push(output.event);
 						break;
 				}
 			}
@@ -320,22 +322,24 @@ export class Client {
 	private scheduleTick(atMs: number): void {
 		this.clearTickTimer();
 		const delayMs = Math.max(0, atMs - this.clock.now());
-		this.hasTickTimer = true;
-		this.tickTimer = this.clock.setTimeout(() => {
-			this.hasTickTimer = false;
-			this.tickTimer = undefined;
+		this.cancelTick = this.clock.setTimeout(() => {
+			this.cancelTick = null;
 			this.session.tick(this.clock.now());
 			this.flushOutputs();
+			// Guard against early timer wakeups so reconnect never stalls.
+			const remainingAt = this.session.nextTickAt();
+			if (this.cancelTick === null && remainingAt !== undefined) {
+				this.scheduleTick(remainingAt);
+			}
 		}, delayMs);
 	}
 
 	private clearTickTimer(): void {
-		if (!this.hasTickTimer) {
+		const cancel = this.cancelTick;
+		if (cancel === null) {
 			return;
 		}
-		this.hasTickTimer = false;
-		const handle = this.tickTimer;
-		this.tickTimer = undefined;
-		this.clock.clearTimeout(handle);
+		this.cancelTick = null;
+		cancel();
 	}
 }

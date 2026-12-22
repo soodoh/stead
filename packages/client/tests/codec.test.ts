@@ -113,6 +113,13 @@ describe("wire codec", () => {
 			"{}",
 			'{"type":123}',
 			'{"type":"nope"}',
+			'{"type":"server_hello"}',
+			'{"type":"rejected"}',
+			'{"type":"rejected","reason":{"type":"build_mismatch"}}',
+			'{"type":"response","id":1}',
+			'{"type":"response","id":1,"result":{"type":"pong"},"error":{"code":"unknown_request","message":"both"}}',
+			'{"type":"response","id":1,"error":{"code":"unknown_request"}}',
+			'{"type":"protocol_error"}',
 		]) {
 			try {
 				decodeFrame(input);

@@ -14,6 +14,7 @@ export type Frame =
 	| { kind: "control"; frame: ControlFrame }
 	| { kind: "stream"; streamId: number; bytes: Uint8Array };
 
+/** Machine-readable reason a wire frame failed codec validation. */
 export type CodecErrorCode =
 	| "frame_too_large"
 	| "missing_stream_id"
@@ -36,35 +37,7 @@ export class CodecError extends Error {
 	}
 }
 
-const CONTROL_FRAME_TYPES: Record<ControlFrame["type"], true> = {
-	server_hello: true,
-	hello: true,
-	welcome: true,
-	rejected: true,
-	request: true,
-	response: true,
-	thread_log_snapshot_chunk: true,
-	thread_log_snapshot_end: true,
-	thread_log_entry: true,
-	protocol_error: true,
-};
-
 const textEncoder = new TextEncoder();
-
-function checkTextLen(text: string): void {
-	// Every UTF-16 code unit encodes to between 1 and 3 UTF-8 bytes (a surrogate pair
-	// is 2 code units -> 4 bytes = 2 bytes/code unit), so short strings need no encoding.
-	if (text.length * 3 <= MAX_FRAME_LEN) {
-		return;
-	}
-	const byteLength = textEncoder.encode(text).byteLength;
-	if (byteLength > MAX_FRAME_LEN) {
-		throw new CodecError(
-			"frame_too_large",
-			`frame of ${byteLength} bytes is over the ${MAX_FRAME_LEN}-byte (16 MiB) limit`,
-		);
-	}
-}
 
 function checkByteLen(byteLength: number): void {
 	if (byteLength > MAX_FRAME_LEN) {
@@ -75,12 +48,132 @@ function checkByteLen(byteLength: number): void {
 	}
 }
 
-function isControlFrame(value: unknown): value is ControlFrame {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+function checkTextLen(text: string): void {
+	// Every UTF-16 code unit encodes to between 1 and 3 UTF-8 bytes (a surrogate pair
+	// is 2 code units -> 4 bytes = 2 bytes/code unit), so short strings need no encoding.
+	if (text.length * 3 <= MAX_FRAME_LEN) {
+		return;
+	}
+	checkByteLen(textEncoder.encode(text).byteLength);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isTaggedObject(value: unknown): boolean {
+	return isRecord(value) && typeof value.type === "string";
+}
+
+function isStringArray(value: unknown): boolean {
+	return (
+		Array.isArray(value) && value.every((entry) => typeof entry === "string")
+	);
+}
+
+function isBuild(value: unknown): boolean {
+	return (
+		isRecord(value) &&
+		typeof value.version === "string" &&
+		typeof value.git_sha === "string"
+	);
+}
+
+function isCursor(value: unknown): boolean {
+	return (
+		isRecord(value) &&
+		typeof value.epoch === "string" &&
+		typeof value.seq === "number"
+	);
+}
+
+function isUpgrade(value: unknown): boolean {
+	return value === "client" || value === "server" || value === "either";
+}
+
+function isRejectReason(value: unknown): boolean {
+	if (!isTaggedObject(value)) {
 		return false;
 	}
-	const type = (value as { type?: unknown }).type;
-	return typeof type === "string" && Object.hasOwn(CONTROL_FRAME_TYPES, type);
+	const record = value as Record<string, unknown>;
+	switch (record.type) {
+		case "major_mismatch":
+		case "auth_failed":
+		case "local_auth_not_allowed":
+			return true;
+		case "build_mismatch":
+			return isBuild(record.server_build) && isUpgrade(record.upgrade);
+		default:
+			return false;
+	}
+}
+
+function isRequestError(value: unknown): boolean {
+	return (
+		isRecord(value) &&
+		typeof value.code === "string" &&
+		typeof value.message === "string"
+	);
+}
+
+const CONTROL_FRAME_VALIDATORS: Record<
+	ControlFrame["type"],
+	(frame: Record<string, unknown>) => boolean
+> = {
+	server_hello: (frame) =>
+		typeof frame.protocol_major === "number" &&
+		isBuild(frame.build) &&
+		typeof frame.environment_id === "string" &&
+		isStringArray(frame.capabilities) &&
+		typeof frame.nonce === "string",
+	hello: (frame) =>
+		typeof frame.protocol_major === "number" &&
+		isBuild(frame.build) &&
+		isStringArray(frame.capabilities) &&
+		typeof frame.client_kind === "string" &&
+		isTaggedObject(frame.auth),
+	welcome: () => true,
+	rejected: (frame) => isRejectReason(frame.reason),
+	request: (frame) =>
+		typeof frame.id === "number" &&
+		(frame.client_request_id === undefined ||
+			frame.client_request_id === null ||
+			typeof frame.client_request_id === "string") &&
+		isTaggedObject(frame.body),
+	response: (frame) => {
+		if (typeof frame.id !== "number") {
+			return false;
+		}
+		const hasResult = Object.hasOwn(frame, "result");
+		const hasError = Object.hasOwn(frame, "error");
+		if (hasResult === hasError) {
+			return false;
+		}
+		return hasResult
+			? isTaggedObject(frame.result)
+			: isRequestError(frame.error);
+	},
+	thread_log_snapshot_chunk: (frame) =>
+		typeof frame.subscription_id === "number" && Array.isArray(frame.items),
+	thread_log_snapshot_end: (frame) =>
+		typeof frame.subscription_id === "number" && isCursor(frame.cursor),
+	thread_log_entry: (frame) =>
+		typeof frame.subscription_id === "number" &&
+		isCursor(frame.cursor) &&
+		isRecord(frame.entry),
+	protocol_error: (frame) => typeof frame.reason === "string",
+};
+
+function isControlFrame(value: unknown): value is ControlFrame {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return false;
+	}
+	if (!Object.hasOwn(CONTROL_FRAME_VALIDATORS, value.type)) {
+		return false;
+	}
+	const validator =
+		CONTROL_FRAME_VALIDATORS[value.type as ControlFrame["type"]];
+	return validator(value);
 }
 
 /**
@@ -135,7 +228,7 @@ export function decodeFrame(message: WireMessage): Frame {
 		if (!isControlFrame(parsed)) {
 			throw new CodecError(
 				"invalid_control_frame",
-				"invalid control frame: missing or unknown `type` field",
+				"invalid control frame: malformed or unknown control frame shape",
 			);
 		}
 		return { kind: "control", frame: parsed };

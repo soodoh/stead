@@ -25,18 +25,21 @@ export type TransportDialer = (
 	callbacks: TransportCallbacks,
 ) => TransportConnection;
 
-/** Clock and timer abstraction so reconnect backoff can run against real or fake time. */
+/** Monotonic clock and timer abstraction so reconnect backoff works with real or fake time. */
 export interface Clock {
+	/** Returns a monotonic timestamp in milliseconds for reconnect scheduling. */
 	now(): number;
-	setTimeout(callback: () => void, delayMs: number): unknown;
-	clearTimeout(handle: unknown): void;
+	/** Schedules `callback` after `delayMs` milliseconds and returns a cancel function. */
+	setTimeout(callback: () => void, delayMs: number): () => void;
 }
 
-/** Default clock backed by `Date.now` and global timers. */
+/** Default monotonic clock backed by `performance.now` and global timers. */
 export const systemClock: Clock = {
-	now: () => Date.now(),
-	setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
-	clearTimeout: (handle) => {
-		globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>);
+	now: () => Math.floor(performance.now()),
+	setTimeout: (callback, delayMs) => {
+		const handle = globalThis.setTimeout(callback, delayMs);
+		return () => {
+			globalThis.clearTimeout(handle);
+		};
 	},
 };

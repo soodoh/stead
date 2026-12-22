@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
 	Client,
-	type Clock,
-	createInMemoryTransport,
 	localClientConfig,
 	PROTOCOL_MAJOR,
 	type RequestBody,
 } from "../src/index.ts";
+import { ManualClock } from "./manual-clock.ts";
+import { createInMemoryTransport } from "./memory-transport.ts";
 
 const BUILD = {
 	version: "0.1.0",
@@ -20,66 +20,16 @@ const NONCE =
 const UUID_V7_PATTERN =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-class ManualClock implements Clock {
-	private currentMs = 1_700_000_000_000;
-	private nextHandle = 1;
-	private readonly timers = new Map<
-		number,
-		{ atMs: number; callback: () => void }
-	>();
-
-	now(): number {
-		return this.currentMs;
-	}
-
-	setTimeout(callback: () => void, delayMs: number): number {
-		const handle = this.nextHandle++;
-		this.timers.set(handle, {
-			atMs: this.currentMs + Math.max(0, delayMs),
-			callback,
-		});
-		return handle;
-	}
-
-	clearTimeout(handle: unknown): void {
-		if (typeof handle === "number") {
-			this.timers.delete(handle);
-		}
-	}
-
-	advanceBy(ms: number): void {
-		const target = this.currentMs + ms;
-		while (true) {
-			let earliestHandle: number | undefined;
-			let earliestAt = Number.POSITIVE_INFINITY;
-			for (const [handle, timer] of this.timers) {
-				if (timer.atMs <= target && timer.atMs < earliestAt) {
-					earliestAt = timer.atMs;
-					earliestHandle = handle;
-				}
-			}
-			if (earliestHandle === undefined) {
-				break;
-			}
-			const timer = this.timers.get(earliestHandle);
-			this.timers.delete(earliestHandle);
-			this.currentMs = earliestAt;
-			timer?.callback();
-		}
-		this.currentMs = target;
-	}
-}
-
 function acceptOrFail(transport: ReturnType<typeof createInMemoryTransport>) {
-	const server = transport.accept();
-	if (server === undefined) {
+	const steady = transport.accept();
+	if (steady === undefined) {
 		throw new Error("expected an accepted in-memory connection");
 	}
-	return server;
+	return steady;
 }
 
-function sendServerHello(server: { sendJson(frame: unknown): void }): void {
-	server.sendJson({
+function sendServerHello(steady: { sendJson(frame: unknown): void }): void {
+	steady.sendJson({
 		type: "server_hello",
 		protocol_major: PROTOCOL_MAJOR,
 		build: BUILD,
@@ -97,9 +47,9 @@ describe("Client", () => {
 			dial: transport.dial,
 		});
 
-		const server = acceptOrFail(transport);
-		sendServerHello(server);
-		expect(JSON.parse(server.receive() as string)).toEqual({
+		const steady = acceptOrFail(transport);
+		sendServerHello(steady);
+		expect(JSON.parse(steady.receive() as string)).toEqual({
 			type: "hello",
 			protocol_major: 0,
 			build: BUILD,
@@ -108,16 +58,16 @@ describe("Client", () => {
 			auth: { type: "local" },
 		});
 
-		server.sendJson({ type: "welcome" });
+		steady.sendJson({ type: "welcome" });
 		const reqId = client.request({ type: "ping" });
 		expect(reqId).toBe(1);
-		expect(JSON.parse(server.receive() as string)).toEqual({
+		expect(JSON.parse(steady.receive() as string)).toEqual({
 			type: "request",
 			id: 1,
 			body: { type: "ping" },
 		});
 
-		server.sendJson({ type: "response", id: 1, result: { type: "pong" } });
+		steady.sendJson({ type: "response", id: 1, result: { type: "pong" } });
 		client.close();
 
 		const received = [];
@@ -131,7 +81,7 @@ describe("Client", () => {
 	});
 
 	test("assigns a UUIDv7 client_request_id to mutating requests and re-sends it unchanged after reconnect", async () => {
-		const clock = new ManualClock();
+		const clock = new ManualClock(1_000);
 		const transport = createInMemoryTransport();
 		const client = Client.connect({
 			config: localClientConfig(BUILD, "stead"),
@@ -165,7 +115,7 @@ describe("Client", () => {
 		expect(firstSent.client_request_id).toMatch(UUID_V7_PATTERN);
 		expect(firstSent.body).toEqual({ type: "test_increment" });
 
-		// Drop transport before server responds.
+		// Drop transport before Steady responds.
 		conn1.close();
 		expect((await client.events.next()).value).toEqual({
 			type: "disconnected",
@@ -189,8 +139,42 @@ describe("Client", () => {
 		client.close();
 	});
 
-	test("sends protocol_error and reconnects when the server sends a malformed frame", async () => {
-		const clock = new ManualClock();
+	test("reschedules instead of stalling when a reconnect timer wakes up early", async () => {
+		const clock = new ManualClock(1_000);
+		const transport = createInMemoryTransport();
+		const client = Client.connect({
+			config: localClientConfig(BUILD, "stead"),
+			dial: transport.dial,
+			clock,
+			backoff: { initialMs: 50, maxMs: 500, jitter: 0 },
+		});
+
+		const conn1 = acceptOrFail(transport);
+		sendServerHello(conn1);
+		conn1.receive();
+		conn1.sendJson({ type: "welcome" });
+		expect((await client.events.next()).value).toEqual({
+			type: "connected",
+			environment_id: ENV_ID,
+		});
+
+		conn1.close();
+		expect((await client.events.next()).value).toEqual({
+			type: "disconnected",
+		});
+
+		// Timer wakes up 5 ms early: must not connect yet, and must reschedule.
+		expect(clock.fireNextTimerEarly(5)).toBe(true);
+		expect(transport.accept()).toBeUndefined();
+
+		// Firing the rescheduled timer at the actual deadline reconnects.
+		expect(clock.fireNextTimer()).toBe(true);
+		expect(transport.accept()).toBeDefined();
+		client.close();
+	});
+
+	test("sends protocol_error and reconnects when Steady sends a malformed frame", async () => {
+		const clock = new ManualClock(1_000);
 		const transport = createInMemoryTransport();
 		const client = Client.connect({
 			config: localClientConfig(BUILD, "stead"),

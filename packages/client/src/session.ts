@@ -77,12 +77,14 @@ export interface BackoffConfig {
 	jitter: number;
 }
 
+/** Default reconnect backoff: 100 ms doubling up to 5 s with 50% equal jitter. */
 export const DEFAULT_BACKOFF: BackoffConfig = {
 	initialMs: 100,
 	maxMs: 5_000,
 	jitter: 0.5,
 };
 
+/** Optional tuning hooks for `ClientSession`. */
 export interface ClientSessionOptions {
 	backoff?: Partial<BackoffConfig>;
 	/** Random source returning `[0, 1)` for reconnect jitter (defaults to `Math.random`). */
@@ -228,7 +230,10 @@ export class ClientSession {
 			this.state.kind === "awaiting_server_hello" ||
 			this.state.kind === "awaiting_welcome"
 		) {
-			this.dropConnectionState(this.state.kind === "open");
+			if (this.state.kind === "open") {
+				this.emitEvent({ type: "disconnected" });
+			}
+			this.clearConnectionState();
 		}
 		this.state = { kind: "awaiting_server_hello" };
 	}
@@ -253,12 +258,13 @@ export class ClientSession {
 				this.scheduleReconnect(nowMs);
 				return;
 			case "open":
-				this.dropConnectionState(true);
+				this.emitEvent({ type: "disconnected" });
+				this.clearConnectionState();
 				this.scheduleReconnect(nowMs);
 				return;
 			case "awaiting_server_hello":
 			case "awaiting_welcome":
-				this.dropConnectionState(false);
+				this.clearConnectionState();
 				this.scheduleReconnect(nowMs);
 				return;
 		}
@@ -275,7 +281,7 @@ export class ClientSession {
 		}
 	}
 
-	/** Feeds one decoded frame from the server. */
+	/** Feeds one decoded frame from Steady. */
 	handleFrame(frame: Frame): void {
 		if (frame.kind !== "control") {
 			// No M1 stream carries binary frames yet.
@@ -336,24 +342,32 @@ export class ClientSession {
 			this.state.kind === "awaiting_welcome" ||
 			this.state.kind === "open";
 		this.state = { kind: "closed" };
-		this.nextWireId = 1;
-		this.inFlight.clear();
-		this.outputs = this.outputs.filter((output) => output.kind === "event");
+		this.clearConnectionState();
 		if (hadTransport) {
 			this.outputs.push({ kind: "close" });
 		}
 	}
 
+	/** Whether the handshake has succeeded and the connection has not dropped since. */
 	isOpen(): boolean {
 		return this.state.kind === "open";
 	}
 
+	/** Whether Steady refused the handshake, so the session will not reconnect. */
 	isRejected(): boolean {
 		return this.state.kind === "rejected";
 	}
 
+	/** Whether the caller closed the session permanently. */
 	isClosed(): boolean {
 		return this.state.kind === "closed";
+	}
+
+	/** The timestamp (ms) of the pending reconnect tick, if waiting to reconnect. */
+	nextTickAt(): number | undefined {
+		return this.state.kind === "waiting_to_reconnect"
+			? this.state.atMs
+			: undefined;
 	}
 
 	/** Returns the next pending output, or `undefined` if none remain. */
@@ -418,10 +432,7 @@ export class ClientSession {
 		}
 	}
 
-	private dropConnectionState(wasOpen: boolean): void {
-		if (wasOpen) {
-			this.emitEvent({ type: "disconnected" });
-		}
+	private clearConnectionState(): void {
 		this.nextWireId = 1;
 		this.inFlight.clear();
 		// Frames queued for the dropped connection belong to that connection only;

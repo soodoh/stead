@@ -3,14 +3,16 @@ import {
 	Client,
 	type ClientConfig,
 	type ClientKind,
-	type Clock,
-	createInMemoryTransport,
-	type InMemoryServerEnd,
-	type InMemoryTransport,
 	PROTOCOL_MAJOR,
 	type RequestBody,
 	type UuidV7,
 } from "../src/index.ts";
+import { ManualClock } from "./manual-clock.ts";
+import {
+	createInMemoryTransport,
+	type InMemorySteadyEnd,
+	type InMemoryTransport,
+} from "./memory-transport.ts";
 
 interface ClientSetup {
 	protocol_major?: number;
@@ -119,62 +121,14 @@ export function parseScript(text: string): FixtureScript {
 	return { setup: setup as FixtureSetup, steps };
 }
 
-class FixtureClock implements Clock {
-	private currentMs = 0;
-	private nextHandle = 1;
-	private readonly timers = new Map<
-		number,
-		{ atMs: number; callback: () => void }
-	>();
-
-	now(): number {
-		return this.currentMs;
-	}
-
-	setTimeout(callback: () => void, delayMs: number): number {
-		const handle = this.nextHandle++;
-		this.timers.set(handle, {
-			atMs: this.currentMs + Math.max(0, delayMs),
-			callback,
-		});
-		return handle;
-	}
-
-	clearTimeout(handle: unknown): void {
-		if (typeof handle === "number") {
-			this.timers.delete(handle);
-		}
-	}
-
-	/** Fires the earliest scheduled timer (if any) to drive a scheduled reconnect. */
-	fireNextTimer(): boolean {
-		let earliestHandle: number | undefined;
-		let earliestAt = Number.POSITIVE_INFINITY;
-		for (const [handle, timer] of this.timers) {
-			if (timer.atMs < earliestAt) {
-				earliestAt = timer.atMs;
-				earliestHandle = handle;
-			}
-		}
-		if (earliestHandle === undefined) {
-			return false;
-		}
-		const timer = this.timers.get(earliestHandle);
-		this.timers.delete(earliestHandle);
-		this.currentMs = earliestAt;
-		timer?.callback();
-		return true;
-	}
-}
-
 function getOrReconnect(
-	current: InMemoryServerEnd | null,
+	current: InMemorySteadyEnd | null,
 	transport: InMemoryTransport,
-	clock: FixtureClock,
+	clock: ManualClock,
 	line: number,
-): { server: InMemoryServerEnd } | { error: string } {
+): { steady: InMemorySteadyEnd } | { error: string } {
 	if (current !== null) {
-		return { server: current };
+		return { steady: current };
 	}
 	let accepted = transport.accept();
 	while (accepted === undefined && clock.fireNextTimer()) {
@@ -183,7 +137,7 @@ function getOrReconnect(
 	if (accepted === undefined) {
 		return { error: `line ${line}: the client didn't connect` };
 	}
-	return { server: accepted };
+	return { steady: accepted };
 }
 
 function decodeClientControlFrame(
@@ -221,7 +175,7 @@ export function playScriptAgainstClient(
 		auth: { type: "local" },
 	};
 
-	const clock = new FixtureClock();
+	const clock = new ManualClock();
 	const transport = createInMemoryTransport();
 	const client = Client.connect({
 		config,
@@ -230,7 +184,16 @@ export function playScriptAgainstClient(
 		backoff: { initialMs: 1, maxMs: 1, jitter: 0 },
 	});
 
-	let current: InMemoryServerEnd | null = null;
+	let current: InMemorySteadyEnd | null = null;
+	const closeCurrent = (line: number): string | undefined => {
+		if (current === null) {
+			return `line ${line}: no connection is open to close`;
+		}
+		current.close();
+		current = null;
+		return undefined;
+	};
+
 	try {
 		for (const [index, step] of script.steps.entries()) {
 			// Line 1 is setup.
@@ -242,16 +205,15 @@ export function playScriptAgainstClient(
 					if ("error" in conn) {
 						return conn.error;
 					}
-					current = conn.server;
+					current = conn.steady;
 					current.sendJson(step.frame);
 					break;
 				}
 				case "server_closes": {
-					if (current === null) {
-						return `line ${line}: no connection is open to close`;
+					const err = closeCurrent(line);
+					if (err !== undefined) {
+						return err;
 					}
-					current.close();
-					current = null;
 					break;
 				}
 				case "client": {
@@ -259,7 +221,7 @@ export function playScriptAgainstClient(
 					if ("error" in conn) {
 						return conn.error;
 					}
-					current = conn.server;
+					current = conn.steady;
 					const raw = current.receive();
 					if (raw === undefined) {
 						const suffix = current.isClosed()
@@ -289,11 +251,10 @@ export function playScriptAgainstClient(
 				case "action": {
 					switch (step.action.type) {
 						case "drop_transport": {
-							if (current === null) {
-								return `line ${line}: no connection is open to close`;
+							const err = closeCurrent(line);
+							if (err !== undefined) {
+								return err;
 							}
-							current.close();
-							current = null;
 							break;
 						}
 						case "request": {
