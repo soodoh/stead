@@ -165,12 +165,17 @@ impl Database {
     /// Opens the database at `path`, creating it if it's missing, and brings its schema up
     /// to date with `migrations`, which is [`MIGRATIONS`] outside tests.
     ///
+    /// `progress_note` is a file for noting how far the database has got, which gives away an
+    /// older copy put in its place. It belongs in another directory, so that it isn't put
+    /// back along with the copy.
+    ///
     /// `on_commit` hears which Threads' logs each commit changed, on the writer thread, once
     /// the change is visible to every reader. It must not block or use the database.
     ///
     /// Only the holder of the single-instance lock may call this.
     pub fn open(
         path: &Path,
+        progress_note: &Path,
         migrations: &[&str],
         now: Timestamp,
         on_commit: impl Fn(&BTreeSet<ThreadId>) + Send + 'static,
@@ -191,7 +196,7 @@ impl Database {
         connection.pragma_update(None, "checkpoint_fullfsync", true)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         migrations::run(&mut connection, path, migrations)?;
-        let (identity, progress) = Identity::settle(&mut connection, path, now)?;
+        let (identity, progress) = Identity::settle(&mut connection, path, progress_note, now)?;
         let readers = ReaderPool::open(path)?;
         let writer = Writer {
             connection,

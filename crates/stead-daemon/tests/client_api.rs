@@ -511,19 +511,25 @@ fn a_copy_made_while_steady_ran_has_a_new_epoch_once_written_back_in_place() {
     });
 }
 
-#[test]
-fn a_whole_data_directory_put_back_has_a_new_epoch() {
-    let home = Home::new();
-    let data = home.paths().data;
-    let saved = data.with_extension("saved");
+/// Copies the files in `from` to `to`, writing over any already there in place, as
+/// `cp -a from/. to/` does.
+fn copy_files(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// Saves copies of `directories` while Steady is stopped, adds a message, stops Steady, and
+/// has `restore` put each copy, its first argument, back at its second.
+fn restore_directories(home: &Home, directories: &[PathBuf], restore: impl Fn(&Path, &Path)) {
     let steady = home.start(home.options());
     let (client, _) = home.connect();
     say(&client);
     drop(steady);
-    fs::create_dir(&saved).unwrap();
-    for entry in fs::read_dir(&data).unwrap() {
-        let entry = entry.unwrap();
-        fs::copy(entry.path(), saved.join(entry.file_name())).unwrap();
+    for directory in directories {
+        copy_files(directory, &directory.with_extension("saved"));
     }
     let steady = home.start(home.options());
     say(&client);
@@ -531,10 +537,56 @@ fn a_whole_data_directory_put_back_has_a_new_epoch() {
     drop(client);
     drop(steady);
 
-    fs::rename(&data, data.with_extension("old")).unwrap();
-    fs::rename(&saved, &data).unwrap();
+    for directory in directories {
+        restore(&directory.with_extension("saved"), directory);
+    }
     let _steady = home.start(home.options());
     let (client, _) = home.connect();
     say(&client);
-    snapshot_instead_of_resuming(&client, cursor);
+    let items = snapshot_instead_of_resuming(&client, cursor);
+    assert_eq!(items.len(), 2);
+}
+
+fn remove_and_copy(saved: &Path, directory: &Path) {
+    fs::remove_dir_all(directory).unwrap();
+    copy_files(saved, directory);
+}
+
+// Written over in place, every file keeps its inode and birth time.
+#[test]
+fn a_data_directory_written_back_in_place_has_a_new_epoch() {
+    let home = Home::new();
+    restore_directories(&home, &[home.paths().data], copy_files);
+}
+
+#[test]
+fn a_data_directory_removed_and_copied_back_has_a_new_epoch() {
+    let home = Home::new();
+    restore_directories(&home, &[home.paths().data], remove_and_copy);
+}
+
+// Everything Steady wrote goes back in time together, so only the files being new ones,
+// often with the same inodes, tells.
+#[test]
+fn data_and_state_directories_removed_and_copied_back_have_a_new_epoch() {
+    let home = Home::new();
+    let paths = home.paths();
+    restore_directories(&home, &[paths.data, paths.state], remove_and_copy);
+}
+
+#[test]
+fn an_unreadable_progress_note_costs_only_a_new_epoch() {
+    let home = Home::new();
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    let (_, cursor) = subscribe(&client);
+    drop(client);
+    drop(steady);
+
+    fs::write(home.paths().progress_note(), [0xff; 8]).unwrap();
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    let items = snapshot_instead_of_resuming(&client, cursor);
+    assert_eq!(messages(&items), ["message 1"]);
 }

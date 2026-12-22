@@ -215,6 +215,7 @@ impl Recovery for Steady {
         let connections = self.connections.clone();
         let database = Database::open(
             &self.paths.database(),
+            &self.paths.progress_note(),
             &self.options.migrations,
             (self.options.clock)(),
             move |thread_ids| connections.logs_changed(thread_ids),

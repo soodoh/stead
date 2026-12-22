@@ -4,27 +4,33 @@
 //! which carries the epoch it had. Two things that a copy gets wrong give it away:
 //!
 //! - **Its progress**: how many commits have changed a Thread's log. Steady counts them in
-//!   the database, and after each one notes the epoch and the count in `steady.db.progress`
-//!   beside it. A copy put back is behind that note, unless no log has changed since.
-//! - **Its file**, by inode and birth time, for when the note was put back with the copy. The
-//!   copy is then another file, unless its bytes were written over the original's.
+//!   the database, and after each one notes the epoch and the count in a file in the state
+//!   directory. A copy put back is behind that note, unless no log has changed since.
+//! - **Its file**, by inode and birth time, for when the state directory was put back along
+//!   with the data directory. The copy is then another file, unless its bytes were written
+//!   over the original's.
 //!
-//! So only a whole data directory written back in place, or a rollback of the whole
-//! filesystem, keeps the epoch. The reverse mistake is harmless: a needless new epoch only
-//! costs clients a snapshot.
+//! So only putting both directories back at once keeps the epoch, and only when they are
+//! written over in place or the whole filesystem is rolled back. The reverse mistake is
+//! harmless: a needless new epoch only costs clients a snapshot.
 
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+#[cfg(target_os = "linux")]
+use std::mem::MaybeUninit;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use stead_protocol::stream::Epoch;
 use stead_protocol::{Timestamp, Ulid};
 
-use super::{OpenError, beside, create_private_file};
+use super::{OpenError, create_private_file};
 use crate::random;
 
 /// Which database this is.
@@ -40,11 +46,11 @@ impl Identity {
     pub fn settle(
         connection: &mut Connection,
         path: &Path,
+        progress_note: &Path,
         now: Timestamp,
     ) -> Result<(Self, Progress), OpenError> {
-        let note = beside(path, ".progress");
-        create_private_file(&note)?;
-        let noted = Note::parse(&fs::read_to_string(&note)?);
+        create_private_file(progress_note)?;
+        let noted = Note::parse(&fs::read(progress_note)?);
         let file = file_id(path)?;
 
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -74,7 +80,7 @@ impl Identity {
         tx.commit()?;
 
         let progress = Progress {
-            note: OpenOptions::new().write(true).open(&note)?,
+            note: OpenOptions::new().write(true).open(progress_note)?,
             last: Note { epoch, commits },
         };
         progress.write()?;
@@ -94,8 +100,9 @@ struct Note {
 }
 
 impl Note {
-    fn parse(text: &str) -> Option<Self> {
-        let (epoch, commits) = text.trim_end().split_once(' ')?;
+    /// `None` for a new or damaged note.
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let (epoch, commits) = str::from_utf8(bytes).ok()?.trim_end().split_once(' ')?;
         Some(Self {
             epoch: epoch.parse().ok()?,
             commits: commits.parse().ok()?,
@@ -103,7 +110,7 @@ impl Note {
     }
 }
 
-/// Counts the commits that change a Thread's log, in the database and in the note beside it.
+/// Counts the commits that change a Thread's log, in the database and in the note.
 #[derive(Debug)]
 pub struct Progress {
     note: File,
@@ -139,13 +146,47 @@ impl Progress {
 /// Tells the file at `path` apart from any other that has been there. Inodes are reused, so
 /// it takes the birth time too, where the filesystem has one.
 fn file_id(path: &Path) -> io::Result<String> {
-    let metadata = fs::metadata(path)?;
-    let born = metadata
-        .created()
-        .ok()
-        .and_then(|born| born.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos());
-    Ok(format!("{}-{born}", metadata.ino()))
+    let inode = fs::metadata(path)?.ino();
+    let born = birth_nanos(path).unwrap_or(0);
+    Ok(format!("{inode}-{born}"))
+}
+
+/// When the file at `path` was created, in nanoseconds of Unix time, or `None` when the
+/// system can't say.
+///
+/// std's `Metadata::created` never can on musl, which Steady's Linux releases use, so this
+/// asks the kernel itself.
+#[cfg(target_os = "linux")]
+fn birth_nanos(path: &Path) -> Option<i128> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut found = MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: `path` is a C string and `found` is valid for writes, and both outlive the call.
+    let result = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            libc::STATX_BTIME,
+            found.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    // SAFETY: `statx` is plain integers, for which zeroes are valid, and the call succeeded.
+    let found = unsafe { found.assume_init() };
+    let born = found.stx_btime;
+    (found.stx_mask & libc::STATX_BTIME != 0)
+        .then(|| i128::from(born.tv_sec) * 1_000_000_000 + i128::from(born.tv_nsec))
+}
+
+/// When the file at `path` was created, in nanoseconds of Unix time, or `None` when the
+/// system can't say.
+#[cfg(not(target_os = "linux"))]
+fn birth_nanos(path: &Path) -> Option<i128> {
+    let born = fs::metadata(path).ok()?.created().ok()?;
+    let since = born.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i128::try_from(since.as_nanos()).ok()
 }
 
 fn assign(connection: &Connection, key: &str, now: Timestamp) -> Result<Ulid, OpenError> {
@@ -177,4 +218,26 @@ fn get_ulid(connection: &Connection, key: &str) -> rusqlite::Result<Option<Ulid>
             })
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // std can tell on glibc and macOS, which tests run on, though not on musl.
+    #[test]
+    fn a_files_birth_time_is_the_one_std_reads() {
+        let path = std::env::temp_dir().join(format!("steady-birth-{}", std::process::id()));
+        fs::write(&path, "").unwrap();
+        let by_std = fs::metadata(&path)
+            .unwrap()
+            .created()
+            .ok()
+            .map(|born| born.duration_since(std::time::UNIX_EPOCH).unwrap());
+        assert_eq!(
+            birth_nanos(&path),
+            by_std.map(|since| since.as_nanos() as i128)
+        );
+        fs::remove_file(path).unwrap();
+    }
 }
