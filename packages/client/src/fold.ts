@@ -21,10 +21,10 @@ function normalizeItemForFold(item: Item): Item {
 	}
 	// Defensive fallback for callers constructing an item with an unrecognized shape directly.
 	const rawRecord = item as unknown as Record<string, unknown>;
-	const rawKind: { [key: string]: JsonValue } = {};
+	const rawEntries: Array<[string, JsonValue]> = [];
 	for (const [k, v] of Object.entries(rawRecord)) {
 		if (!ITEM_COMMON_KEYS.has(k) && isJsonValue(v)) {
-			rawKind[k] = cloneJson(v);
+			rawEntries.push([k, cloneJson(v)]);
 		}
 	}
 	const name = typeof rawRecord.type === "string" ? rawRecord.type : "unknown";
@@ -41,7 +41,7 @@ function normalizeItemForFold(item: Item): Item {
 			: {}),
 		type: "unknown",
 		name,
-		raw: rawKind,
+		raw: Object.fromEntries(rawEntries),
 	};
 }
 

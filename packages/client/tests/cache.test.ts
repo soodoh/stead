@@ -2,12 +2,27 @@ import { describe, expect, test } from "bun:test";
 import { ThreadLogCache } from "../src/cache.ts";
 import { fold } from "../src/fold.ts";
 import type { Cursor, Entry, Item } from "../src/generated/protocol.ts";
+import type { ThreadLogState } from "../src/session.ts";
 
 const THREAD_A = "01KCRT0000THREAD0000000001";
 const THREAD_B = "01KCRT0000THREAD0000000002";
 const EPOCH_1 = "01KCRT0000EP0CH00000000001";
 const EPOCH_2 = "01KCRT0000EP0CH00000000002";
 const TIMESTAMP = "2026-12-18T09:30:00.000Z";
+
+function state(
+	subscriptionId: number,
+	seq: number,
+	hasSnapshotBase: boolean,
+): ThreadLogState {
+	return {
+		threadId: THREAD_A,
+		subscriptionId,
+		cursor: { epoch: EPOCH_1, seq },
+		items: [assistantItem("m1", `v${seq}`)],
+		hasSnapshotBase,
+	};
+}
 
 function assistantItem(id: string, text: string): Item {
 	return {
@@ -76,6 +91,7 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 1,
 			cursor: cursor1,
 			items: items1,
+			hasSnapshotBase: true,
 		});
 
 		const afterSnapshot = getSnapshot();
@@ -87,6 +103,7 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 1,
 			cursor: cursor1,
 			items: items1,
+			hasSnapshotBase: true,
 		});
 
 		// Syncing identical state is a no-op: no notification, same snapshot ref.
@@ -95,6 +112,7 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 1,
 			cursor: cursor1,
 			items: items1,
+			hasSnapshotBase: true,
 		});
 		expect(getSnapshot()).toBe(afterSnapshot);
 		expect(seen).toHaveLength(1);
@@ -107,6 +125,7 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 1,
 			cursor: cursor2,
 			items: items2,
+			hasSnapshotBase: true,
 		});
 
 		const afterEntry = getSnapshot();
@@ -153,6 +172,7 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 1,
 			cursor: { epoch: EPOCH_1, seq: 1 },
 			items: [assistantItem("a1", "Hi")],
+			hasSnapshotBase: true,
 		});
 		expect(callsA).toBe(1);
 		expect(callsB).toBe(0);
@@ -166,6 +186,7 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 2,
 			cursor: { epoch: EPOCH_2, seq: 1 },
 			items: [assistantItem("b1", "Hey")],
+			hasSnapshotBase: true,
 		});
 		expect(callsA).toBe(1);
 		expect(callsB).toBe(1);
@@ -200,6 +221,7 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 1,
 			cursor: { epoch: EPOCH_1, seq: 2 },
 			items: [assistantItem("m1", "v1")],
+			hasSnapshotBase: true,
 		});
 		const syncedSnap = threadStore.getSnapshot();
 		expect(threadNotifies).toBe(1);
@@ -210,39 +232,42 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 2,
 			cursor: undefined,
 			items: [],
+			hasSnapshotBase: false,
 		});
 		expect(threadStore.getSnapshot()).toBe(syncedSnap);
 		expect(threadNotifies).toBe(1);
 
-		// Once subscription 2 receives its snapshot, thread A advances to it.
-		cache.syncSubscription({
-			threadId: THREAD_A,
-			subscriptionId: 2,
-			cursor: { epoch: EPOCH_1, seq: 3 },
-			items: [assistantItem("m1", "v2")],
-		});
-		expect(threadStore.getSnapshot()?.subscriptionId).toBe(2);
-		expect(threadNotifies).toBe(2);
+		// Once subscription 2 receives its snapshot, thread A still shows subscription 1.
+		cache.syncSubscription(state(2, 3, true));
+		expect(threadStore.getSnapshot()).toBe(syncedSnap);
+		expect(threadNotifies).toBe(1);
 		expect(cache.getSubscription(1)?.items).toEqual([
 			assistantItem("m1", "v1"),
 		]);
-		expect(cache.getSubscription(2)?.items).toEqual([
-			assistantItem("m1", "v2"),
-		]);
+		expect(cache.getSubscription(2)).toEqual(state(2, 3, true));
 
-		// Removing subscription 2 falls back to remaining subscription 1.
-		cache.removeSubscription(2);
-		expect(cache.getThread(THREAD_A)).toEqual({
-			threadId: THREAD_A,
-			subscriptionId: 1,
-			cursor: { epoch: EPOCH_1, seq: 2 },
-			items: [assistantItem("m1", "v1")],
-		});
+		// Removing subscription 1 falls back to remaining subscription 2.
+		cache.removeSubscription(1);
+		expect(cache.getThread(THREAD_A)).toEqual(state(2, 3, true));
 
 		// Removing the last subscription clears the thread from the cache.
-		cache.removeSubscription(1);
+		cache.removeSubscription(2);
 		expect(cache.getThread(THREAD_A)).toBeUndefined();
 		unsub();
+	});
+
+	test("a subscription with a snapshot base takes over from a cursor-resumed one, live and on removal", () => {
+		const cache = new ThreadLogCache();
+		cache.syncSubscription(state(1, 5, false));
+		cache.syncSubscription(state(2, 4, false));
+		expect(cache.getThread(THREAD_A)?.subscriptionId).toBe(1);
+
+		cache.syncSubscription(state(3, 4, true));
+		expect(cache.getThread(THREAD_A)?.subscriptionId).toBe(3);
+
+		cache.syncSubscription(state(4, 4, true));
+		cache.removeSubscription(3);
+		expect(cache.getThread(THREAD_A)?.subscriptionId).toBe(4);
 	});
 
 	test("handles listener unsubscribe and re-subscribe safely during notification", () => {
@@ -266,6 +291,7 @@ describe("ThreadLogCache (external store)", () => {
 			subscriptionId: 1,
 			cursor: { epoch: EPOCH_1, seq: 1 },
 			items: [],
+			hasSnapshotBase: true,
 		});
 		// Second listener was unsubscribed by the first; late listener was added during this notify.
 		expect(secondCalled).toBe(0);

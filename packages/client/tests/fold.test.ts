@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { CodecError, decodeFrame, encodeFrame } from "../src/codec.ts";
+import { decodeItem } from "../src/decode.ts";
 import { fold, foldEntries, itemsFromSnapshot } from "../src/fold.ts";
 import type {
 	Attachment,
@@ -794,5 +795,41 @@ describe("fold properties (#92 seam 2)", () => {
 				expect(decoded).toEqual(frame);
 			}
 		}
+	});
+});
+
+describe("__proto__ keys in JSON values", () => {
+	const json = '{"__proto__":{"a":1}}';
+
+	test("survive decoding a tool call input and an unknown item", () => {
+		const common = { id: "i1", session_index: 0, origin: "live" };
+		const call = decodeItem({
+			...common,
+			type: "tool_call",
+			call_id: "c1",
+			tool_name: "t",
+			tool_kind: "command",
+			title: "t",
+			output: "",
+			status: "pending",
+			input: JSON.parse(json),
+		});
+		expect(JSON.stringify(call)).toContain(`"input":${json}`);
+
+		const unknown = decodeItem(
+			JSON.parse(
+				'{"id":"i1","session_index":0,"origin":"live","type":"plan","__proto__":{"a":1}}',
+			),
+		);
+		expect(JSON.stringify(unknown)).toContain('"__proto__":{"a":1}');
+	});
+
+	test("survive folding an item built directly with an unrecognized shape", () => {
+		const item = JSON.parse(
+			'{"id":"i1","session_index":0,"origin":"live","type":"plan","__proto__":{"a":1}}',
+		) as Item;
+		expect(JSON.stringify(itemsFromSnapshot([item]))).toContain(
+			'"__proto__":{"a":1}',
+		);
 	});
 });

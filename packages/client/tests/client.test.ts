@@ -14,6 +14,8 @@ const BUILD = {
 };
 
 const ENV_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const THREAD_ID = "01KCRT0000THREAD0000000001";
+const EPOCH = "01KCRT0000EP0CH00000000001";
 const NONCE =
 	"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
@@ -37,6 +39,61 @@ function sendServerHello(steady: { sendJson(frame: unknown): void }): void {
 		capabilities: [],
 		nonce: NONCE,
 	});
+}
+
+function threadLogEntry(subscriptionId: number, seq: number, text: string) {
+	return {
+		type: "thread_log_entry",
+		subscription_id: subscriptionId,
+		cursor: { epoch: EPOCH, seq },
+		entry: {
+			seq,
+			timestamp: "2026-12-18T09:30:00.000Z",
+			body: {
+				type: "patch",
+				item_id: "m1",
+				patch: { type: "append_text", text },
+			},
+		},
+	};
+}
+
+function sendSnapshot(
+	steady: { sendJson(frame: unknown): void },
+	subscriptionId: number,
+	seq: number,
+	text: string,
+): void {
+	steady.sendJson({
+		type: "thread_log_snapshot_chunk",
+		subscription_id: subscriptionId,
+		items: [
+			{
+				id: "m1",
+				session_index: 0,
+				origin: "live",
+				type: "assistant_message",
+				text,
+			},
+		],
+	});
+	steady.sendJson({
+		type: "thread_log_snapshot_end",
+		subscription_id: subscriptionId,
+		cursor: { epoch: EPOCH, seq },
+	});
+}
+
+function connectOpen() {
+	const transport = createInMemoryTransport();
+	const client = Client.connect({
+		config: localClientConfig(BUILD, "web"),
+		dial: transport.dial,
+	});
+	const steady = acceptOrFail(transport);
+	sendServerHello(steady);
+	steady.sendJson({ type: "welcome" });
+	return { client, steady };
 }
 
 describe("Client", () => {
@@ -237,8 +294,6 @@ describe("Client", () => {
 	});
 
 	test("keeps its in-memory ThreadLogCache synced across chunked snapshots, live entries, unknown kinds, reconnects, and unsubscribe", async () => {
-		const THREAD_ID = "01KCRT0000THREAD0000000001";
-		const EPOCH = "01KCRT0000EP0CH00000000001";
 		const clock = new ManualClock(1_000);
 		const transport = createInMemoryTransport();
 		const client = Client.connect({
@@ -284,6 +339,7 @@ describe("Client", () => {
 			subscriptionId: 1,
 			cursor: undefined,
 			items: [],
+			hasSnapshotBase: false,
 		});
 		expect(getSnapshot()).toBe(afterSub);
 
@@ -356,6 +412,7 @@ describe("Client", () => {
 					raw: { type: "plan", steps: ["Step 1"] },
 				},
 			],
+			hasSnapshotBase: true,
 		});
 
 		// Drop transport: cache retains items while disconnected, then resumes from committed cursor.
@@ -440,5 +497,67 @@ describe("Client", () => {
 		expect(fresh.threadLogs.getThread(THREAD_ID)).toBeUndefined();
 		expect(fresh.threadLogs.getSnapshot().threads.size).toBe(0);
 		fresh.close();
+	});
+
+	test("a cursor-resumed second subscription does not replace a synced Thread log", () => {
+		const { client, steady } = connectOpen();
+		const store = client.threadLogs.thread(THREAD_ID);
+
+		const first = client.subscribeThreadLog(THREAD_ID);
+		sendSnapshot(steady, first, 5, "Hel");
+		const synced = store.getSnapshot();
+
+		const second = client.subscribeThreadLog(THREAD_ID, {
+			epoch: EPOCH,
+			seq: 5,
+		});
+		expect(store.getSnapshot()).toBe(synced);
+
+		steady.sendJson(threadLogEntry(first, 6, "lo"));
+		steady.sendJson(threadLogEntry(second, 6, "lo"));
+		expect(store.getSnapshot()).toBe(client.threadLog(first));
+		expect(store.getSnapshot()?.items).toMatchObject([{ text: "Hello" }]);
+		client.close();
+	});
+
+	test("the Thread log never steps back while two subscriptions catch up in turn", () => {
+		const { client, steady } = connectOpen();
+		const store = client.threadLogs.thread(THREAD_ID);
+		const first = client.subscribeThreadLog(THREAD_ID);
+		const second = client.subscribeThreadLog(THREAD_ID);
+		sendSnapshot(steady, first, 5, "a");
+		sendSnapshot(steady, second, 5, "a");
+
+		const seen: Array<number | undefined> = [];
+		store.subscribe(() => {
+			seen.push(store.getSnapshot()?.cursor?.seq);
+		});
+		steady.sendJson(threadLogEntry(first, 6, "b"));
+		steady.sendJson(threadLogEntry(first, 7, "c"));
+		steady.sendJson(threadLogEntry(second, 6, "b"));
+		steady.sendJson(threadLogEntry(second, 7, "c"));
+
+		expect(seen).toEqual([6, 7]);
+		client.close();
+	});
+
+	test("a stale unsubscribed event does not evict a subscription that reused its id", () => {
+		const transport = createInMemoryTransport();
+		const client = Client.connect({
+			config: localClientConfig(BUILD, "web"),
+			dial: transport.dial,
+		});
+		const first = client.subscribeThreadLog(THREAD_ID);
+
+		let reused: number | undefined;
+		const unsub = client.threadLogs.subscribe(() => {
+			unsub();
+			reused = client.subscribeThreadLog(THREAD_ID);
+		});
+		client.unsubscribe(first);
+
+		expect(reused).toBe(first);
+		expect(client.threadLog(first)).toBeDefined();
+		client.close();
 	});
 });

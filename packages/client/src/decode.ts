@@ -116,13 +116,12 @@ export function cloneJson(value: JsonValue): JsonValue {
 	if (Array.isArray(value)) {
 		return value.map(cloneJson);
 	}
-	const out: { [key: string]: JsonValue } = {};
-	for (const [k, v] of Object.entries(value)) {
-		if (v !== undefined) {
-			out[k] = cloneJson(v);
-		}
-	}
-	return out;
+	// `fromEntries` defines own properties, so a `__proto__` key survives the clone.
+	return Object.fromEntries(
+		Object.entries(value).flatMap(([k, v]) =>
+			v === undefined ? [] : [[k, cloneJson(v)]],
+		),
+	);
 }
 
 export function decodeResolution(value: unknown): Resolution | undefined {
@@ -341,7 +340,7 @@ export function decodeItem(value: unknown): Item | undefined {
 		default: {
 			// Unknown item kind: keep the common fields on the Item and preserve the type tag
 			// plus all kind-specific fields in `raw`.
-			const rawKind: { [key: string]: JsonValue } = {};
+			const rawEntries: Array<[string, JsonValue]> = [];
 			for (const [k, v] of Object.entries(value)) {
 				if (ITEM_COMMON_KEYS.has(k)) {
 					continue;
@@ -349,13 +348,13 @@ export function decodeItem(value: unknown): Item | undefined {
 				if (!isJsonValue(v)) {
 					return undefined;
 				}
-				rawKind[k] = cloneJson(v);
+				rawEntries.push([k, cloneJson(v)]);
 			}
 			return {
 				...common,
 				type: "unknown",
 				name: value.type,
-				raw: rawKind,
+				raw: Object.fromEntries(rawEntries),
 			};
 		}
 	}

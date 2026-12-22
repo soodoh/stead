@@ -70,6 +70,11 @@ export interface ThreadLogState {
 	readonly subscriptionId: SubscriptionId;
 	readonly cursor: Cursor | undefined;
 	readonly items: readonly Item[];
+	/**
+	 * Whether `items` are built on a snapshot and so hold the Thread log from its start.
+	 * `false` before the first snapshot, including when resuming from a caller-supplied cursor.
+	 */
+	readonly hasSnapshotBase: boolean;
 }
 
 /**
@@ -162,6 +167,7 @@ interface ThreadLogSubscription {
 	threadId: ThreadId;
 	committed: Cursor | undefined;
 	items: readonly Item[];
+	hasSnapshotBase: boolean;
 	/** Chunks buffered for an in-progress snapshot until `thread_log_snapshot_end`. */
 	snapshot: Item[] | undefined;
 }
@@ -431,6 +437,7 @@ export class ClientSession {
 			committed:
 				cursor != null ? { epoch: cursor.epoch, seq: cursor.seq } : undefined,
 			items: [],
+			hasSnapshotBase: false,
 			snapshot: undefined,
 		});
 		if (this.state.kind === "open") {
@@ -480,6 +487,7 @@ export class ClientSession {
 						}
 					: undefined,
 			items: subscription.items,
+			hasSnapshotBase: subscription.hasSnapshotBase,
 		};
 	}
 
@@ -643,6 +651,7 @@ export class ClientSession {
 		const items = itemsFromSnapshot(buffered);
 		const cursor: Cursor = { epoch: end.cursor.epoch, seq: end.cursor.seq };
 		subscription.items = items;
+		subscription.hasSnapshotBase = true;
 		subscription.committed = cursor;
 		this.emitEvent({
 			type: "thread_log_snapshot",

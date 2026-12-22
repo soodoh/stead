@@ -384,7 +384,10 @@ export class Client {
 				break;
 			case "subscribe_failed":
 			case "unsubscribed":
-				this.threadLogs.removeSubscription(event.subscription_id);
+				// A queued event can outlive its subscription, whose id may already be reused.
+				if (this.session.threadLog(event.subscription_id) === undefined) {
+					this.threadLogs.removeSubscription(event.subscription_id);
+				}
 				break;
 		}
 	}

@@ -45,23 +45,28 @@ function notifySet(listeners: Set<ExternalStoreListener> | undefined): void {
 }
 
 /**
- * Picks the best representative subscription for `threadId`, preferring a synced
- * subscription (one with a committed cursor) over an unsynced placeholder.
+ * Whether `candidate` should replace `current` as a Thread's representative. The choice
+ * is sticky, so subscriptions catching up in turn cannot move the Thread backwards: only
+ * a subscription with a snapshot base replaces one without.
  */
+function replacesRepresentative(
+	current: ThreadLogState | undefined,
+	candidate: ThreadLogState,
+): boolean {
+	return (
+		current === undefined ||
+		(candidate.hasSnapshotBase && !current.hasSnapshotBase)
+	);
+}
+
+/** Picks a representative subscription for `threadId` from `subscriptions`. */
 function findSubscriptionForThread(
 	subscriptions: ReadonlyMap<SubscriptionId, ThreadLogState>,
 	threadId: ThreadId,
 ): ThreadLogState | undefined {
 	let match: ThreadLogState | undefined;
 	for (const state of subscriptions.values()) {
-		if (state.threadId !== threadId) {
-			continue;
-		}
-		if (
-			match === undefined ||
-			state.cursor !== undefined ||
-			match.cursor === undefined
-		) {
+		if (state.threadId === threadId && replacesRepresentative(match, state)) {
 			match = state;
 		}
 	}
@@ -141,9 +146,9 @@ export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
 
 	/**
 	 * Synchronizes one subscription's folded state into the cache.
-	 * No-ops when the subscription already holds the same `threadId`, `cursor`, and `items`.
-	 * An unsynced subscription (`cursor === undefined`) does not overwrite an already-synced
-	 * subscription for the same Thread.
+	 * No-ops when the subscription already holds the same `threadId`, `cursor`, `items`, and
+	 * `hasSnapshotBase`. The Thread's entry stays on its current subscription unless only the
+	 * new one has a snapshot base.
 	 */
 	syncSubscription(state: ThreadLogState): void {
 		const prev = this.snapshot.subscriptions.get(state.subscriptionId);
@@ -151,7 +156,8 @@ export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
 			prev !== undefined &&
 			prev.threadId === state.threadId &&
 			cursorsEqual(prev.cursor, state.cursor) &&
-			prev.items === state.items
+			prev.items === state.items &&
+			prev.hasSnapshotBase === state.hasSnapshotBase
 		) {
 			return;
 		}
@@ -164,6 +170,7 @@ export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
 					? { epoch: state.cursor.epoch, seq: state.cursor.seq }
 					: undefined,
 			items: state.items,
+			hasSnapshotBase: state.hasSnapshotBase,
 		};
 
 		const nextSubscriptions = new Map(this.snapshot.subscriptions);
@@ -189,12 +196,10 @@ export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
 		}
 
 		const currentThread = nextThreads.get(nextState.threadId);
-		const shouldUpdateThread =
-			currentThread === undefined ||
-			currentThread.subscriptionId === nextState.subscriptionId ||
-			nextState.cursor !== undefined ||
-			currentThread.cursor === undefined;
-		if (shouldUpdateThread) {
+		if (
+			currentThread?.subscriptionId === nextState.subscriptionId ||
+			replacesRepresentative(currentThread, nextState)
+		) {
 			nextThreads.set(nextState.threadId, nextState);
 			affectedThreads.add(nextState.threadId);
 		}
