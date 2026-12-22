@@ -2,18 +2,24 @@
 #![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection, RequestId};
 use stead_daemon::database::WriteTx;
 use stead_daemon::database::thread_log::{self, NewEntry};
 use stead_daemon::database::threads;
 use stead_daemon::paths::Paths;
+use stead_daemon::profile;
 use stead_daemon::serve::{self, Options, RunningSteady};
 use stead_daemon::session::Requests;
+use stead_holder::client::HolderClient;
+use stead_holder::protocol::{HolderMessage, Signal};
+use stead_holder::spool::Record;
 use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::handshake::{Build, ClientKind};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
@@ -69,21 +75,51 @@ impl Home {
         self.now.fetch_add(millis, Ordering::SeqCst);
     }
 
+    /// The program Steady runs as `claude`. A test that wants one [installs](Self::install)
+    /// it, so no test ever runs the real one.
+    pub fn claude(&self) -> PathBuf {
+        self.root.join("claude")
+    }
+
+    /// Makes `script`, for `sh`, the program Steady runs as `claude`.
+    pub fn install(&self, script: &str) {
+        let path = self.claude();
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The sockets of the holders on this home.
+    pub fn holder_sockets(&self) -> Vec<PathBuf> {
+        files_in(&self.root.join("h"))
+    }
+
+    /// The spools of the holders on this home.
+    pub fn spools(&self) -> Vec<PathBuf> {
+        files_in(&self.root.join("state/holders"))
+    }
+
     /// How the tests' Steady runs: the tests' build and clock, and [`Say`].
     pub fn options(&self) -> Options {
         let now = Arc::clone(&self.now);
+        let claude = self.claude();
         Options {
             build: build(),
             clock: Arc::new(move || {
                 Timestamp::from_unix_millis(now.load(Ordering::SeqCst)).unwrap()
             }),
             requests: Arc::new(Say::default()),
+            steady_binary: env!("CARGO_BIN_EXE_steady").into(),
+            launch_request: Arc::new(move |cwd, session| {
+                profile::implicit_claude(cwd, session).with_binary(&claude)
+            }),
             ..Options::default()
         }
     }
 
     pub fn start(&self, options: Options) -> RunningSteady {
-        let lock = serve::acquire(&self.paths()).unwrap();
+        // A process that another test is starting holds on to every open file for a moment,
+        // a stopped Steady's lock among them.
+        let lock = wait_for("the lock", || serve::acquire(&self.paths()).ok());
         serve::start_in_process(&self.paths(), lock, options).unwrap()
     }
 
@@ -108,14 +144,61 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        // Holders outlive Steady, so nothing else ends them.
+        for socket in self.holder_sockets() {
+            let _ = end_holder(&socket);
+        }
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+/// Kills a holder's child and acknowledges its exit, and returns once that has ended the
+/// holder.
+fn end_holder(socket: &Path) -> Option<()> {
+    let mut holder = HolderClient::connect(socket).ok()?;
+    holder.signal(Signal::Kill).ok()?;
+    holder.read_from(0).ok()?;
+    // The holder closes the connection once its spool is gone.
+    while let Some(message) = holder.next_message_timeout(PATIENCE).ok()? {
+        match message {
+            HolderMessage::Record(record) if matches!(record.record, Record::Exit { .. }) => {
+                holder.acknowledge(record.seq).ok()?;
+            }
+            HolderMessage::CursorOutOfRange { acknowledged, .. } => {
+                holder.read_from(acknowledged).ok()?;
+            }
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+/// How long a test waits for something that should happen soon.
+pub const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Waits until `look` finds something. `what` names it when it never does.
+pub fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "{what} never came");
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
 pub fn next_event(client: &Client) -> ClientEvent {
     client
         .events()
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(PATIENCE)
         .expect("the client emits an event")
 }
 

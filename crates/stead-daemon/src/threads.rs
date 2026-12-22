@@ -13,12 +13,11 @@ use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{EntryBody, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
-use crate::database::outbox::{self, QueuedCommand};
 use crate::database::thread_log::{self, NewEntry};
-use crate::database::{WriteTx, threads};
+use crate::database::{WriteTx, harness_sessions, outbox, threads};
 use crate::{profile, random};
 
-/// The index of a Thread's Harness session, which is its only one for now.
+/// The index of a Thread's first Harness session, which is its only one for now.
 const ONLY_SESSION: u32 = 0;
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
@@ -65,12 +64,13 @@ pub fn create(
         profile: profile::IMPLICIT_CLAUDE.to_owned(),
     };
     threads::create(tx, &thread)?;
+    harness_sessions::create(tx, &thread.id, ONLY_SESSION)?;
     Ok(Outcome::Result(ResponseBody::ThreadCreated { thread }))
 }
 
 /// Answers a `thread_send` that passed [`check`]: it writes the message to the Thread log, for
 /// clients to see before the Harness has it, and queues the command that gives it to the
-/// Harness.
+/// Harness. When none runs for the Thread, the command starts one.
 pub fn send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -82,14 +82,10 @@ pub fn send(
     }
     let item_id = ItemId::new(fresh_id(now)?.to_string());
     let prompt = Command::prompt_text(fresh_command_id(now)?, text.as_str());
-    outbox::push(
-        tx,
-        thread_id,
-        &QueuedCommand {
-            command: prompt,
-            item_id: Some(item_id.clone()),
-        },
-    )?;
+    outbox::push(tx, thread_id, &prompt)?;
+    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+    mapping.user_message_accepted(prompt.id, item_id.clone());
+    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
     let item = Item {
         id: item_id.clone(),
         turn_id: None,
@@ -134,14 +130,11 @@ pub fn interrupt(
             ));
         }
     }
-    outbox::push(
-        tx,
-        thread_id,
-        &QueuedCommand {
-            command: Command::interrupt(fresh_command_id(now)?),
-            item_id: None,
-        },
-    )?;
+    let interrupt = Command::interrupt(fresh_command_id(now)?);
+    outbox::push(tx, thread_id, &interrupt)?;
+    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
+    mapping.user_interrupted();
+    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
     Ok(Outcome::Result(ResponseBody::ThreadInterruptRequested))
 }
 

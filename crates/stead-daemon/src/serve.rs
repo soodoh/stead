@@ -19,11 +19,13 @@ use tracing::level_filters::LevelFilter;
 
 use crate::build;
 use crate::connections::{Clock, OpenConnections, Sessions};
-use crate::database::{self, Database};
+use crate::database::{self, Changes, Database};
+use crate::harnesses::{self, Harnesses, LaunchRequest, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging;
 use crate::paths::{Paths, effective_uid};
+use crate::profile;
 use crate::session::{Requests, SteadyRequests};
 use crate::startup::{self, Recovery};
 
@@ -73,6 +75,10 @@ pub struct Options {
     pub requests: Arc<dyn Requests>,
     /// The migrations that make its database's schema.
     pub migrations: Vec<&'static str>,
+    /// The `steady` that runs as the holders' processes.
+    pub steady_binary: PathBuf,
+    /// The Harness profile every Thread runs under.
+    pub launch_request: LaunchRequest,
 }
 
 impl Default for Options {
@@ -82,6 +88,9 @@ impl Default for Options {
             clock: Arc::new(system_time),
             requests: Arc::new(SteadyRequests),
             migrations: database::MIGRATIONS.to_vec(),
+            // It fails only when the system can't say, and then PATH has to do.
+            steady_binary: std::env::current_exe().unwrap_or_else(|_| "steady".into()),
+            launch_request: Arc::new(profile::implicit_claude),
         }
     }
 }
@@ -163,7 +172,8 @@ pub fn start_in_process(
 }
 
 /// A Steady that [`start_in_process`] started. Dropping it stops that Steady: it closes every
-/// connection, then the database, then releases the single-instance lock.
+/// connection, leaves the Harnesses to their holders, then closes the database and releases
+/// the single-instance lock.
 pub struct RunningSteady {
     socket: PathBuf,
     stopping: Arc<AtomicBool>,
@@ -183,10 +193,15 @@ impl Drop for RunningSteady {
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it. Until the
-/// settings and holders land, only opening the database and accepting do anything.
+/// settings and the recovery of holders land, the phases for them do nothing.
 struct Steady {
-    // Fields drop in order, so the database closes before the lock is released.
+    // Fields drop in order, so the Harnesses stop before the database closes, and that before
+    // the lock is released.
+    harnesses: Option<Harnesses>,
     database: Option<Arc<Database>>,
+    notifier: Notifier,
+    /// Taken by the Harnesses when they start.
+    notifications: Option<Notifications>,
     connections: OpenConnections,
     paths: Paths,
     options: Options,
@@ -198,8 +213,12 @@ struct Steady {
 
 impl Steady {
     fn new(paths: Paths, lock: InstanceLock, options: Options) -> Self {
+        let (notifier, notifications) = harnesses::notifier();
         Self {
+            harnesses: None,
             database: None,
+            notifier,
+            notifications: Some(notifications),
             connections: OpenConnections::default(),
             paths,
             options,
@@ -213,15 +232,35 @@ impl Steady {
 impl Recovery for Steady {
     fn open_database(&mut self) -> io::Result<()> {
         let connections = self.connections.clone();
+        let notifier = self.notifier.clone();
         let database = Database::open(
             &self.paths.database(),
             &self.paths.progress_note(),
             &self.options.migrations,
             (self.options.clock)(),
-            move |thread_ids| connections.logs_changed(thread_ids),
+            move |Changes { logs, outboxes }| {
+                connections.logs_changed(logs);
+                for thread_id in outboxes {
+                    notifier.command_accepted(thread_id);
+                }
+            },
         )
         .map_err(io::Error::other)?;
         self.database = Some(Arc::new(database));
+        Ok(())
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        let database = self.database.as_ref().expect("the database is open");
+        let notifications = self.notifications.take().expect("the phase runs once");
+        let context = harnesses::Context {
+            database: Arc::clone(database),
+            clock: Arc::clone(&self.options.clock),
+            paths: self.paths.clone(),
+            steady_binary: self.options.steady_binary.clone(),
+            launch_request: Arc::clone(&self.options.launch_request),
+        };
+        self.harnesses = Some(Harnesses::start(context, &self.notifier, notifications)?);
         Ok(())
     }
 

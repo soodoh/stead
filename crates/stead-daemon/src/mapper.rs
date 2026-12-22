@@ -8,8 +8,10 @@
 //! The requests that send and interrupt change the state too, through
 //! [`MappingState::user_message_accepted`] and [`MappingState::user_interrupted`]. A copy held
 //! across transactions would overwrite what they saved.
+//!
+//! [`process_ended`] settles what the Harness leaves open when its process ends.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,6 +133,11 @@ impl MappingState {
         self.interrupt_requested |= self.turn_id.is_some() || self.is_turn_due();
     }
 
+    /// Whether a Turn is running, or is about to because the Harness has yet to take a message.
+    pub fn is_working(&self) -> bool {
+        self.turn_id.is_some() || !self.accepted.is_empty()
+    }
+
     /// Whether a message still has a Turn to come.
     fn is_turn_due(&self) -> bool {
         self.turn_due || !self.accepted.is_empty()
@@ -151,6 +158,34 @@ pub fn map_event(state: MappingState, event: &Event, new_id: impl FnMut() -> Uli
         state: mapper.state,
         entries: mapper.entries,
         session: mapper.session,
+    }
+}
+
+/// Maps the end of the Harness's process, after everything it reported. It finishes what is
+/// still open, with `outcome` for a running Turn.
+///
+/// `kept` are the commands the next process will be sent. An accepted message that isn't one
+/// of them gets no Turn from the Harness any more, so it gets one here that ends at once with
+/// the same outcome.
+pub fn process_ended(
+    state: MappingState,
+    outcome: log::TurnOutcome,
+    kept: &BTreeSet<CommandId>,
+    new_id: impl FnMut() -> Ulid,
+) -> Mapped {
+    let mut mapper = Mapper {
+        state,
+        // The Turn boundaries it writes are the Thread's own, with no scope or anchor.
+        event: &Event::new(EventKind::TurnStarted),
+        new_id,
+        entries: Vec::new(),
+        session: None,
+    };
+    mapper.end_process(outcome, kept);
+    Mapped {
+        state: mapper.state,
+        entries: mapper.entries,
+        session: None,
     }
 }
 
@@ -177,11 +212,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     capabilities: capabilities.clone(),
                 });
             }
-            EventKind::TurnStarted => {
-                self.state.turn_due = false;
-                self.state.turn_id = Some(TurnId::new(self.id()));
-                self.create(ItemKind::TurnStarted);
-            }
+            EventKind::TurnStarted => self.start_turn(),
             EventKind::TurnFinished { outcome } => {
                 let outcome = self.outcome(outcome);
                 // A request this Turn didn't use may still stop the one that is due.
@@ -190,8 +221,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 {
                     self.state.interrupt_requested = false;
                 }
-                self.create(ItemKind::TurnFinished { outcome });
-                self.state.turn_id = None;
+                self.finish_turn(outcome);
             }
             EventKind::UserMessage {
                 command_id,
@@ -298,6 +328,39 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 tracing::debug!(?kind, "the Harness event with no mapping");
             }
         }
+    }
+
+    fn start_turn(&mut self) {
+        self.state.turn_due = false;
+        self.state.turn_id = Some(TurnId::new(self.id()));
+        self.create(ItemKind::TurnStarted);
+    }
+
+    fn finish_turn(&mut self, outcome: log::TurnOutcome) {
+        self.create(ItemKind::TurnFinished { outcome });
+        self.state.turn_id = None;
+    }
+
+    fn end_process(&mut self, outcome: log::TurnOutcome, kept: &BTreeSet<CommandId>) {
+        let messages = std::mem::take(&mut self.state.messages).into_values();
+        let reasoning = std::mem::take(&mut self.state.reasoning).into_values();
+        for open in messages.chain(reasoning) {
+            self.complete(open.item_id, ItemStatus::Completed);
+        }
+        for open in std::mem::take(&mut self.state.tool_calls).into_values() {
+            self.complete(open.item_id, ItemStatus::Failed);
+        }
+        if self.state.turn_id.is_some() {
+            self.finish_turn(outcome);
+        }
+        let accepted = self.state.accepted.len();
+        self.state.accepted.retain(|id, _| kept.contains(id));
+        if self.state.accepted.len() < accepted {
+            self.start_turn();
+            self.finish_turn(outcome);
+        }
+        self.state.turn_due = !self.state.accepted.is_empty();
+        self.state.interrupt_requested &= self.state.turn_due;
     }
 
     /// The Thread log's form of how a Turn ended.

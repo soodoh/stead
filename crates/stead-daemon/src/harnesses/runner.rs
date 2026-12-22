@@ -1,0 +1,486 @@
+//! The runner of one Harness process: it reads the holder's spool from where the database
+//! has got to, and sends the holder what the outbox holds.
+//!
+//! It uses the adapter itself rather than `stead-harness`'s stream driver, which writes to
+//! the Harness as soon as the adapter wants to. Steady must commit first.
+//!
+//! For each batch it:
+//!
+//! 1. feeds the records and the newly accepted commands to the adapter;
+//! 2. commits what came of them, in one transaction;
+//! 3. acknowledges the records to the holder, which drops them;
+//! 4. publishes the Thread log entries to the subscribers;
+//! 5. sends the holder what the adapter wants written.
+//!
+//! When anything fails, it drops what it has in memory, connects again and goes on from the
+//! database. The holder sends again what wasn't committed, and ignores the commands it
+//! already has.
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use stead_harness::{Adapter, AdapterOutput, ClaudeAdapter, Command, CommandId, ExitRequest};
+use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
+use stead_holder::paths::HolderId;
+use stead_holder::protocol::{HolderMessage, Signal};
+use stead_holder::spool::{self, OutputStream, Record, Seq, SpooledRecord};
+use stead_protocol::Timestamp;
+use stead_protocol::thread_log::ThreadId;
+
+use super::ingest::{self, Batch, ProcessEnd};
+use super::{Context, launch};
+use crate::database::outbox::Input;
+use crate::database::{harness_sessions, holders, outbox};
+use crate::random;
+
+/// How long a batch waits for more records after its first, so that streamed text doesn't
+/// cost a commit per token.
+const BATCH_WINDOW: Duration = Duration::from_millis(5);
+/// How many bytes of output a batch takes before it is committed whatever comes next.
+const BATCH_BYTES: usize = 1024 * 1024;
+/// How many messages from the holder wait for the runner before the holder has to.
+const QUEUED_MESSAGES: usize = 64;
+/// How long the runner waits after a failure, doubled for each in a row up to the most.
+const FIRST_RETRY: Duration = Duration::from_millis(10);
+const LAST_RETRY: Duration = Duration::from_secs(5);
+
+/// Why the runner has to go back to the database.
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// What wakes a runner.
+enum Wake {
+    Message(HolderMessage),
+    /// The connection to the holder has ended. Nothing more comes from it.
+    Disconnected,
+    /// There is a command in the outbox, or Steady is stopping.
+    Nudge,
+}
+
+/// The supervisor's hold on a runner.
+pub struct Control {
+    wakes: SyncSender<Wake>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Control {
+    /// Has the runner look at the outbox. It never blocks: a runner with a full queue looks
+    /// again anyway once it gets to what is queued.
+    pub fn nudge(&self) {
+        let _ = self.wakes.try_send(Wake::Nudge);
+    }
+
+    /// Has the runner end soon, leaving its holder running.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.nudge();
+    }
+}
+
+/// How an attempt to run the process went.
+enum Attempt {
+    /// The process has ended, or there was none to run, or Steady is stopping.
+    Done,
+    /// The holder dropped the connection.
+    Disconnected,
+}
+
+/// Runs one Thread's Harness for as long as its process lives.
+pub struct Runner {
+    context: Arc<Context>,
+    thread_id: ThreadId,
+    wakes: SyncSender<Wake>,
+    inbox: Receiver<Wake>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Runner {
+    pub fn new(context: Arc<Context>, thread_id: ThreadId) -> (Self, Control) {
+        let (wakes, inbox) = mpsc::sync_channel(QUEUED_MESSAGES);
+        let stopping = Arc::<AtomicBool>::default();
+        let control = Control {
+            wakes: wakes.clone(),
+            stopping: Arc::clone(&stopping),
+        };
+        let runner = Self {
+            context,
+            thread_id,
+            wakes,
+            inbox,
+            stopping,
+        };
+        (runner, control)
+    }
+
+    /// Runs the Thread's process until it ends, launching it first if there is none.
+    pub fn run(&self) {
+        let thread_id = &self.thread_id;
+        let mut retry = FIRST_RETRY;
+        while !self.is_stopping() {
+            match self.attempt(&mut retry) {
+                Ok(Attempt::Done) => return,
+                Ok(Attempt::Disconnected) => {
+                    tracing::warn!(%thread_id, "lost the connection to a holder");
+                }
+                Err(error) => tracing::error!(%thread_id, %error, "a Harness's runner failed"),
+            }
+            self.pause(retry);
+            retry = (retry * 2).min(LAST_RETRY);
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Waits before the next attempt, which finds any command that arrives meanwhile.
+    fn pause(&self, wait: Duration) {
+        let until = Instant::now() + wait;
+        while !self.is_stopping()
+            && let Some(left) = until.checked_duration_since(Instant::now())
+        {
+            let _ = self.inbox.recv_timeout(left);
+        }
+    }
+
+    /// Connects to the Thread's process and serves it. `retry` starts over with every batch
+    /// that commits.
+    fn attempt(&self, retry: &mut Duration) -> Result<Attempt, Error> {
+        let database = &self.context.database;
+        let (running, waiting) = database.read(|connection| {
+            let session = harness_sessions::current(connection, &self.thread_id)?;
+            let running = match session.process {
+                Some(process) => {
+                    holders::get(connection, &process.holder_id)?.map(|holder| (holder, process))
+                }
+                None => None,
+            };
+            Ok((running, outbox::accepted(connection, &self.thread_id)?))
+        })?;
+        let process = match running {
+            Some((holder, process)) => match ClaudeAdapter::restore_state(&process.adapter_state) {
+                Ok(adapter) => Process {
+                    holder_id: holder.id,
+                    socket: holder.paths.socket,
+                    adapter,
+                    cursor: holder.cursor,
+                },
+                Err(error) => {
+                    if let Ok(client) = HolderClient::connect(&holder.paths.socket) {
+                        let _ = client.signal(Signal::Kill);
+                    }
+                    return self.give_up(holder.id, &error);
+                }
+            },
+            None if waiting.is_empty() => return Ok(Attempt::Done),
+            None => match launch::launch(&self.context, &self.thread_id)? {
+                Some(process) => process,
+                None => return Ok(Attempt::Done),
+            },
+        };
+        let client = match HolderClient::connect(&process.socket) {
+            Ok(client) => client,
+            Err(error) if is_gone(&error) => return self.give_up(process.holder_id, &error),
+            Err(error) => return Err(error.into()),
+        };
+        let (holder_id, version) = (process.holder_id.clone(), client.protocol_version());
+        database.write(move |tx| holders::answered(tx, &holder_id, version))?;
+
+        let (reader, writer) = client.split();
+        let wakes = self.wakes.clone();
+        thread::Builder::new()
+            .name("steady-holder".to_owned())
+            .spawn(move || forward(reader, &wakes))?;
+        let served = self.serve(process, &writer, retry);
+        if served.is_err() {
+            // What the reader still has to say must not reach the next attempt.
+            writer.shutdown();
+            while !matches!(self.inbox.recv(), Ok(Wake::Disconnected) | Err(_)) {}
+        }
+        if self.is_stopping() {
+            writer.shutdown();
+        }
+        served
+    }
+
+    /// Records that the process is lost to Steady, which can't talk to its holder any more.
+    fn give_up(
+        &self,
+        holder_id: HolderId,
+        reason: &dyn std::error::Error,
+    ) -> Result<Attempt, Error> {
+        tracing::error!(thread_id = %self.thread_id, %holder_id, %reason, "lost a holder");
+        ingest::end_process(
+            &self.context,
+            &self.thread_id,
+            holder_id,
+            ProcessEnd::HolderLost,
+        )?;
+        Ok(Attempt::Done)
+    }
+
+    /// Serves the process over one connection. A failed write is no concern here: the
+    /// connection is then over, which the reader reports.
+    fn serve(
+        &self,
+        mut process: Process,
+        writer: &HolderWriter,
+        retry: &mut Duration,
+    ) -> Result<Attempt, Error> {
+        let database = &self.context.database;
+        let _ = writer.read_from(process.cursor);
+        for input in database.read(|connection| outbox::unwritten(connection, &self.thread_id))? {
+            send(writer, &input);
+        }
+        let mut arrived = Arrivals::default();
+        loop {
+            if self.is_stopping() {
+                return Ok(Attempt::Done);
+            }
+            if arrived.out_of_range {
+                let _ = writer.signal(Signal::Kill);
+                let reason = io::Error::other("the spool doesn't go on from what was committed");
+                return self.give_up(process.holder_id, &reason);
+            }
+            let commands = if arrived.exited {
+                // They are for the next process.
+                Vec::new()
+            } else {
+                database.read(|connection| outbox::accepted(connection, &self.thread_id))?
+            };
+            if !arrived.records.is_empty() || !commands.is_empty() {
+                self.ingest(&mut process, arrived.records, commands, writer)?;
+                *retry = FIRST_RETRY;
+            }
+            if arrived.exited {
+                return Ok(Attempt::Done);
+            }
+            if arrived.disconnected {
+                return Ok(Attempt::Disconnected);
+            }
+            arrived = self.arrivals(process.cursor);
+        }
+    }
+
+    /// Feeds records and commands to the adapter, commits what came of them, and only then
+    /// tells the holder and the subscribers.
+    fn ingest(
+        &self,
+        process: &mut Process,
+        records: Vec<SpooledRecord>,
+        commands: Vec<Command>,
+        writer: &HolderWriter,
+    ) -> Result<(), Error> {
+        let database = &self.context.database;
+        let now = (self.context.clock)();
+        let read = !records.is_empty();
+        let batch = process.digest(records, commands, now)?;
+        let (thread_id, holder_id) = (self.thread_id.clone(), process.holder_id.clone());
+        let (batch, changes) = database.write_unpublished(move |tx| {
+            ingest::apply(tx, &thread_id, &holder_id, &batch, now)?;
+            Ok(batch)
+        })?;
+        if read {
+            let _ = writer.acknowledge(batch.cursor);
+        }
+        database.publish(&changes);
+        for input in &batch.inputs {
+            send(writer, input);
+        }
+        if let Some(ExitRequest { reason, force }) = batch.exit_request {
+            tracing::info!(thread_id = %self.thread_id, reason, force, "ending a Harness");
+            let signal = if force {
+                Signal::Kill
+            } else {
+                Signal::Terminate
+            };
+            let _ = writer.signal(signal);
+        }
+        Ok(())
+    }
+
+    /// Waits for something to arrive, and takes what else does within the batch's limits.
+    /// Records up to `cursor` are left out: they are committed already.
+    fn arrivals(&self, cursor: Seq) -> Arrivals {
+        let mut arrived = Arrivals::default();
+        let mut bytes = 0;
+        let mut next = self
+            .inbox
+            .recv()
+            .map_err(|_| RecvTimeoutError::Disconnected);
+        let until = Instant::now() + BATCH_WINDOW;
+        loop {
+            match next {
+                Ok(Wake::Message(HolderMessage::Record(record))) => {
+                    if let Record::Output { bytes: output, .. } = &record.record {
+                        bytes += output.len();
+                    }
+                    arrived.exited = matches!(record.record, Record::Exit { .. });
+                    if record.seq > cursor {
+                        arrived.records.push(record);
+                    }
+                }
+                Ok(Wake::Message(HolderMessage::CursorOutOfRange { .. })) => {
+                    arrived.out_of_range = true;
+                }
+                // The handshake's messages, which can't come again.
+                Ok(Wake::Message(_)) => {}
+                Ok(Wake::Disconnected) => arrived.disconnected = true,
+                Ok(Wake::Nudge) | Err(_) => return arrived,
+            }
+            let is_whole = arrived.exited || arrived.out_of_range || arrived.disconnected;
+            if is_whole || bytes >= BATCH_BYTES {
+                return arrived;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            next = self.inbox.recv_timeout(left);
+        }
+    }
+}
+
+/// What arrived from the holder.
+#[derive(Default)]
+struct Arrivals {
+    records: Vec<SpooledRecord>,
+    /// Whether the last record is the process's exit.
+    exited: bool,
+    /// Whether the holder can't read its spool from the cursor it was given.
+    out_of_range: bool,
+    /// Whether the connection has ended.
+    disconnected: bool,
+}
+
+/// Hands everything the holder sends to the runner, until the connection or the runner ends.
+fn forward(mut reader: HolderReader, wakes: &SyncSender<Wake>) {
+    loop {
+        match reader.next_message() {
+            Ok(Some(message)) => {
+                if wakes.send(Wake::Message(message)).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read from a holder");
+                break;
+            }
+        }
+    }
+    let _ = wakes.send(Wake::Disconnected);
+}
+
+fn send(writer: &HolderWriter, input: &Input) {
+    let command_id = spool::CommandId::new(input.command_id.as_str());
+    if let Err(error) = writer.write_input(command_id, &input.bytes) {
+        tracing::warn!(command_id = %input.command_id, %error, "cannot send to a holder");
+    }
+}
+
+/// Whether a failure to connect means that there is no holder Steady could ever talk to.
+fn is_gone(error: &ClientError) -> bool {
+    match error {
+        ClientError::Io(error) => matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        ),
+        // It speaks another protocol version, and always will.
+        ClientError::Rejected { .. } => true,
+        _ => false,
+    }
+}
+
+/// A Harness process, as of the last batch.
+pub struct Process {
+    pub holder_id: HolderId,
+    pub socket: PathBuf,
+    pub adapter: ClaudeAdapter,
+    pub cursor: Seq,
+}
+
+impl Process {
+    /// Feeds records and commands to the adapter, and returns what came of them.
+    pub fn digest(
+        &mut self,
+        records: Vec<SpooledRecord>,
+        commands: Vec<Command>,
+        now: Timestamp,
+    ) -> Result<Batch, Error> {
+        let mut written = Vec::new();
+        let mut exited = false;
+        for SpooledRecord { seq, record } in records {
+            self.cursor = seq;
+            match record {
+                Record::Output { stream, bytes } => self.feed(stream, &bytes),
+                Record::InputWritten { command_id } => {
+                    written.push(CommandId::new(command_id.as_str()));
+                }
+                Record::Exit { status } => {
+                    tracing::info!(holder_id = %self.holder_id, ?status, "a Harness exited");
+                    exited = true;
+                    self.adapter
+                        .finish_output(stead_harness::OutputStream::Stdout);
+                    self.adapter
+                        .finish_output(stead_harness::OutputStream::Stderr);
+                }
+                Record::Unknown { kind, .. } => {
+                    tracing::warn!(kind, "a spool record of an unknown kind");
+                }
+            }
+        }
+        let mut ignored: Vec<CommandId> =
+            commands.iter().map(|command| command.id.clone()).collect();
+        for command in commands {
+            self.adapter.handle_command(command);
+        }
+
+        let mut events = Vec::new();
+        let mut inputs = Vec::new();
+        let mut exit_request = None;
+        while let Some(output) = self.adapter.poll_output() {
+            match output {
+                AdapterOutput::Event { event } => events.push(event),
+                AdapterOutput::WriteBytes(write) => {
+                    let command_id = match write.command_id {
+                        Some(id) => {
+                            ignored.retain(|ignored| *ignored != id);
+                            id
+                        }
+                        None => CommandId::new(random::ulid(now)?.to_string()),
+                    };
+                    inputs.push(Input {
+                        command_id,
+                        bytes: write.bytes,
+                    });
+                }
+                AdapterOutput::RequestExit(request) => exit_request = Some(request),
+                output => tracing::warn!(?output, "left out what an adapter asked for"),
+            }
+        }
+        Ok(Batch {
+            cursor: self.cursor,
+            written,
+            ignored,
+            events,
+            inputs,
+            adapter_state: self.adapter.save_state()?,
+            exited,
+            exit_request,
+        })
+    }
+
+    fn feed(&mut self, stream: OutputStream, bytes: &[u8]) {
+        let stream = match stream {
+            OutputStream::Stdout => stead_harness::OutputStream::Stdout,
+            OutputStream::Stderr => {
+                let text = String::from_utf8_lossy(bytes);
+                tracing::debug!(holder_id = %self.holder_id, %text, "a Harness wrote to stderr");
+                stead_harness::OutputStream::Stderr
+            }
+        };
+        self.adapter.feed_output(stream, bytes);
+    }
+}
