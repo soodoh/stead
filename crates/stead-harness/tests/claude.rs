@@ -229,6 +229,22 @@ fn a_refused_initialize_is_logged_and_the_first_turn_reports_the_session() {
 }
 
 #[test]
+fn an_initialize_answer_of_another_shape_is_logged_and_the_first_turn_reports_the_session() {
+    let mut adapter = adapter();
+    let (_, request) = written(&mut adapter);
+    let mut answer = initialize_response(&request["request_id"]);
+    answer["response"]["response"]["models"] = json!("all");
+    feed(&mut adapter, &[answer.clone(), init()]);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            unrecognized("control_response", answer),
+            session_started(all_capabilities()),
+        ]
+    );
+}
+
+#[test]
 fn prompt_writes_a_user_message_whose_uuid_comes_from_the_command() {
     let mut adapter = ready();
     let image = json!({"type": "image", "source": {
@@ -301,7 +317,7 @@ fn replay(uuid: &str, content: Value) -> Value {
         "session_id": SESSION, "parent_tool_use_id": null, "isReplay": true})
 }
 
-/// A streaming event. Its uuid never reaches Claude's transcript, so it must not become an
+/// A streaming event. Its uuid never reaches the Harness session, so it must not become an
 /// anchor.
 fn stream(event: Value) -> Value {
     json!({"type": "stream_event", "event": event, "parent_tool_use_id": null,
@@ -539,7 +555,7 @@ fn prompted() -> ClaudeAdapter {
 }
 
 #[test]
-fn a_turn_streams_reasoning_text_and_tool_calls_with_transcript_anchors() {
+fn a_turn_streams_reasoning_text_and_tool_calls_with_anchors() {
     let mut adapter = prompted();
     feed(&mut adapter, &full_turn());
     assert_eq!(events(&mut adapter), full_turn_events());
@@ -839,6 +855,97 @@ fn tools_are_categorised_and_titled_from_their_input() {
     }
 }
 
+#[test]
+fn a_turn_that_ends_without_a_tools_result_fails_the_call() {
+    let mut adapter = ready();
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}});
+    feed(
+        &mut adapter,
+        &[
+            assistant("msg_1", "a-1", call),
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+                "terminal_reason": "aborted_tools"}),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter)[2..],
+        [
+            Event::new(EventKind::ToolCallFinished {
+                call_id: ToolCallId::new("toolu_1"),
+                status: ToolCallStatus::Failed,
+                result: None,
+            }),
+            turn_finished(TurnOutcome::Interrupted),
+        ]
+    );
+}
+
+#[test]
+fn text_blocks_that_arrive_whole_in_one_line_get_their_own_ids() {
+    let mut adapter = ready();
+    let mut line = assistant("msg_1", "a-1", json!({"type": "text", "text": "a"}));
+    line["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "text", "text": "b"}));
+    feed(&mut adapter, &[line]);
+    let started: Vec<MessageId> = events(&mut adapter)
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::AssistantMessageStarted { message_id } => Some(message_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, [MessageId::new("a-1"), MessageId::new("a-1:1")]);
+}
+
+#[test]
+fn replays_of_messages_nobody_sent_are_not_user_messages() {
+    let mut adapter = ready();
+    let note = json!([{"type": "text", "text": "<task-notification>"}]);
+    let mut synthetic = replay("u-1", note.clone());
+    synthetic["isSynthetic"] = json!(true);
+    let mut notification = replay("u-2", note);
+    notification["origin"] = json!({"kind": "task-notification"});
+    let mut typed = replay("u-3", json!("hi"));
+    typed["origin"] = json!({"kind": "human"});
+    feed(&mut adapter, &[synthetic, notification, typed]);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::TurnStarted),
+            user_message(None, "u-3", "hi"),
+        ]
+    );
+}
+
+#[test]
+fn text_cut_inside_a_surrogate_pair_does_not_lose_its_line() {
+    // JavaScript writes half of a cut emoji as a lone `\\ud83d`, which isn't valid JSON text.
+    let mut adapter = ready();
+    let line = |result: &str| {
+        format!(
+            r#"{{"type":"result","subtype":"success","is_error":true,"result":"{result}"}}{}"#,
+            '\n'
+        )
+    };
+    let cases = [
+        (r"cut \ud83d", "cut \u{fffd}"),
+        (r"\ude00 \ud83d\ude00 \ud83dx", "\u{fffd} 😀 \u{fffd}x"),
+        (r"\ud83d\ud83d\ude00", "\u{fffd}😀"),
+        (r"\\ud83d \ud83d\n", "\\ud83d \u{fffd}\n"),
+    ];
+    for (escaped, error) in cases {
+        adapter.feed_output(OutputStream::Stdout, line(escaped).as_bytes());
+        let error = error.to_owned();
+        assert_eq!(
+            events(&mut adapter).pop(),
+            Some(turn_finished(TurnOutcome::Failed { error })),
+            "{escaped}"
+        );
+    }
+}
+
 // --- Unknown messages and the end of output -------------------------------------------------
 
 #[test]
@@ -875,6 +982,23 @@ fn unknown_messages_are_reported_and_the_session_goes_on() {
     let after = events(&mut adapter);
     assert_eq!(after[1], unrecognized("assistant/hologram", hologram));
     assert!(matches!(after[2].kind, EventKind::ToolCallStarted { .. }));
+
+    // Nor does one that Claude adds to the conversation itself.
+    let mut line = tool_result("u-1", "toolu_1", json!("ok"), false);
+    line["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"type": "hologram"}));
+    feed(&mut adapter, &[line]);
+    let after = events(&mut adapter);
+    assert_eq!(
+        after[0],
+        unrecognized("user/hologram", json!({"type": "hologram"}))
+    );
+    assert!(matches!(
+        after.last().unwrap().kind,
+        EventKind::ToolCallFinished { .. }
+    ));
 
     adapter.feed_output(OutputStream::Stdout, b"warning: not JSON\n\n \r\n");
     assert_eq!(
@@ -1009,7 +1133,7 @@ fn two_turns(interrupt_id: &Value) -> Vec<Vec<u8>> {
     );
     lines.push(init());
     lines.push(replay(PROMPT_2, json!([{"type": "text", "text": "Next"}])));
-    lines.push(json!({"type": "hologram", "size": 0.1}));
+    lines.push(json!({"type": "hologram", "size": 5.094074428837206e-10}));
     lines.push(success());
     lines
         .iter()

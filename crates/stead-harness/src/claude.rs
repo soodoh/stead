@@ -6,7 +6,7 @@
 //!
 //! # Anchors
 //!
-//! A `claude_uuid` anchor names a line of Claude's transcript. A streamed block starts before
+//! A `claude_uuid` anchor names a line of the Harness session. A streamed block starts before
 //! its line exists, and streaming events carry throwaway uuids, so for streamed text and
 //! reasoning only the `*_finished` event has an anchor. Tool calls are reported once their
 //! input is complete, with their anchor from the start.
@@ -61,6 +61,15 @@ pub struct ClaudeAdapter {
 enum ControlRequest {
     Initialize,
     Interrupt,
+}
+
+impl ControlRequest {
+    fn subtype(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize",
+            Self::Interrupt => "interrupt",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,11 +168,7 @@ impl ClaudeAdapter {
     fn control_request(&mut self, request: ControlRequest) -> Vec<u8> {
         self.requests_sent += 1;
         let request_id = format!("stead-{}", self.requests_sent);
-        let subtype = match request {
-            ControlRequest::Initialize => "initialize",
-            ControlRequest::Interrupt => "interrupt",
-        };
-        let bytes = wire::line(&wire::control_request(&request_id, subtype));
+        let bytes = wire::line(&wire::control_request(&request_id, request.subtype()));
         self.pending_requests.insert(request_id, request);
         bytes
     }
@@ -180,12 +185,18 @@ impl ClaudeAdapter {
         self.emit(None, None, EventKind::Unrecognized { wire_type, raw });
     }
 
+    /// Reports a content block of a `message_type` message.
+    fn emit_unrecognized_block(&mut self, message_type: &str, raw: Value) {
+        let block_type = wire::wire_type(&raw).unwrap_or_default();
+        self.emit_unrecognized(Some(format!("{message_type}/{block_type}")), raw);
+    }
+
     fn handle_line(&mut self, line: &[u8]) {
         let line = line.trim_ascii();
         if line.is_empty() {
             return;
         }
-        let Ok(raw) = serde_json::from_slice::<Value>(line) else {
+        let Some(raw) = wire::parse(line) else {
             let text = String::from_utf8_lossy(line).into_owned();
             return self.emit_unrecognized(None, Value::String(text));
         };
@@ -236,33 +247,35 @@ impl ClaudeAdapter {
             wire::ControlResponse::Error { request_id } => (request_id, None),
         };
         match (self.pending_requests.remove(&request_id), answer) {
+            (Some(ControlRequest::Interrupt), Some(_)) => return,
             (Some(ControlRequest::Initialize), Some(answer)) => {
-                let answer = wire::InitializeResponse::deserialize(answer).unwrap_or_default();
-                self.start_session(answer.claude_code_version, &answer.models);
+                if let Ok(answer) = wire::InitializeResponse::deserialize(answer) {
+                    return self.start_session(answer.claude_code_version, &answer.models);
+                }
             }
-            (Some(ControlRequest::Interrupt), Some(_)) => {}
             // An answer nobody waits for, or a refusal.
-            (None, _) | (_, None) => self.emit_unrecognized(wire::wire_type(&raw), raw),
+            (None, _) | (_, None) => {}
         }
+        self.emit_unrecognized(wire::wire_type(&raw), raw);
     }
 
     /// Reports the session once: from the answer to `initialize`, or from the first Turn's
-    /// `init` if Claude refused to answer.
+    /// `init` if there was no usable answer.
     fn start_session(&mut self, harness_version: Option<String>, models: &[wire::Model]) {
         if self.session_started {
             return;
         }
         self.session_started = true;
         // Thinking is the only capability in the static set that Claude reports on.
-        let mut live = self.static_capabilities();
+        let mut capabilities = self.static_capabilities();
         let denies_thinking = |model: &wire::Model| model.supports_thinking == Some(false);
         if !models.is_empty() && models.iter().all(denies_thinking) {
-            live.remove(Capability::Reasoning);
+            capabilities.remove(Capability::Reasoning);
         }
         let started = EventKind::SessionStarted {
             session_id: self.session_id.clone(),
             harness_version,
-            capabilities: self.static_capabilities().narrow(&live),
+            capabilities,
         };
         self.emit(None, None, started);
     }
@@ -280,16 +293,21 @@ impl ClaudeAdapter {
     fn finish_turn(&mut self, result: wire::TurnResult) {
         self.ensure_turn(None);
         self.close_stream(None);
+        // A Subagent in the background can still be waiting for its own calls.
+        self.fail_open_calls(|call| call.scope.is_none());
         self.turn_active = false;
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
     }
 
     fn handle_user(&mut self, user: wire::User) {
+        let is_echo = user.is_echo();
         let scope = user.parent_tool_use_id.map(SubagentScope::new);
+        let scope = scope.as_ref();
         let anchor = user.uuid.as_ref().map(Anchor::claude_uuid);
-        if user.is_replay {
-            self.ensure_turn(scope.as_ref());
+        let anchor = anchor.as_ref();
+        if is_echo {
+            self.ensure_turn(scope);
             let command_id = user
                 .uuid
                 .and_then(|uuid| self.pending_prompts.remove(&uuid));
@@ -297,27 +315,28 @@ impl ClaudeAdapter {
                 command_id,
                 content: wire::echoed_content(user.message.content),
             };
-            return self.emit(scope.as_ref(), anchor.as_ref(), echo);
+            return self.emit(scope, anchor, echo);
         }
-        // Claude also adds text here, such as a Subagent's prompt or a note that the user
-        // interrupted. The user sent none of it.
         let Value::Array(blocks) = user.message.content else {
             return;
         };
-        for block in blocks {
-            if let Ok(wire::UserBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-            }) = wire::UserBlock::deserialize(block)
-            {
-                let status = if is_error {
-                    ToolCallStatus::Failed
-                } else {
-                    ToolCallStatus::Completed
-                };
-                let call_id = ToolCallId::new(tool_use_id);
-                self.finish_call(call_id, status, content, scope.as_ref(), anchor.as_ref());
+        for raw in blocks {
+            match wire::UserBlock::deserialize(&raw) {
+                Ok(wire::UserBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                }) => {
+                    let status = if is_error {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    };
+                    let call_id = ToolCallId::new(tool_use_id);
+                    self.finish_call(call_id, status, content, scope, anchor);
+                }
+                Ok(wire::UserBlock::Document | wire::UserBlock::Image | wire::UserBlock::Text) => {}
+                Err(_) => self.emit_unrecognized_block("user", raw),
             }
         }
     }
@@ -345,6 +364,15 @@ impl ClaudeAdapter {
         self.emit(scope, anchor, finished);
     }
 
+    /// Fails the open calls that `ended` selects, which will never get a result.
+    fn fail_open_calls(&mut self, ended: impl Fn(&OpenCall) -> bool) {
+        let calls = self.open_calls.clone();
+        for call in calls.into_iter().filter(ended) {
+            let scope = call.scope.as_ref();
+            self.finish_call(call.call_id, ToolCallStatus::Failed, None, scope, None);
+        }
+    }
+
     fn handle_stream_event(&mut self, event: wire::StreamEvent, scope: Option<SubagentScope>) {
         match event {
             wire::StreamEvent::MessageStart { message } => {
@@ -365,7 +393,7 @@ impl ClaudeAdapter {
                 let (kind, text) = match delta {
                     wire::Delta::Text { text } => (BlockKind::Text, text),
                     wire::Delta::Thinking { thinking } => (BlockKind::Thinking, thinking),
-                    wire::Delta::Other => return,
+                    wire::Delta::Ignored => return,
                 };
                 self.append_to_block(scope.as_ref(), kind, text);
             }
@@ -393,7 +421,7 @@ impl ClaudeAdapter {
             // Other blocks are reported from their `assistant` message.
             _ => return,
         };
-        // Each block is a transcript line of its own, so each is reported on its own. The
+        // Each block is a line of its own in the Harness session, so each is reported on its own. The
         // first text block keeps the message's id.
         let id = if kind == BlockKind::Text && !stream.has_text {
             stream.has_text = true;
@@ -449,7 +477,7 @@ impl ClaudeAdapter {
         let anchor = assistant.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
         self.ensure_turn(scope);
-        for raw in assistant.message.content {
+        for (index, raw) in assistant.message.content.into_iter().enumerate() {
             let (kind, text) = match wire::AssistantBlock::deserialize(&raw) {
                 Ok(wire::AssistantBlock::Text { text }) => (BlockKind::Text, text),
                 Ok(wire::AssistantBlock::Thinking { thinking }) => (BlockKind::Thinking, thinking),
@@ -459,8 +487,7 @@ impl ClaudeAdapter {
                 }
                 Ok(wire::AssistantBlock::RedactedThinking) => continue,
                 Err(_) => {
-                    let block_type = wire::wire_type(&raw).unwrap_or_default();
-                    self.emit_unrecognized(Some(format!("assistant/{block_type}")), raw);
+                    self.emit_unrecognized_block("assistant", raw);
                     continue;
                 }
             };
@@ -472,10 +499,14 @@ impl ClaudeAdapter {
                 self.close_block(scope, anchor);
             } else if !text.is_empty() {
                 // Lines that aren't streamed can share a message id, so each uses its own.
-                let id = assistant.uuid.as_ref().unwrap_or(&assistant.message.id);
-                self.emit(scope, anchor, kind.started(id));
-                self.emit(scope, anchor, kind.delta(id, text));
-                self.emit(scope, anchor, kind.finished(id));
+                let line_id = assistant.uuid.as_ref().unwrap_or(&assistant.message.id);
+                let id = match index {
+                    0 => line_id.clone(),
+                    _ => format!("{line_id}:{index}"),
+                };
+                self.emit(scope, anchor, kind.started(&id));
+                self.emit(scope, anchor, kind.delta(&id, text));
+                self.emit(scope, anchor, kind.finished(&id));
             }
         }
     }
@@ -586,14 +617,7 @@ impl Adapter for ClaudeAdapter {
             let scope = stream.scope.clone();
             self.close_stream(scope.as_ref());
         }
-        for call in std::mem::take(&mut self.open_calls) {
-            let finished = EventKind::ToolCallFinished {
-                call_id: call.call_id,
-                status: ToolCallStatus::Failed,
-                result: None,
-            };
-            self.emit(call.scope.as_ref(), None, finished);
-        }
+        self.fail_open_calls(|_| true);
         if std::mem::take(&mut self.turn_active) {
             let outcome = TurnOutcome::Failed {
                 error: "Claude's output ended before the Turn finished".to_owned(),

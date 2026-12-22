@@ -86,7 +86,29 @@ pub(super) struct User {
     pub(super) uuid: Option<String>,
     /// Set on the echo of a message sent over stdin (`--replay-user-messages`).
     #[serde(default, rename = "isReplay")]
-    pub(super) is_replay: bool,
+    is_replay: bool,
+    /// Set on messages Claude Code composed itself.
+    #[serde(default, rename = "isSynthetic")]
+    is_synthetic: bool,
+    /// Who wrote the message, when Claude says so.
+    origin: Option<Origin>,
+}
+
+impl User {
+    /// Whether this is the echo of a message the user sent, rather than something Claude
+    /// added to the conversation, such as a notification about a background task.
+    pub(super) fn is_echo(&self) -> bool {
+        let from_user = self
+            .origin
+            .as_ref()
+            .is_none_or(|origin| origin.kind == "human");
+        self.is_replay && !self.is_synthetic && from_user
+    }
+}
+
+#[derive(Deserialize)]
+struct Origin {
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -128,7 +150,7 @@ pub(super) enum AssistantBlock {
     },
 }
 
-/// The only block the adapter reads from messages Claude adds to its own conversation.
+/// A block of a message Claude adds to the conversation itself.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum UserBlock {
@@ -138,6 +160,10 @@ pub(super) enum UserBlock {
         #[serde(default)]
         is_error: bool,
     },
+    // Known, and nothing the user sent: a Subagent's prompt, or a note about an interrupt.
+    Document,
+    Image,
+    Text,
 }
 
 /// A Messages API streaming event.
@@ -185,7 +211,7 @@ pub(super) enum Delta {
         alias = "citations_delta",
         alias = "signature_delta"
     )]
-    Other,
+    Ignored,
 }
 
 /// The message that ends every Turn.
@@ -225,6 +251,43 @@ pub(super) struct InitializeResponse {
 pub(super) struct Model {
     #[serde(rename = "supportsAdaptiveThinking")]
     pub(super) supports_thinking: Option<bool>,
+}
+
+/// Parses one line, or returns `None` if it isn't JSON.
+pub(super) fn parse(line: &[u8]) -> Option<Value> {
+    serde_json::from_slice(line)
+        .or_else(|_| serde_json::from_slice(&replace_lone_surrogates(line)))
+        .ok()
+}
+
+/// Replaces escaped UTF-16 surrogates that have no partner with U+FFFD.
+///
+/// JavaScript writes one when text was cut in the middle of a pair, as when a long tool
+/// output is truncated inside an emoji, and `serde_json` refuses the whole line for it.
+fn replace_lone_surrogates(line: &[u8]) -> Vec<u8> {
+    let escaped_unit = |at: usize| {
+        let digits = line.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut fixed = Vec::with_capacity(line.len());
+    let mut at = 0;
+    while at < line.len() {
+        let length = match escaped_unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(escaped_unit(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+            Some(0xD800..=0xDFFF) => {
+                fixed.extend_from_slice(b"\\ufffd");
+                at += 6;
+                continue;
+            }
+            // Any other escape, taken whole so that an escaped backslash can't look like the start of one.
+            _ if line[at] == b'\\' => 2,
+            _ => 1,
+        };
+        let end = line.len().min(at + length);
+        fixed.extend_from_slice(&line[at..end]);
+        at = end;
+    }
+    fixed
 }
 
 /// Names a message for the log by its `type` and, where it has one, its subtype.
