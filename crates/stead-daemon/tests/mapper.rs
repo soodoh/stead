@@ -2,16 +2,21 @@
 //! life as a list of steps: what goes into the mapper, and what that step must produce. A
 //! step that produces nothing leaves `entries` and `session` out. Change a file only when the
 //! mapping changes on purpose.
+//!
+//! The events ClaudeAdapter is pinned to emit, beside its recordings in `stead-harness`, run
+//! through the mapper too, and are checked for properties rather than against golden output.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stead_daemon::mapper::{MappingState, map_event, process_ended};
-use stead_harness::{CommandId, Event};
-use stead_protocol::Ulid;
-use stead_protocol::thread_log::{ItemId, TurnOutcome};
+use stead_harness::{CommandId, Event, EventKind, MessageId, ReasoningId, ToolCallId};
+use stead_protocol::thread_log::{
+    Entry, EntryBody, HarnessAnchor, ItemId, ItemKind, ItemStatus, Items, Patch, TurnOutcome, fold,
+};
+use stead_protocol::{Timestamp, Ulid};
 
 #[derive(Deserialize)]
 struct Step {
@@ -138,4 +143,159 @@ fn unrecognized_events_are_counted_and_stay_out_of_the_log() {
 fn a_process_that_ends_leaves_nothing_open_but_what_the_next_one_will_be_sent() {
     let state = golden("process_ended");
     assert!(!state.is_working());
+}
+
+/// The assistant message, reasoning block or tool call an event is about, by the Harness's
+/// id for it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum HarnessItem {
+    AssistantMessage(MessageId),
+    Reasoning(ReasoningId),
+    ToolCall(ToolCallId),
+}
+
+impl HarnessItem {
+    fn of(event: &Event) -> Option<Self> {
+        match &event.kind {
+            EventKind::AssistantMessageStarted { message_id }
+            | EventKind::AssistantTextDelta { message_id, .. }
+            | EventKind::AssistantMessageFinished { message_id } => {
+                Some(Self::AssistantMessage(message_id.clone()))
+            }
+            EventKind::ReasoningStarted { reasoning_id }
+            | EventKind::ReasoningDelta { reasoning_id, .. }
+            | EventKind::ReasoningFinished { reasoning_id } => {
+                Some(Self::Reasoning(reasoning_id.clone()))
+            }
+            EventKind::ToolCallStarted { call_id, .. }
+            | EventKind::ToolOutputDelta { call_id, .. }
+            | EventKind::ToolCallFinished { call_id, .. } => Some(Self::ToolCall(call_id.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Every `<version>/<scenario>.events.jsonl` beside the Claude recordings.
+fn pinned_claude_events() -> Vec<PathBuf> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stead-harness/fixtures/claude");
+    let list = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let mut files: Vec<PathBuf> = list(&fixtures)
+        .iter()
+        .flat_map(|version| list(version))
+        .filter(|path| path.to_string_lossy().ends_with(".events.jsonl"))
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "no pinned events in {}",
+        fixtures.display()
+    );
+    files
+}
+
+/// Maps one file of pinned events and folds what comes out, checking that every item gets
+/// the first anchor its events carried, that a finished Turn leaves none open and that no
+/// event goes unrecognized.
+fn check_pinned_events(path: &Path) {
+    let file = path.display();
+    let text = std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{file}: {err}"));
+
+    let mut ids = 0u128;
+    let mut new_id = || {
+        ids += 1;
+        Ulid::from_u128(ids)
+    };
+    let mut state = MappingState::new(0);
+    let mut items = Items::new();
+    let mut seq = 0;
+    let mut started = BTreeMap::new();
+    let mut anchors = BTreeMap::new();
+    // A folded message or reasoning block has no status, so what is open comes from the
+    // entries.
+    let mut open = BTreeSet::new();
+    for (number, line) in text.lines().enumerate() {
+        let context = format!("{file} line {}", number + 1);
+        let event: Event =
+            serde_json::from_str(line).unwrap_or_else(|err| panic!("{context}: {err}"));
+        let mapped = map_event(state, &event, &mut new_id);
+        state = mapped.state;
+
+        let mut created = None;
+        for entry in mapped.entries {
+            match &entry.body {
+                EntryBody::Create { item } => match item.kind {
+                    ItemKind::AssistantMessage { .. }
+                    | ItemKind::Reasoning { .. }
+                    | ItemKind::ToolCall { .. } => {
+                        open.insert(item.id.clone());
+                        created = Some(item.id.clone());
+                    }
+                    ItemKind::TurnFinished { .. } => {
+                        assert!(open.is_empty(), "{context}: still open: {open:?}");
+                    }
+                    _ => {}
+                },
+                EntryBody::Patch {
+                    item_id,
+                    patch:
+                        Patch::SetStatus {
+                            status: ItemStatus::Completed | ItemStatus::Failed,
+                        },
+                } => {
+                    open.remove(item_id);
+                }
+                EntryBody::Patch { .. } => {}
+            }
+            seq += 1;
+            let entry = Entry {
+                seq,
+                timestamp: Timestamp::from_unix_millis(0).unwrap(),
+                turn_id: entry.turn_id,
+                body: entry.body,
+            };
+            items = fold(items, &entry);
+        }
+
+        let Some(harness_item) = HarnessItem::of(&event) else {
+            continue;
+        };
+        if let Some(item_id) = created {
+            started.insert(harness_item.clone(), item_id);
+        }
+        let item_id: &ItemId = started
+            .get(&harness_item)
+            .unwrap_or_else(|| panic!("{context}: no item for {harness_item:?}"));
+        if let Some(anchor) = event.anchor {
+            anchors
+                .entry(item_id.clone())
+                .or_insert_with(|| (harness_item, HarnessAnchor::new(anchor.value)));
+        }
+    }
+
+    for (item_id, (harness_item, anchor)) in anchors {
+        let item = items.get(&item_id).unwrap();
+        assert_eq!(
+            item.anchor,
+            Some(anchor),
+            "{file}: anchor of {harness_item:?}"
+        );
+    }
+    // A recording may stop in the middle of a Turn, but not leave an item open outside one.
+    assert!(
+        open.is_empty() || state.is_working(),
+        "{file}: still open: {open:?}"
+    );
+    assert_eq!(state.unrecognized_count(), 0, "{file}: unrecognized events");
+}
+
+#[test]
+fn the_pinned_claude_events_fold_to_anchored_and_finished_items() {
+    for path in pinned_claude_events() {
+        check_pinned_events(&path);
+    }
 }
