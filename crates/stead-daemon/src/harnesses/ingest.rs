@@ -48,6 +48,9 @@ pub enum ProcessEnd {
     HolderLost,
     /// It couldn't be started.
     NeverStarted,
+    /// Steady stopped while it was being started, and its holder never came up. It was sent
+    /// nothing, so its Thread's messages go to the next process as if it had never been.
+    NeverCameUp,
 }
 
 /// Commits a batch from the process that `holder_id` holds.
@@ -110,15 +113,13 @@ fn settle(
     end: ProcessEnd,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
+    let lost = TurnOutcome::Interrupted {
+        reason: InterruptReason::HolderLost,
+    };
     let (holder_state, keep, outcome) = match end {
         ProcessEnd::Exited => (HolderState::Exited, Keep::Unwritten, TurnOutcome::Failed),
-        ProcessEnd::HolderLost => (
-            HolderState::Lost,
-            Keep::Unsent,
-            TurnOutcome::Interrupted {
-                reason: InterruptReason::HolderLost,
-            },
-        ),
+        ProcessEnd::HolderLost => (HolderState::Lost, Keep::Unsent, lost),
+        ProcessEnd::NeverCameUp => (HolderState::Lost, Keep::Everything, lost),
         ProcessEnd::NeverStarted => (HolderState::Lost, Keep::Nothing, TurnOutcome::Failed),
     };
     holders::ended(tx, holder_id, holder_state)?;

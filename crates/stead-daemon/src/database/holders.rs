@@ -94,12 +94,24 @@ pub fn get(connection: &Connection, id: &HolderId) -> rusqlite::Result<Option<Ho
 
 /// The holders whose processes have exited.
 pub fn exited(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
+    in_state(connection, HolderState::Exited)
+}
+
+/// The holders that may still be there: those that were being started, and those that had
+/// started.
+pub fn open(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
+    let mut open = in_state(connection, HolderState::Spawning)?;
+    open.extend(in_state(connection, HolderState::Running)?);
+    Ok(open)
+}
+
+fn in_state(connection: &Connection, state: HolderState) -> rusqlite::Result<Vec<Holder>> {
     connection
         .prepare_cached(
             "SELECT id, kind, owner_id, socket, spool, pid, protocol_version, state, cursor
              FROM holders WHERE state = ?1",
         )?
-        .query_map([json::encode(&HolderState::Exited)?], decode)?
+        .query_map([json::encode(&state)?], decode)?
         .collect()
 }
 

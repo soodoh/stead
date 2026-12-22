@@ -34,6 +34,8 @@ pub struct Input {
 /// Which commands outlive the process they were meant for, for the next one to take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
+    /// Every one, without counting the process among those they were meant for: it never was.
+    Everything,
     /// Every one the holder has no record of writing: the process exited without it.
     Unwritten,
     /// Only those the holder was never sent. It may have written the others and been lost
@@ -134,18 +136,20 @@ pub fn settle(
     thread_id: &ThreadId,
     keep: Keep,
 ) -> rusqlite::Result<BTreeSet<CommandId>> {
-    let goes = match keep {
-        Keep::Unwritten => "FALSE",
-        Keep::Unsent => "bytes IS NOT NULL",
-        Keep::Nothing => "TRUE",
+    let (goes, retried) = match keep {
+        Keep::Everything => ("FALSE", "retried"),
+        Keep::Unwritten => ("retried", "1"),
+        Keep::Unsent => ("retried OR bytes IS NOT NULL", "1"),
+        Keep::Nothing => ("TRUE", "1"),
     };
     tx.prepare_cached(&format!(
-        "DELETE FROM outbox WHERE thread_id = ?1 AND (body IS NULL OR retried OR {goes})"
+        "DELETE FROM outbox WHERE thread_id = ?1 AND (body IS NULL OR {goes})"
     ))?
     .execute([thread_id.as_str()])?;
-    tx.prepare_cached(
-        "UPDATE outbox SET bytes = NULL, send_order = NULL, retried = 1 WHERE thread_id = ?1",
-    )?
+    tx.prepare_cached(&format!(
+        "UPDATE outbox SET bytes = NULL, send_order = NULL, retried = {retried}
+         WHERE thread_id = ?1"
+    ))?
     .execute([thread_id.as_str()])?;
     let mut kept = BTreeSet::new();
     for command in accepted(tx, thread_id)? {

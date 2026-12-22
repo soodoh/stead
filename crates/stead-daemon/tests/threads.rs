@@ -406,13 +406,24 @@ fn only_a_working_thread_can_be_interrupted() {
     assert_eq!(received(&home, 1), ["Hello"]);
 }
 
+/// A home's database, as a Steady that knew only the first `migrations` left it.
+fn open_before(home: &Home, migrations: usize) -> Database {
+    let paths = home.paths();
+    paths.prepare().unwrap();
+    Database::open(
+        &paths.database(),
+        &paths.progress_note(),
+        &MIGRATIONS[..migrations],
+        Timestamp::from_unix_millis(0).unwrap(),
+        |_| (),
+    )
+    .unwrap()
+}
+
 #[test]
 fn a_database_from_before_threads_gains_them() {
     let home = Home::new();
-    drop(home.start(Options {
-        migrations: MIGRATIONS[..1].to_vec(),
-        ..options(&home)
-    }));
+    drop(open_before(&home, 1));
     let _steady = home.start(options(&home));
     let (client, _) = home.connect();
     let thread = create(&client, None);
@@ -423,7 +434,6 @@ fn a_database_from_before_threads_gains_them() {
 #[test]
 fn a_message_from_before_steady_ran_harnesses_is_sent_once_it_does() {
     let home = Home::new();
-    let paths = home.paths();
     let item_id = ItemId::new("01HF7YAT00OLDMESSAGE000000");
     let thread_id = ThreadId::new("01HF7YAT00OLDTHREAD0000000");
     let old = Command::prompt_text(CommandId::new("01HF7YAT00OLDCOMMAND000000"), "Old");
@@ -435,18 +445,7 @@ fn a_message_from_before_steady_ran_harnesses_is_sent_once_it_does() {
         old.id,
         serde_json::to_string(&old.body).unwrap(),
     );
-    paths.prepare().unwrap();
-    let now = Timestamp::from_unix_millis(0).unwrap();
-    let before = &MIGRATIONS[..2];
-    let database = Database::open(
-        &paths.database(),
-        &paths.progress_note(),
-        before,
-        now,
-        |_| (),
-    );
-    database
-        .unwrap()
+    open_before(&home, 2)
         .write(move |tx| tx.execute_batch(&statement))
         .unwrap();
 

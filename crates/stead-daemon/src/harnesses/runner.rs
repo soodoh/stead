@@ -16,11 +16,12 @@
 //! database. The holder sends again what wasn't committed, and ignores the commands it
 //! already has.
 
+use std::convert::Infallible;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::ingest::{self, Batch, ProcessEnd};
 use super::{Context, launch};
+use crate::database::holders::HolderState;
 use crate::database::outbox::Input;
 use crate::database::{harness_sessions, holders, outbox};
 use crate::random;
@@ -45,11 +47,18 @@ const BATCH_WINDOW: Duration = Duration::from_millis(5);
 const BATCH_BYTES: usize = 1024 * 1024;
 /// How many messages from the holder wait for the runner before the holder has to.
 const QUEUED_MESSAGES: usize = 64;
-/// How long a holder that is being stopped may take over each message.
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a holder may take over each message where the runner reads them itself.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long after connecting first fails a holder that was being started may still come up. The
+/// `steady hold` that starts it outlives the Steady that ran it.
+const SPAWN_GRACE: Duration = Duration::from_secs(1);
 /// How long the runner waits after a failure, doubled for each in a row up to the most.
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const LAST_RETRY: Duration = Duration::from_secs(5);
+
+/// Held by each runner that recovers a holder when Steady starts, until it has caught up with
+/// what the holder had spooled, or has recorded that the holder is lost.
+pub type Recovering = Sender<Infallible>;
 
 /// Why the runner has to go back to the database.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -91,6 +100,14 @@ enum Attempt {
     Disconnected,
 }
 
+/// What a runner carries from one attempt to the next.
+struct Progress {
+    /// How long to wait if this attempt fails. It starts over with every batch that commits.
+    retry: Duration,
+    /// Dropped once there is nothing left to recover.
+    recovering: Option<Recovering>,
+}
+
 /// Runs one Thread's Harness for as long as its process lives.
 pub struct Runner {
     context: Arc<Context>,
@@ -119,19 +136,22 @@ impl Runner {
     }
 
     /// Runs the Thread's process until it ends, launching it first if there is none.
-    pub fn run(&self) {
+    pub fn run(&self, recovering: Option<Recovering>) {
         let thread_id = &self.thread_id;
-        let mut retry = FIRST_RETRY;
+        let mut progress = Progress {
+            retry: FIRST_RETRY,
+            recovering,
+        };
         while !self.is_stopping() {
-            match self.attempt(&mut retry) {
+            match self.attempt(&mut progress) {
                 Ok(Attempt::Done) => return,
                 Ok(Attempt::Disconnected) => {
                     tracing::warn!(%thread_id, "lost the connection to a holder");
                 }
                 Err(error) => tracing::error!(%thread_id, %error, "a Harness's runner failed"),
             }
-            self.pause(retry);
-            retry = (retry * 2).min(LAST_RETRY);
+            self.pause(progress.retry);
+            progress.retry = (progress.retry * 2).min(LAST_RETRY);
         }
     }
 
@@ -149,9 +169,8 @@ impl Runner {
         }
     }
 
-    /// Connects to the Thread's process and serves it. `retry` starts over with every batch
-    /// that commits.
-    fn attempt(&self, retry: &mut Duration) -> Result<Attempt, Error> {
+    /// Connects to the Thread's process and serves it.
+    fn attempt(&self, progress: &mut Progress) -> Result<Attempt, Error> {
         let database = &self.context.database;
         let (running, waiting) = database.read(|connection| {
             let session = harness_sessions::current(connection, &self.thread_id)?;
@@ -163,38 +182,59 @@ impl Runner {
             };
             Ok((running, outbox::accepted(connection, &self.thread_id)?))
         })?;
-        let process = match running {
+        let (process, was_spawning) = match running {
             Some((holder, process)) => match ClaudeAdapter::restore_state(&process.adapter_state) {
-                Ok(adapter) => Process {
-                    holder_id: holder.id,
-                    socket: holder.paths.socket,
-                    adapter,
-                    cursor: holder.cursor,
-                },
-                Err(error) => return self.give_up(holder.id, &holder.paths.socket, &error),
+                Ok(adapter) => {
+                    let process = Process {
+                        holder_id: holder.id,
+                        socket: holder.paths.socket,
+                        adapter,
+                        cursor: holder.cursor,
+                    };
+                    (process, holder.state == HolderState::Spawning)
+                }
+                Err(error) => {
+                    let socket = &holder.paths.socket;
+                    return self.give_up(holder.id, socket, ProcessEnd::HolderLost, &error);
+                }
             },
             None if waiting.is_empty() => return Ok(Attempt::Done),
             None => match launch::launch(&self.context, &self.thread_id)? {
-                Some(process) => process,
+                Some(process) => (process, false),
                 None => return Ok(Attempt::Done),
             },
         };
-        let client = match HolderClient::connect(&process.socket) {
+        let connected = if was_spawning {
+            self.connect_once_up(&process.socket)
+        } else {
+            HolderClient::connect(&process.socket)
+        };
+        let mut client = match connected {
             Ok(client) => client,
+            Err(_) if self.is_stopping() => return Ok(Attempt::Done),
             Err(error) if is_gone(&error) => {
-                return self.give_up(process.holder_id, &process.socket, &error);
+                let end = if was_spawning {
+                    ProcessEnd::NeverCameUp
+                } else {
+                    ProcessEnd::HolderLost
+                };
+                return self.give_up(process.holder_id, &process.socket, end, &error);
             }
             Err(error) => return Err(error.into()),
         };
         let (holder_id, version) = (process.holder_id.clone(), client.protocol_version());
         database.write(move |tx| holders::answered(tx, &holder_id, version))?;
+        let spooled = match progress.recovering {
+            Some(_) => last_spooled(&mut client)?,
+            None => 0,
+        };
 
         let (reader, writer) = client.split();
         let wakes = self.wakes.clone();
         let reading = thread::Builder::new()
             .name("steady-holder".to_owned())
             .spawn(move || forward(reader, &wakes))?;
-        let served = self.serve(process, &writer, retry);
+        let served = self.serve(process, &writer, spooled, progress);
         if served.is_err() {
             // What the reader still has to say must not reach the next attempt. It may be
             // waiting for room to say it.
@@ -210,33 +250,46 @@ impl Runner {
         served
     }
 
+    /// Connects to a holder that Steady was starting when it stopped, or failed to record as
+    /// started, giving it time to come up.
+    fn connect_once_up(&self, socket: &Path) -> Result<HolderClient, ClientError> {
+        let until = Instant::now() + SPAWN_GRACE;
+        loop {
+            match HolderClient::connect(socket) {
+                Err(error) if is_gone(&error) && !self.is_stopping() && Instant::now() < until => {
+                    self.pause(FIRST_RETRY);
+                }
+                connected => return connected,
+            }
+        }
+    }
+
     /// Stops what is left of a process that Steady can't go on with, and records that it is
     /// lost.
     fn give_up(
         &self,
         holder_id: HolderId,
         socket: &Path,
+        end: ProcessEnd,
         reason: &dyn std::error::Error,
     ) -> Result<Attempt, Error> {
         tracing::error!(thread_id = %self.thread_id, %holder_id, %reason, "lost a holder");
         // It fails when the holder has gone, which is the usual reason.
         let _ = stop_holder(socket);
-        ingest::end_process(
-            &self.context,
-            &self.thread_id,
-            holder_id,
-            ProcessEnd::HolderLost,
-        )?;
+        ingest::end_process(&self.context, &self.thread_id, holder_id, end)?;
         Ok(Attempt::Done)
     }
 
     /// Serves the process over one connection. A failed write is no concern here: the
     /// connection is then over, which the reader reports.
+    ///
+    /// Once it has committed every record up to `spooled`, the process is recovered.
     fn serve(
         &self,
         mut process: Process,
         writer: &HolderWriter,
-        retry: &mut Duration,
+        spooled: Seq,
+        progress: &mut Progress,
     ) -> Result<Attempt, Error> {
         let database = &self.context.database;
         let _ = writer.read_from(process.cursor);
@@ -250,7 +303,8 @@ impl Runner {
             }
             if arrived.out_of_range {
                 let reason = io::Error::other("the spool doesn't go on from what was committed");
-                return self.give_up(process.holder_id, &process.socket, &reason);
+                let end = ProcessEnd::HolderLost;
+                return self.give_up(process.holder_id, &process.socket, end, &reason);
             }
             let commands = if arrived.exited {
                 // They are for the next process.
@@ -260,13 +314,16 @@ impl Runner {
             };
             if !arrived.records.is_empty() || !commands.is_empty() {
                 self.ingest(&mut process, arrived.records, commands, writer)?;
-                *retry = FIRST_RETRY;
+                progress.retry = FIRST_RETRY;
             }
             if arrived.exited {
                 return Ok(Attempt::Done);
             }
             if arrived.disconnected {
                 return Ok(Attempt::Disconnected);
+            }
+            if process.cursor >= spooled {
+                progress.recovering = None;
             }
             arrived = self.arrivals(process.cursor);
         }
@@ -398,6 +455,19 @@ fn is_gone(error: &ClientError) -> bool {
     ))
 }
 
+/// The seq of the last record a holder has spooled so far. It must not be streaming yet.
+fn last_spooled(holder: &mut HolderClient) -> Result<Seq, ClientError> {
+    // The protocol tells it only with a refusal, and no spool ever gets to this cursor.
+    holder.read_from(Seq::MAX)?;
+    loop {
+        match holder.next_message_timeout(ANSWER_TIMEOUT)? {
+            Some(HolderMessage::CursorOutOfRange { last, .. }) => return Ok(last),
+            Some(_) => {}
+            None => return Err(ClientError::UnexpectedEof),
+        }
+    }
+}
+
 /// Acknowledges the exit of a holder's process, which ends the holder, over a connection of
 /// its own.
 pub fn acknowledge_exit(socket: &Path, exit: Seq) -> Result<(), ClientError> {
@@ -409,7 +479,7 @@ fn stop_holder(socket: &Path) -> Result<(), ClientError> {
     let mut holder = HolderClient::connect(socket)?;
     holder.signal(Signal::Kill)?;
     holder.read_from(0)?;
-    while let Some(message) = holder.next_message_timeout(STOP_TIMEOUT)? {
+    while let Some(message) = holder.next_message_timeout(ANSWER_TIMEOUT)? {
         match message {
             HolderMessage::Record(SpooledRecord {
                 seq,
