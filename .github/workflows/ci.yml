@@ -81,8 +81,8 @@ jobs:
       - name: Run tests
         run: mise run check:test
 
-      # The PR's base commit, to find the integration test binaries the PR changes. A push
-      # to main compares HEAD with itself, so it stress-runs nothing.
+      # The PR's base commit, to find the integration test binaries the PR changes. Without a
+      # PR, HEAD is compared with itself, so nothing is stress-run.
       - name: Fetch the PR's base commit
         id: base
         env:

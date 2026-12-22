@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path/posix";
 
 const ITERATIONS = 20;
+const TEST_SOURCES = ":(glob)crates/*/tests/**/*.rs";
 
 export interface TestBinary {
 	package: string;
@@ -62,7 +63,7 @@ function capture(...command: string[]): string {
 	return stdout.toString();
 }
 
-const lines = (...command: string[]): string[] =>
+const captureLines = (...command: string[]): string[] =>
 	capture(...command)
 		.split("\n")
 		.filter((line) => line !== "");
@@ -77,22 +78,27 @@ function run(...command: string[]): void {
 
 /** The `.rs` files under a crate's `tests/` that differ from the base, untracked ones included. */
 function changedTestSources(): string[] {
-	const pathspec = ":(glob)crates/*/tests/**/*.rs";
 	const mergeBase = Bun.spawnSync(["git", "merge-base", "HEAD", "origin/main"]);
 	const base = process.env.STRESS_BASE || mergeBase.stdout.toString().trim();
-	if (!base) return lines("git", "ls-files", "--", pathspec);
+	if (!base) return captureLines("git", "ls-files", "--", TEST_SOURCES);
 	return [
 		// --no-renames lists a moved file's old path too, which may have been shared.
-		...lines(
+		...captureLines(
 			"git",
 			"diff",
 			"--name-only",
 			"--no-renames",
 			base,
 			"--",
-			pathspec,
+			TEST_SOURCES,
 		),
-		...lines("git", "ls-files", "--others", "--exclude-standard", pathspec),
+		...captureLines(
+			"git",
+			"ls-files",
+			"--others",
+			"--exclude-standard",
+			TEST_SOURCES,
+		),
 	];
 }
 
@@ -117,23 +123,30 @@ function testBinaries(): TestBinary[] {
 	);
 }
 
-function main(): void {
-	process.chdir(join(import.meta.dir, ".."));
+/** The binaries the changes since the base call for. */
+function changedTestBinaries(): TestBinary[] {
 	const changed = changedTestSources();
+	if (changed.length === 0) return [];
 	const sources = new Map(
-		(changed.length > 0
-			? lines("git", "ls-files", "--cached", "--others", "--exclude-standard")
-			: []
+		captureLines(
+			"git",
+			"ls-files",
+			"--cached",
+			"--others",
+			"--exclude-standard",
+			"--",
+			TEST_SOURCES,
 		)
-			.filter((file) => /^crates\/[^/]+\/tests\/.*\.rs$/.test(file))
 			// A file deleted but not staged is still listed.
 			.filter((file) => existsSync(file))
 			.map((file) => [file, readFileSync(file, "utf8")]),
 	);
-	const selected =
-		changed.length > 0
-			? selectTestBinaries(testBinaries(), sources, changed)
-			: [];
+	return selectTestBinaries(testBinaries(), sources, changed);
+}
+
+function main(): void {
+	process.chdir(join(import.meta.dir, ".."));
+	const selected = changedTestBinaries();
 	if (selected.length === 0) {
 		console.log(
 			"No integration test sources changed; skipping the stress run.",

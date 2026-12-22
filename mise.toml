@@ -8,8 +8,8 @@ bun = "1.5.0"
 cargo-nextest = "0.9.154"
 cargo-deny = "0.22.3"
 
-# `mise run check` runs everything Linux PR CI runs. Each CI job runs one of these tasks,
-# so the two can't drift apart.
+# `mise run check` runs everything Linux PR CI runs. CI's jobs run these same tasks, so the
+# two can't drift apart.
 [tasks.check]
 description = "Run every check Linux PR CI runs"
 depends = ["check:skills", "check:lint", "check:test", "check:stress", "check:deny"]
