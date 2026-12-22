@@ -27,8 +27,8 @@ pub use adapter::{
     StateBlob, StateError, WriteBytes,
 };
 pub use capabilities::{
-    Capabilities, Capability, HarnessVersion, NativeSessionSynthesis, ParseVersionError,
-    TestedVersionRange, VersionCheck,
+    Capabilities, Capability, HarnessVersion, InvalidVersionRangeError, NativeSessionSynthesis,
+    ParseVersionError, TestedVersionRange, VersionCheck,
 };
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};

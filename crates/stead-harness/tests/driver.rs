@@ -1,160 +1,18 @@
 //! Public-seam tests for the generic async [`Driver`] over `AsyncRead` and `AsyncWrite`.
 
-use std::collections::VecDeque;
+mod common;
+
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use serde::{Deserialize, Serialize};
-use stead_harness::adapter::{
-    Adapter, AdapterOutput, ClockTick, ExitRequest, OutputStream, StateBlob, StateError,
-};
-use stead_harness::capabilities::{Capabilities, Capability, TestedVersionRange};
-use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
+use common::TestLineAdapter;
+use stead_harness::adapter::{Adapter, ClockTick, ExitRequest, StateBlob};
+use stead_harness::capabilities::{Capabilities, Capability};
+use stead_harness::command::{Command, CommandId};
 use stead_harness::driver::{Driver, DriverError, DriverEvent};
 use stead_harness::event::{Event, EventKind, MessageId, NativeSessionId, TurnOutcome};
-use stead_harness::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
-
-/// Toy adapter that queues a startup handshake on construction, parses line-delimited
-/// responses, tracks a turn and a deadline, and supports full state round-trips.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct HandshakeLineAdapter {
-    partial: String,
-    active_turn: bool,
-    deadline: Option<ClockTick>,
-    pending: VecDeque<AdapterOutput>,
-}
-
-impl HandshakeLineAdapter {
-    fn new() -> Self {
-        let mut pending = VecDeque::new();
-        pending.push_back(AdapterOutput::write_protocol(b"INIT\n"));
-        Self {
-            partial: String::new(),
-            active_turn: false,
-            deadline: None,
-            pending,
-        }
-    }
-
-    fn handle_line(&mut self, line: &str) {
-        if let Some(id) = line.strip_prefix("STARTED:") {
-            self.pending.push_back(AdapterOutput::event(Event::new(
-                EventKind::SessionStarted {
-                    session_id: NativeSessionId::new(id),
-                    harness_version: Some("1.0.0".to_owned()),
-                    capabilities: self.static_capabilities(),
-                },
-            )));
-        } else if let Some(delta) = line.strip_prefix("DELTA:") {
-            if !self.active_turn {
-                self.active_turn = true;
-                self.pending
-                    .push_back(AdapterOutput::event(Event::new(EventKind::TurnStarted)));
-            }
-            self.pending.push_back(AdapterOutput::event(Event::new(
-                EventKind::AssistantTextDelta {
-                    message_id: MessageId::new("msg-1"),
-                    delta: delta.to_owned(),
-                },
-            )));
-        } else if line == "END" {
-            self.active_turn = false;
-            self.deadline = None;
-            self.pending
-                .push_back(AdapterOutput::event(Event::new(EventKind::TurnFinished {
-                    outcome: TurnOutcome::Completed,
-                })));
-        }
-    }
-}
-
-impl Adapter for HandshakeLineAdapter {
-    const ID: &'static str = "test-driver-adapter";
-    const STATE_VERSION: u32 = 1;
-
-    fn static_capabilities(&self) -> Capabilities {
-        Capabilities::from_iter([Capability::Streaming, Capability::Interrupt])
-    }
-
-    fn tested_versions(&self) -> TestedVersionRange {
-        TestedVersionRange::untested()
-    }
-
-    fn headless_launch_spec(
-        &self,
-        request: &HeadlessLaunchRequest,
-    ) -> Result<LaunchSpec, LaunchError> {
-        Ok(LaunchSpec::new("fake", request.cwd.clone()))
-    }
-
-    fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]) {
-        if stream != OutputStream::Stdout {
-            return;
-        }
-        self.partial.push_str(&String::from_utf8_lossy(bytes));
-        while let Some(pos) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=pos).collect();
-            self.handle_line(line.trim_end_matches(['\r', '\n']));
-        }
-    }
-
-    fn handle_command(&mut self, command: Command) {
-        match command.body {
-            CommandBody::Prompt { content } => {
-                let mut text = String::new();
-                for block in content {
-                    if let ContentBlock::Text { text: t } = block {
-                        text.push_str(&t);
-                    }
-                }
-                self.pending.push_back(AdapterOutput::write_for_command(
-                    command.id,
-                    format!("SAY:{text}\n"),
-                ));
-            }
-            CommandBody::Interrupt => {
-                self.deadline = Some(ClockTick::from_unix_millis(10_000));
-                self.pending
-                    .push_back(AdapterOutput::write_for_command(command.id, b"STOP\n"));
-            }
-            _ => {}
-        }
-    }
-
-    fn tick(&mut self, now: ClockTick) {
-        if let Some(deadline) = self.deadline
-            && now >= deadline
-        {
-            self.deadline = None;
-            self.pending
-                .push_back(AdapterOutput::request_exit("hung after interrupt", true));
-        }
-    }
-
-    fn finish_output(&mut self, stream: OutputStream) {
-        if stream == OutputStream::Stdout && self.active_turn {
-            self.active_turn = false;
-            self.pending
-                .push_back(AdapterOutput::event(Event::new(EventKind::TurnFinished {
-                    outcome: TurnOutcome::Interrupted,
-                })));
-        }
-    }
-
-    fn poll_output(&mut self) -> Option<AdapterOutput> {
-        self.pending.pop_front()
-    }
-
-    fn save_state(&self) -> Result<StateBlob, StateError> {
-        StateBlob::encode(Self::ID, Self::STATE_VERSION, self)
-    }
-
-    fn restore_state(blob: &StateBlob) -> Result<Self, StateError> {
-        blob.decode(Self::ID, Self::STATE_VERSION)
-    }
-}
 
 /// Custom `AsyncWrite` that accepts at most `max_chunk` bytes per write call, verifying
 /// that [`Driver`] loops until every byte is written and flushed.
@@ -260,8 +118,12 @@ async fn driver_runs_handshake_commands_streaming_and_eof_over_duplex_streams() 
     });
 
     // Use a tiny 3-byte read buffer to exercise split/partial reads.
-    let mut driver =
-        Driver::with_read_buffer_size(HandshakeLineAdapter::new(), driver_reader, driver_writer, 3);
+    let mut driver = Driver::with_read_buffer_size(
+        TestLineAdapter::with_handshake(),
+        driver_reader,
+        driver_writer,
+        3,
+    );
 
     // First next() flushes startup INIT and reads STARTED.
     let first = driver.next().await.unwrap().expect("session started");
@@ -315,7 +177,7 @@ async fn driver_runs_handshake_commands_streaming_and_eof_over_duplex_streams() 
 async fn driver_handles_chunked_writes_ticks_and_eof_mid_turn() {
     let reader: &[u8] = b"DELTA:partial\n";
     let writer = ChunkedWriter::new(2);
-    let mut driver = Driver::new(HandshakeLineAdapter::new(), reader, writer);
+    let mut driver = Driver::new(TestLineAdapter::with_handshake(), reader, writer);
 
     // Flush startup handshake with 2-byte chunked writes.
     driver.flush_writes().await.unwrap();
@@ -330,14 +192,24 @@ async fn driver_handles_chunked_writes_ticks_and_eof_mid_turn() {
         .await
         .unwrap();
 
+    // While an ExitRequested event is buffered inside the driver, save_state refuses so
+    // buffered events are never silently dropped.
+    assert!(driver.has_pending_events());
+    assert!(matches!(
+        driver.save_state(),
+        Err(DriverError::PendingOutput)
+    ));
+
     let exit_ev = driver.next().await.unwrap().expect("exit requested");
     assert_eq!(
         exit_ev,
         DriverEvent::ExitRequested(ExitRequest {
-            reason: "hung after interrupt".to_owned(),
+            reason: "interrupt timeout".to_owned(),
             force: true,
         })
     );
+    assert!(!driver.has_pending_events());
+    assert!(driver.save_state().is_ok());
 
     // Drain streamed delta and EOF-triggered interrupted turn finish.
     let mut rest = Vec::new();
@@ -367,7 +239,7 @@ async fn driver_handles_chunked_writes_ticks_and_eof_mid_turn() {
 async fn driver_save_and_restore_resumes_mid_line_on_new_stream() {
     let first_half: &[u8] = b"STARTED:s1\nDEL";
     let mut driver1 = Driver::new(
-        HandshakeLineAdapter::new(),
+        TestLineAdapter::with_handshake(),
         first_half,
         ChunkedWriter::new(64),
     );
@@ -384,7 +256,7 @@ async fn driver_save_and_restore_resumes_mid_line_on_new_stream() {
 
     let saved_bytes = driver1.save_state().unwrap().to_bytes().unwrap();
     let restored_adapter =
-        HandshakeLineAdapter::restore_state(&StateBlob::from_bytes(&saved_bytes).unwrap()).unwrap();
+        TestLineAdapter::restore_state(&StateBlob::from_bytes(&saved_bytes).unwrap()).unwrap();
 
     let second_half: &[u8] = b"TA:resumed\nEND\n";
     let mut driver2 = Driver::new(restored_adapter, second_half, ChunkedWriter::new(64));
@@ -412,7 +284,7 @@ async fn driver_save_and_restore_resumes_mid_line_on_new_stream() {
 async fn driver_save_state_between_coalesced_events_preserves_remaining_events() {
     let coalesced: &[u8] = b"DELTA:one\nDELTA:two\nEND\n";
     let mut driver1 = Driver::new(
-        HandshakeLineAdapter::new(),
+        TestLineAdapter::with_handshake(),
         coalesced,
         ChunkedWriter::new(64),
     );
@@ -427,8 +299,7 @@ async fn driver_save_state_between_coalesced_events_preserves_remaining_events()
     assert!(!driver1.has_pending_events());
 
     let saved = driver1.save_state().unwrap().to_bytes().unwrap();
-    let restored =
-        HandshakeLineAdapter::restore_state(&StateBlob::from_bytes(&saved).unwrap()).unwrap();
+    let restored = TestLineAdapter::restore_state(&StateBlob::from_bytes(&saved).unwrap()).unwrap();
 
     // Resume on an empty stream: the remaining queued events must still be emitted.
     let empty: &[u8] = b"";
@@ -458,12 +329,17 @@ async fn driver_save_state_between_coalesced_events_preserves_remaining_events()
 #[tokio::test]
 async fn driver_surfaces_read_and_write_zero_errors() {
     let reader: &[u8] = b"";
-    let mut zero_driver = Driver::new(HandshakeLineAdapter::new(), reader, ZeroWriter);
+    let mut zero_driver = Driver::new(TestLineAdapter::with_handshake(), reader, ZeroWriter);
     let err = zero_driver.flush_writes().await.unwrap_err();
     assert!(matches!(err, DriverError::WriteZero));
+    // Unflushed bytes remain in write_buf, so save_state refuses until they are flushed.
+    assert!(matches!(
+        zero_driver.save_state(),
+        Err(DriverError::PendingOutput)
+    ));
 
     let mut failing_driver = Driver::new(
-        HandshakeLineAdapter::new(),
+        TestLineAdapter::with_handshake(),
         FailingReader,
         ChunkedWriter::new(64),
     );

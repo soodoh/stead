@@ -29,7 +29,7 @@ pub enum DriverEvent {
     ExitRequested(ExitRequest),
 }
 
-/// Error returned when a [`Driver`] encounters an I/O failure on its streams.
+/// Error returned by [`Driver`] operations.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DriverError {
@@ -39,6 +39,11 @@ pub enum DriverError {
     Write(io::Error),
     /// The Harness input stream returned `Ok(0)` before all pending bytes were written.
     WriteZero,
+    /// Saving state was attempted while the driver still held buffered events or unwritten
+    /// bytes that would be omitted from the adapter's serialized [`StateBlob`].
+    PendingOutput,
+    /// Serializing the underlying adapter's state failed.
+    State(StateError),
 }
 
 impl fmt::Display for DriverError {
@@ -47,6 +52,10 @@ impl fmt::Display for DriverError {
             Self::Read(err) => write!(f, "failed to read from harness output stream: {err}"),
             Self::Write(err) => write!(f, "failed to write to harness input stream: {err}"),
             Self::WriteZero => f.write_str("harness input stream closed before write completed"),
+            Self::PendingOutput => f.write_str(
+                "cannot save state while driver holds unflushed writes or pending events",
+            ),
+            Self::State(err) => write!(f, "failed to serialize adapter state: {err}"),
         }
     }
 }
@@ -55,7 +64,8 @@ impl std::error::Error for DriverError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Read(err) | Self::Write(err) => Some(err),
-            Self::WriteZero => None,
+            Self::State(err) => Some(err),
+            Self::WriteZero | Self::PendingOutput => None,
         }
     }
 }
@@ -116,12 +126,15 @@ where
 
     /// Saves the underlying adapter's state into a versioned [`StateBlob`].
     ///
-    /// Callers should snapshot state immediately after [`next`](Self::next) returns (or
-    /// when [`has_pending_events`](Self::has_pending_events) is `false`) so no events
-    /// buffered by [`flush_writes`](Self::flush_writes), [`send_command`](Self::send_command),
-    /// or [`tick`](Self::tick) remain outside the adapter's serialized state.
-    pub fn save_state(&self) -> Result<StateBlob, StateError> {
-        self.adapter.save_state()
+    /// Returns [`DriverError::PendingOutput`] if the driver currently holds buffered
+    /// [`DriverEvent`]s or unwritten stdin bytes that are no longer inside the adapter's
+    /// own queue, preventing silent state loss.
+    pub fn save_state(&self) -> Result<StateBlob, DriverError> {
+        if self.has_pending_events() || self.write_offset < self.write_buf.len() || self.needs_flush
+        {
+            return Err(DriverError::PendingOutput);
+        }
+        self.adapter.save_state().map_err(DriverError::State)
     }
 
     /// Returns `true` if the driver holds buffered [`DriverEvent`]s not yet returned by
@@ -145,18 +158,7 @@ where
     /// [`next`](Self::next) and writing + flushing every queued stdin write.
     pub async fn flush_writes(&mut self) -> Result<(), DriverError> {
         while let Some(output) = self.adapter.poll_output() {
-            match output {
-                AdapterOutput::WriteBytes(write) => {
-                    self.queue_write(&write.bytes);
-                }
-                AdapterOutput::Event { event } => {
-                    self.pending_events.push_back(DriverEvent::Event(event));
-                }
-                AdapterOutput::RequestExit(request) => {
-                    self.pending_events
-                        .push_back(DriverEvent::ExitRequested(request));
-                }
-            }
+            let _ = self.dispatch_output(output);
         }
         self.flush_write_buf().await
     }
@@ -187,19 +189,8 @@ where
             }
 
             while let Some(output) = self.adapter.poll_output() {
-                match output {
-                    AdapterOutput::WriteBytes(write) => {
-                        self.queue_write(&write.bytes);
-                    }
-                    AdapterOutput::Event { event } => {
-                        self.pending_events.push_back(DriverEvent::Event(event));
-                        break;
-                    }
-                    AdapterOutput::RequestExit(request) => {
-                        self.pending_events
-                            .push_back(DriverEvent::ExitRequested(request));
-                        break;
-                    }
+                if self.dispatch_output(output) {
+                    break;
                 }
             }
 
@@ -224,6 +215,26 @@ where
             } else {
                 self.adapter
                     .feed_output(OutputStream::Stdout, &self.read_buf[..read]);
+            }
+        }
+    }
+
+    /// Routes one [`AdapterOutput`] into the write buffer or pending-event queue, returning
+    /// `true` when a [`DriverEvent`] was queued.
+    fn dispatch_output(&mut self, output: AdapterOutput) -> bool {
+        match output {
+            AdapterOutput::WriteBytes(write) => {
+                self.queue_write(&write.bytes);
+                false
+            }
+            AdapterOutput::Event { event } => {
+                self.pending_events.push_back(DriverEvent::Event(event));
+                true
+            }
+            AdapterOutput::RequestExit(request) => {
+                self.pending_events
+                    .push_back(DriverEvent::ExitRequested(request));
+                true
             }
         }
     }

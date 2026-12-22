@@ -15,6 +15,9 @@ use serde::de::{Deserializer, Error as _, Unexpected};
 use serde::{Deserialize, Serialize, Serializer};
 
 /// A discrete capability a Harness adapter and live Harness session may support.
+///
+/// Later milestones add further capabilities (such as steering, approvals, and native Fork),
+/// so matches outside this crate require a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -31,34 +34,6 @@ pub enum Capability {
     PathAttachments,
     /// Accepts harness-native inline content blocks (such as images or PDFs).
     NativeAttachments,
-    /// Steers a running Turn with a follow-up message.
-    Steer,
-    /// Surfaces tool-approval requests for Steady to answer.
-    Approvals,
-    /// Surfaces structured questions or dialogs for Steady to answer.
-    Questions,
-    /// Supports toggling plan mode and publishing plans.
-    PlanMode,
-    /// Supports switching the active model on a live session.
-    ModelSelection,
-    /// Supports adjusting reasoning effort on a live session.
-    EffortControl,
-    /// Supports native context compaction (`/compact`).
-    Compact,
-    /// Supports renaming the native Harness session.
-    Rename,
-    /// Supports resetting to a Fresh session without restarting the process.
-    FreshSession,
-    /// Supports native Fork of a Harness session.
-    Fork,
-    /// Supports native Rewind to an earlier anchor.
-    Rewind,
-    /// Reports or controls Harness-side Subagents.
-    Subagents,
-    /// Supports interactive TUI Takeover of the Harness session.
-    Takeover,
-    /// Supports one-shot text generation.
-    OneShot,
 }
 
 /// A canonical, ordered set of [`Capability`] flags.
@@ -162,6 +137,28 @@ impl fmt::Display for ParseVersionError {
 
 impl std::error::Error for ParseVersionError {}
 
+/// Error returned when constructing a bounded [`TestedVersionRange`] whose minimum exceeds
+/// its maximum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidVersionRangeError {
+    /// The minimum bound that was supplied.
+    pub min: HarnessVersion,
+    /// The maximum bound that was supplied.
+    pub max: HarnessVersion,
+}
+
+impl fmt::Display for InvalidVersionRangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid tested version range: min {} exceeds max {}",
+            self.min, self.max
+        )
+    }
+}
+
+impl std::error::Error for InvalidVersionRangeError {}
+
 /// A semantic Harness version (`MAJOR.MINOR.PATCH[-PRERELEASE]`), ordered by SemVer 2.0
 /// precedence.
 ///
@@ -193,11 +190,7 @@ impl HarnessVersion {
         };
         let without_build = match text.split_once('+') {
             Some((version, build)) => {
-                if build.is_empty()
-                    || !build.split('.').all(|id| {
-                        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    })
-                {
+                if !build.split('.').all(is_valid_semver_ident) {
                     return Err(invalid());
                 }
                 version
@@ -217,11 +210,8 @@ impl HarnessVersion {
         }
         if let Some(pre) = prerelease {
             let valid = pre.split('.').all(|id| {
-                !id.is_empty()
-                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    && !(id.bytes().all(|b| b.is_ascii_digit())
-                        && id.len() > 1
-                        && id.starts_with('0'))
+                is_valid_semver_ident(id)
+                    && !(id.bytes().all(|b| b.is_ascii_digit()) && has_leading_zero(id))
             });
             if !valid {
                 return Err(invalid());
@@ -256,11 +246,16 @@ impl HarnessVersion {
     }
 }
 
+fn is_valid_semver_ident(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn has_leading_zero(part: &str) -> bool {
+    part.len() > 1 && part.starts_with('0')
+}
+
 fn parse_numeric_part(part: &str) -> Option<u64> {
-    if part.is_empty()
-        || !part.bytes().all(|b| b.is_ascii_digit())
-        || (part.len() > 1 && part.starts_with('0'))
-    {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) || has_leading_zero(part) {
         return None;
     }
     part.parse().ok()
@@ -378,12 +373,19 @@ impl TestedVersionRange {
         Self::Untested
     }
 
-    /// Declares an inclusive tested version range `[min, max]`.
-    pub const fn bounded(min: HarnessVersion, max: HarnessVersion) -> Self {
-        Self::Range {
+    /// Declares an inclusive tested version range `[min, max]`, returning an error if
+    /// `min > max`.
+    pub fn bounded(
+        min: HarnessVersion,
+        max: HarnessVersion,
+    ) -> Result<Self, InvalidVersionRangeError> {
+        if min > max {
+            return Err(InvalidVersionRangeError { min, max });
+        }
+        Ok(Self::Range {
             min,
             max: Some(max),
-        }
+        })
     }
 
     /// Declares a tested version range bounded below by `min` (inclusive).

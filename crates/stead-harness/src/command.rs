@@ -96,24 +96,9 @@ impl ContentBlock {
         Self::Text { text: text.into() }
     }
 
-    /// Creates a path-attachment content block with an optional MIME media type.
-    pub fn path_attachment(path: impl Into<PathBuf>, media_type: Option<&str>) -> Self {
-        Self::Attachment {
-            attachment: Attachment::Path {
-                path: path.into(),
-                media_type: media_type.map(str::to_owned),
-            },
-        }
-    }
-
-    /// Creates a native-attachment content block with an optional MIME media type.
-    pub fn native_attachment(block: Value, media_type: Option<&str>) -> Self {
-        Self::Attachment {
-            attachment: Attachment::Native {
-                media_type: media_type.map(str::to_owned),
-                block,
-            },
-        }
+    /// Wraps an [`Attachment`] as a content block.
+    pub fn attachment(attachment: Attachment) -> Self {
+        Self::Attachment { attachment }
     }
 }
 

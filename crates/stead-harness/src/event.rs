@@ -49,7 +49,7 @@ pub enum AnchorKind {
     ClaudeUuid,
     /// A pi session tree entry identifier.
     PiEntryId,
-    /// An Antigravity (`agy`) transcript step index.
+    /// An Antigravity (`agy`) Harness session step index.
     AgyStepIndex,
     /// An ACP v2 message identifier.
     AcpMessageId,

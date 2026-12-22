@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use stead_harness::capabilities::{
-    Capabilities, Capability, HarnessVersion, NativeSessionSynthesis, TestedVersionRange,
-    VersionCheck,
+    Capabilities, Capability, HarnessVersion, InvalidVersionRangeError, NativeSessionSynthesis,
+    TestedVersionRange, VersionCheck,
 };
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
@@ -31,21 +31,21 @@ fn capabilities_narrowing_intersects_static_and_live_without_widening() {
         Capability::Streaming,
         Capability::Reasoning,
         Capability::Interrupt,
-        Capability::Approvals,
+        Capability::PathAttachments,
     ]);
-    // Live session drops `Approvals` and advertises `Fork` (which static_caps lacks).
+    // Live session drops `PathAttachments` and advertises `Resume` (which static_caps lacks).
     let live_caps = Capabilities::from_iter([
         Capability::Streaming,
         Capability::Interrupt,
-        Capability::Fork,
+        Capability::Resume,
     ]);
 
     let narrowed = static_caps.narrow(&live_caps);
     assert!(narrowed.supports(Capability::Streaming));
     assert!(narrowed.supports(Capability::Interrupt));
     assert!(!narrowed.supports(Capability::Reasoning));
-    assert!(!narrowed.supports(Capability::Approvals));
-    assert!(!narrowed.supports(Capability::Fork));
+    assert!(!narrowed.supports(Capability::PathAttachments));
+    assert!(!narrowed.supports(Capability::Resume));
     assert!(narrowed.is_subset_of(&static_caps));
 }
 
@@ -85,7 +85,8 @@ fn tested_version_range_evaluates_untested_bounded_and_open_ranges() {
     assert_eq!(untested.check_str("2.1.0"), VersionCheck::Untested);
     assert_json_roundtrip(&untested, json!({ "type": "untested" }));
 
-    let bounded = TestedVersionRange::bounded("2.1.0".parse().unwrap(), "2.1.50".parse().unwrap());
+    let bounded = TestedVersionRange::bounded("2.1.0".parse().unwrap(), "2.1.50".parse().unwrap())
+        .expect("valid range");
     assert_eq!(bounded.check_str("2.0.99"), VersionCheck::OutsideRange);
     assert_eq!(bounded.check_str("2.1.0"), VersionCheck::Tested);
     assert_eq!(bounded.check_str("2.1.42"), VersionCheck::Tested);
@@ -95,6 +96,16 @@ fn tested_version_range_evaluates_untested_bounded_and_open_ranges() {
     assert_json_roundtrip(
         &bounded,
         json!({ "type": "range", "min": "2.1.0", "max": "2.1.50" }),
+    );
+
+    let inverted =
+        TestedVersionRange::bounded(HarnessVersion::new(2, 2, 0), HarnessVersion::new(2, 1, 0));
+    assert_eq!(
+        inverted,
+        Err(InvalidVersionRangeError {
+            min: HarnessVersion::new(2, 2, 0),
+            max: HarnessVersion::new(2, 1, 0),
+        })
     );
 
     let open = TestedVersionRange::at_least("0.50.0".parse().unwrap());
@@ -186,7 +197,7 @@ fn m1_events_roundtrip_with_scope_and_anchor() {
     let user_msg = Event::new(EventKind::UserMessage {
         content: vec![
             ContentBlock::text("check this"),
-            ContentBlock::path_attachment("/tmp/a.png", Some("image/png")),
+            ContentBlock::attachment(Attachment::path_with_media_type("/tmp/a.png", "image/png")),
         ],
     })
     .with_anchor(Anchor::claude_uuid("uuid-user"));
@@ -327,15 +338,11 @@ fn m1_commands_carry_command_id_and_content_blocks() {
         CommandId::new("cmd-1"),
         vec![
             ContentBlock::text("Explain this PDF"),
-            ContentBlock::Attachment {
-                attachment: Attachment::path("/repo/doc.pdf"),
-            },
-            ContentBlock::Attachment {
-                attachment: Attachment::native_with_media_type(
-                    "application/pdf",
-                    json!({ "type": "document", "source": { "type": "base64", "data": "AA==" } }),
-                ),
-            },
+            ContentBlock::attachment(Attachment::path("/repo/doc.pdf")),
+            ContentBlock::attachment(Attachment::native_with_media_type(
+                "application/pdf",
+                json!({ "type": "document", "source": { "type": "base64", "data": "AA==" } }),
+            )),
         ],
     );
     assert_json_roundtrip(
