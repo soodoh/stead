@@ -18,7 +18,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -28,6 +28,8 @@ use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, Ulid};
 
 pub mod dedupe;
+pub mod harness_sessions;
+pub mod holders;
 mod identity;
 mod json;
 mod migrations;
@@ -95,11 +97,21 @@ impl From<io::Error> for OpenError {
     }
 }
 
+/// What a commit changed that others wait to hear of.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "nobody hears of the changes until they are published"]
+pub struct Changes {
+    /// The Threads whose logs gained entries.
+    pub logs: BTreeSet<ThreadId>,
+    /// The Threads whose Harnesses were sent commands.
+    pub outboxes: BTreeSet<ThreadId>,
+}
+
 /// A transaction on the writer. It commits when the work it was handed to succeeds, and
 /// rolls back when that fails. It dereferences to the connection, for its SQL.
 pub struct WriteTx<'a> {
     transaction: Transaction<'a>,
-    changed_logs: BTreeSet<ThreadId>,
+    changes: Changes,
 }
 
 impl Deref for WriteTx<'_> {
@@ -113,14 +125,13 @@ impl Deref for WriteTx<'_> {
 /// What the writer thread runs.
 type Job = Box<dyn FnOnce(&mut Writer) + Send>;
 
-/// Hears which Threads' logs a commit changed.
-type OnCommit = Box<dyn Fn(&BTreeSet<ThreadId>) + Send>;
+/// Hears what each commit changed.
+type OnCommit = Arc<dyn Fn(&Changes) + Send + Sync>;
 
 /// The writer thread's state.
 struct Writer {
     connection: Connection,
     progress: Progress,
-    on_commit: OnCommit,
 }
 
 impl Writer {
@@ -133,23 +144,22 @@ impl Writer {
     fn transact<T>(
         &mut self,
         work: impl FnOnce(&mut WriteTx<'_>) -> rusqlite::Result<T>,
-    ) -> rusqlite::Result<T> {
+    ) -> rusqlite::Result<(T, Changes)> {
         let mut tx = WriteTx {
             transaction: self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?,
-            changed_logs: BTreeSet::new(),
+            changes: Changes::default(),
         };
         let result = work(&mut tx)?;
-        if tx.changed_logs.is_empty() {
+        if tx.changes.logs.is_empty() {
             tx.transaction.commit()?;
-            return Ok(result);
+            return Ok((result, tx.changes));
         }
         let commit = self.progress.next(&tx.transaction)?;
         tx.transaction.commit()?;
         self.progress.committed(commit);
-        (self.on_commit)(&tx.changed_logs);
-        Ok(result)
+        Ok((result, tx.changes))
     }
 }
 
@@ -157,6 +167,7 @@ impl Writer {
 /// it.
 pub struct Database {
     identity: Identity,
+    on_commit: OnCommit,
     readers: ReaderPool,
     /// `None` only while the database is being dropped.
     jobs: Option<Sender<Job>>,
@@ -171,8 +182,9 @@ impl Database {
     /// older copy put in its place. It belongs in another directory, so that it isn't put
     /// back along with the copy.
     ///
-    /// `on_commit` hears which Threads' logs each commit changed, on the writer thread, once
-    /// the change is visible to every reader. It must not block or use the database.
+    /// `on_commit` hears what each commit changed, once the change is visible to every reader.
+    /// It runs on the writer thread, or on the one that calls [`publish`](Self::publish), so
+    /// it must not block or use the database.
     ///
     /// Only the holder of the single-instance lock may call this.
     pub fn open(
@@ -180,7 +192,7 @@ impl Database {
         progress_note: &Path,
         migrations: &[&str],
         now: Timestamp,
-        on_commit: impl Fn(&BTreeSet<ThreadId>) + Send + 'static,
+        on_commit: impl Fn(&Changes) + Send + Sync + 'static,
     ) -> Result<Self, OpenError> {
         // SQLite would make the file readable by others; its `-wal` and `-shm` files copy
         // the mode this one has.
@@ -203,7 +215,6 @@ impl Database {
         let writer = Writer {
             connection,
             progress,
-            on_commit: Box::new(on_commit),
         };
         let (jobs, inbox) = mpsc::channel();
         let writer = thread::Builder::new()
@@ -211,6 +222,7 @@ impl Database {
             .spawn(move || writer.run(&inbox))?;
         Ok(Self {
             identity,
+            on_commit: Arc::new(on_commit),
             readers,
             jobs: Some(jobs),
             writer: Some(writer),
@@ -233,10 +245,37 @@ impl Database {
         &self,
         work: impl FnOnce(&mut WriteTx<'_>) -> rusqlite::Result<T> + Send + 'static,
     ) -> rusqlite::Result<T> {
+        let on_commit = Arc::clone(&self.on_commit);
+        self.run(move |writer| {
+            let (result, changes) = writer.transact(work)?;
+            on_commit(&changes);
+            Ok(result)
+        })
+    }
+
+    /// Like [`write`](Self::write), but leaves it to the caller to [`publish`](Self::publish)
+    /// what changed, for one that has something to do between the commit and that.
+    pub fn write_unpublished<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut WriteTx<'_>) -> rusqlite::Result<T> + Send + 'static,
+    ) -> rusqlite::Result<(T, Changes)> {
+        self.run(move |writer| writer.transact(work))
+    }
+
+    /// Tells everyone waiting what a commit changed.
+    pub fn publish(&self, changes: &Changes) {
+        (self.on_commit)(changes);
+    }
+
+    /// Runs `job` on the writer thread, and returns its result.
+    fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Writer) -> rusqlite::Result<T> + Send + 'static,
+    ) -> rusqlite::Result<T> {
         let (reply, result) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |writer| {
             // A panic belongs to whoever asked, and mustn't end the writer for everyone else.
-            let result = catch_unwind(AssertUnwindSafe(|| writer.transact(work)));
+            let result = catch_unwind(AssertUnwindSafe(|| job(writer)));
             let _ = reply.send(result);
         });
         self.jobs

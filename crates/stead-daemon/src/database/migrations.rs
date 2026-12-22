@@ -83,6 +83,80 @@ pub const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX outbox_by_thread ON outbox (thread_id, position);
 ",
+    "
+    -- The holder processes Steady started, the ended ones too.
+    CREATE TABLE holders (
+        id TEXT PRIMARY KEY,
+        -- What it holds, as JSON.
+        kind TEXT NOT NULL,
+        -- What it runs for: `thread`, and that Thread's id.
+        owner_kind TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        socket TEXT NOT NULL,
+        spool TEXT NOT NULL,
+        -- Unknown until it has started, and until it has answered.
+        pid INTEGER,
+        protocol_version INTEGER,
+        -- What has become of it, as JSON.
+        state TEXT NOT NULL,
+        -- The seq of the last spool record whose effects are in this database.
+        cursor INTEGER NOT NULL
+    ) STRICT;
+
+    -- Each Thread's Harness sessions. The one with the highest index is current.
+    CREATE TABLE harness_sessions (
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        session_index INTEGER NOT NULL,
+        -- The Harness's own id for it. Every launch chooses another until it is resumable.
+        native_id TEXT,
+        -- Whether the Harness has started a Turn in it, so there is something to resume.
+        resumable INTEGER NOT NULL DEFAULT 0,
+        -- What it last reported about itself. The capabilities are JSON.
+        harness_version TEXT,
+        capabilities TEXT,
+        -- The mapper's state, as JSON.
+        mapping_state TEXT NOT NULL,
+        -- The holder of its process, if one runs, and the adapter's state blob for it.
+        holder_id TEXT REFERENCES holders (id),
+        adapter_state TEXT,
+        PRIMARY KEY (thread_id, session_index)
+    ) STRICT;
+
+    -- Nothing ran a Harness before this, so every message in the outbox is still to be sent.
+    INSERT INTO harness_sessions (thread_id, session_index, mapping_state)
+    SELECT id, 0, json_object(
+        'accepted', json((
+            SELECT json_group_object(command_id, item_id) FROM outbox
+            WHERE thread_id = threads.id AND item_id IS NOT NULL
+        )),
+        'interrupt_requested', json(iif(EXISTS (
+            SELECT 1 FROM outbox WHERE thread_id = threads.id AND item_id IS NULL
+        ), 'true', 'false'))
+    ) FROM threads;
+
+    -- What each Thread's Harness is still to be sent: the commands Steady accepted for it,
+    -- and what its adapter writes of its own accord. A row goes once the holder has recorded
+    -- writing it.
+    CREATE TABLE new_outbox (
+        -- Counts up in the order the commands were accepted in.
+        position INTEGER PRIMARY KEY,
+        command_id TEXT NOT NULL UNIQUE,
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        -- The command's body, as JSON, or NULL for the adapter's own.
+        body TEXT,
+        -- What the holder writes to the Harness, once the adapter has turned the command into
+        -- it, and its place among all that is sent to the running process.
+        bytes BLOB,
+        send_order INTEGER,
+        -- Whether a process has already ended without taking the command.
+        retried INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    INSERT INTO new_outbox (position, command_id, thread_id, body)
+    SELECT position, command_id, thread_id, body FROM outbox;
+    DROP TABLE outbox;
+    ALTER TABLE new_outbox RENAME TO outbox;
+    CREATE INDEX outbox_by_thread ON outbox (thread_id, position);
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

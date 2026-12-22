@@ -11,6 +11,7 @@
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`threads`]: the requests on Threads;
 //! - [`profile`]: the implicit Harness profile;
+//! - [`harnesses`]: the running Harnesses, each a process in a holder;
 //! - [`database`]: the SQLite database, its migrations and its single writer;
 //! - [`random`]: fresh ids and nonces;
 //! - [`startup`]: the ordered recovery start;
@@ -22,6 +23,7 @@
 pub mod build;
 pub mod connections;
 pub mod database;
+pub mod harnesses;
 pub mod hold;
 pub mod listener;
 pub mod lock;

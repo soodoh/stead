@@ -3,14 +3,15 @@
 //! step that produces nothing leaves `entries` and `session` out. Change a file only when the
 //! mapping changes on purpose.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use stead_daemon::mapper::{MappingState, map_event};
+use stead_daemon::mapper::{MappingState, map_event, process_ended};
 use stead_harness::{CommandId, Event};
 use stead_protocol::Ulid;
-use stead_protocol::thread_log::ItemId;
+use stead_protocol::thread_log::{ItemId, TurnOutcome};
 
 #[derive(Deserialize)]
 struct Step {
@@ -33,6 +34,11 @@ enum Input {
     },
     /// The user asked to interrupt the Turn.
     UserInterrupted,
+    /// The Harness's process ended, and the next one will be sent the `kept` commands.
+    ProcessEnded {
+        outcome: TurnOutcome,
+        kept: BTreeSet<CommandId>,
+    },
 }
 
 /// Runs a golden file's steps in a Thread's first Harness session.
@@ -87,6 +93,15 @@ fn golden_in_session(session_index: u32, name: &str) -> MappingState {
                 state.user_interrupted();
                 (Vec::new(), None)
             }
+            Input::ProcessEnded { outcome, kept } => {
+                let mapped = process_ended(state, outcome, &kept, &mut new_id);
+                state = mapped.state;
+                assert_eq!(mapped.session, None);
+                (
+                    mapped.entries.iter().map(|entry| json!(entry)).collect(),
+                    None,
+                )
+            }
         };
         assert_eq!(entries, step.entries, "{name}.json step {number}: entries");
         assert_eq!(session, step.session, "{name}.json step {number}: session");
@@ -117,4 +132,10 @@ fn tool_calls_stream_their_output_in_their_scope_and_session() {
 #[test]
 fn unrecognized_events_are_counted_and_stay_out_of_the_log() {
     assert_eq!(golden("unrecognized").unrecognized_count(), 2);
+}
+
+#[test]
+fn a_process_that_ends_leaves_nothing_open_but_what_the_next_one_will_be_sent() {
+    let state = golden("process_ended");
+    assert!(!state.is_working());
 }

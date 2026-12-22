@@ -38,7 +38,7 @@ pub fn append(
             to_sql(seq),
             json::encode(&entry)?
         ])?;
-    tx.changed_logs.insert(thread_id.clone());
+    tx.changes.logs.insert(thread_id.clone());
     Ok(entry)
 }
 
@@ -95,11 +95,11 @@ fn decode_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     json::get(row, 0)
 }
 
-/// SQLite's integers are signed. No log reaches a seq past them.
-fn to_sql(seq: u64) -> i64 {
+/// SQLite's integers are signed. No log or spool reaches a seq past them.
+pub(super) fn to_sql(seq: u64) -> i64 {
     i64::try_from(seq).unwrap_or(i64::MAX)
 }
 
-fn from_sql(seq: i64) -> u64 {
+pub(super) fn from_sql(seq: i64) -> u64 {
     u64::try_from(seq).unwrap_or(0)
 }

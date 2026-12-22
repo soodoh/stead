@@ -1,0 +1,188 @@
+//! The ingest transaction. Everything a batch changed commits at once: the Thread log
+//! entries, the mapper's and the adapter's state, how far the spool has been read, and the
+//! outbox. So wherever Steady stops, the next one goes on from exactly there.
+
+use std::io;
+
+use stead_harness::{CommandId, Event, EventKind, ExitRequest, StateBlob};
+use stead_holder::paths::HolderId;
+use stead_holder::spool::Seq;
+use stead_protocol::thread::ThreadState;
+use stead_protocol::thread_log::{InterruptReason, ThreadId, TurnOutcome};
+use stead_protocol::{Timestamp, Ulid};
+
+use super::Context;
+use crate::database::holders::{self, HolderState};
+use crate::database::outbox::{self, Input, Keep};
+use crate::database::thread_log::{self, NewEntry};
+use crate::database::{WriteTx, harness_sessions, threads};
+use crate::mapper::{self, MappedEntry, MappingState};
+use crate::random;
+
+/// What spool records and commands led to, to be committed together.
+pub struct Batch {
+    /// The seq of the last record read.
+    pub cursor: Seq,
+    /// The commands the holder recorded writing.
+    pub written: Vec<CommandId>,
+    /// The commands the adapter had nothing to write for.
+    pub ignored: Vec<CommandId>,
+    /// What the Harness did.
+    pub events: Vec<Event>,
+    /// What the adapter wants written.
+    pub inputs: Vec<Input>,
+    /// The adapter's state after all of it.
+    pub adapter_state: StateBlob,
+    /// Whether the process has exited.
+    pub exited: bool,
+    /// The adapter's request to end the process, which is carried out after the commit.
+    pub exit_request: Option<ExitRequest>,
+}
+
+/// How a Harness's process came to its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessEnd {
+    /// It exited, and its holder said so.
+    Exited,
+    /// Its holder went away first, or Steady could no longer go on with it.
+    HolderLost,
+    /// It couldn't be started.
+    NeverStarted,
+}
+
+/// Commits a batch from the process that `holder_id` holds.
+pub fn apply(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+    batch: &Batch,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    for command_id in batch.written.iter().chain(&batch.ignored) {
+        outbox::remove(tx, command_id)?;
+    }
+    for input in &batch.inputs {
+        outbox::record_input(tx, thread_id, input)?;
+    }
+    holders::set_cursor(tx, holder_id, batch.cursor)?;
+    harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
+
+    let mut state = harness_sessions::mapping(tx, thread_id)?;
+    let mut ids = Ids::new(now);
+    for event in &batch.events {
+        let mapped = mapper::map_event(state, event, || ids.next());
+        state = mapped.state;
+        append(tx, thread_id, mapped.entries, now)?;
+        if let Some(update) = mapped.session {
+            harness_sessions::report(tx, thread_id, &update)?;
+        }
+        if event.kind == EventKind::TurnStarted {
+            harness_sessions::set_resumable(tx, thread_id)?;
+        }
+    }
+    ids.check()?;
+    save(tx, thread_id, &state)?;
+    if batch.exited {
+        settle(tx, thread_id, holder_id, ProcessEnd::Exited, now)?;
+    }
+    Ok(())
+}
+
+/// Commits the end of a process that can't say so itself.
+pub fn end_process(
+    context: &Context,
+    thread_id: &ThreadId,
+    holder_id: HolderId,
+    end: ProcessEnd,
+) -> rusqlite::Result<()> {
+    let now = (context.clock)();
+    let thread_id = thread_id.clone();
+    context
+        .database
+        .write(move |tx| settle(tx, &thread_id, &holder_id, end, now))
+}
+
+/// Settles everything that waited for a process that has ended.
+fn settle(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+    end: ProcessEnd,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let (holder_state, keep, outcome) = match end {
+        ProcessEnd::Exited => (HolderState::Exited, Keep::Unwritten, TurnOutcome::Failed),
+        ProcessEnd::HolderLost => (
+            HolderState::Lost,
+            Keep::Unsent,
+            TurnOutcome::Interrupted {
+                reason: InterruptReason::HolderLost,
+            },
+        ),
+        ProcessEnd::NeverStarted => (HolderState::Lost, Keep::Nothing, TurnOutcome::Failed),
+    };
+    holders::ended(tx, holder_id, holder_state)?;
+    harness_sessions::end_process(tx, thread_id)?;
+    let kept = outbox::settle(tx, thread_id, keep)?;
+    let state = harness_sessions::mapping(tx, thread_id)?;
+    let mut ids = Ids::new(now);
+    let mapped = mapper::process_ended(state, outcome, &kept, || ids.next());
+    ids.check()?;
+    append(tx, thread_id, mapped.entries, now)?;
+    save(tx, thread_id, &mapped.state)
+}
+
+fn append(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    entries: Vec<MappedEntry>,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    for MappedEntry { turn_id, body } in entries {
+        let entry = NewEntry {
+            timestamp: now,
+            turn_id,
+            body,
+        };
+        thread_log::append(tx, thread_id, entry)?;
+    }
+    Ok(())
+}
+
+/// Saves the mapper's state, and what the Thread is doing by it.
+fn save(tx: &mut WriteTx<'_>, thread_id: &ThreadId, state: &MappingState) -> rusqlite::Result<()> {
+    harness_sessions::set_mapping(tx, thread_id, state)?;
+    let state = if state.is_working() {
+        ThreadState::Working
+    } else {
+        ThreadState::Idle
+    };
+    threads::set_state(tx, thread_id, state)
+}
+
+/// Fresh ids for the mapper, which can't take a failure to make one. The transaction checks
+/// for it afterwards, and rolls back.
+struct Ids {
+    now: Timestamp,
+    failure: Option<io::Error>,
+}
+
+impl Ids {
+    fn new(now: Timestamp) -> Self {
+        Self { now, failure: None }
+    }
+
+    fn next(&mut self) -> Ulid {
+        random::ulid(self.now).unwrap_or_else(|error| {
+            self.failure = Some(error);
+            Ulid::from_u128(0)
+        })
+    }
+
+    fn check(self) -> rusqlite::Result<()> {
+        match self.failure {
+            Some(error) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
+            None => Ok(()),
+        }
+    }
+}

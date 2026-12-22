@@ -6,13 +6,13 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::{Home, next_event, outcome};
+use common::{Home, next_event, outcome, wait_for};
+use serde_json::Value;
 use stead_client::{Client, ClientEvent};
-use stead_daemon::database::outbox::{self, QueuedCommand};
 use stead_daemon::database::{Database, MIGRATIONS, WriteTx};
 use stead_daemon::serve::Options;
 use stead_daemon::session::{Requests, SteadyRequests};
-use stead_harness::{CommandBody, ContentBlock};
+use stead_harness::{Command, CommandId};
 use stead_protocol::request::{
     ErrorCode, MAX_MESSAGE_LEN, MAX_TITLE_LEN, Outcome, RequestBody, ResponseBody,
 };
@@ -21,8 +21,10 @@ use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, UuidV7};
 
-/// How the tests' Steady runs, answering the requests a released one does.
+/// How the tests' Steady runs, answering the requests a released one does. Its Harness takes
+/// what it is sent and never says a word, so whatever is in a Thread log is Steady's own.
 fn options(home: &Home) -> Options {
+    home.install(r#"exec cat >> "$0.stdin""#);
     Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
@@ -125,31 +127,24 @@ fn logged(home: &Home, thread_id: &ThreadId) -> Vec<Item> {
     }
 }
 
-/// The commands waiting for the Thread's Harness, as Steady finds them when it starts. No
-/// Steady may be running.
-fn queued(home: &Home, thread_id: &ThreadId) -> Vec<QueuedCommand> {
-    let paths = home.paths();
-    let now = Timestamp::from_unix_millis(0).unwrap();
-    let database = Database::open(
-        &paths.database(),
-        &paths.progress_note(),
-        MIGRATIONS,
-        now,
-        |_| (),
-    )
-    .unwrap();
-    database
-        .read(|connection| outbox::commands(connection, thread_id))
-        .unwrap()
+/// The first `count` things the Harness was sent after the handshake, once they are there:
+/// each prompt's text, or a control request's subtype.
+fn received(home: &Home, count: usize) -> Vec<String> {
+    let stdin = home.claude().with_extension("stdin");
+    wait_for("what the Harness is sent", || {
+        let sent = std::fs::read_to_string(&stdin).unwrap_or_default();
+        let whole = &sent[..sent.rfind('\n')?];
+        let received: Vec<String> = whole.lines().skip(1).map(prompt_or_control).collect();
+        (received.len() >= count).then_some(received)
+    })
 }
 
-/// The queued form of a message: a prompt with its text, tied to its item.
-fn is_prompt(queued: &QueuedCommand, text: &str, item_id: &ItemId) -> bool {
-    queued.item_id.as_ref() == Some(item_id)
-        && queued.command.body
-            == CommandBody::Prompt {
-                content: vec![ContentBlock::text(text)],
-            }
+fn prompt_or_control(line: &str) -> String {
+    let sent: Value = serde_json::from_str(line).unwrap();
+    let text = sent
+        .pointer("/message/content/0/text")
+        .or_else(|| sent.pointer("/request/subtype"));
+    text.and_then(Value::as_str).unwrap().to_owned()
 }
 
 fn client_request_id() -> UuidV7 {
@@ -228,7 +223,6 @@ fn a_sent_message_reaches_every_subscriber_at_once() {
     };
     assert!(items.is_empty(), "a new Thread's log is empty");
 
-    // No Harness runs, so only Steady can have written it.
     let item_id = send(&writer, &thread.id, "Hello");
     assert!(matches!(
         next_event(&viewer),
@@ -262,7 +256,7 @@ fn a_thread_works_from_the_message_that_starts_its_turn() {
 #[test]
 fn a_message_sent_again_under_its_id_is_accepted_once() {
     let home = Home::new();
-    let steady = home.start(options(&home));
+    let _steady = home.start(options(&home));
     let (client, _) = home.connect();
     let thread_id = create(&client, None).id;
     // As after a reconnect that raced the first try: every connection sends it at once.
@@ -287,12 +281,9 @@ fn a_message_sent_again_under_its_id_is_accepted_once() {
         logged(&home, &thread_id),
         [accepted_message(item_id.clone(), "Hello")]
     );
-    drop((client, clients));
-    drop(steady);
-
-    let queued = queued(&home, &thread_id);
-    assert_eq!(queued.len(), 1);
-    assert!(is_prompt(&queued[0], "Hello", item_id), "{queued:?}");
+    // What is sent once more would come before this.
+    send(&client, &thread_id, "Goodbye");
+    assert_eq!(received(&home, 2), ["Hello", "Goodbye"]);
 }
 
 /// Steady's requests over a database that fails once, after `thread_send` has made its
@@ -322,9 +313,9 @@ impl Requests for FailsOneSend {
 #[test]
 fn a_message_the_database_fails_leaves_no_half_of_itself_behind() {
     let home = Home::new();
-    let steady = home.start(Options {
+    let _steady = home.start(Options {
         requests: Arc::new(FailsOneSend::default()),
-        ..home.options()
+        ..options(&home)
     });
     let (client, _) = home.connect();
     let thread_id = create(&client, None).id;
@@ -336,11 +327,8 @@ fn a_message_the_database_fails_leaves_no_half_of_itself_behind() {
         logged(&home, &thread_id),
         [accepted_message(item_id.clone(), "Hello")]
     );
-    drop(client);
-    drop(steady);
-    let queued = queued(&home, &thread_id);
-    assert_eq!(queued.len(), 1);
-    assert!(is_prompt(&queued[0], "Hello", &item_id), "{queued:?}");
+    send(&client, &thread_id, "Goodbye");
+    assert_eq!(received(&home, 2), ["Hello", "Goodbye"]);
 }
 
 #[test]
@@ -371,15 +359,16 @@ fn a_message_needs_a_thread_and_text_that_fits_in_a_frame() {
         logged(&home, &thread_id),
         [accepted_message(item_id, &longest)]
     );
+    assert!(received(&home, 1) == [longest], "the Harness gets it whole");
 }
 
 #[test]
-fn an_interrupt_is_queued_behind_the_message_it_interrupts() {
+fn an_interrupt_follows_the_message_it_interrupts() {
     let home = Home::new();
-    let steady = home.start(options(&home));
+    let _steady = home.start(options(&home));
     let (client, _) = home.connect();
     let thread_id = create(&client, None).id;
-    let item_id = send(&client, &thread_id, "Hello");
+    send(&client, &thread_id, "Hello");
     for _ in 0..2 {
         let request = client.request_with_client_request_id(
             interrupt_request(&thread_id),
@@ -393,23 +382,14 @@ fn an_interrupt_is_queued_behind_the_message_it_interrupts() {
     // The Turn hasn't ended yet: the Harness says when it has.
     assert_eq!(list(&client)[0].state, ThreadState::Working);
     assert_eq!(logged(&home, &thread_id).len(), 1);
-    drop(client);
-    drop(steady);
-
-    let queued = queued(&home, &thread_id);
-    let [prompt, interrupt] = queued.as_slice() else {
-        panic!("the message, then one interrupt: {queued:?}");
-    };
-    assert!(is_prompt(prompt, "Hello", &item_id), "{prompt:?}");
-    assert_eq!(interrupt.command.body, CommandBody::Interrupt);
-    assert_eq!(interrupt.item_id, None);
-    assert_ne!(prompt.command.id, interrupt.command.id);
+    send(&client, &thread_id, "Goodbye");
+    assert_eq!(received(&home, 3), ["Hello", "interrupt", "Goodbye"]);
 }
 
 #[test]
 fn only_a_working_thread_can_be_interrupted() {
     let home = Home::new();
-    let steady = home.start(options(&home));
+    let _steady = home.start(options(&home));
     let (client, _) = home.connect();
     let thread_id = create(&client, None).id;
     assert_eq!(
@@ -421,10 +401,9 @@ fn only_a_working_thread_can_be_interrupted() {
         refusal(&client, interrupt_request(&nowhere)),
         ErrorCode::UnknownThread
     );
-    drop(client);
-    drop(steady);
     // Left behind, it would interrupt the Thread's next Turn.
-    assert_eq!(queued(&home, &thread_id), []);
+    send(&client, &thread_id, "Hello");
+    assert_eq!(received(&home, 1), ["Hello"]);
 }
 
 #[test]
@@ -439,4 +418,41 @@ fn a_database_from_before_threads_gains_them() {
     let thread = create(&client, None);
     send(&client, &thread.id, "Hello");
     assert_eq!(list(&client).len(), 1);
+}
+
+#[test]
+fn a_message_from_before_steady_ran_harnesses_is_sent_once_it_does() {
+    let home = Home::new();
+    let paths = home.paths();
+    let item_id = ItemId::new("01HF7YAT00OLDMESSAGE000000");
+    let thread_id = ThreadId::new("01HF7YAT00OLDTHREAD0000000");
+    let old = Command::prompt_text(CommandId::new("01HF7YAT00OLDCOMMAND000000"), "Old");
+    let statement = format!(
+        r#"INSERT INTO threads (id, cwd, state, profile)
+           VALUES ('{thread_id}', '/', '"working"', 'claude');
+           INSERT INTO outbox (command_id, thread_id, body, item_id)
+           VALUES ('{}', '{thread_id}', '{}', '{item_id}');"#,
+        old.id,
+        serde_json::to_string(&old.body).unwrap(),
+    );
+    paths.prepare().unwrap();
+    let now = Timestamp::from_unix_millis(0).unwrap();
+    let before = &MIGRATIONS[..2];
+    let database = Database::open(
+        &paths.database(),
+        &paths.progress_note(),
+        before,
+        now,
+        |_| (),
+    );
+    database
+        .unwrap()
+        .write(move |tx| tx.execute_batch(&statement))
+        .unwrap();
+
+    let _steady = home.start(options(&home));
+    assert_eq!(received(&home, 1), ["Old"]);
+    let (client, _) = home.connect();
+    send(&client, &thread_id, "New");
+    assert_eq!(received(&home, 2), ["Old", "New"]);
 }

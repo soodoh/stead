@@ -41,6 +41,13 @@ pub fn state(
         .optional()
 }
 
+/// The directory a Thread's Harness runs in. It fails when there is no such Thread.
+pub fn cwd(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<String> {
+    connection
+        .prepare_cached("SELECT cwd FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+}
+
 /// Records what a Thread is doing now.
 pub fn set_state(
     tx: &mut WriteTx<'_>,
