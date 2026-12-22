@@ -131,14 +131,16 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     forget_sessions(&work);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
-    let config = claude_config_dir();
+    // The default one is under the home directory, which is replaced anyway.
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    // A variable that isn't UTF-8 can't appear on the wire, which is JSON.
+    let environment = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
     let literals = literals(
         &work,
         std::env::home_dir().as_deref(),
-        std::env::var_os("CLAUDE_CONFIG_DIR")
-            .as_ref()
-            .and(config.as_deref()),
-        std::env::vars(),
+        config.as_deref(),
+        environment,
     );
     let transcript = scrub::transcript(&recorded?, &literals)?;
 

@@ -6,8 +6,8 @@
 //! - **Identifiers** (uuids, `msg_`, `toolu_` and `req_` ids) are numbered in the order they
 //!   appear, so every reference to one still matches. A uuid the adapter wrote to stdin is
 //!   kept, because a replay derives it again.
-//! - **Paths, email addresses and secrets** get placeholders, including ones that Claude
-//!   split across streamed fragments.
+//! - **Paths, email addresses, secrets and AWS resource names** get placeholders, including
+//!   ones that Claude split across streamed fragments.
 //! - **What describes the recording machine** (command, skill, plugin and model catalogues,
 //!   the account, clocks and thinking signatures) is blanked.
 //!
