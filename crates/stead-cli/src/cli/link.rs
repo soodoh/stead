@@ -9,13 +9,13 @@ use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 
 use super::ExitStatus;
 use crate::build;
-use crate::connect::{EnvironmentName, format_rejection, rejection_exit_status};
+use crate::connect::{ConnectError, EnvironmentName};
 
 /// Why a command stopped, and how `stead` exits for it.
 #[derive(Debug)]
 pub(super) struct Failure {
     pub status: ExitStatus,
-    /// What to tell the user, if anything.
+    /// The line to tell the user, if any.
     pub message: Option<String>,
 }
 
@@ -24,7 +24,20 @@ impl Failure {
     pub fn request(message: impl Into<String>) -> Self {
         Self {
             status: ExitStatus::UsageOrRequestError,
-            message: Some(message.into()),
+            message: Some(format!("stead: {}", message.into())),
+        }
+    }
+
+    /// Why connecting failed. A refusal from Steady is printed as it stands, since it says
+    /// what to do.
+    pub fn connect(error: &ConnectError) -> Self {
+        let message = match error {
+            ConnectError::Rejected { .. } => error.to_string(),
+            _ => format!("stead: {error}"),
+        };
+        Self {
+            status: error.exit_status(),
+            message: Some(message),
         }
     }
 
@@ -42,7 +55,7 @@ impl Failure {
 }
 
 /// A connected [`Client`], read by one command.
-pub(super) struct Session<'a> {
+pub(super) struct Link<'a> {
     client: &'a Client,
     /// How long a dropped connection may take to come back.
     patience: Duration,
@@ -50,7 +63,7 @@ pub(super) struct Session<'a> {
     give_up_at: Option<Instant>,
 }
 
-impl<'a> Session<'a> {
+impl<'a> Link<'a> {
     pub fn new(client: &'a Client, patience: Duration) -> Self {
         Self {
             client,
@@ -73,7 +86,7 @@ impl<'a> Session<'a> {
         };
         let event = event.map_err(|_| Failure {
             status: ExitStatus::SteadyUnreachable,
-            message: Some("lost the connection to Steady".to_owned()),
+            message: Some("stead: lost the connection to Steady".to_owned()),
         })?;
         self.note(event)
     }
@@ -90,14 +103,15 @@ impl<'a> Session<'a> {
             ClientEvent::Connected { .. } => self.give_up_at = None,
             ClientEvent::Disconnected => self.give_up_at = Some(Instant::now() + self.patience),
             ClientEvent::Rejected { reason } => {
-                return Err(Failure {
-                    status: rejection_exit_status(reason),
-                    message: Some(format_rejection(
-                        reason,
-                        &build::current(),
-                        &EnvironmentName::Local,
-                    )),
-                });
+                return Err(Failure::connect(&ConnectError::Rejected {
+                    environment: EnvironmentName::Local,
+                    reason: Box::new(reason.clone()),
+                    client_build: Box::new(build::current()),
+                }));
+            }
+            // At first, or again after a reconnect: either way nothing more will arrive.
+            ClientEvent::SubscribeFailed { error, .. } => {
+                return Err(Failure::request(error.message.as_str()));
             }
             _ => {}
         }

@@ -574,3 +574,17 @@ fn show_follow_json_prints_an_item_per_line_and_again_when_it_changes() {
         ]
     );
 }
+
+#[test]
+fn show_follow_ends_when_the_thread_is_gone_after_a_reconnect() {
+    let world = World::new("thread-follow-gone");
+    world.append([message(1, "m1", "Hi")]);
+    let mut following = Following::start(&world, &[]);
+    following.wait_for("user: Hi\n");
+
+    world.steady.remove_thread_log(&ThreadId::new(THREAD));
+    world.steady.disconnect_clients();
+
+    let status = wait_for(|| following.child.try_wait().unwrap()).expect("--follow ends");
+    assert_eq!(status.code(), Some(2));
+}

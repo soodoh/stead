@@ -180,28 +180,21 @@ impl Transcript {
         let new_status = shown.status.replace(status) != Some(status);
         let from = std::mem::replace(&mut shown.len, output.len());
         let added = output.get(from..).unwrap_or_default();
-        let heading = |status: String| format!("tool: {} ({status})", one_line(title));
+        let heading = |status: &str| format!("tool: {} ({status})", one_line(title));
+        let status = wire_name(&status).replace('_', " ");
         if from == 0 && new_status {
-            self.line(
-                out,
-                &item.id,
-                &heading(wire_name(&status).replace('_', " ")),
-            );
+            self.line(out, &item.id, &heading(&status));
             out.push_str(self.finish());
         }
         if !added.is_empty() {
             if self.last.as_ref() != Some(&item.id) {
-                self.line(out, &item.id, &heading("continued".to_owned()));
+                self.line(out, &item.id, &heading("continued"));
                 out.push_str(self.finish());
             }
             self.body(out, added);
         }
         if from != 0 && new_status {
-            self.line(
-                out,
-                &item.id,
-                &heading(wire_name(&status).replace('_', " ")),
-            );
+            self.line(out, &item.id, &heading(&status));
             out.push_str(self.finish());
         }
     }

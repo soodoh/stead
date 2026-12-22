@@ -13,12 +13,11 @@ use serde_json::json;
 use stead_client::ClientEvent;
 use stead_protocol::request::{RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread_log::{
-    Entry, EntryBody, ItemId, Items, Patch, ThreadId, TurnOutcome, fold,
-};
+use stead_protocol::thread::Thread;
+use stead_protocol::thread_log::{ItemId, Items, ThreadId, TurnOutcome, changed_item, fold};
 
+use super::link::{Failure, Link};
 use super::output::{Transcript, outcome_name, thread_line};
-use super::session::{Failure, Session};
 use super::turn::TurnWatch;
 use super::{Cli, ExitStatus};
 
@@ -90,37 +89,33 @@ impl Target {
     }
 }
 
-/// Runs `command` over a connected `session`.
+/// Runs `command` over a connected `link`.
 pub(super) fn run(
     command: &ThreadCommand,
     cli: &Cli,
-    session: &mut Session<'_>,
+    link: &mut Link<'_>,
     stdout: &mut impl Write,
 ) -> Result<ExitStatus, Failure> {
-    let mut command_run = Run {
-        cli,
-        session,
-        stdout,
-    };
+    let mut invocation = Invocation { cli, link, stdout };
     match command {
-        ThreadCommand::New { cwd, title } => command_run.new_thread(cwd.as_deref(), title.clone()),
-        ThreadCommand::List => command_run.list(),
+        ThreadCommand::New { cwd, title } => invocation.new_thread(cwd.as_deref(), title.clone()),
+        ThreadCommand::List => invocation.list(),
         ThreadCommand::Send { text, target, wait } => {
-            command_run.send(target.id(), text.clone(), *wait)
+            invocation.send(target.id(), text.clone(), *wait)
         }
-        ThreadCommand::Interrupt { target } => command_run.interrupt(target.id()),
-        ThreadCommand::Show { target, follow } => command_run.show(target.id(), *follow),
+        ThreadCommand::Interrupt { target } => invocation.interrupt(target.id()),
+        ThreadCommand::Show { target, follow } => invocation.show(target.id(), *follow),
     }
 }
 
-/// One command being run.
-struct Run<'a, 'c, W> {
+/// One command being carried out.
+struct Invocation<'a, 'c, W> {
     cli: &'a Cli,
-    session: &'a mut Session<'c>,
+    link: &'a mut Link<'c>,
     stdout: &'a mut W,
 }
 
-impl<W: Write> Run<'_, '_, W> {
+impl<W: Write> Invocation<'_, '_, W> {
     fn new_thread(
         &mut self,
         cwd: Option<&str>,
@@ -130,21 +125,19 @@ impl<W: Write> Run<'_, '_, W> {
             cwd: absolute(cwd.unwrap_or("."))?,
             title,
         };
-        let ResponseBody::ThreadCreated { thread } = self.session.call(body, |_| {})? else {
+        let ResponseBody::ThreadCreated { thread } = self.link.call(body, |_| {})? else {
             return Err(unexpected_response());
         };
         if self.cli.json {
             self.print_line(&to_json(&thread)?)?;
-        } else if self.cli.quiet {
-            self.print_line(thread.id.as_str())?;
         } else {
-            self.print_line(&thread_line(&thread))?;
+            self.print_thread(&thread)?;
         }
         Ok(ExitStatus::Ok)
     }
 
     fn list(&mut self) -> Result<ExitStatus, Failure> {
-        let response = self.session.call(RequestBody::ThreadList, |_| {})?;
+        let response = self.link.call(RequestBody::ThreadList, |_| {})?;
         let ResponseBody::ThreadList { threads } = response else {
             return Err(unexpected_response());
         };
@@ -152,11 +145,7 @@ impl<W: Write> Run<'_, '_, W> {
             self.print_line(&to_json(&threads)?)?;
         } else {
             for thread in &threads {
-                if self.cli.quiet {
-                    self.print_line(thread.id.as_str())?;
-                } else {
-                    self.print_line(&thread_line(thread))?;
-                }
+                self.print_thread(thread)?;
             }
         }
         Ok(ExitStatus::Ok)
@@ -170,21 +159,19 @@ impl<W: Write> Run<'_, '_, W> {
     ) -> Result<ExitStatus, Failure> {
         // Subscribed before the message is sent, so that every entry after it arrives, in
         // order.
-        let subscription = if wait {
-            Some(self.subscribe(&thread_id)?)
-        } else {
-            None
-        };
+        if wait {
+            self.subscribe(&thread_id)?;
+        }
         let mut early = Vec::new();
         let body = RequestBody::ThreadSend {
             thread_id: thread_id.clone(),
             text,
         };
-        let response = self.session.call(body, |event| early.push(event))?;
+        let response = self.link.call(body, |event| early.push(event))?;
         let ResponseBody::ThreadSent { item_id } = response else {
             return Err(unexpected_response());
         };
-        if subscription.is_none() {
+        if !wait {
             let sent = json!({ "thread_id": thread_id, "item_id": item_id });
             self.report(&sent, "sent")?;
             return Ok(ExitStatus::Ok);
@@ -195,7 +182,7 @@ impl<W: Write> Run<'_, '_, W> {
         let (turn_id, outcome) = loop {
             let event = match early.next() {
                 Some(event) => event,
-                None => self.session.next_event()?,
+                None => self.link.next_event()?,
             };
             match event {
                 ClientEvent::ThreadLogEntry { entry, .. } => {
@@ -232,7 +219,7 @@ impl<W: Write> Run<'_, '_, W> {
         let body = RequestBody::ThreadInterrupt {
             thread_id: thread_id.clone(),
         };
-        let response = self.session.call(body, |_| {})?;
+        let response = self.link.call(body, |_| {})?;
         let ResponseBody::ThreadInterruptRequested = response else {
             return Err(unexpected_response());
         };
@@ -260,7 +247,7 @@ impl<W: Write> Run<'_, '_, W> {
 
         loop {
             let mut changed = Vec::new();
-            let mut next = Some(self.session.next_event()?);
+            let mut next = Some(self.link.next_event()?);
             let mut taken = 0;
             // Entries that are already waiting are printed together, so that a fast stream
             // repeats an item's JSON less often.
@@ -283,17 +270,13 @@ impl<W: Write> Run<'_, '_, W> {
                         ..
                     } if subscription_id == subscription => {
                         items = replaced;
-                        changed = items
-                            .as_slice()
-                            .iter()
-                            .map(|item| item.id.clone())
-                            .collect();
+                        changed = ids(&items);
                     }
                     _ => {}
                 }
                 taken += 1;
                 next = if taken < FOLLOW_BATCH {
-                    self.session.waiting_event()?
+                    self.link.waiting_event()?
                 } else {
                     None
                 };
@@ -306,23 +289,18 @@ impl<W: Write> Run<'_, '_, W> {
     /// its snapshot.
     fn subscribe(&mut self, thread_id: &ThreadId) -> Result<(SubscriptionId, Items), Failure> {
         let subscription = self
-            .session
+            .link
             .client()
             .subscribe_thread_log(thread_id.clone(), None);
         loop {
-            match self.session.next_event()? {
-                ClientEvent::ThreadLogSnapshot {
-                    subscription_id,
-                    items,
-                    ..
-                } if subscription_id == subscription => return Ok((subscription, items)),
-                ClientEvent::SubscribeFailed {
-                    subscription_id,
-                    error,
-                } if subscription_id == subscription => {
-                    return Err(Failure::request(error.message));
-                }
-                _ => {}
+            if let ClientEvent::ThreadLogSnapshot {
+                subscription_id,
+                items,
+                ..
+            } = self.link.next_event()?
+                && subscription_id == subscription
+            {
+                return Ok((subscription, items));
             }
         }
     }
@@ -345,6 +323,15 @@ impl<W: Write> Run<'_, '_, W> {
             }
         }
         self.print(&out)
+    }
+
+    /// A Thread in plain text: its line, or only its id with `--quiet`.
+    fn print_thread(&mut self, thread: &Thread) -> Result<(), Failure> {
+        if self.cli.quiet {
+            self.print_line(thread.id.as_str())
+        } else {
+            self.print_line(&thread_line(thread))
+        }
     }
 
     /// Prints what a command did: `json` with `--json`, nothing with `--quiet`, else
@@ -371,17 +358,13 @@ impl<W: Write> Run<'_, '_, W> {
     }
 }
 
-/// The id of the item that folding `entry` adds or changes.
-fn changed_item(entry: &Entry) -> ItemId {
-    match &entry.body {
-        EntryBody::Create { item } => item.id.clone(),
-        // The id `fold` gives the placeholder.
-        EntryBody::Patch {
-            item_id,
-            patch: Patch::Unknown { .. },
-        } => ItemId::new(format!("{item_id}#{}", entry.seq)),
-        EntryBody::Patch { item_id, .. } => item_id.clone(),
-    }
+/// The ids of every item, in order.
+fn ids(items: &Items) -> Vec<ItemId> {
+    items
+        .as_slice()
+        .iter()
+        .map(|item| item.id.clone())
+        .collect()
 }
 
 /// `path` made absolute against the current directory, as Steady needs it.

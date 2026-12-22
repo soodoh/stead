@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::process::Command;
 
 use common::e2e::E2e;
-use serde_json::Value;
+use serde_json::{Value, json};
 use stead_fake_harness::{Action, Scenario, TurnSpec};
 
 /// Runs `stead` with `args`, asserts it exits with `code`, and returns its standard output.
@@ -162,6 +162,41 @@ fn an_interrupted_or_failed_turn_makes_send_wait_exit_1() {
         .unwrap();
     assert_eq!(outcome, "interrupted (user)\n");
     assert_eq!(waiter.wait().unwrap().code(), Some(1));
+
+    // A message sent while the agent works gets its own Turn's outcome.
+    let waits = TurnSpec::new()
+        .with_action(Action::text(["Busy"]))
+        .with_action(Action::wait_for_interrupt());
+    let answers = TurnSpec::new().with_action(Action::text(["Later"]));
+    e2e.script_claude(&Scenario::claude().with_turn(waits).with_turn(answers));
+    let thread = new_thread(&e2e);
+    let sent = json_of(&run(
+        on(&e2e, &thread, &["thread", "send", "First", "--json"]),
+        0,
+    ));
+    assert_eq!(sent["thread_id"], *thread);
+    assert!(sent["item_id"].is_string(), "{sent}");
+    let mut follow = e2e.spawn(on(&e2e, &thread, &["thread", "show", "--follow", "--json"]));
+    let mut items = BufReader::new(follow.stdout.take().unwrap())
+        .lines()
+        .map(|line| json_of(&line.unwrap()));
+    assert!(items.any(|item| item["text"] == "Busy"));
+    let mut waiter = e2e.spawn(on(&e2e, &thread, &["thread", "send", "Second", "--wait"]));
+    assert!(items.any(|item| item["text"] == "Second"));
+
+    assert_eq!(
+        json_of(&run(
+            on(&e2e, &thread, &["thread", "interrupt", "--json"]),
+            0
+        )),
+        json!({ "thread_id": thread })
+    );
+    let mut outcome = String::new();
+    BufReader::new(waiter.stdout.take().unwrap())
+        .read_line(&mut outcome)
+        .unwrap();
+    assert_eq!(outcome, "completed\n");
+    assert_eq!(waiter.wait().unwrap().code(), Some(0));
 
     // A Harness that dies mid-Turn fails it.
     let dies = TurnSpec::new().with_action(Action::exit(3));

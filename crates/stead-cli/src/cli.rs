@@ -1,7 +1,7 @@
 //! The `stead` command-line interface: global flags, command tree and frozen exit codes.
 
+mod link;
 mod output;
-mod session;
 mod thread;
 mod turn;
 
@@ -13,8 +13,8 @@ use clap::builder::NonEmptyStringValueParser;
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 
-use crate::connect::{ConnectError, Connections, EnvironmentName, LocalConnectConfig};
-use session::Session;
+use crate::connect::{Connections, EnvironmentName, LocalConnectConfig};
+use link::{Failure, Link};
 pub use thread::ThreadCommand;
 
 /// Frozen exit-code contract documented in `stead --help`.
@@ -172,40 +172,37 @@ pub fn run_parsed(
     if !cli.auto_start_policy().allows_auto_start() {
         local_config.auto_start = AutoStartPolicy::NoAutoStart;
     }
-    let timeout = local_config.start_timeout;
-    let connections = match Connections::connect_local(local_config) {
-        Ok(connections) => connections,
-        Err(error) => {
-            let _ = writeln!(stderr, "stead: {error}");
-            return error.exit_status();
-        }
-    };
-
-    if let Err(error) = connections.wait_connected(&EnvironmentName::Local, timeout) {
-        if matches!(error, ConnectError::Rejected { .. }) {
-            let _ = writeln!(stderr, "{error}");
-        } else {
-            let _ = writeln!(stderr, "stead: {error}");
-        }
-        return error.exit_status();
-    }
-
-    let Some(Command::Thread(command)) = &cli.command else {
-        return ExitStatus::Ok;
-    };
-    let client = connections
-        .local()
-        .expect("connect_local connects the local Environment");
-    let mut session = Session::new(client, timeout);
-    match thread::run(command, cli, &mut session, stdout) {
+    match connect_and_run(cli, local_config, stdout) {
         Ok(status) => status,
         Err(failure) => {
             if let Some(message) = &failure.message {
-                let _ = writeln!(stderr, "stead: {message}");
+                let _ = writeln!(stderr, "{message}");
             }
             failure.status
         }
     }
+}
+
+/// Connects to the local Steady, then runs the command, if there is one.
+fn connect_and_run(
+    cli: &Cli,
+    local_config: LocalConnectConfig,
+    stdout: &mut impl Write,
+) -> Result<ExitStatus, Failure> {
+    let timeout = local_config.start_timeout;
+    let connections =
+        Connections::connect_local(local_config).map_err(|error| Failure::connect(&error))?;
+    connections
+        .wait_connected(&EnvironmentName::Local, timeout)
+        .map_err(|error| Failure::connect(&error))?;
+
+    let Some(Command::Thread(command)) = &cli.command else {
+        return Ok(ExitStatus::Ok);
+    };
+    let client = connections
+        .local()
+        .expect("connect_local connects the local Environment");
+    thread::run(command, cli, &mut Link::new(client, timeout), stdout)
 }
 
 #[cfg(test)]

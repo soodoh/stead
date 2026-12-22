@@ -4,8 +4,12 @@
 //! Turn or wait for a later one. The Harness echoes it once a Turn takes it, and that echo
 //! anchors its item in an entry that names the Turn. A message Steady gave up on gets a
 //! Turn with nothing in it instead.
+//!
+//! That empty Turn doesn't say which messages were given up on. If the Harness dies holding
+//! an earlier one while this one still waits to reach it, the empty Turn is taken for this
+//! message's too.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use stead_protocol::thread_log::{Entry, EntryBody, ItemId, ItemKind, Patch, TurnId, TurnOutcome};
 
@@ -19,8 +23,8 @@ pub(super) struct TurnWatch {
     echoed: bool,
     /// The message's Turn, once known.
     turn: Option<TurnId>,
-    /// The Turns that started after the message, and whether each is still empty.
-    later: BTreeMap<TurnId, bool>,
+    /// The Turns that started after the message and have nothing in them yet.
+    empty: BTreeSet<TurnId>,
 }
 
 impl TurnWatch {
@@ -30,7 +34,7 @@ impl TurnWatch {
             sent: false,
             echoed: false,
             turn: None,
-            later: BTreeMap::new(),
+            empty: BTreeSet::new(),
         }
     }
 
@@ -48,7 +52,7 @@ impl TurnWatch {
                 if self.echoed && self.turn.is_none() {
                     self.turn = Some(turn_id.clone());
                 }
-                self.later.insert(turn_id, true);
+                self.empty.insert(turn_id);
                 return None;
             }
             EntryBody::Create { item } => {
@@ -57,10 +61,7 @@ impl TurnWatch {
                     let is_ours = match &self.turn {
                         Some(turn) => turn == turn_id,
                         // A Turn Steady gave up on never completed.
-                        None => {
-                            outcome != TurnOutcome::Completed
-                                && self.later.get(turn_id) == Some(&true)
-                        }
+                        None => outcome != TurnOutcome::Completed && self.empty.contains(turn_id),
                     };
                     return is_ours.then(|| (turn_id.clone(), outcome));
                 }
@@ -74,8 +75,8 @@ impl TurnWatch {
             }
             EntryBody::Patch { .. } => {}
         }
-        if let Some(empty) = turn_id.and_then(|turn_id| self.later.get_mut(turn_id)) {
-            *empty = false;
+        if let Some(turn_id) = turn_id {
+            self.empty.remove(turn_id);
         }
         None
     }
