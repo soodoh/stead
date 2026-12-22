@@ -1,0 +1,138 @@
+import { describe, expect, test } from "bun:test";
+import {
+	CodecError,
+	decodeFrame,
+	encodeFrame,
+	type Frame,
+	MAX_FRAME_LEN,
+} from "../src/codec.ts";
+
+// Spelled out independently of MAX_FRAME_LEN so the test pins the spec's 16 MiB cap.
+const MIB_16 = 16 * 1024 * 1024;
+
+function protocolErrorFrame(reason: string): Frame {
+	return { kind: "control", frame: { type: "protocol_error", reason } };
+}
+
+function streamFrame(streamId: number, bytes: Uint8Array): Frame {
+	return { kind: "stream", streamId, bytes };
+}
+
+describe("wire codec", () => {
+	test("encodes and decodes a JSON control frame as a text message", () => {
+		const frame = protocolErrorFrame("bye");
+		const encoded = encodeFrame(frame);
+		expect(encoded).toBe('{"type":"protocol_error","reason":"bye"}');
+		expect(decodeFrame(encoded)).toEqual(frame);
+	});
+
+	test("encodes and decodes a binary stream frame with a u32 big-endian stream id", () => {
+		const payload = new Uint8Array([0x1b, 0x5b, 0x30, 0x6d, 0xff]);
+		const frame = streamFrame(0x0102_0304, payload);
+		const encoded = encodeFrame(frame);
+		expect(encoded).toEqual(
+			new Uint8Array([1, 2, 3, 4, 0x1b, 0x5b, 0x30, 0x6d, 0xff]),
+		);
+		expect(decodeFrame(encoded)).toEqual(frame);
+	});
+
+	test("handles empty stream payloads and max u32 stream ids", () => {
+		const frame = streamFrame(0xffff_ffff, new Uint8Array());
+		const encoded = encodeFrame(frame);
+		expect(encoded).toEqual(new Uint8Array([0xff, 0xff, 0xff, 0xff]));
+		expect(decodeFrame(encoded)).toEqual(frame);
+	});
+
+	test("round-trips a binary message of exactly 16 MiB", () => {
+		expect(MAX_FRAME_LEN).toBe(MIB_16);
+		const payload = new Uint8Array(MIB_16 - 4);
+		payload.fill(0xab);
+		const frame = streamFrame(1, payload);
+		const encoded = encodeFrame(frame);
+		expect(encoded).toBeInstanceOf(Uint8Array);
+		expect((encoded as Uint8Array).byteLength).toBe(MIB_16);
+		expect(decodeFrame(encoded)).toEqual(frame);
+	});
+
+	test("rejects encoding or decoding frames over 16 MiB", () => {
+		const overStream = streamFrame(1, new Uint8Array(MIB_16 - 3));
+		expect(() => encodeFrame(overStream)).toThrow(CodecError);
+		try {
+			encodeFrame(overStream);
+		} catch (error) {
+			expect(error).toBeInstanceOf(CodecError);
+			const codecError = error as CodecError;
+			expect(codecError.code).toBe("frame_too_large");
+			expect(codecError.message).toBe(
+				`frame of ${MIB_16 + 1} bytes is over the ${MIB_16}-byte (16 MiB) limit`,
+			);
+			expect(codecError.closingFrame()).toEqual({
+				type: "protocol_error",
+				reason: codecError.message,
+			});
+		}
+
+		expect(() => decodeFrame(new Uint8Array(MIB_16 + 1))).toThrow(CodecError);
+		expect(() => decodeFrame(" ".repeat(MIB_16 + 1))).toThrow(CodecError);
+	});
+
+	test("enforces the 16 MiB cap on UTF-8 byte length for multi-byte text frames", () => {
+		// U+00E9 ("é") is 1 UTF-16 code unit but 2 UTF-8 bytes.
+		// Build a valid JSON control frame whose UTF-16 length is well under 16 MiB
+		// while its UTF-8 byte length is 16 MiB + 1.
+		const prefix = '{"type":"protocol_error","reason":"';
+		const suffix = '"}';
+		const overhead = prefix.length + suffix.length; // 37 ASCII bytes
+		// Need 16_777_216 + 1 - 37 = 16_777_180 UTF-8 bytes -> 8_388_590 "é" chars (8.39M UTF-16 code units).
+		const repeated = "é".repeat((MIB_16 + 1 - overhead) / 2);
+		const overText = `${prefix}${repeated}${suffix}`;
+		expect(overText.length).toBeLessThan(MIB_16);
+		expect(() => decodeFrame(overText)).toThrow(CodecError);
+		expect(() => encodeFrame(protocolErrorFrame(repeated))).toThrow(CodecError);
+	});
+
+	test("rejects binary frames shorter than the 4-byte stream id", () => {
+		try {
+			decodeFrame(new Uint8Array([0, 0, 7]));
+			expect.unreachable("should have thrown CodecError");
+		} catch (error) {
+			expect(error).toBeInstanceOf(CodecError);
+			const codecError = error as CodecError;
+			expect(codecError.code).toBe("missing_stream_id");
+			expect(codecError.message).toBe(
+				"stream frame of 3 bytes is too short for its 4-byte stream id",
+			);
+		}
+	});
+
+	test("rejects malformed or unknown JSON control frames", () => {
+		for (const input of [
+			"not json",
+			"null",
+			"[]",
+			"{}",
+			'{"type":123}',
+			'{"type":"nope"}',
+		]) {
+			try {
+				decodeFrame(input);
+				expect.unreachable(`expected ${input} to throw CodecError`);
+			} catch (error) {
+				expect(error).toBeInstanceOf(CodecError);
+				expect((error as CodecError).code).toBe("invalid_control_frame");
+			}
+		}
+	});
+
+	test("rejects invalid stream ids when encoding", () => {
+		for (const badId of [-1, 1.5, 0x1_0000_0000, Number.NaN]) {
+			try {
+				encodeFrame(streamFrame(badId, new Uint8Array()));
+				expect.unreachable(`expected streamId ${badId} to throw CodecError`);
+			} catch (error) {
+				expect(error).toBeInstanceOf(CodecError);
+				expect((error as CodecError).code).toBe("invalid_stream_id");
+			}
+		}
+	});
+});

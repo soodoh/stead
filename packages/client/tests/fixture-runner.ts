@@ -1,0 +1,341 @@
+import {
+	type Build,
+	Client,
+	type ClientConfig,
+	type ClientKind,
+	type Clock,
+	createInMemoryTransport,
+	type InMemoryServerEnd,
+	type InMemoryTransport,
+	PROTOCOL_MAJOR,
+	type RequestBody,
+	type UuidV7,
+} from "../src/index.ts";
+
+interface ClientSetup {
+	protocol_major?: number;
+	build?: Build;
+	capabilities?: string[];
+	client_kind?: ClientKind;
+}
+
+interface ServerSetup {
+	build: Build;
+}
+
+export interface FixtureSetup {
+	step: "setup";
+	about: string;
+	server: ServerSetup;
+	client?: ClientSetup;
+	skip_client_run?: string;
+}
+
+export type FixtureAction =
+	| { type: "drop_transport" }
+	| { type: "advance_clock"; millis: number }
+	| {
+			type: "request";
+			body: unknown;
+			client_request_id?: UuidV7;
+	  }
+	| { type: "subscribe"; thread_id: string; cursor?: unknown }
+	| { type: "unsubscribe"; subscription_id: number };
+
+export type FixtureStep =
+	| { step: "server"; frame: unknown }
+	| { step: "client"; frame: unknown }
+	| { step: "server_closes" }
+	| { step: "append"; thread_id: string; entries: unknown[] }
+	| {
+			step: "replace_thread_log";
+			thread_id: string;
+			epoch: string;
+			entries: unknown[];
+	  }
+	| { step: "client_event"; event: unknown }
+	| { step: "action"; action: FixtureAction };
+
+export interface FixtureScript {
+	setup: FixtureSetup;
+	steps: FixtureStep[];
+}
+
+const KNOWN_STEPS = new Set([
+	"server",
+	"client",
+	"server_closes",
+	"append",
+	"replace_thread_log",
+	"client_event",
+	"action",
+]);
+
+const KNOWN_ACTIONS = new Set([
+	"drop_transport",
+	"advance_clock",
+	"request",
+	"subscribe",
+	"unsubscribe",
+]);
+
+export function parseScript(text: string): FixtureScript {
+	const rawLines = text
+		.split(/\r?\n/)
+		.map((line, index) => ({ line: line.trim(), lineNumber: index + 1 }))
+		.filter(({ line }) => line.length > 0);
+
+	const first = rawLines[0];
+	if (first === undefined) {
+		throw new Error("the script is empty");
+	}
+	const setup = JSON.parse(first.line) as Partial<FixtureSetup>;
+	if (setup.step !== "setup" || setup.server?.build === undefined) {
+		throw new Error("line 1 must be the setup step");
+	}
+
+	const steps: FixtureStep[] = [];
+	for (const { line, lineNumber } of rawLines.slice(1)) {
+		const parsed = JSON.parse(line) as {
+			step?: unknown;
+			action?: { type?: unknown };
+		};
+		if (typeof parsed.step !== "string" || !KNOWN_STEPS.has(parsed.step)) {
+			throw new Error(
+				`line ${lineNumber}: unknown step ${JSON.stringify(parsed.step)}`,
+			);
+		}
+		if (parsed.step === "action") {
+			const actionType = parsed.action?.type;
+			if (typeof actionType !== "string" || !KNOWN_ACTIONS.has(actionType)) {
+				throw new Error(
+					`line ${lineNumber}: unknown action ${JSON.stringify(actionType)}`,
+				);
+			}
+		}
+		steps.push(parsed as FixtureStep);
+	}
+
+	return { setup: setup as FixtureSetup, steps };
+}
+
+class FixtureClock implements Clock {
+	private currentMs = 0;
+	private nextHandle = 1;
+	private readonly timers = new Map<
+		number,
+		{ atMs: number; callback: () => void }
+	>();
+
+	now(): number {
+		return this.currentMs;
+	}
+
+	setTimeout(callback: () => void, delayMs: number): number {
+		const handle = this.nextHandle++;
+		this.timers.set(handle, {
+			atMs: this.currentMs + Math.max(0, delayMs),
+			callback,
+		});
+		return handle;
+	}
+
+	clearTimeout(handle: unknown): void {
+		if (typeof handle === "number") {
+			this.timers.delete(handle);
+		}
+	}
+
+	/** Fires the earliest scheduled timer (if any) to drive a scheduled reconnect. */
+	fireNextTimer(): boolean {
+		let earliestHandle: number | undefined;
+		let earliestAt = Number.POSITIVE_INFINITY;
+		for (const [handle, timer] of this.timers) {
+			if (timer.atMs < earliestAt) {
+				earliestAt = timer.atMs;
+				earliestHandle = handle;
+			}
+		}
+		if (earliestHandle === undefined) {
+			return false;
+		}
+		const timer = this.timers.get(earliestHandle);
+		this.timers.delete(earliestHandle);
+		this.currentMs = earliestAt;
+		timer?.callback();
+		return true;
+	}
+}
+
+function getOrReconnect(
+	current: InMemoryServerEnd | null,
+	transport: InMemoryTransport,
+	clock: FixtureClock,
+	line: number,
+): { server: InMemoryServerEnd } | { error: string } {
+	if (current !== null) {
+		return { server: current };
+	}
+	let accepted = transport.accept();
+	while (accepted === undefined && clock.fireNextTimer()) {
+		accepted = transport.accept();
+	}
+	if (accepted === undefined) {
+		return { error: `line ${line}: the client didn't connect` };
+	}
+	return { server: accepted };
+}
+
+function decodeClientControlFrame(
+	message: string | Uint8Array,
+	line: number,
+): { frame: unknown } | { error: string } {
+	if (typeof message !== "string") {
+		return {
+			error: `line ${line}: the client sent a binary frame instead of a JSON control frame`,
+		};
+	}
+	try {
+		return { frame: JSON.parse(message) as unknown };
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		return {
+			error: `line ${line}: the client sent a frame that isn't JSON: ${detail}`,
+		};
+	}
+}
+
+/**
+ * Plays `script` in client mode against `Client` over an in-memory transport.
+ * Returns `undefined` on success, or an error string describing the first divergence.
+ */
+export function playScriptAgainstClient(
+	script: FixtureScript,
+): string | undefined {
+	const clientSetup = script.setup.client;
+	const config: ClientConfig = {
+		protocolMajor: clientSetup?.protocol_major ?? PROTOCOL_MAJOR,
+		build: clientSetup?.build ?? script.setup.server.build,
+		capabilities: clientSetup?.capabilities ?? [],
+		clientKind: clientSetup?.client_kind ?? "stead",
+		auth: { type: "local" },
+	};
+
+	const clock = new FixtureClock();
+	const transport = createInMemoryTransport();
+	const client = Client.connect({
+		config,
+		dial: transport.dial,
+		clock,
+		backoff: { initialMs: 1, maxMs: 1, jitter: 0 },
+	});
+
+	let current: InMemoryServerEnd | null = null;
+	try {
+		for (const [index, step] of script.steps.entries()) {
+			// Line 1 is setup.
+			const line = index + 2;
+
+			switch (step.step) {
+				case "server": {
+					const conn = getOrReconnect(current, transport, clock, line);
+					if ("error" in conn) {
+						return conn.error;
+					}
+					current = conn.server;
+					current.sendJson(step.frame);
+					break;
+				}
+				case "server_closes": {
+					if (current === null) {
+						return `line ${line}: no connection is open to close`;
+					}
+					current.close();
+					current = null;
+					break;
+				}
+				case "client": {
+					const conn = getOrReconnect(current, transport, clock, line);
+					if ("error" in conn) {
+						return conn.error;
+					}
+					current = conn.server;
+					const raw = current.receive();
+					if (raw === undefined) {
+						const suffix = current.isClosed()
+							? "closed the connection"
+							: "sent nothing";
+						return `line ${line}: expected the client to send ${JSON.stringify(step.frame)}, but it ${suffix}`;
+					}
+					const decoded = decodeClientControlFrame(raw, line);
+					if ("error" in decoded) {
+						return decoded.error;
+					}
+					if (!Bun.deepEquals(decoded.frame, step.frame, true)) {
+						return `line ${line}: expected the client to send ${JSON.stringify(step.frame)}, but it sent ${JSON.stringify(decoded.frame)}`;
+					}
+					break;
+				}
+				case "client_event": {
+					const emitted = client.events.tryNext();
+					if (emitted === undefined) {
+						return `line ${line}: expected the event ${JSON.stringify(step.event)}, but the client emitted nothing`;
+					}
+					if (!Bun.deepEquals(emitted, step.event, true)) {
+						return `line ${line}: expected the event ${JSON.stringify(step.event)}, but the client emitted ${JSON.stringify(emitted)}`;
+					}
+					break;
+				}
+				case "action": {
+					switch (step.action.type) {
+						case "drop_transport": {
+							if (current === null) {
+								return `line ${line}: no connection is open to close`;
+							}
+							current.close();
+							current = null;
+							break;
+						}
+						case "request": {
+							client.requestWithClientRequestId(
+								step.action.body as RequestBody,
+								step.action.client_request_id ?? null,
+							);
+							break;
+						}
+						case "advance_clock": {
+							// The client's clock only paces reconnects; dedupe expiry is server-side.
+							break;
+						}
+						case "subscribe":
+						case "unsubscribe": {
+							return `line ${line}: action '${step.action.type}' is not implemented in client core (#335)`;
+						}
+					}
+					break;
+				}
+				case "append":
+				case "replace_thread_log": {
+					// Server-side setup/mutation steps are ignored in client mode.
+					break;
+				}
+			}
+		}
+
+		if (current !== null) {
+			const extra = current.receive();
+			if (extra !== undefined) {
+				const rendered =
+					typeof extra === "string" ? extra : `<binary ${extra.byteLength}B>`;
+				return `after the last step, the client sent ${rendered}`;
+			}
+		}
+		const extraEvent = client.events.tryNext();
+		if (extraEvent !== undefined) {
+			return `after the last step, the client emitted ${JSON.stringify(extraEvent)}`;
+		}
+		return undefined;
+	} finally {
+		client.close();
+	}
+}
