@@ -1,0 +1,392 @@
+//! The Harness event mapper: M1 [`Event`]s in, Thread log entries out.
+//!
+//! It is pure apart from logging what it doesn't recognize. Everything it remembers between
+//! events is in [`MappingState`], which serializes, so the ingest transaction can commit it
+//! with the entries it produced, the adapter's state and the spool cursor. The entries have
+//! no seq or timestamp: the ingest transaction assigns both.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use stead_harness::{
+    Anchor, Attachment, Capabilities, CommandId, ContentBlock, Event, EventKind, MessageId,
+    NativeSessionId, ReasoningId, SubagentScope, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+};
+use stead_protocol::Ulid;
+use stead_protocol::thread_log::{
+    self as log, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus,
+    Origin, Patch, SubagentId, TurnId,
+};
+
+/// What the mapper remembers about one Thread between events.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MappingState {
+    /// The index of the Thread's current Harness session, which every new item is stamped
+    /// with.
+    session_index: u32,
+    /// The running Turn.
+    turn_id: Option<TurnId>,
+    /// The Subagent id given to each of the Harness's scope ids.
+    scopes: BTreeMap<SubagentScope, SubagentId>,
+    /// The assistant messages still streaming.
+    messages: BTreeMap<MessageId, ItemId>,
+    /// The reasoning blocks still streaming.
+    reasoning: BTreeMap<ReasoningId, ItemId>,
+    /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
+    /// sends each.
+    accepted: BTreeMap<CommandId, ItemId>,
+    /// Whether the user has asked to interrupt the Turn.
+    interrupt_requested: bool,
+    /// The tool calls still running.
+    tool_calls: BTreeMap<ToolCallId, OpenToolCall>,
+    /// How many events the adapter didn't recognize.
+    unrecognized: u64,
+}
+
+/// A tool call that hasn't finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OpenToolCall {
+    item_id: ItemId,
+    /// Whether any output has streamed in.
+    has_output: bool,
+}
+
+/// A Thread log entry that has no seq or timestamp yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MappedEntry {
+    /// The Turn the entry belongs to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    /// What the entry does.
+    pub body: EntryBody,
+}
+
+/// What a Harness session reported about itself when it started, to record on the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionUpdate {
+    /// The Harness's own id for the session.
+    pub native_session_id: NativeSessionId,
+    /// The Harness's version, if it reported one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    /// What the live session supports.
+    pub capabilities: Capabilities,
+}
+
+/// What one event maps to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapped {
+    /// The mapping state after the event.
+    pub state: MappingState,
+    /// The entries to append to the Thread log, in order.
+    pub entries: Vec<MappedEntry>,
+    /// The change to the current Harness session's metadata, if any.
+    pub session: Option<SessionUpdate>,
+}
+
+impl MappingState {
+    /// The state of a Thread whose current Harness session has this index and has sent
+    /// nothing yet.
+    pub fn new(session_index: u32) -> Self {
+        Self {
+            session_index,
+            ..Self::default()
+        }
+    }
+
+    /// How many of the Harness's messages the adapter didn't recognize.
+    pub fn unrecognized_count(&self) -> u64 {
+        self.unrecognized
+    }
+
+    /// Records that Steady accepted a message, wrote its `user_message` item and will send
+    /// it with this command, so that the Harness's echo anchors that item.
+    pub fn user_message_accepted(&mut self, command_id: CommandId, item_id: ItemId) {
+        // An interrupt asked for while nothing ran doesn't carry over to the next Turn.
+        if self.turn_id.is_none() {
+            self.interrupt_requested = false;
+        }
+        self.accepted.insert(command_id, item_id);
+    }
+
+    /// Records that the user asked to interrupt the Turn, so that the Harness reporting it
+    /// interrupted gives the reason `user`.
+    pub fn user_interrupted(&mut self) {
+        self.interrupt_requested = true;
+    }
+}
+
+/// Maps one Harness event. `new_id` supplies the Turn, item and Subagent ids Steady assigns.
+pub fn map_event(state: MappingState, event: &Event, new_id: impl FnMut() -> Ulid) -> Mapped {
+    let mut mapper = Mapper {
+        state,
+        event,
+        new_id,
+        entries: Vec::new(),
+        session: None,
+    };
+    mapper.map();
+    Mapped {
+        state: mapper.state,
+        entries: mapper.entries,
+        session: mapper.session,
+    }
+}
+
+/// The mapping of one event while it is being built.
+struct Mapper<'a, F> {
+    state: MappingState,
+    event: &'a Event,
+    new_id: F,
+    entries: Vec<MappedEntry>,
+    session: Option<SessionUpdate>,
+}
+
+impl<F: FnMut() -> Ulid> Mapper<'_, F> {
+    fn map(&mut self) {
+        match &self.event.kind {
+            EventKind::SessionStarted {
+                session_id,
+                harness_version,
+                capabilities,
+            } => {
+                self.session = Some(SessionUpdate {
+                    native_session_id: session_id.clone(),
+                    harness_version: harness_version.clone(),
+                    capabilities: capabilities.clone(),
+                });
+            }
+            EventKind::TurnStarted => {
+                self.state.turn_id = Some(TurnId::new(self.id()));
+                self.create(ItemKind::TurnStarted);
+            }
+            EventKind::TurnFinished { outcome } => {
+                let outcome = self.outcome(outcome);
+                self.create(ItemKind::TurnFinished { outcome });
+                self.state.turn_id = None;
+                self.state.interrupt_requested = false;
+            }
+            EventKind::UserMessage {
+                command_id,
+                content,
+            } => self.user_message(command_id.as_ref(), content),
+            EventKind::AssistantMessageStarted { message_id } => {
+                let item_id = self.create(ItemKind::AssistantMessage {
+                    text: String::new(),
+                });
+                self.state.messages.insert(message_id.clone(), item_id);
+            }
+            EventKind::AssistantTextDelta { message_id, delta } => {
+                if let Some(item_id) = self.state.messages.get(message_id).cloned() {
+                    self.patch(
+                        item_id,
+                        Patch::AppendText {
+                            text: delta.clone(),
+                        },
+                    );
+                }
+            }
+            EventKind::AssistantMessageFinished { message_id } => {
+                if let Some(item_id) = self.state.messages.remove(message_id) {
+                    self.complete(item_id, ItemStatus::Completed);
+                }
+            }
+            EventKind::ReasoningStarted { reasoning_id } => {
+                let item_id = self.create(ItemKind::Reasoning {
+                    text: String::new(),
+                });
+                self.state.reasoning.insert(reasoning_id.clone(), item_id);
+            }
+            EventKind::ReasoningDelta {
+                reasoning_id,
+                delta,
+            } => {
+                if let Some(item_id) = self.state.reasoning.get(reasoning_id).cloned() {
+                    self.patch(
+                        item_id,
+                        Patch::AppendText {
+                            text: delta.clone(),
+                        },
+                    );
+                }
+            }
+            EventKind::ReasoningFinished { reasoning_id } => {
+                if let Some(item_id) = self.state.reasoning.remove(reasoning_id) {
+                    self.complete(item_id, ItemStatus::Completed);
+                }
+            }
+            EventKind::ToolCallStarted {
+                call_id,
+                tool_name,
+                tool_kind,
+                input,
+                title,
+            } => {
+                let item_id = self.create(ItemKind::ToolCall {
+                    call_id: log::ToolCallId::new(call_id.as_str()),
+                    tool_name: tool_name.clone(),
+                    tool_kind: log_tool_kind(*tool_kind),
+                    input: input.clone(),
+                    title: title.clone(),
+                    output: String::new(),
+                    status: ItemStatus::InProgress,
+                });
+                let open = OpenToolCall {
+                    item_id,
+                    has_output: false,
+                };
+                self.state.tool_calls.insert(call_id.clone(), open);
+            }
+            EventKind::ToolOutputDelta { call_id, delta } => {
+                if let Some(open) = self.state.tool_calls.get_mut(call_id) {
+                    open.has_output = true;
+                    let item_id = open.item_id.clone();
+                    let output = delta.clone();
+                    self.patch(item_id, Patch::AppendOutput { output });
+                }
+            }
+            EventKind::ToolCallFinished {
+                call_id,
+                status,
+                result,
+            } => {
+                if let Some(open) = self.state.tool_calls.remove(call_id) {
+                    // The log keeps a call's result as its output, which streaming has
+                    // already filled.
+                    if !open.has_output
+                        && let Some(result) = result
+                        && !result.is_null()
+                    {
+                        let output = match result {
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        };
+                        self.patch(open.item_id.clone(), Patch::AppendOutput { output });
+                    }
+                    let status = match status {
+                        ToolCallStatus::Completed => ItemStatus::Completed,
+                        _ => ItemStatus::Failed,
+                    };
+                    self.complete(open.item_id, status);
+                }
+            }
+            EventKind::Unrecognized { wire_type, raw } => {
+                self.state.unrecognized += 1;
+                tracing::warn!(?wire_type, "unrecognized Harness message");
+                tracing::debug!(%raw, "the unrecognized Harness message");
+            }
+            kind => tracing::warn!(?kind, "a Harness event with no mapping"),
+        }
+    }
+
+    /// The Thread log's form of how a Turn ended.
+    fn outcome(&self, outcome: &TurnOutcome) -> log::TurnOutcome {
+        match outcome {
+            TurnOutcome::Completed => log::TurnOutcome::Completed,
+            TurnOutcome::Interrupted if self.state.interrupt_requested => {
+                log::TurnOutcome::Interrupted {
+                    reason: InterruptReason::User,
+                }
+            }
+            // The log has no reason for an interruption nobody asked for, so it is an error.
+            outcome => {
+                tracing::warn!(?outcome, "the Turn failed");
+                log::TurnOutcome::Failed
+            }
+        }
+    }
+
+    /// Anchors the item Steady wrote for this message, or writes one if it wrote none.
+    fn user_message(&mut self, command_id: Option<&CommandId>, content: &[ContentBlock]) {
+        if let Some(item_id) = command_id.and_then(|id| self.state.accepted.remove(id)) {
+            if let Some(anchor) = &self.event.anchor {
+                let anchor = harness_anchor(anchor);
+                self.patch(item_id, Patch::SetAnchor { anchor });
+            }
+            return;
+        }
+        let mut texts = Vec::new();
+        let mut attachments = Vec::new();
+        for block in content {
+            match block {
+                ContentBlock::Text { text } => texts.push(text.as_str()),
+                ContentBlock::Attachment {
+                    attachment: Attachment::Path { path, .. },
+                } => attachments.push(log::Attachment::Path {
+                    path: path.to_string_lossy().into_owned(),
+                }),
+                // Inline content would have to be stored before the log could refer to it.
+                _ => tracing::warn!("left a block out of an echoed user message"),
+            }
+        }
+        self.create(ItemKind::UserMessage {
+            text: texts.join("\n"),
+            attachments,
+        });
+    }
+
+    fn id(&mut self) -> String {
+        (self.new_id)().to_string()
+    }
+
+    /// Adds a new item of this kind, in the event's scope and with its anchor.
+    fn create(&mut self, kind: ItemKind) -> ItemId {
+        let scope = self.event.scope.as_ref().map(|scope| self.subagent(scope));
+        let item_id = ItemId::new(self.id());
+        let item = Item {
+            id: item_id.clone(),
+            turn_id: None,
+            scope,
+            session_index: self.state.session_index,
+            anchor: self.event.anchor.as_ref().map(harness_anchor),
+            origin: Origin::Live,
+            rewound_by: None,
+            resolution: None,
+            kind,
+        };
+        self.push(EntryBody::Create { item });
+        item_id
+    }
+
+    fn patch(&mut self, item_id: ItemId, patch: Patch) {
+        self.push(EntryBody::Patch { item_id, patch });
+    }
+
+    fn complete(&mut self, item_id: ItemId, status: ItemStatus) {
+        self.patch(item_id, Patch::SetStatus { status });
+    }
+
+    fn push(&mut self, body: EntryBody) {
+        self.entries.push(MappedEntry {
+            turn_id: self.state.turn_id.clone(),
+            body,
+        });
+    }
+
+    /// The Subagent id of a Harness scope, assigned when the scope is first seen.
+    fn subagent(&mut self, scope: &SubagentScope) -> SubagentId {
+        if let Some(id) = self.state.scopes.get(scope) {
+            return id.clone();
+        }
+        let id = SubagentId::new(self.id());
+        self.state.scopes.insert(scope.clone(), id.clone());
+        id
+    }
+}
+
+fn log_tool_kind(kind: ToolKind) -> log::ToolKind {
+    match kind {
+        ToolKind::Command => log::ToolKind::Command,
+        ToolKind::Edit => log::ToolKind::Edit,
+        ToolKind::Read => log::ToolKind::Read,
+        ToolKind::Search => log::ToolKind::Search,
+        ToolKind::Mcp => log::ToolKind::Mcp,
+        ToolKind::Other => log::ToolKind::Other,
+    }
+}
+
+fn harness_anchor(anchor: &Anchor) -> HarnessAnchor {
+    HarnessAnchor::new(anchor.value.clone())
+}

@@ -1,0 +1,108 @@
+[
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-1",
+				"item_id": "01KCRT0000ITEM000000000001"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-1",
+				"content": [{ "type": "text", "text": "Fix the test." }],
+				"anchor": { "kind": "claude_uuid", "value": "uuid-sent" }
+			}
+		},
+		"entries": [
+			{
+				"body": {
+					"type": "patch",
+					"item_id": "01KCRT0000ITEM000000000001",
+					"patch": { "type": "set_anchor", "anchor": "uuid-sent" }
+				}
+			}
+		]
+	},
+	{
+		"input": { "event": { "type": "turn_started" } },
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"content": [
+					{ "type": "text", "text": "A message Steady never accepted." },
+					{
+						"type": "attachment",
+						"attachment": { "type": "path", "path": "/tmp/a.png" }
+					},
+					{
+						"type": "attachment",
+						"attachment": { "type": "native", "block": {} }
+					},
+					{ "type": "text", "text": "Its second paragraph." }
+				],
+				"anchor": { "kind": "claude_uuid", "value": "uuid-unmatched" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 0,
+						"anchor": "uuid-unmatched",
+						"origin": "live",
+						"type": "user_message",
+						"text": "A message Steady never accepted.\nIts second paragraph.",
+						"attachments": [{ "type": "path", "path": "/tmp/a.png" }]
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-1",
+				"content": [{ "type": "text", "text": "Fix the test." }]
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000004",
+						"session_index": 0,
+						"origin": "live",
+						"type": "user_message",
+						"text": "Fix the test.",
+						"attachments": []
+					}
+				}
+			}
+		]
+	}
+]

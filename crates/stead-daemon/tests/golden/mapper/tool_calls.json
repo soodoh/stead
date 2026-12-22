@@ -1,0 +1,300 @@
+[
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 2,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"anchor": {
+					"kind": "claude_uuid",
+					"value": "uuid-ls"
+				},
+				"type": "tool_call_started",
+				"call_id": "toolu_1",
+				"tool_name": "Bash",
+				"tool_kind": "command",
+				"input": {
+					"command": "ls"
+				},
+				"title": "ls"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 2,
+						"anchor": "uuid-ls",
+						"origin": "live",
+						"type": "tool_call",
+						"call_id": "toolu_1",
+						"tool_name": "Bash",
+						"tool_kind": "command",
+						"input": {
+							"command": "ls"
+						},
+						"title": "ls",
+						"output": "",
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "toolu_task",
+				"type": "tool_call_started",
+				"call_id": "toolu_2",
+				"tool_name": "Read",
+				"tool_kind": "read",
+				"input": {
+					"path": "a.rs"
+				},
+				"title": "Read a.rs"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"scope": "00000000000000000000000004",
+						"session_index": 2,
+						"origin": "live",
+						"type": "tool_call",
+						"call_id": "toolu_2",
+						"tool_name": "Read",
+						"tool_kind": "read",
+						"input": {
+							"path": "a.rs"
+						},
+						"title": "Read a.rs",
+						"output": "",
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "tool_output_delta",
+				"call_id": "toolu_1",
+				"delta": "a.rs\n"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000003",
+					"patch": {
+						"type": "append_output",
+						"output": "a.rs\n"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "tool_output_delta",
+				"call_id": "toolu_1",
+				"delta": "b.rs\n"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000003",
+					"patch": {
+						"type": "append_output",
+						"output": "b.rs\n"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "tool_call_finished",
+				"call_id": "toolu_1",
+				"status": "completed",
+				"result": "a.rs\nb.rs\n"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000003",
+					"patch": {
+						"type": "set_status",
+						"status": "completed"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "tool_call_finished",
+				"scope": "toolu_task",
+				"call_id": "toolu_2",
+				"status": "failed",
+				"result": "no such file"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000005",
+					"patch": {
+						"type": "append_output",
+						"output": "no such file"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000005",
+					"patch": {
+						"type": "set_status",
+						"status": "failed"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"scope": "toolu_task",
+				"type": "tool_call_started",
+				"call_id": "toolu_3",
+				"tool_name": "Grep",
+				"tool_kind": "search",
+				"input": {
+					"pattern": "x"
+				},
+				"title": "Search x"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000006",
+						"scope": "00000000000000000000000004",
+						"session_index": 2,
+						"origin": "live",
+						"type": "tool_call",
+						"call_id": "toolu_3",
+						"tool_name": "Grep",
+						"tool_kind": "search",
+						"input": {
+							"pattern": "x"
+						},
+						"title": "Search x",
+						"output": "",
+						"status": "in_progress"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "tool_call_finished",
+				"scope": "toolu_task",
+				"call_id": "toolu_3",
+				"status": "completed",
+				"result": {
+					"matches": 2
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000006",
+					"patch": {
+						"type": "append_output",
+						"output": "{\"matches\":2}"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000006",
+					"patch": {
+						"type": "set_status",
+						"status": "completed"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "tool_output_delta",
+				"call_id": "toolu_1",
+				"delta": "late"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "assistant_text_delta",
+				"message_id": "msg_never_started",
+				"delta": "stray"
+			}
+		}
+	}
+]

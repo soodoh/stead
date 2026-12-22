@@ -1,0 +1,191 @@
+[
+	{
+		"input": {
+			"event": {
+				"type": "session_started",
+				"session_id": "5b0e8c3a-native",
+				"harness_version": "2.1.0",
+				"capabilities": ["streaming", "interrupt"]
+			}
+		},
+		"session": {
+			"native_session_id": "5b0e8c3a-native",
+			"harness_version": "2.1.0",
+			"capabilities": ["streaming", "interrupt"]
+		}
+	},
+	{
+		"input": { "event": { "type": "turn_started" } },
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "reasoning_started",
+				"reasoning_id": "msg_1:0",
+				"anchor": { "kind": "claude_uuid", "value": "uuid-reasoning" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 0,
+						"anchor": "uuid-reasoning",
+						"origin": "live",
+						"type": "reasoning",
+						"text": ""
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "reasoning_delta",
+				"reasoning_id": "msg_1:0",
+				"delta": "Look first."
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000003",
+					"patch": { "type": "append_text", "text": "Look first." }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": { "type": "reasoning_finished", "reasoning_id": "msg_1:0" }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000003",
+					"patch": { "type": "set_status", "status": "completed" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "assistant_message_started",
+				"message_id": "msg_1",
+				"anchor": { "kind": "claude_uuid", "value": "uuid-answer" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000004",
+						"session_index": 0,
+						"anchor": "uuid-answer",
+						"origin": "live",
+						"type": "assistant_message",
+						"text": ""
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "assistant_text_delta",
+				"message_id": "msg_1",
+				"delta": "Reading "
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000004",
+					"patch": { "type": "append_text", "text": "Reading " }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "assistant_text_delta",
+				"message_id": "msg_1",
+				"delta": "the file."
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000004",
+					"patch": { "type": "append_text", "text": "the file." }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": { "type": "assistant_message_finished", "message_id": "msg_1" }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000004",
+					"patch": { "type": "set_status", "status": "completed" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": { "type": "turn_finished", "outcome": { "type": "completed" } }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": { "type": "completed" }
+					}
+				}
+			}
+		]
+	}
+]

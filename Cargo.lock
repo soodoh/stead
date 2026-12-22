@@ -363,7 +363,9 @@ name = "stead-daemon"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "serde",
  "serde_json",
+ "stead-harness",
  "stead-protocol",
  "tracing",
  "tracing-subscriber",

@@ -12,8 +12,10 @@ name = "steady"
 path = "src/main.rs"
 
 [dependencies]
+stead-harness = { path = "../stead-harness" }
 stead-protocol = { path = "../stead-protocol" }
 libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # Without `attributes`, which Steady doesn't use and which pulls in a proc macro.
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }

@@ -7,6 +7,7 @@
 //! - [`start`]: `steady start`, which detaches a `steady serve`;
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
 //! - [`startup`]: the ordered recovery start;
+//! - [`mapper`]: Harness events mapped into Thread log entries;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
 #![deny(missing_docs)]
@@ -15,6 +16,7 @@ pub mod build;
 pub mod listener;
 pub mod lock;
 pub mod logging;
+pub mod mapper;
 pub mod paths;
 pub mod serve;
 pub mod start;
