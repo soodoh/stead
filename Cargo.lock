@@ -364,6 +364,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "serde_json",
+ "stead-holder",
  "stead-protocol",
  "tracing",
  "tracing-subscriber",
@@ -389,6 +390,11 @@ dependencies = [
 [[package]]
 name = "stead-holder"
 version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "stead-protocol"

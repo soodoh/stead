@@ -4,12 +4,13 @@ use std::process::ExitCode;
 
 use stead_daemon::paths::Paths;
 use stead_daemon::start::Started;
-use stead_daemon::{build, serve, start};
+use stead_daemon::{build, hold, serve, start};
 
-const USAGE: &str = "usage: steady <serve | start | --build | --version>
+const USAGE: &str = "usage: steady <serve | start | hold | --build | --version>
 
   serve      run Steady in the foreground
   start      start a detached Steady, and wait until its socket accepts
+  hold       start a detached holder process for one child
   --build    print this build's identity as JSON
   --version  print the version
 
@@ -17,6 +18,9 @@ const USAGE: &str = "usage: steady <serve | start | --build | --version>
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("hold") {
+        return run_hold(&args[1..]);
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["--version"] => {
@@ -36,6 +40,30 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_hold(args: &[String]) -> ExitCode {
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        println!("{}", hold::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    // SAFETY: `main` has not spawned any threads before dispatching `steady hold`.
+    match unsafe { hold::run(args) } {
+        Ok(started) => match serde_json::to_string(&started) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("steady hold: cannot format startup metadata: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            eprintln!("steady hold: {error}");
+            ExitCode::from(error.exit_code())
         }
     }
 }

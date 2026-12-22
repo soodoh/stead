@@ -218,6 +218,18 @@ const REJECTED: u8 = 1;
 const RECORD: u8 = 2;
 const CURSOR_OUT_OF_RANGE: u8 = 3;
 
+impl HolderMessage {
+    /// The wire tag byte for this message variant.
+    pub(crate) fn tag(&self) -> u8 {
+        match self {
+            Self::Welcome { .. } => WELCOME,
+            Self::Rejected { .. } => REJECTED,
+            Self::Record(_) => RECORD,
+            Self::CursorOutOfRange { .. } => CURSOR_OUT_OF_RANGE,
+        }
+    }
+}
+
 impl Role {
     fn to_byte(self) -> u8 {
         match self {
