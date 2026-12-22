@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::capabilities::Capabilities;
-use crate::command::ContentBlock;
+use crate::command::{CommandId, ContentBlock};
 use crate::id::string_id;
 
 string_id!(
@@ -202,6 +202,10 @@ pub enum EventKind {
     },
     /// The Harness's echo of a sent user message (carrying its native anchor when known).
     UserMessage {
+        /// The [`Command`](crate::command::Command) that sent the message, so that Steady can
+        /// match the echo to it, or `None` when the message came from somewhere else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<CommandId>,
         /// Ordered text and attachment blocks echoed by the Harness.
         content: Vec<ContentBlock>,
     },

@@ -195,6 +195,7 @@ fn m1_events_roundtrip_with_scope_and_anchor() {
     }
 
     let user_msg = Event::new(EventKind::UserMessage {
+        command_id: Some(CommandId::new("cmd-1")),
         content: vec![
             ContentBlock::text("check this"),
             ContentBlock::attachment(Attachment::path_with_media_type("/tmp/a.png", "image/png")),
@@ -206,6 +207,7 @@ fn m1_events_roundtrip_with_scope_and_anchor() {
         json!({
             "anchor": { "kind": "claude_uuid", "value": "uuid-user" },
             "type": "user_message",
+            "command_id": "cmd-1",
             "content": [
                 { "type": "text", "text": "check this" },
                 {
