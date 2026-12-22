@@ -22,6 +22,7 @@ use stead_protocol::thread_log::ThreadId;
 use crate::database::Database;
 use crate::random;
 use crate::session::{Requests, SteadyCore, StorageFailure};
+use crate::upgrade::Upgrader;
 
 /// Tells the time. Steady reads the system's clock, and tests their own.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
@@ -107,6 +108,7 @@ pub struct Sessions {
     requests: Arc<dyn Requests>,
     database: Arc<Database>,
     connections: OpenConnections,
+    upgrader: Arc<Upgrader>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -118,6 +120,7 @@ impl Sessions {
         requests: Arc<dyn Requests>,
         database: Arc<Database>,
         connections: OpenConnections,
+        upgrader: Arc<Upgrader>,
     ) -> Self {
         Self {
             build,
@@ -125,6 +128,7 @@ impl Sessions {
             requests,
             database,
             connections,
+            upgrader,
             threads: Vec::new(),
         }
     }
@@ -142,6 +146,8 @@ impl Sessions {
         let clock = Arc::clone(&self.clock);
         let database = Arc::clone(&self.database);
         let requests = Arc::clone(&self.requests);
+        let build = self.build.clone();
+        let upgrader = Arc::clone(&self.upgrader);
         let stream = Arc::new(stream);
         let (inputs, inbox) = mpsc::channel();
         // Registered before the session reads any log, so it hears of every later change.
@@ -160,6 +166,9 @@ impl Sessions {
                     database,
                     requests,
                     failure: failure.clone(),
+                    build,
+                    upgrader,
+                    stream: Arc::clone(&stream),
                 };
                 let session = ServerSession::new(config, nonce, core);
                 let ended = run_session(session, &failure, &clock, &inbox, &stream);
