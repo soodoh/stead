@@ -1,0 +1,13 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume"]}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000007"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000007"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000007"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000007","delta":"## Context Usage\n\n**Model:** claude-haiku-5-5  \n**Tokens:** 1.1k / 100k (1%)\n\n### Estimated usage by category\n\n| Category | Tokens | Percentage |\n|----------|--------|------------|\n| System prompt | 26 | 0.0% |\n| System tools | 1.1k | 1.1% |\n| Messages | 10 | 0.0% |\n| Free space | 65.9k | 65.9% |\n| Autocompact buffer | 33k | 33.0% |"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000007"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000007"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"<command-name>/context</command-name>\n            <command-message>context</command-message>\n            <command-args></command-args>"}]}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Reply with the single word: ok"}]}
+{"type":"assistant_message_started","message_id":"msg_0001"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ok"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000017"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"type":"turn_finished","outcome":{"type":"completed"}}

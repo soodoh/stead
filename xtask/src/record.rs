@@ -36,12 +36,15 @@ struct Turn {
     prompt: &'static str,
     /// Whether to interrupt as soon as the reply starts.
     interrupt: bool,
+    /// A second prompt, sent mid-Turn once a tool call starts.
+    steer: Option<&'static str>,
 }
 
 const fn turn(prompt: &'static str) -> Turn {
     Turn {
         prompt,
         interrupt: false,
+        steer: None,
     }
 }
 
@@ -62,8 +65,8 @@ const SCENARIOS: &[Scenario] = &[
         files: &[],
         processes: &[&[
             Turn {
-                prompt: "Count from 1 to 400 in words, one number per line, without using tools.",
                 interrupt: true,
+                ..turn("Count from 1 to 400 in words, one number per line, without using tools.")
             },
             turn("Reply with the single word: ok"),
         ]],
@@ -80,6 +83,21 @@ const SCENARIOS: &[Scenario] = &[
                 "Which word did I ask you to remember? Reply with that word only.",
             )],
         ],
+    },
+    // A message sent while the agent works.
+    Scenario {
+        name: "steer",
+        files: &[("notes.txt", "12\n7\n30\n")],
+        processes: &[&[Turn {
+            steer: Some("Also end your reply with the word: heron"),
+            ..turn("Read notes.txt, then reply with the sum of its numbers.")
+        }]],
+    },
+    // A command that Claude Code answers itself, and then a prompt for the model.
+    Scenario {
+        name: "slash_command",
+        files: &[],
+        processes: &[&[turn("/context"), turn("Reply with the single word: ok")]],
     },
 ];
 
@@ -304,6 +322,7 @@ impl<'a> Recording<'a> {
         };
         self.send(Command::prompt_text(next_id(), turn.prompt))?;
         let mut interrupted = false;
+        let mut steer = turn.steer;
         loop {
             let events = self.read()?.ok_or("claude's output ended during a Turn")?;
             for event in events {
@@ -312,12 +331,20 @@ impl<'a> Recording<'a> {
                         interrupted = true;
                         self.send(Command::interrupt(next_id()))?;
                     }
+                    EventKind::ToolCallStarted { .. } => {
+                        if let Some(prompt) = steer.take() {
+                            self.send(Command::prompt_text(next_id(), prompt))?;
+                        }
+                    }
                     EventKind::TurnFinished { outcome } => {
                         let expected = if turn.interrupt {
                             TurnOutcome::Interrupted
                         } else {
                             TurnOutcome::Completed
                         };
+                        if steer.is_some() {
+                            return Err("the Turn ended without a tool call to steer at".to_owned());
+                        }
                         // An error from the API could name the account, so it isn't kept.
                         return if outcome == expected {
                             Ok(())
