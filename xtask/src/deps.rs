@@ -30,8 +30,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("stead-fake-harness", &[]),
-    // `cargo xtask gen-ts` generates the TypeScript types from the wire types.
-    ("xtask", &["stead-protocol"]),
+    // `cargo xtask gen-ts` generates the TypeScript types from the wire types, and
+    // `cargo xtask record-harness` records through the harness adapters.
+    ("xtask", &["stead-harness", "stead-protocol"]),
 ];
 
 /// Returns one message per workspace dependency edge that ADR 0014 does not allow,
@@ -217,7 +218,7 @@ mod tests {
             "stead-holder may not depend on stead-fake-harness (allowed: stead-vt)",
             "stead-daemon may not depend on stead-fake-harness (allowed: stead-client, stead-engine, stead-harness, stead-holder, stead-protocol)",
             "stead-fake-harness may not depend on stead-fake-harness (allowed: no workspace crates)",
-            "xtask may not depend on stead-fake-harness (allowed: stead-protocol)",
+            "xtask may not depend on stead-fake-harness (allowed: stead-harness, stead-protocol)",
         ];
         assert_eq!(violations(&with_fake_harness(Value::Null)), expected);
         assert_eq!(violations(&with_fake_harness(json!("build"))), expected);
