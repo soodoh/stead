@@ -23,6 +23,7 @@ use stead_protocol::thread_log::ThreadId;
 use crate::connections::Clock;
 use crate::database::{Database, holders, outbox};
 use crate::paths::Paths;
+use crate::upgrade::Upgrader;
 
 mod ingest;
 mod launch;
@@ -50,6 +51,8 @@ pub struct Context {
     pub steady_binary: PathBuf,
     /// The Harness profile every Thread runs under.
     pub launch_profile: LaunchProfile,
+    /// Upgrades Steady, but not while a holder is starting.
+    pub upgrader: Arc<Upgrader>,
 }
 
 /// What the supervisor is told.

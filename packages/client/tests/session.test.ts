@@ -355,6 +355,9 @@ describe("ClientSession (sans-IO core)", () => {
 			true,
 		);
 		expect(
+			isMutatingRequest({ type: "steady_restart", path: "/bin/steady" }),
+		).toBe(true);
+		expect(
 			isMutatingRequest({ type: "test_increment" } as unknown as RequestBody),
 		).toBe(true);
 	});

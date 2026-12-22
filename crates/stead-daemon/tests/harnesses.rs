@@ -5,25 +5,22 @@ mod common;
 
 use std::fs;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use common::{Home, PATIENCE, outcome, wait_for};
+use common::claude::{FakeClaude, Follower, outcomes, says, session_after, shape};
+use common::{Home, PATIENCE, wait_for};
 use serde_json::json;
-use stead_client::Client;
-use stead_daemon::serve::{Options, RunningSteady};
+use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
-use stead_fake_harness::{Action, Scenario, TurnSpec, read_stdin_log};
+use stead_fake_harness::{Action, Scenario, TurnSpec};
 use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{HolderMessage, Signal};
 use stead_holder::spool::{CommandId, Record, Seq};
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
-use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::ThreadState;
-use stead_protocol::thread_log::{InterruptReason, Item, ItemId, ItemKind, ThreadId, TurnOutcome};
+use stead_protocol::thread_log::{InterruptReason, ItemKind, ThreadId, TurnOutcome};
 
 /// How the tests' Steady runs, answering the requests a released one does.
 fn options(home: &Home) -> Options {
@@ -31,226 +28,6 @@ fn options(home: &Home) -> Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
     }
-}
-
-/// The fake harness as a home's `claude`, noting each launch.
-struct FakeClaude {
-    dir: PathBuf,
-}
-
-impl FakeClaude {
-    /// Installs it, with `scenario` for every process launched from here on.
-    fn install(home: &Home, scenario: &Scenario) -> Self {
-        let steady = Path::new(env!("CARGO_BIN_EXE_steady"));
-        let binary = steady.with_file_name("stead-fake-harness");
-        assert!(
-            binary.is_file(),
-            "`stead-fake-harness` is not built; build it with `cargo build --workspace --bins`"
-        );
-        let dir = home.claude().with_file_name("fake");
-        fs::create_dir_all(&dir).unwrap();
-        home.install(&format!(
-            r#"echo "$PPID $*" >> "{dir}/launches"
-exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
-            dir = dir.display(),
-            binary = binary.display(),
-        ));
-        let claude = Self { dir };
-        claude.script(scenario);
-        claude
-    }
-
-    /// Changes the scenario for every process launched from here on.
-    fn script(&self, scenario: &Scenario) {
-        scenario
-            .write_to_file(&self.dir.join("scenario.json"))
-            .unwrap();
-    }
-
-    /// The pid of the holder and the arguments of each launch.
-    fn launches(&self) -> Vec<(i32, String)> {
-        let launches = fs::read_to_string(self.dir.join("launches")).unwrap_or_default();
-        launches
-            .lines()
-            .map(|line| {
-                let (pid, args) = line.split_once(' ').unwrap();
-                (pid.parse().unwrap(), args.to_owned())
-            })
-            .collect()
-    }
-
-    /// Whether it has been sent anything with `text` in it, which can be asked while it is
-    /// still noting that.
-    fn was_sent(&self, text: &str) -> bool {
-        fs::read_to_string(self.dir.join("stdin.jsonl")).is_ok_and(|log| log.contains(text))
-    }
-
-    /// What it was sent, over all its processes: each prompt's text and each control request's
-    /// subtype.
-    fn received(&self) -> Vec<String> {
-        read_stdin_log(&self.dir.join("stdin.jsonl"))
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.prompt_text.or(entry.control_subtype).unwrap())
-            .collect()
-    }
-}
-
-/// The Harness session a launch's arguments name with `flag`.
-fn session_after(args: &str, flag: &str) -> Option<String> {
-    let mut args = args.split(' ').skip_while(|arg| *arg != flag);
-    args.nth(1).map(str::to_owned)
-}
-
-/// A client that follows one Thread.
-struct Follower {
-    client: Client,
-    thread_id: ThreadId,
-    subscription_id: SubscriptionId,
-}
-
-impl Follower {
-    fn of_a_new_thread(home: &Home) -> Self {
-        let (client, _) = home.connect();
-        let request = client.request(RequestBody::ThreadCreate {
-            cwd: "/".to_owned(),
-            title: None,
-        });
-        match outcome(&client, request) {
-            Outcome::Result(ResponseBody::ThreadCreated { thread }) => {
-                Self::follow(client, thread.id)
-            }
-            other => panic!("not a new Thread: {other:?}"),
-        }
-    }
-
-    fn follow(client: Client, thread_id: ThreadId) -> Self {
-        let subscription_id = client.subscribe_thread_log(thread_id.clone(), None);
-        Self {
-            client,
-            thread_id,
-            subscription_id,
-        }
-    }
-
-    /// Disconnects the client and stops the Steady behind it, and returns the Thread's id for
-    /// the next one.
-    fn stop_with(self, steady: RunningSteady) -> ThreadId {
-        drop(self.client);
-        drop(steady);
-        self.thread_id
-    }
-
-    fn send(&self, text: &str) -> ItemId {
-        let request = self.client.request(RequestBody::ThreadSend {
-            thread_id: self.thread_id.clone(),
-            text: text.to_owned(),
-        });
-        match outcome(&self.client, request) {
-            Outcome::Result(ResponseBody::ThreadSent { item_id }) => item_id,
-            other => panic!("the message wasn't accepted: {other:?}"),
-        }
-    }
-
-    fn interrupt(&self) {
-        let request = self.client.request(RequestBody::ThreadInterrupt {
-            thread_id: self.thread_id.clone(),
-        });
-        assert_eq!(
-            outcome(&self.client, request),
-            Outcome::Result(ResponseBody::ThreadInterruptRequested)
-        );
-    }
-
-    fn state(&self) -> ThreadState {
-        let request = self.client.request(RequestBody::ThreadList);
-        match outcome(&self.client, request) {
-            Outcome::Result(ResponseBody::ThreadList { threads }) => {
-                let mut threads = threads.into_iter();
-                threads
-                    .find(|thread| thread.id == self.thread_id)
-                    .unwrap()
-                    .state
-            }
-            other => panic!("not a list of Threads: {other:?}"),
-        }
-    }
-
-    /// The items the subscription has so far.
-    fn items(&self) -> Vec<Item> {
-        self.client
-            .thread_log(self.subscription_id)
-            .map(|(_, items)| items.as_slice().to_vec())
-            .unwrap_or_default()
-    }
-
-    /// Follows the log until its items pass `done`, and returns them.
-    fn wait_until(&self, what: &str, done: impl Fn(&[Item]) -> bool) -> Vec<Item> {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let items = self.items();
-            if done(&items) {
-                return items;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if self.client.events().recv_timeout(left).is_err() {
-                panic!("{what} never came: {:#?}", shape(&items));
-            }
-        }
-    }
-
-    /// Follows the log until `count` Turns have finished, and returns its items.
-    fn wait_for_turns(&self, count: usize) -> Vec<Item> {
-        self.wait_until("the end of the Turn", |items| {
-            outcomes(items).len() == count
-        })
-    }
-
-    /// Follows the log until the agent has said `text` in a message.
-    fn wait_for_text(&self, text: &str) {
-        self.wait_until(text, |items| {
-            shape(items).iter().any(|item| item.contains(text))
-        });
-    }
-}
-
-fn outcomes(items: &[Item]) -> Vec<TurnOutcome> {
-    items
-        .iter()
-        .filter_map(|item| match item.kind {
-            ItemKind::TurnFinished { outcome } => Some(outcome),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Each item in brief: its kind, and what it says.
-fn shape(items: &[Item]) -> Vec<String> {
-    items
-        .iter()
-        .map(|item| match &item.kind {
-            ItemKind::TurnStarted => "started".to_owned(),
-            ItemKind::TurnFinished { outcome } => match outcome {
-                TurnOutcome::Completed => "completed".to_owned(),
-                TurnOutcome::Failed => "failed".to_owned(),
-                TurnOutcome::Interrupted { reason } => format!("interrupted: {reason:?}"),
-            },
-            ItemKind::UserMessage { text, .. } => format!("user: {text}"),
-            ItemKind::AssistantMessage { text } => format!("assistant: {text}"),
-            ItemKind::Reasoning { text } => format!("reasoning: {text}"),
-            ItemKind::ToolCall {
-                tool_name,
-                output,
-                status,
-                ..
-            } => format!("{tool_name}: {output} ({status:?})"),
-            ItemKind::Unknown { name, .. } => format!("unknown: {name}"),
-        })
-        .collect()
-}
-
-fn says(text: &str) -> TurnSpec {
-    TurnSpec::new().with_action(Action::text([text]))
 }
 
 #[test]
