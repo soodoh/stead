@@ -7,35 +7,10 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
 
 /**
  * Scripts that cover features built in later tickets, with the reason each is skipped.
- * Nothing here may be a server-only (`skip_client_run`) script or an M1 core script,
+ * Nothing here may be a server-only (`skip_client_run`) script or an M1 script,
  * and every entry must name an existing fixture file.
  */
-const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
-	"resume/cursor_ahead.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"resume/epoch_mismatch.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"resume/epoch_replaced_while_subscribed.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"resume/no_cursor.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"resume/no_duplicates.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"resume/older_than_retention.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"resume/reconnect_mid_message.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"resume/snapshot_behind_head.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"resume/within_range.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"subscriptions/two_threads.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"subscriptions/unknown_thread.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-	"subscriptions/unsubscribe.jsonl":
-		"Thread log subscriptions and fold are built in #335.",
-};
+const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {};
 
 function scriptsUnder(dir: string): string[] {
 	const found: string[] = [];
@@ -79,13 +54,25 @@ describe("protocol fixtures (client mode)", () => {
 		}
 	});
 
-	test("skips no required M1 handshake, version, auth, request, or dedupe fixture", () => {
+	test("skips no required M1 fixture", () => {
 		const required = [
 			"auth/local_auth_not_allowed.jsonl",
 			"dedupe/expires_after_24h.jsonl",
 			"dedupe/resend_after_reconnect.jsonl",
 			"requests/missing_client_request_id.jsonl",
 			"requests/ping.jsonl",
+			"resume/cursor_ahead.jsonl",
+			"resume/epoch_mismatch.jsonl",
+			"resume/epoch_replaced_while_subscribed.jsonl",
+			"resume/no_cursor.jsonl",
+			"resume/no_duplicates.jsonl",
+			"resume/older_than_retention.jsonl",
+			"resume/reconnect_mid_message.jsonl",
+			"resume/snapshot_behind_head.jsonl",
+			"resume/within_range.jsonl",
+			"subscriptions/two_threads.jsonl",
+			"subscriptions/unknown_thread.jsonl",
+			"subscriptions/unsubscribe.jsonl",
 			"version/build_mismatch.jsonl",
 			"version/build_mismatch_re_exec.jsonl",
 			"version/build_mismatch_same_version.jsonl",
@@ -169,12 +156,13 @@ describe("fixture runner diagnostics", () => {
 		expect(err).toStartWith("after the last step, the client emitted");
 	});
 
-	test("fails loudly on unimplemented subscription actions rather than passing silently", () => {
+	test("fails loudly when a script contains an unknown action", () => {
 		const text = [
 			SETUP,
-			'{"step":"action","action":{"type":"subscribe","thread_id":"01KCRT0000THREAD0000000001"}}',
+			'{"step":"action","action":{"type":"future_action"}}',
 		].join("\n");
-		const err = playScriptAgainstClient(parseScript(text));
-		expect(err).toStartWith("line 6: action 'subscribe' is not implemented");
+		expect(() => parseScript(text)).toThrow(
+			'line 6: unknown action "future_action"',
+		);
 	});
 });
