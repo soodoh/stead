@@ -3,21 +3,38 @@
 use std::fs;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use stead_client::{Client, ClientConfig, ClientEvent};
+use stead_client::{Client, ClientConfig, ClientEvent, RequestId};
 use stead_daemon::build;
 use stead_protocol::handshake::ClientKind;
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 
-use super::{end_holder, files_in, next_event};
+use super::{end_holder, files_in, next_event, outcome};
 
 /// `steady serve`'s documented "already running" exit code, pinned here as a contract.
 pub const ALREADY_RUNNING: i32 = 75;
+
+/// Asks for a restart into the `steady` at `path`.
+pub fn request_restart(client: &Client, path: &Path) -> RequestId {
+    client.request(RequestBody::SteadyRestart {
+        path: path.to_str().unwrap().to_owned(),
+    })
+}
+
+/// The outcome of asking for a restart into the `steady` at `path`.
+pub fn restart(client: &Client, path: &Path) -> Outcome {
+    outcome(client, request_restart(client, path))
+}
+
+pub fn restarted() -> Outcome {
+    Outcome::Result(ResponseBody::SteadyRestarted)
+}
 
 /// A scratch directory with a `STEAD_HOME` and separate XDG directories, which a correctly
 /// isolated Steady never touches. It ends any Steady it started when dropped.
@@ -130,6 +147,24 @@ impl Scratch {
         steady.wait().unwrap();
     }
 
+    /// A copy of the `steady` under test, at another path.
+    pub fn copy_steady(&self) -> PathBuf {
+        let copy = self.root.join("steady-copy");
+        // By another process, so that this one never has the binary open for writing.
+        let copied = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_steady"))
+            .arg(&copy)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        copy
+    }
+
+    /// The sockets of the holders on this home.
+    pub fn holder_sockets(&self) -> Vec<PathBuf> {
+        files_in(&self.home().join("h"))
+    }
+
     /// A client of this test's build that is connected to the Steady.
     pub fn connect(&self) -> Client {
         let client = Client::connect_unix(
@@ -173,7 +208,7 @@ impl Drop for Scratch {
             // SAFETY: plain kill(2) of the Steady this test started.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        for socket in files_in(&self.home().join("h")) {
+        for socket in self.holder_sockets() {
             let _ = end_holder(&socket);
         }
         let _ = fs::remove_dir_all(&self.root);
