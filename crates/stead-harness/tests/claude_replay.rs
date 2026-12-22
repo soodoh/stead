@@ -410,7 +410,7 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 assert!(reply.contains("heron"), "{name}: {reply:?}");
             }
             "slash_command" => {
-                // Claude ran the command itself, rather than sending its text to the model.
+                // Claude ran the slash command itself, rather than sending its text to the model.
                 let ran_as_a_command = events.iter().any(|e| {
                     matches!(&e.kind, EventKind::UserMessage { content, .. }
                         if matches!(content.as_slice(), [ContentBlock::Text { text }]

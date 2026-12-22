@@ -93,7 +93,7 @@ const SCENARIOS: &[Scenario] = &[
             ..turn("Read notes.txt, then reply with the sum of its numbers.")
         }]],
     },
-    // A command that Claude Code answers itself, and then a prompt for the model.
+    // A slash command that Claude Code answers itself, and then a prompt for the model.
     Scenario {
         name: "slash_command",
         files: &[],
@@ -110,6 +110,9 @@ const CLAUDE_ARGS: &[&str] = &[
     "high",
     "--safe-mode",
     "--strict-mcp-config",
+    // The model's own window. Otherwise one saved in user settings shows up in `/context`.
+    "--autocompact",
+    "1m",
     // Safe mode still loads plugin directories that user settings name.
     "--settings",
     r#"{"env":{"CLAUDE_CODE_PLUGIN_DIRS":""}}"#,
