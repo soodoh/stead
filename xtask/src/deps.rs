@@ -7,8 +7,8 @@ use serde_json::Value;
 /// The client side (`stead-cli`, `stead-client`) never links Steady's internals, and
 /// `stead-protocol`, `stead-harness`, `stead-vt` and `stead-engine` depend on no other
 /// workspace crate. Any crate may take `stead-fake-harness` as a dev-dependency, and
-/// none as a normal dependency. Widening an edge ADR 0014 doesn't mention is a reviewed
-/// change to this table.
+/// none as a normal or build dependency. Widening an edge ADR 0014 doesn't mention is a
+/// reviewed change to this table.
 const ALLOWED: &[(&str, &[&str])] = &[
     ("stead-protocol", &[]),
     ("stead-harness", &[]),
@@ -54,7 +54,7 @@ pub fn violations(metadata: &Value) -> Vec<String> {
             // A crate's dev-dependency on itself, to turn on a feature for its own tests,
             // is no edge between crates.
             let on_itself_for_tests = dep_name == name && dep["kind"] == "dev";
-            // Any crate may run the scriptable fake harness in its tests, never in normal builds.
+            // Any crate may run the scriptable fake harness in its tests, never outside dev-dependencies.
             let fake_harness_for_tests = dep_name == "stead-fake-harness" && dep["kind"] == "dev";
             if !on_itself_for_tests && !fake_harness_for_tests && !allowed.contains(&dep_name) {
                 found.push(format!(
@@ -96,6 +96,25 @@ mod tests {
         json!({ "packages": packages })
     }
 
+    /// A `cargo metadata --no-deps` document where every named package carries one
+    /// workspace dependency of the given `kind`.
+    fn metadata_with_kind(packages: &[&str], dep: &str, kind: &Value) -> Value {
+        let packages: Vec<Value> = packages
+            .iter()
+            .map(|name| {
+                json!({
+                    "name": name,
+                    "dependencies": [{
+                        "name": dep,
+                        "path": format!("/repo/crates/{dep}"),
+                        "kind": kind,
+                    }],
+                })
+            })
+            .collect();
+        json!({ "packages": packages })
+    }
+
     #[test]
     fn the_client_side_may_not_link_steady() {
         let found = violations(&metadata(&[
@@ -112,13 +131,8 @@ mod tests {
 
     #[test]
     fn a_crate_may_depend_on_itself_for_its_tests() {
-        let protocol = |kind: Value| {
-            json!({ "packages": [{ "name": "stead-protocol", "dependencies": [{
-                "name": "stead-protocol",
-                "path": "/repo/crates/stead-protocol",
-                "kind": kind,
-            }] }] })
-        };
+        let protocol =
+            |kind: Value| metadata_with_kind(&["stead-protocol"], "stead-protocol", &kind);
         assert!(violations(&protocol(json!("dev"))).is_empty());
         assert_eq!(
             violations(&protocol(Value::Null)),
@@ -190,22 +204,8 @@ mod tests {
             "stead-fake-harness",
             "xtask",
         ];
-        let with_fake_harness = |kind: Value| {
-            let packages: Vec<Value> = crates
-                .iter()
-                .map(|name| {
-                    json!({
-                        "name": name,
-                        "dependencies": [{
-                            "name": "stead-fake-harness",
-                            "path": "/repo/crates/stead-fake-harness",
-                            "kind": kind,
-                        }],
-                    })
-                })
-                .collect();
-            json!({ "packages": packages })
-        };
+        let with_fake_harness =
+            |kind: Value| metadata_with_kind(&crates, "stead-fake-harness", &kind);
         assert!(violations(&with_fake_harness(json!("dev"))).is_empty());
         let expected = [
             "stead-protocol may not depend on stead-fake-harness (allowed: no workspace crates)",
