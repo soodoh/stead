@@ -1,0 +1,42 @@
+[
+	{
+		"input": {
+			"event": {
+				"type": "unrecognized",
+				"wire_type": "rate_limit_event",
+				"raw": {
+					"type": "rate_limit_event"
+				}
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "unrecognized",
+				"raw": "not json"
+			}
+		}
+	}
+]

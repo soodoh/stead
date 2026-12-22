@@ -2,11 +2,14 @@
 
 mod deps;
 mod gen_ts;
+mod record;
+mod scrub;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask <check-deps | gen-ts [--check]>";
+const USAGE: &str =
+    "usage: cargo xtask <check-deps | gen-ts [--check] | record-harness <harness> <scenario>>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -15,6 +18,7 @@ fn main() -> ExitCode {
         ["check-deps"] => check_deps(),
         ["gen-ts"] => gen_ts::write(&root().join(gen_ts::OUTPUT)),
         ["gen-ts", "--check"] => gen_ts::check(&root().join(gen_ts::OUTPUT)),
+        ["record-harness", harness, scenario] => record::run(&root(), harness, scenario),
         _ => Err(USAGE.to_owned()),
     };
     match result {

@@ -1,0 +1,735 @@
+//! The deterministic scrubber behind `cargo xtask record-harness`.
+//!
+//! A transcript is one JSON record per line. The scrubber rewrites only what has to change,
+//! so member order, numbers and escapes stay as Claude wrote them:
+//!
+//! - **Identifiers** (uuids, `msg_`, `toolu_` and `req_` ids) are numbered in the order they
+//!   appear, so every reference to one still matches. A uuid the adapter wrote to stdin is
+//!   kept, because a replay derives it again.
+//! - **Paths, email addresses, secrets and AWS resource names** get placeholders, including
+//!   ones that Claude split across streamed fragments.
+//! - **What describes the recording machine** (command, skill, plugin and model catalogues,
+//!   the account, clocks and thinking signatures) is blanked.
+//!
+//! A line that can't be read is an error, so nothing is written unscrubbed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Range;
+
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::Value;
+use serde_json::value::RawValue;
+
+/// A string the recording machine puts on the wire, and what replaces it.
+pub struct Literal {
+    pub private: String,
+    pub placeholder: String,
+    /// Whether it is a path, which only counts where it ends: `/home/ann` is not part of
+    /// `/home/anna`.
+    pub is_path: bool,
+}
+
+/// Members of Claude's `init` message and `initialize` answer that list what is installed or
+/// who is signed in.
+const CATALOGUES: &[&str] = &[
+    "account",
+    "agents",
+    "apiKeySource",
+    "available_output_styles",
+    "commands",
+    "mcp_servers",
+    "memory_paths",
+    "messaging_socket_path",
+    "plugins",
+    "skills",
+    "slash_commands",
+    "terminal_slash_commands",
+];
+
+/// What an API key or token starts with.
+const SECRET_PREFIXES: &[&str] = &[
+    "AIza",
+    "AKIA",
+    "ASIA",
+    "eyJ",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "npm_",
+    "sk-",
+    "xoxb-",
+    "xoxp-",
+    "ya29.",
+];
+
+/// Scrubs a transcript of one JSON record per line.
+pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
+    let mut scrubber = Scrubber {
+        literals,
+        kept_uuids: BTreeSet::new(),
+        placeholders: BTreeMap::new(),
+        counts: BTreeMap::new(),
+        fragments: BTreeMap::new(),
+    };
+    let mut records = Vec::new();
+    for (number, line) in raw.lines().enumerate() {
+        let unreadable = |err: serde_json::Error| format!("transcript line {}: {err}", number + 1);
+        let record: &RawValue = serde_json::from_str(line).map_err(unreadable)?;
+        let value: Value = serde_json::from_str(line).map_err(unreadable)?;
+        if !value["stdin"].is_null() {
+            let text = value["stdin"].to_string();
+            let uuids = (0..text.len()).filter_map(|at| uuid_at(&text, at));
+            scrubber
+                .kept_uuids
+                .extend(uuids.map(|found| text[found].to_owned()));
+        }
+        records.push((record, value));
+    }
+    scrubber.join_fragments(records.iter().map(|(_, value)| value));
+
+    let mut scrubbed = String::new();
+    for (number, (record, _)) in records.iter().enumerate() {
+        let line = scrubber
+            .rewrite(record, &mut Vec::new(), number)
+            .map_err(|err| format!("transcript line {}: {err}", number + 1))?;
+        scrubbed.push_str(&line);
+        scrubbed.push('\n');
+    }
+    Ok(scrubbed)
+}
+
+struct Scrubber<'a> {
+    literals: &'a [Literal],
+    kept_uuids: BTreeSet<String>,
+    /// Placeholders already given out, by the identifier they replace.
+    placeholders: BTreeMap<String, String>,
+    /// How many identifiers of each kind were numbered.
+    counts: BTreeMap<&'static str, u32>,
+    /// The new text of each streamed fragment, by record number.
+    fragments: BTreeMap<usize, String>,
+}
+
+/// An object's members in the order they were written.
+struct Members<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InOrder;
+
+        impl<'de> Visitor<'de> for InOrder {
+            type Value = Members<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry::<String, &RawValue>()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+
+        deserializer.deserialize_map(InOrder)
+    }
+}
+
+/// The fields of a streaming delta that carry a block's text a piece at a time.
+const FRAGMENT_FIELDS: &[&str] = &["partial_json", "text", "thinking"];
+
+impl Scrubber<'_> {
+    /// Scrubs each streamed block as one string and cuts it back into its fragments, so
+    /// that a value split between two of them is still found. A replacement goes into the
+    /// fragment where the value starts.
+    fn join_fragments<'v>(&mut self, records: impl Iterator<Item = &'v Value>) {
+        // Each block's fragments, by scope and block index.
+        let mut open: BTreeMap<(String, u64), Vec<(usize, String)>> = BTreeMap::new();
+        let mut blocks = Vec::new();
+        for (number, record) in records.enumerate() {
+            let message = &record["stdout"];
+            if message["type"] != "stream_event" {
+                continue;
+            }
+            let event = &message["event"];
+            let key = (
+                message["parent_tool_use_id"].to_string(),
+                event["index"].as_u64().unwrap_or_default(),
+            );
+            if event["type"] == "content_block_start" {
+                blocks.extend(open.remove(&key));
+                continue;
+            }
+            let fragment = FRAGMENT_FIELDS
+                .iter()
+                .find_map(|field| event["delta"][field].as_str());
+            if let Some(fragment) = fragment {
+                let fragment = (number, fragment.to_owned());
+                open.entry(key).or_default().push(fragment);
+            }
+        }
+        blocks.extend(open.into_values());
+        blocks.sort_by_key(|block| block.first().map(|(number, _)| *number));
+
+        for block in blocks {
+            let joined: String = block.iter().map(|(_, text)| text.as_str()).collect();
+            let found = self.redactions(&joined);
+            let mut start = 0;
+            for (number, text) in block {
+                let end = start + text.len();
+                self.fragments
+                    .insert(number, replace(&joined, start..end, &found));
+                start = end;
+            }
+        }
+    }
+
+    /// Returns `raw` with everything private replaced. `path` names the members that lead to
+    /// it and `number` is its record.
+    fn rewrite(
+        &mut self,
+        raw: &RawValue,
+        path: &mut Vec<String>,
+        number: usize,
+    ) -> Result<String, serde_json::Error> {
+        let text = raw.get();
+        Ok(match text.as_bytes().first() {
+            Some(b'{') => {
+                let Members(members) = serde_json::from_str(text)?;
+                let object: Value = serde_json::from_str(text)?;
+                let mut written = Vec::new();
+                for (key, value) in members {
+                    let new_key = serde_json::to_string(&self.redacted(&key))?;
+                    let new_value = match blanked(&object, path, &key, value.get()) {
+                        Some(blank) => blank,
+                        None => {
+                            path.push(key);
+                            let value = self.rewrite(value, path, number)?;
+                            path.pop();
+                            value
+                        }
+                    };
+                    written.push(format!("{new_key}:{new_value}"));
+                }
+                format!("{{{}}}", written.join(","))
+            }
+            Some(b'[') => {
+                let items: Vec<&RawValue> = serde_json::from_str(text)?;
+                let mut written = Vec::new();
+                for item in items {
+                    written.push(self.rewrite(item, path, number)?);
+                }
+                format!("[{}]", written.join(","))
+            }
+            Some(b'"') => {
+                let string: String = serde_json::from_str(text)?;
+                let fragment = match path.as_slice() {
+                    [stdout, event, delta, field]
+                        if stdout == "stdout"
+                            && event == "event"
+                            && delta == "delta"
+                            && FRAGMENT_FIELDS.contains(&field.as_str()) =>
+                    {
+                        self.fragments.get(&number).cloned()
+                    }
+                    _ => None,
+                };
+                let new = fragment.unwrap_or_else(|| self.redacted(&string));
+                if new == string {
+                    text.to_owned()
+                } else {
+                    serde_json::to_string(&new)?
+                }
+            }
+            _ => text.to_owned(),
+        })
+    }
+
+    fn redacted(&mut self, text: &str) -> String {
+        let found = self.redactions(text);
+        replace(text, 0..text.len(), &found)
+    }
+
+    /// What to replace in `text`, in order and without overlaps. Where two finds overlap,
+    /// the one that starts first wins, and then the longer one.
+    fn redactions(&mut self, text: &str) -> Vec<(Range<usize>, String)> {
+        let mut found: Vec<(Range<usize>, Find)> = Vec::new();
+        for literal in self.literals {
+            if literal.private.is_empty() {
+                continue;
+            }
+            for (start, part) in text.match_indices(&literal.private) {
+                let end = start + part.len();
+                let goes_on = |next: char| next.is_alphanumeric() || next == '_';
+                if literal.is_path && text[end..].starts_with(goes_on) {
+                    continue;
+                }
+                let placeholder = literal.placeholder.clone();
+                found.push((start..start + part.len(), Find::Fixed(placeholder)));
+            }
+        }
+        for at in (0..text.len()).filter(|&at| text.is_char_boundary(at)) {
+            if let Some(range) = uuid_at(text, at)
+                && !self.kept_uuids.contains(&text[range.clone()])
+            {
+                found.push((range, Find::Numbered("uuid")));
+            }
+            for prefix in ["msg_", "req_", "srvtoolu_", "toolu_"] {
+                if let Some(range) = id_at(text, at, prefix) {
+                    found.push((range, Find::Numbered(prefix)));
+                }
+            }
+            if let Some(range) = arn_at(text, at) {
+                found.push((range, Find::Fixed("<arn>".to_owned())));
+            }
+            if let Some(range) = secret_at(text, at) {
+                found.push((range, Find::Fixed("<secret>".to_owned())));
+            }
+            if let Some(range) = email_around(text, at) {
+                found.push((range, Find::Fixed("user@example.com".to_owned())));
+            }
+            if let Some(range) = user_name_at(text, at) {
+                found.push((range, Find::Fixed("user".to_owned())));
+            }
+        }
+        found.sort_by_key(|(range, _)| (range.start, usize::MAX - range.end));
+
+        let mut end = 0;
+        let mut redactions = Vec::new();
+        for (range, find) in found {
+            if range.start < end {
+                continue;
+            }
+            end = range.end;
+            let placeholder = match find {
+                Find::Fixed(placeholder) => placeholder,
+                Find::Numbered(kind) => self.placeholder_for(kind, &text[range.clone()]),
+            };
+            redactions.push((range, placeholder));
+        }
+        redactions
+    }
+
+    /// The placeholder for an identifier, which is the same every time it appears.
+    fn placeholder_for(&mut self, kind: &'static str, id: &str) -> String {
+        if let Some(placeholder) = self.placeholders.get(id) {
+            return placeholder.clone();
+        }
+        let count = self.counts.entry(kind).or_default();
+        *count += 1;
+        let placeholder = match kind {
+            "uuid" => format!("00000000-0000-4000-8000-{count:012}"),
+            prefix => format!("{prefix}{count:04}"),
+        };
+        self.placeholders.insert(id.to_owned(), placeholder.clone());
+        placeholder
+    }
+}
+
+enum Find {
+    Fixed(String),
+    Numbered(&'static str),
+}
+
+/// The part of `text` in `range`, with the replacements that start inside it.
+fn replace(text: &str, range: Range<usize>, redactions: &[(Range<usize>, String)]) -> String {
+    let mut new = String::new();
+    let mut at = range.start;
+    for (found, placeholder) in redactions {
+        if found.end <= range.start || found.start >= range.end {
+            continue;
+        }
+        if found.start >= range.start {
+            new.push_str(&text[at..found.start]);
+            new.push_str(placeholder);
+        }
+        at = found.end.min(range.end);
+    }
+    new.push_str(&text[at..range.end]);
+    new
+}
+
+/// The blank for a member that only describes the recording, if it is one. `object` holds the
+/// member, and `path` leads to the object.
+fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<String> {
+    let kind = object["type"].as_str().unwrap_or_default();
+    let is_number = value.starts_with(|first: char| first.is_ascii_digit());
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    let catalogue =
+        (path == ["stdout"] && kind == "system") || path == ["stdout", "response", "response"];
+    let blank = match key {
+        _ if catalogue && CATALOGUES.contains(&key) => match value.as_bytes().first()? {
+            b'[' => "[]",
+            b'{' => "{}",
+            _ => "\"\"",
+        },
+        "models" if catalogue => return Some(one_model(value)),
+        "pid" if catalogue && is_number => "0",
+        // The account's usage limits.
+        "rate_limit_info" if kind == "rate_limit_event" => "{}",
+        "signature" if kind == "thinking" || kind == "signature_delta" => "\"signature\"",
+        "data" if kind == "redacted_thinking" => "\"redacted\"",
+        "timestamp" | "written_at" if value.starts_with('"') => "\"1970-01-01T00:00:00.000Z\"",
+        _ if (key.ends_with("_ms") || key.ends_with("Ms")) && is_number => "0",
+        _ => return None,
+    };
+    Some(blank.to_owned())
+}
+
+/// The model catalogue depends on the account, so one made-up entry stands for it, holding
+/// what the adapter reads: whether any model can think.
+fn one_model(models: &str) -> String {
+    let models: Vec<Value> = serde_json::from_str(models).unwrap_or_default();
+    if models.is_empty() {
+        return "[]".to_owned();
+    }
+    let thinks = models
+        .iter()
+        .any(|model| model["supportsAdaptiveThinking"] != false);
+    format!(r#"[{{"value":"default","supportsAdaptiveThinking":{thinks}}}]"#)
+}
+
+fn starts_a_word(text: &str, at: usize) -> bool {
+    !text[..at].ends_with(|before: char| before.is_ascii_alphanumeric() || before == '_')
+}
+
+/// How many bytes at the start of `text` `belongs` accepts.
+fn prefix_len(text: &str, belongs: impl Fn(u8) -> bool) -> usize {
+    text.as_bytes()
+        .iter()
+        .take_while(|&&byte| belongs(byte))
+        .count()
+}
+
+fn uuid_at(text: &str, at: usize) -> Option<Range<usize>> {
+    let bytes = text.as_bytes().get(at..at + 36)?;
+    let shaped = bytes.iter().enumerate().all(|(index, byte)| match index {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    });
+    // Only a match is sure to be ASCII, so that `text` can be sliced at both of its ends.
+    if !shaped || !starts_a_word(text, at) {
+        return None;
+    }
+    let goes_on = text[at + 36..].starts_with(|after: char| after.is_ascii_alphanumeric());
+    (!goes_on).then_some(at..at + 36)
+}
+
+/// An id of the Messages API, such as `msg_011Ci…`, or `msg_bdrk_01…` through a cloud
+/// provider. Its digit tells it from a field name.
+fn id_at(text: &str, at: usize, prefix: &str) -> Option<Range<usize>> {
+    let rest = text[at..].strip_prefix(prefix)?;
+    let provider = ["bdrk_", "vrtx_"]
+        .iter()
+        .find(|provider| rest.starts_with(**provider))
+        .map_or(0, |provider| provider.len());
+    let rest = &rest[provider..];
+    let length = prefix_len(rest, |byte| byte.is_ascii_alphanumeric());
+    let is_id = length >= 4 && rest[..length].bytes().any(|byte| byte.is_ascii_digit());
+    (is_id && starts_a_word(text, at)).then_some(at..at + prefix.len() + provider + length)
+}
+
+/// An AWS resource name, which holds the account's number.
+fn arn_at(text: &str, at: usize) -> Option<Range<usize>> {
+    if !text[at..].starts_with("arn:aws") || !starts_a_word(text, at) {
+        return None;
+    }
+    let name = &text[at..];
+    let length = prefix_len(name, |byte| {
+        byte.is_ascii_alphanumeric() || b":/._-".contains(&byte)
+    });
+    Some(at..at + name[..length].trim_end_matches('.').len())
+}
+
+/// A token with a well-known prefix, a `Bearer` credential, or a PEM private key.
+fn secret_at(text: &str, at: usize) -> Option<Range<usize>> {
+    let rest = &text[at..];
+    if rest.starts_with("-----BEGIN ") && rest.lines().next()?.contains("PRIVATE KEY") {
+        let end = rest.find("-----END ").and_then(|end| {
+            let tail = end + "-----END ".len();
+            let close = rest[tail..].find("-----")?;
+            Some(tail + close + "-----".len())
+        });
+        return Some(at..at + end.unwrap_or(rest.len()));
+    }
+    let token = |byte: u8| byte.is_ascii_alphanumeric() || b"._-+/=".contains(&byte);
+    if let Some(credential) = rest.strip_prefix("Bearer ") {
+        let length = prefix_len(credential, token);
+        let start = at + "Bearer ".len();
+        return (length >= 16).then_some(start..start + length);
+    }
+    let prefixed = SECRET_PREFIXES
+        .iter()
+        .any(|prefix| rest.starts_with(prefix));
+    if !prefixed || !starts_a_word(text, at) || text[..at].ends_with('-') {
+        return None;
+    }
+    let length = prefix_len(rest, token);
+    (length >= 16).then_some(at..at + length)
+}
+
+/// The email address whose `@` is at `at`.
+fn email_around(text: &str, at: usize) -> Option<Range<usize>> {
+    if text.as_bytes()[at] != b'@' {
+        return None;
+    }
+    let local: usize = text[..at]
+        .chars()
+        .rev()
+        .take_while(|&c| c.is_alphanumeric() || "._%+-".contains(c))
+        .map(char::len_utf8)
+        .sum();
+    let domain = prefix_len(&text[at + 1..], |byte| {
+        byte.is_ascii_alphanumeric() || b".-".contains(&byte)
+    });
+    let host = text[at + 1..at + 1 + domain].trim_end_matches(['.', '-']);
+    let (_, top) = host.rsplit_once('.')?;
+    let is_email =
+        local > 0 && top.len() >= 2 && top.bytes().all(|byte| byte.is_ascii_alphabetic());
+    is_email.then_some(at - local..at + 1 + host.len())
+}
+
+/// The user's name in a home directory path that no literal covered.
+fn user_name_at(text: &str, at: usize) -> Option<Range<usize>> {
+    let before = &text[..at];
+    if !before.ends_with("/home/") && !before.ends_with("/Users/") {
+        return None;
+    }
+    let length = prefix_len(&text[at..], |byte| {
+        byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
+    });
+    // A full stop after the name ends a sentence.
+    let length = text[at..at + length].trim_end_matches('.').len();
+    (length > 0).then_some(at..at + length)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{Literal, transcript};
+
+    fn literal(private: &str, placeholder: &str) -> Literal {
+        Literal {
+            private: private.to_owned(),
+            placeholder: placeholder.to_owned(),
+            is_path: private.starts_with(['/', '-']),
+        }
+    }
+
+    fn scrubbed(lines: &[&str], literals: &[Literal]) -> Vec<String> {
+        let raw: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let scrubbed = transcript(&raw, literals).unwrap();
+        assert_eq!(
+            transcript(&scrubbed, literals).unwrap(),
+            scrubbed,
+            "scrubbing is a fixed point"
+        );
+        scrubbed.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_line_with_nothing_private_keeps_every_byte() {
+        let line =
+            r#"{"stdout":{"type":"result","zeta":1.50,"alpha":"a\/b é","list":[true,null]}}"#;
+        assert_eq!(scrubbed(&[line], &[]), [line]);
+    }
+
+    #[test]
+    fn identifiers_are_numbered_in_order_and_stay_linked() {
+        let lines = [
+            r#"{"launch":{"session_id":"e5d18f9b-c993-4e60-91b3-803f7b0531cd"}}"#,
+            r#"{"stdout":{"uuid":"d66eb57c-fc2b-49cc-bff7-ec9406965fe1","session_id":"e5d18f9b-c993-4e60-91b3-803f7b0531cd","id":"msg_011CiGFxGzfv5CB1TH4kQUQc"}}"#,
+            r#"{"stdout":{"wire":{"toolu_01CkVnHQPi6poMcDR9Bn9tCd":1},"tool_use_id":"toolu_01CkVnHQPi6poMcDR9Bn9tCd","parent":"d66eb57c-fc2b-49cc-bff7-ec9406965fe1","request_id":"req_011CiGFxLM6BqV71","type":"req_type"}}"#,
+        ];
+        assert_eq!(
+            scrubbed(&lines, &[]),
+            [
+                r#"{"launch":{"session_id":"00000000-0000-4000-8000-000000000001"}}"#,
+                r#"{"stdout":{"uuid":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000001","id":"msg_0001"}}"#,
+                r#"{"stdout":{"wire":{"toolu_0001":1},"tool_use_id":"toolu_0001","parent":"00000000-0000-4000-8000-000000000002","request_id":"req_0001","type":"req_type"}}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn uuids_the_adapter_wrote_survive_so_that_a_replay_matches() {
+        let lines = [
+            r#"{"stdin":{"type":"user","uuid":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"}}"#,
+            r#"{"stdout":{"type":"user","uuid":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e","other":"d66eb57c-fc2b-49cc-bff7-ec9406965fe1"}}"#,
+        ];
+        assert_eq!(
+            scrubbed(&lines, &[]),
+            [
+                lines[0],
+                r#"{"stdout":{"type":"user","uuid":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e","other":"00000000-0000-4000-8000-000000000001"}}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn local_paths_emails_and_secrets_are_redacted() {
+        let literals = [
+            literal("/tmp/rec-1/work", "/work"),
+            literal("-tmp-rec-1-work", "-work"),
+            literal("hunter2-hunter2", "<secret>"),
+        ];
+        let line = r#"{"stdout":{"a":"/tmp/rec-1/work/n.txt","b":"/home/ann/.claude/projects/-tmp-rec-1-work/","c":"/Users/ann/x","d":"mail ann.o@corp.example.org, not common@inline","e":"sk-ant-api03-abcdefgh12345678 and ghp_abcdefgh1234567890 task-list-of-things","f":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig","g":"key=hunter2-hunter2","h":"-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\ndone"}}"#;
+        assert_eq!(
+            scrubbed(&[line], &literals),
+            [
+                r#"{"stdout":{"a":"/work/n.txt","b":"/home/user/.claude/projects/-work/","c":"/Users/user/x","d":"mail user@example.com, not common@inline","e":"<secret> and <secret> task-list-of-things","f":"<secret>","g":"key=<secret>","h":"<secret>\ndone"}}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_split_across_streamed_fragments_is_redacted_and_keeps_its_records() {
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let delta = |index: u32, field: &str, text: &str| {
+            format!(
+                r#"{{"stdout":{{"type":"stream_event","event":{{"type":"content_block_delta","index":{index},"delta":{{"{field}":"{text}"}}}},"parent_tool_use_id":null}}}}"#
+            )
+        };
+        let lines = [
+            delta(0, "partial_json", r#"{\"file_path\": \"/tm"#),
+            delta(0, "partial_json", "p/rec"),
+            delta(0, "partial_json", r#"-1/work/n.txt\"}"#),
+            delta(1, "text", "ask ann@co"),
+            delta(1, "text", "rp.org now"),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            scrubbed(&lines, &literals),
+            [
+                delta(0, "partial_json", r#"{\"file_path\": \"/work"#),
+                delta(0, "partial_json", ""),
+                delta(0, "partial_json", r#"/n.txt\"}"#),
+                delta(1, "text", "ask user@example.com"),
+                delta(1, "text", " now"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_recording_machines_catalogues_clocks_and_signatures_are_blanked() {
+        let lines = [
+            r#"{"stdout":{"type":"system","subtype":"init","tools":["Read"],"slash_commands":["mine"],"terminal_slash_commands":["x"],"agents":["a"],"skills":["s"],"plugins":[{"name":"p"}],"mcp_servers":[{"name":"bank"}],"apiKeySource":"apiKeyHelper","memory_paths":{"auto":"/x"},"messaging_socket_path":"/tmp/cc-socks/1.sock","written_at":"2026-12-22T06:05:21.486Z"}}"#,
+            r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-1","response":{"commands":[{"name":"mine"}],"agents":[{"name":"a"}],"models":[{"value":"default","supportsAdaptiveThinking":true},{"value":"proxy/secret-model"}],"account":{"organization":"Acme"},"available_output_styles":["mine"],"pid":514987}}}}"#,
+            r#"{"stdout":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798000000}}}"#,
+            r#"{"stdout":{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm","signature":"EqMBCkYICxgC"},{"type":"redacted_thinking","data":"EmwKAhgB"}]},"timestamp":"2026-12-22T06:03:48.936Z"}}"#,
+            r#"{"stdout":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqMBCkYICxgC"}}}}"#,
+            r#"{"stdout":{"type":"result","duration_ms":4499,"ttft_ms":785,"durationMs":3,"num_turns":1}}"#,
+        ];
+        assert_eq!(
+            scrubbed(&lines, &[]),
+            [
+                r#"{"stdout":{"type":"system","subtype":"init","tools":["Read"],"slash_commands":[],"terminal_slash_commands":[],"agents":[],"skills":[],"plugins":[],"mcp_servers":[],"apiKeySource":"","memory_paths":{},"messaging_socket_path":"","written_at":"1970-01-01T00:00:00.000Z"}}"#,
+                r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-1","response":{"commands":[],"agents":[],"models":[{"value":"default","supportsAdaptiveThinking":true}],"account":{},"available_output_styles":[],"pid":0}}}}"#,
+                r#"{"stdout":{"type":"rate_limit_event","rate_limit_info":{}}}"#,
+                r#"{"stdout":{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm","signature":"signature"},{"type":"redacted_thinking","data":"redacted"}]},"timestamp":"1970-01-01T00:00:00.000Z"}}"#,
+                r#"{"stdout":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signature"}}}}"#,
+                r#"{"stdout":{"type":"result","duration_ms":0,"ttft_ms":0,"durationMs":0,"num_turns":1}}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn text_outside_ascii_is_scanned_without_splitting_a_character() {
+        let lines = [
+            r#"{"stdin":{"content":"Réponds avec un seul mot, s'il te plaît, merci beaucoup"}}"#,
+            r#"{"stdout":{"a":"The closest is 12 × 7 + 30 = 114, then (30 − 12) × 7 = 126 — done, that is all of it."}}"#,
+        ];
+        assert_eq!(scrubbed(&lines, &[]), lines);
+    }
+
+    #[test]
+    fn a_path_is_replaced_only_where_it_ends_at_a_boundary() {
+        let literals = [
+            literal("/home/dev", "/home/user"),
+            literal("-home-dev", "-home-user"),
+        ];
+        let line = r#"{"stdout":{"a":"/home/developer/x my-home-devices /home/dev/y -home-dev-z in /home/dev."}}"#;
+        assert_eq!(
+            scrubbed(&[line], &literals),
+            [
+                r#"{"stdout":{"a":"/home/user/x my-home-devices /home/user/y -home-user-z in /home/user."}}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn ids_and_credentials_of_other_providers_are_redacted() {
+        let line = r#"{"stdout":{"a":"msg_bdrk_01XFDUDYJgAA toolu_vrtx_01A09q90qw90","b":"glpat-abcdefgh1234567890 npm_abcdefgh1234567890abcd ASIAABCDEFGH12345678","c":"josé.núñez@corp.example.org","d":"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/acme."}}"#;
+        assert_eq!(
+            scrubbed(&[line], &[]),
+            [
+                r#"{"stdout":{"a":"msg_0001 toolu_0001","b":"<secret> <secret> <secret>","c":"user@example.com","d":"<arn>."}}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_model_entry_keeps_only_what_the_adapter_reads() {
+        let answer = |models: &str| {
+            format!(
+                r#"{{"stdout":{{"type":"control_response","response":{{"response":{{"models":{models}}}}}}}}}"#
+            )
+        };
+        let line = answer(
+            r#"[{"value":"acme","resolvedModel":"acme-profile","supportsAdaptiveThinking":false},{"value":"b","supportsAdaptiveThinking":true}]"#,
+        );
+        assert_eq!(
+            scrubbed(&[&line], &[]),
+            [answer(
+                r#"[{"value":"default","supportsAdaptiveThinking":true}]"#
+            )]
+        );
+        assert_eq!(scrubbed(&[&answer("[]")], &[]), [answer("[]")]);
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_read_is_an_error_rather_than_written_unscrubbed() {
+        assert!(transcript("{\"stdout\":oops}\n", &[]).is_err());
+        assert!(transcript("{\"stdout\":\"\\ud83d\"}\n", &[]).is_err());
+    }
+
+    /// The `.events.jsonl` files beside the transcripts are derived from them.
+    fn is_transcript(path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        name.ends_with(".jsonl") && !name.ends_with(".events.jsonl")
+    }
+
+    /// Every committed transcript went through the scrubber, so scrubbing it again changes
+    /// nothing. This catches a hand-edited or unscrubbed fixture.
+    #[test]
+    fn committed_fixtures_are_scrubbed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("crates/stead-harness/fixtures");
+        let mut checked = 0;
+        let mut dirs = vec![root];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if is_transcript(&path) {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert_eq!(transcript(&text, &[]).unwrap(), text, "{}", path.display());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 3, "found only {checked} fixtures");
+    }
+}

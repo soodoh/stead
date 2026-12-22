@@ -14,6 +14,7 @@
 //! - [`database`]: the SQLite database, its migrations and its single writer;
 //! - [`random`]: fresh ids and nonces;
 //! - [`startup`]: the ordered recovery start;
+//! - [`mapper`]: Harness events mapped into Thread log entries;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
 #![deny(missing_docs)]
@@ -25,6 +26,7 @@ pub mod hold;
 pub mod listener;
 pub mod lock;
 pub mod logging;
+pub mod mapper;
 pub mod paths;
 pub mod profile;
 pub mod random;

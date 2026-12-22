@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Repository tasks: cargo xtask check-deps and cargo xtask gen-ts."
+description = "Repository tasks: cargo xtask check-deps, gen-ts and record-harness."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,12 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-serde_json = "1.0.157"
+serde = "1.0.230"
+# The scrubber rewrites a transcript through `RawValue`, which keeps the bytes it leaves alone.
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+# `cargo xtask record-harness` drives each real Harness through its adapter.
+stead-harness = { path = "../crates/stead-harness" }
 # The wire types, with their `ts_rs::TS` derives for `cargo xtask gen-ts`.
 stead-protocol = { path = "../crates/stead-protocol", features = ["ts"] }
 ts-rs = { version = "12.0.1", default-features = false }
+uuid = { version = "1.29.3", default-features = false, features = ["std", "v4"] }

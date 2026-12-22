@@ -101,6 +101,29 @@ jobs:
           STRESS_BASE: ${{ steps.base.outputs.sha }}
         run: mise run check:stress
 
+  # Linux releases ship only musl (ADR 0016), which has its own libc behaviour.
+  test-musl:
+    name: Test (x86_64 musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # cargo nextest against musl, with Zig as the C compiler. See mise.toml.
+      - name: Run tests
+        run: mise run check:test-musl
+
   supply-chain:
     name: Supply chain
     runs-on: ubuntu-latest
@@ -137,7 +160,7 @@ jobs:
 
   gate:
     name: CI gate
-    needs: [skills, lint, test, supply-chain]
+    needs: [skills, lint, test, test-musl, supply-chain]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -149,10 +172,11 @@ jobs:
           SKILLS: ${{ needs.skills.result }}
           LINT: ${{ needs.lint.result }}
           TEST: ${{ needs.test.result }}
+          TEST_MUSL: ${{ needs.test-musl.result }}
           SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
         run: |
           status=0
-          for job in "Vendored Skills=$SKILLS" "Lint=$LINT" "Test=$TEST" "Supply chain=$SUPPLY_CHAIN"; do
+          for job in "Vendored Skills=$SKILLS" "Lint=$LINT" "Test=$TEST" "Test (x86_64 musl)=$TEST_MUSL" "Supply chain=$SUPPLY_CHAIN"; do
             name=${job%%=*}
             result=${job#*=}
             if [[ $result == success ]]; then
