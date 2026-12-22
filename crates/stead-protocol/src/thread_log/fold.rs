@@ -84,6 +84,24 @@ impl<'de> Deserialize<'de> for Items {
     }
 }
 
+/// The id of the item that folding `entry` adds or changes, so that a View can redraw only
+/// that one. A patch that [`fold`] ignores still names its item.
+pub fn changed_item(entry: &Entry) -> ItemId {
+    match &entry.body {
+        EntryBody::Create { item } => item.id.clone(),
+        EntryBody::Patch {
+            item_id,
+            patch: Patch::Unknown { .. },
+        } => placeholder_id(item_id, entry.seq),
+        EntryBody::Patch { item_id, .. } => item_id.clone(),
+    }
+}
+
+/// The id of the item an unknown patch of `item_id` at `seq` becomes.
+fn placeholder_id(item_id: &ItemId, seq: u64) -> ItemId {
+    ItemId(format!("{item_id}#{seq}"))
+}
+
 /// Applies one entry to the items and returns the result.
 ///
 /// - Creating an item adds it after every existing item, or replaces the item with the same
@@ -138,7 +156,7 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
         (Patch::MarkRewound { rewind_id }, _) => item.rewound_by = Some(rewind_id.clone()),
         (Patch::Unknown { name, raw }, _) => {
             return Some(Item {
-                id: ItemId(format!("{}#{}", item.id, entry.seq)),
+                id: placeholder_id(&item.id, entry.seq),
                 turn_id: entry.turn_id.clone(),
                 scope: item.scope.clone(),
                 session_index: item.session_index,

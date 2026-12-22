@@ -22,6 +22,20 @@ use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::thread_log::{ItemKind, Items, ThreadId};
 use stead_protocol::{ControlFrame, UuidV7};
 
+/// Asserts that `event` delivers the entry at `cursor` to `subscription_id`.
+#[track_caller]
+fn assert_entry(event: ClientEvent, subscription_id: SubscriptionId, cursor: Cursor) {
+    let ClientEvent::ThreadLogEntry {
+        subscription_id: to,
+        cursor: at,
+        entry,
+    } = event
+    else {
+        panic!("not an entry: {event:?}");
+    };
+    assert_eq!((to, at, entry.seq), (subscription_id, cursor, cursor.seq));
+}
+
 /// The user messages in `items`.
 fn messages<'a>(items: &'a Items) -> Vec<&'a str> {
     let text = |kind: &'a ItemKind| match kind {
@@ -131,24 +145,35 @@ fn a_client_completes_the_local_handshake_and_pings() {
 }
 
 #[test]
-fn a_client_of_another_build_is_refused() {
+fn a_client_of_another_build_is_refused_and_told_which_side_to_upgrade() {
     let home = Home::new();
     let _steady = home.start(home.options());
-    let other = Build {
-        version: "0.2.0".to_owned(),
+    let same_version = Build {
+        git_sha: "0".repeat(40),
         ..build()
     };
-    let config = ClientConfig::local(other, ClientKind::Stead);
-    let client = Client::connect_unix(config, home.paths().socket());
-    assert_eq!(
-        next_event(&client),
-        ClientEvent::Rejected {
-            reason: RejectReason::BuildMismatch {
-                server_build: build(),
-                upgrade: Upgrade::Server,
-            },
-        }
-    );
+    let of = |version: &str| Build {
+        version: version.to_owned(),
+        ..same_version.clone()
+    };
+    for (client, upgrade) in [
+        (of("0.0.9"), Upgrade::Client),
+        (same_version.clone(), Upgrade::Either),
+        // This test has no `steady` next to it for Steady to upgrade into.
+        (of("0.2.0"), Upgrade::Server),
+    ] {
+        let config = ClientConfig::local(client, ClientKind::Stead);
+        let client = Client::connect_unix(config, home.paths().socket());
+        assert_eq!(
+            next_event(&client),
+            ClientEvent::Rejected {
+                reason: RejectReason::BuildMismatch {
+                    server_build: build(),
+                    upgrade,
+                },
+            }
+        );
+    }
 }
 
 #[test]
@@ -200,13 +225,7 @@ fn a_subscription_starts_with_a_snapshot_then_gets_live_entries() {
 
     say(&writer);
     let live = Cursor { seq: 3, ..snapshot };
-    assert_eq!(
-        next_event(&viewer),
-        ClientEvent::ThreadLogEntry {
-            subscription_id,
-            cursor: live,
-        }
-    );
+    assert_entry(next_event(&viewer), subscription_id, live);
     let (cursor, items) = viewer.thread_log(subscription_id).unwrap();
     assert_eq!(cursor, Some(live));
     assert_eq!(messages(&items), ["message 1", "message 2", "message 3"]);
@@ -231,12 +250,10 @@ fn a_subscription_resumes_after_steady_restarts_without_a_snapshot() {
     let (writer, _) = home.connect();
     say(&writer);
     // The next event is the new entry, in the same epoch: the log wasn't sent again.
-    assert_eq!(
+    assert_entry(
         next_event(&viewer),
-        ClientEvent::ThreadLogEntry {
-            subscription_id,
-            cursor: Cursor { seq: 2, ..snapshot },
-        }
+        subscription_id,
+        Cursor { seq: 2, ..snapshot },
     );
 }
 

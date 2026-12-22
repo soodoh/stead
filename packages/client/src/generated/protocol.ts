@@ -129,7 +129,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "subscription_id_in_use" | "unknown_subscription" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "subscription_id_in_use" | "unknown_subscription" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
 
 /**
  * The Harness's own id for an item: a Claude uuid, a pi entry id or an agy step index.
@@ -403,7 +403,11 @@ text: string, } | { "type": "thread_interrupt",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "unsupported" };
+thread_id: ThreadId, } | { "type": "steady_restart", 
+/**
+ * The `steady` to run: an absolute path on the Environment.
+ */
+path: string, } | { "type": "unsupported" };
 
 /**
  * Why a request failed: a code for programs and a message for people.
@@ -459,7 +463,7 @@ threads: Array<Thread>, } | { "type": "thread_sent",
 /**
  * The `user_message` item the message became.
  */
-item_id: ItemId, } | { "type": "thread_interrupt_requested" };
+item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "steady_restarted" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).

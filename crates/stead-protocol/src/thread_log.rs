@@ -13,7 +13,7 @@
 
 mod fold;
 
-pub use fold::{Items, fold};
+pub use fold::{Items, changed_item, fold};
 
 use crate::Timestamp;
 use serde::de::{self, DeserializeOwned};

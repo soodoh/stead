@@ -384,6 +384,12 @@ impl FakeSteady {
         }
     }
 
+    /// Forgets the log of `thread_id`, as a Steady on another database would. A client
+    /// learns of it when it next subscribes.
+    pub fn remove_thread_log(&self, thread_id: &ThreadId) {
+        self.shared.core.lock().thread_logs.remove(thread_id);
+    }
+
     /// Upserts an Environment index record. See [`IndexRecords`] for how clients see it.
     pub fn seed_index_record(&self, kind: &str, key: &str, record: Value) {
         let mut storage = self.shared.core.lock();

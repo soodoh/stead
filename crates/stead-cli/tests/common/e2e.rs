@@ -70,6 +70,8 @@ impl Isolation {
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
             "XDG_CONFIG_HOME",
+            // A test run inside a Stead Terminal would otherwise act on the owner's Thread.
+            "STEAD_THREAD",
             // These would override the scenario in `STEAD_HOME`.
             ENV_SCENARIO_JSON,
             ENV_SCENARIO_PATH,

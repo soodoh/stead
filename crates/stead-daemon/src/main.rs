@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use stead_daemon::paths::Paths;
 use stead_daemon::start::Started;
+use stead_daemon::upgrade::descriptors::Inherited;
 use stead_daemon::{build, hold, serve, start};
 
 const USAGE: &str = "usage: steady <serve | start | hold | --build | --version>
@@ -76,11 +77,13 @@ fn paths() -> Result<Paths, ExitCode> {
 }
 
 fn run_serve() -> ExitCode {
+    // SAFETY: `main` has neither started a thread nor opened anything before this.
+    let inherited = unsafe { Inherited::take() };
     let paths = match paths() {
         Ok(paths) => paths,
         Err(code) => return code,
     };
-    match serve::serve(&paths) {
+    match serve::serve(&paths, inherited) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("steady: {error}");

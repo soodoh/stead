@@ -1,0 +1,246 @@
+//! `stead-fake-harness` as Claude, and a client that follows what it does in a Thread.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use stead_client::Client;
+use stead_daemon::serve::RunningSteady;
+use stead_fake_harness::{Action, Scenario, TurnSpec, read_stdin_log};
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::stream::SubscriptionId;
+use stead_protocol::thread::ThreadState;
+use stead_protocol::thread_log::{Item, ItemId, ItemKind, ThreadId, TurnOutcome};
+
+use super::{Home, PATIENCE, outcome, write_script};
+
+/// `stead-fake-harness` as the `claude` that Steady runs, noting each launch.
+pub struct FakeClaude {
+    dir: PathBuf,
+}
+
+impl FakeClaude {
+    /// Installs it on `home`, with `scenario` for every process launched from here on.
+    pub fn install(home: &Home, scenario: &Scenario) -> Self {
+        Self::install_at(&home.claude(), scenario)
+    }
+
+    /// Installs it as the program at `path`.
+    pub fn install_at(path: &Path, scenario: &Scenario) -> Self {
+        let steady = Path::new(env!("CARGO_BIN_EXE_steady"));
+        let binary = steady.with_file_name("stead-fake-harness");
+        assert!(
+            binary.is_file(),
+            "`stead-fake-harness` is not built; build it with `cargo build --workspace --bins`"
+        );
+        let dir = path.with_file_name("fake");
+        fs::create_dir_all(&dir).unwrap();
+        write_script(
+            path,
+            &format!(
+                r#"echo "$PPID $*" >> "{dir}/launches"
+exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl" "$@""#,
+                dir = dir.display(),
+                binary = binary.display(),
+            ),
+        );
+        let claude = Self { dir };
+        claude.script(scenario);
+        claude
+    }
+
+    /// Changes the scenario for every process launched from here on.
+    pub fn script(&self, scenario: &Scenario) {
+        scenario
+            .write_to_file(&self.dir.join("scenario.json"))
+            .unwrap();
+    }
+
+    /// The pid of the holder and the arguments of each launch.
+    pub fn launches(&self) -> Vec<(i32, String)> {
+        let launches = fs::read_to_string(self.dir.join("launches")).unwrap_or_default();
+        launches
+            .lines()
+            .map(|line| {
+                let (pid, args) = line.split_once(' ').unwrap();
+                (pid.parse().unwrap(), args.to_owned())
+            })
+            .collect()
+    }
+
+    /// Whether it has been sent anything with `text` in it, which can be asked while it is
+    /// still noting that.
+    pub fn was_sent(&self, text: &str) -> bool {
+        fs::read_to_string(self.dir.join("stdin.jsonl")).is_ok_and(|log| log.contains(text))
+    }
+
+    /// What it was sent, over all its processes: each prompt's text and each control request's
+    /// subtype.
+    pub fn received(&self) -> Vec<String> {
+        read_stdin_log(&self.dir.join("stdin.jsonl"))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.prompt_text.or(entry.control_subtype).unwrap())
+            .collect()
+    }
+}
+
+/// The Harness session a launch's arguments name with `flag`.
+pub fn session_after(args: &str, flag: &str) -> Option<String> {
+    let mut args = args.split(' ').skip_while(|arg| *arg != flag);
+    args.nth(1).map(str::to_owned)
+}
+
+/// A client that follows one Thread.
+pub struct Follower {
+    pub client: Client,
+    pub thread_id: ThreadId,
+    subscription_id: SubscriptionId,
+}
+
+impl Follower {
+    pub fn of_a_new_thread(home: &Home) -> Self {
+        Self::of_a_new_thread_on(home.connect().0)
+    }
+
+    pub fn of_a_new_thread_on(client: Client) -> Self {
+        let request = client.request(RequestBody::ThreadCreate {
+            cwd: "/".to_owned(),
+            title: None,
+        });
+        match outcome(&client, request) {
+            Outcome::Result(ResponseBody::ThreadCreated { thread }) => {
+                Self::follow(client, thread.id)
+            }
+            other => panic!("not a new Thread: {other:?}"),
+        }
+    }
+
+    pub fn follow(client: Client, thread_id: ThreadId) -> Self {
+        let subscription_id = client.subscribe_thread_log(thread_id.clone(), None);
+        Self {
+            client,
+            thread_id,
+            subscription_id,
+        }
+    }
+
+    /// Disconnects the client and stops the Steady behind it, and returns the Thread's id for
+    /// the next one.
+    pub fn stop_with(self, steady: RunningSteady) -> ThreadId {
+        drop(self.client);
+        drop(steady);
+        self.thread_id
+    }
+
+    pub fn send(&self, text: &str) -> ItemId {
+        let request = self.client.request(RequestBody::ThreadSend {
+            thread_id: self.thread_id.clone(),
+            text: text.to_owned(),
+        });
+        match outcome(&self.client, request) {
+            Outcome::Result(ResponseBody::ThreadSent { item_id }) => item_id,
+            other => panic!("the message wasn't accepted: {other:?}"),
+        }
+    }
+
+    pub fn interrupt(&self) {
+        let request = self.client.request(RequestBody::ThreadInterrupt {
+            thread_id: self.thread_id.clone(),
+        });
+        assert_eq!(
+            outcome(&self.client, request),
+            Outcome::Result(ResponseBody::ThreadInterruptRequested)
+        );
+    }
+
+    pub fn state(&self) -> ThreadState {
+        let request = self.client.request(RequestBody::ThreadList);
+        match outcome(&self.client, request) {
+            Outcome::Result(ResponseBody::ThreadList { threads }) => {
+                let mut threads = threads.into_iter();
+                threads
+                    .find(|thread| thread.id == self.thread_id)
+                    .unwrap()
+                    .state
+            }
+            other => panic!("not a list of Threads: {other:?}"),
+        }
+    }
+
+    /// The items the subscription has so far.
+    pub fn items(&self) -> Vec<Item> {
+        self.client
+            .thread_log(self.subscription_id)
+            .map(|(_, items)| items.as_slice().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Follows the log until its items pass `done`, and returns them.
+    pub fn wait_until(&self, what: &str, done: impl Fn(&[Item]) -> bool) -> Vec<Item> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let items = self.items();
+            if done(&items) {
+                return items;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if self.client.events().recv_timeout(left).is_err() {
+                panic!("{what} never came: {:#?}", shape(&items));
+            }
+        }
+    }
+
+    /// Follows the log until `count` Turns have finished, and returns its items.
+    pub fn wait_for_turns(&self, count: usize) -> Vec<Item> {
+        self.wait_until("the end of the Turn", |items| {
+            outcomes(items).len() == count
+        })
+    }
+
+    /// Follows the log until the agent has said `text` in a message.
+    pub fn wait_for_text(&self, text: &str) {
+        self.wait_until(text, |items| {
+            shape(items).iter().any(|item| item.contains(text))
+        });
+    }
+}
+
+pub fn outcomes(items: &[Item]) -> Vec<TurnOutcome> {
+    items
+        .iter()
+        .filter_map(|item| match item.kind {
+            ItemKind::TurnFinished { outcome } => Some(outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each item in brief: its kind, and what it says.
+pub fn shape(items: &[Item]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| match &item.kind {
+            ItemKind::TurnStarted => "started".to_owned(),
+            ItemKind::TurnFinished { outcome } => match outcome {
+                TurnOutcome::Completed => "completed".to_owned(),
+                TurnOutcome::Failed => "failed".to_owned(),
+                TurnOutcome::Interrupted { reason } => format!("interrupted: {reason:?}"),
+            },
+            ItemKind::UserMessage { text, .. } => format!("user: {text}"),
+            ItemKind::AssistantMessage { text } => format!("assistant: {text}"),
+            ItemKind::Reasoning { text } => format!("reasoning: {text}"),
+            ItemKind::ToolCall {
+                tool_name,
+                output,
+                status,
+                ..
+            } => format!("{tool_name}: {output} ({status:?})"),
+            ItemKind::Unknown { name, .. } => format!("unknown: {name}"),
+        })
+        .collect()
+}
+
+pub fn says(text: &str) -> TurnSpec {
+    TurnSpec::new().with_action(Action::text([text]))
+}

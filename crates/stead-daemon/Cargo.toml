@@ -33,8 +33,10 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
     "json",
     "std",
 ] }
+uuid = { version = "1.29.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 stead-client = { path = "../stead-client" }
+stead-fake-harness = { path = "../stead-fake-harness" }
 # `test_increment` lets tests of the database and the session do without a feature's requests.
 stead-protocol = { path = "../stead-protocol", features = ["test-support"] }

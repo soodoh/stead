@@ -11,9 +11,11 @@
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`threads`]: the requests on Threads;
 //! - [`profile`]: the implicit Harness profile;
+//! - [`harnesses`]: the running Harnesses, each a process in a holder;
 //! - [`database`]: the SQLite database, its migrations and its single writer;
 //! - [`random`]: fresh ids and nonces;
 //! - [`startup`]: the ordered recovery start;
+//! - [`upgrade`]: replacing this Steady with another in place;
 //! - [`mapper`]: Harness events mapped into Thread log entries;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
@@ -22,6 +24,7 @@
 pub mod build;
 pub mod connections;
 pub mod database;
+pub mod harnesses;
 pub mod hold;
 pub mod listener;
 pub mod lock;
@@ -35,3 +38,4 @@ pub mod session;
 pub mod start;
 pub mod startup;
 pub mod threads;
+pub mod upgrade;

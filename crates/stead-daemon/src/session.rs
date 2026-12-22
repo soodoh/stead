@@ -2,6 +2,8 @@
 //! [`Database`], and the requests Steady answers.
 
 use std::cell::Cell;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -18,6 +20,7 @@ use stead_protocol::thread_log::{Entry, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, thread_log};
 use crate::threads;
+use crate::upgrade::{self, Upgrader};
 
 /// The requests Steady answers.
 pub trait Requests: Send + Sync {
@@ -56,7 +59,7 @@ pub struct SteadyRequests;
 
 impl Requests for SteadyRequests {
     fn check(&self, body: &RequestBody) -> Option<RequestError> {
-        threads::check(body)
+        threads::check(body).or_else(|| upgrade::check(body))
     }
 
     fn apply(
@@ -132,10 +135,19 @@ pub struct SteadyCore {
     pub requests: Arc<dyn Requests>,
     /// Set once the database has failed.
     pub failure: StorageFailure,
+    /// This Steady's build.
+    pub build: Build,
+    /// Replaces this Steady when the client asks for it, or is newer.
+    pub upgrader: Arc<Upgrader>,
+    /// The connection, which says what program the client is.
+    pub stream: Arc<UnixStream>,
 }
 
 impl BuildMismatchPolicy for SteadyCore {
-    fn local_build_mismatch(&mut self, _: &Build) -> BuildMismatchDecision {
+    fn local_build_mismatch(&mut self, client_build: &Build) -> BuildMismatchDecision {
+        // When it upgrades Steady, this process and the connection are gone before it returns.
+        self.upgrader
+            .follow(&self.database, &self.build, client_build, &self.stream);
         BuildMismatchDecision::Refuse
     }
 }
@@ -167,6 +179,12 @@ impl RequestHandler for SteadyCore {
         }
         let requests = Arc::clone(&self.requests);
         let refusal = requests.check(&body);
+        // It needs the process rather than a transaction, so it isn't among the `requests`.
+        if let (None, RequestBody::SteadyRestart { path }) = (&refusal, &body) {
+            let target = PathBuf::from(path);
+            let outcome = self.upgrader.restart(&self.database, target, key, now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
+        }
         let outcome = self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| match refusal {
                 Some(error) => Ok(Outcome::Error(error)),

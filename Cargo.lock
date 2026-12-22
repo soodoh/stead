@@ -1070,6 +1070,7 @@ dependencies = [
  "insta",
  "libc",
  "ratatui",
+ "serde",
  "serde_json",
  "stead-client",
  "stead-fake-harness",
@@ -1095,11 +1096,13 @@ dependencies = [
  "serde",
  "serde_json",
  "stead-client",
+ "stead-fake-harness",
  "stead-harness",
  "stead-holder",
  "stead-protocol",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
