@@ -1,0 +1,1109 @@
+//! Public-seam tests for the Claude Code adapter: launch requests, commands and stream-json
+//! bytes go in; launch specs, Harness events and stdin bytes come out.
+//!
+//! The wire lines are trimmed copies of what `claude -p` 2.1.348 writes.
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
+use stead_harness::capabilities::{Capabilities, Capability, VersionCheck};
+use stead_harness::claude::ClaudeAdapter;
+use stead_harness::command::{Attachment, Command, CommandId, ContentBlock};
+use stead_harness::event::{
+    Anchor, Event, EventKind, MessageId, NativeSessionId, ReasoningId, SubagentScope, ToolCallId,
+    ToolCallStatus, ToolKind, TurnOutcome,
+};
+use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
+
+const SESSION: &str = "92f49b02-96ed-4b03-bedf-f4a0a01f89ec";
+/// The message uuids the adapter derives from the command ids `cmd-1` and `cmd-2`: version 5
+/// UUIDs, computed here with Python's `uuid.uuid5`.
+const PROMPT_1: &str = "bd4ad887-f4e0-5b3f-87a4-43ff72d3095e";
+const PROMPT_2: &str = "119b1ed2-8eff-5d9f-a2fc-fd9ba6660613";
+
+fn adapter() -> ClaudeAdapter {
+    ClaudeAdapter::new(NativeSessionId::new(SESSION))
+}
+
+const WIRE_FLAGS: [&str; 12] = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--replay-user-messages",
+    "--thinking-display",
+    "summarized",
+    "--permission-mode",
+    "bypassPermissions",
+];
+
+#[test]
+fn new_session_launches_print_mode_at_full_access_with_its_id_upfront() {
+    let spec = adapter()
+        .headless_launch_spec(&HeadlessLaunchRequest::new_session("/work"))
+        .unwrap();
+
+    assert_eq!(spec.binary, PathBuf::from("claude"));
+    assert_eq!(spec.cwd, PathBuf::from("/work"));
+    assert!(spec.env.is_empty());
+    assert!(spec.home_files.is_empty());
+    let mut expected = WIRE_FLAGS.to_vec();
+    expected.extend(["--session-id", SESSION]);
+    assert_eq!(spec.args, expected);
+
+    let explicit =
+        HeadlessLaunchRequest::new_session("/work").with_session_id(NativeSessionId::new(SESSION));
+    assert_eq!(adapter().headless_launch_spec(&explicit).unwrap(), spec);
+}
+
+#[test]
+fn existing_session_launches_with_resume() {
+    let request = HeadlessLaunchRequest::resume("/work", NativeSessionId::new(SESSION));
+    let spec = adapter().headless_launch_spec(&request).unwrap();
+
+    let mut expected = WIRE_FLAGS.to_vec();
+    expected.extend(["--resume", SESSION]);
+    assert_eq!(spec.args, expected);
+}
+
+#[test]
+fn launch_applies_the_profile_without_letting_it_override_the_wire_flags() {
+    let mut request = HeadlessLaunchRequest::new_session("/work")
+        .with_binary("/opt/claude")
+        .with_home_dir("/homes/work");
+    request.extra_args = vec!["--model".to_owned(), "haiku".to_owned()];
+    request.env.insert("FOO".to_owned(), "bar".to_owned());
+    let spec = adapter().headless_launch_spec(&request).unwrap();
+
+    assert_eq!(spec.binary, PathBuf::from("/opt/claude"));
+    // Claude lets the last repeated flag win, so the adapter's own flags come last.
+    assert_eq!(spec.args[..3], ["--model", "haiku", "-p"]);
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+}
+
+#[test]
+fn launch_rejects_a_session_id_claude_would_refuse_or_that_is_not_the_adapters() {
+    let other = HeadlessLaunchRequest::resume(
+        "/work",
+        NativeSessionId::new("37c2b62f-d1c5-41dd-899f-248a883587b9"),
+    );
+    assert!(matches!(
+        adapter().headless_launch_spec(&other),
+        Err(LaunchError::InvalidRequest(_))
+    ));
+
+    let not_a_uuid = ClaudeAdapter::new(NativeSessionId::new("my-session"));
+    assert!(matches!(
+        not_a_uuid.headless_launch_spec(&HeadlessLaunchRequest::new_session("/work")),
+        Err(LaunchError::InvalidRequest(_))
+    ));
+}
+
+// --- Handshake and commands ---------------------------------------------------------------
+
+/// Feeds each value to `adapter` as one stdout line.
+fn feed(adapter: &mut ClaudeAdapter, lines: &[Value]) {
+    for line in lines {
+        adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+    }
+}
+
+/// Drains the events, failing on any other output.
+fn events(adapter: &mut ClaudeAdapter) -> Vec<Event> {
+    let outputs = adapter.drain_outputs().into_iter();
+    outputs
+        .map(|output| match output {
+            AdapterOutput::Event { event } => event,
+            other => panic!("expected only events, got {other:?}"),
+        })
+        .collect()
+}
+
+/// Drains the single stdin write the adapter queued, as its command id and JSON line.
+fn written(adapter: &mut ClaudeAdapter) -> (Option<CommandId>, Value) {
+    let outputs = adapter.drain_outputs();
+    let [AdapterOutput::WriteBytes(write)] = outputs.as_slice() else {
+        panic!("expected one write, got {outputs:?}");
+    };
+    let line = write.bytes.strip_suffix(b"\n").expect("a complete line");
+    assert!(!line.contains(&b'\n'), "one message per line");
+    (
+        write.command_id.clone(),
+        serde_json::from_slice(line).unwrap(),
+    )
+}
+
+fn initialize_response(request_id: &Value) -> Value {
+    json!({"type": "control_response", "response": {
+        "subtype": "success",
+        "request_id": request_id,
+        "response": {
+            "commands": [],
+            "models": [
+                {"value": "default", "supportsAdaptiveThinking": true},
+                {"value": "small", "supportsAdaptiveThinking": false},
+            ],
+            "claude_code_version": "2.1.348",
+            "current_permission_mode": "bypassPermissions",
+        },
+    }})
+}
+
+/// An adapter that finished its handshake, with nothing left to drain.
+fn ready() -> ClaudeAdapter {
+    let mut adapter = adapter();
+    let (_, request) = written(&mut adapter);
+    feed(&mut adapter, &[initialize_response(&request["request_id"])]);
+    adapter.drain_outputs();
+    adapter
+}
+
+fn all_capabilities() -> Capabilities {
+    Capabilities::from_iter([
+        Capability::Streaming,
+        Capability::Reasoning,
+        Capability::Interrupt,
+        Capability::Resume,
+    ])
+}
+
+fn session_started(capabilities: Capabilities) -> Event {
+    Event::new(EventKind::SessionStarted {
+        session_id: NativeSessionId::new(SESSION),
+        harness_version: Some("2.1.348".to_owned()),
+        capabilities,
+    })
+}
+
+#[test]
+fn handshake_sends_initialize_and_reports_the_session() {
+    let mut adapter = adapter();
+    let (command_id, request) = written(&mut adapter);
+    assert_eq!(command_id, None);
+    assert_eq!(request["type"], "control_request");
+    assert_eq!(request["request"], json!({"subtype": "initialize"}));
+
+    feed(&mut adapter, &[initialize_response(&request["request_id"])]);
+    assert_eq!(events(&mut adapter), [session_started(all_capabilities())]);
+    assert_eq!(
+        adapter.tested_versions().check_str("2.1.348"),
+        VersionCheck::Tested
+    );
+}
+
+#[test]
+fn live_capabilities_drop_reasoning_when_no_model_can_think() {
+    let mut adapter = adapter();
+    let (_, request) = written(&mut adapter);
+    let mut response = initialize_response(&request["request_id"]);
+    response["response"]["response"]["models"] =
+        json!([{"value": "default", "supportsAdaptiveThinking": false}]);
+    feed(&mut adapter, &[response]);
+
+    let mut narrowed = all_capabilities();
+    narrowed.remove(Capability::Reasoning);
+    assert_eq!(events(&mut adapter), [session_started(narrowed)]);
+}
+
+#[test]
+fn a_refused_initialize_is_logged_and_the_first_turn_reports_the_session() {
+    let mut adapter = adapter();
+    let (_, request) = written(&mut adapter);
+    let refusal = json!({"type": "control_response", "response": {
+        "subtype": "error", "request_id": request["request_id"], "error": "not now",
+    }});
+    feed(&mut adapter, &[refusal.clone(), init(), init()]);
+
+    assert_eq!(
+        events(&mut adapter),
+        [
+            unrecognized("control_response", refusal),
+            session_started(all_capabilities()),
+        ]
+    );
+}
+
+#[test]
+fn prompt_writes_a_user_message_whose_uuid_comes_from_the_command() {
+    let mut adapter = ready();
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "aGk=",
+    }});
+    adapter.handle_command(Command::prompt(
+        CommandId::new("cmd-1"),
+        vec![
+            ContentBlock::text("two\nlines"),
+            ContentBlock::attachment(Attachment::native(image.clone())),
+            ContentBlock::attachment(Attachment::path("/work/a b.txt")),
+        ],
+    ));
+
+    let (command_id, message) = written(&mut adapter);
+    assert_eq!(command_id, Some(CommandId::new("cmd-1")));
+    assert_eq!(
+        message,
+        json!({
+            "type": "user",
+            "uuid": PROMPT_1,
+            "parent_tool_use_id": null,
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "two\nlines"},
+                image,
+                {"type": "text", "text": "@\"/work/a b.txt\""},
+            ]},
+        })
+    );
+}
+
+#[test]
+fn interrupt_writes_a_control_request_and_consumes_its_answer() {
+    let mut adapter = ready();
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-1")));
+    let (command_id, first) = written(&mut adapter);
+    assert_eq!(command_id, Some(CommandId::new("cmd-1")));
+    assert_eq!(first["type"], "control_request");
+    assert_eq!(first["request"], json!({"subtype": "interrupt"}));
+
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-2")));
+    let (_, second) = written(&mut adapter);
+    assert_ne!(first["request_id"], second["request_id"]);
+
+    let answer = json!({"type": "control_response", "response": {
+        "subtype": "success",
+        "request_id": first["request_id"],
+        "response": {"still_queued": []},
+    }});
+    feed(&mut adapter, std::slice::from_ref(&answer));
+    assert_eq!(events(&mut adapter), []);
+
+    // The request is settled, so a second answer to it is unexpected.
+    feed(&mut adapter, std::slice::from_ref(&answer));
+    assert_eq!(
+        events(&mut adapter),
+        [unrecognized("control_response", answer)]
+    );
+}
+
+// --- Turns --------------------------------------------------------------------------------
+
+fn init() -> Value {
+    json!({"type": "system", "subtype": "init", "session_id": SESSION, "cwd": "/work",
+        "claude_code_version": "2.1.348", "uuid": "00000000-0000-4000-8000-000000000001"})
+}
+
+fn replay(uuid: &str, content: Value) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": content}, "uuid": uuid,
+        "session_id": SESSION, "parent_tool_use_id": null, "isReplay": true})
+}
+
+/// A streaming event. Its uuid never reaches Claude's transcript, so it must not become an
+/// anchor.
+fn stream(event: Value) -> Value {
+    json!({"type": "stream_event", "event": event, "parent_tool_use_id": null,
+        "session_id": SESSION, "uuid": "eeeeeeee-0000-4000-8000-000000000000"})
+}
+
+fn message_start(id: &str) -> Value {
+    stream(json!({"type": "message_start", "message": {"id": id, "content": []}}))
+}
+
+fn block_start(index: u32, block: Value) -> Value {
+    stream(json!({"type": "content_block_start", "index": index, "content_block": block}))
+}
+
+fn block_delta(index: u32, delta: Value) -> Value {
+    stream(json!({"type": "content_block_delta", "index": index, "delta": delta}))
+}
+
+fn block_stop(index: u32) -> Value {
+    stream(json!({"type": "content_block_stop", "index": index}))
+}
+
+fn assistant(message_id: &str, uuid: &str, block: Value) -> Value {
+    json!({"type": "assistant", "message": {"id": message_id, "role": "assistant",
+        "content": [block]}, "parent_tool_use_id": null, "session_id": SESSION, "uuid": uuid})
+}
+
+fn tool_result(uuid: &str, call_id: &str, content: Value, is_error: bool) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": is_error},
+    ]}, "parent_tool_use_id": null, "session_id": SESSION, "uuid": uuid})
+}
+
+fn success() -> Value {
+    json!({"type": "result", "subtype": "success", "is_error": false, "result": "done",
+        "terminal_reason": "completed", "total_cost_usd": 0.0035318, "session_id": SESSION})
+}
+
+fn unrecognized(wire_type: &str, raw: Value) -> Event {
+    Event::new(EventKind::Unrecognized {
+        wire_type: Some(wire_type.to_owned()),
+        raw,
+    })
+}
+
+fn turn_finished(outcome: TurnOutcome) -> Event {
+    Event::new(EventKind::TurnFinished { outcome })
+}
+
+fn user_message(command_id: Option<&str>, uuid: &str, text: &str) -> Event {
+    Event::new(EventKind::UserMessage {
+        command_id: command_id.map(CommandId::new),
+        content: vec![ContentBlock::text(text)],
+    })
+    .with_anchor(Anchor::claude_uuid(uuid))
+}
+
+fn text_started(id: &str) -> Event {
+    Event::new(EventKind::AssistantMessageStarted {
+        message_id: MessageId::new(id),
+    })
+}
+
+fn text_delta(id: &str, delta: &str) -> Event {
+    Event::new(EventKind::AssistantTextDelta {
+        message_id: MessageId::new(id),
+        delta: delta.to_owned(),
+    })
+}
+
+fn text_finished(id: &str) -> Event {
+    Event::new(EventKind::AssistantMessageFinished {
+        message_id: MessageId::new(id),
+    })
+}
+
+/// One Turn that thinks, writes, calls two tools and answers, as Claude streams it.
+fn full_turn() -> Vec<Value> {
+    vec![
+        json!({"type": "command_lifecycle", "command_uuid": PROMPT_1, "state": "started"}),
+        init(),
+        json!({"type": "system", "subtype": "status", "status": "requesting"}),
+        replay(PROMPT_1, json!([{"type": "text", "text": "Go · “now”"}])),
+        message_start("msg_1"),
+        block_start(
+            0,
+            json!({"type": "thinking", "thinking": "", "signature": ""}),
+        ),
+        json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50}),
+        block_delta(0, json!({"type": "thinking_delta", "thinking": "Hm"})),
+        block_delta(0, json!({"type": "thinking_delta", "thinking": "m."})),
+        block_delta(0, json!({"type": "signature_delta", "signature": "c2ln"})),
+        assistant(
+            "msg_1",
+            "a-think",
+            json!({"type": "thinking", "thinking": "Hmm."}),
+        ),
+        block_stop(0),
+        block_start(1, json!({"type": "text", "text": ""})),
+        block_delta(1, json!({"type": "text_delta", "text": "On "})),
+        block_delta(1, json!({"type": "text_delta", "text": "it…"})),
+        assistant("msg_1", "a-text", json!({"type": "text", "text": "On it…"})),
+        block_stop(1),
+        block_start(
+            2,
+            json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}),
+        ),
+        block_delta(
+            2,
+            json!({"type": "input_json_delta", "partial_json": "{\"command\""}),
+        ),
+        assistant(
+            "msg_1",
+            "a-bash",
+            json!({"type": "tool_use", "id": "toolu_1", "name": "Bash",
+            "input": {"command": "echo one", "description": "Print one", "timeout": 1.5}}),
+        ),
+        block_stop(2),
+        assistant(
+            "msg_1",
+            "a-read",
+            json!({"type": "tool_use", "id": "toolu_2", "name": "Read",
+            "input": {"file_path": "/nope"}}),
+        ),
+        stream(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})),
+        stream(json!({"type": "message_stop"})),
+        tool_result("u-read", "toolu_2", json!("No such file."), true),
+        tool_result(
+            "u-bash",
+            "toolu_1",
+            json!([{"type": "text", "text": "one"}]),
+            false,
+        ),
+        message_start("msg_2"),
+        block_start(0, json!({"type": "text", "text": ""})),
+        block_delta(0, json!({"type": "text_delta", "text": "Done."})),
+        assistant("msg_2", "a-done", json!({"type": "text", "text": "Done."})),
+        block_stop(0),
+        stream(json!({"type": "message_stop"})),
+        success(),
+        json!({"type": "command_lifecycle", "command_uuid": PROMPT_1, "state": "completed"}),
+    ]
+}
+
+fn full_turn_events() -> Vec<Event> {
+    let anchored = |kind, uuid| Event::new(kind).with_anchor(Anchor::claude_uuid(uuid));
+    let thought = || ReasoningId::new("msg_1:0");
+    vec![
+        Event::new(EventKind::TurnStarted),
+        user_message(Some("cmd-1"), PROMPT_1, "Go · “now”"),
+        Event::new(EventKind::ReasoningStarted {
+            reasoning_id: thought(),
+        }),
+        Event::new(EventKind::ReasoningDelta {
+            reasoning_id: thought(),
+            delta: "Hm".to_owned(),
+        }),
+        Event::new(EventKind::ReasoningDelta {
+            reasoning_id: thought(),
+            delta: "m.".to_owned(),
+        }),
+        anchored(
+            EventKind::ReasoningFinished {
+                reasoning_id: thought(),
+            },
+            "a-think",
+        ),
+        text_started("msg_1"),
+        text_delta("msg_1", "On "),
+        text_delta("msg_1", "it…"),
+        text_finished("msg_1").with_anchor(Anchor::claude_uuid("a-text")),
+        anchored(
+            EventKind::ToolCallStarted {
+                call_id: ToolCallId::new("toolu_1"),
+                tool_name: "Bash".to_owned(),
+                tool_kind: ToolKind::Command,
+                input: json!({"command": "echo one", "description": "Print one", "timeout": 1.5}),
+                title: "Print one".to_owned(),
+            },
+            "a-bash",
+        ),
+        anchored(
+            EventKind::ToolCallStarted {
+                call_id: ToolCallId::new("toolu_2"),
+                tool_name: "Read".to_owned(),
+                tool_kind: ToolKind::Read,
+                input: json!({"file_path": "/nope"}),
+                title: "/nope".to_owned(),
+            },
+            "a-read",
+        ),
+        anchored(
+            EventKind::ToolOutputDelta {
+                call_id: ToolCallId::new("toolu_2"),
+                delta: "No such file.".to_owned(),
+            },
+            "u-read",
+        ),
+        anchored(
+            EventKind::ToolCallFinished {
+                call_id: ToolCallId::new("toolu_2"),
+                status: ToolCallStatus::Failed,
+                result: Some(json!("No such file.")),
+            },
+            "u-read",
+        ),
+        anchored(
+            EventKind::ToolOutputDelta {
+                call_id: ToolCallId::new("toolu_1"),
+                delta: "one".to_owned(),
+            },
+            "u-bash",
+        ),
+        anchored(
+            EventKind::ToolCallFinished {
+                call_id: ToolCallId::new("toolu_1"),
+                status: ToolCallStatus::Completed,
+                result: Some(json!([{"type": "text", "text": "one"}])),
+            },
+            "u-bash",
+        ),
+        text_started("msg_2"),
+        text_delta("msg_2", "Done."),
+        text_finished("msg_2").with_anchor(Anchor::claude_uuid("a-done")),
+        turn_finished(TurnOutcome::Completed),
+    ]
+}
+
+/// A ready adapter that sent `cmd-1`.
+fn prompted() -> ClaudeAdapter {
+    let mut adapter = ready();
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-1"), "Go · “now”"));
+    adapter.drain_outputs();
+    adapter
+}
+
+#[test]
+fn a_turn_streams_reasoning_text_and_tool_calls_with_transcript_anchors() {
+    let mut adapter = prompted();
+    feed(&mut adapter, &full_turn());
+    assert_eq!(events(&mut adapter), full_turn_events());
+}
+
+#[test]
+fn each_text_block_of_one_message_is_its_own_message() {
+    let mut adapter = ready();
+    let text = || json!({"type": "text", "text": ""});
+    feed(
+        &mut adapter,
+        &[
+            message_start("msg_1"),
+            block_start(0, text()),
+            block_delta(0, json!({"type": "text_delta", "text": "a"})),
+            assistant("msg_1", "a-1", json!({"type": "text", "text": "a"})),
+            block_start(3, text()),
+            block_delta(3, json!({"type": "text_delta", "text": "b"})),
+            assistant("msg_1", "a-2", json!({"type": "text", "text": "b"})),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::TurnStarted),
+            text_started("msg_1"),
+            text_delta("msg_1", "a"),
+            text_finished("msg_1").with_anchor(Anchor::claude_uuid("a-1")),
+            text_started("msg_1:3"),
+            text_delta("msg_1:3", "b"),
+            text_finished("msg_1:3").with_anchor(Anchor::claude_uuid("a-2")),
+        ]
+    );
+}
+
+#[test]
+fn thinking_without_visible_text_emits_no_reasoning() {
+    let mut adapter = ready();
+    feed(
+        &mut adapter,
+        &[
+            message_start("msg_1"),
+            block_start(0, json!({"type": "thinking", "thinking": ""})),
+            block_delta(0, json!({"type": "thinking_delta", "thinking": ""})),
+            assistant("msg_1", "a-1", json!({"type": "thinking", "thinking": ""})),
+            assistant(
+                "msg_1",
+                "a-2",
+                json!({"type": "redacted_thinking", "data": "x"}),
+            ),
+        ],
+    );
+    assert_eq!(events(&mut adapter), [Event::new(EventKind::TurnStarted)]);
+}
+
+#[test]
+fn a_message_claude_did_not_stream_arrives_whole() {
+    // Claude writes its own errors this way, under a `<synthetic>` model.
+    let mut adapter = ready();
+    let failure = json!({"type": "result", "subtype": "success", "is_error": true,
+        "terminal_reason": "api_error", "result": "Not logged in"});
+    feed(
+        &mut adapter,
+        &[
+            assistant(
+                "synthetic",
+                "a-1",
+                json!({"type": "text", "text": "Not logged in"}),
+            ),
+            failure,
+        ],
+    );
+    let anchor = || Anchor::claude_uuid("a-1");
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::TurnStarted),
+            text_started("a-1").with_anchor(anchor()),
+            text_delta("a-1", "Not logged in").with_anchor(anchor()),
+            text_finished("a-1").with_anchor(anchor()),
+            turn_finished(TurnOutcome::Failed {
+                error: "Not logged in".to_owned()
+            }),
+        ]
+    );
+}
+
+#[test]
+fn result_reports_interrupts_and_failures() {
+    let outcome = |result: Value| {
+        let mut adapter = ready();
+        feed(&mut adapter, &[result]);
+        let mut events = events(&mut adapter);
+        assert_eq!(events.remove(0), Event::new(EventKind::TurnStarted));
+        events
+    };
+    for reason in ["aborted_streaming", "aborted_tools"] {
+        assert_eq!(
+            outcome(
+                json!({"type": "result", "subtype": "error_during_execution",
+                "is_error": true, "terminal_reason": reason, "errors": ["[ede_diagnostic]"]})
+            ),
+            [turn_finished(TurnOutcome::Interrupted)]
+        );
+    }
+    assert_eq!(
+        outcome(
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "errors": ["first", "second"]})
+        ),
+        [turn_finished(TurnOutcome::Failed {
+            error: "first\nsecond".to_owned()
+        })]
+    );
+    assert_eq!(
+        outcome(json!({"type": "result", "subtype": "error_max_turns", "is_error": false})),
+        [turn_finished(TurnOutcome::Failed {
+            error: "error_max_turns".to_owned()
+        })]
+    );
+}
+
+#[test]
+fn a_prompt_queued_behind_an_interrupted_turn_starts_the_next_one() {
+    let mut adapter = prompted();
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "Next"));
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-3")));
+    adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[
+            init(),
+            replay(PROMPT_1, json!([{"type": "text", "text": "Go"}])),
+            message_start("msg_1"),
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "We"})),
+            // Claude's own marker, not something the user sent.
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "[Request interrupted by user]"},
+            ]}, "parent_tool_use_id": null, "uuid": "u-marker"}),
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+                "terminal_reason": "aborted_streaming"}),
+            init(),
+            // Claude replays a slash command as plain text rather than as blocks.
+            replay(PROMPT_2, json!("Next")),
+            success(),
+            replay(
+                "5b9d8c1e-0000-4000-8000-000000000000",
+                json!("from elsewhere"),
+            ),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::TurnStarted),
+            user_message(Some("cmd-1"), PROMPT_1, "Go"),
+            text_started("msg_1"),
+            text_delta("msg_1", "We"),
+            text_finished("msg_1"),
+            turn_finished(TurnOutcome::Interrupted),
+            Event::new(EventKind::TurnStarted),
+            user_message(Some("cmd-2"), PROMPT_2, "Next"),
+            turn_finished(TurnOutcome::Completed),
+            Event::new(EventKind::TurnStarted),
+            user_message(
+                None,
+                "5b9d8c1e-0000-4000-8000-000000000000",
+                "from elsewhere"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn replayed_attachments_stay_native_blocks() {
+    let mut adapter = ready();
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "aGk=",
+    }});
+    feed(&mut adapter, &[replay(PROMPT_1, json!([image]))]);
+    assert_eq!(
+        events(&mut adapter)[1].kind,
+        EventKind::UserMessage {
+            command_id: None,
+            content: vec![ContentBlock::attachment(
+                Attachment::native_with_media_type("image/png", image)
+            )],
+        }
+    );
+}
+
+#[test]
+fn subagent_activity_carries_its_scope_and_never_starts_a_turn() {
+    let mut adapter = ready();
+    let scoped = |mut line: Value| {
+        line["parent_tool_use_id"] = json!("toolu_agent");
+        line
+    };
+    feed(
+        &mut adapter,
+        &[
+            // The Subagent's own prompt. The parent's tool call already carries it.
+            scoped(
+                json!({"type": "user", "uuid": "s-0", "message": {"role": "user",
+                "content": [{"type": "text", "text": "Run it"}]}}),
+            ),
+            scoped(assistant(
+                "msg_s",
+                "s-1",
+                json!({"type": "tool_use", "id": "toolu_s",
+                "name": "mcp__github__get_issue", "input": {"number": 1}}),
+            )),
+            scoped(tool_result("s-2", "toolu_s", json!(""), false)),
+        ],
+    );
+    let scope = || SubagentScope::new("toolu_agent");
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::ToolCallStarted {
+                call_id: ToolCallId::new("toolu_s"),
+                tool_name: "mcp__github__get_issue".to_owned(),
+                tool_kind: ToolKind::Mcp,
+                input: json!({"number": 1}),
+                title: "mcp__github__get_issue".to_owned(),
+            })
+            .with_scope(scope())
+            .with_anchor(Anchor::claude_uuid("s-1")),
+            Event::new(EventKind::ToolCallFinished {
+                call_id: ToolCallId::new("toolu_s"),
+                status: ToolCallStatus::Completed,
+                result: Some(json!("")),
+            })
+            .with_scope(scope())
+            .with_anchor(Anchor::claude_uuid("s-2")),
+        ]
+    );
+}
+
+#[test]
+fn tools_are_categorised_and_titled_from_their_input() {
+    let call = |name: &str, input: Value| {
+        let mut adapter = ready();
+        let block = json!({"type": "tool_use", "id": "toolu_1", "name": name, "input": input});
+        feed(&mut adapter, &[assistant("msg_1", "a-1", block)]);
+        match events(&mut adapter).pop().unwrap().kind {
+            EventKind::ToolCallStarted {
+                tool_kind, title, ..
+            } => (tool_kind, title),
+            other => panic!("expected a tool call, got {other:?}"),
+        }
+    };
+    let cases = [
+        (
+            "Bash",
+            json!({"command": "ls\npwd"}),
+            ToolKind::Command,
+            "ls",
+        ),
+        ("Edit", json!({"file_path": "/a"}), ToolKind::Edit, "/a"),
+        ("Write", json!({"file_path": "/a"}), ToolKind::Edit, "/a"),
+        (
+            "NotebookEdit",
+            json!({"notebook_path": "/n"}),
+            ToolKind::Edit,
+            "/n",
+        ),
+        (
+            "WebFetch",
+            json!({"url": "https://x.y"}),
+            ToolKind::Read,
+            "https://x.y",
+        ),
+        (
+            "Grep",
+            json!({"pattern": "fn", "path": "/a"}),
+            ToolKind::Search,
+            "fn",
+        ),
+        (
+            "WebSearch",
+            json!({"query": "rust"}),
+            ToolKind::Search,
+            "rust",
+        ),
+        (
+            "Task",
+            json!({"description": "Review", "prompt": "…"}),
+            ToolKind::Other,
+            "Review",
+        ),
+        ("CronList", json!({}), ToolKind::Other, "CronList"),
+    ];
+    for (name, input, kind, title) in cases {
+        assert_eq!(call(name, input), (kind, title.to_owned()), "{name}");
+    }
+}
+
+// --- Unknown messages and the end of output -------------------------------------------------
+
+#[test]
+fn unknown_messages_are_reported_and_the_session_goes_on() {
+    let unknown = [
+        ("hologram", json!({"type": "hologram", "x": 1})),
+        (
+            "system/hologram",
+            json!({"type": "system", "subtype": "hologram"}),
+        ),
+        ("stream_event/hologram", stream(json!({"type": "hologram"}))),
+        // A known type whose shape changed.
+        ("assistant", json!({"type": "assistant", "message": "text"})),
+        // M2 follows Claude to the new session; until then the switch has to show up somewhere.
+        (
+            "conversation_reset",
+            json!({"type": "conversation_reset", "new_conversation_id": "n"}),
+        ),
+    ];
+    let mut adapter = prompted();
+    for (wire_type, line) in unknown {
+        feed(&mut adapter, std::slice::from_ref(&line));
+        assert_eq!(events(&mut adapter), [unrecognized(wire_type, line)]);
+    }
+
+    // An unknown block doesn't hide the rest of its message.
+    let hologram = json!({"type": "hologram"});
+    let mut line = assistant("msg_1", "a-1", hologram.clone());
+    line["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}));
+    feed(&mut adapter, &[line]);
+    let after = events(&mut adapter);
+    assert_eq!(after[1], unrecognized("assistant/hologram", hologram));
+    assert!(matches!(after[2].kind, EventKind::ToolCallStarted { .. }));
+
+    adapter.feed_output(OutputStream::Stdout, b"warning: not JSON\n\n \r\n");
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::Unrecognized {
+            wire_type: None,
+            raw: json!("warning: not JSON"),
+        })]
+    );
+
+    feed(&mut adapter, &[success()]);
+    assert_eq!(
+        events(&mut adapter),
+        [turn_finished(TurnOutcome::Completed)]
+    );
+}
+
+#[test]
+fn known_messages_without_an_m1_event_are_ignored() {
+    let mut adapter = ready();
+    feed(
+        &mut adapter,
+        &[
+            json!({"type": "keep_alive"}),
+            json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}}),
+            json!({"type": "tool_progress", "tool_use_id": "t", "elapsed_time_seconds": 3}),
+            json!({"type": "system", "subtype": "task_started", "task_id": "t"}),
+            stream(json!({"type": "ping"})),
+        ],
+    );
+    adapter.feed_output(OutputStream::Stderr, b"{\"type\":\"result\"}\n");
+    assert_eq!(adapter.drain_outputs(), []);
+}
+
+#[test]
+fn a_request_from_claude_is_refused_so_it_never_waits() {
+    let mut adapter = ready();
+    let request = json!({"type": "control_request", "request_id": "r-9",
+        "request": {"subtype": "can_use_tool", "tool_name": "Bash"}});
+    feed(&mut adapter, std::slice::from_ref(&request));
+
+    let mut outputs = adapter.drain_outputs();
+    assert_eq!(
+        outputs.pop(),
+        Some(AdapterOutput::event(unrecognized(
+            "control_request",
+            request
+        )))
+    );
+    let [AdapterOutput::WriteBytes(write)] = outputs.as_slice() else {
+        panic!("expected one write, got {outputs:?}");
+    };
+    assert_eq!(write.command_id, None);
+    let answer: Value = serde_json::from_slice(&write.bytes).unwrap();
+    assert_eq!(answer["type"], "control_response");
+    assert_eq!(answer["response"]["subtype"], "error");
+    assert_eq!(answer["response"]["request_id"], "r-9");
+}
+
+#[test]
+fn output_ending_mid_turn_settles_everything_still_open() {
+    let mut adapter = ready();
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Bash",
+        "input": {"command": "sleep 9"}});
+    feed(
+        &mut adapter,
+        &[
+            assistant("msg_1", "a-1", call),
+            message_start("msg_2"),
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "Wai"})),
+        ],
+    );
+    adapter.feed_output(OutputStream::Stdout, b"{\"type\":\"ass");
+    adapter.drain_outputs();
+
+    adapter.finish_output(OutputStream::Stderr);
+    assert_eq!(adapter.drain_outputs(), []);
+
+    adapter.finish_output(OutputStream::Stdout);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            Event::new(EventKind::Unrecognized {
+                wire_type: None,
+                raw: json!("{\"type\":\"ass"),
+            }),
+            text_finished("msg_2"),
+            Event::new(EventKind::ToolCallFinished {
+                call_id: ToolCallId::new("toolu_1"),
+                status: ToolCallStatus::Failed,
+                result: None,
+            }),
+            turn_finished(TurnOutcome::Failed {
+                error: "Claude's output ended before the Turn finished".to_owned()
+            }),
+        ]
+    );
+
+    adapter.finish_output(OutputStream::Stdout);
+    assert_eq!(adapter.drain_outputs(), []);
+}
+
+#[test]
+fn output_ending_between_turns_emits_nothing() {
+    let mut adapter = prompted();
+    feed(&mut adapter, &full_turn());
+    adapter.drain_outputs();
+    adapter.finish_output(OutputStream::Stdout);
+    assert_eq!(adapter.drain_outputs(), []);
+}
+
+// --- Saving and restoring -------------------------------------------------------------------
+
+/// Round-trips the adapter through the bytes Steady stores.
+fn restart(adapter: &ClaudeAdapter) -> ClaudeAdapter {
+    let bytes = adapter.save_state().unwrap().to_bytes().unwrap();
+    ClaudeAdapter::restore_state(&StateBlob::from_bytes(&bytes).unwrap()).unwrap()
+}
+
+/// Two Turns, the first interrupted while its answer is outstanding, as raw stdout records.
+/// The adapter that reads them is `interrupted_adapter`.
+fn two_turns(interrupt_id: &Value) -> Vec<Vec<u8>> {
+    let mut lines = full_turn();
+    let result = lines.len() - 2;
+    lines[result] = json!({"type": "result", "subtype": "error_during_execution",
+        "is_error": true, "terminal_reason": "aborted_streaming"});
+    lines.insert(
+        result - 4,
+        json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": interrupt_id, "response": {"still_queued": [PROMPT_2]}}}),
+    );
+    lines.push(init());
+    lines.push(replay(PROMPT_2, json!([{"type": "text", "text": "Next"}])));
+    lines.push(json!({"type": "hologram", "size": 0.1}));
+    lines.push(success());
+    lines
+        .iter()
+        .map(|line| format!("{line}\n").into_bytes())
+        .collect()
+}
+
+/// An adapter with two prompts and an interrupt outstanding, and the interrupt's request id.
+fn interrupted_adapter() -> (ClaudeAdapter, Value) {
+    let mut adapter = prompted();
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-2"), "Next"));
+    adapter.drain_outputs();
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-3")));
+    let (_, request) = written(&mut adapter);
+    (adapter, request["request_id"].clone())
+}
+
+#[test]
+fn resuming_at_every_record_boundary_matches_an_uninterrupted_pass() {
+    let (start, interrupt_id) = interrupted_adapter();
+    let records = two_turns(&interrupt_id);
+
+    let mut uninterrupted = start.clone();
+    for record in &records {
+        uninterrupted.feed_output(OutputStream::Stdout, record);
+    }
+    let expected = uninterrupted.drain_outputs();
+    assert!(expected.len() > 20);
+
+    for split in 0..=records.len() {
+        let mut adapter = start.clone();
+        for record in &records[..split] {
+            adapter.feed_output(OutputStream::Stdout, record);
+        }
+        let mut actual = adapter.drain_outputs();
+        let mut restored = restart(&adapter);
+        for record in &records[split..] {
+            restored.feed_output(OutputStream::Stdout, record);
+        }
+        actual.extend(restored.drain_outputs());
+        assert_eq!(actual, expected, "resuming at record {split}");
+    }
+}
+
+#[test]
+fn resuming_mid_line_or_with_undrained_outputs_matches_an_uninterrupted_pass() {
+    let (start, interrupt_id) = interrupted_adapter();
+    let bytes = two_turns(&interrupt_id).concat();
+
+    let mut uninterrupted = start.clone();
+    uninterrupted.feed_output(OutputStream::Stdout, &bytes);
+    let expected = uninterrupted.drain_outputs();
+
+    // Inside every multi-byte character, and at regular offsets elsewhere.
+    let inside_character = |split: &usize| bytes[*split] & 0b1100_0000 == 0b1000_0000;
+    let splits = (0..bytes.len()).filter(|split| split % 13 == 0 || inside_character(split));
+    for split in splits {
+        let mut adapter = start.clone();
+        adapter.feed_output(OutputStream::Stdout, &bytes[..split]);
+        // Nothing is drained first, so the queue has to survive too.
+        let mut restored = restart(&adapter);
+        restored.feed_output(OutputStream::Stdout, &bytes[split..]);
+        assert_eq!(
+            restored.drain_outputs(),
+            expected,
+            "resuming at byte {split}"
+        );
+    }
+
+    // Reads that split and join lines arbitrarily.
+    for size in [1, 7, 4096] {
+        let mut adapter = start.clone();
+        for chunk in bytes.chunks(size) {
+            adapter.feed_output(OutputStream::Stdout, chunk);
+        }
+        assert_eq!(adapter.drain_outputs(), expected, "reads of {size} bytes");
+    }
+}
+
+#[test]
+fn a_restart_keeps_the_outstanding_handshake_and_numbers_requests_onwards() {
+    let mut adapter = adapter();
+    let (_, initialize) = written(&mut adapter);
+
+    let mut restored = restart(&adapter);
+    // The handshake was already written, so it isn't sent again.
+    assert_eq!(restored.drain_outputs(), []);
+    restored.handle_command(Command::interrupt(CommandId::new("cmd-1")));
+    let (_, interrupt) = written(&mut restored);
+    assert_ne!(interrupt["request_id"], initialize["request_id"]);
+
+    feed(
+        &mut restored,
+        &[initialize_response(&initialize["request_id"])],
+    );
+    assert_eq!(events(&mut restored), [session_started(all_capabilities())]);
+}
