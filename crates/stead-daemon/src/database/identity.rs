@@ -224,20 +224,26 @@ fn get_ulid(connection: &Connection, key: &str) -> rusqlite::Result<Option<Ulid>
 mod tests {
     use super::*;
 
-    // std can tell on glibc and macOS, which tests run on, though not on musl.
+    // std can tell on glibc and macOS, though never on musl, where `None == None` would hide a
+    // `birth_nanos` that finds nothing. So there a value is required: the modification time of
+    // a file that is never written to is about when it was created.
     #[test]
-    fn a_files_birth_time_is_the_one_std_reads() {
+    fn a_files_birth_time_is_found() {
         let path = std::env::temp_dir().join(format!("steady-birth-{}", std::process::id()));
         fs::write(&path, "").unwrap();
-        let by_std = fs::metadata(&path)
-            .unwrap()
-            .created()
-            .ok()
-            .map(|born| born.duration_since(std::time::UNIX_EPOCH).unwrap());
-        assert_eq!(
-            birth_nanos(&path),
-            by_std.map(|since| since.as_nanos() as i128)
-        );
+        let metadata = fs::metadata(&path).unwrap();
+        let nanos = |time: std::time::SystemTime| {
+            time.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i128
+        };
+        let found = birth_nanos(&path);
+        if cfg!(target_env = "musl") {
+            let born = found.expect("the temporary directory's filesystem records birth times");
+            assert!((born - nanos(metadata.modified().unwrap())).abs() < 1_000_000_000);
+        } else {
+            assert_eq!(found, metadata.created().ok().map(nanos));
+        }
         fs::remove_file(path).unwrap();
     }
 }
