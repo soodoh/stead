@@ -1,12 +1,13 @@
-//! The requests on Threads. Each runs inside the transaction that records its response, and
-//! refuses before it changes anything.
+//! The requests on Threads. [`check`] refuses what is wrong with a request in itself. The
+//! rest runs inside the transaction that records the response, and refuses before it changes
+//! anything.
 
 use std::path::Path;
 
 use rusqlite::Connection;
 use stead_harness::{Command, CommandId};
 use stead_protocol::request::{
-    ErrorCode, MAX_MESSAGE_LEN, MAX_TITLE_LEN, Outcome, RequestError, ResponseBody,
+    ErrorCode, MAX_MESSAGE_LEN, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
 };
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{EntryBody, Item, ItemId, ItemKind, Origin, ThreadId};
@@ -20,28 +21,42 @@ use crate::{profile, random};
 /// The index of a Thread's Harness session, which is its only one for now.
 const ONLY_SESSION: u32 = 0;
 
-/// Answers `thread_create`.
+/// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
+/// so it runs outside the transaction.
+pub fn check(body: &RequestBody) -> Option<RequestError> {
+    match body {
+        RequestBody::ThreadCreate { cwd, title } => {
+            let path = Path::new(cwd);
+            if !path.is_absolute() || !path.is_dir() {
+                return Some(RequestError {
+                    code: ErrorCode::InvalidCwd,
+                    message: "the cwd isn't an absolute path to a directory".to_owned(),
+                });
+            }
+            let title = title.as_deref()?;
+            check_text(title, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle)
+        }
+        RequestBody::ThreadSend { text, .. } => {
+            check_text(text, MAX_MESSAGE_LEN, "message", ErrorCode::InvalidMessage)
+        }
+        _ => None,
+    }
+}
+
+fn check_text(text: &str, max_len: usize, what: &str, code: ErrorCode) -> Option<RequestError> {
+    (text.trim().is_empty() || text.len() > max_len).then(|| RequestError {
+        code,
+        message: format!("a {what} can't be blank or longer than {max_len} bytes"),
+    })
+}
+
+/// Answers a `thread_create` that passed [`check`].
 pub fn create(
     tx: &mut WriteTx<'_>,
     cwd: String,
     title: Option<String>,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let path = Path::new(&cwd);
-    if !path.is_absolute() || !path.is_dir() {
-        return Ok(refuse(
-            ErrorCode::InvalidCwd,
-            format!("{cwd} isn't an absolute path to a directory"),
-        ));
-    }
-    if let Some(title) = &title
-        && (title.trim().is_empty() || title.len() > MAX_TITLE_LEN)
-    {
-        return Ok(refuse(
-            ErrorCode::InvalidTitle,
-            format!("a title can't be blank or longer than {MAX_TITLE_LEN} bytes"),
-        ));
-    }
     let thread = Thread {
         id: ThreadId::new(fresh_id(now)?.to_string()),
         cwd,
@@ -53,20 +68,15 @@ pub fn create(
     Ok(Outcome::Result(ResponseBody::ThreadCreated { thread }))
 }
 
-/// Answers `thread_send`: it writes the message to the Thread log, for clients to see before
-/// the Harness has it, and queues the command that gives it to the Harness.
+/// Answers a `thread_send` that passed [`check`]: it writes the message to the Thread log, for
+/// clients to see before the Harness has it, and queues the command that gives it to the
+/// Harness.
 pub fn send(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     text: String,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    if text.trim().is_empty() || text.len() > MAX_MESSAGE_LEN {
-        return Ok(refuse(
-            ErrorCode::InvalidMessage,
-            format!("a message can't be blank or longer than {MAX_MESSAGE_LEN} bytes"),
-        ));
-    }
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
@@ -120,7 +130,7 @@ pub fn interrupt(
         Some(_) => {
             return Ok(refuse(
                 ErrorCode::ThreadNotWorking,
-                "the Thread has no Turn to interrupt".to_owned(),
+                "the Thread has no Turn to interrupt",
             ));
         }
     }
@@ -142,14 +152,14 @@ pub fn list(connection: &Connection) -> rusqlite::Result<Outcome> {
 }
 
 fn unknown_thread() -> Outcome {
-    refuse(
-        ErrorCode::UnknownThread,
-        "there is no such Thread".to_owned(),
-    )
+    refuse(ErrorCode::UnknownThread, "there is no such Thread")
 }
 
-fn refuse(code: ErrorCode, message: String) -> Outcome {
-    Outcome::Error(RequestError { code, message })
+fn refuse(code: ErrorCode, message: &str) -> Outcome {
+    Outcome::Error(RequestError {
+        code,
+        message: message.to_owned(),
+    })
 }
 
 /// A fresh id. Without one the transaction can't go on, so a failure rolls it back as one

@@ -22,10 +22,10 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Every Thread, in the order of their ids. Those are ULIDs, so the oldest is first.
+/// Every Thread, in the order they were created in.
 pub fn all(connection: &Connection) -> rusqlite::Result<Vec<Thread>> {
     connection
-        .prepare_cached("SELECT id, cwd, title, state, profile FROM threads ORDER BY id")?
+        .prepare_cached("SELECT id, cwd, title, state, profile FROM threads ORDER BY position")?
         .query_map([], decode)?
         .collect()
 }

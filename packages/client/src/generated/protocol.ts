@@ -453,7 +453,7 @@ export type ResponseBody = { "type": "pong" } | { "type": "subscribed" } | { "ty
  */
 thread: Thread, } | { "type": "thread_list", 
 /**
- * Every Thread, in the order of their ids, so the oldest is first.
+ * Every Thread, in the order they were created in.
  */
 threads: Array<Thread>, } | { "type": "thread_sent", 
 /**

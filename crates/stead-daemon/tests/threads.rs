@@ -5,7 +5,6 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use common::{Home, next_event, outcome};
 use stead_client::{Client, ClientEvent};
@@ -182,12 +181,9 @@ fn threads_are_listed_oldest_first_and_survive_a_restart() {
     let steady = home.start(options(&home));
     let (client, _) = home.connect();
     assert_eq!(list(&client), []);
-    let created: Vec<Thread> = ["first", "second", "third"]
-        .into_iter()
-        .map(|title| {
-            home.advance_clock(Duration::from_millis(1));
-            create(&client, Some(title))
-        })
+    // The clock stands still, so the Threads' ids don't say which came first.
+    let created: Vec<Thread> = (0..8)
+        .map(|n| create(&client, Some(&format!("Thread {n}"))))
         .collect();
     assert_eq!(list(&client), created);
     drop(client);
@@ -248,7 +244,6 @@ fn a_thread_works_from_the_message_that_starts_its_turn() {
     let steady = home.start(options(&home));
     let (client, _) = home.connect();
     let thread = create(&client, None);
-    home.advance_clock(Duration::from_millis(1));
     let other = create(&client, None);
     send(&client, &thread.id, "Hello");
     let working = Thread {

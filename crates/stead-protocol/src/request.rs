@@ -175,7 +175,7 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ThreadList`].
     ThreadList {
-        /// Every Thread, in the order of their ids, so the oldest is first.
+        /// Every Thread, in the order they were created in.
         threads: Vec<Thread>,
     },
     /// The answer to [`RequestBody::ThreadSend`].

@@ -17,6 +17,8 @@
 //!     logs are never pruned). Snapshots fold every entry, as a snapshot Steady kept would. A log may
 //!     also set `snapshot_seq`: its snapshots then fold only the entries up to that seq, as
 //!     a snapshot Steady cached earlier would, rather than every entry.
+//!   - `outcomes` (by default none) are what Steady's request handler answers the requests of
+//!     Steady core's features with, in order: each a response's `result` or `error`.
 //!   - `client` configures the client that the client run plays: the `protocol_major` it
 //!     speaks (by default this build's), its `build` (by default the server's), its
 //!     `capabilities` (by default none) and its `client_kind` (by default `stead`). It always
@@ -30,8 +32,8 @@
 //!   puts each item in a chunk of its own.
 //!
 //!   Apart from the Thread logs, the in-memory storage starts empty. Its request handler
-//!   answers `test_increment` by adding one to a counter, and records the response for
-//!   dedupe.
+//!   answers `test_increment` by adding one to a counter, and any other request with the next
+//!   of `outcomes`. It records the response to a mutating request for dedupe.
 //! - `server`: the server sends `frame`, a JSON control frame.
 //! - `client`: the client sends `frame`, a JSON control frame.
 //! - `server_closes`: the server closes the connection.
@@ -68,6 +70,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
+use stead_protocol::request::Outcome;
 use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
 use stead_protocol::thread_log::{Entry, ThreadId};
 use stead_protocol::{Nonce, Timestamp, Ulid, UuidV7};
@@ -90,6 +93,8 @@ pub struct Setup {
     pub now: Timestamp,
     #[serde(default)]
     pub thread_logs: Vec<ThreadLogSetup>,
+    #[serde(default)]
+    pub outcomes: Vec<Outcome>,
     #[serde(default)]
     pub client: ClientSetup,
     #[serde(default)]

@@ -59,8 +59,10 @@ pub const MIGRATIONS: &[&str] = &[
     -- Thread's log entries would stop the DROP.
     DROP TABLE threads;
     CREATE TABLE threads (
-        -- A ULID, so the order of the ids is the order the Threads were created in.
-        id TEXT PRIMARY KEY,
+        -- Counts up in the order the Threads were created in, which their ids don't within a
+        -- millisecond or after the clock steps back.
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
         cwd TEXT NOT NULL,
         title TEXT,
         -- The state's JSON on the wire.

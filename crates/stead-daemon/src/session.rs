@@ -21,7 +21,16 @@ use crate::threads;
 
 /// The requests Steady answers.
 pub trait Requests: Send + Sync {
-    /// Applies `body` for `principal` at `now` inside `tx`, and returns its outcome, which
+    /// Why the mutating request `body` is refused whatever the database holds, if it is. It
+    /// runs before the transaction, so that anything slow in it holds up only its own
+    /// connection. Unless the request turns out to be a repeat, the refusal is recorded for
+    /// dedupe like any other outcome.
+    fn check(&self, _: &RequestBody) -> Option<RequestError> {
+        None
+    }
+
+    /// Applies `body`, which passed [`check`](Self::check), for `principal` at `now` inside
+    /// `tx`, and returns its outcome, which
     /// is recorded for dedupe in the same transaction.
     ///
     /// To refuse a request, return an [`Outcome::Error`] before changing anything: that
@@ -46,6 +55,10 @@ pub trait Requests: Send + Sync {
 pub struct SteadyRequests;
 
 impl Requests for SteadyRequests {
+    fn check(&self, body: &RequestBody) -> Option<RequestError> {
+        threads::check(body)
+    }
+
     fn apply(
         &self,
         tx: &mut WriteTx<'_>,
@@ -153,8 +166,12 @@ impl RequestHandler for SteadyCore {
             return unsent_outcome();
         }
         let requests = Arc::clone(&self.requests);
+        let refusal = requests.check(&body);
         let outcome = self.database.write(move |tx| {
-            dedupe::once(tx, &key, now, |tx| requests.apply(tx, principal, body, now))
+            dedupe::once(tx, &key, now, |tx| match refusal {
+                Some(error) => Ok(Outcome::Error(error)),
+                None => requests.apply(tx, principal, body, now),
+            })
         });
         self.failure.check(outcome).unwrap_or_else(unsent_outcome)
     }
