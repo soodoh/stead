@@ -5,6 +5,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use stead_client::{Client, ClientEvent};
+use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 
 use super::ExitStatus;
@@ -39,6 +40,15 @@ impl Failure {
             status: error.exit_status(),
             message: Some(message),
         }
+    }
+
+    /// Steady refused a connection it had accepted before, such as after an upgrade.
+    pub fn rejected(reason: RejectReason) -> Self {
+        Self::connect(&ConnectError::Rejected {
+            environment: EnvironmentName::Local,
+            reason: Box::new(reason),
+            client_build: Box::new(build::current()),
+        })
     }
 
     /// Standard output couldn't be written. A reader that has gone, as in `| head`, is no
@@ -103,11 +113,7 @@ impl<'a> Link<'a> {
             ClientEvent::Connected { .. } => self.give_up_at = None,
             ClientEvent::Disconnected => self.give_up_at = Some(Instant::now() + self.patience),
             ClientEvent::Rejected { reason } => {
-                return Err(Failure::connect(&ConnectError::Rejected {
-                    environment: EnvironmentName::Local,
-                    reason: Box::new(reason.clone()),
-                    client_build: Box::new(build::current()),
-                }));
+                return Err(Failure::rejected(reason.clone()));
             }
             // At first, or again after a reconnect: either way nothing more will arrive.
             ClientEvent::SubscribeFailed { error, .. } => {

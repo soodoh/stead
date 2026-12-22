@@ -3,11 +3,10 @@
 
 use std::collections::HashMap;
 
-use serde_json::Value;
 use stead_protocol::thread::Thread;
-use stead_protocol::thread_log::{
-    InterruptReason, Item, ItemId, ItemKind, ItemStatus, TurnOutcome,
-};
+use stead_protocol::thread_log::{Item, ItemId, ItemKind, ItemStatus};
+
+use crate::text::{one_line, outcome_name, printable, wire_name};
 
 /// One Thread as a line: id, state, directory and title.
 pub(super) fn thread_line(thread: &Thread) -> String {
@@ -22,63 +21,6 @@ pub(super) fn thread_line(thread: &Thread) -> String {
         line.push_str(&one_line(title));
     }
     line
-}
-
-/// How a Turn ended, in words.
-pub(super) fn outcome_name(outcome: TurnOutcome) -> &'static str {
-    match outcome {
-        TurnOutcome::Completed => "completed",
-        TurnOutcome::Failed => "failed",
-        TurnOutcome::Interrupted { reason } => match reason {
-            InterruptReason::User => "interrupted (user)",
-            InterruptReason::SteadyRestart => "interrupted (Steady restarted)",
-            InterruptReason::HolderLost => "interrupted (holder lost)",
-        },
-    }
-}
-
-/// The name a unit variant has on the wire.
-fn wire_name(value: &impl serde::Serialize) -> String {
-    match serde_json::to_value(value) {
-        Ok(Value::String(name)) => name,
-        _ => "unknown".to_owned(),
-    }
-}
-
-/// `text` without terminal escape sequences and control characters, newlines and tabs
-/// apart. A sequence that hasn't finished is left out, so the result for a text that is
-/// still streaming only ever grows.
-fn printable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.next() {
-                // A control sequence ends at its final byte.
-                Some('[') => {
-                    chars.find(|c| ('@'..='~').contains(c));
-                }
-                // A string, such as a window title, ends at BEL or ESC \.
-                Some(']' | 'P' | '^' | '_') => {
-                    if chars.find(|c| matches!(c, '\u{7}' | '\u{1b}')) == Some('\u{1b}') {
-                        chars.next();
-                    }
-                }
-                Some(' '..='/') => {
-                    chars.find(|c| ('0'..='~').contains(c));
-                }
-                _ => {}
-            },
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn one_line(text: &str) -> String {
-    printable(text).replace(['\n', '\t'], " ")
 }
 
 /// What the transcript has shown of an item.

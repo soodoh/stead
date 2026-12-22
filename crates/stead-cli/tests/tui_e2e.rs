@@ -1,0 +1,164 @@
+//! `stead` with no arguments, end to end: the real `stead` in a pseudo-terminal, with the
+//! real `steady` and `stead-fake-harness`.
+
+mod common;
+
+use std::process::Command;
+
+use common::e2e::{E2e, kill};
+use common::pty::Pty;
+use common::wait_for;
+use stead_cli::terminal_io::TerminalIo;
+use stead_fake_harness::{Action, Scenario, TurnSpec};
+use vt100::MouseProtocolMode;
+
+const CTRL_C: &str = "\u{3}";
+
+/// The sequences that turn on focus reporting and the keyboard enhancement flags, each with
+/// the one that turns it off. The emulator doesn't keep track of these.
+const FOCUS: [&str; 2] = ["\u{1b}[?1004h", "\u{1b}[?1004l"];
+const KEYBOARD: [&str; 2] = ["\u{1b}[>1u", "\u{1b}[<1u"];
+
+/// The real `stead`, with no arguments, in the end-to-end `STEAD_HOME` directory.
+fn stead(e2e: &E2e) -> Command {
+    let mut command = e2e.stead();
+    command.current_dir(e2e.home());
+    command
+}
+
+#[track_caller]
+fn assert_set_up(pty: &Pty) {
+    let screen = pty.screen();
+    assert!(!pty.is_cooked());
+    assert!(screen.alternate_screen());
+    assert!(screen.bracketed_paste());
+    assert_ne!(screen.mouse_protocol_mode(), MouseProtocolMode::None);
+    assert!(pty.has_written(FOCUS[0]));
+}
+
+#[track_caller]
+fn assert_put_back(pty: &Pty) {
+    // The emulator may still be reading the last of what an exited `stead` wrote.
+    let left = wait_for(|| {
+        let screen = pty.screen();
+        (!screen.alternate_screen() && !screen.hide_cursor()).then_some(screen)
+    });
+    let screen = left.expect("the main screen is back, with its cursor");
+    assert!(pty.is_cooked());
+    assert!(!screen.bracketed_paste());
+    assert_eq!(screen.mouse_protocol_mode(), MouseProtocolMode::None);
+    assert!(pty.has_written(FOCUS[1]));
+}
+
+/// The number of the row that starts with `text`.
+#[track_caller]
+fn row_of(screen: &vt100::Screen, text: &str) -> u16 {
+    let (_, columns) = screen.size();
+    let row = screen
+        .rows(0, columns.get())
+        .position(|row| row.starts_with(text));
+    let row = row.unwrap_or_else(|| panic!("no row starts with {text:?}:\n{}", screen.contents()));
+    row.try_into().unwrap()
+}
+
+#[test]
+fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
+    const CHUNKS: usize = 60;
+    let e2e = E2e::new("tui-kill");
+    let turn = TurnSpec::new()
+        .with_action(Action::thinking(["Let me count."]))
+        .with_action(Action::text_burst(CHUNKS, "<", true, 50));
+    e2e.script_claude(&Scenario::claude().with_turn(turn));
+
+    // Nothing is running, and there is no Thread: `stead` starts Steady and creates one.
+    let mut pty = Pty::spawn(stead(&e2e), true);
+    pty.wait_until_shown("connected · idle");
+    assert_set_up(&pty);
+    assert!(pty.has_written(KEYBOARD[0]));
+    pty.send("Count");
+    pty.wait_until_shown("› Count");
+    pty.send("\r");
+    pty.wait_until_shown("<5<6");
+    let killed = e2e.steady_pid();
+    kill(killed);
+    let dropped = wait_for(|| pty.has_written("reconnecting").then_some(()));
+    assert!(dropped.is_some(), "{}", pty.screen().contents());
+    assert!(!pty.screen().contents().contains("Turn completed"));
+
+    pty.wait_until_shown("Turn completed");
+    pty.wait_until_shown("connected · idle");
+    assert_ne!(e2e.steady_pid(), killed, "stead started Steady again");
+    let screen = pty.screen();
+    let (_, columns) = screen.size();
+    let reasoning = row_of(&screen, "· Reasoning: Let me count.");
+    assert!(screen.cell(reasoning, 2).unwrap().dim());
+    // The reply is one long word, which fills its rows.
+    let reply: String = screen
+        .rows(0, columns.get())
+        .skip(usize::from(reasoning) + 2)
+        .take_while(|row| !row.is_empty())
+        .map(|row| row.trim().to_owned())
+        .collect();
+    let counted: String = (0..CHUNKS).map(|chunk| format!("<{chunk}")).collect();
+    assert_eq!(reply, counted);
+
+    pty.send(CTRL_C);
+    assert_eq!(pty.wait().code(), Some(0));
+    assert_put_back(&pty);
+    assert!(pty.has_written(KEYBOARD[1]));
+
+    // The next `stead` here opens the same Thread, in a terminal without the flags.
+    let mut again = Pty::spawn(stead(&e2e), false);
+    again.wait_until_shown("Turn completed");
+    again.wait_until_shown("› Count");
+    assert!(!again.has_written(KEYBOARD[0]));
+    again.send(CTRL_C);
+    assert_eq!(again.wait().code(), Some(0));
+    assert_put_back(&again);
+}
+
+#[test]
+fn c_c_interrupts_the_turn_and_a_second_quits() {
+    let e2e = E2e::new("tui-interrupt");
+    let waits = TurnSpec::new()
+        .with_action(Action::text(["Working on it"]))
+        .with_action(Action::wait_for_interrupt());
+    e2e.script_claude(&Scenario::claude().with_turn(waits));
+    let mut pty = Pty::spawn(stead(&e2e), true);
+    pty.wait_until_shown("connected · idle");
+    pty.send("Go\r");
+    pty.wait_until_shown("Working on it");
+    pty.send(CTRL_C);
+    pty.wait_until_shown("Turn interrupted (user)");
+    pty.wait_until_shown("connected · idle");
+    pty.send(CTRL_C);
+    assert_eq!(pty.wait().code(), Some(0));
+    assert_put_back(&pty);
+}
+
+#[test]
+fn a_panic_puts_the_terminal_back_before_it_is_printed() {
+    const IN_THE_TERMINAL: &str = "STEAD_TEST_PANICS_IN_THE_TERMINAL";
+    if std::env::var_os(IN_THE_TERMINAL).is_some() {
+        let _terminal_io = TerminalIo::enter().unwrap();
+        panic!("the TUI broke");
+    }
+
+    // This test again, in a terminal.
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "--nocapture",
+            "a_panic_puts_the_terminal_back_before_it_is_printed",
+        ])
+        .env(IN_THE_TERMINAL, "1");
+    let mut pty = Pty::spawn(command, true);
+    assert!(!pty.wait().success());
+    // The emulator shows what was printed on the main screen, not on the alternate one.
+    pty.wait_until_shown("the TUI broke");
+    assert!(pty.has_written("\u{1b}[?1049h"));
+    assert!(pty.has_written(KEYBOARD[0]));
+    assert!(pty.has_written(KEYBOARD[1]));
+    assert_put_back(&pty);
+}

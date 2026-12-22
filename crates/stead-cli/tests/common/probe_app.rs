@@ -1,14 +1,15 @@
 //! The smallest app that shows everything the [driver](super::app_driver) feeds it, so the
-//! test support can be tested before `stead` has a TUI.
+//! test support can be tested apart from `stead`'s TUI.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{Event, KeyCode};
 use ratatui::widgets::{Block, Paragraph, Wrap};
+use stead_cli::app::AppInput;
 use stead_client::{Client, ClientEvent};
 use stead_protocol::request::RequestBody;
 use stead_protocol::thread_log::{ItemKind, Items, ThreadId};
 
-use super::app_driver::{AppInput, HeadlessApp};
+use super::app_driver::HeadlessApp;
 
 /// Shows one Thread's log if it has one. Enter sends a `test_increment`.
 #[derive(Default)]

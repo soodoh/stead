@@ -8,11 +8,12 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use common::fake_steady::a_thread;
 use common::{FakeSteady, Scratch, wait_for};
 use serde_json::{Value, json};
 use stead_cli::build;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::ThreadState;
 use stead_protocol::thread_log::{Entry, ThreadId};
 
 const THREAD: &str = "01KCRT00000000000000000001";
@@ -71,16 +72,6 @@ fn assert_exit(output: &Output, code: i32) {
 
 fn json_of(output: &Output) -> Value {
     serde_json::from_str(&stdout(output)).unwrap()
-}
-
-fn a_thread(id: &str, cwd: &str, title: Option<&str>, state: ThreadState) -> Thread {
-    Thread {
-        id: ThreadId::new(id),
-        cwd: cwd.to_owned(),
-        title: title.map(str::to_owned),
-        state,
-        profile: "claude".to_owned(),
-    }
 }
 
 #[test]

@@ -12,24 +12,15 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{Event, KeyEvent, MouseEvent};
 use ratatui::layout::Size;
 use ratatui::{Frame, Terminal};
+use stead_cli::app::{App, AppInput, Exit};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
+use stead_cli::{render, tui};
 use stead_client::{Client, ClientEvent};
 
 use super::PATIENCE;
 
 /// The terminal sizes every snapshot covers: roomy, standard and narrow.
 pub const SIZES: [Size; 3] = [Size::new(120, 40), Size::new(80, 24), Size::new(60, 20)];
-
-/// Something that happens to an app.
-#[derive(Clone, Debug)]
-pub enum AppInput {
-    /// A client state event from an Environment.
-    Environment(EnvironmentEvent),
-    /// A key, mouse or resize event from the terminal `stead` itself runs in.
-    Tty(Event),
-    /// Time passed.
-    Tick,
-}
 
 /// What the driver needs from an app.
 ///
@@ -40,6 +31,33 @@ pub trait HeadlessApp {
     fn handle(&mut self, input: AppInput, client: &Client);
     /// Draws the whole screen.
     fn render(&self, frame: &mut Frame<'_>);
+}
+
+/// `stead`'s own TUI, which remembers why it is done.
+pub struct SteadTui {
+    app: App,
+    pub exit: Option<Exit>,
+}
+
+impl SteadTui {
+    /// The TUI as `stead` starts it in `cwd`.
+    pub fn new(cwd: &str) -> Self {
+        Self {
+            app: App::new(cwd.to_owned()),
+            exit: None,
+        }
+    }
+}
+
+impl HeadlessApp for SteadTui {
+    fn handle(&mut self, input: AppInput, client: &Client) {
+        assert_eq!(self.exit, None, "nothing happens to an app that is done");
+        self.exit = tui::feed(&mut self.app, input, client);
+    }
+
+    fn render(&self, frame: &mut Frame<'_>) {
+        render::draw(frame, &self.app.view());
+    }
 }
 
 /// The driven app's connection.
@@ -89,12 +107,20 @@ impl<A: HeadlessApp> AppDriver<A> {
         driver
     }
 
+    pub fn app(&self) -> &A {
+        &self.app
+    }
+
     fn handle(&mut self, input: AppInput) {
         self.app.handle(input, self.connection.client());
     }
 
     pub fn key(&mut self, key: impl Into<KeyEvent>) {
         self.handle(AppInput::Tty(Event::Key(key.into())));
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.handle(AppInput::Tty(Event::Paste(text.to_owned())));
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent) {

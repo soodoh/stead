@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/tui.rs
+---
+"· Reasoning: The user wants a green build. I should run it …"
+"                                                            "
+"  I'll run the build to see what is wrong with it. That     "
+"  takes a moment, because it compiles every crate in the    "
+"  workspace.                                                "
+"                                                            "
+"    - then I'll fix it                                      "
+"                                                            "
+"✗ cargo build (failed)                                      "
+"✓ Read crates/stead-cli/src/lib.rs (completed)              "
+"? Unknown item: plan                                        "
+"● cargo test --workspace (running)                          "
+"  │ line 2                                                  "
+"  │ line 3                                                  "
+"  │ line 4                                                  "
+"  │ line 5                                                  "
+"  │ line 6                                                  "
+"────────────────────────────────────────────────────────────"
+"›                                                           "
+"connected · ⠋ working · Fix the build          C-c interrupt"

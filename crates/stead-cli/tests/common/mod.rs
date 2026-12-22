@@ -5,7 +5,8 @@
 //! - [`app_driver`]: drives a TUI app without a terminal and snapshots its screen at every
 //!   supported size;
 //! - [`e2e`]: runs the real `stead` and `steady` on an isolated `STEAD_HOME`, with
-//!   `stead-fake-harness` on `PATH` as `claude`.
+//!   `stead-fake-harness` on `PATH` as `claude`;
+//! - [`pty`]: runs a command in a pseudo-terminal and reads its screen.
 
 // Every test file compiles its own copy of this module, and none uses all of it.
 #![allow(dead_code, unused_imports, unused_macros)]
@@ -14,6 +15,7 @@ pub mod app_driver;
 pub mod e2e;
 pub mod fake_steady;
 pub mod probe_app;
+pub mod pty;
 
 use std::fs;
 use std::path::{Path, PathBuf};

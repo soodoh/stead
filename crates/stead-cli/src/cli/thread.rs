@@ -17,9 +17,10 @@ use stead_protocol::thread::Thread;
 use stead_protocol::thread_log::{ItemId, Items, ThreadId, TurnOutcome, changed_item, fold};
 
 use super::link::{Failure, Link};
-use super::output::{Transcript, outcome_name, thread_line};
+use super::output::{Transcript, thread_line};
 use super::turn::TurnWatch;
 use super::{Cli, ExitStatus};
+use crate::text::outcome_name;
 
 /// The variable Steady sets in every Terminal and Harness it launches, to their Thread.
 const THREAD_VARIABLE: &str = "STEAD_THREAD";
@@ -368,7 +369,7 @@ fn ids(items: &Items) -> Vec<ItemId> {
 }
 
 /// `path` made absolute against the current directory, as Steady needs it.
-fn absolute(path: &str) -> Result<String, Failure> {
+pub(super) fn absolute(path: &str) -> Result<String, Failure> {
     let absolute = std::path::absolute(Path::new(path))
         .map_err(|error| Failure::request(format!("can't resolve {path}: {error}")))?;
     absolute
