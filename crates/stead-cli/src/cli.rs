@@ -1,14 +1,21 @@
 //! The `stead` command-line interface: global flags, command tree and frozen exit codes.
 
+mod output;
+mod session;
+mod thread;
+mod turn;
+
 use std::ffi::OsString;
 use std::io::Write;
 use std::process::ExitCode;
 
-use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
 use clap::error::ErrorKind;
+use clap::{Parser, Subcommand};
 
 use crate::connect::{ConnectError, Connections, EnvironmentName, LocalConnectConfig};
+use session::Session;
+pub use thread::ThreadCommand;
 
 /// Frozen exit-code contract documented in `stead --help`.
 ///
@@ -94,6 +101,18 @@ pub struct Cli {
     /// Suppress non-essential output.
     #[arg(long, global = true)]
     pub quiet: bool,
+
+    /// What to do. Without it, `stead` only connects to Steady.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// The nouns of `stead`'s noun-verb commands.
+#[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// Create, list, message, interrupt and show Threads.
+    #[command(subcommand)]
+    Thread(ThreadCommand),
 }
 
 impl Cli {
@@ -131,13 +150,14 @@ where
         }
     };
 
-    run_parsed(&cli, LocalConnectConfig::from_env(), stderr)
+    run_parsed(&cli, LocalConnectConfig::from_env(), stdout, stderr)
 }
 
 /// Executes a parsed [`Cli`] against the given local connection configuration.
 pub fn run_parsed(
     cli: &Cli,
     mut local_config: LocalConnectConfig,
+    stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitStatus {
     let target = cli.target_environment();
@@ -161,15 +181,29 @@ pub fn run_parsed(
         }
     };
 
-    match connections.wait_connected(&EnvironmentName::Local, timeout) {
-        Ok(_) => ExitStatus::Ok,
-        Err(error) => {
-            if matches!(error, ConnectError::Rejected { .. }) {
-                let _ = writeln!(stderr, "{error}");
-            } else {
-                let _ = writeln!(stderr, "stead: {error}");
+    if let Err(error) = connections.wait_connected(&EnvironmentName::Local, timeout) {
+        if matches!(error, ConnectError::Rejected { .. }) {
+            let _ = writeln!(stderr, "{error}");
+        } else {
+            let _ = writeln!(stderr, "stead: {error}");
+        }
+        return error.exit_status();
+    }
+
+    let Some(Command::Thread(command)) = &cli.command else {
+        return ExitStatus::Ok;
+    };
+    let client = connections
+        .local()
+        .expect("connect_local connects the local Environment");
+    let mut session = Session::new(client, timeout);
+    match thread::run(command, cli, &mut session, stdout) {
+        Ok(status) => status,
+        Err(failure) => {
+            if let Some(message) = &failure.message {
+                let _ = writeln!(stderr, "stead: {message}");
             }
-            error.exit_status()
+            failure.status
         }
     }
 }

@@ -36,7 +36,7 @@ use crate::request::{Outcome, Request, RequestBody, RequestError, Response, Resp
 use crate::stream::{
     Cursor, Stream, SubscriptionId, ThreadLogEntry, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
 };
-use crate::thread_log::{Item, Items, ThreadId, fold};
+use crate::thread_log::{Entry, Item, Items, ThreadId, fold};
 use crate::{ControlFrame, Ulid, UuidV7};
 
 /// What the client says about itself in every `hello`.
@@ -157,6 +157,10 @@ pub enum ClientEvent {
         subscription_id: SubscriptionId,
         /// The entry's cursor.
         cursor: Cursor,
+        /// The entry, for an app that needs to know what changed and in which order. The
+        /// subscription's items may already hold later entries. It isn't serialized.
+        #[serde(skip)]
+        entry: Box<Entry>,
     },
 }
 
@@ -508,6 +512,7 @@ impl ClientSession {
         self.event(ClientEvent::ThreadLogEntry {
             subscription_id: entry.subscription_id,
             cursor: entry.cursor,
+            entry: Box::new(entry.entry),
         });
     }
 
