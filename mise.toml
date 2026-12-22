@@ -10,11 +10,11 @@ bun = "1.5.0"
 cargo-nextest = "0.9.154"
 cargo-deny = "0.22.3"
 
-# `mise run check` runs everything Linux PR CI runs. Each CI job runs one of these tasks,
-# so the two can't drift apart.
+# `mise run check` runs everything Linux PR CI runs. CI's jobs run these same tasks, so the
+# two can't drift apart.
 [tasks.check]
 description = "Run every check Linux PR CI runs"
-depends = ["check:skills", "check:lint", "check:test", "check:test-musl", "check:deny"]
+depends = ["check:skills", "check:lint", "check:test", "check:test-musl", "check:stress", "check:deny"]
 
 [tasks.install]
 description = "Install the bun dependencies from the lockfile"
@@ -66,6 +66,13 @@ fi
 rustup target add x86_64-unknown-linux-musl
 cargo nextest run --workspace --locked --target x86_64-unknown-linux-musl
 """
+
+[tasks."check:stress"]
+description = "Stress-run the changed integration test binaries (CI's Test job)"
+# Not beside check:test, whose end-to-end tests run the binaries this rebuilds.
+wait_for = ["check:test"]
+env = { INSTA_UPDATE = "no" }
+run = "bun scripts/check-stress.ts"
 
 [tasks."check:deny"]
 description = "Licences, bans and sources, and advisories when the graph changed (CI's Supply chain job)"
