@@ -51,7 +51,7 @@ const QUEUED_MESSAGES: usize = 64;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long after connecting first fails a holder that was being started may still come up. The
 /// `steady hold` that starts it outlives the Steady that ran it.
-const SPAWN_GRACE: Duration = Duration::from_secs(1);
+const SPAWN_GRACE: Duration = Duration::from_secs(2);
 /// How long the runner waits after a failure, doubled for each in a row up to the most.
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const LAST_RETRY: Duration = Duration::from_secs(5);
@@ -159,7 +159,7 @@ impl Runner {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Waits before the next attempt, which finds any command that arrives meanwhile.
+    /// Waits before connecting again. What the outbox gets meanwhile is found after that.
     fn pause(&self, wait: Duration) {
         let until = Instant::now() + wait;
         while !self.is_stopping()
@@ -182,7 +182,7 @@ impl Runner {
             };
             Ok((running, outbox::accepted(connection, &self.thread_id)?))
         })?;
-        let (process, was_spawning) = match running {
+        let (process, end_if_gone) = match running {
             Some((holder, process)) => match ClaudeAdapter::restore_state(&process.adapter_state) {
                 Ok(adapter) => {
                     let process = Process {
@@ -191,7 +191,11 @@ impl Runner {
                         adapter,
                         cursor: holder.cursor,
                     };
-                    (process, holder.state == HolderState::Spawning)
+                    let end_if_gone = match holder.state {
+                        HolderState::Spawning => ProcessEnd::NeverCameUp,
+                        _ => ProcessEnd::HolderLost,
+                    };
+                    (process, end_if_gone)
                 }
                 Err(error) => {
                     let socket = &holder.paths.socket;
@@ -200,25 +204,19 @@ impl Runner {
             },
             None if waiting.is_empty() => return Ok(Attempt::Done),
             None => match launch::launch(&self.context, &self.thread_id)? {
-                Some(process) => (process, false),
+                Some(process) => (process, ProcessEnd::HolderLost),
                 None => return Ok(Attempt::Done),
             },
         };
-        let connected = if was_spawning {
-            self.connect_once_up(&process.socket)
-        } else {
-            HolderClient::connect(&process.socket)
+        let grace = match end_if_gone {
+            ProcessEnd::NeverCameUp => SPAWN_GRACE,
+            _ => Duration::ZERO,
         };
-        let mut client = match connected {
+        let mut client = match self.connect(&process.socket, grace) {
             Ok(client) => client,
             Err(_) if self.is_stopping() => return Ok(Attempt::Done),
             Err(error) if is_gone(&error) => {
-                let end = if was_spawning {
-                    ProcessEnd::NeverCameUp
-                } else {
-                    ProcessEnd::HolderLost
-                };
-                return self.give_up(process.holder_id, &process.socket, end, &error);
+                return self.give_up(process.holder_id, &process.socket, end_if_gone, &error);
             }
             Err(error) => return Err(error.into()),
         };
@@ -250,10 +248,9 @@ impl Runner {
         served
     }
 
-    /// Connects to a holder that Steady was starting when it stopped, or failed to record as
-    /// started, giving it time to come up.
-    fn connect_once_up(&self, socket: &Path) -> Result<HolderClient, ClientError> {
-        let until = Instant::now() + SPAWN_GRACE;
+    /// Connects to a holder, giving one that isn't there `grace` to come up.
+    fn connect(&self, socket: &Path, grace: Duration) -> Result<HolderClient, ClientError> {
+        let until = Instant::now() + grace;
         loop {
             match HolderClient::connect(socket) {
                 Err(error) if is_gone(&error) && !self.is_stopping() && Instant::now() < until => {

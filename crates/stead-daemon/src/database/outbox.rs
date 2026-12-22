@@ -34,7 +34,7 @@ pub struct Input {
 /// Which commands outlive the process they were meant for, for the next one to take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
-    /// Every one, without counting the process among those they were meant for: it never was.
+    /// Every one, and the process doesn't count as one they were meant for: it was sent none.
     Everything,
     /// Every one the holder has no record of writing: the process exited without it.
     Unwritten,
@@ -129,7 +129,8 @@ pub fn remove(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Result<
 /// Settles the Thread's outbox once its process has ended: takes out everything but what
 /// `keep` leaves for the next process, and returns the ids of that.
 ///
-/// No command outlives two processes, so one that no process takes can't start them forever.
+/// No command outlives two processes that count, so one that no process takes can't start them
+/// forever.
 /// Nor does an interrupt outlive the message it was meant for.
 pub fn settle(
     tx: &mut WriteTx<'_>,

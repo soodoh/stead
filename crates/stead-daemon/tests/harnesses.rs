@@ -701,9 +701,10 @@ fn a_holder_whose_exit_was_never_acknowledged_is_ended_by_the_next_steady() {
 }
 
 #[test]
-fn what_a_harness_did_while_no_steady_ran_is_in_the_log_before_clients_are() {
+fn a_turn_that_finishes_while_no_steady_runs_is_in_the_log_before_clients_connect() {
     let home = Home::new();
-    let turn = TurnSpec::new().with_action(Action::text_burst(200, "w", true, 1));
+    // Long enough that it can't finish before the first Steady has stopped.
+    let turn = TurnSpec::new().with_action(Action::text_burst(300, "w", true, 3));
     let claude = FakeClaude::install(
         &home,
         &Scenario::claude().with_turn(turn).with_turn(says("Two")),
@@ -726,7 +727,7 @@ fn what_a_harness_did_while_no_steady_ran_is_in_the_log_before_clients_are() {
     let thread = Follower::follow(client, thread_id);
     // Nobody has sent it anything since, and the first answer already has the whole Turn.
     assert_eq!(thread.state(), ThreadState::Idle);
-    let said = format!("assistant: {}", burst(200));
+    let said = format!("assistant: {}", burst(300));
     assert_eq!(
         shape(&thread.wait_for_turns(1)),
         ["user: Go", "started", &said, "completed"]

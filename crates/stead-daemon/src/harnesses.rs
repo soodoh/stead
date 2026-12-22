@@ -86,7 +86,7 @@ pub fn notifier() -> (Notifier, Notifications) {
 /// Runs the Harnesses until it is dropped. That leaves their holders running, for the next
 /// Steady.
 pub struct Harnesses {
-    events: Sender<Event>,
+    notifier: Notifier,
     supervisor: Option<JoinHandle<()>>,
 }
 
@@ -94,18 +94,17 @@ impl Harnesses {
     /// Takes over the holders the last Steady left, with a runner for each, and starts one for
     /// every Thread that `notifications` names from now on.
     ///
-    /// It returns once the Thread logs have everything the holders had spooled, and those that
-    /// are gone are recorded as lost. A runner that can't get there goes on trying after
+    /// It returns once the Thread logs have everything the holders that are there had spooled,
+    /// and the others are recorded as lost. A runner that can't get there goes on trying after
     /// [`RECOVERY_TIMEOUT`]. Holders that the registry doesn't know are left alone.
     pub fn recover(
         context: Context,
         notifier: &Notifier,
         notifications: Notifications,
     ) -> io::Result<Self> {
-        let events = notifier.0.clone();
         let mut supervisor = Supervisor {
             context: Arc::new(context),
-            events: events.clone(),
+            events: notifier.0.clone(),
             runners: BTreeMap::new(),
         };
         let open = supervisor
@@ -127,7 +126,7 @@ impl Harnesses {
             tracing::error!("some holders aren't recovered yet; going on without them");
         }
         Ok(Self {
-            events,
+            notifier: notifier.clone(),
             supervisor: Some(supervisor),
         })
     }
@@ -135,7 +134,7 @@ impl Harnesses {
     /// Has every Thread with something in its outbox go on with it.
     pub fn resume(&self, database: &Database) -> rusqlite::Result<()> {
         for thread_id in database.read(outbox::threads)? {
-            let _ = self.events.send(Event::CommandAccepted(thread_id));
+            self.notifier.command_accepted(&thread_id);
         }
         Ok(())
     }
@@ -143,7 +142,7 @@ impl Harnesses {
 
 impl Drop for Harnesses {
     fn drop(&mut self) {
-        let _ = self.events.send(Event::Stop);
+        let _ = self.notifier.0.send(Event::Stop);
         if let Some(supervisor) = self.supervisor.take() {
             let _ = supervisor.join();
         }

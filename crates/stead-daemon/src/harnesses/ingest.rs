@@ -48,7 +48,7 @@ pub enum ProcessEnd {
     HolderLost,
     /// It couldn't be started.
     NeverStarted,
-    /// Steady stopped while it was being started, and its holder never came up. It was sent
+    /// Steady never recorded that it had started, and its holder isn't there. It was sent
     /// nothing, so its Thread's messages go to the next process as if it had never been.
     NeverCameUp,
 }
