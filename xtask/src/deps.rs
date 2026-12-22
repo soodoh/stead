@@ -6,8 +6,9 @@ use serde_json::Value;
 ///
 /// The client side (`stead-cli`, `stead-client`) never links Steady's internals, and
 /// `stead-protocol`, `stead-harness`, `stead-vt` and `stead-engine` depend on no other
-/// workspace crate. Widening an edge ADR 0014 doesn't mention is a reviewed change to
-/// this table.
+/// workspace crate. Any crate may take `stead-fake-harness` as a dev-dependency, and
+/// none as a normal dependency. Widening an edge ADR 0014 doesn't mention is a reviewed
+/// change to this table.
 const ALLOWED: &[(&str, &[&str])] = &[
     ("stead-protocol", &[]),
     ("stead-harness", &[]),
@@ -15,10 +16,13 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("stead-engine", &[]),
     ("stead-client", &["stead-protocol"]),
     ("stead-cli", &["stead-client", "stead-protocol", "stead-vt"]),
-    ("stead-holder", &[]),
+    // The PTY holder runs stead-vt; its spawn spec stays independent of stead-harness.
+    ("stead-holder", &["stead-vt"]),
+    // Steady uses stead-client for remote notification subscriptions and its own tests.
     (
         "stead-daemon",
         &[
+            "stead-client",
             "stead-engine",
             "stead-harness",
             "stead-holder",
@@ -50,7 +54,9 @@ pub fn violations(metadata: &Value) -> Vec<String> {
             // A crate's dev-dependency on itself, to turn on a feature for its own tests,
             // is no edge between crates.
             let on_itself_for_tests = dep_name == name && dep["kind"] == "dev";
-            if !on_itself_for_tests && !allowed.contains(&dep_name) {
+            // Any crate may run the scriptable fake harness in its tests, never in normal builds.
+            let fake_harness_for_tests = dep_name == "stead-fake-harness" && dep["kind"] == "dev";
+            if !on_itself_for_tests && !fake_harness_for_tests && !allowed.contains(&dep_name) {
                 found.push(format!(
                     "{name} may not depend on {dep_name} (allowed: {})",
                     describe_allowed(allowed)
@@ -127,5 +133,93 @@ mod tests {
             found,
             ["stead-new has no entry in ALLOWED in xtask/src/deps.rs; add one"]
         );
+    }
+
+    #[test]
+    fn stead_holder_may_depend_on_stead_vt_and_not_stead_harness() {
+        assert!(
+            violations(&metadata(&[
+                ("stead-holder", &["stead-vt"]),
+                ("stead-vt", &[]),
+            ]))
+            .is_empty()
+        );
+        assert_eq!(
+            violations(&metadata(&[
+                ("stead-holder", &["stead-harness"]),
+                ("stead-harness", &[]),
+            ])),
+            ["stead-holder may not depend on stead-harness (allowed: stead-vt)"]
+        );
+    }
+
+    #[test]
+    fn steady_may_depend_on_stead_client_alongside_its_existing_edges() {
+        assert!(
+            violations(&metadata(&[(
+                "stead-daemon",
+                &[
+                    "stead-client",
+                    "stead-engine",
+                    "stead-harness",
+                    "stead-holder",
+                    "stead-protocol",
+                ],
+            )]))
+            .is_empty()
+        );
+        assert_eq!(
+            violations(&metadata(&[("stead-daemon", &["stead-cli"])])),
+            [
+                "stead-daemon may not depend on stead-cli (allowed: stead-client, stead-engine, stead-harness, stead-holder, stead-protocol)"
+            ]
+        );
+    }
+
+    #[test]
+    fn any_crate_may_depend_on_stead_fake_harness_only_for_its_tests() {
+        let crates = [
+            "stead-protocol",
+            "stead-harness",
+            "stead-vt",
+            "stead-engine",
+            "stead-client",
+            "stead-cli",
+            "stead-holder",
+            "stead-daemon",
+            "stead-fake-harness",
+            "xtask",
+        ];
+        let with_fake_harness = |kind: Value| {
+            let packages: Vec<Value> = crates
+                .iter()
+                .map(|name| {
+                    json!({
+                        "name": name,
+                        "dependencies": [{
+                            "name": "stead-fake-harness",
+                            "path": "/repo/crates/stead-fake-harness",
+                            "kind": kind,
+                        }],
+                    })
+                })
+                .collect();
+            json!({ "packages": packages })
+        };
+        assert!(violations(&with_fake_harness(json!("dev"))).is_empty());
+        let expected = [
+            "stead-protocol may not depend on stead-fake-harness (allowed: no workspace crates)",
+            "stead-harness may not depend on stead-fake-harness (allowed: no workspace crates)",
+            "stead-vt may not depend on stead-fake-harness (allowed: no workspace crates)",
+            "stead-engine may not depend on stead-fake-harness (allowed: no workspace crates)",
+            "stead-client may not depend on stead-fake-harness (allowed: stead-protocol)",
+            "stead-cli may not depend on stead-fake-harness (allowed: stead-client, stead-protocol, stead-vt)",
+            "stead-holder may not depend on stead-fake-harness (allowed: stead-vt)",
+            "stead-daemon may not depend on stead-fake-harness (allowed: stead-client, stead-engine, stead-harness, stead-holder, stead-protocol)",
+            "stead-fake-harness may not depend on stead-fake-harness (allowed: no workspace crates)",
+            "xtask may not depend on stead-fake-harness (allowed: stead-protocol)",
+        ];
+        assert_eq!(violations(&with_fake_harness(Value::Null)), expected);
+        assert_eq!(violations(&with_fake_harness(json!("build"))), expected);
     }
 }
