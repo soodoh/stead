@@ -63,7 +63,7 @@ pub trait Recovery {
         Ok(())
     }
 
-    /// Starts accepting connections. It normally runs until Steady exits.
+    /// Accepts connections until Steady stops.
     fn accept(&mut self) -> io::Result<()>;
 }
 
