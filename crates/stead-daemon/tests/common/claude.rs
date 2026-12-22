@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use stead_client::Client;
+use stead_daemon::serve::RunningSteady;
 use stead_fake_harness::{Action, Scenario, TurnSpec, read_stdin_log};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
@@ -67,6 +68,12 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
             .collect()
     }
 
+    /// Whether it has been sent anything with `text` in it, which can be asked while it is
+    /// still noting that.
+    pub fn was_sent(&self, text: &str) -> bool {
+        fs::read_to_string(self.dir.join("stdin.jsonl")).is_ok_and(|log| log.contains(text))
+    }
+
     /// What it was sent, over all its processes: each prompt's text and each control request's
     /// subtype.
     pub fn received(&self) -> Vec<String> {
@@ -116,6 +123,14 @@ impl Follower {
             thread_id,
             subscription_id,
         }
+    }
+
+    /// Disconnects the client and stops the Steady behind it, and returns the Thread's id for
+    /// the next one.
+    pub fn stop_with(self, steady: RunningSteady) -> ThreadId {
+        drop(self.client);
+        drop(steady);
+        self.thread_id
     }
 
     pub fn send(&self, text: &str) -> ItemId {

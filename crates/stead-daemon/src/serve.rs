@@ -206,7 +206,7 @@ impl Drop for RunningSteady {
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it. Until the
-/// settings and the recovery of holders land, the phases for them do nothing.
+/// settings land, the phase for them does nothing.
 struct Steady {
     // Fields drop in order, so the Harnesses stop before the database closes, and that before
     // the lock is released.
@@ -267,7 +267,7 @@ impl Recovery for Steady {
         Ok(())
     }
 
-    fn resume(&mut self) -> io::Result<()> {
+    fn recover_holders(&mut self) -> io::Result<()> {
         let database = self.database.as_ref().expect("the database is open");
         let notifications = self.notifications.take().expect("the phase runs once");
         let context = harnesses::Context {
@@ -278,8 +278,14 @@ impl Recovery for Steady {
             launch_profile: Arc::clone(&self.options.launch_profile),
             upgrader: Arc::clone(&self.upgrader),
         };
-        self.harnesses = Some(Harnesses::start(context, &self.notifier, notifications)?);
+        self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
         Ok(())
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        let database = self.database.as_ref().expect("the database is open");
+        let harnesses = self.harnesses.as_ref().expect("the holders are recovered");
+        harnesses.resume(database).map_err(io::Error::other)
     }
 
     fn accept(&mut self) -> io::Result<()> {
