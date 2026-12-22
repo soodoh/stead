@@ -7,12 +7,12 @@
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::paths::Paths;
+use crate::paths::{self, Paths};
 
 /// How long `steady start` waits for the new Steady's socket to accept.
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,7 +40,7 @@ pub fn start(paths: &Paths, steady: &Path) -> io::Result<Started> {
     // Made here too, so a directory problem is reported to the caller rather than only
     // to a detached process with no terminal.
     paths.prepare()?;
-    spawn_detached(steady)?;
+    spawn_detached(steady, &paths::absolute_relative_variables()?)?;
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
         if accepts(&socket) {
@@ -66,11 +66,13 @@ fn accepts(path: &Path) -> bool {
 
 /// Runs `<steady> serve` detached: the child calls `setsid` and forks again, the
 /// intermediate exits at once, and the grandchild, reparented to init, execs. Its stdio is
-/// `/dev/null` and its working directory `/`.
-fn spawn_detached(steady: &Path) -> io::Result<()> {
+/// `/dev/null` and its working directory `/`, so `env` must carry absolute values for any
+/// path variable this process had set relative to its own working directory.
+fn spawn_detached(steady: &Path, env: &[(&str, PathBuf)]) -> io::Result<()> {
     let mut command = Command::new(steady);
     command
         .arg("serve")
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

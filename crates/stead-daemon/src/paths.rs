@@ -26,6 +26,31 @@ const LOCK_NAME: &str = "steady.lock";
 /// Steady's log file name, in the state directory.
 const LOG_NAME: &str = "steady.log";
 
+/// The environment variables that place Steady's directories.
+pub const VARIABLES: [&str; 7] = [
+    "STEAD_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "TMPDIR",
+    "HOME",
+];
+
+/// Each of [`VARIABLES`] that this process has set to a relative path, made absolute
+/// against the working directory, so a child that starts elsewhere resolves the same
+/// [`Paths`].
+pub fn absolute_relative_variables() -> io::Result<Vec<(&'static str, PathBuf)>> {
+    let cwd = std::env::current_dir()?;
+    Ok(VARIABLES
+        .into_iter()
+        .filter_map(|name| {
+            let value = PathBuf::from(std::env::var_os(name)?);
+            (!value.as_os_str().is_empty() && value.is_relative()).then(|| (name, cwd.join(value)))
+        })
+        .collect())
+}
+
 /// Every directory Steady uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -40,19 +65,26 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// The paths for this process's environment and user.
+    /// The paths for this process's environment, user and working directory.
     pub fn from_env() -> io::Result<Self> {
-        Self::resolve(|name| std::env::var_os(name), current_uid())
+        let cwd = std::env::current_dir()?;
+        Self::resolve(|name| std::env::var_os(name), current_uid(), &cwd)
     }
 
-    /// The paths for the environment `var` reads and the user `uid`. A variable that is set
-    /// but empty counts as unset. It fails only when neither an XDG variable nor `HOME`
-    /// says where a directory goes.
-    pub fn resolve(var: impl Fn(&str) -> Option<OsString>, uid: u32) -> io::Result<Self> {
+    /// The paths for the environment `var` reads, the user `uid` and the working directory
+    /// `cwd`. A variable that is set but empty counts as unset. A relative value is taken
+    /// relative to `cwd`, so every path is absolute and still means the same directory
+    /// after `steady start`'s detached Steady changes directory to `/`. It fails only when
+    /// neither an XDG variable nor `HOME` says where a directory goes.
+    pub fn resolve(
+        var: impl Fn(&str) -> Option<OsString>,
+        uid: u32,
+        cwd: &Path,
+    ) -> io::Result<Self> {
         let var = |name: &str| {
             var(name)
                 .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
+                .map(|value| cwd.join(value))
         };
         if let Some(root) = var("STEAD_HOME") {
             return Ok(Self {
@@ -182,7 +214,7 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
             .collect();
-        Paths::resolve(|name| vars.get(name).cloned(), uid)
+        Paths::resolve(|name| vars.get(name).cloned(), uid, Path::new("/work"))
     }
 
     fn paths(runtime: &str, data: &str, state: &str, config: &str) -> Paths {
@@ -282,6 +314,43 @@ mod tests {
                 "/home/me/.local/state/stead",
                 "/home/me/.config/stead"
             )
+        );
+    }
+
+    #[test]
+    fn relative_values_are_taken_from_the_working_directory() {
+        assert_eq!(
+            resolve(&[("STEAD_HOME", ".stead-dev")], 1000).unwrap(),
+            paths(
+                "/work/.stead-dev",
+                "/work/.stead-dev/data",
+                "/work/.stead-dev/state",
+                "/work/.stead-dev/config"
+            )
+        );
+        assert_eq!(
+            resolve(
+                &[
+                    ("HOME", "me"),
+                    ("TMPDIR", "tmp"),
+                    ("XDG_DATA_HOME", "d"),
+                    ("XDG_STATE_HOME", "s"),
+                ],
+                7
+            )
+            .unwrap(),
+            paths(
+                "/work/tmp/stead-7",
+                "/work/d/stead",
+                "/work/s/stead",
+                "/work/me/.config/stead"
+            )
+        );
+        assert_eq!(
+            resolve(&[("HOME", "/h"), ("XDG_RUNTIME_DIR", "run")], 7)
+                .unwrap()
+                .runtime,
+            PathBuf::from("/work/run/stead")
         );
     }
 

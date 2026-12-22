@@ -233,16 +233,36 @@ fn start_detaches_a_steady_and_is_idempotent() {
     UnixStream::connect(scratch.socket()).expect("steady start returns once it accepts");
     assert_eq!(pids.len(), 1);
 
-    // Detached: a session of its own, so no terminal or session leader of ours ends it.
+    // Detached: a session of its own, so no terminal or session leader of ours ends it,
+    // and, forked again after `setsid`, not that session's leader, so it can never
+    // acquire a controlling terminal.
     // SAFETY: getsid(2) has no memory effects.
     let (ours, theirs) = unsafe { (libc::getsid(0), libc::getsid(pids[0])) };
     assert_ne!(theirs, -1);
     assert_ne!(ours, theirs);
+    assert_ne!(
+        theirs, pids[0],
+        "the detached Steady is not a session leader"
+    );
 
     let second = scratch.run(&["start"]);
     assert!(second.status.success(), "{second:?}");
     assert!(String::from_utf8_lossy(&second.stderr).contains("already running"));
     assert_eq!(scratch.logged_pids(), pids, "no second Steady started");
+}
+
+#[test]
+fn start_with_a_relative_stead_home_serves_where_it_resolves_from_the_caller() {
+    let mut scratch = Scratch::new();
+    let output = scratch
+        .steady(&["start"])
+        .env("STEAD_HOME", "home")
+        .current_dir(&scratch.root)
+        .output()
+        .unwrap();
+    scratch.detached = scratch.logged_pids().first().copied();
+    assert!(output.status.success(), "{output:?}");
+    UnixStream::connect(scratch.socket()).expect("Steady serves under the caller's ./home");
 }
 
 #[test]
