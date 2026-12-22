@@ -1,0 +1,592 @@
+//! `stead-client` against a real Steady: the handshake, requests, dedupe and Thread logs
+//! over the Unix socket, backed by the database.
+
+mod common;
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+
+use common::{Home, Say, build, next_event, outcome, said, say, thread_id};
+use stead_client::{Client, ClientConfig, ClientEvent};
+use stead_daemon::database::MIGRATIONS;
+use stead_daemon::serve::{self, Options};
+use stead_protocol::codec::{Frame, length_prefixed};
+use stead_protocol::handshake::{Build, ClientKind, RejectReason, Upgrade};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
+use stead_protocol::stream::{Cursor, SubscriptionId};
+use stead_protocol::thread_log::{ItemKind, Items, ThreadId};
+use stead_protocol::{ControlFrame, UuidV7};
+
+/// The user messages in `items`.
+fn messages<'a>(items: &'a Items) -> Vec<&'a str> {
+    let text = |kind: &'a ItemKind| match kind {
+        ItemKind::UserMessage { text, .. } => text.as_str(),
+        other => panic!("not a user message: {other:?}"),
+    };
+    items
+        .as_slice()
+        .iter()
+        .map(|item| text(&item.kind))
+        .collect()
+}
+
+/// Like [`say`], under a `client_request_id` the test chose.
+fn say_as(client: &Client, client_request_id: UuidV7) -> u64 {
+    let request =
+        client.request_with_client_request_id(RequestBody::TestIncrement, Some(client_request_id));
+    said(outcome(client, request))
+}
+
+fn client_request_id() -> UuidV7 {
+    "017f22e2-79b0-7cc3-98c4-dc0c0c07398f".parse().unwrap()
+}
+
+/// How a Steady `newer` schema versions ahead of this one runs.
+fn newer_options(home: &Home, newer: usize) -> Options {
+    let later = [
+        "CREATE TABLE later_1 (x)",
+        "CREATE TABLE later_2 (x)",
+        "CREATE TABLE later_3 (x)",
+        "CREATE TABLE later_4 (x)",
+        "CREATE TABLE later_5 (x)",
+    ];
+    Options {
+        migrations: [MIGRATIONS, &later[..newer]].concat(),
+        ..home.options()
+    }
+}
+
+/// The message of the error Steady fails to start with.
+fn start_error(home: &Home, options: Options) -> String {
+    let lock = serve::acquire(&home.paths()).unwrap();
+    match serve::start_in_process(&home.paths(), lock, options) {
+        Ok(_) => panic!("Steady started"),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// The schema versions that backups are kept of.
+fn backed_up_versions(home: &Home) -> Vec<usize> {
+    let mut versions: Vec<usize> = fs::read_dir(home.paths().data)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let version = name.strip_prefix("steady.db.bak-")?;
+            Some(version.parse().expect("a backup is named for its version"))
+        })
+        .collect();
+    versions.sort_unstable();
+    versions
+}
+
+fn backup(home: &Home, version: usize) -> PathBuf {
+    home.paths().data.join(format!("steady.db.bak-{version}"))
+}
+
+/// Resumes the Thread's log from `cursor` and returns the snapshot Steady sends instead,
+/// because its epoch has changed.
+fn snapshot_instead_of_resuming(client: &Client, cursor: Cursor) -> Items {
+    client.subscribe_thread_log(thread_id(), Some(cursor));
+    assert!(matches!(next_event(client), ClientEvent::Subscribed { .. }));
+    let ClientEvent::ThreadLogSnapshot {
+        cursor: snapshot,
+        items,
+        ..
+    } = next_event(client)
+    else {
+        panic!("the subscription starts with a snapshot");
+    };
+    assert_ne!(snapshot.epoch, cursor.epoch);
+    items
+}
+
+/// The next snapshot `client` gets, skipping the events before it.
+fn next_snapshot(client: &Client) -> (Cursor, Items) {
+    loop {
+        if let ClientEvent::ThreadLogSnapshot { cursor, items, .. } = next_event(client) {
+            return (cursor, items);
+        }
+    }
+}
+
+/// Subscribes to the Thread's log from its start, and waits for the snapshot.
+fn subscribe(client: &Client) -> (SubscriptionId, Cursor) {
+    let subscription = client.subscribe_thread_log(thread_id(), None);
+    let (cursor, _) = next_snapshot(client);
+    (subscription, cursor)
+}
+
+#[test]
+fn a_client_completes_the_local_handshake_and_pings() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    let ping = client.request(RequestBody::Ping);
+    assert_eq!(outcome(&client, ping), Outcome::Result(ResponseBody::Pong));
+}
+
+#[test]
+fn a_client_of_another_build_is_refused() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let other = Build {
+        version: "0.2.0".to_owned(),
+        ..build()
+    };
+    let config = ClientConfig::local(other, ClientKind::Stead);
+    let client = Client::connect_unix(config, home.paths().socket());
+    assert_eq!(
+        next_event(&client),
+        ClientEvent::Rejected {
+            reason: RejectReason::BuildMismatch {
+                server_build: build(),
+                upgrade: Upgrade::Server,
+            },
+        }
+    );
+}
+
+#[test]
+fn a_connection_that_breaks_the_protocol_is_closed_with_a_reason() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let mut stream = UnixStream::connect(home.paths().socket()).unwrap();
+    // A frame of length 0 has no kind.
+    stream.write_all(&[0; 4]).unwrap();
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).unwrap();
+    let mut decoder = length_prefixed::Decoder::new();
+    decoder.push(&received);
+    assert!(matches!(
+        decoder.next_frame(),
+        Ok(Some(Frame::Control(ControlFrame::ServerHello(_))))
+    ));
+    assert!(matches!(
+        decoder.next_frame(),
+        Ok(Some(Frame::Control(ControlFrame::ProtocolError { .. })))
+    ));
+}
+
+#[test]
+fn the_environment_id_survives_a_restart() {
+    let home = Home::new();
+    let steady = home.start(home.options());
+    let (client, first) = home.connect();
+    drop(client);
+    drop(steady);
+    let _steady = home.start(home.options());
+    let (_client, second) = home.connect();
+    assert_eq!(first, second);
+}
+
+#[test]
+fn a_subscription_starts_with_a_snapshot_then_gets_live_entries() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let (writer, _) = home.connect();
+    say(&writer);
+    say(&writer);
+
+    let (viewer, _) = home.connect();
+    let subscription_id = viewer.subscribe_thread_log(thread_id(), None);
+    let (snapshot, items) = next_snapshot(&viewer);
+    assert_eq!(snapshot.seq, 2);
+    assert_eq!(messages(&items), ["message 1", "message 2"]);
+
+    say(&writer);
+    let live = Cursor { seq: 3, ..snapshot };
+    assert_eq!(
+        next_event(&viewer),
+        ClientEvent::ThreadLogEntry {
+            subscription_id,
+            cursor: live,
+        }
+    );
+    let (cursor, items) = viewer.thread_log(subscription_id).unwrap();
+    assert_eq!(cursor, Some(live));
+    assert_eq!(messages(&items), ["message 1", "message 2", "message 3"]);
+}
+
+#[test]
+fn a_subscription_resumes_after_steady_restarts_without_a_snapshot() {
+    let home = Home::new();
+    let steady = home.start(home.options());
+    let (viewer, _) = home.connect();
+    say(&viewer);
+    let (subscription_id, snapshot) = subscribe(&viewer);
+    drop(steady);
+    assert_eq!(next_event(&viewer), ClientEvent::Disconnected);
+
+    let _steady = home.start(home.options());
+    assert!(matches!(next_event(&viewer), ClientEvent::Connected { .. }));
+    assert_eq!(
+        next_event(&viewer),
+        ClientEvent::Subscribed { subscription_id }
+    );
+    let (writer, _) = home.connect();
+    say(&writer);
+    // The next event is the new entry, in the same epoch: the log wasn't sent again.
+    assert_eq!(
+        next_event(&viewer),
+        ClientEvent::ThreadLogEntry {
+            subscription_id,
+            cursor: Cursor { seq: 2, ..snapshot },
+        }
+    );
+}
+
+#[test]
+fn a_long_log_resumes_with_every_entry_after_the_cursor() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let (writer, _) = home.connect();
+    for _ in 0..600 {
+        say(&writer);
+    }
+    let (_, head) = subscribe(&writer);
+
+    let (viewer, _) = home.connect();
+    let from = Cursor { seq: 10, ..head };
+    viewer.subscribe_thread_log(thread_id(), Some(from));
+    assert!(matches!(
+        next_event(&viewer),
+        ClientEvent::Subscribed { .. }
+    ));
+    for seq in 11..=600 {
+        let ClientEvent::ThreadLogEntry { cursor, .. } = next_event(&viewer) else {
+            panic!("the subscription resumes with entries only");
+        };
+        assert_eq!(cursor, Cursor { seq, ..head });
+    }
+}
+
+#[test]
+fn an_entry_too_large_to_send_closes_the_connection_instead_of_leaving_a_gap() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(Say {
+            oversized: Some(2),
+            ..Say::default()
+        }),
+        ..home.options()
+    });
+    let (writer, _) = home.connect();
+    say(&writer);
+    let (viewer, _) = home.connect();
+    let (subscription_id, cursor) = subscribe(&viewer);
+    say(&writer);
+    say(&writer);
+    assert_eq!(next_event(&viewer), ClientEvent::Disconnected);
+    assert_eq!(viewer.thread_log(subscription_id).unwrap().0, Some(cursor));
+}
+
+#[test]
+fn subscribing_to_a_thread_steady_lacks_fails() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    client.subscribe_thread_log(ThreadId::new("01HF7YAT00NOSUCHTHREAD0000"), None);
+    let ClientEvent::SubscribeFailed { error, .. } = next_event(&client) else {
+        panic!("the subscription fails");
+    };
+    assert_eq!(error.code, ErrorCode::UnknownThread);
+}
+
+#[test]
+fn a_repeated_request_gets_the_stored_response_for_24_hours() {
+    let home = Home::new();
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    assert_eq!(say_as(&client, client_request_id()), 1);
+    assert_eq!(say(&client), 2);
+    drop(client);
+    drop(steady);
+
+    home.advance_clock(Duration::from_secs(24 * 60 * 60 - 1));
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    assert_eq!(say_as(&client, client_request_id()), 1);
+    client.subscribe_thread_log(thread_id(), None);
+    let (_, items) = next_snapshot(&client);
+    assert_eq!(messages(&items), ["message 1", "message 2"]);
+
+    home.advance_clock(Duration::from_secs(1));
+    assert_eq!(say_as(&client, client_request_id()), 3);
+    assert_eq!(say_as(&client, client_request_id()), 3);
+}
+
+#[test]
+fn a_request_racing_its_own_repeat_applies_once() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let clients: Vec<Client> = (0..8).map(|_| home.connect().0).collect();
+    let requests: Vec<_> = clients
+        .iter()
+        .map(|client| {
+            client.request_with_client_request_id(
+                RequestBody::TestIncrement,
+                Some(client_request_id()),
+            )
+        })
+        .collect();
+    for (client, request) in clients.iter().zip(requests) {
+        assert_eq!(said(outcome(client, request)), 1);
+    }
+    assert_eq!(say(&clients[0]), 2);
+}
+
+#[test]
+fn a_request_the_database_fails_leaves_nothing_behind_and_is_sent_again() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(Say {
+            failures: AtomicUsize::new(1),
+            ..Say::default()
+        }),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    let request = client.request(RequestBody::TestIncrement);
+    assert_eq!(next_event(&client), ClientEvent::Disconnected);
+    // The first try's message was rolled back, so this one is the first again.
+    assert_eq!(said(outcome(&client, request)), 1);
+}
+
+#[test]
+fn the_database_is_a_private_file_in_wal_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let data = home.paths().data;
+    for file in ["steady.db", "steady.db-wal"] {
+        let mode = fs::metadata(data.join(file)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{file}");
+    }
+}
+
+#[test]
+fn migrating_backs_the_database_up_first_and_keeps_its_content() {
+    let home = Home::new();
+    let version = MIGRATIONS.len();
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    drop(steady);
+    assert!(
+        backed_up_versions(&home).is_empty(),
+        "a new database has no backup"
+    );
+
+    let steady = home.start(newer_options(&home, 1));
+    assert_eq!(backed_up_versions(&home), [version]);
+    say(&client);
+    let (_, cursor) = subscribe(&client);
+    drop(client);
+    drop(steady);
+
+    // The backup is the database as the older Steady left it.
+    fs::copy(backup(&home, version), home.paths().database()).unwrap();
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    let items = snapshot_instead_of_resuming(&client, cursor);
+    assert_eq!(messages(&items), ["message 1"]);
+}
+
+#[test]
+fn the_last_three_backups_are_kept() {
+    let home = Home::new();
+    for newer in 0..=5 {
+        drop(home.start(newer_options(&home, newer)));
+    }
+    let first = MIGRATIONS.len();
+    assert_eq!(backed_up_versions(&home), [first + 2, first + 3, first + 4]);
+    // Starting without migrating backs nothing up.
+    drop(home.start(newer_options(&home, 5)));
+    assert_eq!(backed_up_versions(&home), [first + 2, first + 3, first + 4]);
+}
+
+#[test]
+fn a_migration_that_fails_changes_nothing() {
+    let home = Home::new();
+    drop(home.start(home.options()));
+    let mut options = newer_options(&home, 1);
+    options.migrations.push("CREATE TABLE threads (x)");
+    let error = start_error(&home, options);
+    assert!(error.contains("already exists"), "{error}");
+    // Even the migration before it was undone, so the older Steady still starts.
+    let _steady = home.start(home.options());
+    home.connect();
+}
+
+#[test]
+fn a_database_from_a_newer_steady_is_refused() {
+    let home = Home::new();
+    drop(home.start(newer_options(&home, 1)));
+    let error = start_error(&home, home.options());
+    assert!(error.contains("from a newer Steady"), "{error}");
+}
+
+#[test]
+fn a_replaced_database_has_a_new_epoch() {
+    let home = Home::new();
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    let (_, cursor) = subscribe(&client);
+    drop(client);
+    drop(steady);
+
+    fs::remove_file(home.paths().database()).unwrap();
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    snapshot_instead_of_resuming(&client, cursor);
+}
+
+#[test]
+fn a_database_restored_in_place_has_a_new_epoch() {
+    let home = Home::new();
+    let database = home.paths().database();
+    let copy = database.with_extension("copy");
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    drop(steady);
+    fs::copy(&database, &copy).unwrap();
+    let steady = home.start(home.options());
+    say(&client);
+    let (_, cursor) = subscribe(&client);
+    drop(client);
+    drop(steady);
+
+    fs::copy(&copy, &database).unwrap();
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    // As many entries as before, so only the epoch tells the logs apart.
+    say(&client);
+    let items = snapshot_instead_of_resuming(&client, cursor);
+    assert_eq!(items.len(), 2);
+}
+
+/// Copies the database while Steady runs, adds a message, stops Steady, and has `restore`
+/// put the copy, its first argument, back at its second.
+fn restore_a_copy_made_while_steady_ran(restore: impl Fn(&Path, &Path)) {
+    let home = Home::new();
+    let data = home.paths().data;
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    for file in ["steady.db", "steady.db-wal"] {
+        fs::copy(data.join(file), data.join(format!("copy-{file}"))).unwrap();
+    }
+    say(&client);
+    let (_, cursor) = subscribe(&client);
+    drop(client);
+    drop(steady);
+
+    for file in ["steady.db", "steady.db-wal"] {
+        restore(&data.join(format!("copy-{file}")), &data.join(file));
+    }
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    let items = snapshot_instead_of_resuming(&client, cursor);
+    assert_eq!(items.len(), 2);
+}
+
+#[test]
+fn a_copy_made_while_steady_ran_has_a_new_epoch_once_moved_back() {
+    restore_a_copy_made_while_steady_ran(|copy, file| fs::rename(copy, file).unwrap());
+}
+
+#[test]
+fn a_copy_made_while_steady_ran_has_a_new_epoch_once_written_back_in_place() {
+    restore_a_copy_made_while_steady_ran(|copy, file| {
+        fs::copy(copy, file).unwrap();
+    });
+}
+
+/// Copies the files in `from` to `to`, writing over any already there in place, as
+/// `cp -a from/. to/` does.
+fn copy_files(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// Saves copies of `directories` while Steady is stopped, adds a message, stops Steady, and
+/// has `restore` put each copy, its first argument, back at its second.
+fn restore_directories(home: &Home, directories: &[PathBuf], restore: impl Fn(&Path, &Path)) {
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    drop(steady);
+    for directory in directories {
+        copy_files(directory, &directory.with_extension("saved"));
+    }
+    let steady = home.start(home.options());
+    say(&client);
+    let (_, cursor) = subscribe(&client);
+    drop(client);
+    drop(steady);
+
+    for directory in directories {
+        restore(&directory.with_extension("saved"), directory);
+    }
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    let items = snapshot_instead_of_resuming(&client, cursor);
+    assert_eq!(items.len(), 2);
+}
+
+fn remove_and_copy(saved: &Path, directory: &Path) {
+    fs::remove_dir_all(directory).unwrap();
+    copy_files(saved, directory);
+}
+
+// Written over in place, every file keeps its inode and birth time.
+#[test]
+fn a_data_directory_written_back_in_place_has_a_new_epoch() {
+    let home = Home::new();
+    restore_directories(&home, &[home.paths().data], copy_files);
+}
+
+#[test]
+fn a_data_directory_removed_and_copied_back_has_a_new_epoch() {
+    let home = Home::new();
+    restore_directories(&home, &[home.paths().data], remove_and_copy);
+}
+
+// Everything Steady wrote goes back in time together, so only the files being new ones,
+// often with the same inodes, tells.
+#[test]
+fn data_and_state_directories_removed_and_copied_back_have_a_new_epoch() {
+    let home = Home::new();
+    let paths = home.paths();
+    restore_directories(&home, &[paths.data, paths.state], remove_and_copy);
+}
+
+#[test]
+fn an_unreadable_progress_note_costs_only_a_new_epoch() {
+    let home = Home::new();
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    let (_, cursor) = subscribe(&client);
+    drop(client);
+    drop(steady);
+
+    fs::write(home.paths().progress_note(), [0xff; 8]).unwrap();
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    let items = snapshot_instead_of_resuming(&client, cursor);
+    assert_eq!(messages(&items), ["message 1"]);
+}
