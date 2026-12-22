@@ -22,7 +22,7 @@ The later phases group related work. L1 starts right after the M5 switch-off. L2
 | **L2: More harnesses and forges** | native adapters, more migration sources, GitLab/Forgejo | a second forge brings the forge MCP tools ([ADR 0012](adr/0012-steadys-mcp-server-is-a-small-caller-bound-tool-set.md)) |
 | **L3: Automation extras** | workflow API, triggers, secrets, observability | when the owner's workflows need them |
 | **L4: Native apps** | Tauri desktop and mobile, native push, Watch, voice | native push needs its own ADR first |
-| **L5: Many machines and other users** | peer links, moving Threads, outside agents, publishing, Device roles | when Stead has other users, or the owner works across machines |
+| **L5: Many machines and other users** | peer links, moving Threads, outside agents, publishing, the docs website, Device roles | when Stead has other users, or the owner works across machines |
 
 ## v1 milestones
 
@@ -35,7 +35,7 @@ The T3 dispatcher ignores GitHub milestones, so each milestone has a `ready-for-
 | **M0 Scaffold** | the workspace, `mise run check`, the CI jobs, and the T3 worker's `verificationChecks` | both merged, and `mise run check` green on `main` |
 | **M1 Walking skeleton** | `stead` auto-starts a local `steady`. One Claude Thread runs through a holder and renders in the TUI | the `kill -9` and `execve` durability tests pass |
 | **M2 Local daily driver** | interactive use on the owner's Mac: pi and ACP, approvals, steer and queue, Worktrees, checkpoints and Rewind, Terminals, settings, native notifications, history migration, the project picker and All Projects, and the Usage page | a week of driving it locally |
-| **M3 Remote daily driver** | releases, SSH and Tailscale Routes, Device pairing and the busy query. Steady runs beside `t3code` on docker-host for interactive use | interactive use on docker-host |
+| **M3 Remote daily driver** | releases, SSH and Tailscale Routes, Device pairing and the busy query. Steady runs beside `t3code` on docker-host for interactive use. The README and install guides cover any setup | interactive use on docker-host, a clean Linux VM installed from the archive, and the published image under plain Compose |
 | **M4 Automation and phone** | the workflow engine, the MCP server, the Workflows, Pull requests and Issues pages, workflow asks in Needs you, the web UI and Web Push, and the global workflows-off switch | the iPhone and Watch checks, and workflows running with `t3code` stopped |
 | **M5 Switch-off** | Steady's workflows on and `t3code` stopped | 30 days with no rollback |
 
@@ -236,9 +236,9 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | `t3 service protect` (sudo-written systemd drop-ins on the user and system slices, `tailscaled` and `sshd`) | never | Stead stays out of system configuration | [Roadmap gaps][82] |
 | Self-update (`t3 update`, channels, staged rollback) | never | Upgrades always come from the package manager | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
 | Installing Steady on another Environment over SSH | never | The bridge prints that machine's install hint instead | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
-| SSH Routes (`ssh host steady bridge`) | v1 | The SSH login is the auth | [ADR 0011](adr/0011-our-own-wire-protocol-shared-rust-and-typescript-clients-and-device-key-pairing.md) |
+| SSH Routes (`ssh host steady bridge`, with an optional remote command per Route) | v1 | The SSH login is the auth. A custom command reaches a Steady in a container | [ADR 0011](adr/0011-our-own-wire-protocol-shared-rust-and-typescript-clients-and-device-key-pairing.md) |
 | A TCP/WebSocket listener (off by default), TLS at the proxy, `HTTPS_PROXY` | v1 | docker-host is reached through Traefik on the tailnet | [Protocol][33] |
-| `stead doctor` printing the exact `tailscale serve --bg` command when the listener is on with no TLS in front of it | v1 | It's a cheap hint for setting TLS up by hand | [Roadmap gaps][82] |
+| `stead doctor` saying how to put an HTTPS proxy in front of a listener with no TLS, with the exact `tailscale serve --bg` command when Tailscale is installed | v1 | It's a cheap hint for setting TLS up by hand, whatever the proxy | [Roadmap gaps][82] |
 | Steady setting up `tailscale serve` itself (T3's `--tailscale-serve`) | L5 | TLS is the fronting proxy's job, and docker-host uses Traefik | [Roadmap gaps][82], [ADR 0011](adr/0011-our-own-wire-protocol-shared-rust-and-typescript-clients-and-device-key-pairing.md) |
 | Pairing with Ed25519 Device keys and one-time codes; `stead devices` | v1 | It replaces T3's DPoP sessions | [ADR 0011](adr/0011-our-own-wire-protocol-shared-rust-and-typescript-clients-and-device-key-pairing.md) |
 | Scoped Device roles (T3's 18 auth scopes), for example read-only | L5 | v1 has one full-access role. Only someone else's or a shared device needs less. The protocol keeps a role field in the Device record, so adding roles later isn't a breaking change | [Protocol][33], [Roadmap gaps][82] |
@@ -246,7 +246,9 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Peer links, cross-Environment delegation, moving a Thread with its worktree to another machine, a cross-Environment logical Project | L5 | It was used once (2026-12-16). When built, a move is run by `stead` talking to both Steady instances | [Projects placement][29] |
 | Load balancing, a remote-only `stead` with no local Steady | never | A local Steady is always there | [Projects placement][29] |
 | T3 Connect: relay, guest links, mobile push through T3, public webhook URLs, cloud MCP clients | never (out of scope) | Remote access is SSH or Tailscale only | [Map: Stead][14] |
-| Release archives for `aarch64-apple-darwin` and Linux musl (x86_64, aarch64); mise, Homebrew tap, `ghcr.io/soodoh/steady` | v1 | They cover the owner's machines and docker-host | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
+| Release archives for `aarch64-apple-darwin` and Linux musl (x86_64, aarch64), installed by hand, with mise or from the Homebrew tap; the generic `ghcr.io/soodoh/steady` image | v1 | They cover laptops, VMs, bare metal and containers without assuming any one setup | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
+| README quickstart and guides in `docs/`: install, service, remote access, Docker, upgrades | v1 | Someone with a different setup from the owner's can install Stead without reading the specs | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
+| A documentation website on GitHub Pages, built from the same `docs/` guides, with recorded demos | L5 | It matters once Stead has other users. The guides in the repo cover v1 | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
 | Intel Mac and Windows builds | never, unless someone asks | The owner uses neither | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
 | Publishing the public library crates to crates.io | L5 | The crate names are taken on crates.io, and the crates matter only to other users | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
 | Developer ID signing and notarization | only if the ad-hoc signed Notifier check fails | v1 is ad-hoc signed | [ADR 0016](adr/0016-one-archive-per-target-from-our-own-release-job.md) |
