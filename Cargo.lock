@@ -460,6 +460,7 @@ dependencies = [
  "getrandom",
  "libc",
  "rusqlite",
+ "serde",
  "serde_json",
  "stead-client",
  "stead-protocol",

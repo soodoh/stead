@@ -371,6 +371,7 @@ mod tests {
         let paths = paths("/r", "/d", "/s", "/c");
         assert_eq!(paths.socket(), PathBuf::from("/r/steady.sock"));
         assert_eq!(paths.lock(), PathBuf::from("/r/steady.lock"));
+        assert_eq!(paths.database(), PathBuf::from("/d/steady.db"));
         assert_eq!(paths.log(), PathBuf::from("/s/steady.log"));
     }
 

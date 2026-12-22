@@ -19,9 +19,9 @@ use stead_protocol::server::{
 };
 use stead_protocol::thread_log::ThreadId;
 
+use crate::database::Database;
 use crate::random;
 use crate::session::{Requests, SteadyCore, StorageFailure};
-use crate::store::Store;
 
 /// Tells the time. Steady reads the system's clock, and tests their own.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
@@ -105,25 +105,25 @@ pub struct Sessions {
     build: Build,
     clock: Clock,
     requests: Arc<dyn Requests>,
-    store: Arc<Store>,
+    database: Arc<Database>,
     connections: OpenConnections,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Sessions {
-    /// Sessions over `store`, whose commits `connections` hears of.
+    /// Sessions over `database`, whose commits `connections` hears of.
     pub fn new(
         build: Build,
         clock: Clock,
         requests: Arc<dyn Requests>,
-        store: Arc<Store>,
+        database: Arc<Database>,
         connections: OpenConnections,
     ) -> Self {
         Self {
             build,
             clock,
             requests,
-            store,
+            database,
             connections,
             threads: Vec::new(),
         }
@@ -132,7 +132,7 @@ impl Sessions {
     /// Starts a session on a connection from this Steady's own user.
     pub fn start(&mut self, stream: UnixStream) -> io::Result<()> {
         let config = ServerConfig {
-            environment_id: self.store.environment_id(),
+            environment_id: self.database.environment_id(),
             build: self.build.clone(),
             capabilities: Capabilities::new(),
             listener: Listener::Local,
@@ -140,7 +140,7 @@ impl Sessions {
         };
         let nonce = random::nonce()?;
         let clock = Arc::clone(&self.clock);
-        let store = Arc::clone(&self.store);
+        let database = Arc::clone(&self.database);
         let requests = Arc::clone(&self.requests);
         let stream = Arc::new(stream);
         let (inputs, inbox) = mpsc::channel();
@@ -157,7 +157,7 @@ impl Sessions {
             .spawn(move || {
                 let failure = StorageFailure::default();
                 let core = SteadyCore {
-                    store,
+                    database,
                     requests,
                     failure: failure.clone(),
                 };
@@ -214,15 +214,20 @@ fn run_session(
     }
 }
 
+/// Sends `frame`. One that is over the protocol's limit is replaced with the reason, and
+/// fails, which ends the connection.
 fn send(mut stream: &UnixStream, frame: &Frame) -> io::Result<()> {
-    match length_prefixed::encode(frame) {
-        Ok(bytes) => stream.write_all(&bytes),
-        // The client would refuse it, and closing would only have it ask again.
-        Err(error) => {
-            tracing::error!(%error, "left out a frame that is too large to send");
-            Ok(())
-        }
+    let error = match length_prefixed::encode(frame) {
+        Ok(bytes) => return stream.write_all(&bytes),
+        Err(error) => error,
+    };
+    // Leaving the frame out would open a gap the client can't see, so the connection closes.
+    tracing::error!(%error, "a frame is too large to send");
+    let reason = Frame::Control(error.closing_frame());
+    if let Ok(bytes) = length_prefixed::encode(&reason) {
+        stream.write_all(&bytes)?;
     }
+    Err(io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Reads frames until the connection closes, and hands them to the session.

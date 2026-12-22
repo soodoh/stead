@@ -19,13 +19,13 @@ use tracing::level_filters::LevelFilter;
 
 use crate::build;
 use crate::connections::{Clock, OpenConnections, Sessions};
+use crate::database::{self, Database};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging;
 use crate::paths::{Paths, effective_uid};
 use crate::session::{Requests, SteadyRequests};
 use crate::startup::{self, Recovery};
-use crate::store::{self, Store};
 
 /// `steady serve`'s exit code when another Steady holds the single-instance lock.
 /// `stead`'s auto-start treats it as "already running" (EX_TEMPFAIL in sysexits).
@@ -81,7 +81,7 @@ impl Default for Options {
             build: build::current(),
             clock: Arc::new(system_time),
             requests: Arc::new(SteadyRequests),
-            migrations: store::MIGRATIONS.to_vec(),
+            migrations: database::MIGRATIONS.to_vec(),
         }
     }
 }
@@ -131,8 +131,9 @@ pub fn serve(paths: &Paths) -> Result<(), ServeError> {
 }
 
 /// Runs the same recovery start as [`serve`] on a thread of this process, and returns once
-/// Steady accepts connections. It leaves the log to the caller.
-pub fn start(
+/// Steady accepts connections. It leaves the log to the caller. Steady's own tests use it,
+/// to drive a real Steady through `stead-client`.
+pub fn start_in_process(
     paths: &Paths,
     lock: InstanceLock,
     options: Options,
@@ -161,7 +162,7 @@ pub fn start(
     Err(failed("start")(error))
 }
 
-/// A Steady that [`start`] started. Dropping it stops that Steady: it closes every
+/// A Steady that [`start_in_process`] started. Dropping it stops that Steady: it closes every
 /// connection, then the database, then releases the single-instance lock.
 pub struct RunningSteady {
     socket: PathBuf,
@@ -185,7 +186,7 @@ impl Drop for RunningSteady {
 /// settings, holders and Threads land, only opening the database and accepting do anything.
 struct Steady {
     // Fields drop in order, so the database closes before the lock is released.
-    store: Option<Arc<Store>>,
+    database: Option<Arc<Database>>,
     connections: OpenConnections,
     paths: Paths,
     options: Options,
@@ -198,7 +199,7 @@ struct Steady {
 impl Steady {
     fn new(paths: Paths, lock: InstanceLock, options: Options) -> Self {
         Self {
-            store: None,
+            database: None,
             connections: OpenConnections::default(),
             paths,
             options,
@@ -212,25 +213,25 @@ impl Steady {
 impl Recovery for Steady {
     fn open_database(&mut self) -> io::Result<()> {
         let connections = self.connections.clone();
-        let store = Store::open(
+        let database = Database::open(
             &self.paths.database(),
             &self.options.migrations,
             (self.options.clock)(),
             move |thread_ids| connections.logs_changed(thread_ids),
         )
         .map_err(io::Error::other)?;
-        self.store = Some(Arc::new(store));
+        self.database = Some(Arc::new(database));
         Ok(())
     }
 
     fn accept(&mut self) -> io::Result<()> {
-        let store = self.store.as_ref().expect("the database is open");
+        let database = self.database.as_ref().expect("the database is open");
         let mut handler = Handler {
             sessions: Sessions::new(
                 self.options.build.clone(),
                 Arc::clone(&self.options.clock),
                 Arc::clone(&self.options.requests),
-                Arc::clone(store),
+                Arc::clone(database),
                 self.connections.clone(),
             ),
             stopping: Arc::clone(&self.stopping),

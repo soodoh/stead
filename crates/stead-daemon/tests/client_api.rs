@@ -6,15 +6,15 @@ mod common;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use common::{Home, Say, build, next_event, outcome, said, say, thread_id};
 use stead_client::{Client, ClientConfig, ClientEvent};
+use stead_daemon::database::MIGRATIONS;
 use stead_daemon::serve::{self, Options};
-use stead_daemon::store::MIGRATIONS;
 use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Build, ClientKind, RejectReason, Upgrade};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
@@ -64,7 +64,7 @@ fn newer_options(home: &Home, newer: usize) -> Options {
 /// The message of the error Steady fails to start with.
 fn start_error(home: &Home, options: Options) -> String {
     let lock = serve::acquire(&home.paths()).unwrap();
-    match serve::start(&home.paths(), lock, options) {
+    match serve::start_in_process(&home.paths(), lock, options) {
         Ok(_) => panic!("Steady started"),
         Err(error) => error.to_string(),
     }
@@ -266,6 +266,26 @@ fn a_long_log_resumes_with_every_entry_after_the_cursor() {
 }
 
 #[test]
+fn an_entry_too_large_to_send_closes_the_connection_instead_of_leaving_a_gap() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(Say {
+            oversized: Some(2),
+            ..Say::default()
+        }),
+        ..home.options()
+    });
+    let (writer, _) = home.connect();
+    say(&writer);
+    let (viewer, _) = home.connect();
+    let (subscription_id, cursor) = subscribe(&viewer);
+    say(&writer);
+    say(&writer);
+    assert_eq!(next_event(&viewer), ClientEvent::Disconnected);
+    assert_eq!(viewer.thread_log(subscription_id).unwrap().0, Some(cursor));
+}
+
+#[test]
 fn subscribing_to_a_thread_steady_lacks_fails() {
     let home = Home::new();
     let _steady = home.start(home.options());
@@ -326,6 +346,7 @@ fn a_request_the_database_fails_leaves_nothing_behind_and_is_sent_again() {
     let _steady = home.start(Options {
         requests: Arc::new(Say {
             failures: AtomicUsize::new(1),
+            ..Say::default()
         }),
         ..home.options()
     });
@@ -452,8 +473,9 @@ fn a_database_restored_in_place_has_a_new_epoch() {
     assert_eq!(items.len(), 2);
 }
 
-#[test]
-fn a_database_copied_while_steady_ran_has_a_new_epoch_once_restored() {
+/// Copies the database while Steady runs, adds a message, stops Steady, and has `restore`
+/// put the copy, its first argument, back at its second.
+fn restore_a_copy_made_while_steady_ran(restore: impl Fn(&Path, &Path)) {
     let home = Home::new();
     let data = home.paths().data;
     let steady = home.start(home.options());
@@ -468,8 +490,49 @@ fn a_database_copied_while_steady_ran_has_a_new_epoch_once_restored() {
     drop(steady);
 
     for file in ["steady.db", "steady.db-wal"] {
-        fs::rename(data.join(format!("copy-{file}")), data.join(file)).unwrap();
+        restore(&data.join(format!("copy-{file}")), &data.join(file));
     }
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    let items = snapshot_instead_of_resuming(&client, cursor);
+    assert_eq!(items.len(), 2);
+}
+
+#[test]
+fn a_copy_made_while_steady_ran_has_a_new_epoch_once_moved_back() {
+    restore_a_copy_made_while_steady_ran(|copy, file| fs::rename(copy, file).unwrap());
+}
+
+#[test]
+fn a_copy_made_while_steady_ran_has_a_new_epoch_once_written_back_in_place() {
+    restore_a_copy_made_while_steady_ran(|copy, file| {
+        fs::copy(copy, file).unwrap();
+    });
+}
+
+#[test]
+fn a_whole_data_directory_put_back_has_a_new_epoch() {
+    let home = Home::new();
+    let data = home.paths().data;
+    let saved = data.with_extension("saved");
+    let steady = home.start(home.options());
+    let (client, _) = home.connect();
+    say(&client);
+    drop(steady);
+    fs::create_dir(&saved).unwrap();
+    for entry in fs::read_dir(&data).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), saved.join(entry.file_name())).unwrap();
+    }
+    let steady = home.start(home.options());
+    say(&client);
+    let (_, cursor) = subscribe(&client);
+    drop(client);
+    drop(steady);
+
+    fs::rename(&data, data.with_extension("old")).unwrap();
+    fs::rename(&saved, &data).unwrap();
     let _steady = home.start(home.options());
     let (client, _) = home.connect();
     say(&client);

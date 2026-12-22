@@ -1,9 +1,9 @@
 //! Steady's database: one SQLite file in WAL mode, with every change made by one writer.
 //!
-//! - [`Store::write`] runs a change as one transaction on the writer thread, which owns the
+//! - [`Database::write`] runs a change as one transaction on the writer thread, which owns the
 //!   only connection that writes. Changes therefore apply one at a time, in the order they
 //!   were asked for.
-//! - [`Store::read`] runs a query on one of a few read-only connections, which never wait
+//! - [`Database::read`] runs a query on one of a few read-only connections, which never wait
 //!   for the writer.
 //!
 //! `synchronous=NORMAL` means a crash of Steady loses nothing, and a power loss can roll
@@ -29,13 +29,14 @@ use stead_protocol::{Timestamp, Ulid};
 
 pub mod dedupe;
 mod identity;
+mod json;
 mod migrations;
 pub mod thread_log;
 
-use identity::Identity;
+use identity::{Identity, Progress};
 pub use migrations::MIGRATIONS;
 
-/// How many read-only connections the store keeps.
+/// How many read-only connections the database keeps.
 const READERS: usize = 4;
 /// How long a connection waits for a lock another process holds, such as a `sqlite3` shell.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,6 +117,7 @@ type OnCommit = Box<dyn Fn(&BTreeSet<ThreadId>) + Send>;
 /// The writer thread's state.
 struct Writer {
     connection: Connection,
+    progress: Progress,
     on_commit: OnCommit,
 }
 
@@ -137,30 +139,34 @@ impl Writer {
             changed_logs: BTreeSet::new(),
         };
         let result = work(&mut tx)?;
-        tx.transaction.commit()?;
-        if !tx.changed_logs.is_empty() {
-            (self.on_commit)(&tx.changed_logs);
+        if tx.changed_logs.is_empty() {
+            tx.transaction.commit()?;
+            return Ok(result);
         }
+        let commit = self.progress.next(&tx.transaction)?;
+        tx.transaction.commit()?;
+        self.progress.committed(commit);
+        (self.on_commit)(&tx.changed_logs);
         Ok(result)
     }
 }
 
 /// Steady's open database. Dropping it finishes the changes already asked for, then closes
 /// it.
-pub struct Store {
+pub struct Database {
     identity: Identity,
     readers: ReaderPool,
-    /// `None` only while the store is being dropped.
+    /// `None` only while the database is being dropped.
     jobs: Option<Sender<Job>>,
     writer: Option<JoinHandle<()>>,
 }
 
-impl Store {
+impl Database {
     /// Opens the database at `path`, creating it if it's missing, and brings its schema up
     /// to date with `migrations`, which is [`MIGRATIONS`] outside tests.
     ///
     /// `on_commit` hears which Threads' logs each commit changed, on the writer thread, once
-    /// the change is visible to every reader. It must not block or use the store.
+    /// the change is visible to every reader. It must not block or use the database.
     ///
     /// Only the holder of the single-instance lock may call this.
     pub fn open(
@@ -180,12 +186,16 @@ impl Store {
             return Err(OpenError::NoWal { mode });
         }
         connection.pragma_update(None, "synchronous", "NORMAL")?;
+        // On macOS a plain fsync leaves data in the drive's cache, and a power loss during a
+        // checkpoint could then corrupt the database. Elsewhere this changes nothing.
+        connection.pragma_update(None, "checkpoint_fullfsync", true)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         migrations::run(&mut connection, path, migrations)?;
-        let identity = Identity::settle(&mut connection, path, now)?;
+        let (identity, progress) = Identity::settle(&mut connection, path, now)?;
         let readers = ReaderPool::open(path)?;
         let writer = Writer {
             connection,
+            progress,
             on_commit: Box::new(on_commit),
         };
         let (jobs, inbox) = mpsc::channel();
@@ -224,9 +234,9 @@ impl Store {
         });
         self.jobs
             .as_ref()
-            .expect("the store is open")
+            .expect("the database is open")
             .send(job)
-            .expect("the writer runs as long as the store");
+            .expect("the writer runs as long as the database");
         result
             .recv()
             .expect("the writer answers every job")
@@ -246,7 +256,7 @@ impl Store {
     }
 }
 
-impl Drop for Store {
+impl Drop for Database {
     fn drop(&mut self) {
         // The last connection to close moves the WAL into the database and deletes it, which
         // a read-only one can't do.

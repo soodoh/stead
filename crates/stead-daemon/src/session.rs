@@ -1,5 +1,5 @@
 //! Steady core behind the protocol's server session: the storage traits over the
-//! [`Store`], and the requests Steady answers.
+//! [`Database`], and the requests Steady answers.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -16,7 +16,7 @@ use stead_protocol::server::{
 use stead_protocol::stream::Cursor;
 use stead_protocol::thread_log::{Entry, ThreadId};
 
-use crate::store::{Store, WriteTx, dedupe, thread_log};
+use crate::database::{Database, WriteTx, dedupe, thread_log};
 
 /// The mutating requests Steady answers.
 pub trait Requests: Send + Sync {
@@ -57,6 +57,14 @@ fn unknown_request() -> Outcome {
     })
 }
 
+/// What a request gets when the database failed. The connection drops before it is sent.
+fn unsent_outcome() -> Outcome {
+    Outcome::Error(RequestError {
+        code: ErrorCode::UnknownRequest,
+        message: "the database failed".to_owned(),
+    })
+}
+
 /// Whether the database has failed under a connection. The session's storage traits have no
 /// way to say so, and anything the session makes of the failure would mislead the client,
 /// so the connection drops instead of sending it. The client then reconnects and resumes.
@@ -82,7 +90,7 @@ impl StorageFailure {
 /// What one connection's server session reaches Steady through.
 pub struct SteadyCore {
     /// The database.
-    pub store: Arc<Store>,
+    pub database: Arc<Database>,
     /// The requests Steady answers.
     pub requests: Arc<dyn Requests>,
     /// Set once the database has failed.
@@ -115,25 +123,25 @@ impl RequestHandler for SteadyCore {
         };
         // The session looks the key up first, and may have failed to.
         if self.failure.happened() {
-            return unknown_request();
+            return unsent_outcome();
         }
         let requests = Arc::clone(&self.requests);
-        let outcome = self.store.write(move |tx| {
+        let outcome = self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| requests.apply(tx, principal, body, now))
         });
-        self.failure.check(outcome).unwrap_or_else(unknown_request)
+        self.failure.check(outcome).unwrap_or_else(unsent_outcome)
     }
 }
 
 impl SteadyCore {
     fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<Option<T>>) -> Option<T> {
-        self.failure.check(self.store.read(query)).flatten()
+        self.failure.check(self.database.read(query)).flatten()
     }
 
     /// The cursor of the entry `seq` of any Thread's log.
     fn cursor(&self, seq: u64) -> Cursor {
         Cursor {
-            epoch: self.store.epoch(),
+            epoch: self.database.epoch(),
             seq,
         }
     }
@@ -154,7 +162,7 @@ impl ThreadLogSource for SteadyCore {
         cursor: &Cursor,
         limit: usize,
     ) -> Option<Vec<Entry>> {
-        if cursor.epoch != self.store.epoch() {
+        if cursor.epoch != self.database.epoch() {
             return None;
         }
         self.read(|connection| {

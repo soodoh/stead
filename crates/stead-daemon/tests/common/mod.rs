@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection, RequestId};
+use stead_daemon::database::WriteTx;
+use stead_daemon::database::thread_log::{self, NewEntry};
 use stead_daemon::paths::Paths;
 use stead_daemon::serve::{self, Options, RunningSteady};
 use stead_daemon::session::Requests;
-use stead_daemon::store::WriteTx;
-use stead_daemon::store::thread_log::{self, NewEntry};
+use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::handshake::{Build, ClientKind};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::server::Principal;
@@ -80,7 +81,7 @@ impl Home {
 
     pub fn start(&self, options: Options) -> RunningSteady {
         let lock = serve::acquire(&self.paths()).unwrap();
-        serve::start(&self.paths(), lock, options).unwrap()
+        serve::start_in_process(&self.paths(), lock, options).unwrap()
     }
 
     /// A client that is connected to the Steady on this home, and the Environment id it met.
@@ -141,6 +142,8 @@ pub fn thread_id() -> ThreadId {
 pub struct Say {
     /// How many times to fail, as a broken database would, after adding the message.
     pub failures: AtomicUsize,
+    /// The seq of a message to make too long for one frame.
+    pub oversized: Option<u64>,
 }
 
 impl Requests for Say {
@@ -157,7 +160,12 @@ impl Requests for Say {
             thread_log::create(tx, &thread_id())?;
         }
         let seq = last_seq.unwrap_or(0) + 1;
-        let entry = thread_log::append(tx, &thread_id(), message(seq, now))?;
+        let text = if self.oversized == Some(seq) {
+            "x".repeat(MAX_FRAME_LEN)
+        } else {
+            format!("message {seq}")
+        };
+        let entry = thread_log::append(tx, &thread_id(), message(seq, text, now))?;
         if self
             .failures
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -173,13 +181,13 @@ impl Requests for Say {
     }
 }
 
-fn message(n: u64, now: Timestamp) -> NewEntry {
+fn message(seq: u64, text: String, now: Timestamp) -> NewEntry {
     NewEntry {
         timestamp: now,
         turn_id: None,
         body: EntryBody::Create {
             item: Item {
-                id: ItemId::new(format!("item-{n}")),
+                id: ItemId::new(format!("item-{seq}")),
                 turn_id: None,
                 scope: None,
                 session_index: 0,
@@ -188,7 +196,7 @@ fn message(n: u64, now: Timestamp) -> NewEntry {
                 rewound_by: None,
                 resolution: None,
                 kind: ItemKind::UserMessage {
-                    text: format!("message {n}"),
+                    text,
                     attachments: Vec::new(),
                 },
             },

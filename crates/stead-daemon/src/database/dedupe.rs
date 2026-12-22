@@ -1,12 +1,11 @@
 //! The dedupe table: the response to each mutating request, for [`DEDUPE_WINDOW`].
 
-use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{DEDUPE_WINDOW, Outcome};
 use stead_protocol::server::{DedupeKey, Principal, RecordedResponse};
 
-use super::WriteTx;
+use super::{WriteTx, json};
 
 /// The response recorded for `key`, however long ago.
 pub fn recorded(
@@ -25,9 +24,7 @@ pub fn recorded(
                 Ok(RecordedResponse {
                     recorded_at: Timestamp::from_unix_millis(millis)
                         .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, millis))?,
-                    outcome: serde_json::from_str(row.get_ref(1)?.as_str()?).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
-                    })?,
+                    outcome: json::get(row, 1)?,
                 })
             },
         )
@@ -51,8 +48,6 @@ pub fn once(
         return Ok(recorded.outcome);
     }
     let outcome = apply(tx)?;
-    let json = serde_json::to_string(&outcome)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     tx.prepare_cached(
         "INSERT INTO dedupe (principal, client_request_id, recorded_at, outcome)
          VALUES (?1, ?2, ?3, ?4)",
@@ -61,7 +56,7 @@ pub fn once(
         principal(key),
         key.client_request_id.to_string(),
         now.unix_millis(),
-        json
+        json::encode(&outcome)?
     ])?;
     Ok(outcome)
 }

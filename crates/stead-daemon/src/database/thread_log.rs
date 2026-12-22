@@ -1,12 +1,11 @@
 //! The Thread logs' tables: each Thread's entries, numbered from 1 with no gaps and never
 //! pruned.
 
-use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{Entry, EntryBody, Items, ThreadId, TurnId, fold};
 
-use super::WriteTx;
+use super::{WriteTx, json};
 
 /// An entry that has no seq yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,10 +39,12 @@ pub fn append(
         turn_id: entry.turn_id,
         body: entry.body,
     };
-    let json = serde_json::to_string(&entry)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     tx.prepare_cached("INSERT INTO thread_log (thread_id, seq, entry) VALUES (?1, ?2, ?3)")?
-        .execute(params![thread_id.as_str(), to_sql(seq), json])?;
+        .execute(params![
+            thread_id.as_str(),
+            to_sql(seq),
+            json::encode(&entry)?
+        ])?;
     tx.changed_logs.insert(thread_id.clone());
     Ok(entry)
 }
@@ -98,8 +99,7 @@ pub fn snapshot(
 }
 
 fn decode_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
-    serde_json::from_str(row.get_ref(0)?.as_str()?)
-        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)))
+    json::get(row, 0)
 }
 
 /// SQLite's integers are signed. No log reaches a seq past them.
