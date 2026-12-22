@@ -35,9 +35,9 @@ pub struct MappingState {
     /// The Subagent id given to each of the Harness's scope ids.
     scopes: BTreeMap<SubagentScope, SubagentId>,
     /// The assistant messages still streaming.
-    messages: BTreeMap<MessageId, ItemId>,
+    messages: BTreeMap<MessageId, OpenText>,
     /// The reasoning blocks still streaming.
-    reasoning: BTreeMap<ReasoningId, ItemId>,
+    reasoning: BTreeMap<ReasoningId, OpenText>,
     /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
     /// sends each.
     accepted: BTreeMap<CommandId, ItemId>,
@@ -50,6 +50,15 @@ pub struct MappingState {
     tool_calls: BTreeMap<ToolCallId, OpenToolCall>,
     /// How many events the adapter didn't recognize.
     unrecognized: u64,
+}
+
+/// An assistant message or reasoning block that hasn't finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OpenText {
+    item_id: ItemId,
+    /// Whether the item was created with an anchor. A Harness may only know a streamed
+    /// block's anchor once the block finishes.
+    anchored: bool,
 }
 
 /// A tool call that hasn't finished.
@@ -189,37 +198,35 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 content,
             } => self.user_message(command_id.as_ref(), content),
             EventKind::AssistantMessageStarted { message_id } => {
-                let item_id = self.create(ItemKind::AssistantMessage {
+                let open = self.open_text(ItemKind::AssistantMessage {
                     text: String::new(),
                 });
-                self.state.messages.insert(message_id.clone(), item_id);
+                self.state.messages.insert(message_id.clone(), open);
             }
             EventKind::AssistantTextDelta { message_id, delta } => {
-                let item_id = self.state.messages.get(message_id).cloned();
-                self.append_text(item_id, delta);
+                let open = self.state.messages.get(message_id).cloned();
+                self.append_text(open, delta);
             }
             EventKind::AssistantMessageFinished { message_id } => {
-                if let Some(item_id) = self.state.messages.remove(message_id) {
-                    self.complete(item_id, ItemStatus::Completed);
-                }
+                let open = self.state.messages.remove(message_id);
+                self.finish_text(open);
             }
             EventKind::ReasoningStarted { reasoning_id } => {
-                let item_id = self.create(ItemKind::Reasoning {
+                let open = self.open_text(ItemKind::Reasoning {
                     text: String::new(),
                 });
-                self.state.reasoning.insert(reasoning_id.clone(), item_id);
+                self.state.reasoning.insert(reasoning_id.clone(), open);
             }
             EventKind::ReasoningDelta {
                 reasoning_id,
                 delta,
             } => {
-                let item_id = self.state.reasoning.get(reasoning_id).cloned();
-                self.append_text(item_id, delta);
+                let open = self.state.reasoning.get(reasoning_id).cloned();
+                self.append_text(open, delta);
             }
             EventKind::ReasoningFinished { reasoning_id } => {
-                if let Some(item_id) = self.state.reasoning.remove(reasoning_id) {
-                    self.complete(item_id, ItemStatus::Completed);
-                }
+                let open = self.state.reasoning.remove(reasoning_id);
+                self.finish_text(open);
             }
             EventKind::ToolCallStarted {
                 call_id,
@@ -315,10 +322,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if let Some(item_id) = command_id.and_then(|id| self.state.accepted.remove(id)) {
             // Echoed between Turns, the message is about to get its own.
             self.state.turn_due |= self.state.turn_id.is_none();
-            if let Some(anchor) = &self.event.anchor {
-                let anchor = harness_anchor(anchor);
-                self.patch(item_id, Patch::SetAnchor { anchor });
-            }
+            self.anchor(item_id);
             return;
         }
         let mut texts = Vec::new();
@@ -368,11 +372,37 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.push(EntryBody::Patch { item_id, patch });
     }
 
+    /// Adds a new item whose text will stream in.
+    fn open_text(&mut self, kind: ItemKind) -> OpenText {
+        OpenText {
+            item_id: self.create(kind),
+            anchored: self.event.anchor.is_some(),
+        }
+    }
+
     /// Appends streamed text to an item, if it is still open.
-    fn append_text(&mut self, item_id: Option<ItemId>, delta: &str) {
-        if let Some(item_id) = item_id {
+    fn append_text(&mut self, open: Option<OpenText>, delta: &str) {
+        if let Some(open) = open {
             let text = delta.to_owned();
-            self.patch(item_id, Patch::AppendText { text });
+            self.patch(open.item_id, Patch::AppendText { text });
+        }
+    }
+
+    /// Completes an item whose text streamed in, if it is still open, and anchors it if it
+    /// has no anchor yet.
+    fn finish_text(&mut self, open: Option<OpenText>) {
+        let Some(open) = open else { return };
+        if !open.anchored {
+            self.anchor(open.item_id.clone());
+        }
+        self.complete(open.item_id, ItemStatus::Completed);
+    }
+
+    /// Copies the event's anchor, if it has one, onto an existing item.
+    fn anchor(&mut self, item_id: ItemId) {
+        if let Some(anchor) = &self.event.anchor {
+            let anchor = harness_anchor(anchor);
+            self.patch(item_id, Patch::SetAnchor { anchor });
         }
     }
 

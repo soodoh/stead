@@ -33,11 +33,7 @@
 	},
 	{
 		"input": {
-			"event": {
-				"type": "reasoning_started",
-				"reasoning_id": "msg_1:0",
-				"anchor": { "kind": "claude_uuid", "value": "uuid-reasoning" }
-			}
+			"event": { "type": "reasoning_started", "reasoning_id": "msg_1:0" }
 		},
 		"entries": [
 			{
@@ -47,7 +43,6 @@
 					"item": {
 						"id": "00000000000000000000000003",
 						"session_index": 0,
-						"anchor": "uuid-reasoning",
 						"origin": "live",
 						"type": "reasoning",
 						"text": ""
@@ -77,9 +72,21 @@
 	},
 	{
 		"input": {
-			"event": { "type": "reasoning_finished", "reasoning_id": "msg_1:0" }
+			"event": {
+				"type": "reasoning_finished",
+				"reasoning_id": "msg_1:0",
+				"anchor": { "kind": "claude_uuid", "value": "uuid-reasoning" }
+			}
 		},
 		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000003",
+					"patch": { "type": "set_anchor", "anchor": "uuid-reasoning" }
+				}
+			},
 			{
 				"turn_id": "00000000000000000000000001",
 				"body": {
@@ -92,11 +99,7 @@
 	},
 	{
 		"input": {
-			"event": {
-				"type": "assistant_message_started",
-				"message_id": "msg_1",
-				"anchor": { "kind": "claude_uuid", "value": "uuid-answer" }
-			}
+			"event": { "type": "assistant_message_started", "message_id": "msg_1" }
 		},
 		"entries": [
 			{
@@ -106,7 +109,6 @@
 					"item": {
 						"id": "00000000000000000000000004",
 						"session_index": 0,
-						"anchor": "uuid-answer",
 						"origin": "live",
 						"type": "assistant_message",
 						"text": ""
@@ -155,7 +157,11 @@
 	},
 	{
 		"input": {
-			"event": { "type": "assistant_message_finished", "message_id": "msg_1" }
+			"event": {
+				"type": "assistant_message_finished",
+				"message_id": "msg_1",
+				"anchor": { "kind": "claude_uuid", "value": "uuid-answer" }
+			}
 		},
 		"entries": [
 			{
@@ -163,6 +169,78 @@
 				"body": {
 					"type": "patch",
 					"item_id": "00000000000000000000000004",
+					"patch": { "type": "set_anchor", "anchor": "uuid-answer" }
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000004",
+					"patch": { "type": "set_status", "status": "completed" }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "assistant_message_started",
+				"message_id": "uuid-whole",
+				"anchor": { "kind": "claude_uuid", "value": "uuid-whole" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"session_index": 0,
+						"anchor": "uuid-whole",
+						"origin": "live",
+						"type": "assistant_message",
+						"text": ""
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "assistant_text_delta",
+				"message_id": "uuid-whole",
+				"delta": "Done.",
+				"anchor": { "kind": "claude_uuid", "value": "uuid-whole" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000005",
+					"patch": { "type": "append_text", "text": "Done." }
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "assistant_message_finished",
+				"message_id": "uuid-whole",
+				"anchor": { "kind": "claude_uuid", "value": "uuid-whole" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000005",
 					"patch": { "type": "set_status", "status": "completed" }
 				}
 			}
@@ -178,7 +256,7 @@
 				"body": {
 					"type": "create",
 					"item": {
-						"id": "00000000000000000000000005",
+						"id": "00000000000000000000000006",
 						"session_index": 0,
 						"origin": "live",
 						"type": "turn_finished",
