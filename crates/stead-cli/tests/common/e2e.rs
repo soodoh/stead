@@ -38,7 +38,7 @@ impl Binaries {
             }
             Err(format!(
                 "`{name}` is not built: there is no {}. End-to-end tests run the real binaries; \
-                 build them with `cargo build --workspace --bins`.",
+                 build them and run these tests with `mise run test -- -p stead-cli`.",
                 path.display()
             ))
         };

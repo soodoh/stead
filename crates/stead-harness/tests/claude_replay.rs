@@ -20,10 +20,10 @@ use serde::Deserialize;
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
 use stead_harness::capabilities::VersionCheck;
 use stead_harness::claude::ClaudeAdapter;
-use stead_harness::command::Command;
+use stead_harness::command::{Command, ContentBlock};
 use stead_harness::event::{Event, EventKind, NativeSessionId, ToolCallStatus, TurnOutcome};
 
-const SCENARIOS: [&str; 3] = ["interrupt", "resume", "streaming"];
+const SCENARIOS: [&str; 5] = ["interrupt", "resume", "slash_command", "steer", "streaming"];
 
 #[derive(Deserialize)]
 struct Launch {
@@ -292,6 +292,23 @@ fn outcomes(events: &[Event]) -> Vec<TurnOutcome> {
         .collect()
 }
 
+/// The commands whose echo is in each finished Turn.
+fn echoes_by_turn(events: &[Event]) -> Vec<Vec<&str>> {
+    let mut turns = Vec::new();
+    let mut open = Vec::new();
+    for event in events {
+        match &event.kind {
+            EventKind::UserMessage {
+                command_id: Some(id),
+                ..
+            } => open.push(id.as_str()),
+            EventKind::TurnFinished { .. } => turns.push(std::mem::take(&mut open)),
+            _ => {}
+        }
+    }
+    turns
+}
+
 /// What each scenario exists to show, stated apart from the pinned events so that a
 /// re-recording can't quietly drop it.
 #[test]
@@ -390,6 +407,38 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     .rposition(|e| matches!(e.kind, EventKind::SessionStarted { .. }))
                     .unwrap();
                 let reply = assistant_text(&events[second..]).to_lowercase();
+                assert!(reply.contains("heron"), "{name}: {reply:?}");
+            }
+            "slash_command" => {
+                // Claude ran the slash command itself, rather than sending its text to the model.
+                let ran_as_a_command = events.iter().any(|e| {
+                    matches!(&e.kind, EventKind::UserMessage { content, .. }
+                        if matches!(content.as_slice(), [ContentBlock::Text { text }]
+                            if text.starts_with("<command-name>/context</command-name>")))
+                });
+                assert!(ran_as_a_command, "{name}");
+                assert_eq!(echoes_by_turn(&events), [["cmd-1"], ["cmd-2"]], "{name}");
+                assert_eq!(
+                    outcomes(&events),
+                    [TurnOutcome::Completed, TurnOutcome::Completed],
+                    "{name}"
+                );
+            }
+            "steer" => {
+                // One Turn takes both the prompt and the message sent while it ran.
+                assert_eq!(echoes_by_turn(&events), [["cmd-1", "cmd-2"]], "{name}");
+                assert_eq!(outcomes(&events), [TurnOutcome::Completed], "{name}");
+                let tool_done = events
+                    .iter()
+                    .position(|e| matches!(e.kind, EventKind::ToolCallFinished { .. }))
+                    .unwrap();
+                let steered = events
+                    .iter()
+                    .rposition(|e| matches!(e.kind, EventKind::UserMessage { .. }))
+                    .unwrap();
+                assert!(tool_done < steered, "{name}");
+                // Only the second message asks for this word.
+                let reply = assistant_text(&events[steered..]).to_lowercase();
                 assert!(reply.contains("heron"), "{name}: {reply:?}");
             }
             other => panic!("unknown scenario {other}"),
