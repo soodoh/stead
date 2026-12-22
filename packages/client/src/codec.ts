@@ -1,11 +1,17 @@
-import { decodeEntry, decodeItem } from "./fold.ts";
-import type { ControlFrame, Item } from "./generated/protocol.ts";
+import {
+	decodeEntry,
+	decodeItem,
+	isNonNegativeSafeInt,
+	isRecord,
+	isU32,
+	MAX_U32,
+} from "./decode.ts";
+import type { ControlFrame, Cursor, Item } from "./generated/protocol.ts";
 
 /** The largest wire message either direction may carry: 16 MiB. */
 export const MAX_FRAME_LEN = 16 * 1024 * 1024;
 
 const STREAM_ID_LEN = 4;
-const MAX_U32 = 0xffff_ffff;
 
 /** One encoded WebSocket message: text for JSON control frames, binary for streams. */
 export type WireMessage = string | Uint8Array;
@@ -58,10 +64,6 @@ function checkTextLen(text: string): void {
 	checkByteLen(textEncoder.encode(text).byteLength);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function isTaggedObject(value: unknown): boolean {
 	return isRecord(value) && typeof value.type === "string";
 }
@@ -80,22 +82,11 @@ function isBuild(value: unknown): boolean {
 	);
 }
 
-function isU32(value: unknown): value is number {
-	return (
-		typeof value === "number" &&
-		Number.isInteger(value) &&
-		value >= 0 &&
-		value <= MAX_U32
-	);
-}
-
-function isCursor(value: unknown): boolean {
+function isCursor(value: unknown): value is Cursor {
 	return (
 		isRecord(value) &&
 		typeof value.epoch === "string" &&
-		typeof value.seq === "number" &&
-		Number.isSafeInteger(value.seq) &&
-		value.seq >= 0
+		isNonNegativeSafeInt(value.seq)
 	);
 }
 
@@ -128,84 +119,105 @@ function isRequestError(value: unknown): boolean {
 	);
 }
 
-const CONTROL_FRAME_VALIDATORS: Record<
+const CONTROL_FRAME_DECODERS: Record<
 	ControlFrame["type"],
-	(frame: Record<string, unknown>) => boolean
+	(frame: Record<string, unknown>) => ControlFrame | undefined
 > = {
 	server_hello: (frame) =>
 		typeof frame.protocol_major === "number" &&
 		isBuild(frame.build) &&
 		typeof frame.environment_id === "string" &&
 		isStringArray(frame.capabilities) &&
-		typeof frame.nonce === "string",
+		typeof frame.nonce === "string"
+			? (frame as ControlFrame)
+			: undefined,
 	hello: (frame) =>
 		typeof frame.protocol_major === "number" &&
 		isBuild(frame.build) &&
 		isStringArray(frame.capabilities) &&
 		typeof frame.client_kind === "string" &&
-		isTaggedObject(frame.auth),
-	welcome: () => true,
-	rejected: (frame) => isRejectReason(frame.reason),
+		isTaggedObject(frame.auth)
+			? (frame as ControlFrame)
+			: undefined,
+	welcome: (frame) => frame as ControlFrame,
+	rejected: (frame) =>
+		isRejectReason(frame.reason) ? (frame as ControlFrame) : undefined,
 	request: (frame) =>
 		typeof frame.id === "number" &&
 		(frame.client_request_id === undefined ||
 			frame.client_request_id === null ||
 			typeof frame.client_request_id === "string") &&
-		isTaggedObject(frame.body),
+		isTaggedObject(frame.body)
+			? (frame as ControlFrame)
+			: undefined,
 	response: (frame) => {
 		if (typeof frame.id !== "number") {
-			return false;
+			return undefined;
 		}
 		const hasResult = Object.hasOwn(frame, "result");
 		const hasError = Object.hasOwn(frame, "error");
 		if (hasResult === hasError) {
-			return false;
+			return undefined;
 		}
-		return hasResult
+		const valid = hasResult
 			? isTaggedObject(frame.result)
 			: isRequestError(frame.error);
+		return valid ? (frame as ControlFrame) : undefined;
 	},
 	thread_log_snapshot_chunk: (frame) => {
 		if (!isU32(frame.subscription_id) || !Array.isArray(frame.items)) {
-			return false;
+			return undefined;
 		}
-		const decodedItems: Item[] = [];
+		const items: Item[] = [];
 		for (const rawItem of frame.items) {
 			const decoded = decodeItem(rawItem);
 			if (decoded === undefined) {
-				return false;
+				return undefined;
 			}
-			decodedItems.push(decoded);
+			items.push(decoded);
 		}
-		frame.items = decodedItems;
-		return true;
+		return {
+			type: "thread_log_snapshot_chunk",
+			subscription_id: frame.subscription_id,
+			items,
+		};
 	},
 	thread_log_snapshot_end: (frame) =>
-		isU32(frame.subscription_id) && isCursor(frame.cursor),
+		isU32(frame.subscription_id) && isCursor(frame.cursor)
+			? {
+					type: "thread_log_snapshot_end",
+					subscription_id: frame.subscription_id,
+					cursor: { epoch: frame.cursor.epoch, seq: frame.cursor.seq },
+				}
+			: undefined,
 	thread_log_entry: (frame) => {
 		if (!isU32(frame.subscription_id) || !isCursor(frame.cursor)) {
-			return false;
+			return undefined;
 		}
-		const decoded = decodeEntry(frame.entry);
-		if (decoded === undefined) {
-			return false;
+		const entry = decodeEntry(frame.entry);
+		if (entry === undefined) {
+			return undefined;
 		}
-		frame.entry = decoded;
-		return true;
+		return {
+			type: "thread_log_entry",
+			subscription_id: frame.subscription_id,
+			cursor: { epoch: frame.cursor.epoch, seq: frame.cursor.seq },
+			entry,
+		};
 	},
-	protocol_error: (frame) => typeof frame.reason === "string",
+	protocol_error: (frame) =>
+		typeof frame.reason === "string" ? (frame as ControlFrame) : undefined,
 };
 
-function isControlFrame(value: unknown): value is ControlFrame {
+function decodeControlFrame(value: unknown): ControlFrame | undefined {
 	if (!isRecord(value) || typeof value.type !== "string") {
-		return false;
+		return undefined;
 	}
-	if (!Object.hasOwn(CONTROL_FRAME_VALIDATORS, value.type)) {
-		return false;
+	if (!Object.hasOwn(CONTROL_FRAME_DECODERS, value.type)) {
+		return undefined;
 	}
-	const validator =
-		CONTROL_FRAME_VALIDATORS[value.type as ControlFrame["type"]];
-	return validator(value);
+	const decoder = CONTROL_FRAME_DECODERS[value.type as ControlFrame["type"]];
+	return decoder(value);
 }
 
 /**
@@ -257,13 +269,14 @@ export function decodeFrame(message: WireMessage): Frame {
 				`invalid control frame: ${detail}`,
 			);
 		}
-		if (!isControlFrame(parsed)) {
+		const decoded = decodeControlFrame(parsed);
+		if (decoded === undefined) {
 			throw new CodecError(
 				"invalid_control_frame",
 				"invalid control frame: malformed or unknown control frame shape",
 			);
 		}
-		return { kind: "control", frame: parsed };
+		return { kind: "control", frame: decoded };
 	}
 
 	checkByteLen(message.byteLength);

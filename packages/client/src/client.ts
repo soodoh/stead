@@ -114,7 +114,7 @@ export class Client {
 	private readonly eventQueue = new EventQueue();
 	/** The client's one stream of state events, in the order they happened. */
 	readonly events: ClientEventStream = this.eventQueue;
-	/** In-memory synced cache of all subscribed Thread logs, readable via `Store`. */
+	/** In-memory synced cache of all subscribed Thread logs, readable via `ExternalStore`. */
 	readonly threadLogs = new ThreadLogCache();
 
 	private readonly session: ClientSession;

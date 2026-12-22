@@ -1,6 +1,6 @@
 export {
-	type Store,
-	type StoreListener,
+	type ExternalStore,
+	type ExternalStoreListener,
 	ThreadLogCache,
 	type ThreadLogCacheSnapshot,
 } from "./cache.ts";
@@ -18,14 +18,8 @@ export {
 	MAX_FRAME_LEN,
 	type WireMessage,
 } from "./codec.ts";
-export {
-	decodeEntry,
-	decodeItem,
-	decodePatch,
-	fold,
-	foldEntries,
-	itemsFromSnapshot,
-} from "./fold.ts";
+export { decodeEntry, decodeItem, decodePatch } from "./decode.ts";
+export { fold, foldEntries, itemsFromSnapshot } from "./fold.ts";
 export * from "./generated/protocol.ts";
 export {
 	type BackoffConfig,

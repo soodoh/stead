@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ThreadLogCache } from "../src/cache.ts";
+import { fold } from "../src/fold.ts";
 import type { Cursor, Entry, Item } from "../src/generated/protocol.ts";
 
 const THREAD_A = "01KCRT0000THREAD0000000001";
@@ -69,7 +70,13 @@ describe("ThreadLogCache (external store)", () => {
 
 		const initialSnap = getSnapshot();
 		const cursor1: Cursor = { epoch: EPOCH_1, seq: 1 };
-		cache.applySnapshot(1, THREAD_A, cursor1, [assistantItem("m1", "Hel")]);
+		const items1 = [assistantItem("m1", "Hel")];
+		cache.syncSubscription({
+			threadId: THREAD_A,
+			subscriptionId: 1,
+			cursor: cursor1,
+			items: items1,
+		});
 
 		const afterSnapshot = getSnapshot();
 		expect(afterSnapshot).not.toBe(initialSnap);
@@ -79,17 +86,28 @@ describe("ThreadLogCache (external store)", () => {
 			threadId: THREAD_A,
 			subscriptionId: 1,
 			cursor: cursor1,
-			items: [assistantItem("m1", "Hel")],
+			items: items1,
 		});
 
-		// Duplicate entry (same epoch, seq <= committed) is a no-op: no notification, same snapshot ref.
-		cache.applyEntry(1, THREAD_A, cursor1, appendEntry(1, "m1", "DUP"));
+		// Syncing identical state is a no-op: no notification, same snapshot ref.
+		cache.syncSubscription({
+			threadId: THREAD_A,
+			subscriptionId: 1,
+			cursor: cursor1,
+			items: items1,
+		});
 		expect(getSnapshot()).toBe(afterSnapshot);
 		expect(seen).toHaveLength(1);
 
-		// New entry folds in, updates snapshot, and leaves prior snapshot intact.
+		// Folded update produces a new snapshot and leaves prior snapshot intact.
 		const cursor2: Cursor = { epoch: EPOCH_1, seq: 2 };
-		cache.applyEntry(1, THREAD_A, cursor2, appendEntry(2, "m1", "lo"));
+		const items2 = fold(items1, appendEntry(2, "m1", "lo"));
+		cache.syncSubscription({
+			threadId: THREAD_A,
+			subscriptionId: 1,
+			cursor: cursor2,
+			items: items2,
+		});
 
 		const afterEntry = getSnapshot();
 		expect(afterEntry).not.toBe(afterSnapshot);
@@ -113,8 +131,8 @@ describe("ThreadLogCache (external store)", () => {
 
 	test("per-thread store notifies only when its thread changes and preserves reference stability across unrelated thread updates", () => {
 		const cache = new ThreadLogCache();
-		const storeA = cache.threadStore(THREAD_A);
-		const storeB = cache.threadStore(THREAD_B);
+		const storeA = cache.thread(THREAD_A);
+		const storeB = cache.thread(THREAD_B);
 		const { subscribe: subA, getSnapshot: getA } = storeA;
 		const { subscribe: subB, getSnapshot: getB } = storeB;
 
@@ -130,9 +148,12 @@ describe("ThreadLogCache (external store)", () => {
 		expect(getA()).toBeUndefined();
 		expect(getB()).toBeUndefined();
 
-		cache.applySnapshot(1, THREAD_A, { epoch: EPOCH_1, seq: 1 }, [
-			assistantItem("a1", "Hi"),
-		]);
+		cache.syncSubscription({
+			threadId: THREAD_A,
+			subscriptionId: 1,
+			cursor: { epoch: EPOCH_1, seq: 1 },
+			items: [assistantItem("a1", "Hi")],
+		});
 		expect(callsA).toBe(1);
 		expect(callsB).toBe(0);
 		const snapA1 = getA();
@@ -140,9 +161,12 @@ describe("ThreadLogCache (external store)", () => {
 		expect(getA()).toBe(snapA1);
 
 		// Updating Thread B must NOT notify Thread A or change Thread A's snapshot reference.
-		cache.applySnapshot(2, THREAD_B, { epoch: EPOCH_2, seq: 1 }, [
-			assistantItem("b1", "Hey"),
-		]);
+		cache.syncSubscription({
+			threadId: THREAD_B,
+			subscriptionId: 2,
+			cursor: { epoch: EPOCH_2, seq: 1 },
+			items: [assistantItem("b1", "Hey")],
+		});
 		expect(callsA).toBe(1);
 		expect(callsB).toBe(1);
 		expect(getA()).toBe(snapA1);
@@ -163,16 +187,42 @@ describe("ThreadLogCache (external store)", () => {
 		unsubB();
 	});
 
-	test("handles multiple subscriptions to the same thread and falls back cleanly when one ends", () => {
+	test("an unsynced second subscription does not clobber an already-synced thread, and removal falls back cleanly", () => {
 		const cache = new ThreadLogCache();
-		cache.applySnapshot(1, THREAD_A, { epoch: EPOCH_1, seq: 2 }, [
-			assistantItem("m1", "v1"),
-		]);
-		cache.applySnapshot(2, THREAD_A, { epoch: EPOCH_1, seq: 3 }, [
-			assistantItem("m1", "v2"),
-		]);
+		const threadStore = cache.thread(THREAD_A);
+		let threadNotifies = 0;
+		const unsub = threadStore.subscribe(() => {
+			threadNotifies++;
+		});
 
-		expect(cache.getThread(THREAD_A)?.subscriptionId).toBe(2);
+		cache.syncSubscription({
+			threadId: THREAD_A,
+			subscriptionId: 1,
+			cursor: { epoch: EPOCH_1, seq: 2 },
+			items: [assistantItem("m1", "v1")],
+		});
+		const syncedSnap = threadStore.getSnapshot();
+		expect(threadNotifies).toBe(1);
+
+		// Opening a second subscription without a cursor yet must NOT clobber or notify thread A.
+		cache.syncSubscription({
+			threadId: THREAD_A,
+			subscriptionId: 2,
+			cursor: undefined,
+			items: [],
+		});
+		expect(threadStore.getSnapshot()).toBe(syncedSnap);
+		expect(threadNotifies).toBe(1);
+
+		// Once subscription 2 receives its snapshot, thread A advances to it.
+		cache.syncSubscription({
+			threadId: THREAD_A,
+			subscriptionId: 2,
+			cursor: { epoch: EPOCH_1, seq: 3 },
+			items: [assistantItem("m1", "v2")],
+		});
+		expect(threadStore.getSnapshot()?.subscriptionId).toBe(2);
+		expect(threadNotifies).toBe(2);
 		expect(cache.getSubscription(1)?.items).toEqual([
 			assistantItem("m1", "v1"),
 		]);
@@ -192,6 +242,7 @@ describe("ThreadLogCache (external store)", () => {
 		// Removing the last subscription clears the thread from the cache.
 		cache.removeSubscription(1);
 		expect(cache.getThread(THREAD_A)).toBeUndefined();
+		unsub();
 	});
 
 	test("handles listener unsubscribe and re-subscribe safely during notification", () => {
@@ -210,7 +261,12 @@ describe("ThreadLogCache (external store)", () => {
 			secondCalled++;
 		});
 
-		cache.applySnapshot(1, THREAD_A, { epoch: EPOCH_1, seq: 1 }, []);
+		cache.syncSubscription({
+			threadId: THREAD_A,
+			subscriptionId: 1,
+			cursor: { epoch: EPOCH_1, seq: 1 },
+			items: [],
+		});
 		// Second listener was unsubscribed by the first; late listener was added during this notify.
 		expect(secondCalled).toBe(0);
 		expect(lateCalled).toBe(0);

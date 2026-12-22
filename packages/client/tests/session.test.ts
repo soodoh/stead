@@ -645,4 +645,49 @@ describe("ClientSession (sans-IO core)", () => {
 			{ kind: "event", event: { type: "unsubscribed", subscription_id: 2 } },
 		]);
 	});
+
+	test("handles large snapshot chunks without overflowing the call stack", () => {
+		const THREAD_ID = "01KCRT0000THREAD0000000001";
+		const EPOCH = "01KCRT0000EP0CH00000000001";
+		const session = new ClientSession({
+			build: BUILD,
+			clientKind: "stead",
+			auth: { type: "local" },
+		});
+		openSession(session);
+
+		const subId = session.subscribeThreadLog(THREAD_ID);
+		session.drainOutputs();
+		session.handleFrame(
+			control({ type: "response", id: 1, result: { type: "subscribed" } }),
+		);
+		session.drainOutputs();
+
+		// Over 65,536 items would overflow the JS call stack if spread into Array.prototype.push.
+		const COUNT = 70_000;
+		const items = Array.from({ length: COUNT }, (_, index) => ({
+			id: `item-${index}`,
+			session_index: 0,
+			origin: "live" as const,
+			type: "turn_started" as const,
+		}));
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_chunk",
+				subscription_id: subId,
+				items,
+			}),
+		);
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_end",
+				subscription_id: subId,
+				cursor: { epoch: EPOCH, seq: COUNT },
+			}),
+		);
+
+		const state = session.threadLog(subId);
+		expect(state?.items.length).toBe(COUNT);
+		expect(state?.cursor).toEqual({ epoch: EPOCH, seq: COUNT });
+	});
 });

@@ -627,7 +627,10 @@ export class ClientSession {
 		if (subscription.snapshot === undefined) {
 			subscription.snapshot = [];
 		}
-		subscription.snapshot.push(...chunk.items);
+		// Push in a loop rather than spreading so large chunks cannot overflow the JS call stack.
+		for (const item of chunk.items) {
+			subscription.snapshot.push(item);
+		}
 	}
 
 	private handleSnapshotEnd(end: ThreadLogSnapshotEnd): void {

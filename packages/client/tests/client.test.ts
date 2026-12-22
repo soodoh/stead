@@ -248,7 +248,7 @@ describe("Client", () => {
 			backoff: { initialMs: 50, maxMs: 50, jitter: 0 },
 		});
 
-		const store = client.threadLogs.threadStore(THREAD_ID);
+		const store = client.threadLogs.thread(THREAD_ID);
 		const { subscribe, getSnapshot } = store;
 		const snapshots: Array<ReturnType<typeof getSnapshot>> = [];
 		const unsubStore = subscribe(() => {
