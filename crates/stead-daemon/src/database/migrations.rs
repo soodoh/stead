@@ -21,7 +21,8 @@ const KEPT_BACKUPS: usize = 3;
 /// Every migration, oldest first. A database's schema version, its `user_version`, is how
 /// many of them it has had. So a migration that has shipped never changes, and a new one
 /// goes at the end.
-pub const MIGRATIONS: &[&str] = &["
+pub const MIGRATIONS: &[&str] = &[
+    "
     -- Facts about the database itself, by name.
     CREATE TABLE meta (
         key TEXT PRIMARY KEY,
@@ -52,7 +53,37 @@ pub const MIGRATIONS: &[&str] = &["
         PRIMARY KEY (principal, client_request_id)
     ) STRICT;
     CREATE INDEX dedupe_by_age ON dedupe (recorded_at);
-"];
+",
+    "
+    -- Nothing could create a Thread before this, so the table is empty. If it weren't, a
+    -- Thread's log entries would stop the DROP.
+    DROP TABLE threads;
+    CREATE TABLE threads (
+        -- Counts up in the order the Threads were created in, which their ids don't within a
+        -- millisecond or after the clock steps back.
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        cwd TEXT NOT NULL,
+        title TEXT,
+        -- The state's JSON on the wire.
+        state TEXT NOT NULL,
+        -- The slug of its Harness profile.
+        profile TEXT NOT NULL
+    ) STRICT;
+
+    -- The commands for each Thread's Harness, numbered in the order they were accepted in.
+    CREATE TABLE outbox (
+        position INTEGER PRIMARY KEY,
+        command_id TEXT NOT NULL UNIQUE,
+        thread_id TEXT NOT NULL REFERENCES threads (id),
+        -- The command's body, as JSON.
+        body TEXT NOT NULL,
+        -- For a message, the user_message item it became.
+        item_id TEXT
+    ) STRICT;
+    CREATE INDEX outbox_by_thread ON outbox (thread_id, position);
+",
+];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after
 /// backing it up. A database that has had none is new, and isn't backed up.

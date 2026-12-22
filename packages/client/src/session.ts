@@ -231,13 +231,18 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "ping":
 		case "subscribe":
 		case "unsubscribe":
+		case "thread_list":
 		case "unsupported":
 			return false;
+		case "thread_create":
+		case "thread_send":
+		case "thread_interrupt":
+			return true;
 		default: {
 			const exhaustive: never = body;
 			// `test_increment` exists only under stead-protocol's `test-support` feature
 			// (not in the generated production schema) so fixtures and tests can exercise
-			// mutating request deduplication before feature specs add real mutations.
+			// mutating request deduplication apart from any feature.
 			return (exhaustive as { type?: unknown }).type === "test_increment";
 		}
 	}

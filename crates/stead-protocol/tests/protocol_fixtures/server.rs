@@ -1,7 +1,7 @@
 //! Plays a script against the server session, with in-memory storage traits and hooks.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -31,6 +31,7 @@ struct Storage {
     count: u64,
     dedupe: HashMap<DedupeKey, RecordedResponse>,
     thread_logs: HashMap<ThreadId, ThreadLogSetup>,
+    outcomes: VecDeque<Outcome>,
 }
 
 impl ThreadLogSetup {
@@ -121,7 +122,10 @@ impl RequestHandler for InMemorySteady {
                     count: storage.count,
                 })
             }
-            other => panic!("the in-memory handler can't apply {other:?}"),
+            other => storage
+                .outcomes
+                .pop_front()
+                .unwrap_or_else(|| panic!("the setup has no outcome for {other:?}")),
         };
         if let Some(key) = dedupe_key {
             let recorded = RecordedResponse {
@@ -193,6 +197,7 @@ pub fn run(script: &Script) -> Result<(), String> {
             .iter()
             .map(|log| (log.thread_id.clone(), log.clone()))
             .collect(),
+        outcomes: script.setup.outcomes.iter().cloned().collect(),
         ..Storage::default()
     }));
     let connect = || {
@@ -274,6 +279,10 @@ pub fn run(script: &Script) -> Result<(), String> {
                 ));
             }
         }
+    }
+    let unused = storage.borrow().outcomes.len();
+    if unused > 0 {
+        return Err(format!("{unused} of the setup's outcomes were never used"));
     }
     match session.poll_output() {
         Some(output) => Err(format!(

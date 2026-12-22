@@ -17,10 +17,20 @@ use stead_protocol::stream::Cursor;
 use stead_protocol::thread_log::{Entry, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, thread_log};
+use crate::threads;
 
-/// The mutating requests Steady answers.
+/// The requests Steady answers.
 pub trait Requests: Send + Sync {
-    /// Applies `body` for `principal` at `now` inside `tx`, and returns its outcome, which
+    /// Why the mutating request `body` is refused whatever the database holds, if it is. It
+    /// runs before the transaction, so that anything slow in it holds up only its own
+    /// connection. Unless the request turns out to be a repeat, the refusal is recorded for
+    /// dedupe like any other outcome.
+    fn check(&self, _: &RequestBody) -> Option<RequestError> {
+        None
+    }
+
+    /// Applies `body`, which passed [`check`](Self::check), for `principal` at `now` inside
+    /// `tx`, and returns its outcome, which
     /// is recorded for dedupe in the same transaction.
     ///
     /// To refuse a request, return an [`Outcome::Error`] before changing anything: that
@@ -33,20 +43,47 @@ pub trait Requests: Send + Sync {
         body: RequestBody,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome>;
+
+    /// Answers `body`, which changes nothing, from one state of the database. An `Err` means
+    /// the database failed, as in [`apply`](Self::apply).
+    fn answer(&self, _: &Connection, _: Principal, _: RequestBody) -> rusqlite::Result<Outcome> {
+        Ok(unknown_request())
+    }
 }
 
-/// This build's requests. There are none until Threads land.
+/// This build's requests.
 pub struct SteadyRequests;
 
 impl Requests for SteadyRequests {
+    fn check(&self, body: &RequestBody) -> Option<RequestError> {
+        threads::check(body)
+    }
+
     fn apply(
         &self,
-        _: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
         _: Principal,
-        _: RequestBody,
-        _: Timestamp,
+        body: RequestBody,
+        now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
-        Ok(unknown_request())
+        match body {
+            RequestBody::ThreadCreate { cwd, title } => threads::create(tx, cwd, title, now),
+            RequestBody::ThreadSend { thread_id, text } => threads::send(tx, &thread_id, text, now),
+            RequestBody::ThreadInterrupt { thread_id } => threads::interrupt(tx, &thread_id, now),
+            _ => Ok(unknown_request()),
+        }
+    }
+
+    fn answer(
+        &self,
+        connection: &Connection,
+        _: Principal,
+        body: RequestBody,
+    ) -> rusqlite::Result<Outcome> {
+        match body {
+            RequestBody::ThreadList => threads::list(connection),
+            _ => Ok(unknown_request()),
+        }
     }
 }
 
@@ -117,17 +154,24 @@ impl RequestHandler for SteadyCore {
         dedupe_key: Option<DedupeKey>,
         now: Timestamp,
     ) -> Outcome {
-        // Only a mutating request has a key, and Steady answers no other kind yet.
+        // Only a mutating request has a key.
         let Some(key) = dedupe_key else {
-            return unknown_request();
+            let outcome = self
+                .database
+                .read(|connection| self.requests.answer(connection, principal, body));
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         };
         // The session looks the key up first, and may have failed to.
         if self.failure.happened() {
             return unsent_outcome();
         }
         let requests = Arc::clone(&self.requests);
+        let refusal = requests.check(&body);
         let outcome = self.database.write(move |tx| {
-            dedupe::once(tx, &key, now, |tx| requests.apply(tx, principal, body, now))
+            dedupe::once(tx, &key, now, |tx| match refusal {
+                Some(error) => Ok(Outcome::Error(error)),
+                None => requests.apply(tx, principal, body, now),
+            })
         });
         self.failure.check(outcome).unwrap_or_else(unsent_outcome)
     }

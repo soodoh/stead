@@ -18,13 +18,6 @@ pub struct NewEntry {
     pub body: EntryBody,
 }
 
-/// Adds a Thread with an empty log. It fails when there is already one with this id.
-pub fn create(tx: &mut WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<()> {
-    tx.prepare_cached("INSERT INTO threads (id) VALUES (?1)")?
-        .execute([thread_id.as_str()])?;
-    Ok(())
-}
-
 /// Adds `entry` at the end of a Thread's log, and returns it with the seq it got. Once `tx`
 /// commits, every subscriber to the log is sent it. It fails when there is no such Thread.
 pub fn append(

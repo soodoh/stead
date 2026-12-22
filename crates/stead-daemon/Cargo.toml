@@ -12,6 +12,7 @@ name = "steady"
 path = "src/main.rs"
 
 [dependencies]
+stead-harness = { path = "../stead-harness" }
 stead-holder = { path = "../stead-holder" }
 stead-protocol = { path = "../stead-protocol" }
 getrandom = { version = "0.4.4", features = ["std"] }
@@ -35,5 +36,5 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 
 [dev-dependencies]
 stead-client = { path = "../stead-client" }
-# `test_increment` is the only mutating request until a feature spec adds one.
+# `test_increment` lets tests of the database and the session do without a feature's requests.
 stead-protocol = { path = "../stead-protocol", features = ["test-support"] }

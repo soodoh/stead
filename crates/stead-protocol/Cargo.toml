@@ -20,8 +20,7 @@ ts-rs = { version = "12.0.1", default-features = false, features = [
 
 [features]
 # Adds the `test_increment` request, a mutating request that exists only so the
-# conformance fixtures can show dedupe before any feature spec adds a real one. Steady
-# never enables it.
+# conformance fixtures can show dedupe apart from any feature. Steady never enables it.
 test-support = []
 # Derives `ts_rs::TS` for the wire types, so `cargo xtask gen-ts` can generate the
 # TypeScript client's types from them. Only xtask asks for it; Steady and `stead` don't

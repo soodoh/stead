@@ -361,13 +361,6 @@ impl<S: BuildMismatchPolicy + DedupeStore + RequestHandler + ThreadLogSource> Se
                 ErrorCode::UnknownRequest,
                 "this build doesn't know the request type",
             ),
-            #[cfg_attr(
-                not(feature = "test-support"),
-                expect(
-                    unreachable_patterns,
-                    reason = "the session answers every request itself until a feature spec adds one"
-                )
-            )]
             body => self.dedupe_or_hand_over(principal, client_request_id, body, now),
         };
         self.respond(id, outcome);

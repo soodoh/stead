@@ -129,7 +129,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "subscription_id_in_use" | "unknown_subscription";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "subscription_id_in_use" | "unknown_subscription" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working";
 
 /**
  * The Harness's own id for an item: a Claude uuid, a pi entry id or an agy step index.
@@ -381,7 +381,29 @@ stream: Stream, } | { "type": "unsubscribe",
 /**
  * The subscription to end.
  */
-subscription_id: number, } | { "type": "unsupported" };
+subscription_id: number, } | { "type": "thread_create", 
+/**
+ * The directory the Thread's Harness runs in: an absolute path to a directory on
+ * the Environment.
+ */
+cwd: string, 
+/**
+ * The Thread's title, if it gets one now: not blank, and at most
+ * [`MAX_TITLE_LEN`] long.
+ */
+title?: string | null, } | { "type": "thread_list" } | { "type": "thread_send", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
+ */
+text: string, } | { "type": "thread_interrupt", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "unsupported" };
 
 /**
  * Why a request failed: a code for programs and a message for people.
@@ -425,7 +447,19 @@ id: number, } & ({ "result": ResponseBody } | { "error": RequestError });
  * Each feature spec adds its own variants, so matches outside this crate need a wildcard
  * arm.
  */
-export type ResponseBody = { "type": "pong" } | { "type": "subscribed" } | { "type": "unsubscribed" };
+export type ResponseBody = { "type": "pong" } | { "type": "subscribed" } | { "type": "unsubscribed" } | { "type": "thread_created", 
+/**
+ * The new Thread.
+ */
+thread: Thread, } | { "type": "thread_list", 
+/**
+ * Every Thread, in the order they were created in.
+ */
+threads: Array<Thread>, } | { "type": "thread_sent", 
+/**
+ * The `user_message` item the message became.
+ */
+item_id: ItemId, } | { "type": "thread_interrupt_requested" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
@@ -479,6 +513,31 @@ cursor?: Cursor | null, } | { "type": "unsupported" };
 export type SubagentId = string;
 
 /**
+ * A Thread's metadata.
+ */
+export type Thread = { 
+/**
+ * The Thread's id.
+ */
+id: ThreadId, 
+/**
+ * The directory its Harness runs in, an absolute path on the Environment.
+ */
+cwd: string, 
+/**
+ * Its title, if it has one.
+ */
+title?: string | null, 
+/**
+ * What it is doing.
+ */
+state: ThreadState, 
+/**
+ * The slug of the Harness profile it runs under.
+ */
+profile: string, };
+
+/**
  * A Steady-assigned Thread id (a ULID).
  */
 export type ThreadId = string;
@@ -525,6 +584,13 @@ subscription_id: number,
  * The cursor of the last entry the snapshot's items fold in.
  */
 cursor: Cursor, };
+
+/**
+ * What a Thread is doing.
+ *
+ * Later work adds states, so matches outside this crate need a wildcard arm.
+ */
+export type ThreadState = "idle" | "working";
 
 /**
  * An instant, to the millisecond, between years 0000 and 9999 UTC.

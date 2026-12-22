@@ -69,7 +69,7 @@ pub struct Options {
     pub build: Build,
     /// Its clock.
     pub clock: Clock,
-    /// The mutating requests it answers.
+    /// The requests it answers.
     pub requests: Arc<dyn Requests>,
     /// The migrations that make its database's schema.
     pub migrations: Vec<&'static str>,
@@ -183,7 +183,7 @@ impl Drop for RunningSteady {
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it. Until the
-/// settings, holders and Threads land, only opening the database and accepting do anything.
+/// settings and holders land, only opening the database and accepting do anything.
 struct Steady {
     // Fields drop in order, so the database closes before the lock is released.
     database: Option<Arc<Database>>,

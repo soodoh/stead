@@ -31,7 +31,9 @@ pub mod dedupe;
 mod identity;
 mod json;
 mod migrations;
+pub mod outbox;
 pub mod thread_log;
+pub mod threads;
 
 use identity::{Identity, Progress};
 pub use migrations::MIGRATIONS;
