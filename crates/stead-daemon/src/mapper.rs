@@ -4,6 +4,10 @@
 //! events is in [`MappingState`], which serializes, so the ingest transaction can commit it
 //! with the entries it produced, the adapter's state and the spool cursor. The entries have
 //! no seq or timestamp: the ingest transaction assigns both.
+//!
+//! The requests that send and interrupt change the state too, through
+//! [`MappingState::user_message_accepted`] and [`MappingState::user_interrupted`]. A copy held
+//! across transactions would overwrite what they saved.
 
 use std::collections::BTreeMap;
 
@@ -37,7 +41,9 @@ pub struct MappingState {
     /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
     /// sends each.
     accepted: BTreeMap<CommandId, ItemId>,
-    /// Whether the user has asked to interrupt the Turn.
+    /// Whether a message has been accepted since the last Turn started, so a Turn is due.
+    turn_due: bool,
+    /// Whether the user has asked to interrupt the Turn that is running or due.
     interrupt_requested: bool,
     /// The tool calls still running.
     tool_calls: BTreeMap<ToolCallId, OpenToolCall>,
@@ -104,17 +110,15 @@ impl MappingState {
     /// Records that Steady accepted a message, wrote its `user_message` item and will send
     /// it with this command, so that the Harness's echo anchors that item.
     pub fn user_message_accepted(&mut self, command_id: CommandId, item_id: ItemId) {
-        // An interrupt asked for while nothing ran doesn't carry over to the next Turn.
-        if self.turn_id.is_none() {
-            self.interrupt_requested = false;
-        }
+        self.turn_due = true;
         self.accepted.insert(command_id, item_id);
     }
 
     /// Records that the user asked to interrupt the Turn, so that the Harness reporting it
-    /// interrupted gives the reason `user`.
+    /// interrupted gives the reason `user`. With no Turn running or due, there is nothing to
+    /// interrupt and nothing is recorded.
     pub fn user_interrupted(&mut self) {
-        self.interrupt_requested = true;
+        self.interrupt_requested |= self.turn_id.is_some() || self.turn_due;
     }
 }
 
@@ -159,6 +163,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 });
             }
             EventKind::TurnStarted => {
+                self.state.turn_due = false;
                 self.state.turn_id = Some(TurnId::new(self.id()));
                 self.create(ItemKind::TurnStarted);
             }
@@ -179,14 +184,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.state.messages.insert(message_id.clone(), item_id);
             }
             EventKind::AssistantTextDelta { message_id, delta } => {
-                if let Some(item_id) = self.state.messages.get(message_id).cloned() {
-                    self.patch(
-                        item_id,
-                        Patch::AppendText {
-                            text: delta.clone(),
-                        },
-                    );
-                }
+                let item_id = self.state.messages.get(message_id).cloned();
+                self.append_text(item_id, delta);
             }
             EventKind::AssistantMessageFinished { message_id } => {
                 if let Some(item_id) = self.state.messages.remove(message_id) {
@@ -203,14 +202,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 reasoning_id,
                 delta,
             } => {
-                if let Some(item_id) = self.state.reasoning.get(reasoning_id).cloned() {
-                    self.patch(
-                        item_id,
-                        Patch::AppendText {
-                            text: delta.clone(),
-                        },
-                    );
-                }
+                let item_id = self.state.reasoning.get(reasoning_id).cloned();
+                self.append_text(item_id, delta);
             }
             EventKind::ReasoningFinished { reasoning_id } => {
                 if let Some(item_id) = self.state.reasoning.remove(reasoning_id) {
@@ -277,7 +270,10 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 tracing::warn!(?wire_type, "unrecognized Harness message");
                 tracing::debug!(%raw, "the unrecognized Harness message");
             }
-            kind => tracing::warn!(?kind, "a Harness event with no mapping"),
+            kind => {
+                tracing::warn!("a Harness event with no mapping");
+                tracing::debug!(?kind, "the Harness event with no mapping");
+            }
         }
     }
 
@@ -352,6 +348,14 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
 
     fn patch(&mut self, item_id: ItemId, patch: Patch) {
         self.push(EntryBody::Patch { item_id, patch });
+    }
+
+    /// Appends streamed text to an item, if it is still open.
+    fn append_text(&mut self, item_id: Option<ItemId>, delta: &str) {
+        if let Some(item_id) = item_id {
+            let text = delta.to_owned();
+            self.patch(item_id, Patch::AppendText { text });
+        }
     }
 
     fn complete(&mut self, item_id: ItemId, status: ItemStatus) {

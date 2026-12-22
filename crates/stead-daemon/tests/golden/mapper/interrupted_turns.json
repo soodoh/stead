@@ -317,5 +317,73 @@
 				}
 			}
 		]
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-3",
+				"item_id": "01KCRT0000ITEM000000000003"
+			}
+		}
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-4",
+				"item_id": "01KCRT0000ITEM000000000004"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000K",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000M",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000K",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000N",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "user"
+						}
+					}
+				}
+			}
+		]
 	}
 ]
