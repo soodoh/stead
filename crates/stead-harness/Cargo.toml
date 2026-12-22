@@ -9,8 +9,10 @@ repository.workspace = true
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# Saved adapter state has to read back exactly, floats included.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 tokio = { version = "1.55.0", default-features = false, features = ["io-util"] }
+uuid = { version = "1.29.3", default-features = false, features = ["std", "v5"] }
 
 [dev-dependencies]
 tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "rt"] }

@@ -202,8 +202,8 @@ pub enum EventKind {
     },
     /// The Harness's echo of a sent user message (carrying its native anchor when known).
     UserMessage {
-        /// The id of the [`Command`](crate::Command) that sent the message, if the adapter
-        /// knows it. Steady matches the echo to the message it accepted by this id.
+        /// The [`Command`](crate::command::Command) that sent the message, so that Steady can
+        /// match the echo to it, or `None` when the message came from somewhere else.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<CommandId>,
         /// Ordered text and attachment blocks echoed by the Harness.
