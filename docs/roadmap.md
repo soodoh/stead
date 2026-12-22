@@ -107,9 +107,10 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Harness sign-in (`provider.auth.*`) | v1 through the harness's own TUI (`/login`), in a sign-in Terminal or Takeover | The harness owns its login | [Harness roster][24], [stead core][128] |
 | **Harness profiles** (T3's provider instances) | v1 | The owner runs several Claude and agy instances | [Harness roster][24], [Settings][35] |
 | Tested version ranges that warn but never block, and a daily contract-test job | v1 | Upstream harnesses change weekly | [Harness roster][24], [Testing][64] |
-| Migrating Claude, agy and pi history in place | v1 | It keeps the owner's history across cutover | [Thread model][25] |
-| Migrating other harnesses' history (Codex and the rest) | L2 | The owner doesn't use them today | [Thread model][25] |
-| Importing T3's own data (threads, archive/pin state, runs) | never (out of scope) | Stead reads harness files, not `statev2.sqlite` | [Map: Stead][14] |
+| Migrating Claude, agy, pi, Codex, Gemini CLI, opencode and Copilot history in place, on the machine Steady runs on, one Thread per (harness, native session id) | v1 | It keeps the owner's history across cutover, with no session imported twice | [Thread model][25], [ADR 0017](adr/0017-migration-reads-t3-codes-store-as-a-metadata-overlay.md) |
+| T3's local `statev2.sqlite` as Migration's metadata overlay (titles, Projects, Worktrees, pin and archive, PR links, multi-session and Subagent threads, forks) | v1 | Harness files hold every session, but only T3 knows how they group and which Project they belong to | [ADR 0017](adr/0017-migration-reads-t3-codes-store-as-a-metadata-overlay.md) |
+| Migrating Cursor, FreeHand, Amp and the undocumented catalogue harnesses' history | L2 | Cursor's protobuf store is build-fragile, Amp keeps sessions on its server, and the rest have no documented format | [Thread model][25] |
+| Importing T3's message content, Runs or workflow-Run links | never | T3 is never a content source, and Stead has no Run for T3's Runs to refer to | [ADR 0017](adr/0017-migration-reads-t3-codes-store-as-a-metadata-overlay.md) |
 
 ## Projects, git, forges and files
 
@@ -165,7 +166,7 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | CSS themes and the agent theme tools | never | A TUI has no CSS | [Automation placement][30] |
 | Screen-reader support | L1 | The settings ticket put it under "Later" with no reason given | [Settings][35] |
 | Languages other than English | never in v1 | v1 is English only. Nothing is planned | [Settings][35] |
-| A welcome wizard on first launch, re-run with `stead welcome`: harness profiles found or missing on PATH, with sign-in through the harness's own TUI (`/login`) in a sign-in Terminal; migrating Claude, agy and pi history; choosing Projects or **Project roots** | v1 | The owner wants a guided first run. Remote Environments and phone pairing keep their own commands | [Roadmap gaps][82], [stead core][128] |
+| A welcome wizard on first launch, re-run with `stead welcome`: harness profiles found or missing on PATH, with sign-in through the harness's own TUI (`/login`) in a sign-in Terminal; migrating this machine's harness history with the local T3 store's overlay; choosing Projects or **Project roots** | v1 | The owner wants a guided first run. Remote Environments and phone pairing keep their own commands | [Roadmap gaps][82], [stead core][128] |
 
 ## Automation
 
