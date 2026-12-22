@@ -2,7 +2,7 @@
 //! launchd, a container and `steady start`.
 
 use std::fmt;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::thread;
 
@@ -12,12 +12,12 @@ use crate::build;
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging;
-use crate::paths::{Paths, current_uid};
+use crate::paths::{Paths, effective_uid};
 use crate::startup::{self, Recovery};
 
 /// `steady serve`'s exit code when another Steady holds the single-instance lock.
 /// `stead`'s auto-start treats it as "already running" (EX_TEMPFAIL in sysexits).
-pub const ALREADY_RUNNING_EXIT_CODE: i32 = 75;
+pub const ALREADY_RUNNING_EXIT_CODE: u8 = 75;
 
 /// Why `steady serve` stopped.
 #[derive(Debug)]
@@ -39,7 +39,7 @@ impl fmt::Display for ServeError {
 
 impl ServeError {
     /// The process exit code for this error.
-    pub fn exit_code(&self) -> i32 {
+    pub fn exit_code(&self) -> u8 {
         match self {
             ServeError::AlreadyRunning => ALREADY_RUNNING_EXIT_CODE,
             ServeError::Failed(..) => 1,
@@ -81,7 +81,7 @@ pub fn serve(paths: &Paths) -> Result<(), ServeError> {
     startup::run(&mut steady).map_err(failed("start"))
 }
 
-/// Steady's recovery start. Until the store, settings, holders and Threads land, only
+/// Steady's recovery start. Until the database, settings, holders and Threads land, only
 /// accepting does anything.
 struct Steady<'a> {
     paths: &'a Paths,
@@ -92,19 +92,19 @@ impl Recovery for Steady<'_> {
         let socket = self.paths.socket();
         let listener = listener::bind(&socket)?;
         tracing::info!(socket = %socket.display(), "listening");
-        listener::serve(&listener, current_uid(), &mut HoldOpen)
+        listener::serve(&listener, effective_uid(), &mut HoldOpen)
     }
 }
 
 /// Keeps each admitted connection open until its peer closes it, discarding what it sends.
-/// The server session replaces it once the store lands.
+/// The protocol session replaces it once the database lands.
 struct HoldOpen;
 
 impl ConnectionHandler for HoldOpen {
     fn handle(&mut self, mut stream: UnixStream) {
         tracing::debug!("connection admitted");
         thread::spawn(move || {
-            let _ = io::copy(&mut stream.by_ref(), &mut io::sink());
+            let _ = io::copy(&mut stream, &mut io::sink());
             tracing::debug!("connection closed");
         });
     }

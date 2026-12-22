@@ -109,7 +109,7 @@ impl Paths {
     /// its mode is reset to 0700. The config directory is only ever read, so it isn't made.
     pub fn prepare(&self) -> io::Result<()> {
         create_private_dir(&self.runtime)?;
-        check_private_dir(&self.runtime, current_uid())?;
+        check_private_dir(&self.runtime, effective_uid())?;
         create_private_dir(&self.data)?;
         create_private_dir(&self.state)?;
         Ok(())
@@ -158,15 +158,18 @@ fn with_path(error: io::Error, action: &str, path: &Path) -> io::Error {
     )
 }
 
-unsafe extern "C" {
-    /// POSIX `getuid`, which always succeeds. `uid_t` is a u32 on every target Stead
-    /// builds for.
-    safe fn getuid() -> u32;
+/// This process's real user id, which names the `stead-<uid>` runtime directory, as
+/// `stead-client` does.
+pub fn current_uid() -> u32 {
+    // SAFETY: getuid(2) always succeeds and touches no memory.
+    unsafe { libc::getuid() }
 }
 
-/// This process's real user id.
-pub fn current_uid() -> u32 {
-    getuid()
+/// This process's effective user id, which owns what Steady creates and is what the
+/// listener compares a peer's effective uid with.
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid(2) always succeeds and touches no memory.
+    unsafe { libc::geteuid() }
 }
 
 #[cfg(test)]
@@ -339,7 +342,7 @@ mod tests {
         let root = scratch("symlink");
         fs::create_dir(root.join("real")).unwrap();
         std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
-        let error = check_private_dir(&root.join("link"), current_uid()).unwrap_err();
+        let error = check_private_dir(&root.join("link"), effective_uid()).unwrap_err();
         assert!(error.to_string().contains("not a directory"), "{error}");
         fs::remove_dir_all(root).unwrap();
     }
@@ -347,7 +350,7 @@ mod tests {
     #[test]
     fn a_runtime_dir_owned_by_another_user_is_refused() {
         let root = scratch("owner");
-        let error = check_private_dir(&root, current_uid().wrapping_add(1)).unwrap_err();
+        let error = check_private_dir(&root, effective_uid().wrapping_add(1)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         fs::remove_dir_all(root).unwrap();
     }

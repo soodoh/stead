@@ -29,7 +29,7 @@ pub fn init(path: &Path, level: LevelFilter) -> io::Result<()> {
 /// `steady.log.1`, `steady.log.1` becomes `steady.log.2`, and so on, and the oldest beyond
 /// the kept count is deleted.
 ///
-/// Each write is one whole log line, so rotating before a write never splits a line.
+/// It rotates only between lines, so a line is never split across two files.
 #[derive(Debug)]
 pub struct RotatingFile {
     path: PathBuf,
@@ -37,6 +37,8 @@ pub struct RotatingFile {
     kept: usize,
     file: File,
     len: u64,
+    /// Whether the last byte written ended a line.
+    at_line_start: bool,
 }
 
 impl RotatingFile {
@@ -50,6 +52,7 @@ impl RotatingFile {
             kept,
             file,
             len,
+            at_line_start: true,
         })
     }
 
@@ -77,11 +80,14 @@ impl RotatingFile {
 
 impl Write for RotatingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.len > 0 && self.len + buf.len() as u64 > self.max_bytes {
+        if self.at_line_start && self.len > 0 && self.len + buf.len() as u64 > self.max_bytes {
             self.rotate()?;
         }
         let written = self.file.write(buf)?;
         self.len += written as u64;
+        if let Some(last) = buf[..written].last() {
+            self.at_line_start = *last == b'\n';
+        }
         Ok(written)
     }
 
@@ -149,6 +155,19 @@ mod tests {
         let mut log = RotatingFile::open(&path, 4, 1).unwrap();
         log.write_all(b"a long line\n").unwrap();
         assert_eq!(read(path), "a long line\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_written_in_pieces_stays_in_one_file() {
+        let dir = scratch("pieces");
+        let path = dir.join("steady.log");
+        let mut log = RotatingFile::open(&path, 6, 1).unwrap();
+        log.write_all(b"aaaa").unwrap();
+        log.write_all(b"bbbb\n").unwrap();
+        log.write_all(b"cc\n").unwrap();
+        assert_eq!(read(dir.join("steady.log.1")), "aaaabbbb\n");
+        assert_eq!(read(path), "cc\n");
         fs::remove_dir_all(dir).unwrap();
     }
 

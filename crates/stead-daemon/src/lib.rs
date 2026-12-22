@@ -2,7 +2,8 @@
 //! Projects, workflows and settings.
 //!
 //! - [`paths`]: where Steady keeps its files, by XDG or under `STEAD_HOME`;
-//! - [`serve`]: `steady serve`, the foreground daemon, with its single-instance lock;
+//! - [`serve`]: `steady serve`, the foreground daemon;
+//! - [`lock`]: the single-instance lock;
 //! - [`start`]: `steady start`, which detaches a `steady serve`;
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
 //! - [`startup`]: the ordered recovery start;

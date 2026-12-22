@@ -7,7 +7,7 @@ use std::io;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// Open the database and run its migrations.
-    Store,
+    Database,
     /// Load `steady.toml`.
     Settings,
     /// Reconnect to every holder in the registry and drain its spool.
@@ -21,7 +21,7 @@ pub enum Phase {
 impl Phase {
     /// Every phase, in order.
     pub const ALL: [Phase; 5] = [
-        Phase::Store,
+        Phase::Database,
         Phase::Settings,
         Phase::Holders,
         Phase::Resume,
@@ -31,7 +31,7 @@ impl Phase {
     /// The phase's name in the log.
     pub fn name(self) -> &'static str {
         match self {
-            Phase::Store => "store",
+            Phase::Database => "database",
             Phase::Settings => "settings",
             Phase::Holders => "holders",
             Phase::Resume => "resume",
@@ -44,7 +44,7 @@ impl Phase {
 /// nothing until the pieces that fill them land.
 pub trait Recovery {
     /// Opens the database and runs its migrations.
-    fn open_store(&mut self) -> io::Result<()> {
+    fn open_database(&mut self) -> io::Result<()> {
         Ok(())
     }
 
@@ -72,7 +72,7 @@ pub fn run(recovery: &mut impl Recovery) -> io::Result<()> {
     for phase in Phase::ALL {
         tracing::info!(phase = phase.name(), "recovery phase");
         let result = match phase {
-            Phase::Store => recovery.open_store(),
+            Phase::Database => recovery.open_database(),
             Phase::Settings => recovery.load_settings(),
             Phase::Holders => recovery.recover_holders(),
             Phase::Resume => recovery.resume(),
@@ -107,8 +107,8 @@ mod tests {
     }
 
     impl Recovery for Recorder {
-        fn open_store(&mut self) -> io::Result<()> {
-            self.step(Phase::Store)
+        fn open_database(&mut self) -> io::Result<()> {
+            self.step(Phase::Database)
         }
         fn load_settings(&mut self) -> io::Result<()> {
             self.step(Phase::Settings)
@@ -131,7 +131,7 @@ mod tests {
         assert_eq!(
             recorder.ran,
             [
-                Phase::Store,
+                Phase::Database,
                 Phase::Settings,
                 Phase::Holders,
                 Phase::Resume,
@@ -149,7 +149,7 @@ mod tests {
         assert!(run(&mut recorder).is_err());
         assert_eq!(
             recorder.ran,
-            [Phase::Store, Phase::Settings, Phase::Holders]
+            [Phase::Database, Phase::Settings, Phase::Holders]
         );
     }
 }

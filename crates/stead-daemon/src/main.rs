@@ -56,7 +56,7 @@ fn run_serve() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("steady: {error}");
-            exit_code(error.exit_code())
+            ExitCode::from(error.exit_code())
         }
     }
 }
@@ -84,8 +84,4 @@ fn run_start() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn exit_code(code: i32) -> ExitCode {
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

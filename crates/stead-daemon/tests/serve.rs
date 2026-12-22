@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+/// `steady serve`'s documented "already running" exit code, pinned here as a contract.
 const ALREADY_RUNNING: i32 = 75;
 
 /// A scratch directory with a `STEAD_HOME` and separate XDG directories, which a correctly
@@ -184,7 +185,10 @@ fn the_recovery_phases_are_logged_in_order_as_json() {
         .filter(|line| line["fields"]["message"] == "recovery phase")
         .map(|line| line["fields"]["phase"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(phases, ["store", "settings", "holders", "resume", "accept"]);
+    assert_eq!(
+        phases,
+        ["database", "settings", "holders", "resume", "accept"]
+    );
 }
 
 #[test]
@@ -266,6 +270,7 @@ fn concurrent_starts_all_succeed_with_one_steady() {
     assert_eq!(scratch.logged_pids().len(), 1);
 }
 
+// Tests always build in a git checkout, so the commit is known.
 #[test]
 fn build_prints_the_version_and_commit_as_json() {
     let scratch = Scratch::new();

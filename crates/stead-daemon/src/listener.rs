@@ -25,7 +25,8 @@ pub trait ConnectionHandler {
     fn handle(&mut self, stream: UnixStream);
 }
 
-/// Accepts connections forever, passes those from `own_uid` to `handler`, and closes the
+/// Accepts connections forever, passes those whose peer's effective uid is `own_uid` to
+/// `handler`, and closes the
 /// rest at once. It returns only if accepting fails for good.
 pub fn serve(
     listener: &UnixListener,
@@ -120,25 +121,25 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paths::current_uid;
+    use crate::paths::effective_uid;
     use std::io::Read;
 
     #[test]
     fn the_peer_is_this_user() {
         let (a, _b) = UnixStream::pair().unwrap();
-        assert_eq!(peer_uid(&a).unwrap(), current_uid());
+        assert_eq!(peer_uid(&a).unwrap(), effective_uid());
     }
 
     #[test]
     fn a_peer_of_this_user_is_admitted() {
         let (a, _b) = UnixStream::pair().unwrap();
-        assert!(admit(a, current_uid()).is_some());
+        assert!(admit(a, effective_uid()).is_some());
     }
 
     #[test]
     fn a_peer_of_another_user_is_closed_before_anything_is_sent() {
         let (a, mut b) = UnixStream::pair().unwrap();
-        assert!(admit(a, current_uid().wrapping_add(1)).is_none());
+        assert!(admit(a, effective_uid().wrapping_add(1)).is_none());
         let mut buf = [0; 1];
         assert_eq!(b.read(&mut buf).unwrap(), 0);
     }

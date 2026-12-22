@@ -18,15 +18,12 @@ fn main() {
     println!("cargo:rustc-env=STEAD_GIT_SHA={sha}");
 }
 
-/// Asks cargo to rerun this script when HEAD, the branch it points at, or the packed refs
-/// change.
+/// Asks cargo to rerun this script when HEAD, any branch or the packed refs change. It
+/// watches the whole `refs/heads` directory, because a branch that is only in
+/// `packed-refs` gets a loose ref file on its next commit.
 fn rerun_when_head_moves() {
-    let mut files = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
-    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        files.push(branch);
-    }
-    for file in files {
-        if let Some(path) = git(&["rev-parse", "--git-path", &file])
+    for file in ["HEAD", "packed-refs", "refs/heads"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file])
             && Path::new(&path).exists()
         {
             println!("cargo:rerun-if-changed={path}");
