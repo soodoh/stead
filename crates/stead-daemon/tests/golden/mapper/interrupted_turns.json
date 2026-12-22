@@ -1,0 +1,1024 @@
+[
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "user"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000004",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000004",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000006",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "failed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000007",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000008",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "completed"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000007",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000009",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "completed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-1",
+				"item_id": "01KCRT0000ITEM000000000001"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000A",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000B",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000A",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000C",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "failed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-2",
+				"item_id": "01KCRT0000ITEM000000000002"
+			}
+		}
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000D",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000E",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000D",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000F",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "user"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000G",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000H",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "failed",
+					"error": "overloaded"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000G",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000J",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "failed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-3",
+				"item_id": "01KCRT0000ITEM000000000003"
+			}
+		}
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-4",
+				"item_id": "01KCRT0000ITEM000000000004"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000K",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000M",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000K",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000N",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "user"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-1",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-2",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-3",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-4",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000P",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000Q",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-5",
+				"item_id": "01KCRT0000ITEM000000000005"
+			}
+		}
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "completed"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000P",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000R",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "completed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000S",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000T",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-5",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000S",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000V",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "user"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-6",
+				"item_id": "01KCRT0000ITEM000000000006"
+			}
+		}
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-7",
+				"item_id": "01KCRT0000ITEM000000000007"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000W",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000X",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-6",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "completed"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000W",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000Y",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "completed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000Z",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000010",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-7",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000Z",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000011",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "user"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-8",
+				"item_id": "01KCRT0000ITEM000000000008"
+			}
+		}
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-9",
+				"item_id": "01KCRT0000ITEM000000000009"
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000012",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000013",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-8",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "completed"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000012",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000014",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "completed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-9",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000015",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000016",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000015",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000017",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "user"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000018",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000019",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "cmd-10",
+				"item_id": "01KCRT0000ITEM000000000010"
+			}
+		}
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "completed"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000018",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000001A",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "completed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000001B",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000001C",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "cmd-10",
+				"content": [
+					{
+						"type": "text",
+						"text": "Carry on."
+					}
+				]
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "completed"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000001B",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000001D",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "completed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000001E",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000001F",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000001E",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000001G",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "failed"
+						}
+					}
+				}
+			}
+		]
+	}
+]
