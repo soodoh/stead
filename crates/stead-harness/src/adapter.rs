@@ -1,0 +1,382 @@
+//! The sans-IO Harness adapter state-machine contract and versioned state serialization.
+//!
+//! Each Harness adapter implements [`Adapter`]: raw output bytes from the holder spool,
+//! [`Command`]s from Steady, and [`ClockTick`]s go in; [`AdapterOutput`]s (Harness events,
+//! bytes to write to stdin, and process-exit requests) come out through
+//! [`Adapter::poll_output`].
+//!
+//! An adapter's complete internal state—including partial wire lines and outstanding
+//! request ids—serializes into a self-describing, versioned [`StateBlob`] so Steady can
+//! commit it atomically alongside the holder spool cursor and Thread log entries and resume
+//! without loss after a `kill -9`.
+
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::capabilities::{Capabilities, NativeSessionSynthesis, TestedVersionRange};
+use crate::command::{Command, CommandId};
+use crate::event::Event;
+use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
+
+/// Current outer envelope version of [`StateBlob`].
+pub const STATE_BLOB_ENVELOPE_VERSION: u32 = 1;
+
+/// Which output stream of a Harness process produced a chunk of bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStream {
+    /// Standard output (the primary structured wire stream for Claude, pi, and ACP).
+    Stdout,
+    /// Standard error (diagnostics or crash output kept separate from stdout).
+    Stderr,
+}
+
+/// A sans-IO clock reading passed into [`Adapter::tick`], represented as signed
+/// milliseconds since the Unix epoch so stored deadlines survive Steady restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClockTick(pub i64);
+
+impl ClockTick {
+    /// Creates a clock tick from milliseconds since the Unix epoch.
+    pub const fn from_unix_millis(unix_millis: i64) -> Self {
+        Self(unix_millis)
+    }
+
+    /// Returns milliseconds since the Unix epoch.
+    pub const fn unix_millis(self) -> i64 {
+        self.0
+    }
+
+    /// Reads the current system clock as a [`ClockTick`].
+    ///
+    /// Adapters themselves never call this; Steady and drivers pass ticks in so adapters
+    /// remain deterministic and sans-IO.
+    pub fn now() -> Self {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(duration) => Self(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)),
+            Err(before_epoch) => {
+                let millis = i64::try_from(before_epoch.duration().as_millis()).unwrap_or(i64::MAX);
+                Self(-millis)
+            }
+        }
+    }
+
+    /// Adds `duration` to this tick, returning `None` on overflow.
+    pub fn checked_add(self, duration: Duration) -> Option<Self> {
+        let delta = i64::try_from(duration.as_millis()).ok()?;
+        self.0.checked_add(delta).map(Self)
+    }
+
+    /// Returns the elapsed duration from `earlier` to `self`, or `None` if `self < earlier`.
+    pub fn duration_since(self, earlier: Self) -> Option<Duration> {
+        let diff = i128::from(self.0) - i128::from(earlier.0);
+        if diff < 0 {
+            return None;
+        }
+        u64::try_from(diff).ok().map(Duration::from_millis)
+    }
+}
+
+/// Raw bytes an [`Adapter`] asks to write to the Harness process's stdin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteBytes {
+    /// Steady's [`CommandId`] when these bytes fulfill a [`Command`], allowing the holder
+    /// to write them exactly once across restarts. `None` for protocol-internal traffic
+    /// initiated by the adapter (such as handshake frames).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<CommandId>,
+    /// Exact bytes to write to stdin.
+    pub bytes: Vec<u8>,
+}
+
+/// A request from an [`Adapter`] to end the running Harness process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitRequest {
+    /// Human-readable explanation of why the process should stop.
+    pub reason: String,
+    /// When `true`, terminate immediately (hard kill) instead of requesting a graceful exit.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// One output emitted by an [`Adapter`], drained in FIFO order via [`Adapter::poll_output`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AdapterOutput {
+    /// A normalized Harness event for Steady core.
+    Event {
+        /// The emitted event.
+        event: Event,
+    },
+    /// Raw bytes to write to the Harness process's stdin.
+    WriteBytes(WriteBytes),
+    /// Request that Steady (through the holder) terminate the Harness process.
+    RequestExit(ExitRequest),
+}
+
+impl AdapterOutput {
+    /// Wraps a Harness [`Event`] as an [`AdapterOutput`].
+    pub fn event(event: Event) -> Self {
+        Self::Event { event }
+    }
+
+    /// Creates a [`WriteBytes`] output associated with a Steady [`CommandId`].
+    pub fn write_for_command(command_id: CommandId, bytes: impl Into<Vec<u8>>) -> Self {
+        Self::WriteBytes(WriteBytes {
+            command_id: Some(command_id),
+            bytes: bytes.into(),
+        })
+    }
+
+    /// Creates a [`WriteBytes`] output for protocol-internal traffic with no [`CommandId`].
+    pub fn write_protocol(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::WriteBytes(WriteBytes {
+            command_id: None,
+            bytes: bytes.into(),
+        })
+    }
+
+    /// Creates a [`RequestExit`](Self::RequestExit) output.
+    pub fn request_exit(reason: impl Into<String>, force: bool) -> Self {
+        Self::RequestExit(ExitRequest {
+            reason: reason.into(),
+            force,
+        })
+    }
+}
+
+/// Error returned when saving or restoring a versioned [`StateBlob`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StateError {
+    /// The blob's outer envelope version is not supported by this build.
+    UnsupportedEnvelopeVersion {
+        /// The envelope version this build expects.
+        expected: u32,
+        /// The envelope version found in the blob.
+        found: u32,
+    },
+    /// The blob was produced by a different adapter than the one restoring it.
+    AdapterMismatch {
+        /// The adapter id attempting to restore.
+        expected: String,
+        /// The adapter id recorded in the blob.
+        found: String,
+    },
+    /// The blob's adapter state schema version is not supported by this adapter.
+    UnsupportedStateVersion {
+        /// The adapter id recorded in the blob.
+        adapter_id: String,
+        /// The state schema version expected by the adapter.
+        expected: u32,
+        /// The state schema version found in the blob.
+        found: u32,
+    },
+    /// The serialized byte representation is malformed.
+    InvalidFormat(String),
+    /// The adapter-specific payload could not be decoded.
+    InvalidPayload(String),
+    /// Serializing state into a blob or bytes failed.
+    EncodeFailed(String),
+}
+
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedEnvelopeVersion { expected, found } => write!(
+                f,
+                "unsupported state blob envelope version {found} (expected {expected})"
+            ),
+            Self::AdapterMismatch { expected, found } => {
+                write!(
+                    f,
+                    "state blob belongs to adapter {found:?}, expected {expected:?}"
+                )
+            }
+            Self::UnsupportedStateVersion {
+                adapter_id,
+                expected,
+                found,
+            } => write!(
+                f,
+                "unsupported state version {found} for adapter {adapter_id:?} (expected {expected})"
+            ),
+            Self::InvalidFormat(err) => write!(f, "malformed state blob bytes: {err}"),
+            Self::InvalidPayload(err) => write!(f, "invalid adapter state payload: {err}"),
+            Self::EncodeFailed(err) => write!(f, "failed to encode adapter state: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StateError {}
+
+/// A versioned, self-describing snapshot of an [`Adapter`]'s full internal state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateBlob {
+    /// Envelope format version (currently [`STATE_BLOB_ENVELOPE_VERSION`]).
+    pub envelope_version: u32,
+    /// Identifier of the adapter that produced this blob (matches [`Adapter::ID`]).
+    pub adapter_id: String,
+    /// Adapter-specific state schema version (matches [`Adapter::STATE_VERSION`]).
+    pub state_version: u32,
+    /// Serialized adapter state payload.
+    pub payload: Value,
+}
+
+impl StateBlob {
+    /// Encodes `state` into a versioned [`StateBlob`] tagged with `adapter_id` and
+    /// `state_version`.
+    pub fn encode<T: Serialize>(
+        adapter_id: &str,
+        state_version: u32,
+        state: &T,
+    ) -> Result<Self, StateError> {
+        let payload =
+            serde_json::to_value(state).map_err(|err| StateError::EncodeFailed(err.to_string()))?;
+        Ok(Self {
+            envelope_version: STATE_BLOB_ENVELOPE_VERSION,
+            adapter_id: adapter_id.to_owned(),
+            state_version,
+            payload,
+        })
+    }
+
+    /// Validates that this blob uses [`STATE_BLOB_ENVELOPE_VERSION`] and belongs to
+    /// `expected_adapter_id`, returning its adapter-specific `state_version`.
+    ///
+    /// Adapters supporting multiple state versions can call this before matching on the
+    /// returned version and calling [`decode_payload`](Self::decode_payload).
+    pub fn validate_adapter(&self, expected_adapter_id: &str) -> Result<u32, StateError> {
+        if self.envelope_version != STATE_BLOB_ENVELOPE_VERSION {
+            return Err(StateError::UnsupportedEnvelopeVersion {
+                expected: STATE_BLOB_ENVELOPE_VERSION,
+                found: self.envelope_version,
+            });
+        }
+        if self.adapter_id != expected_adapter_id {
+            return Err(StateError::AdapterMismatch {
+                expected: expected_adapter_id.to_owned(),
+                found: self.adapter_id.clone(),
+            });
+        }
+        Ok(self.state_version)
+    }
+
+    /// Decodes the raw `payload` as `T` without re-checking header fields.
+    pub fn decode_payload<T: DeserializeOwned>(&self) -> Result<T, StateError> {
+        serde_json::from_value(self.payload.clone())
+            .map_err(|err| StateError::InvalidPayload(err.to_string()))
+    }
+
+    /// Validates envelope version, adapter id, and exact state version, then decodes the
+    /// adapter-specific payload as `T`.
+    pub fn decode<T: DeserializeOwned>(
+        &self,
+        expected_adapter_id: &str,
+        expected_state_version: u32,
+    ) -> Result<T, StateError> {
+        let found_version = self.validate_adapter(expected_adapter_id)?;
+        if found_version != expected_state_version {
+            return Err(StateError::UnsupportedStateVersion {
+                adapter_id: self.adapter_id.clone(),
+                expected: expected_state_version,
+                found: found_version,
+            });
+        }
+        self.decode_payload()
+    }
+
+    /// Serializes this blob into UTF-8 JSON bytes suitable for durable storage.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, StateError> {
+        serde_json::to_vec(self).map_err(|err| StateError::EncodeFailed(err.to_string()))
+    }
+
+    /// Parses a [`StateBlob`] from durable bytes and verifies its envelope version.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, StateError> {
+        let blob: Self = serde_json::from_slice(bytes)
+            .map_err(|err| StateError::InvalidFormat(err.to_string()))?;
+        if blob.envelope_version != STATE_BLOB_ENVELOPE_VERSION {
+            return Err(StateError::UnsupportedEnvelopeVersion {
+                expected: STATE_BLOB_ENVELOPE_VERSION,
+                found: blob.envelope_version,
+            });
+        }
+        Ok(blob)
+    }
+}
+
+/// Sans-IO state-machine contract implemented by every Harness adapter.
+///
+/// An adapter performs no I/O and never spawns processes (ADR 0014). Callers feed output
+/// bytes from the Harness process, [`Command`]s from Steady, and [`ClockTick`]s, then drain
+/// [`AdapterOutput`]s in order via [`poll_output`](Self::poll_output).
+pub trait Adapter: Sized {
+    /// Stable identifier for this adapter (for example `"claude"`, `"pi"`, or `"acp"`).
+    const ID: &'static str;
+
+    /// Current state schema version emitted by [`save_state`](Self::save_state).
+    const STATE_VERSION: u32;
+
+    /// Capabilities statically implemented by this adapter.
+    fn static_capabilities(&self) -> Capabilities;
+
+    /// Range of upstream Harness versions this adapter has been tested against.
+    fn tested_versions(&self) -> TestedVersionRange;
+
+    /// Whether this adapter accepts native sessions synthesized by Stead.
+    ///
+    /// All v1 adapters report [`NativeSessionSynthesis::Unsupported`].
+    fn native_session_synthesis(&self) -> NativeSessionSynthesis {
+        NativeSessionSynthesis::Unsupported
+    }
+
+    /// Produces a plain-data [`LaunchSpec`] for a new or resumed headless Harness session.
+    fn headless_launch_spec(
+        &self,
+        request: &HeadlessLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError>;
+
+    /// Feeds raw bytes read from the Harness process's stdout or stderr.
+    fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]);
+
+    /// Feeds a [`Command`] from Steady into the adapter.
+    fn handle_command(&mut self, command: Command);
+
+    /// Advances the adapter's logical clock to `now`.
+    fn tick(&mut self, now: ClockTick);
+
+    /// Returns the next [`ClockTick`] at which this adapter wants [`tick`](Self::tick)
+    /// called, if any deadline or timer is armed.
+    fn next_tick(&self) -> Option<ClockTick> {
+        None
+    }
+
+    /// Notifies the adapter that `stream` reached EOF (the Harness closed the pipe or exited).
+    fn finish_output(&mut self, stream: OutputStream) {
+        let _ = stream;
+    }
+
+    /// Pops the next queued [`AdapterOutput`], or returns `None` when none remain.
+    fn poll_output(&mut self) -> Option<AdapterOutput>;
+
+    /// Drains every currently queued [`AdapterOutput`] in order.
+    fn drain_outputs(&mut self) -> Vec<AdapterOutput> {
+        let mut outputs = Vec::new();
+        while let Some(output) = self.poll_output() {
+            outputs.push(output);
+        }
+        outputs
+    }
+
+    /// Serializes this adapter's complete internal state into a versioned [`StateBlob`].
+    fn save_state(&self) -> Result<StateBlob, StateError>;
+
+    /// Restores an adapter instance from a versioned [`StateBlob`].
+    fn restore_state(blob: &StateBlob) -> Result<Self, StateError>;
+}
