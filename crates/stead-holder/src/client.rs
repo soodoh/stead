@@ -421,9 +421,41 @@ impl HolderReader {
 
     fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         if self.last_timeout != timeout {
-            self.stream.set_read_timeout(timeout)?;
-            self.last_timeout = timeout;
+            match self.stream.set_read_timeout(timeout) {
+                Ok(()) => self.last_timeout = timeout,
+                // macOS refuses socket options once the holder has closed the connection, even
+                // with messages still buffered. Reads can't block then, so no timeout is needed.
+                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_reads_drain_buffered_messages_then_eof_after_the_holder_closes() {
+        let (stream, mut holder) = UnixStream::pair().unwrap();
+        let message = HolderMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+        };
+        holder
+            .write_all(&protocol::encode(&message).unwrap())
+            .unwrap();
+        drop(holder);
+
+        let mut reader = HolderReader {
+            stream,
+            decoder: Decoder::new(),
+            buf: vec![0u8; READ_BUF_LEN],
+            last_timeout: None,
+        };
+        let timeout = Duration::from_secs(10);
+        assert_eq!(reader.next_message_timeout(timeout).unwrap(), Some(message));
+        assert_eq!(reader.next_message_timeout(timeout).unwrap(), None);
     }
 }

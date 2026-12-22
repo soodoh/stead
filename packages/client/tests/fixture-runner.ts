@@ -3,8 +3,11 @@ import {
 	Client,
 	type ClientConfig,
 	type ClientKind,
+	type Cursor,
 	PROTOCOL_MAJOR,
 	type RequestBody,
+	type SubscriptionId,
+	type ThreadId,
 	type UuidV7,
 } from "../src/index.ts";
 import { ManualClock } from "./manual-clock.ts";
@@ -41,8 +44,8 @@ export type FixtureAction =
 			body: unknown;
 			client_request_id?: UuidV7;
 	  }
-	| { type: "subscribe"; thread_id: string; cursor?: unknown }
-	| { type: "unsubscribe"; subscription_id: number };
+	| { type: "subscribe"; thread_id: ThreadId; cursor?: Cursor }
+	| { type: "unsubscribe"; subscription_id: SubscriptionId };
 
 export type FixtureStep =
 	| { step: "server"; frame: unknown }
@@ -268,9 +271,16 @@ export function playScriptAgainstClient(
 							// The client's clock only paces reconnects; dedupe expiry is server-side.
 							break;
 						}
-						case "subscribe":
+						case "subscribe": {
+							client.subscribeThreadLog(
+								step.action.thread_id,
+								step.action.cursor ?? null,
+							);
+							break;
+						}
 						case "unsubscribe": {
-							return `line ${line}: action '${step.action.type}' is not implemented in client core (#335)`;
+							client.unsubscribe(step.action.subscription_id);
+							break;
 						}
 					}
 					break;
