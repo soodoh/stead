@@ -32,6 +32,8 @@
 
 # rust
 /target
+*.snap.new
+*.pending-snap
 
 # web UI build
 /packages/web/dist

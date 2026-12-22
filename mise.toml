@@ -42,6 +42,8 @@ run = [
 [tasks."check:test"]
 description = "Tests and the web UI build (CI's Test job)"
 depends = ["install"]
+# A missing or changed insta snapshot fails, and leaves no .snap.new file behind.
+env = { INSTA_UPDATE = "no" }
 run = [
   "cargo nextest run --workspace --locked",
   "cargo test --doc --workspace --locked",

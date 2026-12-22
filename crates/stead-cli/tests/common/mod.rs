@@ -1,31 +1,43 @@
-//! Shared test harness: an in-process Steady on a real Unix socket speaking
-//! `stead-protocol`'s `ServerSession`, plus scratch-directory helpers.
+//! Shared test support for `stead-cli`, one module per seam:
+//!
+//! - [`fake_steady`]: a scripted fake Steady, in this process, that a test seeds, extends
+//!   while clients watch, and asks what they requested;
+//! - [`app_driver`]: drives a TUI app without a terminal and snapshots its screen at every
+//!   supported size;
+//! - [`e2e`]: runs the real `stead` and `steady` on an isolated `STEAD_HOME`, with
+//!   `stead-fake-harness` on `PATH` as `claude`.
 
-#![allow(dead_code)]
+// Every test file compiles its own copy of this module, and none uses all of it.
+#![allow(dead_code, unused_imports, unused_macros)]
+
+pub mod app_driver;
+pub mod e2e;
+pub mod fake_steady;
+pub mod probe_app;
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use stead_protocol::codec::length_prefixed;
-use stead_protocol::handshake::{Build, Capabilities};
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError};
-use stead_protocol::server::{
-    BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, Listener, Output, Principal, RecordedResponse, RequestHandler, ServerConfig,
-    ServerSession, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
-};
-use stead_protocol::stream::Cursor;
-use stead_protocol::thread_log::{Entry, ThreadId};
-use stead_protocol::{Nonce, Timestamp, Ulid};
+pub use fake_steady::{ENVIRONMENT_ID, FakeSteady};
 
-pub const ENVIRONMENT_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+/// How long a test waits for something that should happen at once, before it fails.
+pub const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Looks every few milliseconds until `find` returns something, or `None` after
+/// [`PATIENCE`].
+pub fn wait_for<T>(mut find: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let found = find();
+        if found.is_some() || Instant::now() >= deadline {
+            return found;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 pub fn scratch_dir(name: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -63,197 +75,6 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-#[derive(Clone, Default)]
-struct FakeSteadyCore;
-
-impl BuildMismatchPolicy for FakeSteadyCore {
-    fn local_build_mismatch(&mut self, _: &Build) -> BuildMismatchDecision {
-        BuildMismatchDecision::Refuse
-    }
-}
-
-impl DedupeStore for FakeSteadyCore {
-    fn recorded_response(&mut self, _: &DedupeKey) -> Option<RecordedResponse> {
-        None
-    }
-}
-
-impl RequestHandler for FakeSteadyCore {
-    fn handle_request(
-        &mut self,
-        _: Principal,
-        body: RequestBody,
-        _: Option<DedupeKey>,
-        _: Timestamp,
-    ) -> Outcome {
-        Outcome::Error(RequestError {
-            code: ErrorCode::UnknownRequest,
-            message: format!("unexpected request in test: {body:?}"),
-        })
-    }
-}
-
-impl ThreadLogSource for FakeSteadyCore {
-    fn thread_log_head(&mut self, _: &ThreadId) -> Option<ThreadLogHead> {
-        None
-    }
-
-    fn thread_log_entries_after(
-        &mut self,
-        _: &ThreadId,
-        _: &Cursor,
-        _: usize,
-    ) -> Option<Vec<Entry>> {
-        None
-    }
-
-    fn thread_log_snapshot(&mut self, _: &ThreadId) -> Option<ThreadLogSnapshot> {
-        None
-    }
-}
-
-fn now() -> Timestamp {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    Timestamp::from_unix_millis(i64::try_from(millis).unwrap()).unwrap()
-}
-
-/// An in-process Unix-socket Steady speaking `stead-protocol`'s `ServerSession`.
-pub struct MockSteady {
-    socket_path: PathBuf,
-    stop: Arc<AtomicBool>,
-    streams: Arc<Mutex<Vec<UnixStream>>>,
-    accept_thread: Option<JoinHandle<()>>,
-}
-
-impl MockSteady {
-    pub fn start(socket_path: PathBuf, steady_build: Build) -> Self {
-        if let Some(parent) = socket_path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        let _ = fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        listener.set_nonblocking(true).unwrap();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let streams: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
-        let env_id: Ulid = ENVIRONMENT_ID.parse().unwrap();
-
-        let stop_loop = Arc::clone(&stop);
-        let streams_loop = Arc::clone(&streams);
-        let accept_thread = thread::spawn(move || {
-            let mut conns = Vec::new();
-            while !stop_loop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
-                        if let Ok(cloned) = stream.try_clone() {
-                            streams_loop.lock().unwrap().push(cloned);
-                        }
-                        let build = steady_build.clone();
-                        let stop_conn = Arc::clone(&stop_loop);
-                        conns.push(thread::spawn(move || {
-                            serve_connection(stream, env_id, build, stop_conn);
-                        }));
-                    }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-            for handle in conns {
-                let _ = handle.join();
-            }
-        });
-
-        Self {
-            socket_path,
-            stop,
-            streams,
-            accept_thread: Some(accept_thread),
-        }
-    }
-
-    /// Stops accepting connections, closes all active streams, and optionally removes the
-    /// socket file.
-    pub fn kill(mut self, remove_socket: bool) {
-        self.shutdown(remove_socket);
-    }
-
-    fn shutdown(&mut self, remove_socket: bool) {
-        self.stop.store(true, Ordering::Release);
-        for stream in self.streams.lock().unwrap().drain(..) {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-        if let Some(handle) = self.accept_thread.take() {
-            let _ = handle.join();
-        }
-        if remove_socket {
-            let _ = fs::remove_file(&self.socket_path);
-        }
-    }
-}
-
-impl Drop for MockSteady {
-    fn drop(&mut self) {
-        self.shutdown(true);
-    }
-}
-
-fn serve_connection(
-    mut stream: UnixStream,
-    environment_id: Ulid,
-    build: Build,
-    stop: Arc<AtomicBool>,
-) {
-    let config = ServerConfig {
-        environment_id,
-        build,
-        capabilities: Capabilities::new(),
-        listener: Listener::Local,
-        snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
-    };
-    let mut session =
-        ServerSession::new(config, Nonce::from_bytes([7; Nonce::LEN]), FakeSteadyCore);
-    let mut decoder = length_prefixed::Decoder::new();
-    let mut buf = [0; 4096];
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-    loop {
-        while let Some(output) = session.poll_output() {
-            match output {
-                Output::Send(frame) => {
-                    let bytes = length_prefixed::encode(&frame).unwrap();
-                    if stream.write_all(&bytes).is_err() {
-                        return;
-                    }
-                }
-                Output::Close => return,
-            }
-        }
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => return,
-            Ok(read) => {
-                decoder.push(&buf[..read]);
-                while let Ok(Some(frame)) = decoder.next_frame() {
-                    session.handle_frame(frame, now());
-                }
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
-            Err(_) => return,
-        }
     }
 }
 
