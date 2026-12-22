@@ -76,6 +76,7 @@ pub(super) enum System {
     TaskStarted,
     TaskUpdated,
     ThinkingTokens,
+    UiInvalidate,
     WorkerShuttingDown,
 }
 

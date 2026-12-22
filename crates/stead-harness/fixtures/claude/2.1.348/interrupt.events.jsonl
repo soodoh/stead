@@ -1,0 +1,81 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume"]}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Count from 1 to 400 in words, one number per line, without using tools."}]}
+{"type":"reasoning_started","reasoning_id":"msg_0001:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'm counting from"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" one to four"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" hundred in words, one per"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" line, without"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" using"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" any tools. I'll ke"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ep the format"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" consistent,"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" using \"one hundred one\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" style for the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" lar"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ger numbers. Now I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"'m listing the first ten"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" numbers."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"Counting through"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" the num"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"bers in order, with the te"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ens and the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" twenties co"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ming up"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" next."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000057"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
+{"type":"assistant_message_started","message_id":"msg_0001"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"one"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwo\nthree\nfour\nfive"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nsix\nseven\neight"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nnine\nten\nele"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ven\ntwelve\nthir"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"teen\nfourteen"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nfifteen\nsixte"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"en\nseventeen\ne"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ighteen\nnineteen"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty\ntwenty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-one\ntwenty-two"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-three\ntw"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"enty-four\ntwenty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-five\ntwenty-six"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-seven"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-eight\ntw"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"enty-nine\nthir"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty\nthirty-one"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nthirty-two\nthir"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-three\nthirty-"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"four\nthirty-five"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nthirty-six\nthir"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-seven\nthirty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-eight\nthirty-"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"nine\nforty\nforty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-one\nforty-two"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nforty-three\nforty-"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"four\nforty-five\nfor"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-six\nforty-se"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ven\nforty-eight"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nforty-nine\nfif"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000091"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"type":"turn_finished","outcome":{"type":"interrupted"}}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with the single word: ok"}]}
+{"type":"reasoning_started","reasoning_id":"msg_0002:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm ke"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"eping this"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" to"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" single word \"ok\" as the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" user asked, and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" I'm not bring"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ing up the ear"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"lier c"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ut-off output."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000128"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"ok"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000132"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"turn_finished","outcome":{"type":"completed"}}
