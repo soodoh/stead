@@ -668,19 +668,22 @@ done
         .write_input(CommandId::new("c1"), b"hello\n")
         .unwrap();
     let mut c1_stdout = Vec::new();
+    let mut input_written = false;
     let mut cursor = 0;
-    while !String::from_utf8_lossy(&c1_stdout).contains("got:hello\n") {
+    // The echo can be recorded before InputWritten, so drain both.
+    while !(input_written && String::from_utf8_lossy(&c1_stdout).contains("got:hello\n")) {
         let Some(HolderMessage::Record(rec)) = client1.next_message_timeout(TIMEOUT).unwrap()
         else {
             panic!("client1 should still be active");
         };
         cursor = rec.seq;
-        if let Record::Output {
-            stream: OutputStream::Stdout,
-            bytes,
-        } = rec.record
-        {
-            c1_stdout.extend_from_slice(&bytes);
+        match rec.record {
+            Record::InputWritten { .. } => input_written = true,
+            Record::Output {
+                stream: OutputStream::Stdout,
+                bytes,
+            } => c1_stdout.extend_from_slice(&bytes),
+            _ => {}
         }
     }
 
