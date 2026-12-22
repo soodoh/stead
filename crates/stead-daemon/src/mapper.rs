@@ -41,9 +41,10 @@ pub struct MappingState {
     /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
     /// sends each.
     accepted: BTreeMap<CommandId, ItemId>,
-    /// Whether a message has been accepted since the last Turn started, so a Turn is due.
+    /// Whether a message has been accepted, or echoed between Turns, since the last Turn
+    /// started, so a Turn is due.
     turn_due: bool,
-    /// Whether the user has asked to interrupt the Turn that is running or due.
+    /// Whether the user has asked to interrupt a Turn that is running or due.
     interrupt_requested: bool,
     /// The tool calls still running.
     tool_calls: BTreeMap<ToolCallId, OpenToolCall>,
@@ -118,7 +119,12 @@ impl MappingState {
     /// interrupted gives the reason `user`. With no Turn running or due, there is nothing to
     /// interrupt and nothing is recorded.
     pub fn user_interrupted(&mut self) {
-        self.interrupt_requested |= self.turn_id.is_some() || self.turn_due;
+        self.interrupt_requested |= self.turn_id.is_some() || self.is_turn_due();
+    }
+
+    /// Whether a message still has a Turn to come.
+    fn is_turn_due(&self) -> bool {
+        self.turn_due || !self.accepted.is_empty()
     }
 }
 
@@ -169,9 +175,14 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             }
             EventKind::TurnFinished { outcome } => {
                 let outcome = self.outcome(outcome);
+                // A request this Turn didn't use may still stop the one that is due.
+                if matches!(outcome, log::TurnOutcome::Interrupted { .. })
+                    || !self.state.is_turn_due()
+                {
+                    self.state.interrupt_requested = false;
+                }
                 self.create(ItemKind::TurnFinished { outcome });
                 self.state.turn_id = None;
-                self.state.interrupt_requested = false;
             }
             EventKind::UserMessage {
                 command_id,
@@ -234,7 +245,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             }
             EventKind::ToolOutputDelta { call_id, delta } => {
                 if let Some(open) = self.state.tool_calls.get_mut(call_id) {
-                    open.has_output = true;
+                    open.has_output |= !delta.is_empty();
                     let item_id = open.item_id.clone();
                     let output = delta.clone();
                     self.patch(item_id, Patch::AppendOutput { output });
@@ -257,6 +268,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                             other => other.to_string(),
                         };
                         self.patch(open.item_id.clone(), Patch::AppendOutput { output });
+                    } else if let Some(result) = result
+                        && *status != ToolCallStatus::Completed
+                    {
+                        // It may say why the call failed, which the streamed output may not.
+                        tracing::debug!(%result, "left a failed tool call's result out of the log");
                     }
                     let status = match status {
                         ToolCallStatus::Completed => ItemStatus::Completed,
@@ -297,6 +313,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
     /// Anchors the item Steady wrote for this message, or writes one if it wrote none.
     fn user_message(&mut self, command_id: Option<&CommandId>, content: &[ContentBlock]) {
         if let Some(item_id) = command_id.and_then(|id| self.state.accepted.remove(id)) {
+            // Echoed between Turns, the message is about to get its own.
+            self.state.turn_due |= self.state.turn_id.is_none();
             if let Some(anchor) = &self.event.anchor {
                 let anchor = harness_anchor(anchor);
                 self.patch(item_id, Patch::SetAnchor { anchor });
