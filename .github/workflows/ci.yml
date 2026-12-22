@@ -81,6 +81,26 @@ jobs:
       - name: Run tests
         run: mise run check:test
 
+      # The PR's base commit, to find the integration test binaries the PR changes. A push
+      # to main compares HEAD with itself, so it stress-runs nothing.
+      - name: Fetch the PR's base commit
+        id: base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n $BASE_SHA ]]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=HEAD" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Runs each changed binary repeatedly, so a racy test fails here. See mise.toml.
+      - name: Stress-run changed integration tests
+        env:
+          STRESS_BASE: ${{ steps.base.outputs.sha }}
+        run: mise run check:stress
+
   supply-chain:
     name: Supply chain
     runs-on: ubuntu-latest

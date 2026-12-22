@@ -12,7 +12,7 @@ cargo-deny = "0.22.3"
 # so the two can't drift apart.
 [tasks.check]
 description = "Run every check Linux PR CI runs"
-depends = ["check:skills", "check:lint", "check:test", "check:deny"]
+depends = ["check:skills", "check:lint", "check:test", "check:stress", "check:deny"]
 
 [tasks.install]
 description = "Install the bun dependencies from the lockfile"
@@ -50,6 +50,13 @@ run = [
   "bun test",
   "bun run build:web",
 ]
+
+[tasks."check:stress"]
+description = "Stress-run the changed integration test binaries (CI's Test job)"
+# Not beside check:test, whose end-to-end tests run the binaries this rebuilds.
+wait_for = ["check:test"]
+env = { INSTA_UPDATE = "no" }
+run = "bun scripts/check-stress.ts"
 
 [tasks."check:deny"]
 description = "Licences, bans and sources, and advisories when the graph changed (CI's Supply chain job)"
