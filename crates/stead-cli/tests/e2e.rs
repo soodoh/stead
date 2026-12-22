@@ -29,12 +29,12 @@ fn assert_ends(pid: i32) {
 #[test]
 fn stead_starts_the_real_steady_beside_it_and_teardown_ends_it() {
     let e2e = E2e::new("e2e-stead");
-    let first = e2e.stead().output().unwrap();
+    let first = e2e.stead().args(["thread", "list"]).output().unwrap();
     assert!(first.status.success(), "{first:?}");
     let steady = e2e.steady_pid();
     assert!(process_exists(steady));
 
-    let second = e2e.stead().output().unwrap();
+    let second = e2e.stead().args(["thread", "list"]).output().unwrap();
     assert!(second.status.success(), "{second:?}");
     assert_eq!(e2e.steady_pid(), steady, "no second Steady started");
 

@@ -4,13 +4,23 @@
 //! - [`build`]: this binary's build identity (`version` + `git_sha`);
 //! - [`cli`]: the clap command tree, global flags, the `thread` commands, output formats and
 //!   the frozen exit-code contract;
+//! - [`app`]: the TUI as a state machine, with its composer;
+//! - [`render`]: draws the TUI;
+//! - [`tui`]: runs the TUI in a terminal;
+//! - [`terminal_io`]: sets the terminal up for the TUI and puts it back;
 //! - [`connect`]: local Environment socket resolution, auto-start and restart of Steady,
 //!   build-mismatch diagnostics, and per-Environment client state event streams.
 #![deny(missing_docs)]
 
+pub mod app;
 pub mod build;
 pub mod cli;
+mod composer;
 pub mod connect;
+pub mod render;
+pub mod terminal_io;
+mod text;
+pub mod tui;
 
 use std::ffi::OsString;
 use std::io;

@@ -11,12 +11,24 @@ use std::process::Command;
 use common::{FakeSteady, Scratch, write_script};
 use stead_cli::build;
 use stead_protocol::handshake::Build;
+use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 
 fn copy_stead_to(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     let dest = dir.join("stead");
     fs::copy(env!("CARGO_BIN_EXE_stead"), &dest).unwrap();
     dest
+}
+
+/// A fake Steady of `build` on the socket at `path`, which has no Threads to list.
+fn steady_without_threads(path: PathBuf, build: Build) -> FakeSteady {
+    let steady = FakeSteady::listen(path, build);
+    let threads = Vec::new();
+    steady.respond(
+        RequestBody::ThreadList,
+        Outcome::Result(ResponseBody::ThreadList { threads }),
+    );
+    steady
 }
 
 #[test]
@@ -75,6 +87,17 @@ fn version_and_usage_errors_never_start_steady() {
         .unwrap();
     assert_eq!(bad_flag.status.code(), Some(2));
     assert!(!marker.exists(), "usage errors must never start steady");
+
+    // The TUI has nowhere to go.
+    let piped = Command::new(&stead)
+        .env("STEAD_HOME", scratch.home())
+        .output()
+        .unwrap();
+    assert_eq!(piped.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&piped.stderr);
+    assert!(stderr.contains("needs a terminal"), "{stderr}");
+    assert!(piped.stdout.is_empty());
+    assert!(!marker.exists(), "without a terminal nothing starts steady");
 }
 
 #[test]
@@ -85,9 +108,10 @@ fn stead_home_isolates_socket_resolution_from_xdg_and_tmpdir() {
     fs::create_dir_all(&xdg_runtime).unwrap();
     fs::create_dir_all(&tmpdir).unwrap();
 
-    let steady = FakeSteady::listen(scratch.socket(), build::current());
+    let steady = steady_without_threads(scratch.socket(), build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
+        .args(["thread", "list"])
         .env("STEAD_HOME", scratch.home())
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("TMPDIR", &tmpdir)
@@ -118,9 +142,10 @@ fn binary_resolves_xdg_runtime_dir_and_tmpdir_fallback_when_stead_home_unset() {
     let tmpdir = scratch.root.join("tmp");
     fs::create_dir_all(&tmpdir).unwrap();
     let xdg_socket = xdg_runtime.join("stead/steady.sock");
-    let steady = FakeSteady::listen(xdg_socket, build::current());
+    let steady = steady_without_threads(xdg_socket, build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
+        .args(["thread", "list"])
         .env_remove("STEAD_HOME")
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
         .env("TMPDIR", &tmpdir)
@@ -148,9 +173,10 @@ fn binary_resolves_xdg_runtime_dir_and_tmpdir_fallback_when_stead_home_unset() {
     .trim()
     .to_owned();
     let tmp_socket = tmpdir.join(format!("stead-{uid}/steady.sock"));
-    let steady = FakeSteady::listen(tmp_socket, build::current());
+    let steady = steady_without_threads(tmp_socket, build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
+        .args(["thread", "list"])
         .env_remove("STEAD_HOME")
         .env_remove("XDG_RUNTIME_DIR")
         .env("TMPDIR", &tmpdir)
@@ -183,6 +209,7 @@ fn binary_prefers_sibling_steady_and_reports_path_and_stderr_on_failure() {
     );
 
     let output = Command::new(&stead)
+        .args(["thread", "list"])
         .env("STEAD_HOME", scratch.home())
         .env("PATH", &path_dir)
         .output()
@@ -213,6 +240,7 @@ fn binary_falls_back_to_path_when_no_sibling_steady_exists() {
     );
 
     let output = Command::new(&stead)
+        .args(["thread", "list"])
         .env("STEAD_HOME", scratch.home())
         .env("PATH", &path_dir)
         .output()
@@ -241,6 +269,7 @@ fn binary_exits_3_on_build_mismatch_upgrade_and_same_version_diff_build() {
         },
     );
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
+        .args(["thread", "list"])
         .env("STEAD_HOME", scratch.home())
         .output()
         .unwrap();
@@ -268,6 +297,7 @@ fn binary_exits_3_on_build_mismatch_upgrade_and_same_version_diff_build() {
         },
     );
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
+        .args(["thread", "list"])
         .env("STEAD_HOME", scratch.home())
         .output()
         .unwrap();

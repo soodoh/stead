@@ -28,6 +28,7 @@ use stead_protocol::server::{
     ServerSession, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
+use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
 use stead_protocol::{ControlFrame, Nonce, Timestamp};
 
@@ -463,6 +464,17 @@ impl Drop for FakeSteady {
         }
         let connections = lock(&self.shared.connections).take();
         Shared::close(connections.unwrap_or_default());
+    }
+}
+
+/// A Thread for the fake Steady to answer with.
+pub fn a_thread(id: &str, cwd: &str, title: Option<&str>, state: ThreadState) -> Thread {
+    Thread {
+        id: ThreadId::new(id),
+        cwd: cwd.to_owned(),
+        title: title.map(str::to_owned),
+        state,
+        profile: "claude".to_owned(),
     }
 }
 

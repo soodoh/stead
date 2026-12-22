@@ -6,15 +6,18 @@ mod thread;
 mod turn;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 
+use crate::app::Exit;
 use crate::connect::{Connections, EnvironmentName, LocalConnectConfig};
+use crate::tui;
 use link::{Failure, Link};
+use stead_protocol::Ulid;
 pub use thread::ThreadCommand;
 
 /// Frozen exit-code contract documented in `stead --help`.
@@ -102,7 +105,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub quiet: bool,
 
-    /// What to do. Without it, `stead` only connects to Steady.
+    /// What to do. Without it, `stead` opens the current directory's newest Thread in the
+    /// TUI, or a new one.
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -169,6 +173,15 @@ pub fn run_parsed(
         return ExitStatus::UsageOrRequestError;
     }
 
+    // Checked first, so that a script's mistake doesn't start Steady.
+    if cli.command.is_none() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        let _ = writeln!(
+            stderr,
+            "stead: the TUI needs a terminal; `stead --help` lists the commands that don't"
+        );
+        return ExitStatus::UsageOrRequestError;
+    }
+
     if !cli.auto_start_policy().allows_auto_start() {
         local_config.auto_start = AutoStartPolicy::NoAutoStart;
     }
@@ -183,7 +196,7 @@ pub fn run_parsed(
     }
 }
 
-/// Connects to the local Steady, then runs the command, if there is one.
+/// Connects to the local Steady, then runs the command, or the TUI if there is none.
 fn connect_and_run(
     cli: &Cli,
     local_config: LocalConnectConfig,
@@ -192,17 +205,29 @@ fn connect_and_run(
     let timeout = local_config.start_timeout;
     let connections =
         Connections::connect_local(local_config).map_err(|error| Failure::connect(&error))?;
-    connections
+    let environment_id = connections
         .wait_connected(&EnvironmentName::Local, timeout)
         .map_err(|error| Failure::connect(&error))?;
 
     let Some(Command::Thread(command)) = &cli.command else {
-        return Ok(ExitStatus::Ok);
+        return run_tui(&connections, environment_id);
     };
     let client = connections
         .local()
         .expect("connect_local connects the local Environment");
     thread::run(command, cli, &mut Link::new(client, timeout), stdout)
+}
+
+/// Runs the TUI for the current directory until the user quits.
+fn run_tui(connections: &Connections, environment_id: Ulid) -> Result<ExitStatus, Failure> {
+    let cwd = thread::absolute(".")?;
+    let exit = tui::run(connections, environment_id, cwd)
+        .map_err(|error| Failure::request(format!("the TUI stopped: {error}")))?;
+    match exit {
+        Exit::Quit => Ok(ExitStatus::Ok),
+        Exit::Rejected(reason) => Err(Failure::rejected(reason)),
+        Exit::Failed(message) => Err(Failure::request(message)),
+    }
 }
 
 #[cfg(test)]

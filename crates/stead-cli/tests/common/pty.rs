@@ -1,0 +1,198 @@
+//! A command in a pseudo-terminal, as the user sees it: a terminal emulator keeps its screen,
+//! and answers what it asks the terminal.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{ptr, thread};
+
+use super::wait_for;
+
+const ROWS: u16 = 24;
+const COLUMNS: u16 = 80;
+
+/// How a program asks which keyboard enhancement flags are set, and what a terminal that
+/// supports them says.
+const KEYBOARD_QUERY: &[u8] = b"\x1b[?u";
+const KEYBOARD_REPLY: &[u8] = b"\x1b[?0u";
+/// The same for what the terminal is, which every terminal answers.
+const DEVICE_QUERY: &[u8] = b"\x1b[c";
+const DEVICE_REPLY: &[u8] = b"\x1b[?62c";
+
+struct Output {
+    raw: Vec<u8>,
+    /// How much of `raw` has been looked through for queries.
+    answered: usize,
+    emulator: vt100::Parser,
+}
+
+/// A command that runs in a terminal of 80×24. It is killed when this is dropped.
+pub struct Pty {
+    child: Child,
+    /// The terminal emulator's end.
+    controller: File,
+    /// The command's end, which outlives the command here so that its settings can be read.
+    terminal: OwnedFd,
+    output: Arc<Mutex<Output>>,
+}
+
+impl Pty {
+    /// Starts `command` in a terminal that supports the keyboard enhancement flags, or that
+    /// doesn't.
+    pub fn spawn(mut command: Command, enhances_keyboard: bool) -> Self {
+        let (controller, terminal) = open_pty();
+        let stdio = || terminal.try_clone().unwrap();
+        command
+            .env("TERM", "xterm-256color")
+            .env_remove("NO_COLOR")
+            .stdin(stdio())
+            .stdout(stdio())
+            .stderr(stdio());
+        // SAFETY: setsid is async-signal-safe, and touches no memory.
+        unsafe {
+            command.pre_exec(|| {
+                // The command must not find the terminal the tests run in. Its own doesn't
+                // become its controlling one either, because macOS would take that away from
+                // this process too once the command exits.
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("the command starts");
+        let (rows, columns) = (ROWS.try_into().unwrap(), COLUMNS.try_into().unwrap());
+        let output = Arc::new(Mutex::new(Output {
+            raw: Vec::new(),
+            answered: 0,
+            emulator: vt100::Parser::new(rows, columns, 0),
+        }));
+        let pty = Self {
+            child,
+            controller: controller.try_clone().unwrap(),
+            terminal,
+            output: Arc::clone(&output),
+        };
+        thread::spawn(move || emulate(controller, &output, enhances_keyboard));
+        pty
+    }
+
+    fn output(&self) -> MutexGuard<'_, Output> {
+        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the emulator shows.
+    pub fn screen(&self) -> vt100::Screen {
+        self.output().emulator.screen().clone()
+    }
+
+    /// Whether the command has written `sequence` so far.
+    pub fn has_written(&self, sequence: &str) -> bool {
+        find(&self.output().raw, sequence.as_bytes()).is_some()
+    }
+
+    /// Waits until the screen shows `text`.
+    #[track_caller]
+    pub fn wait_until_shown(&self, text: &str) {
+        if wait_for(|| self.screen().contents().contains(text).then_some(())).is_none() {
+            panic!("{text:?} never showed:\n{}", self.screen().contents());
+        }
+    }
+
+    /// Types `keys`, as the bytes a terminal sends for them.
+    pub fn send(&mut self, keys: &str) {
+        self.controller.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Whether the terminal takes whole lines and echoes them, as a shell leaves it.
+    pub fn is_cooked(&self) -> bool {
+        // SAFETY: termios is plain data, for which zeroes are valid, and tcgetattr only
+        // writes to it.
+        let settings = unsafe {
+            let mut settings: libc::termios = std::mem::zeroed();
+            assert_eq!(
+                libc::tcgetattr(self.terminal.as_raw_fd(), &mut settings),
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+            settings
+        };
+        settings.c_lflag & (libc::ICANON | libc::ECHO) == libc::ICANON | libc::ECHO
+    }
+
+    /// Waits for the command to exit.
+    #[track_caller]
+    pub fn wait(&mut self) -> ExitStatus {
+        let status = wait_for(|| self.child.try_wait().unwrap());
+        status.unwrap_or_else(|| panic!("it still runs:\n{}", self.screen().contents()))
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        // It fails only when the child has already exited.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn open_pty() -> (File, OwnedFd) {
+    let (mut controller, mut terminal) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: ROWS,
+        ws_col: COLUMNS,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes the two descriptors, reads `size`, and accepts null for the rest.
+    // On success both descriptors are open and owned by nothing else.
+    unsafe {
+        let opened = libc::openpty(
+            &mut controller,
+            &mut terminal,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::from_mut(&mut size),
+        );
+        assert_eq!(opened, 0, "{}", io::Error::last_os_error());
+        // Neither may leak into the command, or into one another test starts.
+        for end in [controller, terminal] {
+            libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        (
+            File::from_raw_fd(controller),
+            OwnedFd::from_raw_fd(terminal),
+        )
+    }
+}
+
+/// Feeds the emulator with what the command writes, and answers its queries, until the
+/// terminal closes.
+fn emulate(mut controller: File, output: &Mutex<Output>, enhances_keyboard: bool) {
+    let mut buf = [0; 4096];
+    while let Ok(read @ 1..) = controller.read(&mut buf) {
+        let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
+        output.raw.extend_from_slice(&buf[..read]);
+        output.emulator.process(&buf[..read]);
+        // The device query comes after the keyboard's.
+        let new = &output.raw[output.answered..];
+        if let Some(at) = find(new, DEVICE_QUERY) {
+            let asks_keyboard = find(&new[..at], KEYBOARD_QUERY).is_some();
+            output.answered += at + DEVICE_QUERY.len();
+            if asks_keyboard && enhances_keyboard {
+                controller.write_all(KEYBOARD_REPLY).unwrap();
+            }
+            controller.write_all(DEVICE_REPLY).unwrap();
+        }
+    }
+}
+
+fn find(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
+    bytes
+        .windows(sequence.len())
+        .position(|window| window == sequence)
+}
