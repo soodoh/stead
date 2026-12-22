@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 stead-harness = { path = "../stead-harness" }
+stead-holder = { path = "../stead-holder" }
 stead-protocol = { path = "../stead-protocol" }
 libc = "0.2.191"
 serde = { version = "1.0.230", features = ["derive"] }

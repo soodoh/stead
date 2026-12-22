@@ -5,6 +5,7 @@
 //! - [`serve`]: `steady serve`, the foreground daemon;
 //! - [`lock`]: the single-instance lock;
 //! - [`start`]: `steady start`, which detaches a `steady serve`;
+//! - [`hold`]: `steady hold`, which detaches a pipe holder for one child;
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
 //! - [`startup`]: the ordered recovery start;
 //! - [`mapper`]: Harness events mapped into Thread log entries;
@@ -13,6 +14,7 @@
 #![deny(missing_docs)]
 
 pub mod build;
+pub mod hold;
 pub mod listener;
 pub mod lock;
 pub mod logging;
