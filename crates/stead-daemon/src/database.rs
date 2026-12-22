@@ -3,6 +3,7 @@
 //! - [`Database::write`] runs a change as one transaction on the writer thread, which owns the
 //!   only connection that writes. Changes therefore apply one at a time, in the order they
 //!   were asked for.
+//! - [`Database::pause`] runs something else there, between two changes.
 //! - [`Database::read`] runs a query on one of a few read-only connections, which never wait
 //!   for the writer.
 //!
@@ -163,6 +164,24 @@ impl Writer {
     }
 }
 
+/// The database between two transactions, for as long as [`Database::pause`]'s work takes.
+pub struct Paused<'a> {
+    writer: &'a mut Writer,
+    on_commit: OnCommit,
+}
+
+impl Paused<'_> {
+    /// Like [`Database::write`], for the one that paused it.
+    pub fn write<T>(
+        &mut self,
+        work: impl FnOnce(&mut WriteTx<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let (result, changes) = self.writer.transact(work)?;
+        (self.on_commit)(&changes);
+        Ok(result)
+    }
+}
+
 /// Steady's open database. Dropping it finishes the changes already asked for, then closes
 /// it.
 pub struct Database {
@@ -265,6 +284,16 @@ impl Database {
     /// Tells everyone waiting what a commit changed.
     pub fn publish(&self, changes: &Changes) {
         (self.on_commit)(changes);
+    }
+
+    /// Runs `work` between two transactions: every change asked for before this has committed,
+    /// and those asked for later wait until `work` returns. Reads go on.
+    pub fn pause<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Paused<'_>) -> rusqlite::Result<T> + Send + 'static,
+    ) -> rusqlite::Result<T> {
+        let on_commit = Arc::clone(&self.on_commit);
+        self.run(move |writer| work(&mut Paused { writer, on_commit }))
     }
 
     /// Runs `job` on the writer thread, and returns its result.

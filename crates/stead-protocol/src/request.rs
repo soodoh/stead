@@ -102,6 +102,16 @@ pub enum RequestBody {
         /// The Thread.
         thread_id: ThreadId,
     },
+    /// Replaces the running Steady with the `steady` at a path, in place: Steady keeps its
+    /// process, its socket and every running Harness, and only the connections drop.
+    ///
+    /// When the restart works, Steady answers [`ResponseBody::SteadyRestarted`] on the
+    /// client's next connection, where the client sends the request again. When it doesn't,
+    /// the old Steady keeps running, and answers with [`ErrorCode::RestartFailed`].
+    SteadyRestart {
+        /// The `steady` to run: an absolute path on the Environment.
+        path: String,
+    },
     /// A request that adds one to a counter, answered with
     /// [`ResponseBody::TestIncremented`]. It exists only with the `test-support` feature,
     /// so that the conformance fixtures can show dedupe apart from any feature.
@@ -122,9 +132,10 @@ impl RequestBody {
             | Self::Unsubscribe { .. }
             | Self::ThreadList
             | Self::Unsupported => false,
-            Self::ThreadCreate { .. } | Self::ThreadSend { .. } | Self::ThreadInterrupt { .. } => {
-                true
-            }
+            Self::ThreadCreate { .. }
+            | Self::ThreadSend { .. }
+            | Self::ThreadInterrupt { .. }
+            | Self::SteadyRestart { .. } => true,
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
         }
@@ -185,6 +196,8 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ThreadInterrupt`].
     ThreadInterruptRequested,
+    /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
+    SteadyRestarted,
     /// The answer to `test_increment`, with the counter's new value. It exists only with
     /// the `test-support` feature.
     #[cfg(feature = "test-support")]
@@ -232,4 +245,9 @@ pub enum ErrorCode {
     InvalidMessage,
     /// A `thread_interrupt` names a Thread that has no Turn to interrupt.
     ThreadNotWorking,
+    /// A `steady_restart` has a `path` that is empty or isn't absolute.
+    InvalidSteadyPath,
+    /// A `steady_restart` names a `steady` that Steady couldn't run. The Steady that
+    /// answers is still the old one.
+    RestartFailed,
 }

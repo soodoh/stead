@@ -15,6 +15,7 @@
 //! - [`database`]: the SQLite database, its migrations and its single writer;
 //! - [`random`]: fresh ids and nonces;
 //! - [`startup`]: the ordered recovery start;
+//! - [`upgrade`]: replacing this Steady with another in place;
 //! - [`mapper`]: Harness events mapped into Thread log entries;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
@@ -37,3 +38,4 @@ pub mod session;
 pub mod start;
 pub mod startup;
 pub mod threads;
+pub mod upgrade;
