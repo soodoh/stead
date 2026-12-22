@@ -21,14 +21,18 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{
+    Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use stead_protocol::Timestamp;
 use stead_protocol::handshake::Build;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::server::{BuildMismatchDecision, DedupeKey};
 
-use crate::database::{Database, dedupe};
+use crate::database::{Database, WriteTx, dedupe};
 use crate::listener;
 use crate::lock::InstanceLock;
 
@@ -38,9 +42,17 @@ mod target;
 
 use target::BuildError;
 
+/// How long an upgrade waits for what holds it off. Starting a Harness takes far less, unless
+/// it hangs, which must not hang Steady too.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// How often it looks whether it still has to wait.
+const POLL_INTERVAL: Duration = Duration::from_millis(1);
+
 /// Why Steady is still the old one.
 #[derive(Debug)]
 enum UpgradeError {
+    /// Something held the upgrade off for longer than [`PATIENCE`].
+    Busy,
     /// The target doesn't run.
     Target(BuildError),
     /// The target isn't of the build it has to be.
@@ -54,10 +66,11 @@ enum UpgradeError {
 impl fmt::Display for UpgradeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Busy => f.write_str("a Harness has been starting for too long"),
             Self::Target(error) => error.fmt(f),
             Self::OtherBuild(build) => write!(
                 f,
-                "it is now of build {} ({})",
+                "it is of another build: {} ({})",
                 build.version, build.git_sha
             ),
             Self::NotListening => f.write_str("Steady is still starting"),
@@ -94,7 +107,7 @@ impl Upgrader {
     /// Holds off an upgrade until the guard is dropped, after waiting for the one under way,
     /// if there is one. Whatever accepts a connection or starts a process holds this.
     ///
-    /// The holder may use the database, but must not call this again.
+    /// Until then, the caller may use the database, but must not call this again.
     pub fn hold_off(&self) -> RwLockReadGuard<'_, ()> {
         self.under_way
             .read()
@@ -106,7 +119,8 @@ impl Upgrader {
     ///
     /// A repeat is also how the client hears that a restart worked. It never got a response
     /// from the old Steady, so it asks the new one, which finds the response that was
-    /// recorded just before the `execve`.
+    /// recorded just before the `execve`. So a target that gives its build but then can't
+    /// serve still counts as restarted into, should another Steady be started later.
     pub fn restart(
         self: &Arc<Self>,
         database: &Database,
@@ -114,52 +128,48 @@ impl Upgrader {
         key: DedupeKey,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
-        let _under_way = self
-            .under_way
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        let upgrader = Arc::clone(self);
-        database.pause(move |paused| {
-            if let Some(outcome) = paused.write(|tx| dedupe::current(tx, &key, now))? {
-                return Ok(outcome);
-            }
-            let restarted = Outcome::Result(ResponseBody::SteadyRestarted);
-            let error = match target::build_of(&target) {
-                Ok(build) => {
-                    paused.write(|tx| dedupe::record(tx, &key, now, &restarted))?;
-                    upgrader.exec(&target, &build)
+        let error = match self.begin() {
+            Ok(under_way) => {
+                if let Some(outcome) = database.write(move |tx| dedupe::current(tx, &key, now))? {
+                    return Ok(outcome);
                 }
-                Err(error) => UpgradeError::Target(error),
-            };
-            tracing::error!(steady = %target.display(), %error, "cannot restart");
-            let failed = refuse(
-                ErrorCode::RestartFailed,
-                format!("cannot restart into {}: {error}", target.display()),
-            );
-            paused.write(|tx| dedupe::record(tx, &key, now, &failed))?;
+                let restarted = Outcome::Result(ResponseBody::SteadyRestarted);
+                self.replace(&under_way, database, target.clone(), None, move |tx| {
+                    dedupe::record(tx, &key, now, &restarted)
+                })?
+            }
+            Err(error) => error,
+        };
+        tracing::error!(steady = %target.display(), %error, "cannot restart");
+        let failed = Outcome::Error(RequestError {
+            code: ErrorCode::RestartFailed,
+            message: format!("cannot restart into {}: {error}", target.display()),
+        });
+        database.write(move |tx| {
+            dedupe::record(tx, &key, now, &failed)?;
             Ok(failed)
         })
     }
 
     /// Upgrades this Steady, of build `own`, to the build of the local client on `stream` if
-    /// [`policy`] says so. It returns only when Steady stays what it is, and the client is
-    /// then refused.
+    /// [`policy`] says so. It returns only when Steady stays what it is, and the client must
+    /// then be refused.
     pub fn follow(
         self: &Arc<Self>,
         database: &Database,
         own: &Build,
         client: &Build,
         stream: &UnixStream,
-    ) -> BuildMismatchDecision {
+    ) {
         // Asked first, so that no other client makes Steady run anything.
         if !policy::is_newer(client, own) {
-            return BuildMismatchDecision::Refuse;
+            return;
         }
         let peer = match listener::peer_pid(stream).and_then(peer_executable) {
             Ok(peer) => peer,
             Err(error) => {
                 tracing::warn!(%error, "cannot tell which program a newer client is");
-                return BuildMismatchDecision::Refuse;
+                return;
             }
         };
         let target = policy::target(&peer);
@@ -167,42 +177,72 @@ impl Upgrader {
             let _starting = self.hold_off();
             target::build_of(&target)
         };
-        let build = match build {
-            Ok(build) => build,
-            Err(error) => {
-                tracing::warn!(steady = %target.display(), %error, "cannot upgrade to a newer client's Steady");
-                return BuildMismatchDecision::Refuse;
+        let error = match build {
+            Ok(build) if policy::decide(client, own, &build) == BuildMismatchDecision::ReExec => {
+                let replaced = self.begin().map(|under_way| {
+                    self.replace(
+                        &under_way,
+                        database,
+                        target.clone(),
+                        Some(build),
+                        |_| Ok(()),
+                    )
+                });
+                match replaced {
+                    Ok(Ok(error)) | Err(error) => error,
+                    Ok(Err(error)) => {
+                        tracing::error!(%error, "the database failed before an upgrade");
+                        return;
+                    }
+                }
             }
+            Ok(build) => UpgradeError::OtherBuild(build),
+            Err(error) => UpgradeError::Target(error),
         };
-        if policy::decide(client, own, &build) == BuildMismatchDecision::Refuse {
-            tracing::warn!(
-                steady = %target.display(),
-                version = build.version,
-                git_sha = build.git_sha,
-                "a newer client's Steady is of another build than the client"
-            );
-            return BuildMismatchDecision::Refuse;
-        }
+        tracing::error!(steady = %target.display(), %error, "cannot upgrade to a newer client's Steady");
+    }
 
-        let _under_way = self
-            .under_way
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        let upgrader = Arc::clone(self);
-        let paused = database.pause(move |_| {
-            // The file may have changed since.
-            let error = match target::build_of(&target) {
-                Ok(now) if now == build => upgrader.exec(&target, &build),
-                Ok(now) => UpgradeError::OtherBuild(now),
-                Err(error) => UpgradeError::Target(error),
-            };
-            tracing::error!(steady = %target.display(), %error, "cannot upgrade");
-            Ok(())
-        });
-        if let Err(error) = paused {
-            tracing::error!(%error, "cannot pause the database for an upgrade");
+    /// Waits until nothing holds an upgrade off, and keeps it so until the guard is dropped.
+    ///
+    /// It doesn't queue for the lock, because connections would then wait behind it for as
+    /// long as it does.
+    fn begin(&self) -> Result<RwLockWriteGuard<'_, ()>, UpgradeError> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match self.under_way.try_write() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                    return Err(UpgradeError::Busy);
+                }
+                Err(TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
+            }
         }
-        BuildMismatchDecision::Refuse
+    }
+
+    /// Takes the steps of an upgrade into `target`, which must be of the `expected` build if
+    /// there is one, and returns why it failed. `last_change` is the last transaction before
+    /// the `execve`. An `Err` means the database failed.
+    fn replace(
+        self: &Arc<Self>,
+        _under_way: &RwLockWriteGuard<'_, ()>,
+        database: &Database,
+        target: PathBuf,
+        expected: Option<Build>,
+        last_change: impl FnOnce(&mut WriteTx<'_>) -> rusqlite::Result<()> + Send + 'static,
+    ) -> rusqlite::Result<UpgradeError> {
+        let upgrader = Arc::clone(self);
+        database.pause(move |paused| {
+            let build = match target::build_of(&target) {
+                Ok(build) => build,
+                Err(error) => return Ok(UpgradeError::Target(error)),
+            };
+            if expected.is_some_and(|expected| expected != build) {
+                return Ok(UpgradeError::OtherBuild(build));
+            }
+            paused.write(last_change)?;
+            Ok(upgrader.exec(&target, &build))
+        })
     }
 
     /// Replaces this process with `target`, of build `build`, and returns why it couldn't.
@@ -233,10 +273,6 @@ pub fn check(body: &RequestBody) -> Option<RequestError> {
         code: ErrorCode::InvalidSteadyPath,
         message: "the path of the `steady` to run is empty or isn't absolute".to_owned(),
     })
-}
-
-fn refuse(code: ErrorCode, message: String) -> Outcome {
-    Outcome::Error(RequestError { code, message })
 }
 
 /// The executable that the process `pid` runs.

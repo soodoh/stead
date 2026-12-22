@@ -145,8 +145,10 @@ pub struct SteadyCore {
 
 impl BuildMismatchPolicy for SteadyCore {
     fn local_build_mismatch(&mut self, client_build: &Build) -> BuildMismatchDecision {
+        // When it upgrades Steady, this process and the connection are gone before it returns.
         self.upgrader
-            .follow(&self.database, &self.build, client_build, &self.stream)
+            .follow(&self.database, &self.build, client_build, &self.stream);
+        BuildMismatchDecision::Refuse
     }
 }
 

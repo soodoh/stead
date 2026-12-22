@@ -16,6 +16,9 @@ use stead_protocol::handshake::ClientKind;
 
 use super::{end_holder, files_in, next_event};
 
+/// `steady serve`'s documented "already running" exit code, pinned here as a contract.
+pub const ALREADY_RUNNING: i32 = 75;
+
 /// A scratch directory with a `STEAD_HOME` and separate XDG directories, which a correctly
 /// isolated Steady never touches. It ends any Steady it started when dropped.
 pub struct Scratch {
@@ -113,6 +116,11 @@ impl Scratch {
             thread::sleep(Duration::from_millis(20));
         }
         panic!("steady never accepted on {}", self.socket().display());
+    }
+
+    /// The pid of the Steady that [`serve`](Self::serve) started.
+    pub fn pid(&self) -> i32 {
+        self.serve.as_ref().unwrap().id().try_into().unwrap()
     }
 
     /// Kills the Steady that [`serve`](Self::serve) started, as a crash would.

@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, says, shape};
-use common::process::Scratch;
+use common::process::{ALREADY_RUNNING, Scratch};
 use common::{Home, PATIENCE, next_event, outcome, said, wait_for, write_script};
-use stead_client::{Client, ClientEvent};
+use stead_client::{Client, ClientEvent, RequestId};
 use stead_daemon::build;
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
@@ -28,18 +28,20 @@ use stead_protocol::handshake::{
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 
 const STEADY: &str = env!("CARGO_BIN_EXE_steady");
-/// `steady serve`'s documented "already running" exit code.
-const ALREADY_RUNNING: i32 = 75;
 
 /// How long a test gives Steady to do what it shouldn't.
 const A_WHILE: Duration = Duration::from_millis(100);
 
+/// Asks for a restart into the `steady` at `path`.
+fn request_restart(client: &Client, path: &Path) -> RequestId {
+    client.request(RequestBody::SteadyRestart {
+        path: path.to_str().unwrap().to_owned(),
+    })
+}
+
 /// The outcome of asking for a restart into the `steady` at `path`.
 fn restart(client: &Client, path: &Path) -> Outcome {
-    let request = client.request(RequestBody::SteadyRestart {
-        path: path.to_str().unwrap().to_owned(),
-    });
-    outcome(client, request)
+    outcome(client, request_restart(client, path))
 }
 
 fn restarted() -> Outcome {
@@ -104,9 +106,7 @@ fn a_restart_keeps_the_pid_the_listener_and_the_lock() {
     let next = SlowSteady::install(scratch.root.join("next"), &build::current());
     let socket = fs::metadata(scratch.socket()).unwrap().ino();
     let client = scratch.connect();
-    let request = client.request(RequestBody::SteadyRestart {
-        path: next.path.to_str().unwrap().to_owned(),
-    });
+    let request = request_restart(&client, &next.path);
 
     assert_eq!(next.wait_until_it_runs(), ["lock", "local"]);
     // No Steady runs right now, yet nobody else can take its place, and a client only waits.
@@ -120,7 +120,7 @@ fn a_restart_keeps_the_pid_the_listener_and_the_lock() {
 
     assert_eq!(next_event(&client), ClientEvent::Disconnected);
     assert_eq!(outcome(&client, request), restarted());
-    let pid = i32::try_from(scratch.serve.as_ref().unwrap().id()).unwrap();
+    let pid = scratch.pid();
     assert_eq!(scratch.logged_pids(), [pid, pid]);
     assert_eq!(fs::metadata(scratch.socket()).unwrap().ino(), socket);
 
@@ -153,9 +153,7 @@ fn restarts_mid_turn_lose_and_repeat_nothing_and_leave_the_harness_running() {
     let other = scratch.connect();
     for message in 0..RESTARTS {
         // The message and the restart race each other.
-        let restart = other.request(RequestBody::SteadyRestart {
-            path: copy.to_str().unwrap().to_owned(),
-        });
+        let restart = request_restart(&other, &copy);
         thread.send(&format!("Message {message}"));
         assert_eq!(outcome(&other, restart), restarted());
     }
@@ -175,7 +173,7 @@ fn restarts_mid_turn_lose_and_repeat_nothing_and_leave_the_harness_running() {
     sent.extend((0..RESTARTS).map(|message| format!("Message {message}")));
     assert_eq!(claude.received(), sent);
     assert_eq!(claude.launches().len(), 1);
-    let pid = i32::try_from(scratch.serve.as_ref().unwrap().id()).unwrap();
+    let pid = scratch.pid();
     assert_eq!(scratch.logged_pids(), [pid; 1 + RESTARTS]);
 
     // The next Steady could take neither the lock nor the socket if a holder had them.
@@ -236,9 +234,7 @@ fn nothing_is_accepted_or_committed_while_the_target_is_checked() {
             finish.display()
         ),
     );
-    let restart = asks.request(RequestBody::SteadyRestart {
-        path: target.to_str().unwrap().to_owned(),
-    });
+    let restart = request_restart(&asks, &target);
     wait_for("the check", || checking.exists().then_some(()));
 
     let write = writes.request(RequestBody::TestIncrement);
@@ -397,7 +393,7 @@ fn a_newer_local_client_upgrades_steady_into_the_steady_next_to_it() {
     assert_eq!(connect_as_a_newer_stead(&scratch, &dir), []);
     assert_eq!(steady.wait_until_it_runs(), ["lock", "local"]);
     let _client = scratch.connect();
-    let pid = i32::try_from(scratch.serve.as_ref().unwrap().id()).unwrap();
+    let pid = scratch.pid();
     assert_eq!(scratch.logged_pids(), [pid, pid]);
 }
 
@@ -411,15 +407,24 @@ fn a_newer_local_client_without_a_steady_of_its_build_is_refused() {
             upgrade: Upgrade::Server,
         },
     });
+    let answers = |build: &Build| format!("echo '{}'", serde_json::to_string(build).unwrap());
     let other = Build {
         git_sha: "e".repeat(40),
         ..newer()
     };
-    for (name, build) in [("none", None), ("other", Some(other))] {
+    for (name, steady) in [
+        ("none", None),
+        ("other", Some(answers(&other))),
+        // It is right when it is asked first, and gone once Steady is ready to upgrade.
+        (
+            "vanishes",
+            Some(format!("rm \"$0\"; {}", answers(&newer()))),
+        ),
+    ] {
         let dir = scratch.root.join(name);
         fs::create_dir(&dir).unwrap();
-        if let Some(build) = build {
-            SlowSteady::install(dir.join("steady"), &build);
+        if let Some(steady) = steady {
+            write_script(&dir.join("steady"), &steady);
         }
         let answer = connect_as_a_newer_stead(&scratch, &dir);
         assert_eq!(answer, std::slice::from_ref(&refused), "{name}");

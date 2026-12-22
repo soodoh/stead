@@ -10,14 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 
 use common::next_event;
-use common::process::Scratch;
+use common::process::{ALREADY_RUNNING, Scratch};
 use serde_json::Value;
 use stead_client::{Client, ClientConfig, ClientEvent};
 use stead_daemon::build;
 use stead_protocol::handshake::ClientKind;
-
-/// `steady serve`'s documented "already running" exit code, pinned here as a contract.
-const ALREADY_RUNNING: i32 = 75;
 
 fn entries(dir: &Path) -> Vec<PathBuf> {
     match fs::read_dir(dir) {
