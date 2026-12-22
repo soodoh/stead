@@ -85,7 +85,7 @@ fn stead_home_isolates_socket_resolution_from_xdg_and_tmpdir() {
     fs::create_dir_all(&xdg_runtime).unwrap();
     fs::create_dir_all(&tmpdir).unwrap();
 
-    let server = MockSteady::start(scratch.socket(), build::current());
+    let steady = MockSteady::start(scratch.socket(), build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
         .env("STEAD_HOME", scratch.home())
@@ -107,7 +107,7 @@ fn stead_home_isolates_socket_resolution_from_xdg_and_tmpdir() {
         fs::read_dir(&tmpdir).unwrap().next().is_none(),
         "TMPDIR must stay untouched when STEAD_HOME is set"
     );
-    drop(server);
+    drop(steady);
 }
 
 #[test]
@@ -118,7 +118,7 @@ fn binary_resolves_xdg_runtime_dir_and_tmpdir_fallback_when_stead_home_unset() {
     let tmpdir = scratch.root.join("tmp");
     fs::create_dir_all(&tmpdir).unwrap();
     let xdg_socket = xdg_runtime.join("stead/steady.sock");
-    let server = MockSteady::start(xdg_socket, build::current());
+    let steady = MockSteady::start(xdg_socket, build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
         .env_remove("STEAD_HOME")
@@ -132,7 +132,7 @@ fn binary_resolves_xdg_runtime_dir_and_tmpdir_fallback_when_stead_home_unset() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    drop(server);
+    drop(steady);
 
     // 2. TMPDIR fallback when both STEAD_HOME and XDG_RUNTIME_DIR are unset.
     let scratch = Scratch::new("cli-tmpdir");
@@ -148,7 +148,7 @@ fn binary_resolves_xdg_runtime_dir_and_tmpdir_fallback_when_stead_home_unset() {
     .trim()
     .to_owned();
     let tmp_socket = tmpdir.join(format!("stead-{uid}/steady.sock"));
-    let server = MockSteady::start(tmp_socket, build::current());
+    let steady = MockSteady::start(tmp_socket, build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
         .env_remove("STEAD_HOME")
@@ -162,7 +162,7 @@ fn binary_resolves_xdg_runtime_dir_and_tmpdir_fallback_when_stead_home_unset() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    drop(server);
+    drop(steady);
 }
 
 #[test]
@@ -233,7 +233,7 @@ fn binary_falls_back_to_path_when_no_sibling_steady_exists() {
 fn binary_exits_3_on_build_mismatch_upgrade_and_same_version_diff_build() {
     // 1. Steady runs a higher version -> upgrade stead message + exit 3.
     let scratch = Scratch::new("cli-mismatch-upgrade");
-    let newer_server = MockSteady::start(
+    let newer_steady = MockSteady::start(
         scratch.socket(),
         Build {
             version: "99.0.0".to_owned(),
@@ -246,9 +246,11 @@ fn binary_exits_3_on_build_mismatch_upgrade_and_same_version_diff_build() {
         .unwrap();
     assert_eq!(output.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("upgrade stead:"), "{stderr}");
-    assert!(stderr.contains("99.0.0 (aaaaaaaa)"), "{stderr}");
-    drop(newer_server);
+    assert!(
+        stderr.starts_with("upgrade stead: Steady runs 99.0.0 (aaaaaaaa), this stead is "),
+        "{stderr}"
+    );
+    drop(newer_steady);
 
     // 2. Steady runs the same version with a different git_sha -> `stead steady restart` + exit 3.
     let scratch = Scratch::new("cli-mismatch-same");
@@ -258,7 +260,7 @@ fn binary_exits_3_on_build_mismatch_upgrade_and_same_version_diff_build() {
     } else {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     };
-    let diff_build_server = MockSteady::start(
+    let diff_build_steady = MockSteady::start(
         scratch.socket(),
         Build {
             version: current.version,
@@ -272,5 +274,5 @@ fn binary_exits_3_on_build_mismatch_upgrade_and_same_version_diff_build() {
     assert_eq!(output.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("stead steady restart"), "{stderr}");
-    drop(diff_build_server);
+    drop(diff_build_steady);
 }

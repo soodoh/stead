@@ -5,9 +5,10 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use clap::Parser;
+use clap::builder::NonEmptyStringValueParser;
 use clap::error::ErrorKind;
 
-use crate::connect::{Connections, EnvironmentName, LocalConnectConfig};
+use crate::connect::{ConnectError, Connections, EnvironmentName, LocalConnectConfig};
 
 /// Frozen exit-code contract documented in `stead --help`.
 ///
@@ -78,7 +79,12 @@ impl AutoStartPolicy {
 )]
 pub struct Cli {
     /// Target Environment name (defaults to the local Environment).
-    #[arg(long, value_name = "NAME", global = true)]
+    #[arg(
+        long,
+        value_name = "NAME",
+        global = true,
+        value_parser = NonEmptyStringValueParser::new()
+    )]
     pub env: Option<String>,
 
     /// Emit machine-readable JSON output.
@@ -158,7 +164,11 @@ pub fn run_parsed(
     match connections.wait_connected(&EnvironmentName::Local, timeout) {
         Ok(_) => ExitStatus::Ok,
         Err(error) => {
-            let _ = writeln!(stderr, "stead: {error}");
+            if matches!(error, ConnectError::Rejected { .. }) {
+                let _ = writeln!(stderr, "{error}");
+            } else {
+                let _ = writeln!(stderr, "stead: {error}");
+            }
             error.exit_status()
         }
     }
@@ -237,6 +247,16 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let status = run(["stead", "--no-such-flag"], &mut stdout, &mut stderr);
+        assert_eq!(status, ExitStatus::UsageOrRequestError);
+        assert!(stdout.is_empty());
+        assert!(!stderr.is_empty());
+    }
+
+    #[test]
+    fn empty_env_flag_is_rejected_with_usage_error_code_2() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = run(["stead", "--env", ""], &mut stdout, &mut stderr);
         assert_eq!(status, ExitStatus::UsageOrRequestError);
         assert!(stdout.is_empty());
         assert!(!stderr.is_empty());

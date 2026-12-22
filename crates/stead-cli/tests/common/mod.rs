@@ -1,5 +1,5 @@
-//! Shared test harness: a real Unix socket server speaking `stead-protocol`'s
-//! `ServerSession`, plus scratch-directory helpers.
+//! Shared test harness: an in-process Steady on a real Unix socket speaking
+//! `stead-protocol`'s `ServerSession`, plus scratch-directory helpers.
 
 #![allow(dead_code)]
 
@@ -132,7 +132,7 @@ pub struct MockSteady {
 }
 
 impl MockSteady {
-    pub fn start(socket_path: PathBuf, server_build: Build) -> Self {
+    pub fn start(socket_path: PathBuf, steady_build: Build) -> Self {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -155,7 +155,7 @@ impl MockSteady {
                         if let Ok(cloned) = stream.try_clone() {
                             streams_loop.lock().unwrap().push(cloned);
                         }
-                        let build = server_build.clone();
+                        let build = steady_build.clone();
                         let stop_conn = Arc::clone(&stop_loop);
                         conns.push(thread::spawn(move || {
                             serve_connection(stream, env_id, build, stop_conn);
