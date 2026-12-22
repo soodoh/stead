@@ -134,8 +134,9 @@ pub struct Item {
     /// The item's id.
     pub id: ItemId,
     /// The Turn the item belongs to. [`fold`] sets it from the Turn id of the entry that
-    /// created the item, so it travels in snapshots; an item inside a create entry leaves it
-    /// out.
+    /// created the item, or from a later [`Patch::SetTurn`], so it travels in snapshots; an
+    /// item inside a create entry leaves it out. On a user message it is the Turn that takes
+    /// the message: see [`ItemKind::UserMessage`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
     /// The Subagent the item belongs to, or `None` for the Thread itself.
@@ -201,6 +202,17 @@ pub enum ItemKind {
         outcome: TurnOutcome,
     },
     /// A message the user sent.
+    ///
+    /// A [`Origin::Live`] message outside any Subagent gets its Turn once, from the entry that
+    /// creates it or from exactly one [`Patch::SetTurn`], and keeps it. So its
+    /// [`Item::turn_id`] says what has become of it:
+    ///
+    /// - None: it waits for a Turn. A message kept for the Harness's next process gets no entry
+    ///   until a process takes it or Steady gives up on it.
+    /// - A Turn: that Turn took it. When Steady gave up on the message, it is a Turn Steady
+    ///   wrote for that, whose [`ItemKind::TurnFinished`] has the outcome.
+    ///
+    /// The Thread is working exactly when a Turn is running or such a message waits.
     UserMessage {
         /// The message text.
         text: String,
@@ -362,10 +374,21 @@ pub enum Patch {
         /// The new status.
         status: ItemStatus,
     },
-    /// Records the Harness's own id for the item.
+    /// Records the Harness's own id for the item. It says nothing else about the item: which
+    /// Turn takes a message is for [`Patch::SetTurn`] to say.
     SetAnchor {
         /// The Harness's id.
         anchor: HarnessAnchor,
+    },
+    /// Records the Turn that takes the item, for a message that was sent before its Turn was
+    /// known.
+    ///
+    /// Its entry belongs to that same Turn, and comes after the Turn's
+    /// [`ItemKind::TurnStarted`] and before its [`ItemKind::TurnFinished`]. Only the entries
+    /// Steady added to logs from before this patch existed come later, at the end of the log.
+    SetTurn {
+        /// The Turn.
+        turn_id: TurnId,
     },
     /// Records the answer to an item that waited on the user.
     Resolve {
@@ -394,6 +417,7 @@ impl Patch {
         "append_output",
         "set_status",
         "set_anchor",
+        "set_turn",
         "resolve",
         "mark_rewound",
         "unknown",

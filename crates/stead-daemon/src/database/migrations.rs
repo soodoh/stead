@@ -157,6 +157,68 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE new_outbox RENAME TO outbox;
     CREATE INDEX outbox_by_thread ON outbox (thread_id, position);
 ",
+    "
+    -- No Thread log said which Turn took each message before this. So every message the
+    -- Harness isn't still to take gets the `set_turn` entry it lacks, at the end of its log:
+    -- a client that resumes from an earlier entry must be sent it.
+    WITH
+    messages AS MATERIALIZED (
+        SELECT thread_id, seq,
+            entry ->> '$.body.item.id' AS item_id,
+            entry ->> '$.timestamp' AS timestamp
+        FROM thread_log
+        WHERE entry ->> '$.body.item.type' = 'user_message'
+            AND entry ->> '$.body.item.scope' IS NULL
+            AND entry ->> '$.turn_id' IS NULL
+    ),
+    echoes AS MATERIALIZED (
+        SELECT thread_id, seq,
+            entry ->> '$.body.item_id' AS item_id,
+            entry ->> '$.turn_id' AS turn_id
+        FROM thread_log
+        WHERE entry ->> '$.body.patch.type' = 'set_anchor'
+    ),
+    turns AS MATERIALIZED (
+        SELECT thread_id, seq, entry ->> '$.turn_id' AS turn_id
+        FROM thread_log
+        WHERE entry ->> '$.body.item.type' = 'turn_started'
+    ),
+    accepted AS MATERIALIZED (
+        SELECT thread_id, value AS item_id
+        FROM harness_sessions, json_each(mapping_state, '$.accepted')
+    ),
+    -- The Turn the message was echoed in. One echoed between Turns, or never, got the next.
+    taken AS (
+        SELECT thread_id, seq, item_id, timestamp, coalesce(
+            (SELECT turn_id FROM echoes
+             WHERE echoes.thread_id = messages.thread_id AND echoes.item_id = messages.item_id
+             ORDER BY echoes.seq LIMIT 1),
+            (SELECT turn_id FROM turns
+             WHERE turns.thread_id = messages.thread_id AND turns.seq > messages.seq
+             ORDER BY turns.seq LIMIT 1)
+        ) AS turn_id
+        FROM messages
+        WHERE (thread_id, item_id) NOT IN (SELECT thread_id, item_id FROM accepted)
+    ),
+    added AS (
+        SELECT thread_id, item_id, timestamp, turn_id,
+            (SELECT max(seq) FROM thread_log WHERE thread_log.thread_id = taken.thread_id)
+                + row_number() OVER (PARTITION BY thread_id ORDER BY seq) AS seq
+        FROM taken
+        WHERE turn_id IS NOT NULL
+    )
+    INSERT INTO thread_log (thread_id, seq, entry)
+    SELECT thread_id, seq, json_object(
+        'seq', seq,
+        'timestamp', timestamp,
+        'turn_id', turn_id,
+        'body', json_object(
+            'type', 'patch',
+            'item_id', item_id,
+            'patch', json_object('type', 'set_turn', 'turn_id', turn_id)
+        )
+    ) FROM added;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

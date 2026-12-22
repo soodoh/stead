@@ -125,7 +125,7 @@ fn a_session_and_a_streamed_turn() {
 }
 
 #[test]
-fn an_echoed_user_message_anchors_the_accepted_item_or_makes_its_own() {
+fn an_echoed_user_message_anchors_the_accepted_item_and_gets_its_turn_or_makes_its_own() {
     golden("user_messages");
 }
 
@@ -147,6 +147,31 @@ fn unrecognized_events_are_counted_and_stay_out_of_the_log() {
 #[test]
 fn a_process_that_ends_leaves_nothing_open_but_what_the_next_one_will_be_sent() {
     let state = golden("process_ended");
+    assert!(!state.is_working());
+}
+
+#[test]
+fn a_message_no_turn_took_gets_the_next_one_even_if_steady_has_to_write_it() {
+    let state = golden("messages_given_up_on");
+    assert!(!state.is_working());
+}
+
+#[test]
+fn a_thread_works_until_the_turn_of_a_message_echoed_between_turns_has_ended() {
+    let mut new_id = sequential_ids();
+    let mut state = MappingState::new(0);
+    let command_id = CommandId::new("command-1");
+    state.user_message_accepted(command_id.clone(), ItemId::new("message-1"));
+    assert!(state.is_working());
+
+    let echo = Event::new(EventKind::UserMessage {
+        command_id: Some(command_id),
+        content: Vec::new(),
+    });
+    let state = map_event(state, &echo, &mut new_id).state;
+    assert!(state.is_working());
+
+    let state = process_ended(state, TurnOutcome::Failed, &BTreeSet::new(), &mut new_id).state;
     assert!(!state.is_working());
 }
 

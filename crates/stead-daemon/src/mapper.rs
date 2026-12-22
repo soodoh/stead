@@ -43,6 +43,8 @@ pub struct MappingState {
     /// The `user_message` items Steady wrote whose echo hasn't arrived, by the command that
     /// sends each.
     accepted: BTreeMap<CommandId, ItemId>,
+    /// The unscoped `user_message` items the Harness has echoed whose Turn hasn't started.
+    echoed: Vec<ItemId>,
     /// Whether a message has been accepted, or echoed between Turns, since the last Turn
     /// started, so a Turn is due.
     turn_due: bool,
@@ -120,7 +122,8 @@ impl MappingState {
     }
 
     /// Records that Steady accepted a message, wrote its `user_message` item and will send
-    /// it with this command, so that the Harness's echo anchors that item.
+    /// it with this command, so that the Harness's echo anchors that item and gives it its
+    /// Turn. Until then the message waits, over as many processes as it is kept for.
     pub fn user_message_accepted(&mut self, command_id: CommandId, item_id: ItemId) {
         self.turn_due = true;
         self.accepted.insert(command_id, item_id);
@@ -133,14 +136,19 @@ impl MappingState {
         self.interrupt_requested |= self.turn_id.is_some() || self.is_turn_due();
     }
 
-    /// Whether a Turn is running, or is about to because the Harness has yet to take a message.
+    /// Whether a Turn is running, or an unscoped message has no Turn yet.
     pub fn is_working(&self) -> bool {
-        self.turn_id.is_some() || !self.accepted.is_empty()
+        self.turn_id.is_some() || self.is_message_waiting()
     }
 
     /// Whether a message still has a Turn to come.
     fn is_turn_due(&self) -> bool {
-        self.turn_due || !self.accepted.is_empty()
+        self.turn_due || self.is_message_waiting()
+    }
+
+    /// Whether an unscoped message has no Turn yet, which the Thread log shows too.
+    fn is_message_waiting(&self) -> bool {
+        !self.accepted.is_empty() || !self.echoed.is_empty()
     }
 }
 
@@ -165,8 +173,9 @@ pub fn map_event(state: MappingState, event: &Event, new_id: impl FnMut() -> Uli
 /// still open, with `outcome` for a running Turn.
 ///
 /// `kept` are the commands the next process will be sent. An accepted message that isn't one
-/// of them gets no Turn from the Harness any more, so it gets one here that ends at once with
-/// the same outcome.
+/// of them, or one echoed since the last Turn, gets no Turn from the Harness any more. So all
+/// of these get one here, which names each of them and ends at once with the same outcome. A
+/// message that is kept gets no entry.
 pub fn process_ended(
     state: MappingState,
     outcome: log::TurnOutcome,
@@ -334,6 +343,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.state.turn_due = false;
         self.state.turn_id = Some(TurnId::new(self.id()));
         self.create(ItemKind::TurnStarted);
+        for item_id in std::mem::take(&mut self.state.echoed) {
+            self.set_turn(item_id);
+        }
     }
 
     fn finish_turn(&mut self, outcome: log::TurnOutcome) {
@@ -353,9 +365,14 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if self.state.turn_id.is_some() {
             self.finish_turn(outcome);
         }
-        let accepted = self.state.accepted.len();
-        self.state.accepted.retain(|id, _| kept.contains(id));
-        if self.state.accepted.len() < accepted {
+        let (waiting, dropped): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            std::mem::take(&mut self.state.accepted)
+                .into_iter()
+                .partition(|(id, _)| kept.contains(id));
+        self.state.accepted = waiting;
+        // The dropped messages get their Turn as if the Harness had echoed them.
+        self.state.echoed.extend(dropped.into_values());
+        if !self.state.echoed.is_empty() {
             self.start_turn();
             self.finish_turn(outcome);
         }
@@ -380,12 +397,18 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         }
     }
 
-    /// Anchors the item Steady wrote for this message, or writes one if it wrote none.
+    /// Anchors the item Steady wrote for this message, or writes one if it wrote none. The
+    /// message's Turn is the running one, or else the next.
     fn user_message(&mut self, command_id: Option<&CommandId>, content: &[ContentBlock]) {
         if let Some(item_id) = command_id.and_then(|id| self.state.accepted.remove(id)) {
             // Echoed between Turns, the message is about to get its own.
             self.state.turn_due |= self.state.turn_id.is_none();
-            self.anchor(item_id);
+            self.anchor(item_id.clone());
+            if self.state.turn_id.is_some() {
+                self.set_turn(item_id);
+            } else {
+                self.state.echoed.push(item_id);
+            }
             return;
         }
         let mut texts = Vec::new();
@@ -402,10 +425,14 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 _ => tracing::warn!("left a block out of an echoed user message"),
             }
         }
-        self.create(ItemKind::UserMessage {
+        let item_id = self.create(ItemKind::UserMessage {
             text: texts.join("\n"),
             attachments,
         });
+        // A Subagent's message doesn't start the Thread's Turn.
+        if self.state.turn_id.is_none() && self.event.scope.is_none() {
+            self.state.echoed.push(item_id);
+        }
     }
 
     fn id(&mut self) -> String {
@@ -466,6 +493,13 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         if let Some(anchor) = &self.event.anchor {
             let anchor = harness_anchor(anchor);
             self.patch(item_id, Patch::SetAnchor { anchor });
+        }
+    }
+
+    /// Records that the running Turn takes a message.
+    fn set_turn(&mut self, item_id: ItemId) {
+        if let Some(turn_id) = self.state.turn_id.clone() {
+            self.patch(item_id, Patch::SetTurn { turn_id });
         }
     }
 

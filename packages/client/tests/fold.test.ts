@@ -145,7 +145,7 @@ describe("fold (worked examples)", () => {
 		]);
 	});
 
-	test("anchor, resolution, and rewind patch any item", () => {
+	test("anchor, turn, resolution, and rewind patch any item", () => {
 		const resolution: Resolution = {
 			answer: { decision: "allow_once" },
 			device_id: "phone",
@@ -153,6 +153,7 @@ describe("fold (worked examples)", () => {
 		const items = foldBodies([
 			createBody(makeItem("turn", { type: "turn_started" })),
 			patchBody("turn", { type: "set_anchor", anchor: "uuid-1" }),
+			patchBody("turn", { type: "set_turn", turn_id: "turn-1" }),
 			patchBody("turn", { type: "resolve", resolution }),
 			patchBody("turn", { type: "mark_rewound", rewind_id: "rewind-1" }),
 		]);
@@ -163,6 +164,7 @@ describe("fold (worked examples)", () => {
 				{ type: "turn_started" },
 				{
 					anchor: "uuid-1",
+					turn_id: "turn-1",
 					resolution,
 					rewound_by: "rewind-1",
 				},
@@ -681,7 +683,7 @@ function genItem(rng: Rng): Item {
 }
 
 function genPatch(rng: Rng): Patch {
-	switch (rng.int(0, 7)) {
+	switch (rng.int(0, 8)) {
 		case 0:
 			return { type: "append_text", text: rng.text() };
 		case 1:
@@ -694,6 +696,8 @@ function genPatch(rng: Rng): Patch {
 			return { type: "resolve", resolution: genResolution(rng) };
 		case 5:
 			return { type: "mark_rewound", rewind_id: rng.text() };
+		case 6:
+			return { type: "set_turn", turn_id: rng.text() };
 		default: {
 			const n = rng.int(-1000, 1000);
 			return {

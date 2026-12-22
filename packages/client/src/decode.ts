@@ -387,6 +387,10 @@ export function decodePatch(value: unknown): Patch | undefined {
 			return typeof value.anchor === "string"
 				? { type: "set_anchor", anchor: value.anchor }
 				: undefined;
+		case "set_turn":
+			return typeof value.turn_id === "string"
+				? { type: "set_turn", turn_id: value.turn_id }
+				: undefined;
 		case "resolve": {
 			const resolution = decodeResolution(value.resolution);
 			return resolution !== undefined

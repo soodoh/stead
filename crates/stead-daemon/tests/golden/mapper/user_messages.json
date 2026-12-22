@@ -40,6 +40,17 @@
 						"type": "turn_started"
 					}
 				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "01KCRT0000ITEM000000000001",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "00000000000000000000000001"
+					}
+				}
 			}
 		]
 	},

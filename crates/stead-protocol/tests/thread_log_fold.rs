@@ -146,7 +146,7 @@ fn a_tool_call_streams_output_and_changes_status() {
 }
 
 #[test]
-fn anchor_resolution_and_rewind_patch_any_item() {
+fn anchor_turn_resolution_and_rewind_patch_any_item() {
     let resolution = Resolution {
         answer: json!({ "decision": "allow_once" }),
         device_id: Some(DeviceId::new("phone")),
@@ -157,6 +157,12 @@ fn anchor_resolution_and_rewind_patch_any_item() {
             "turn",
             Patch::SetAnchor {
                 anchor: HarnessAnchor::new("uuid-1"),
+            },
+        ),
+        patch(
+            "turn",
+            Patch::SetTurn {
+                turn_id: TurnId::new("turn-1"),
             },
         ),
         patch(
@@ -174,6 +180,7 @@ fn anchor_resolution_and_rewind_patch_any_item() {
     ]);
     let mut expected = item("turn", ItemKind::TurnStarted);
     expected.anchor = Some(HarnessAnchor::new("uuid-1"));
+    expected.turn_id = Some(TurnId::new("turn-1"));
     expected.resolution = Some(resolution);
     expected.rewound_by = Some(RewindId::new("rewind-1"));
     assert_eq!(items.as_slice(), [expected]);
@@ -469,6 +476,9 @@ fn generated_patch() -> impl Strategy<Value = Patch> {
         status().prop_map(|status| Patch::SetStatus { status }),
         text().prop_map(|anchor| Patch::SetAnchor {
             anchor: HarnessAnchor::new(anchor)
+        }),
+        text().prop_map(|id| Patch::SetTurn {
+            turn_id: TurnId::new(id)
         }),
         resolution().prop_map(|resolution| Patch::Resolve { resolution }),
         text().prop_map(|id| Patch::MarkRewound {

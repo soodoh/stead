@@ -177,8 +177,9 @@ export type Item = {
 id: ItemId, 
 /**
  * The Turn the item belongs to. [`fold`] sets it from the Turn id of the entry that
- * created the item, so it travels in snapshots; an item inside a create entry leaves it
- * out.
+ * created the item, or from a later [`Patch::SetTurn`], so it travels in snapshots; an
+ * item inside a create entry leaves it out. On a user message it is the Turn that takes
+ * the message: see [`ItemKind::UserMessage`].
  */
 turn_id?: TurnId | null, 
 /**
@@ -312,7 +313,11 @@ status: ItemStatus, } | { "type": "set_anchor",
 /**
  * The Harness's id.
  */
-anchor: HarnessAnchor, } | { "type": "resolve", 
+anchor: HarnessAnchor, } | { "type": "set_turn", 
+/**
+ * The Turn.
+ */
+turn_id: TurnId, } | { "type": "resolve", 
 /**
  * The answer and who gave it.
  */

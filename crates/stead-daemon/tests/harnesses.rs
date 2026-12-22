@@ -56,9 +56,8 @@ fn a_message_starts_a_turn_that_streams_into_the_thread_log() {
     assert!(items[0].anchor.is_some(), "the echo anchors the message");
     assert!(items[1].turn_id.is_some());
     assert!(
-        items[2..]
-            .iter()
-            .all(|item| item.turn_id == items[1].turn_id)
+        items.iter().all(|item| item.turn_id == items[1].turn_id),
+        "the message and all that follows are in its Turn: {items:#?}"
     );
     assert_eq!(thread.state(), ThreadState::Idle);
     assert_eq!(claude.received(), ["initialize", "Hi"]);
@@ -223,10 +222,10 @@ fn a_harness_that_exits_without_taking_the_message_fails_its_turn() {
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
     thread.send("Hello?");
-    assert_eq!(
-        shape(&thread.wait_for_turns(1)),
-        ["user: Hello?", "started", "failed"]
-    );
+    let items = thread.wait_for_turns(1);
+    assert_eq!(shape(&items), ["user: Hello?", "started", "failed"]);
+    assert!(items[1].turn_id.is_some());
+    assert_eq!(items[0].turn_id, items[1].turn_id);
     assert_eq!(thread.state(), ThreadState::Idle);
 }
 
