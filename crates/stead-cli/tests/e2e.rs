@@ -152,7 +152,10 @@ fn missing_binary_message(built: &[&str]) -> String {
 fn a_binary_that_is_not_built_fails_the_test_by_name() {
     let message = missing_binary_message(&["stead"]);
     assert!(message.contains("`steady` is not built"), "{message}");
-    assert!(message.contains("cargo build --workspace"), "{message}");
+    assert!(
+        message.contains("mise run test -- -p stead-cli"),
+        "{message}"
+    );
 
     let message = missing_binary_message(&["stead", "steady"]);
     assert!(
