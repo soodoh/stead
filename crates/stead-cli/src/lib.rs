@@ -2,7 +2,8 @@
 //! (ADR 0014).
 //!
 //! - [`build`]: this binary's build identity (`version` + `git_sha`);
-//! - [`cli`]: the clap command tree, global flags, and the frozen exit-code contract;
+//! - [`cli`]: the clap command tree, global flags, the `thread` commands, output formats and
+//!   the frozen exit-code contract;
 //! - [`connect`]: local Environment socket resolution, auto-start and restart of Steady,
 //!   build-mismatch diagnostics, and per-Environment client state event streams.
 #![deny(missing_docs)]

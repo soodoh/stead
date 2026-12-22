@@ -22,6 +22,20 @@ use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::thread_log::{ItemKind, Items, ThreadId};
 use stead_protocol::{ControlFrame, UuidV7};
 
+/// Asserts that `event` delivers the entry at `cursor` to `subscription_id`.
+#[track_caller]
+fn assert_entry(event: ClientEvent, subscription_id: SubscriptionId, cursor: Cursor) {
+    let ClientEvent::ThreadLogEntry {
+        subscription_id: to,
+        cursor: at,
+        entry,
+    } = event
+    else {
+        panic!("not an entry: {event:?}");
+    };
+    assert_eq!((to, at, entry.seq), (subscription_id, cursor, cursor.seq));
+}
+
 /// The user messages in `items`.
 fn messages<'a>(items: &'a Items) -> Vec<&'a str> {
     let text = |kind: &'a ItemKind| match kind {
@@ -211,13 +225,7 @@ fn a_subscription_starts_with_a_snapshot_then_gets_live_entries() {
 
     say(&writer);
     let live = Cursor { seq: 3, ..snapshot };
-    assert_eq!(
-        next_event(&viewer),
-        ClientEvent::ThreadLogEntry {
-            subscription_id,
-            cursor: live,
-        }
-    );
+    assert_entry(next_event(&viewer), subscription_id, live);
     let (cursor, items) = viewer.thread_log(subscription_id).unwrap();
     assert_eq!(cursor, Some(live));
     assert_eq!(messages(&items), ["message 1", "message 2", "message 3"]);
@@ -242,12 +250,10 @@ fn a_subscription_resumes_after_steady_restarts_without_a_snapshot() {
     let (writer, _) = home.connect();
     say(&writer);
     // The next event is the new entry, in the same epoch: the log wasn't sent again.
-    assert_eq!(
+    assert_entry(
         next_event(&viewer),
-        ClientEvent::ThreadLogEntry {
-            subscription_id,
-            cursor: Cursor { seq: 2, ..snapshot },
-        }
+        subscription_id,
+        Cursor { seq: 2, ..snapshot },
     );
 }
 

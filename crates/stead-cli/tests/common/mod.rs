@@ -41,8 +41,9 @@ pub fn wait_for<T>(mut find: impl FnMut() -> Option<T>) -> Option<T> {
 
 pub fn scratch_dir(name: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    // Keep paths short so Unix socket paths stay well below sun_path limits.
-    let dir = std::env::temp_dir().join(format!(
+    // Keep paths short so Unix socket paths stay well below sun_path limits. That rules out
+    // `temp_dir()`: macOS's `$TMPDIR` is long enough to put a holder's socket past them.
+    let dir = Path::new("/tmp").join(format!(
         "sc-{name}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)

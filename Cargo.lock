@@ -1070,6 +1070,7 @@ dependencies = [
  "insta",
  "libc",
  "ratatui",
+ "serde",
  "serde_json",
  "stead-client",
  "stead-fake-harness",
