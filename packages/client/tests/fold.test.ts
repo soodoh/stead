@@ -1,0 +1,798 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { CodecError, decodeFrame, encodeFrame } from "../src/codec.ts";
+import { fold, foldEntries, itemsFromSnapshot } from "../src/fold.ts";
+import type {
+	Attachment,
+	Entry,
+	EntryBody,
+	InterruptReason,
+	Item,
+	ItemStatus,
+	JsonValue,
+	Origin,
+	Patch,
+	Resolution,
+	ToolKind,
+	TurnOutcome,
+} from "../src/generated/protocol.ts";
+
+const GOLDEN_DIR = resolve(
+	import.meta.dir,
+	"../../../crates/stead-protocol/tests/golden/thread_log",
+);
+
+const TIMESTAMP = "2026-12-18T09:30:00.000Z";
+
+function makeItem(
+	id: string,
+	kind:
+		| { type: "turn_started" }
+		| { type: "turn_finished"; outcome: TurnOutcome }
+		| { type: "user_message"; text: string; attachments: Attachment[] }
+		| { type: "assistant_message"; text: string }
+		| { type: "reasoning"; text: string }
+		| {
+				type: "tool_call";
+				call_id: string;
+				tool_name: string;
+				tool_kind: ToolKind;
+				input: JsonValue;
+				title: string;
+				output: string;
+				status: ItemStatus;
+		  }
+		| { type: "unknown"; name: string; raw: JsonValue },
+	common?: Partial<
+		Pick<
+			Item,
+			| "turn_id"
+			| "scope"
+			| "session_index"
+			| "anchor"
+			| "origin"
+			| "rewound_by"
+			| "resolution"
+		>
+	>,
+): Item {
+	return {
+		id,
+		session_index: common?.session_index ?? 0,
+		origin: common?.origin ?? "live",
+		...(common?.turn_id != null ? { turn_id: common.turn_id } : {}),
+		...(common?.scope != null ? { scope: common.scope } : {}),
+		...(common?.anchor != null ? { anchor: common.anchor } : {}),
+		...(common?.rewound_by != null ? { rewound_by: common.rewound_by } : {}),
+		...(common?.resolution != null ? { resolution: common.resolution } : {}),
+		...kind,
+	};
+}
+
+function assistant(text: string) {
+	return { type: "assistant_message" as const, text };
+}
+
+function toolCall(output: string, status: ItemStatus) {
+	return {
+		type: "tool_call" as const,
+		call_id: "toolu_1",
+		tool_name: "Bash",
+		tool_kind: "command" as const,
+		input: { command: "cargo test" },
+		title: "cargo test",
+		output,
+		status,
+	};
+}
+
+function createBody(item: Item): EntryBody {
+	return { type: "create", item };
+}
+
+function patchBody(itemId: string, patch: Patch): EntryBody {
+	return { type: "patch", item_id: itemId, patch };
+}
+
+function foldBodies(bodies: EntryBody[]): Item[] {
+	const entries: Entry[] = bodies.map((body, idx) => ({
+		seq: idx + 1,
+		timestamp: TIMESTAMP,
+		body,
+	}));
+	return foldEntries([], entries);
+}
+
+describe("fold (worked examples)", () => {
+	test("streamed text appends to an assistant message and reasoning", () => {
+		const items = foldBodies([
+			createBody(makeItem("think", { type: "reasoning", text: "" })),
+			createBody(makeItem("say", assistant("I'll"))),
+			patchBody("think", { type: "append_text", text: "The test" }),
+			patchBody("say", { type: "append_text", text: " run" }),
+			patchBody("think", { type: "append_text", text: " expects 3." }),
+			patchBody("say", { type: "append_text", text: " the tests." }),
+		]);
+
+		expect(items).toEqual([
+			makeItem("think", { type: "reasoning", text: "The test expects 3." }),
+			makeItem("say", assistant("I'll run the tests.")),
+		]);
+	});
+
+	test("a tool call streams output and changes status", () => {
+		const items = foldBodies([
+			createBody(makeItem("call", toolCall("", "pending"))),
+			patchBody("call", { type: "set_status", status: "in_progress" }),
+			patchBody("call", {
+				type: "append_output",
+				output: "running 3 tests\n",
+			}),
+			patchBody("call", {
+				type: "append_output",
+				output: "test result: ok\n",
+			}),
+			patchBody("call", { type: "set_status", status: "completed" }),
+		]);
+
+		expect(items).toEqual([
+			makeItem(
+				"call",
+				toolCall("running 3 tests\ntest result: ok\n", "completed"),
+			),
+		]);
+	});
+
+	test("anchor, resolution, and rewind patch any item", () => {
+		const resolution: Resolution = {
+			answer: { decision: "allow_once" },
+			device_id: "phone",
+		};
+		const items = foldBodies([
+			createBody(makeItem("turn", { type: "turn_started" })),
+			patchBody("turn", { type: "set_anchor", anchor: "uuid-1" }),
+			patchBody("turn", { type: "resolve", resolution }),
+			patchBody("turn", { type: "mark_rewound", rewind_id: "rewind-1" }),
+		]);
+
+		expect(items).toEqual([
+			makeItem(
+				"turn",
+				{ type: "turn_started" },
+				{
+					anchor: "uuid-1",
+					resolution,
+					rewound_by: "rewind-1",
+				},
+			),
+		]);
+	});
+
+	test("a patch for an item outside the items is ignored", () => {
+		const items = foldBodies([
+			createBody(makeItem("say", assistant("Hi"))),
+			patchBody("older", { type: "append_text", text: "lost" }),
+			patchBody("older", {
+				type: "unknown",
+				name: "check_step",
+				raw: { type: "check_step" },
+			}),
+		]);
+
+		expect(items).toEqual([makeItem("say", assistant("Hi"))]);
+	});
+
+	test("a patch that does not fit the item kind is ignored", () => {
+		const items = foldBodies([
+			createBody(makeItem("call", toolCall("out", "pending"))),
+			createBody(makeItem("say", assistant("Hi"))),
+			patchBody("call", { type: "append_text", text: "text" }),
+			patchBody("say", { type: "append_output", output: "output" }),
+			patchBody("say", { type: "set_status", status: "failed" }),
+		]);
+
+		expect(items).toEqual([
+			makeItem("call", toolCall("out", "pending")),
+			makeItem("say", assistant("Hi")),
+		]);
+	});
+
+	test("creating an existing item replaces it in place", () => {
+		const items = foldBodies([
+			createBody(makeItem("a", assistant("first"))),
+			createBody(makeItem("b", assistant("second"))),
+			createBody(makeItem("a", assistant("replaced"))),
+		]);
+
+		expect(items).toEqual([
+			makeItem("a", assistant("replaced")),
+			makeItem("b", assistant("second")),
+		]);
+	});
+
+	test("an unknown patch becomes an unknown item after the others", () => {
+		const planned = makeItem(
+			"plan",
+			{
+				type: "unknown",
+				name: "plan",
+				raw: { type: "plan" },
+			},
+			{
+				scope: "helper",
+				session_index: 2,
+				origin: "external",
+				anchor: "uuid-1",
+			},
+		);
+
+		const items = foldBodies([
+			createBody(planned),
+			createBody(makeItem("say", assistant("Hi"))),
+			patchBody("plan", {
+				type: "unknown",
+				name: "check_step",
+				raw: { type: "check_step", step: 0 },
+			}),
+		]);
+
+		const placeholder = makeItem(
+			"plan#3",
+			{
+				type: "unknown",
+				name: "check_step",
+				raw: { type: "check_step", step: 0 },
+			},
+			{
+				scope: "helper",
+				session_index: 2,
+				origin: "external",
+			},
+		);
+
+		expect(items).toEqual([
+			planned,
+			makeItem("say", assistant("Hi")),
+			placeholder,
+		]);
+	});
+
+	test("raw unknown item kinds and patches fold into unknown placeholders without error", () => {
+		const rawCreateEntry = {
+			seq: 1,
+			timestamp: TIMESTAMP,
+			turn_id: "turn-1",
+			body: {
+				type: "create",
+				item: {
+					id: "future-item",
+					session_index: 1,
+					origin: "live",
+					type: "plan",
+					steps: ["Read", "Fix"],
+				},
+			},
+		} as unknown as Entry;
+
+		const rawPatchEntry = {
+			seq: 2,
+			timestamp: TIMESTAMP,
+			turn_id: "turn-1",
+			body: {
+				type: "patch",
+				item_id: "future-item",
+				patch: {
+					type: "check_step",
+					step: 0,
+				},
+			},
+		} as unknown as Entry;
+
+		const items = foldEntries([], [rawCreateEntry, rawPatchEntry]);
+		expect(items).toEqual([
+			{
+				id: "future-item",
+				turn_id: "turn-1",
+				session_index: 1,
+				origin: "live",
+				type: "unknown",
+				name: "plan",
+				raw: { type: "plan", steps: ["Read", "Fix"] },
+			},
+			{
+				id: "future-item#2",
+				turn_id: "turn-1",
+				session_index: 1,
+				origin: "live",
+				type: "unknown",
+				name: "check_step",
+				raw: { type: "check_step", step: 0 },
+			},
+		]);
+	});
+
+	test("an item takes the turn_id of the entry that created it (or omits it when absent)", () => {
+		const created = makeItem("say", assistant("Hi"), { turn_id: "ignored" });
+		const createdNoTurn = makeItem("second", assistant("Bye"), {
+			turn_id: "also-ignored",
+		});
+
+		const log: Entry[] = [
+			{
+				seq: 1,
+				timestamp: TIMESTAMP,
+				turn_id: "turn-1",
+				body: createBody(created),
+			},
+			{
+				seq: 2,
+				timestamp: TIMESTAMP,
+				turn_id: "turn-2",
+				body: patchBody("say", {
+					type: "unknown",
+					name: "react",
+					raw: { type: "react" },
+				}),
+			},
+			{
+				seq: 3,
+				timestamp: TIMESTAMP,
+				body: createBody(createdNoTurn),
+			},
+		];
+
+		const items = foldEntries([], log);
+		expect(items.map((it) => it.turn_id)).toEqual([
+			"turn-1",
+			"turn-2",
+			undefined,
+		]);
+		expect(Object.hasOwn(items[2] as object, "turn_id")).toBe(false);
+	});
+
+	test("itemsFromSnapshot keeps the last item sharing an id at the first position", () => {
+		const snapshot = itemsFromSnapshot([
+			makeItem("a", assistant("first")),
+			makeItem("b", assistant("second")),
+			makeItem("a", assistant("replaced")),
+		]);
+		expect(snapshot).toEqual([
+			makeItem("a", assistant("replaced")),
+			makeItem("b", assistant("second")),
+		]);
+	});
+
+	test("fold does not mutate previous item arrays or item objects", () => {
+		const initial = fold([], {
+			seq: 1,
+			timestamp: TIMESTAMP,
+			body: createBody(makeItem("say", assistant("Hello"))),
+		});
+		const afterPatch = fold(initial, {
+			seq: 2,
+			timestamp: TIMESTAMP,
+			body: patchBody("say", { type: "append_text", text: ", world" }),
+		});
+
+		expect(initial).toEqual([makeItem("say", assistant("Hello"))]);
+		expect(afterPatch).toEqual([makeItem("say", assistant("Hello, world"))]);
+		expect(afterPatch).not.toBe(initial);
+		expect(afterPatch[0]).not.toBe(initial[0]);
+	});
+});
+
+describe("Thread log wire decoding (golden compatibility)", () => {
+	test("decodes unknown_item_kind golden entry into an unknown Item placeholder", () => {
+		const rawEntry = JSON.parse(
+			readFileSync(resolve(GOLDEN_DIR, "unknown_item_kind.json"), "utf8"),
+		);
+		const expectedEntry = JSON.parse(
+			readFileSync(
+				resolve(GOLDEN_DIR, "unknown_item_kind.reencoded.json"),
+				"utf8",
+			),
+		);
+
+		const decoded = decodeFrame(
+			JSON.stringify({
+				type: "thread_log_entry",
+				subscription_id: 1,
+				cursor: { epoch: "01KCRT0000EP0CH00000000001", seq: 13 },
+				entry: rawEntry,
+			}),
+		);
+		expect(decoded).toEqual({
+			kind: "control",
+			frame: {
+				type: "thread_log_entry",
+				subscription_id: 1,
+				cursor: { epoch: "01KCRT0000EP0CH00000000001", seq: 13 },
+				entry: expectedEntry,
+			},
+		});
+	});
+
+	test("decodes unknown_patch golden entry into an unknown Patch placeholder", () => {
+		const rawEntry = JSON.parse(
+			readFileSync(resolve(GOLDEN_DIR, "unknown_patch.json"), "utf8"),
+		);
+		const expectedEntry = JSON.parse(
+			readFileSync(resolve(GOLDEN_DIR, "unknown_patch.reencoded.json"), "utf8"),
+		);
+
+		const decoded = decodeFrame(
+			JSON.stringify({
+				type: "thread_log_entry",
+				subscription_id: 1,
+				cursor: { epoch: "01KCRT0000EP0CH00000000001", seq: 14 },
+				entry: rawEntry,
+			}),
+		);
+		expect(decoded).toEqual({
+			kind: "control",
+			frame: {
+				type: "thread_log_entry",
+				subscription_id: 1,
+				cursor: { epoch: "01KCRT0000EP0CH00000000001", seq: 14 },
+				entry: expectedEntry,
+			},
+		});
+	});
+
+	test("decodes unknown item kinds inside thread_log_snapshot_chunk frames", () => {
+		const decoded = decodeFrame(
+			JSON.stringify({
+				type: "thread_log_snapshot_chunk",
+				subscription_id: 1,
+				items: [
+					{
+						id: "item-1",
+						turn_id: "turn-1",
+						session_index: 0,
+						origin: "live",
+						type: "future_widget",
+						count: 42,
+					},
+				],
+			}),
+		);
+		expect(decoded).toEqual({
+			kind: "control",
+			frame: {
+				type: "thread_log_snapshot_chunk",
+				subscription_id: 1,
+				items: [
+					{
+						id: "item-1",
+						turn_id: "turn-1",
+						session_index: 0,
+						origin: "live",
+						type: "unknown",
+						name: "future_widget",
+						raw: { type: "future_widget", count: 42 },
+					},
+				],
+			},
+		});
+	});
+
+	test("rejects a known item kind or known patch with malformed fields", () => {
+		const badItemFrame = JSON.stringify({
+			type: "thread_log_entry",
+			subscription_id: 1,
+			cursor: { epoch: "01KCRT0000EP0CH00000000001", seq: 1 },
+			entry: {
+				seq: 1,
+				timestamp: TIMESTAMP,
+				body: {
+					type: "create",
+					item: {
+						id: "a",
+						session_index: 0,
+						origin: "live",
+						type: "reasoning",
+						// missing required `text`
+					},
+				},
+			},
+		});
+		expect(() => decodeFrame(badItemFrame)).toThrow(CodecError);
+
+		const badPatchFrame = JSON.stringify({
+			type: "thread_log_entry",
+			subscription_id: 1,
+			cursor: { epoch: "01KCRT0000EP0CH00000000001", seq: 2 },
+			entry: {
+				seq: 2,
+				timestamp: TIMESTAMP,
+				body: {
+					type: "patch",
+					item_id: "a",
+					patch: {
+						type: "set_status",
+						status: "not_a_real_status",
+					},
+				},
+			},
+		});
+		expect(() => decodeFrame(badPatchFrame)).toThrow(CodecError);
+	});
+});
+
+// Deterministic PRNG (Mulberry32) for property tests matching stead-protocol's Seam 2.
+class Rng {
+	private state: number;
+
+	constructor(seed: number) {
+		this.state = seed >>> 0;
+	}
+
+	nextU32(): number {
+		this.state = (this.state + 0x6d2b_79f5) >>> 0;
+		let t = Math.imul(this.state ^ (this.state >>> 15), 1 | this.state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return (t ^ (t >>> 14)) >>> 0;
+	}
+
+	int(minInclusive: number, maxExclusive: number): number {
+		return minInclusive + (this.nextU32() % (maxExclusive - minInclusive));
+	}
+
+	bool(): boolean {
+		return (this.nextU32() & 1) === 1;
+	}
+
+	pick<T>(values: readonly T[]): T {
+		const chosen = values[this.int(0, values.length)];
+		if (chosen === undefined) {
+			throw new Error("cannot pick from empty array");
+		}
+		return chosen;
+	}
+
+	optional<T>(make: () => T): T | undefined {
+		return this.bool() ? make() : undefined;
+	}
+
+	text(): string {
+		const alphabet = "abcdef \n";
+		const len = this.int(0, 7);
+		let out = "";
+		for (let i = 0; i < len; i++) {
+			out += alphabet[this.int(0, alphabet.length)];
+		}
+		return out;
+	}
+}
+
+const POOL_IDS = ["a", "b", "c", "d"] as const;
+const ORIGINS: readonly Origin[] = [
+	"live",
+	"during_takeover",
+	"external",
+	"migrated",
+];
+const TOOL_KINDS: readonly ToolKind[] = [
+	"command",
+	"edit",
+	"read",
+	"search",
+	"mcp",
+	"other",
+];
+const STATUSES: readonly ItemStatus[] = [
+	"pending",
+	"in_progress",
+	"completed",
+	"failed",
+];
+const INTERRUPT_REASONS: readonly InterruptReason[] = [
+	"user",
+	"steady_restart",
+	"holder_lost",
+];
+
+function genResolution(rng: Rng): Resolution {
+	const deviceId = rng.optional(() => rng.text());
+	return {
+		answer: rng.text(),
+		...(deviceId !== undefined ? { device_id: deviceId } : {}),
+	};
+}
+
+function genItem(rng: Rng): Item {
+	const common = {
+		turn_id: rng.optional(() => rng.text()),
+		scope: rng.optional(() => rng.text()),
+		session_index: rng.int(0, 3),
+		anchor: rng.optional(() => rng.text()),
+		origin: rng.pick(ORIGINS),
+		rewound_by: rng.optional(() => rng.text()),
+		resolution: rng.optional(() => genResolution(rng)),
+	};
+	const id = rng.pick(POOL_IDS);
+	const kindChoice = rng.int(0, 7);
+	switch (kindChoice) {
+		case 0:
+			return makeItem(id, { type: "turn_started" }, common);
+		case 1: {
+			const outcomeChoice = rng.int(0, 3);
+			const outcome: TurnOutcome =
+				outcomeChoice === 0
+					? { type: "completed" }
+					: outcomeChoice === 1
+						? { type: "failed" }
+						: { type: "interrupted", reason: rng.pick(INTERRUPT_REASONS) };
+			return makeItem(id, { type: "turn_finished", outcome }, common);
+		}
+		case 2: {
+			const count = rng.int(0, 3);
+			const attachments: Attachment[] = [];
+			for (let i = 0; i < count; i++) {
+				attachments.push(
+					rng.bool()
+						? { type: "path", path: rng.text() }
+						: { type: "content", content_ref: rng.text() },
+				);
+			}
+			return makeItem(
+				id,
+				{ type: "user_message", text: rng.text(), attachments },
+				common,
+			);
+		}
+		case 3:
+			return makeItem(
+				id,
+				{ type: "assistant_message", text: rng.text() },
+				common,
+			);
+		case 4:
+			return makeItem(id, { type: "reasoning", text: rng.text() }, common);
+		case 5: {
+			const command = rng.text();
+			return makeItem(
+				id,
+				{
+					type: "tool_call",
+					call_id: "call",
+					tool_name: "Bash",
+					tool_kind: rng.pick(TOOL_KINDS),
+					input: { command },
+					title: command,
+					output: rng.text(),
+					status: rng.pick(STATUSES),
+				},
+				common,
+			);
+		}
+		default: {
+			const name = rng.pick(["plan", "notice"] as const);
+			const n = rng.int(-1000, 1000);
+			return makeItem(
+				id,
+				{ type: "unknown", name, raw: { type: name, n } },
+				common,
+			);
+		}
+	}
+}
+
+function genPatch(rng: Rng): Patch {
+	switch (rng.int(0, 7)) {
+		case 0:
+			return { type: "append_text", text: rng.text() };
+		case 1:
+			return { type: "append_output", output: rng.text() };
+		case 2:
+			return { type: "set_status", status: rng.pick(STATUSES) };
+		case 3:
+			return { type: "set_anchor", anchor: rng.text() };
+		case 4:
+			return { type: "resolve", resolution: genResolution(rng) };
+		case 5:
+			return { type: "mark_rewound", rewind_id: rng.text() };
+		default: {
+			const n = rng.int(-1000, 1000);
+			return {
+				type: "unknown",
+				name: "check_step",
+				raw: { type: "check_step", n },
+			};
+		}
+	}
+}
+
+function genLog(rng: Rng): Entry[] {
+	const len = rng.int(0, 40);
+	const log: Entry[] = [];
+	for (let i = 0; i < len; i++) {
+		const turnId = rng.optional(() => rng.text());
+		const body: EntryBody = rng.bool()
+			? { type: "create", item: genItem(rng) }
+			: { type: "patch", item_id: rng.pick(POOL_IDS), patch: genPatch(rng) };
+		log.push({
+			seq: i + 1,
+			timestamp: TIMESTAMP,
+			...(turnId !== undefined ? { turn_id: turnId } : {}),
+			body,
+		});
+	}
+	return log;
+}
+
+describe("fold properties (#92 seam 2)", () => {
+	test("applying entries one at a time or via a snapshot at any split gives the same items", () => {
+		const rng = new Rng(0x5eed_0335);
+		const CASES = 300;
+
+		for (let c = 0; c < CASES; c++) {
+			const log = genLog(rng);
+			const split = rng.int(0, log.length + 1);
+
+			const oneAtATime = log.reduce<Item[]>(
+				(items, entry) => fold(items, entry),
+				[],
+			);
+
+			const before = log
+				.slice(0, split)
+				.reduce<Item[]>((items, entry) => fold(items, entry), []);
+
+			// Round-trip the snapshot over the wire as a snapshot chunk, matching Steady -> client.
+			const wireSnapshot = encodeFrame({
+				kind: "control",
+				frame: {
+					type: "thread_log_snapshot_chunk",
+					subscription_id: 1,
+					items: before,
+				},
+			});
+			const decodedSnapshot = decodeFrame(wireSnapshot);
+			expect(decodedSnapshot.kind).toBe("control");
+			if (
+				decodedSnapshot.kind !== "control" ||
+				decodedSnapshot.frame.type !== "thread_log_snapshot_chunk"
+			) {
+				throw new Error("unexpected decoded frame");
+			}
+			const snapshot = itemsFromSnapshot(decodedSnapshot.frame.items);
+
+			const resumed = log
+				.slice(split)
+				.reduce<Item[]>((items, entry) => fold(items, entry), snapshot);
+
+			expect(
+				resumed,
+				`case ${c} (len=${log.length}, split=${split}) diverged`,
+			).toEqual(oneAtATime);
+		}
+	});
+
+	test("every generated entry survives wire encodeFrame/decodeFrame unchanged", () => {
+		const rng = new Rng(0x5eed_cafe);
+		const CASES = 100;
+
+		for (let c = 0; c < CASES; c++) {
+			const log = genLog(rng);
+			for (const entry of log) {
+				const frame = {
+					kind: "control" as const,
+					frame: {
+						type: "thread_log_entry" as const,
+						subscription_id: 1,
+						cursor: {
+							epoch: "01KCRT0000EP0CH00000000001",
+							seq: entry.seq,
+						},
+						entry,
+					},
+				};
+				const wire = encodeFrame(frame);
+				const decoded = decodeFrame(wire);
+				expect(decoded).toEqual(frame);
+			}
+		}
+	});
+});

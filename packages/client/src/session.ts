@@ -1,15 +1,23 @@
 import type { Frame } from "./codec.ts";
+import { fold, itemsFromSnapshot } from "./fold.ts";
 import type {
 	Auth,
 	Build,
 	ClientKind,
 	ControlFrame,
+	Cursor,
 	Hello,
+	Item,
 	RejectReason,
 	RequestBody,
 	RequestError,
 	Response,
 	ResponseBody,
+	Stream,
+	ThreadId,
+	ThreadLogEntry,
+	ThreadLogSnapshotChunk,
+	ThreadLogSnapshotEnd,
 	Ulid,
 	UuidV7,
 } from "./generated/protocol.ts";
@@ -52,6 +60,19 @@ export function localClientConfig(
 export type RequestId = number;
 
 /**
+ * The client's u32 id for a subscription, unique among its subscriptions on a connection.
+ */
+export type SubscriptionId = number;
+
+/** Folded state of one Thread log subscription at its last committed cursor. */
+export interface ThreadLogState {
+	readonly threadId: ThreadId;
+	readonly subscriptionId: SubscriptionId;
+	readonly cursor: Cursor | undefined;
+	readonly items: readonly Item[];
+}
+
+/**
  * One client state event, matching `stead-client`'s `ClientEvent` JSON shape
  * asserted on by `fixtures/protocol/`.
  */
@@ -62,7 +83,30 @@ export type ClientEvent =
 	| ({ type: "response"; request_id: RequestId } & (
 			| { result: ResponseBody }
 			| { error: RequestError }
-	  ));
+	  ))
+	| { type: "subscribed"; subscription_id: SubscriptionId }
+	| {
+			type: "subscribe_failed";
+			subscription_id: SubscriptionId;
+			error: RequestError;
+	  }
+	| { type: "unsubscribed"; subscription_id: SubscriptionId }
+	| {
+			type: "unsubscribe_failed";
+			subscription_id: SubscriptionId;
+			error: RequestError;
+	  }
+	| {
+			type: "thread_log_snapshot";
+			subscription_id: SubscriptionId;
+			cursor: Cursor;
+			items: readonly Item[];
+	  }
+	| {
+			type: "thread_log_entry";
+			subscription_id: SubscriptionId;
+			cursor: Cursor;
+	  };
 
 /** Exponential reconnect backoff with jitter. */
 export interface BackoffConfig {
@@ -113,6 +157,19 @@ interface TrackedRequest {
 	body: RequestBody;
 	clientRequestId: UuidV7 | undefined;
 }
+
+interface ThreadLogSubscription {
+	threadId: ThreadId;
+	committed: Cursor | undefined;
+	items: readonly Item[];
+	/** Chunks buffered for an in-progress snapshot until `thread_log_snapshot_end`. */
+	snapshot: Item[] | undefined;
+}
+
+type InFlight =
+	| { kind: "request"; requestId: RequestId }
+	| { kind: "subscribe"; subscriptionId: SubscriptionId }
+	| { kind: "unsubscribe"; subscriptionId: SubscriptionId };
 
 class RetrySchedule {
 	private readonly initialMs: number;
@@ -193,8 +250,17 @@ export class ClientSession {
 	private outputs: SessionOutput[] = [];
 	private nextRequestId = 1;
 	private readonly requests = new Map<RequestId, TrackedRequest>();
+	private readonly subscriptions = new Map<
+		SubscriptionId,
+		ThreadLogSubscription
+	>();
+	/**
+	 * Subscription ids whose `unsubscribe` has not yet been answered, held back from
+	 * reuse so a late frame for the old subscription cannot land in a new one.
+	 */
+	private readonly closing = new Map<SubscriptionId, number>();
 	private nextWireId = 1;
-	private readonly inFlight = new Map<number, RequestId>();
+	private readonly inFlight = new Map<number, InFlight>();
 
 	constructor(config: ClientConfig, options?: ClientSessionOptions) {
 		const capabilities = [...new Set(config.capabilities ?? [])].sort();
@@ -233,7 +299,7 @@ export class ClientSession {
 			if (this.state.kind === "open") {
 				this.emitEvent({ type: "disconnected" });
 			}
-			this.clearConnectionState();
+			this.clearConnectionState(true);
 		}
 		this.state = { kind: "awaiting_server_hello" };
 	}
@@ -259,12 +325,12 @@ export class ClientSession {
 				return;
 			case "open":
 				this.emitEvent({ type: "disconnected" });
-				this.clearConnectionState();
+				this.clearConnectionState(true);
 				this.scheduleReconnect(nowMs);
 				return;
 			case "awaiting_server_hello":
 			case "awaiting_welcome":
-				this.clearConnectionState();
+				this.clearConnectionState(true);
 				this.scheduleReconnect(nowMs);
 				return;
 		}
@@ -309,8 +375,21 @@ export class ClientSession {
 			this.outputs.push({ kind: "close" });
 			return;
 		}
-		if (this.state.kind === "open" && control.type === "response") {
-			this.handleResponse(control);
+		if (this.state.kind === "open") {
+			switch (control.type) {
+				case "response":
+					this.handleResponse(control);
+					break;
+				case "thread_log_snapshot_chunk":
+					this.handleSnapshotChunk(control);
+					break;
+				case "thread_log_snapshot_end":
+					this.handleSnapshotEnd(control);
+					break;
+				case "thread_log_entry":
+					this.handleEntry(control);
+					break;
+			}
 		}
 	}
 
@@ -331,6 +410,79 @@ export class ClientSession {
 		return requestId;
 	}
 
+	/**
+	 * Subscribes to the Thread log of `threadId` under the lowest free subscription id,
+	 * now if open or else once connected. Resumes from `cursor` when provided, and starts
+	 * with a snapshot otherwise.
+	 */
+	subscribeThreadLog(
+		threadId: ThreadId,
+		cursor?: Cursor | null,
+	): SubscriptionId {
+		let subscriptionId = 1;
+		while (
+			this.subscriptions.has(subscriptionId) ||
+			this.closing.has(subscriptionId)
+		) {
+			subscriptionId++;
+		}
+		this.subscriptions.set(subscriptionId, {
+			threadId,
+			committed:
+				cursor != null ? { epoch: cursor.epoch, seq: cursor.seq } : undefined,
+			items: [],
+			snapshot: undefined,
+		});
+		if (this.state.kind === "open") {
+			this.sendSubscribe(subscriptionId);
+		}
+		return subscriptionId;
+	}
+
+	/**
+	 * Ends a subscription. The session forgets it immediately and delivers nothing more for
+	 * it. If open, it sends `unsubscribe` and reports the answer; otherwise it emits
+	 * `unsubscribed` straight away.
+	 */
+	unsubscribe(subscriptionId: SubscriptionId): void {
+		this.subscriptions.delete(subscriptionId);
+		if (this.state.kind !== "open") {
+			this.emitEvent({ type: "unsubscribed", subscription_id: subscriptionId });
+			return;
+		}
+		this.closing.set(
+			subscriptionId,
+			(this.closing.get(subscriptionId) ?? 0) + 1,
+		);
+		this.sendWire({ kind: "unsubscribe", subscriptionId }, undefined, {
+			type: "unsubscribe",
+			subscription_id: subscriptionId,
+		});
+	}
+
+	/**
+	 * The folded items a Thread log subscription currently holds and the cursor committed
+	 * with them, or `undefined` when no such subscription is open.
+	 */
+	threadLog(subscriptionId: SubscriptionId): ThreadLogState | undefined {
+		const subscription = this.subscriptions.get(subscriptionId);
+		if (subscription === undefined) {
+			return undefined;
+		}
+		return {
+			threadId: subscription.threadId,
+			subscriptionId,
+			cursor:
+				subscription.committed !== undefined
+					? {
+							epoch: subscription.committed.epoch,
+							seq: subscription.committed.seq,
+						}
+					: undefined,
+			items: subscription.items,
+		};
+	}
+
 	/** Permanently closes the session so it stops reconnecting. */
 	close(): void {
 		if (this.state.kind === "closed") {
@@ -342,7 +494,7 @@ export class ClientSession {
 			this.state.kind === "awaiting_welcome" ||
 			this.state.kind === "open";
 		this.state = { kind: "closed" };
-		this.clearConnectionState();
+		this.clearConnectionState(false);
 		if (hadTransport) {
 			this.outputs.push({ kind: "close" });
 		}
@@ -386,58 +538,216 @@ export class ClientSession {
 		this.state = { kind: "open" };
 		this.retry.reset();
 		this.emitEvent({ type: "connected", environment_id: environmentId });
+		const subscriptionIds = [...this.subscriptions.keys()].sort(
+			(a, b) => a - b,
+		);
+		for (const subscriptionId of subscriptionIds) {
+			this.sendSubscribe(subscriptionId);
+		}
 		for (const [requestId, tracked] of this.requests) {
 			this.sendRequest(requestId, tracked);
 		}
 	}
 
 	private handleResponse(response: Response): void {
-		const requestId = this.inFlight.get(response.id);
-		if (requestId === undefined) {
+		const tracked = this.inFlight.get(response.id);
+		if (tracked === undefined) {
 			return;
 		}
 		this.inFlight.delete(response.id);
-		this.requests.delete(requestId);
-		if ("result" in response) {
-			this.emitEvent({
-				type: "response",
-				request_id: requestId,
-				result: response.result,
-			});
-		} else {
-			this.emitEvent({
-				type: "response",
-				request_id: requestId,
-				error: response.error,
-			});
+		switch (tracked.kind) {
+			case "request": {
+				this.requests.delete(tracked.requestId);
+				if ("result" in response) {
+					this.emitEvent({
+						type: "response",
+						request_id: tracked.requestId,
+						result: response.result,
+					});
+				} else {
+					this.emitEvent({
+						type: "response",
+						request_id: tracked.requestId,
+						error: response.error,
+					});
+				}
+				return;
+			}
+			case "subscribe": {
+				if ("result" in response) {
+					if (
+						response.result.type === "subscribed" &&
+						this.subscriptions.has(tracked.subscriptionId)
+					) {
+						this.emitEvent({
+							type: "subscribed",
+							subscription_id: tracked.subscriptionId,
+						});
+					}
+				} else if (this.subscriptions.delete(tracked.subscriptionId)) {
+					this.emitEvent({
+						type: "subscribe_failed",
+						subscription_id: tracked.subscriptionId,
+						error: response.error,
+					});
+				}
+				return;
+			}
+			case "unsubscribe": {
+				const waiting = this.closing.get(tracked.subscriptionId);
+				if (waiting !== undefined) {
+					if (waiting <= 1) {
+						this.closing.delete(tracked.subscriptionId);
+					} else {
+						this.closing.set(tracked.subscriptionId, waiting - 1);
+					}
+				}
+				if ("error" in response) {
+					this.emitEvent({
+						type: "unsubscribe_failed",
+						subscription_id: tracked.subscriptionId,
+						error: response.error,
+					});
+				} else {
+					this.emitEvent({
+						type: "unsubscribed",
+						subscription_id: tracked.subscriptionId,
+					});
+				}
+				return;
+			}
 		}
+	}
+
+	private handleSnapshotChunk(chunk: ThreadLogSnapshotChunk): void {
+		const subscription = this.subscriptions.get(chunk.subscription_id);
+		if (subscription === undefined) {
+			return;
+		}
+		if (subscription.snapshot === undefined) {
+			subscription.snapshot = [];
+		}
+		subscription.snapshot.push(...chunk.items);
+	}
+
+	private handleSnapshotEnd(end: ThreadLogSnapshotEnd): void {
+		const subscription = this.subscriptions.get(end.subscription_id);
+		if (subscription === undefined) {
+			return;
+		}
+		const buffered = subscription.snapshot ?? [];
+		subscription.snapshot = undefined;
+		const items = itemsFromSnapshot(buffered);
+		const cursor: Cursor = { epoch: end.cursor.epoch, seq: end.cursor.seq };
+		subscription.items = items;
+		subscription.committed = cursor;
+		this.emitEvent({
+			type: "thread_log_snapshot",
+			subscription_id: end.subscription_id,
+			cursor: { epoch: cursor.epoch, seq: cursor.seq },
+			items,
+		});
+	}
+
+	private handleEntry(msg: ThreadLogEntry): void {
+		const subscription = this.subscriptions.get(msg.subscription_id);
+		if (subscription === undefined) {
+			return;
+		}
+		// An entry the subscription already holds changes nothing.
+		if (
+			subscription.committed !== undefined &&
+			subscription.committed.epoch === msg.cursor.epoch &&
+			subscription.committed.seq >= msg.cursor.seq
+		) {
+			return;
+		}
+		const cursor: Cursor = { epoch: msg.cursor.epoch, seq: msg.cursor.seq };
+		subscription.items = fold(subscription.items, msg.entry);
+		subscription.committed = cursor;
+		this.emitEvent({
+			type: "thread_log_entry",
+			subscription_id: msg.subscription_id,
+			cursor: { epoch: cursor.epoch, seq: cursor.seq },
+		});
+	}
+
+	private sendSubscribe(subscriptionId: SubscriptionId): void {
+		const subscription = this.subscriptions.get(subscriptionId);
+		if (subscription === undefined) {
+			return;
+		}
+		const stream: Stream =
+			subscription.committed !== undefined
+				? {
+						type: "thread_log",
+						thread_id: subscription.threadId,
+						cursor: {
+							epoch: subscription.committed.epoch,
+							seq: subscription.committed.seq,
+						},
+					}
+				: {
+						type: "thread_log",
+						thread_id: subscription.threadId,
+					};
+		this.sendWire({ kind: "subscribe", subscriptionId }, undefined, {
+			type: "subscribe",
+			subscription_id: subscriptionId,
+			stream,
+		});
 	}
 
 	private sendRequest(requestId: RequestId, tracked: TrackedRequest): void {
+		this.sendWire(
+			{ kind: "request", requestId },
+			tracked.clientRequestId,
+			tracked.body,
+		);
+	}
+
+	private sendWire(
+		inFlight: InFlight,
+		clientRequestId: UuidV7 | undefined,
+		body: RequestBody,
+	): void {
 		const wireId = this.nextWireId++;
-		this.inFlight.set(wireId, requestId);
-		if (tracked.clientRequestId !== undefined) {
+		this.inFlight.set(wireId, inFlight);
+		if (clientRequestId !== undefined) {
 			this.sendControl({
 				type: "request",
 				id: wireId,
-				client_request_id: tracked.clientRequestId,
-				body: tracked.body,
+				client_request_id: clientRequestId,
+				body,
 			});
 		} else {
 			this.sendControl({
 				type: "request",
 				id: wireId,
-				body: tracked.body,
+				body,
 			});
 		}
 	}
 
-	private clearConnectionState(): void {
+	private clearConnectionState(emitClosingUnsubscribed: boolean): void {
 		this.nextWireId = 1;
 		this.inFlight.clear();
 		// Frames queued for the dropped connection belong to that connection only;
-		// tracked requests will be re-sent once the next connection is welcomed.
+		// tracked requests and subscriptions will be re-sent once the next connection is welcomed.
 		this.outputs = this.outputs.filter((output) => output.kind === "event");
+		const closingIds = [...this.closing.keys()].sort((a, b) => a - b);
+		this.closing.clear();
+		if (emitClosingUnsubscribed) {
+			for (const subscriptionId of closingIds) {
+				this.emitEvent({
+					type: "unsubscribed",
+					subscription_id: subscriptionId,
+				});
+			}
+		}
+		for (const subscription of this.subscriptions.values()) {
+			subscription.snapshot = undefined;
+		}
 	}
 
 	private scheduleReconnect(nowMs: number): void {

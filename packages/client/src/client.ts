@@ -1,10 +1,16 @@
+import { ThreadLogCache } from "./cache.ts";
 import {
 	CodecError,
 	decodeFrame,
 	encodeFrame,
 	type WireMessage,
 } from "./codec.ts";
-import type { RequestBody, UuidV7 } from "./generated/protocol.ts";
+import type {
+	Cursor,
+	RequestBody,
+	ThreadId,
+	UuidV7,
+} from "./generated/protocol.ts";
 import {
 	type BackoffConfig,
 	type ClientConfig,
@@ -12,6 +18,8 @@ import {
 	ClientSession,
 	isMutatingRequest,
 	type RequestId,
+	type SubscriptionId,
+	type ThreadLogState,
 } from "./session.ts";
 import {
 	type Clock,
@@ -96,15 +104,18 @@ interface LiveConnection {
 }
 
 /**
- * Protocol client wrapping the sans-IO `ClientSession` with a transport and reconnect clock.
+ * Protocol client wrapping the sans-IO `ClientSession` with a transport, reconnect clock,
+ * and an in-memory synced `ThreadLogCache`.
  *
- * The public interface is small: connect over a transport, send requests, and read one
- * stream of `ClientEvent`s.
+ * The public interface is small: connect over a transport, send requests, subscribe to
+ * Thread logs, read the synced cache, and consume one stream of `ClientEvent`s.
  */
 export class Client {
 	private readonly eventQueue = new EventQueue();
 	/** The client's one stream of state events, in the order they happened. */
 	readonly events: ClientEventStream = this.eventQueue;
+	/** In-memory synced cache of all subscribed Thread logs, readable via `Store`. */
+	readonly threadLogs = new ThreadLogCache();
 
 	private readonly session: ClientSession;
 	private readonly dial: TransportDialer;
@@ -152,6 +163,36 @@ export class Client {
 		return id;
 	}
 
+	/**
+	 * Subscribes to the Thread log of `threadId`, resuming from `cursor` when provided
+	 * and starting with a snapshot otherwise. Survives reconnects by resuming from the
+	 * last committed cursor.
+	 */
+	subscribeThreadLog(
+		threadId: ThreadId,
+		cursor?: Cursor | null,
+	): SubscriptionId {
+		const subscriptionId = this.session.subscribeThreadLog(threadId, cursor);
+		this.syncThreadLog(subscriptionId);
+		this.flushOutputs();
+		return subscriptionId;
+	}
+
+	/** Ends a subscription and removes it from the synced cache. */
+	unsubscribe(subscriptionId: SubscriptionId): void {
+		this.session.unsubscribe(subscriptionId);
+		this.threadLogs.removeSubscription(subscriptionId);
+		this.flushOutputs();
+	}
+
+	/**
+	 * Returns the current folded state of `subscriptionId`, or `undefined` when no such
+	 * subscription is open.
+	 */
+	threadLog(subscriptionId: SubscriptionId): ThreadLogState | undefined {
+		return this.threadLogs.getSubscription(subscriptionId);
+	}
+
 	/** Closes the active connection, stops reconnecting, and ends the event stream. */
 	close(): void {
 		this.clearTickTimer();
@@ -185,6 +226,7 @@ export class Client {
 						this.scheduleTick(output.atMs);
 						break;
 					case "event":
+						this.syncCacheForEvent(output.event);
 						this.eventQueue.push(output.event);
 						break;
 				}
@@ -332,6 +374,26 @@ export class Client {
 				this.scheduleTick(remainingAt);
 			}
 		}, delayMs);
+	}
+
+	private syncCacheForEvent(event: ClientEvent): void {
+		switch (event.type) {
+			case "thread_log_snapshot":
+			case "thread_log_entry":
+				this.syncThreadLog(event.subscription_id);
+				break;
+			case "subscribe_failed":
+			case "unsubscribed":
+				this.threadLogs.removeSubscription(event.subscription_id);
+				break;
+		}
+	}
+
+	private syncThreadLog(subscriptionId: SubscriptionId): void {
+		const state = this.session.threadLog(subscriptionId);
+		if (state !== undefined) {
+			this.threadLogs.syncSubscription(state);
+		}
 	}
 
 	private clearTickTimer(): void {

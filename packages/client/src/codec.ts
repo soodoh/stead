@@ -1,4 +1,5 @@
-import type { ControlFrame } from "./generated/protocol.ts";
+import { decodeEntry, decodeItem } from "./fold.ts";
+import type { ControlFrame, Item } from "./generated/protocol.ts";
 
 /** The largest wire message either direction may carry: 16 MiB. */
 export const MAX_FRAME_LEN = 16 * 1024 * 1024;
@@ -79,11 +80,22 @@ function isBuild(value: unknown): boolean {
 	);
 }
 
+function isU32(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= 0 &&
+		value <= MAX_U32
+	);
+}
+
 function isCursor(value: unknown): boolean {
 	return (
 		isRecord(value) &&
 		typeof value.epoch === "string" &&
-		typeof value.seq === "number"
+		typeof value.seq === "number" &&
+		Number.isSafeInteger(value.seq) &&
+		value.seq >= 0
 	);
 }
 
@@ -153,14 +165,34 @@ const CONTROL_FRAME_VALIDATORS: Record<
 			? isTaggedObject(frame.result)
 			: isRequestError(frame.error);
 	},
-	thread_log_snapshot_chunk: (frame) =>
-		typeof frame.subscription_id === "number" && Array.isArray(frame.items),
+	thread_log_snapshot_chunk: (frame) => {
+		if (!isU32(frame.subscription_id) || !Array.isArray(frame.items)) {
+			return false;
+		}
+		const decodedItems: Item[] = [];
+		for (const rawItem of frame.items) {
+			const decoded = decodeItem(rawItem);
+			if (decoded === undefined) {
+				return false;
+			}
+			decodedItems.push(decoded);
+		}
+		frame.items = decodedItems;
+		return true;
+	},
 	thread_log_snapshot_end: (frame) =>
-		typeof frame.subscription_id === "number" && isCursor(frame.cursor),
-	thread_log_entry: (frame) =>
-		typeof frame.subscription_id === "number" &&
-		isCursor(frame.cursor) &&
-		isRecord(frame.entry),
+		isU32(frame.subscription_id) && isCursor(frame.cursor),
+	thread_log_entry: (frame) => {
+		if (!isU32(frame.subscription_id) || !isCursor(frame.cursor)) {
+			return false;
+		}
+		const decoded = decodeEntry(frame.entry);
+		if (decoded === undefined) {
+			return false;
+		}
+		frame.entry = decoded;
+		return true;
+	},
 	protocol_error: (frame) => typeof frame.reason === "string",
 };
 
