@@ -145,24 +145,35 @@ fn a_client_completes_the_local_handshake_and_pings() {
 }
 
 #[test]
-fn a_client_of_another_build_is_refused() {
+fn a_client_of_another_build_is_refused_and_told_which_side_to_upgrade() {
     let home = Home::new();
     let _steady = home.start(home.options());
-    let other = Build {
-        version: "0.2.0".to_owned(),
+    let same_version = Build {
+        git_sha: "0".repeat(40),
         ..build()
     };
-    let config = ClientConfig::local(other, ClientKind::Stead);
-    let client = Client::connect_unix(config, home.paths().socket());
-    assert_eq!(
-        next_event(&client),
-        ClientEvent::Rejected {
-            reason: RejectReason::BuildMismatch {
-                server_build: build(),
-                upgrade: Upgrade::Server,
-            },
-        }
-    );
+    let of = |version: &str| Build {
+        version: version.to_owned(),
+        ..same_version.clone()
+    };
+    for (client, upgrade) in [
+        (of("0.0.9"), Upgrade::Client),
+        (same_version.clone(), Upgrade::Either),
+        // This test has no `steady` next to it for Steady to upgrade into.
+        (of("0.2.0"), Upgrade::Server),
+    ] {
+        let config = ClientConfig::local(client, ClientKind::Stead);
+        let client = Client::connect_unix(config, home.paths().socket());
+        assert_eq!(
+            next_event(&client),
+            ClientEvent::Rejected {
+                reason: RejectReason::BuildMismatch {
+                    server_build: build(),
+                    upgrade,
+                },
+            }
+        );
+    }
 }
 
 #[test]

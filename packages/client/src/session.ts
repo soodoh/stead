@@ -237,6 +237,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_create":
 		case "thread_send":
 		case "thread_interrupt":
+		case "steady_restart":
 			return true;
 		default: {
 			const exhaustive: never = body;

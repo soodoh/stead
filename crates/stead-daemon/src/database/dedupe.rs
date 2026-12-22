@@ -41,24 +41,45 @@ pub fn once(
     now: Timestamp,
     apply: impl FnOnce(&mut WriteTx<'_>) -> rusqlite::Result<Outcome>,
 ) -> rusqlite::Result<Outcome> {
+    if let Some(outcome) = current(tx, key, now)? {
+        return Ok(outcome);
+    }
+    let outcome = apply(tx)?;
+    record(tx, key, now, &outcome)?;
+    Ok(outcome)
+}
+
+/// The response recorded for `key` within [`DEDUPE_WINDOW`] of `now`. It also deletes every
+/// response older than that.
+pub fn current(
+    tx: &WriteTx<'_>,
+    key: &DedupeKey,
+    now: Timestamp,
+) -> rusqlite::Result<Option<Outcome>> {
     let window = i64::try_from(DEDUPE_WINDOW.as_millis()).expect("24 hours fit");
     tx.prepare_cached("DELETE FROM dedupe WHERE recorded_at <= ?1")?
         .execute([now.unix_millis() - window])?;
-    if let Some(recorded) = recorded(tx, key)? {
-        return Ok(recorded.outcome);
-    }
-    let outcome = apply(tx)?;
+    Ok(recorded(tx, key)?.map(|recorded| recorded.outcome))
+}
+
+/// Records `outcome` as the response for `key`, in place of any it has.
+pub fn record(
+    tx: &WriteTx<'_>,
+    key: &DedupeKey,
+    now: Timestamp,
+    outcome: &Outcome,
+) -> rusqlite::Result<()> {
     tx.prepare_cached(
-        "INSERT INTO dedupe (principal, client_request_id, recorded_at, outcome)
+        "INSERT OR REPLACE INTO dedupe (principal, client_request_id, recorded_at, outcome)
          VALUES (?1, ?2, ?3, ?4)",
     )?
     .execute(params![
         principal(key),
         key.client_request_id.to_string(),
         now.unix_millis(),
-        json::encode(&outcome)?
+        json::encode(outcome)?
     ])?;
-    Ok(outcome)
+    Ok(())
 }
 
 fn principal(key: &DedupeKey) -> String {

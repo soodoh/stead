@@ -1,6 +1,9 @@
 //! A real Steady in this process, on a scratch `STEAD_HOME`, driven through `stead-client`.
 #![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 
+pub mod claude;
+pub mod process;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -83,9 +86,7 @@ impl Home {
 
     /// Makes `script`, for `sh`, the program Steady runs as `claude`.
     pub fn install(&self, script: &str) {
-        let path = self.claude();
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&self.claude(), script);
     }
 
     /// The sockets of the holders on this home.
@@ -151,6 +152,12 @@ impl Drop for Home {
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Makes `script`, for `sh`, a program at `path`.
+pub fn write_script(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn files_in(dir: &Path) -> Vec<PathBuf> {

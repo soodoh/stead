@@ -25,6 +25,9 @@ pub use crate::pipe::SpawnSpec;
 /// Read buffer size for decoding frames from a holder socket.
 const READ_BUF_LEN: usize = 64 * 1024;
 
+/// How long a holder may take to answer the client's `Hello`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Inputs to spawn a detached pipe holder via `steady hold`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HolderSpawnRequest {
@@ -222,6 +225,9 @@ impl HolderClient {
 
     /// Connects (or reconnects) to an existing holder listening at `socket_path` and
     /// completes the `Hello`/`Welcome` handshake as [`Role::Steady`].
+    ///
+    /// It fails with [`ClientError::TimedOut`] when the holder doesn't answer, as a stopped
+    /// one won't.
     pub fn connect(socket_path: impl AsRef<Path>) -> Result<Self, ClientError> {
         let stream = UnixStream::connect(socket_path)?;
         let writer_stream = stream.try_clone()?;
@@ -240,7 +246,7 @@ impl HolderClient {
             role: Role::Steady,
         })?;
 
-        match reader.next_message()? {
+        match reader.next_message_timeout(HANDSHAKE_TIMEOUT)? {
             Some(HolderMessage::Welcome { protocol_version }) => Ok(Self {
                 protocol_version,
                 reader,

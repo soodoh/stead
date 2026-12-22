@@ -1,5 +1,6 @@
 //! The running Harnesses: one runner per Thread whose Harness has a process, started by the
-//! first command for it and gone when the process ends.
+//! first command for it, or with Steady when the last one left the process running, and gone
+//! when the process ends.
 //!
 //! Steady is crash-only, so a runner keeps nothing it can't read back from the database:
 //!
@@ -11,8 +12,9 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use stead_harness::HeadlessLaunchRequest;
 use stead_harness::launch::HeadlessSession;
@@ -21,12 +23,17 @@ use stead_protocol::thread_log::ThreadId;
 use crate::connections::Clock;
 use crate::database::{Database, holders, outbox};
 use crate::paths::Paths;
+use crate::upgrade::Upgrader;
 
 mod ingest;
 mod launch;
 mod runner;
 
-use runner::Runner;
+use runner::{Recovering, Runner};
+
+/// How long the start waits for the holders to be recovered. It is half of what `steady start`
+/// and `stead` wait for Steady, so one stuck holder can't keep every client out.
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How a Harness profile launches a session in a directory.
 pub type LaunchProfile =
@@ -44,6 +51,8 @@ pub struct Context {
     pub steady_binary: PathBuf,
     /// The Harness profile every Thread runs under.
     pub launch_profile: LaunchProfile,
+    /// Upgrades Steady, but not while a holder is starting.
+    pub upgrader: Arc<Upgrader>,
 }
 
 /// What the supervisor is told.
@@ -68,7 +77,7 @@ impl Notifier {
     }
 }
 
-/// The [`Notifier`]'s other end, for [`Harnesses::start`].
+/// The [`Notifier`]'s other end, for [`Harnesses::recover`].
 pub struct Notifications(Receiver<Event>);
 
 /// A notifier, which the database needs before the Harnesses can have the database.
@@ -80,37 +89,63 @@ pub fn notifier() -> (Notifier, Notifications) {
 /// Runs the Harnesses until it is dropped. That leaves their holders running, for the next
 /// Steady.
 pub struct Harnesses {
-    events: Sender<Event>,
+    notifier: Notifier,
     supervisor: Option<JoinHandle<()>>,
 }
 
 impl Harnesses {
-    /// Starts a runner for every Thread that already has something in its outbox, and for
-    /// every one that `notifications` names from now on.
-    pub fn start(
+    /// Takes over the holders the last Steady left, with a runner for each, and starts one for
+    /// every Thread that `notifications` names from now on.
+    ///
+    /// It returns once the Thread logs have everything the holders that are there had spooled,
+    /// and the others are recorded as lost. A runner that can't get there goes on trying after
+    /// [`RECOVERY_TIMEOUT`]. Holders that the registry doesn't know are left alone.
+    pub fn recover(
         context: Context,
         notifier: &Notifier,
         notifications: Notifications,
     ) -> io::Result<Self> {
-        let events = notifier.0.clone();
         let mut supervisor = Supervisor {
             context: Arc::new(context),
-            events: events.clone(),
+            events: notifier.0.clone(),
             runners: BTreeMap::new(),
         };
+        let open = supervisor
+            .context
+            .database
+            .read(holders::open)
+            .map_err(io::Error::other)?;
+        let (recovering, recovered) = mpsc::channel();
+        for holder in open {
+            tracing::info!(holder_id = %holder.id, state = ?holder.state, "recovering a holder");
+            supervisor.start_runner(holder.thread_id, Some(recovering.clone()));
+        }
+        drop(recovering);
         let supervisor = thread::Builder::new()
             .name("steady-harnesses".to_owned())
             .spawn(move || supervisor.run(&notifications.0))?;
+        // Nothing is ever sent: the channel closes when the last runner has recovered.
+        if recovered.recv_timeout(RECOVERY_TIMEOUT) == Err(RecvTimeoutError::Timeout) {
+            tracing::error!("some holders aren't recovered yet; going on without them");
+        }
         Ok(Self {
-            events,
+            notifier: notifier.clone(),
             supervisor: Some(supervisor),
         })
+    }
+
+    /// Has every Thread with something in its outbox go on with it.
+    pub fn resume(&self, database: &Database) -> rusqlite::Result<()> {
+        for thread_id in database.read(outbox::threads)? {
+            self.notifier.command_accepted(&thread_id);
+        }
+        Ok(())
     }
 }
 
 impl Drop for Harnesses {
     fn drop(&mut self) {
-        let _ = self.events.send(Event::Stop);
+        let _ = self.notifier.0.send(Event::Stop);
         if let Some(supervisor) = self.supervisor.take() {
             let _ = supervisor.join();
         }
@@ -131,15 +166,15 @@ struct RunnerHandle {
 
 impl Supervisor {
     fn run(&mut self, inbox: &Receiver<Event>) {
-        if let Err(error) = self.pick_up() {
-            tracing::error!(%error, "cannot pick up what the last Steady left");
+        if let Err(error) = self.end_exited() {
+            tracing::error!(%error, "cannot end the holders that have done their work");
         }
         while let Ok(event) = inbox.recv() {
             match event {
                 Event::CommandAccepted(thread_id) => match self.runners.get(&thread_id) {
                     // One that is about to end leaves the command for `runner_ended`.
                     Some(runner) => runner.control.nudge(),
-                    None => self.start_runner(thread_id),
+                    None => self.start_runner(thread_id, None),
                 },
                 Event::RunnerEnded(thread_id) => self.runner_ended(thread_id),
                 Event::Stop => break,
@@ -153,13 +188,9 @@ impl Supervisor {
         }
     }
 
-    /// Finishes what the last Steady committed to and may not have got to.
-    fn pick_up(&mut self) -> rusqlite::Result<()> {
-        let (exited, waiting) = self
-            .context
-            .database
-            .read(|connection| Ok((holders::exited(connection)?, outbox::threads(connection)?)))?;
-        for holder in exited {
+    /// Ends the holders whose exit the last Steady committed and may not have acknowledged.
+    fn end_exited(&self) -> rusqlite::Result<()> {
+        for holder in self.context.database.read(holders::exited)? {
             // A holder takes its socket along once its exit is acknowledged.
             if holder.paths.socket.exists()
                 && let Err(error) = runner::acknowledge_exit(&holder.paths.socket, holder.cursor)
@@ -167,13 +198,10 @@ impl Supervisor {
                 tracing::warn!(holder_id = %holder.id, %error, "cannot end a holder");
             }
         }
-        for thread_id in waiting {
-            self.start_runner(thread_id);
-        }
         Ok(())
     }
 
-    fn start_runner(&mut self, thread_id: ThreadId) {
+    fn start_runner(&mut self, thread_id: ThreadId, recovering: Option<Recovering>) {
         let (runner, control) = Runner::new(Arc::clone(&self.context), thread_id.clone());
         let ended = Ended {
             events: self.events.clone(),
@@ -183,7 +211,7 @@ impl Supervisor {
             .name("steady-runner".to_owned())
             .spawn(move || {
                 let _ended = ended;
-                runner.run();
+                runner.run(recovering);
             });
         match thread {
             Ok(thread) => {
@@ -210,7 +238,7 @@ impl Supervisor {
             .read(|connection| outbox::accepted(connection, &thread_id));
         match waiting {
             Ok(commands) if commands.is_empty() => {}
-            Ok(_) => self.start_runner(thread_id),
+            Ok(_) => self.start_runner(thread_id, None),
             Err(error) => tracing::error!(%thread_id, %error, "cannot read a Thread's outbox"),
         }
     }

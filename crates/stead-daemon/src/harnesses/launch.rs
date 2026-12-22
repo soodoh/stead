@@ -22,6 +22,8 @@ use crate::random;
 /// It returns `None` when the process can't be started. The messages that were waiting for it
 /// have then failed. An `Err` means Steady couldn't tell or record what happened.
 pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>, Error> {
+    // To the next Steady, a holder that is registered but not started yet would be lost.
+    let _launching = context.upgrader.hold_off();
     let database = &context.database;
     let (cwd, session) = database.read(|connection| {
         Ok((

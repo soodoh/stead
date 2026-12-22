@@ -4,9 +4,11 @@
 use std::fs;
 use std::io;
 use std::ops::ControlFlow;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+
+use crate::upgrade::Upgrader;
 
 /// Binds the listener at `path`, removing a stale socket file first.
 ///
@@ -20,6 +22,15 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     UnixListener::bind(path)
 }
 
+/// Goes on listening at `path` through `listener`, which the Steady before this one in the same
+/// process bound. When that isn't what a client finds at `path`, it is closed, and there is
+/// no listener.
+pub fn adopt(listener: OwnedFd, path: &Path) -> Option<UnixListener> {
+    let listener = UnixListener::from(listener);
+    let address = listener.local_addr().ok()?;
+    (address.as_pathname() == Some(path) && path.exists()).then_some(listener)
+}
+
 /// What Steady does with a connection the listener admitted.
 pub trait ConnectionHandler {
     /// Takes over an admitted connection, and says whether to accept more.
@@ -28,13 +39,24 @@ pub trait ConnectionHandler {
 
 /// Accepts connections until `handler` breaks, passes it those whose peer's effective uid
 /// is `own_uid`, and closes the rest at once. It fails only if accepting fails for good.
+///
+/// While `upgrader` has an upgrade under way it accepts nothing, so that connections wait for
+/// the next Steady.
 pub fn serve(
     listener: &UnixListener,
+    upgrader: &Upgrader,
     own_uid: u32,
     handler: &mut impl ConnectionHandler,
 ) -> io::Result<()> {
+    // Accepting must not block, because it holds off upgrades.
+    listener.set_nonblocking(true)?;
     loop {
-        let stream = match listener.accept() {
+        wait_for_connection(listener)?;
+        let accepted = {
+            let _accepting = upgrader.hold_off();
+            listener.accept()
+        };
+        let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(error) if is_transient(&error) => {
                 tracing::warn!(%error, "accept failed");
@@ -44,10 +66,34 @@ pub fn serve(
             }
             Err(error) => return Err(error),
         };
+        // On macOS a connection starts out as its listener is.
+        if let Err(error) = stream.set_nonblocking(false) {
+            tracing::warn!(%error, "dropped a connection that can't be made to block");
+            continue;
+        }
         if let Some(stream) = admit(stream, own_uid)
             && handler.handle(stream).is_break()
         {
             return Ok(());
+        }
+    }
+}
+
+/// Waits until `listener` has a connection to accept, or an error to give.
+fn wait_for_connection(listener: &UnixListener) -> io::Result<()> {
+    let mut poll = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `poll` is one valid pollfd.
+        if unsafe { libc::poll(&mut poll, 1, -1) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
@@ -85,6 +131,17 @@ pub fn admit(stream: UnixStream, own_uid: u32) -> Option<UnixStream> {
 /// The effective uid of the process on the other end of `stream`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    Ok(peer_credentials(stream)?.uid)
+}
+
+/// The pid of the process that opened the other end of `stream`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
+    Ok(peer_credentials(stream)?.pid)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -104,7 +161,7 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(cred.uid)
+    Ok(cred)
 }
 
 /// The effective uid of the process on the other end of `stream`.
@@ -118,6 +175,27 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
         return Err(io::Error::last_os_error());
     }
     Ok(uid)
+}
+
+/// The pid of the process that opened the other end of `stream`.
+#[cfg(target_vendor = "apple")]
+pub fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `pid` and `len` are valid for writes, and `len` is `pid`'s size.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut len,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pid)
 }
 
 #[cfg(test)]
@@ -155,5 +233,20 @@ mod tests {
         let _client = UnixStream::connect(&path).unwrap();
         listener.accept().unwrap();
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_adopted_listener_keeps_the_connections_that_were_waiting() {
+        let path = std::env::temp_dir().join(format!("steady-adopt-{}.sock", std::process::id()));
+        let first = bind(&path).unwrap();
+        let mut waiting = UnixStream::connect(&path).unwrap();
+        let adopted = adopt(first.into(), &path).unwrap();
+        let (accepted, _) = adopted.accept().unwrap();
+        drop(accepted);
+        assert_eq!(waiting.read(&mut [0; 1]).unwrap(), 0);
+
+        // Clients can't find it any more.
+        fs::remove_file(&path).unwrap();
+        assert!(adopt(adopted.into(), &path).is_none());
     }
 }

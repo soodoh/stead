@@ -4,6 +4,7 @@
 use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
@@ -28,6 +29,8 @@ use crate::paths::{Paths, effective_uid};
 use crate::profile;
 use crate::session::{Requests, SteadyRequests};
 use crate::startup::{self, Recovery};
+use crate::upgrade::Upgrader;
+use crate::upgrade::descriptors::Inherited;
 
 /// `steady serve`'s exit code when another Steady holds the single-instance lock.
 /// `stead`'s auto-start treats it as "already running" (EX_TEMPFAIL in sysexits).
@@ -108,9 +111,17 @@ fn system_time() -> Timestamp {
 /// Makes Steady's directories at `paths` and takes the single-instance lock, which must be
 /// held as long as Steady runs.
 pub fn acquire(paths: &Paths) -> Result<InstanceLock, ServeError> {
+    acquire_or_adopt(paths, None)
+}
+
+/// Like [`acquire`], but keeps the lock it `inherited`, if there is one.
+fn acquire_or_adopt(paths: &Paths, inherited: Option<OwnedFd>) -> Result<InstanceLock, ServeError> {
     paths
         .prepare()
         .map_err(failed("prepare Steady's directories"))?;
+    if let Some(lock) = inherited.and_then(|file| InstanceLock::adopt(file, &paths.lock())) {
+        return Ok(lock);
+    }
     match InstanceLock::acquire(&paths.lock()) {
         Ok(lock) => Ok(lock),
         Err(LockError::AlreadyRunning) => Err(ServeError::AlreadyRunning),
@@ -120,9 +131,10 @@ pub fn acquire(paths: &Paths) -> Result<InstanceLock, ServeError> {
 
 /// Runs Steady in the foreground at `paths`: it makes the directories, takes the
 /// single-instance lock, starts the log, then runs the recovery start, whose last phase
-/// accepts connections until Steady exits.
-pub fn serve(paths: &Paths) -> Result<(), ServeError> {
-    let lock = acquire(paths)?;
+/// accepts connections until Steady exits. After an upgrade, it goes on with the lock and the
+/// listener it `inherited`.
+pub fn serve(paths: &Paths, inherited: Inherited) -> Result<(), ServeError> {
+    let lock = acquire_or_adopt(paths, inherited.lock)?;
     logging::init(&paths.log(), LevelFilter::INFO).map_err(failed("open the log"))?;
     let build = build::current();
     tracing::info!(
@@ -136,6 +148,7 @@ pub fn serve(paths: &Paths) -> Result<(), ServeError> {
         "steady starting"
     );
     let mut steady = Steady::new(paths.clone(), lock, Options::default());
+    steady.inherited_listener = inherited.local;
     startup::run(&mut steady).map_err(failed("start"))
 }
 
@@ -193,7 +206,7 @@ impl Drop for RunningSteady {
 }
 
 /// Steady's recovery start, and what each phase leaves for the ones after it. Until the
-/// settings and the recovery of holders land, the phases for them do nothing.
+/// settings land, the phase for them does nothing.
 struct Steady {
     // Fields drop in order, so the Harnesses stop before the database closes, and that before
     // the lock is released.
@@ -208,7 +221,10 @@ struct Steady {
     /// Told once connections are accepted.
     listening: Option<Sender<()>>,
     stopping: Arc<AtomicBool>,
-    _lock: InstanceLock,
+    /// The listener of the Steady that upgraded into this one.
+    inherited_listener: Option<OwnedFd>,
+    /// Holds the single-instance lock.
+    upgrader: Arc<Upgrader>,
 }
 
 impl Steady {
@@ -224,7 +240,8 @@ impl Steady {
             options,
             listening: None,
             stopping: Arc::default(),
-            _lock: lock,
+            inherited_listener: None,
+            upgrader: Arc::new(Upgrader::new(lock)),
         }
     }
 }
@@ -250,7 +267,7 @@ impl Recovery for Steady {
         Ok(())
     }
 
-    fn resume(&mut self) -> io::Result<()> {
+    fn recover_holders(&mut self) -> io::Result<()> {
         let database = self.database.as_ref().expect("the database is open");
         let notifications = self.notifications.take().expect("the phase runs once");
         let context = harnesses::Context {
@@ -259,9 +276,16 @@ impl Recovery for Steady {
             paths: self.paths.clone(),
             steady_binary: self.options.steady_binary.clone(),
             launch_profile: Arc::clone(&self.options.launch_profile),
+            upgrader: Arc::clone(&self.upgrader),
         };
-        self.harnesses = Some(Harnesses::start(context, &self.notifier, notifications)?);
+        self.harnesses = Some(Harnesses::recover(context, &self.notifier, notifications)?);
         Ok(())
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        let database = self.database.as_ref().expect("the database is open");
+        let harnesses = self.harnesses.as_ref().expect("the holders are recovered");
+        harnesses.resume(database).map_err(io::Error::other)
     }
 
     fn accept(&mut self) -> io::Result<()> {
@@ -273,16 +297,26 @@ impl Recovery for Steady {
                 Arc::clone(&self.options.requests),
                 Arc::clone(database),
                 self.connections.clone(),
+                Arc::clone(&self.upgrader),
             ),
             stopping: Arc::clone(&self.stopping),
         };
         let socket = self.paths.socket();
-        let listener = listener::bind(&socket)?;
-        tracing::info!(socket = %socket.display(), "listening");
+        let inherited = self
+            .inherited_listener
+            .take()
+            .and_then(|listener| listener::adopt(listener, &socket));
+        let is_inherited = inherited.is_some();
+        let listener = match inherited {
+            Some(listener) => listener,
+            None => listener::bind(&socket)?,
+        };
+        let listener = self.upgrader.listen(listener);
+        tracing::info!(socket = %socket.display(), inherited = is_inherited, "listening");
         if let Some(listening) = self.listening.take() {
             let _ = listening.send(());
         }
-        listener::serve(&listener, effective_uid(), &mut handler)
+        listener::serve(listener, &self.upgrader, effective_uid(), &mut handler)
     }
 }
 
