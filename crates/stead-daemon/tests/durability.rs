@@ -2,7 +2,7 @@
 //! `steady hold` and `stead-fake-harness` processes, driven through `stead-client`.
 //!
 //! Each test stops Steady over and over, at chosen [`Point`]s of its work with a holder. It
-//! finds them from outside, with a [`HolderLink`] between the two.
+//! finds them from outside, with a [`HolderProxy`] between the two.
 
 mod common;
 
@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, outcomes, says, shape};
 use common::process::{Scratch, restart, restarted};
@@ -27,7 +28,8 @@ use stead_holder::spool::Record;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::thread_log::ItemKind;
 
-/// A point of Steady's work with a holder at which it stops.
+/// A point of Steady's work with a holder at which it is cut off from it. A kill comes right
+/// there; before an `execve`, Steady first finishes what it was committing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Point {
     /// Steady has read output of a batch that it hasn't committed.
@@ -50,7 +52,12 @@ const POINTS: [Point; 5] = [
     Point::BeforeInputWritten,
 ];
 
-/// How much of the message that a [`HolderLink`] stops at still gets through.
+/// How long after the first record of a batch it is cut off: enough for Steady to have read
+/// that, and less than the 5 ms for which it waits for more before it commits. Now and then it
+/// commits sooner, because the test's message arrives.
+const INTO_BATCH: Duration = Duration::from_millis(2);
+
+/// How much of the message that a [`HolderProxy`] stops at still gets through.
 enum Passes {
     Nothing,
     Half,
@@ -58,8 +65,8 @@ enum Passes {
 }
 
 impl Point {
-    /// Whether this is where Steady sends `message` to the holder.
-    fn is_at_sent(self, message: &ClientMessage) -> Option<Passes> {
+    /// How much of `message` still gets to the holder, if this is where Steady sends it.
+    fn passes_when_sent(self, message: &ClientMessage) -> Option<Passes> {
         match (self, message) {
             (Self::BeforeAcknowledge, ClientMessage::Acknowledge { .. }) => Some(Passes::Nothing),
             (Self::AfterAcknowledge, ClientMessage::Acknowledge { .. }) => Some(Passes::Everything),
@@ -68,8 +75,8 @@ impl Point {
         }
     }
 
-    /// Whether this is where the holder sends `message` to Steady.
-    fn is_at_received(self, message: &HolderMessage) -> Option<Passes> {
+    /// How much of `message` still gets to Steady, if this is where the holder sends it.
+    fn passes_when_received(self, message: &HolderMessage) -> Option<Passes> {
         let HolderMessage::Record(record) = message else {
             return None;
         };
@@ -81,7 +88,7 @@ impl Point {
     }
 }
 
-/// Where a [`HolderLink`] stops next, and what it does there.
+/// Where a [`HolderProxy`] stops next, and what it does there.
 struct Stop {
     point: Point,
     act: Box<dyn FnOnce() + Send>,
@@ -91,7 +98,7 @@ struct Stop {
 /// Sits between a holder and every Steady that connects to it from now on, and passes on what
 /// they say until it gets to a [`Point`]. From there nothing gets through any more on that
 /// connection, whichever Steady is behind it.
-struct HolderLink {
+struct HolderProxy {
     /// Where Steady looks for the holder.
     socket: PathBuf,
     /// Where the holder is instead.
@@ -99,14 +106,14 @@ struct HolderLink {
     next_stop: Arc<Mutex<Option<Stop>>>,
 }
 
-impl HolderLink {
+impl HolderProxy {
     fn install(socket: PathBuf) -> Self {
         // As long as the original, which is close to the platform's limit.
         let holder = socket.with_extension("real");
         fs::rename(&socket, &holder).unwrap();
         let listener = UnixListener::bind(&socket).unwrap();
         let next_stop = Arc::<Mutex<Option<Stop>>>::default();
-        let link = Self {
+        let proxy = Self {
             socket,
             holder: holder.clone(),
             next_stop: Arc::clone(&next_stop),
@@ -116,27 +123,27 @@ impl HolderLink {
                 let steady = steady.unwrap();
                 // Without a holder, Steady finds the connection closed.
                 if let Ok(holder) = UnixStream::connect(&holder) {
-                    connect(&steady, &holder, &next_stop);
+                    relay(&steady, &holder, &next_stop);
                 }
             }
         });
-        link
+        proxy
     }
 
     /// Stops at the next `point`: it runs `act` right there, and then says so.
     fn stop_at(&self, point: Point, act: impl FnOnce() + Send + 'static) -> Receiver<()> {
-        let (reached, is_reached) = mpsc::channel();
+        let (reached, stopped) = mpsc::channel();
         let stop = Stop {
             point,
             act: Box::new(act),
             reached,
         };
         *self.next_stop.lock().unwrap() = Some(stop);
-        is_reached
+        stopped
     }
 }
 
-impl Drop for HolderLink {
+impl Drop for HolderProxy {
     fn drop(&mut self) {
         // The scratch directory ends the holder, and may not get through to it here.
         let _ = fs::rename(&self.holder, &self.socket);
@@ -144,16 +151,16 @@ impl Drop for HolderLink {
 }
 
 /// Passes on what Steady and the holder say to each other, in the background.
-fn connect(steady: &UnixStream, holder: &UnixStream, next_stop: &Arc<Mutex<Option<Stop>>>) {
+fn relay(steady: &UnixStream, holder: &UnixStream, next_stop: &Arc<Mutex<Option<Stop>>>) {
     let stopped = Arc::<AtomicBool>::default();
     let ends = |from: &UnixStream, to: &UnixStream| {
         let (from, to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
         (from, to, Arc::clone(next_stop), Arc::clone(&stopped))
     };
     let (from, to, next_stop, stopped) = ends(steady, holder);
-    thread::spawn(move || pass_on(from, to, &next_stop, &stopped, Point::is_at_sent));
+    thread::spawn(move || pass_on(from, to, &next_stop, &stopped, Point::passes_when_sent));
     let (from, to, next_stop, stopped) = ends(holder, steady);
-    thread::spawn(move || pass_on(from, to, &next_stop, &stopped, Point::is_at_received));
+    thread::spawn(move || pass_on(from, to, &next_stop, &stopped, Point::passes_when_received));
 }
 
 /// Passes on messages one way, until either end goes away.
@@ -162,7 +169,7 @@ fn pass_on<M: Message>(
     mut to: UnixStream,
     next_stop: &Mutex<Option<Stop>>,
     stopped: &AtomicBool,
-    is_at: fn(Point, &M) -> Option<Passes>,
+    passes: fn(Point, &M) -> Option<Passes>,
 ) {
     let mut decoder = Decoder::<M>::new();
     let mut buf = [0; 64 * 1024];
@@ -177,7 +184,7 @@ fn pass_on<M: Message>(
                 let mut next_stop = next_stop.lock().unwrap();
                 let passes = next_stop
                     .as_ref()
-                    .and_then(|stop| is_at(stop.point, &message));
+                    .and_then(|stop| passes(stop.point, &message));
                 passes.and_then(|passes| Some((passes, next_stop.take()?)))
             };
             let Some((passes, stop)) = reached else {
@@ -192,6 +199,9 @@ fn pass_on<M: Message>(
                 Passes::Everything => frame.len(),
             };
             let _ = to.write_all(&frame[..passes]);
+            if stop.point == Point::MidBatch {
+                thread::sleep(INTO_BATCH);
+            }
             (stop.act)();
             let _ = stop.reached.send(());
         }
@@ -200,10 +210,14 @@ fn pass_on<M: Message>(
     let _ = to.shutdown(Shutdown::Both);
 }
 
-/// How many tool calls the long Turn makes, with a message before each.
-const STEPS: usize = 80;
+/// How many tool calls the long Turn makes, with a message before each. It takes about twice as
+/// long as all the stops. On a machine where it doesn't, the last ones come during the answers.
+const STEPS: usize = 60;
 /// How many chunks each of those messages streams in.
 const CHUNKS: usize = 5;
+/// The time between chunks: longer than Steady waits for more of a batch, so that nearly every
+/// chunk starts one, and [`INTO_BATCH`] counts from there.
+const CHUNK_DELAY_MS: u64 = 8;
 /// How many times each test goes through all the [`POINTS`].
 const ROUNDS: usize = 2;
 
@@ -217,7 +231,12 @@ fn script() -> Scenario {
     for step in 0..STEPS {
         let id = format!("tool-{step}");
         long = long
-            .with_action(Action::text_burst(CHUNKS, format!("s{step}c"), true, 5))
+            .with_action(Action::text_burst(
+                CHUNKS,
+                format!("s{step}c"),
+                true,
+                CHUNK_DELAY_MS,
+            ))
             .with_action(Action::tool_use(&id, "Bash", json!({ "command": "ls" })))
             .with_action(Action::tool_result(&id, json!(tool_output(step)), false));
     }
@@ -321,16 +340,16 @@ fn arrives_exactly_once(
         client.next_event();
     }
 
-    // The next Steady is the first to connect through the link.
+    // The next Steady is the first to connect through the proxy.
     let [socket] = scratch.holder_sockets().try_into().unwrap();
-    let link = HolderLink::install(socket);
+    let proxy = HolderProxy::install(socket);
     replace(scratch);
     client.wait_for_connection(1);
     let mut sent = vec!["Go".to_owned()];
     for (message, point) in [POINTS; ROUNDS].into_iter().flatten().enumerate() {
         let text = format!("Message {message}");
         let pid = scratch.pid();
-        let reached = link.stop_at(point, move || at_point(pid));
+        let reached = proxy.stop_at(point, move || at_point(pid));
         let request = client.send(&text);
         reached
             .recv_timeout(PATIENCE)
