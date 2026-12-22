@@ -237,8 +237,6 @@ fn malformed_bodies_are_refused() {
     let cases: &[&[u8]] = &[
         // A hello cut short of its role.
         &[0, 0, 0, 5, 0, 0, 0, 0, 0],
-        // A hello with a role that doesn't exist.
-        &[0, 0, 0, 6, 0, 0, 0, 0, 0, 9],
         // A read with a trailing byte.
         &[0, 0, 0, 10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         // Input whose command id runs past the frame.
@@ -274,4 +272,43 @@ fn an_error_ends_the_stream() {
     let first = decoder.next_message();
     assert!(first.is_err());
     assert_eq!(decoder.next_message(), first);
+}
+
+#[test]
+fn welcome_and_rejected_have_a_fixed_layout() {
+    let welcome = encode(&HolderMessage::Welcome {
+        protocol_version: 0,
+    })
+    .unwrap();
+    // Length 5, tag 0, protocol version 0.
+    assert_eq!(welcome, [0, 0, 0, 5, 0, 0, 0, 0, 0]);
+    let rejected = encode(&HolderMessage::Rejected {
+        protocol_version: 0,
+        reason: "no".to_owned(),
+    })
+    .unwrap();
+    // Length 7, tag 1, protocol version 0, then the reason.
+    assert_eq!(rejected, [0, 0, 0, 7, 1, 0, 0, 0, 0, b'n', b'o']);
+}
+
+#[test]
+fn a_later_handshake_still_yields_its_version() {
+    // A hello from a later version, with a role this build doesn't know and an extra field.
+    let mut decoder = Decoder::<ClientMessage>::new();
+    decoder.push(&[0, 0, 0, 9, 0, 0, 0, 0, 3, 7, 0xaa, 0xbb, 0xcc]);
+    assert_eq!(
+        decoder.next_message(),
+        Ok(Some(ClientMessage::Hello {
+            protocol_version: 3,
+            role: Role::Unknown(7),
+        }))
+    );
+    let mut decoder = Decoder::<HolderMessage>::new();
+    decoder.push(&[0, 0, 0, 7, 0, 0, 0, 0, 3, 0xaa, 0xbb]);
+    assert_eq!(
+        decoder.next_message(),
+        Ok(Some(HolderMessage::Welcome {
+            protocol_version: 3
+        }))
+    );
 }

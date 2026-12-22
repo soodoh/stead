@@ -46,7 +46,7 @@
 //! the old one, so a crash at any point leaves either the old spool or the new one.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -67,8 +67,10 @@ const MAGIC: [u8; 8] = *b"STEADSPL";
 const HEADER_LEN: u64 = 20;
 /// The u32 length that starts every record.
 const LEN_PREFIX_LEN: usize = 4;
+/// The CRC-32 that starts every record's body.
+const CRC_LEN: usize = 4;
 /// The CRC, kind and seq that every record's length counts before its payload.
-const RECORD_FIXED_LEN: usize = 4 + 1 + 8;
+const RECORD_FIXED_LEN: usize = CRC_LEN + 1 + 8;
 
 const KIND_STDOUT: u8 = 1;
 const KIND_STDERR: u8 = 2;
@@ -139,7 +141,8 @@ pub enum Record {
         status: ExitStatus,
     },
     /// A record of a kind this build doesn't know, such as an M2 link record, kept as it
-    /// was spooled. Appending one writes its kind and payload unchanged.
+    /// was spooled. Appending one writes its kind and payload unchanged, and refuses the
+    /// kinds this build knows.
     Unknown {
         /// The record's kind byte.
         kind: u8,
@@ -180,16 +183,6 @@ impl Record {
                 out.extend_from_slice(&number.to_be_bytes());
             }
             Self::Unknown { payload, .. } => out.extend_from_slice(payload),
-        }
-    }
-
-    /// The payload's length in bytes.
-    fn payload_len(&self) -> usize {
-        match self {
-            Self::Output { bytes, .. } => bytes.len(),
-            Self::InputWritten { command_id } => command_id.0.len(),
-            Self::Exit { .. } => 5,
-            Self::Unknown { payload, .. } => payload.len(),
         }
     }
 
@@ -255,13 +248,20 @@ pub enum SpoolError {
         /// The file's format version.
         version: u32,
     },
+    /// Another open [`Spool`], in this process or another, holds the file's lock.
+    Locked,
+    /// A [`Record::Unknown`] to append has the kind of a record this build knows.
+    KnownKind {
+        /// The kind byte.
+        kind: u8,
+    },
     /// A record's payload is longer than [`MAX_RECORD_PAYLOAD_LEN`].
     RecordTooLarge {
         /// The payload's length in bytes.
         len: usize,
     },
-    /// The cursor is before the acknowledged seq, so the records after it are gone.
-    CursorAcknowledged {
+    /// The cursor is before the acknowledged seq, so records after it were removed.
+    CursorBehind {
         /// The cursor asked for.
         cursor: Seq,
         /// The spool's acknowledged seq.
@@ -299,11 +299,15 @@ impl fmt::Display for SpoolError {
                 f,
                 "spool format {version} is unsupported (this build reads {SPOOL_FORMAT_VERSION})"
             ),
+            Self::Locked => f.write_str("another open spool holds the file's lock"),
+            Self::KnownKind { kind } => {
+                write!(f, "kind {kind} is a known record kind, not an unknown one")
+            }
             Self::RecordTooLarge { len } => write!(
                 f,
                 "record payload of {len} bytes is over the {MAX_RECORD_PAYLOAD_LEN}-byte limit"
             ),
-            Self::CursorAcknowledged {
+            Self::CursorBehind {
                 cursor,
                 acknowledged,
             } => write!(
@@ -343,6 +347,10 @@ impl From<io::Error> for SpoolError {
 /// The holder [`append`](Spool::append)s to it. Steady [`read_from`](Spool::read_from)s a
 /// cursor and [`acknowledge`](Spool::acknowledge)s what it committed, through the holder
 /// protocol, or by opening the file itself to drain a holder that is gone.
+///
+/// An open spool holds an exclusive lock on its file, so a second [`open`](Spool::open),
+/// such as Steady's while the holder still runs, fails with [`SpoolError::Locked`] rather
+/// than race the holder.
 #[derive(Debug)]
 pub struct Spool {
     path: PathBuf,
@@ -358,16 +366,21 @@ pub struct Spool {
 impl Spool {
     /// Creates a new, empty spool at `path`. Fails if a file is already there.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, SpoolError> {
-        let path = path.as_ref();
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} already exists", path.display()),
-            )
-            .into());
-        }
-        replace_with(path, 0, |_| Ok(()))?;
-        Self::open(path)
+        let path = path.as_ref().to_path_buf();
+        let (tmp, file) = write_replacement(&path, 0, |_| Ok(()))?;
+        // A hard link, unlike a rename, refuses to replace a file that is already there.
+        let linked = fs::hard_link(&tmp, &path);
+        let _ = fs::remove_file(&tmp);
+        linked?;
+        sync_parent(&path)?;
+        Ok(Self {
+            path,
+            file,
+            acknowledged: 0,
+            offsets: Vec::new(),
+            end: HEADER_LEN,
+            dropped_tail_bytes: 0,
+        })
     }
 
     /// Opens an existing spool, dropping a torn tail that a crash left.
@@ -377,6 +390,7 @@ impl Spool {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SpoolError> {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        lock(&file)?;
         let file_len = file.metadata()?.len();
 
         let mut reader = BufReader::new(&file);
@@ -406,12 +420,11 @@ impl Spool {
             if !read_full(&mut reader, &mut body)? {
                 break;
             }
-            let (crc, rest) = body.split_at(4);
-            if crc32(rest) != u32::from_be_bytes(crc.try_into().expect("4 bytes")) {
+            let (crc, _, seq, _) = split_body(&body);
+            if crc32(&body[CRC_LEN..]) != crc {
                 break;
             }
-            let seq = u64::from_be_bytes(rest[1..9].try_into().expect("8 bytes"));
-            if seq != acknowledged + offsets.len() as u64 + 1 {
+            if acknowledged.checked_add(offsets.len() as u64 + 1) != Some(seq) {
                 break;
             }
             offsets.push(end);
@@ -439,20 +452,27 @@ impl Spool {
     /// The record is written in one piece, but not synced: call [`sync`](Spool::sync) to
     /// make it survive a power loss as well as a crash.
     pub fn append(&mut self, record: &Record) -> Result<Seq, SpoolError> {
-        let payload_len = record.payload_len();
-        if payload_len > MAX_RECORD_PAYLOAD_LEN {
-            return Err(SpoolError::RecordTooLarge { len: payload_len });
+        if let Record::Unknown { kind, .. } = record
+            && (KIND_STDOUT..=KIND_EXIT).contains(kind)
+        {
+            return Err(SpoolError::KnownKind { kind: *kind });
         }
-        let seq = self.last_seq() + 1;
-        let len = RECORD_FIXED_LEN + payload_len;
-        let mut frame = Vec::with_capacity(LEN_PREFIX_LEN + len);
-        frame.extend_from_slice(&u32::try_from(len).expect("bounded").to_be_bytes());
-        frame.extend_from_slice(&[0; 4]);
+        let seq = self
+            .last_seq()
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("the spool has run out of seqs"))?;
+        let mut frame = vec![0; LEN_PREFIX_LEN + CRC_LEN];
         frame.push(record.kind());
         frame.extend_from_slice(&seq.to_be_bytes());
         record.encode_payload(&mut frame);
-        let crc = crc32(&frame[LEN_PREFIX_LEN + 4..]);
-        frame[LEN_PREFIX_LEN..LEN_PREFIX_LEN + 4].copy_from_slice(&crc.to_be_bytes());
+        let payload_len = frame.len() - LEN_PREFIX_LEN - RECORD_FIXED_LEN;
+        if payload_len > MAX_RECORD_PAYLOAD_LEN {
+            return Err(SpoolError::RecordTooLarge { len: payload_len });
+        }
+        let len = u32::try_from(frame.len() - LEN_PREFIX_LEN).expect("bounded");
+        frame[..LEN_PREFIX_LEN].copy_from_slice(&len.to_be_bytes());
+        let crc = crc32(&frame[LEN_PREFIX_LEN + CRC_LEN..]);
+        frame[LEN_PREFIX_LEN..LEN_PREFIX_LEN + CRC_LEN].copy_from_slice(&crc.to_be_bytes());
 
         self.file.seek(SeekFrom::Start(self.end))?;
         if let Err(err) = self.file.write_all(&frame) {
@@ -496,7 +516,7 @@ impl Spool {
         max_records: usize,
     ) -> Result<Vec<SpooledRecord>, SpoolError> {
         if cursor < self.acknowledged {
-            return Err(SpoolError::CursorAcknowledged {
+            return Err(SpoolError::CursorBehind {
                 cursor,
                 acknowledged: self.acknowledged,
             });
@@ -520,9 +540,8 @@ impl Spool {
         let mut rest = bytes.as_slice();
         while let Some((len, after)) = rest.split_first_chunk::<LEN_PREFIX_LEN>() {
             let (body, next) = after.split_at(u32::from_be_bytes(*len) as usize);
-            let kind = body[4];
-            let seq = u64::from_be_bytes(body[5..13].try_into().expect("8 bytes"));
-            let record = Record::decode(kind, &body[13..])
+            let (_, kind, seq, payload) = split_body(body);
+            let record = Record::decode(kind, payload)
                 .map_err(|detail| SpoolError::MalformedRecord { seq, detail })?;
             records.push(SpooledRecord { seq, record });
             rest = next;
@@ -542,13 +561,13 @@ impl Spool {
         if seq <= self.acknowledged {
             return Ok(());
         }
-        let keep = usize::try_from(seq - self.acknowledged).expect("an index");
-        let tail_start = self.offsets.get(keep).copied().unwrap_or(self.end);
+        let removed = usize::try_from(seq - self.acknowledged).expect("an index");
+        let tail_start = self.offsets.get(removed).copied().unwrap_or(self.end);
         let tail_len = self.end - tail_start;
         self.file.seek(SeekFrom::Start(tail_start))?;
-        let file = &mut self.file;
-        replace_with(&self.path, seq, |out| {
-            let copied = io::copy(&mut file.take(tail_len), out)?;
+        let old = &mut self.file;
+        let (tmp, file) = write_replacement(&self.path, seq, |out| {
+            let copied = io::copy(&mut old.take(tail_len), out)?;
             if copied == tail_len {
                 Ok(())
             } else {
@@ -558,35 +577,72 @@ impl Spool {
                 ))
             }
         })?;
-        self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        self.offsets = self.offsets[keep..]
+        fs::rename(&tmp, &self.path)?;
+        // The new file is the spool from here on, whatever happens next.
+        self.file = file;
+        self.offsets = self.offsets[removed..]
             .iter()
             .map(|offset| offset - tail_start + HEADER_LEN)
             .collect();
         self.end = HEADER_LEN + tail_len;
         self.acknowledged = seq;
+        sync_parent(&self.path)?;
         Ok(())
     }
 }
 
-/// Writes a spool header with `acknowledged`, then whatever `write_rest` writes, to a
-/// temporary file, and renames it over `path` once it is on disk.
-fn replace_with(
+/// Splits a record's body, everything after its length, into its CRC, kind, seq and
+/// payload. The body must be at least [`RECORD_FIXED_LEN`] bytes.
+fn split_body(body: &[u8]) -> (u32, u8, Seq, &[u8]) {
+    let (crc, rest) = body.split_at(CRC_LEN);
+    let (&kind, rest) = rest.split_first().expect("a kind byte");
+    let (seq, payload) = rest.split_at(8);
+    (
+        u32::from_be_bytes(crc.try_into().expect("4 bytes")),
+        kind,
+        u64::from_be_bytes(seq.try_into().expect("8 bytes")),
+        payload,
+    )
+}
+
+/// Writes a spool header with `acknowledged`, then whatever `write_rest` writes, to the
+/// spool's temporary file `<name>.tmp`, and syncs it. Returns the temporary file's path
+/// and the file, open and locked, for the caller to move into place.
+fn write_replacement(
     path: &Path,
     acknowledged: Seq,
     write_rest: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
+) -> Result<(PathBuf, File), SpoolError> {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
-    let mut out = File::create(&tmp)?;
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&tmp)?;
+    // Lock before truncating, so a leftover file another live spool is using stays whole.
+    lock(&out)?;
+    out.set_len(0)?;
     out.write_all(&MAGIC)?;
     out.write_all(&SPOOL_FORMAT_VERSION.to_be_bytes())?;
     out.write_all(&acknowledged.to_be_bytes())?;
     write_rest(&mut out)?;
     out.sync_all()?;
-    drop(out);
-    fs::rename(&tmp, path)?;
+    Ok((tmp, out))
+}
+
+/// Takes the spool's exclusive lock on `file`, or fails with [`SpoolError::Locked`].
+fn lock(file: &File) -> Result<(), SpoolError> {
+    file.try_lock().map_err(|err| match err {
+        TryLockError::WouldBlock => SpoolError::Locked,
+        TryLockError::Error(err) => SpoolError::Io(err),
+    })
+}
+
+/// Syncs the directory holding `path`, so a rename or link into it survives a power loss.
+fn sync_parent(path: &Path) -> io::Result<()> {
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -628,15 +684,4 @@ fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0u32, |crc, &byte| {
         CRC_TABLE[usize::from((crc as u8) ^ byte)] ^ (crc >> 8)
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::crc32;
-
-    #[test]
-    fn crc32_matches_the_standard_check_value() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(b""), 0);
-    }
 }

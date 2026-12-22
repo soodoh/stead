@@ -331,7 +331,7 @@ fn cursors_outside_the_spool_are_refused() {
     spool.acknowledge(2).unwrap();
     assert!(matches!(
         spool.read_from(1, usize::MAX),
-        Err(SpoolError::CursorAcknowledged {
+        Err(SpoolError::CursorBehind {
             cursor: 1,
             acknowledged: 2
         })
@@ -356,4 +356,59 @@ fn an_oversized_record_is_refused() {
         Err(SpoolError::RecordTooLarge { len: l }) if l == len
     ));
     assert_eq!(spool.append(&stdout(b"ok")).unwrap(), 1);
+}
+
+#[test]
+fn a_spool_open_elsewhere_is_locked() {
+    let dir = TempDir::new("locked");
+    let path = dir.path().join("h.spool");
+    let mut holder = Spool::create(&path).unwrap();
+    assert!(matches!(Spool::open(&path), Err(SpoolError::Locked)));
+    holder.append(&stdout(b"1")).unwrap();
+    // The lock follows the spool into the file a compaction renames into place.
+    holder.acknowledge(1).unwrap();
+    assert!(matches!(Spool::open(&path), Err(SpoolError::Locked)));
+    drop(holder);
+    assert_eq!(Spool::open(&path).unwrap().acknowledged(), 1);
+}
+
+#[test]
+fn an_unknown_record_with_a_known_kind_is_refused() {
+    let dir = TempDir::new("known-kind");
+    let path = dir.path().join("h.spool");
+    let mut spool = Spool::create(&path).unwrap();
+    for kind in 1..=4 {
+        let record = Record::Unknown {
+            kind,
+            payload: Vec::new(),
+        };
+        assert!(matches!(
+            spool.append(&record),
+            Err(SpoolError::KnownKind { kind: k }) if k == kind
+        ));
+    }
+    assert_eq!(spool.last_seq(), 0);
+}
+
+#[test]
+fn a_corrupt_acknowledged_seq_cannot_overflow() {
+    let dir = TempDir::new("overflow");
+    let path = dir.path().join("h.spool");
+    let mut bytes = b"STEADSPL".to_vec();
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+    // A record claiming seq 0, which would come after u64::MAX if seqs wrapped.
+    let body = [&[1u8][..], &0u64.to_be_bytes(), b"x"].concat();
+    bytes.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+    // Its CRC-32 is valid, so only the seq order can reject it.
+    bytes.extend_from_slice(&0x5296_fa46u32.to_be_bytes());
+    bytes.extend_from_slice(&body);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut spool = Spool::open(&path).unwrap();
+    assert_eq!(spool.dropped_tail_bytes(), 18);
+    assert_eq!(spool.last_seq(), u64::MAX);
+    assert!(matches!(
+        spool.append(&stdout(b"x")),
+        Err(SpoolError::Io(_))
+    ));
 }

@@ -8,15 +8,20 @@
 //!
 //! Each frame is a u32 big-endian length, then a u8 message tag, then the message's body.
 //! The length counts the tag and the body, and may not exceed [`MAX_FRAME_LEN`]. All
-//! integers are big-endian. A body field marked "the rest" runs to the end of the frame;
-//! every other body must end exactly where its last field does.
+//! integers are big-endian. A body field marked "the rest" runs to the end of the frame.
+//! Every other body must end exactly where its last field does, except the handshake's.
+//!
+//! A peer refuses a tag it doesn't know. Peers learn each other's version in the
+//! handshake, and a newer peer speaks only what the older one's version has, so new
+//! messages never reach a peer that can't decode them.
 //!
 //! # Handshake
 //!
 //! The connecting peer sends [`ClientMessage::Hello`] with its protocol version and
 //! [`Role`]. The holder answers [`HolderMessage::Welcome`], or
 //! [`HolderMessage::Rejected`] and closes. Those three messages keep their tags and start
-//! with the protocol version in every version, so peers always learn each other's version,
+//! with the protocol version in every version, and decode whatever bytes a later version
+//! appends to them and whatever role it adds, so peers always learn each other's version,
 //! even when they can't talk.
 //!
 //! # Messages
@@ -63,6 +68,8 @@ pub enum Role {
     Steady,
     /// A link shim, such as `steady hook`, whose frames the holder relays (M2).
     LinkShim,
+    /// A role this build doesn't know, which a holder rejects.
+    Unknown(u8),
 }
 
 /// A signal Steady asks the holder to send its child.
@@ -216,14 +223,15 @@ impl Role {
         match self {
             Self::Steady => 0,
             Self::LinkShim => 1,
+            Self::Unknown(byte) => byte,
         }
     }
 
-    fn from_byte(byte: u8) -> Option<Self> {
+    fn from_byte(byte: u8) -> Self {
         match byte {
-            0 => Some(Self::Steady),
-            1 => Some(Self::LinkShim),
-            _ => None,
+            0 => Self::Steady,
+            1 => Self::LinkShim,
+            byte => Self::Unknown(byte),
         }
     }
 }
@@ -287,15 +295,12 @@ impl sealed::Wire for ClientMessage {
     fn decode(tag: u8, body: &[u8]) -> Result<Self, ProtocolError> {
         let mut body = Body { tag, rest: body };
         let message = match tag {
+            // A handshake message ignores what a later version appends to it.
             HELLO => {
-                let protocol_version = body.u32()?;
-                let role = body.u8()?;
-                let role = Role::from_byte(role)
-                    .ok_or_else(|| body.malformed(format!("role {role} is unknown")))?;
-                Self::Hello {
-                    protocol_version,
-                    role,
-                }
+                return Ok(Self::Hello {
+                    protocol_version: body.u32()?,
+                    role: Role::from_byte(body.u8()?),
+                });
             }
             READ_FROM => Self::ReadFrom {
                 cursor: body.u64()?,
@@ -361,9 +366,12 @@ impl sealed::Wire for HolderMessage {
     fn decode(tag: u8, body: &[u8]) -> Result<Self, ProtocolError> {
         let mut body = Body { tag, rest: body };
         let message = match tag {
-            WELCOME => Self::Welcome {
-                protocol_version: body.u32()?,
-            },
+            // A handshake message ignores what a later version appends to it.
+            WELCOME => {
+                return Ok(Self::Welcome {
+                    protocol_version: body.u32()?,
+                });
+            }
             REJECTED => {
                 let protocol_version = body.u32()?;
                 let reason = std::str::from_utf8(body.rest())
