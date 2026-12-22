@@ -2,7 +2,7 @@
 //! `STEAD_HOME`.
 
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use stead_client::{Client, ClientConfig, ClientEvent};
+use stead_daemon::build;
+use stead_protocol::handshake::ClientKind;
 
 /// `steady serve`'s documented "already running" exit code, pinned here as a contract.
 const ALREADY_RUNNING: i32 = 75;
@@ -140,6 +143,13 @@ impl Drop for Scratch {
     }
 }
 
+fn next_event(client: &Client) -> ClientEvent {
+    client
+        .events()
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the client emits an event")
+}
+
 fn entries(dir: &Path) -> Vec<PathBuf> {
     match fs::read_dir(dir) {
         Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
@@ -157,7 +167,7 @@ fn stead_home_isolates_every_directory() {
         0o700
     );
     assert!(home.join("steady.lock").is_file());
-    assert!(home.join("data").is_dir());
+    assert!(home.join("data/steady.db").is_file());
     assert!(scratch.log().is_file());
     for outside in [
         "user",
@@ -206,21 +216,25 @@ fn a_second_serve_exits_with_the_already_running_code() {
 }
 
 #[test]
-fn a_connection_from_this_user_is_admitted_and_held_open() {
+fn a_client_of_the_same_build_connects_and_meets_the_same_environment_after_a_kill() {
     let mut scratch = Scratch::new();
     scratch.serve();
-    let mut stream = UnixStream::connect(scratch.socket()).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    let mut buf = [0; 1];
-    let error = stream
-        .read(&mut buf)
-        .expect_err("an admitted connection is neither closed nor sent anything yet");
-    assert!(
-        matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
-        "{error}"
+    let client = Client::connect_unix(
+        ClientConfig::local(build::current(), ClientKind::Stead),
+        scratch.socket(),
     );
+    let connected = next_event(&client);
+    assert!(
+        matches!(connected, ClientEvent::Connected { .. }),
+        "{connected:?}"
+    );
+
+    let mut steady = scratch.serve.take().unwrap();
+    steady.kill().unwrap();
+    steady.wait().unwrap();
+    assert_eq!(next_event(&client), ClientEvent::Disconnected);
+    scratch.serve();
+    assert_eq!(next_event(&client), connected);
 }
 
 #[test]

@@ -6,7 +6,8 @@
 //!   without one, holds `steady.sock`, the single-instance lock and the holder sockets;
 //! - the **data directory**, `$XDG_DATA_HOME/stead/`, holds `steady.db`, the secret store
 //!   and the Worktrees;
-//! - the **state directory**, `$XDG_STATE_HOME/stead/`, holds the logs and the holder spools;
+//! - the **state directory**, `$XDG_STATE_HOME/stead/`, holds the logs, the holder spools and
+//!   the note of the database's progress;
 //! - the **config directory**, `$XDG_CONFIG_HOME/stead/`, holds `steady.toml`.
 //!
 //! `STEAD_HOME` puts all four under one root, for a fully isolated Steady: the runtime
@@ -23,6 +24,10 @@ use std::path::{Path, PathBuf};
 const SOCKET_NAME: &str = "steady.sock";
 /// The single-instance lock's file name, in the runtime directory.
 const LOCK_NAME: &str = "steady.lock";
+/// The database's file name, in the data directory.
+const DATABASE_NAME: &str = "steady.db";
+/// The file name of the note of the database's progress, in the state directory.
+const PROGRESS_NOTE_NAME: &str = "steady.db.progress";
 /// Steady's log file name, in the state directory.
 const LOG_NAME: &str = "steady.log";
 
@@ -58,7 +63,7 @@ pub struct Paths {
     pub runtime: PathBuf,
     /// Holds `steady.db`, the secret store and the Worktrees.
     pub data: PathBuf,
-    /// Holds the logs and the holder spools.
+    /// Holds the logs, the holder spools and the note of the database's progress.
     pub state: PathBuf,
     /// Holds `steady.toml`.
     pub config: PathBuf,
@@ -128,6 +133,17 @@ impl Paths {
     /// The single-instance lock.
     pub fn lock(&self) -> PathBuf {
         self.runtime.join(LOCK_NAME)
+    }
+
+    /// Steady's database. Its backups sit beside it as `steady.db.bak-<version>`.
+    pub fn database(&self) -> PathBuf {
+        self.data.join(DATABASE_NAME)
+    }
+
+    /// Where Steady notes how far its database has got. It is kept out of the data directory,
+    /// so that putting back an old copy of that directory leaves the note as it was.
+    pub fn progress_note(&self) -> PathBuf {
+        self.state.join(PROGRESS_NOTE_NAME)
     }
 
     /// Steady's log file. Rotated copies sit beside it as `steady.log.1`, `steady.log.2`, …
@@ -364,6 +380,11 @@ mod tests {
         let paths = paths("/r", "/d", "/s", "/c");
         assert_eq!(paths.socket(), PathBuf::from("/r/steady.sock"));
         assert_eq!(paths.lock(), PathBuf::from("/r/steady.lock"));
+        assert_eq!(paths.database(), PathBuf::from("/d/steady.db"));
+        assert_eq!(
+            paths.progress_note(),
+            PathBuf::from("/s/steady.db.progress")
+        );
         assert_eq!(paths.log(), PathBuf::from("/s/steady.log"));
     }
 
