@@ -11,7 +11,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use common::{ENVIRONMENT_ID, MockSteady, Scratch, write_script};
+use common::{ENVIRONMENT_ID, FakeSteady, Scratch, write_script};
 use stead_cli::cli::{AutoStartPolicy, ExitStatus};
 use stead_cli::connect::{
     ALREADY_RUNNING_EXIT_CODE, ConnectError, Connections, EnvironmentEvent, EnvironmentName,
@@ -69,14 +69,14 @@ fn auto_starts_on_missing_socket_and_emits_environment_events() {
     let scratch = Scratch::new("autostart-missing");
     let socket = scratch.socket();
     let calls = Arc::new(AtomicUsize::new(0));
-    let steady_slot: Arc<Mutex<Option<MockSteady>>> = Arc::new(Mutex::new(None));
+    let steady_slot: Arc<Mutex<Option<FakeSteady>>> = Arc::new(Mutex::new(None));
 
     let launcher = {
         let socket = socket.clone();
         let steady_slot = Arc::clone(&steady_slot);
         CallbackLauncher::new(Arc::clone(&calls), move |_| {
             *steady_slot.lock().unwrap() =
-                Some(MockSteady::start(socket.clone(), matching_build()));
+                Some(FakeSteady::listen(socket.clone(), matching_build()));
             Ok(StartOutput {
                 path: PathBuf::from("/fake/steady"),
                 status_code: Some(0),
@@ -130,13 +130,13 @@ fn auto_starts_on_refused_stale_socket() {
     assert!(socket.exists());
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let steady_slot: Arc<Mutex<Option<MockSteady>>> = Arc::new(Mutex::new(None));
+    let steady_slot: Arc<Mutex<Option<FakeSteady>>> = Arc::new(Mutex::new(None));
     let launcher = {
         let socket = socket.clone();
         let steady_slot = Arc::clone(&steady_slot);
         CallbackLauncher::new(Arc::clone(&calls), move |_| {
             *steady_slot.lock().unwrap() =
-                Some(MockSteady::start(socket.clone(), matching_build()));
+                Some(FakeSteady::listen(socket.clone(), matching_build()));
             Ok(StartOutput {
                 path: PathBuf::from("/fake/steady"),
                 status_code: Some(0),
@@ -164,7 +164,7 @@ fn auto_starts_on_refused_stale_socket() {
 fn assert_concurrent_startup_succeeds(name: &str, already_running_code: i32) {
     let scratch = Scratch::new(name);
     let socket = scratch.socket();
-    let steady_slot: Arc<Mutex<Option<MockSteady>>> = Arc::new(Mutex::new(None));
+    let steady_slot: Arc<Mutex<Option<FakeSteady>>> = Arc::new(Mutex::new(None));
     let start_counter = Arc::new(AtomicUsize::new(0));
     let barrier = Arc::new(Barrier::new(2));
 
@@ -188,7 +188,7 @@ fn assert_concurrent_startup_succeeds(name: &str, already_running_code: i32) {
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(50));
                             *slot_bg.lock().unwrap() =
-                                Some(MockSteady::start(socket_bg, matching_build()));
+                                Some(FakeSteady::listen(socket_bg, matching_build()));
                         });
                         Ok(StartOutput {
                             path: PathBuf::from("/fake/steady"),
@@ -352,8 +352,8 @@ fn start_failure_reports_steady_path_and_stderr() {
 fn reconnect_after_crash_triggers_auto_start_after_two_failed_attempts() {
     let scratch = Scratch::new("reconnect-crash");
     let socket = scratch.socket();
-    let first_steady = MockSteady::start(socket.clone(), matching_build());
-    let restarted_steady: Arc<Mutex<Option<MockSteady>>> = Arc::new(Mutex::new(None));
+    let first_steady = FakeSteady::listen(socket.clone(), matching_build());
+    let restarted_steady: Arc<Mutex<Option<FakeSteady>>> = Arc::new(Mutex::new(None));
     let launcher_calls = Arc::new(AtomicUsize::new(0));
 
     let launcher = {
@@ -361,7 +361,7 @@ fn reconnect_after_crash_triggers_auto_start_after_two_failed_attempts() {
         let restarted_steady = Arc::clone(&restarted_steady);
         CallbackLauncher::new(Arc::clone(&launcher_calls), move |_| {
             *restarted_steady.lock().unwrap() =
-                Some(MockSteady::start(socket.clone(), matching_build()));
+                Some(FakeSteady::listen(socket.clone(), matching_build()));
             Ok(StartOutput {
                 path: PathBuf::from("/fake/steady"),
                 status_code: Some(0),
@@ -390,7 +390,7 @@ fn reconnect_after_crash_triggers_auto_start_after_two_failed_attempts() {
     assert_eq!(launcher_calls.load(Ordering::SeqCst), 0);
 
     // Kill the running Steady and leave no listener.
-    first_steady.kill(true);
+    drop(first_steady);
 
     assert_eq!(next_event(&connections).event, ClientEvent::Disconnected);
     assert_eq!(
@@ -418,7 +418,7 @@ fn reconnect_after_crash_triggers_auto_start_after_two_failed_attempts() {
 fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
     let scratch = Scratch::new("reconnect-grace");
     let socket = scratch.socket();
-    let first_steady = MockSteady::start(socket.clone(), matching_build());
+    let first_steady = FakeSteady::listen(socket.clone(), matching_build());
     let launcher_calls = Arc::new(AtomicUsize::new(0));
 
     let launcher = CallbackLauncher::new(Arc::clone(&launcher_calls), |_| {
@@ -449,7 +449,7 @@ fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
 
     // Drop Steady #1, let the first reconnect attempt fail (at ~40ms), then bring
     // Steady #2 up manually before the second attempt (at ~40ms + 80ms = 120ms).
-    first_steady.kill(true);
+    drop(first_steady);
     assert_eq!(next_event(&connections).event, ClientEvent::Disconnected);
     thread::sleep(Duration::from_millis(65));
     assert_eq!(
@@ -457,7 +457,7 @@ fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
         0,
         "must not auto-start after a single failed attempt"
     );
-    let second_steady = MockSteady::start(socket, matching_build());
+    let second_steady = FakeSteady::listen(socket, matching_build());
     assert_eq!(
         next_event(&connections).event,
         ClientEvent::Connected {
@@ -497,7 +497,7 @@ fn no_auto_start_never_starts_steady_initially_or_after_disconnect() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // Also verify no-auto-start does not invoke launcher when a live Steady dies.
-    let steady = MockSteady::start(socket.clone(), matching_build());
+    let steady = FakeSteady::listen(socket.clone(), matching_build());
     let config = LocalConnectConfig::from_env()
         .with_client_config(ClientConfig::local(matching_build(), ClientKind::Stead))
         .with_socket_path(socket)
@@ -514,7 +514,7 @@ fn no_auto_start_never_starts_steady_initially_or_after_disconnect() {
     let _ = connections
         .wait_connected(&EnvironmentName::Local, Duration::from_secs(5))
         .unwrap();
-    steady.kill(true);
+    drop(steady);
     assert_eq!(next_event(&connections).event, ClientEvent::Disconnected);
     thread::sleep(Duration::from_millis(120));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -524,7 +524,7 @@ fn no_auto_start_never_starts_steady_initially_or_after_disconnect() {
 fn build_mismatch_rejections_return_exit_3_with_required_messages() {
     // 1. Steady runs a newer version -> upgrade stead message, exit 3.
     let scratch = Scratch::new("mismatch-upgrade");
-    let steady = MockSteady::start(
+    let steady = FakeSteady::listen(
         scratch.socket(),
         test_build("0.2.0", "2222222222222222222222222222222222222222"),
     );
@@ -548,7 +548,7 @@ fn build_mismatch_rejections_return_exit_3_with_required_messages() {
 
     // 2. Same version, different git_sha -> points to `stead steady restart`, exit 3.
     let scratch = Scratch::new("mismatch-same-ver");
-    let steady = MockSteady::start(
+    let steady = FakeSteady::listen(
         scratch.socket(),
         test_build("0.1.0", "3333333333333333333333333333333333333333"),
     );

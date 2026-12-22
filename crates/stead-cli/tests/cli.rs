@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{MockSteady, Scratch, write_script};
+use common::{FakeSteady, Scratch, write_script};
 use stead_cli::build;
 use stead_protocol::handshake::Build;
 
@@ -85,7 +85,7 @@ fn stead_home_isolates_socket_resolution_from_xdg_and_tmpdir() {
     fs::create_dir_all(&xdg_runtime).unwrap();
     fs::create_dir_all(&tmpdir).unwrap();
 
-    let steady = MockSteady::start(scratch.socket(), build::current());
+    let steady = FakeSteady::listen(scratch.socket(), build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
         .env("STEAD_HOME", scratch.home())
@@ -118,7 +118,7 @@ fn binary_resolves_xdg_runtime_dir_and_tmpdir_fallback_when_stead_home_unset() {
     let tmpdir = scratch.root.join("tmp");
     fs::create_dir_all(&tmpdir).unwrap();
     let xdg_socket = xdg_runtime.join("stead/steady.sock");
-    let steady = MockSteady::start(xdg_socket, build::current());
+    let steady = FakeSteady::listen(xdg_socket, build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
         .env_remove("STEAD_HOME")
@@ -148,7 +148,7 @@ fn binary_resolves_xdg_runtime_dir_and_tmpdir_fallback_when_stead_home_unset() {
     .trim()
     .to_owned();
     let tmp_socket = tmpdir.join(format!("stead-{uid}/steady.sock"));
-    let steady = MockSteady::start(tmp_socket, build::current());
+    let steady = FakeSteady::listen(tmp_socket, build::current());
 
     let output = Command::new(env!("CARGO_BIN_EXE_stead"))
         .env_remove("STEAD_HOME")
@@ -233,7 +233,7 @@ fn binary_falls_back_to_path_when_no_sibling_steady_exists() {
 fn binary_exits_3_on_build_mismatch_upgrade_and_same_version_diff_build() {
     // 1. Steady runs a higher version -> upgrade stead message + exit 3.
     let scratch = Scratch::new("cli-mismatch-upgrade");
-    let newer_steady = MockSteady::start(
+    let newer_steady = FakeSteady::listen(
         scratch.socket(),
         Build {
             version: "99.0.0".to_owned(),
@@ -260,7 +260,7 @@ fn binary_exits_3_on_build_mismatch_upgrade_and_same_version_diff_build() {
     } else {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     };
-    let diff_build_steady = MockSteady::start(
+    let diff_build_steady = FakeSteady::listen(
         scratch.socket(),
         Build {
             version: current.version,
