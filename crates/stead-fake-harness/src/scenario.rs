@@ -1,5 +1,6 @@
 //! Declarative scenario script schema driving `stead-fake-harness`.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -72,7 +73,7 @@ pub enum TurnOutcomeSpec {
 }
 
 /// Scripted `result` frame emitted at the end of a Turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TurnResultSpec {
     /// How the Turn finishes.
     #[serde(default)]
@@ -86,17 +87,6 @@ pub struct TurnResultSpec {
     /// Error message when `outcome` is [`TurnOutcomeSpec::Failed`] or [`TurnOutcomeSpec::Interrupted`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-}
-
-impl Default for TurnResultSpec {
-    fn default() -> Self {
-        Self {
-            outcome: TurnOutcomeSpec::Completed,
-            uuid: None,
-            result: None,
-            error: None,
-        }
-    }
 }
 
 impl TurnResultSpec {
@@ -131,6 +121,33 @@ impl TurnResultSpec {
     }
 }
 
+/// Parameters defining a multi-chunk output burst.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurstSpec {
+    /// Number of chunks to emit.
+    pub chunk_count: usize,
+    /// Base text payload of each chunk.
+    pub chunk_text: String,
+    /// When `true`, appends the 0-based chunk index (`"{chunk_text}{i}"`) to each chunk.
+    #[serde(default)]
+    pub indexed: bool,
+    /// Optional delay in milliseconds before each chunk.
+    #[serde(default)]
+    pub chunk_delay_ms: u64,
+}
+
+impl BurstSpec {
+    pub(crate) fn chunks(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        (0..self.chunk_count).map(move |idx| {
+            if self.indexed {
+                Cow::Owned(format!("{}{idx}", self.chunk_text))
+            } else {
+                Cow::Borrowed(self.chunk_text.as_str())
+            }
+        })
+    }
+}
+
 /// One scripted action executed during a Turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -141,7 +158,8 @@ pub enum Action {
         /// Delay duration in milliseconds.
         ms: u64,
     },
-    /// Holds the Turn open until an `interrupt` `control_request` arrives (or `timeout_ms` elapses).
+    /// Holds the Turn open until an `interrupt` `control_request` arrives (or stdin closes /
+    /// `timeout_ms` elapses).
     WaitForInterrupt {
         /// Maximum time in milliseconds to wait before continuing (defaults to `30_000`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,16 +187,9 @@ pub enum Action {
         /// Explicit `claude_uuid` anchor on the `assistant` block snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
-        /// Number of chunks to emit.
-        chunk_count: usize,
-        /// Base text of each chunk.
-        chunk_text: String,
-        /// When `true`, appends the 0-based chunk index (`"{chunk_text}{i}"`) to each chunk.
-        #[serde(default)]
-        indexed: bool,
-        /// Optional delay in milliseconds before each chunk.
-        #[serde(default)]
-        chunk_delay_ms: u64,
+        /// Chunk count, payload, indexing, and inter-chunk timing.
+        #[serde(flatten)]
+        burst: BurstSpec,
     },
     /// Streams a visible reasoning (`thinking`) content block across `chunks`.
     Thinking {
@@ -216,38 +227,6 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_chunks: Option<Vec<String>>,
         /// Optional delay in milliseconds before each input chunk.
-        #[serde(default)]
-        chunk_delay_ms: u64,
-    },
-    /// Emits incremental `tool_progress` output frames for an active tool call.
-    ToolProgress {
-        /// Optional explicit `claude_uuid` anchor (when single-chunk) or prefix.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        uuid: Option<String>,
-        /// Tool call identifier matching [`Action::ToolUse::tool_use_id`].
-        tool_use_id: String,
-        /// Tool name reported on each `tool_progress` frame.
-        tool_name: String,
-        /// Ordered incremental output chunks.
-        chunks: Vec<String>,
-        /// Optional delay in milliseconds before each chunk.
-        #[serde(default)]
-        chunk_delay_ms: u64,
-    },
-    /// Emits a multi-chunk burst of `tool_progress` frames (for disconnected spool tests).
-    ToolOutputBurst {
-        /// Tool call identifier matching [`Action::ToolUse::tool_use_id`].
-        tool_use_id: String,
-        /// Tool name reported on each `tool_progress` frame.
-        tool_name: String,
-        /// Number of `tool_progress` frames to emit.
-        chunk_count: usize,
-        /// Base text of each chunk.
-        chunk_text: String,
-        /// When `true`, appends the 0-based chunk index (`"{chunk_text}{i}"`) to each chunk.
-        #[serde(default)]
-        indexed: bool,
-        /// Optional delay in milliseconds before each chunk.
         #[serde(default)]
         chunk_delay_ms: u64,
     },
@@ -324,10 +303,12 @@ impl Action {
         Self::TextBurst {
             message_id: None,
             uuid: None,
-            chunk_count,
-            chunk_text: chunk_text.into(),
-            indexed,
-            chunk_delay_ms,
+            burst: BurstSpec {
+                chunk_count,
+                chunk_text: chunk_text.into(),
+                indexed,
+                chunk_delay_ms,
+            },
         }
     }
 
@@ -355,25 +336,6 @@ impl Action {
             name: name.into(),
             input,
             input_chunks: None,
-            chunk_delay_ms: 0,
-        }
-    }
-
-    /// Creates a [`Action::ToolProgress`] action.
-    pub fn tool_progress<I, S>(
-        tool_use_id: impl Into<String>,
-        tool_name: impl Into<String>,
-        chunks: I,
-    ) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self::ToolProgress {
-            uuid: None,
-            tool_use_id: tool_use_id.into(),
-            tool_name: tool_name.into(),
-            chunks: chunks.into_iter().map(Into::into).collect(),
             chunk_delay_ms: 0,
         }
     }

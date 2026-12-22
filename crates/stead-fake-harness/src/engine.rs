@@ -102,11 +102,9 @@ enum ActiveBlockKind {
         accumulated: String,
         signature: String,
     },
-    ToolUse {
-        tool_use_id: String,
-        name: String,
-        input: Value,
-    },
+    /// An in-flight `tool_use` block whose input JSON is still streaming. If interrupted
+    /// mid-stream, Claude closes the block without emitting a completed `assistant` `tool_use`.
+    ToolUse,
 }
 
 struct ActiveBlock {
@@ -121,10 +119,29 @@ struct OpenAssistantMessage {
     active_block: Option<ActiveBlock>,
 }
 
+#[derive(Debug, Clone)]
+struct InterruptRequest {
+    request_id: String,
+    cancel_queued: bool,
+}
+
+enum ControlOutcome {
+    Handled,
+    Interrupt(InterruptRequest),
+}
+
 enum StepFlow {
     Continue,
-    Interrupted(String),
+    Interrupted(InterruptRequest),
     Exited(i32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitKind {
+    /// Timed delay: continues sleeping remaining wall-clock duration even after stdin EOF.
+    Delay,
+    /// Interrupt barrier: returns immediately once stdin reaches EOF because no interrupt can arrive.
+    InterruptBarrier,
 }
 
 struct EngineContext<'a, W, E> {
@@ -161,6 +178,54 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         Ok(())
     }
 
+    fn write_stream_event(&mut self, message_id: &str, event: Value) -> Result<(), RunError> {
+        if !self.include_partials {
+            return Ok(());
+        }
+        let stream_uuid = self.next_uuid();
+        self.write_stdout_json(&json!({
+            "type": "stream_event",
+            "event": event,
+            "session_id": self.session_id,
+            "parent_tool_use_id": null,
+            "uuid": stream_uuid,
+            "api_message_id": message_id,
+        }))
+    }
+
+    fn write_assistant_snapshot(
+        &mut self,
+        message_id: &str,
+        uuid: String,
+        content: Value,
+        aborted: bool,
+        wire_tool_inputs: Option<Value>,
+    ) -> Result<(), RunError> {
+        let mut frame = json!({
+            "type": "assistant",
+            "message": {
+                "id": message_id,
+                "type": "message",
+                "role": "assistant",
+                "model": self.scenario.model,
+                "content": content,
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": { "input_tokens": 10, "output_tokens": 10 }
+            },
+            "parent_tool_use_id": null,
+            "session_id": self.session_id,
+            "uuid": uuid,
+        });
+        if aborted {
+            frame["aborted"] = Value::Bool(true);
+        }
+        if let Some(inputs) = wire_tool_inputs {
+            frame["wire_tool_inputs"] = inputs;
+        }
+        self.write_stdout_json(&frame)
+    }
+
     fn handle_initialize(&mut self, request_id: &str) -> Result<(), RunError> {
         if self.scenario.initialize.delay_ms > 0 {
             thread::sleep(Duration::from_millis(self.scenario.initialize.delay_ms));
@@ -170,35 +235,38 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         self.write_stdout_json(&frame)
     }
 
-    fn send_interrupt_ack(
-        &mut self,
-        request_id: &str,
-        cancel_queued: bool,
-    ) -> Result<(), RunError> {
-        if cancel_queued {
-            self.queued_users.clear();
+    fn send_interrupt_ack(&mut self, interrupt: &InterruptRequest) -> Result<(), RunError> {
+        let mut response_body = json!({ "still_queued": [] });
+        if interrupt.cancel_queued {
+            let cancelled: Vec<String> = self
+                .queued_users
+                .drain(..)
+                .map(|entry| queued_entry_id(&entry))
+                .collect();
+            response_body["cancelled"] = json!(cancelled);
+        } else {
+            let still_queued: Vec<String> = self.queued_users.iter().map(queued_entry_id).collect();
+            response_body["still_queued"] = json!(still_queued);
         }
         self.write_stdout_json(&json!({
             "type": "control_response",
             "response": {
                 "subtype": "success",
-                "request_id": request_id,
-                "response": {
-                    "still_queued": [],
-                }
+                "request_id": interrupt.request_id,
+                "response": response_body,
             }
         }))
     }
 
-    fn handle_non_turn_control(
+    fn handle_control_request(
         &mut self,
         entry: &StdinLogEntry,
-    ) -> Result<Option<String>, RunError> {
+    ) -> Result<ControlOutcome, RunError> {
         let req_id = entry.request_id.as_deref().unwrap_or_default();
         match entry.control_subtype.as_deref() {
             Some("initialize") => {
                 self.handle_initialize(req_id)?;
-                Ok(None)
+                Ok(ControlOutcome::Handled)
             }
             Some("interrupt") => {
                 let cancel_queued = entry
@@ -207,10 +275,10 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     .and_then(|r| r.get("cancel_queued"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if cancel_queued {
-                    self.queued_users.clear();
-                }
-                Ok(Some(req_id.to_owned()))
+                Ok(ControlOutcome::Interrupt(InterruptRequest {
+                    request_id: req_id.to_owned(),
+                    cancel_queued,
+                }))
             }
             Some(other) => {
                 self.write_stdout_json(&json!({
@@ -221,21 +289,22 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         "error": format!("unsupported control request subtype: {other}"),
                     }
                 }))?;
-                Ok(None)
+                Ok(ControlOutcome::Handled)
             }
-            None => Ok(None),
+            None => Ok(ControlOutcome::Handled),
         }
     }
 
-    /// Polls stdin for up to `duration` during an active Turn, handling non-interrupt traffic
-    /// and returning `StepFlow::Interrupted(request_id)` immediately if an `interrupt` arrives.
-    fn wait_or_poll_mid_turn(&mut self, duration: Duration) -> Result<StepFlow, RunError> {
-        // Always drain any already-arrived events first so 0ms bursts still honor interrupts.
+    fn wait_or_poll_mid_turn(
+        &mut self,
+        duration: Duration,
+        kind: WaitKind,
+    ) -> Result<StepFlow, RunError> {
         loop {
             match self.rx.try_recv() {
                 Ok(InboundEvent::Entry(entry)) => {
-                    if let Some(req_id) = self.process_mid_turn_entry(entry)? {
-                        return Ok(StepFlow::Interrupted(req_id));
+                    if let Some(interrupt) = self.process_mid_turn_entry(entry)? {
+                        return Ok(StepFlow::Interrupted(interrupt));
                     }
                 }
                 Ok(InboundEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -252,7 +321,9 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         }
 
         if self.stdin_eof {
-            thread::sleep(duration);
+            if kind == WaitKind::Delay {
+                thread::sleep(duration);
+            }
             return Ok(StepFlow::Continue);
         }
 
@@ -266,17 +337,22 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 return Ok(StepFlow::Continue);
             }
             if self.stdin_eof {
-                thread::sleep(remaining);
+                if kind == WaitKind::Delay {
+                    thread::sleep(remaining);
+                }
                 return Ok(StepFlow::Continue);
             }
             match self.rx.recv_timeout(remaining) {
                 Ok(InboundEvent::Entry(entry)) => {
-                    if let Some(req_id) = self.process_mid_turn_entry(entry)? {
-                        return Ok(StepFlow::Interrupted(req_id));
+                    if let Some(interrupt) = self.process_mid_turn_entry(entry)? {
+                        return Ok(StepFlow::Interrupted(interrupt));
                     }
                 }
                 Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
                     self.stdin_eof = true;
+                    if kind == WaitKind::InterruptBarrier {
+                        return Ok(StepFlow::Continue);
+                    }
                 }
                 Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
                 Err(RecvTimeoutError::Timeout) => return Ok(StepFlow::Continue),
@@ -284,9 +360,15 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         }
     }
 
-    fn process_mid_turn_entry(&mut self, entry: StdinLogEntry) -> Result<Option<String>, RunError> {
+    fn process_mid_turn_entry(
+        &mut self,
+        entry: StdinLogEntry,
+    ) -> Result<Option<InterruptRequest>, RunError> {
         match entry.kind {
-            StdinFrameKind::ControlRequest => self.handle_non_turn_control(&entry),
+            StdinFrameKind::ControlRequest => match self.handle_control_request(&entry)? {
+                ControlOutcome::Handled => Ok(None),
+                ControlOutcome::Interrupt(req) => Ok(Some(req)),
+            },
             StdinFrameKind::User => {
                 self.queued_users.push_back(entry);
                 Ok(None)
@@ -316,30 +398,22 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         let message_id = requested_id
             .map(str::to_owned)
             .unwrap_or_else(|| self.next_message_id());
-        if self.include_partials {
-            let stream_uuid = self.next_uuid();
-            let frame = json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "message_start",
-                    "message": {
-                        "id": message_id,
-                        "type": "message",
-                        "role": "assistant",
-                        "model": self.scenario.model,
-                        "content": [],
-                        "stop_reason": null,
-                        "stop_sequence": null,
-                        "usage": { "input_tokens": 10, "output_tokens": 1 }
-                    }
-                },
-                "session_id": self.session_id,
-                "parent_tool_use_id": null,
-                "uuid": stream_uuid,
-                "api_message_id": message_id,
-            });
-            self.write_stdout_json(&frame)?;
-        }
+        self.write_stream_event(
+            &message_id,
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": message_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": self.scenario.model,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 10, "output_tokens": 1 }
+                }
+            }),
+        )?;
         *open = Some(OpenAssistantMessage {
             message_id: message_id.clone(),
             next_block_index: 1,
@@ -353,31 +427,15 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         message_id: &str,
         stop_reason: Option<&str>,
     ) -> Result<(), RunError> {
-        if self.include_partials {
-            let delta_uuid = self.next_uuid();
-            self.write_stdout_json(&json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "message_delta",
-                    "delta": { "stop_reason": stop_reason, "stop_sequence": null },
-                    "usage": { "output_tokens": 10 }
-                },
-                "session_id": self.session_id,
-                "parent_tool_use_id": null,
-                "uuid": delta_uuid,
-                "api_message_id": message_id,
-            }))?;
-            let stop_uuid = self.next_uuid();
-            self.write_stdout_json(&json!({
-                "type": "stream_event",
-                "event": { "type": "message_stop" },
-                "session_id": self.session_id,
-                "parent_tool_use_id": null,
-                "uuid": stop_uuid,
-                "api_message_id": message_id,
-            }))?;
-        }
-        Ok(())
+        self.write_stream_event(
+            message_id,
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason, "stop_sequence": null },
+                "usage": { "output_tokens": 10 }
+            }),
+        )?;
+        self.write_stream_event(message_id, json!({ "type": "message_stop" }))
     }
 
     fn abort_open_assistant_message(
@@ -388,65 +446,33 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             return Ok(());
         };
         if let Some(block) = msg.active_block.take() {
-            let block_uuid = block.uuid.unwrap_or_else(|| self.next_uuid());
-            let content = match block.kind {
-                ActiveBlockKind::Text { accumulated } => {
-                    json!([{ "type": "text", "text": accumulated }])
+            let partial_content = match block.kind {
+                ActiveBlockKind::Text { accumulated } if !accumulated.is_empty() => {
+                    Some(json!([{ "type": "text", "text": accumulated }]))
                 }
                 ActiveBlockKind::Thinking {
                     accumulated,
                     signature,
-                } => {
-                    json!([{
-                        "type": "thinking",
-                        "thinking": accumulated,
-                        "signature": signature,
-                    }])
-                }
-                ActiveBlockKind::ToolUse {
-                    tool_use_id,
-                    name,
-                    input,
-                } => {
-                    json!([{
-                        "type": "tool_use",
-                        "id": tool_use_id,
-                        "name": name,
-                        "input": input,
-                    }])
-                }
+                } if !accumulated.is_empty() => Some(json!([{
+                    "type": "thinking",
+                    "thinking": accumulated,
+                    "signature": signature,
+                }])),
+                ActiveBlockKind::Text { .. }
+                | ActiveBlockKind::Thinking { .. }
+                | ActiveBlockKind::ToolUse => None,
             };
-            self.write_stdout_json(&json!({
-                "type": "assistant",
-                "message": {
-                    "id": msg.message_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": self.scenario.model,
-                    "content": content,
-                    "stop_reason": null,
-                    "stop_sequence": null,
-                    "usage": { "input_tokens": 10, "output_tokens": 1 }
-                },
-                "parent_tool_use_id": null,
-                "session_id": self.session_id,
-                "uuid": block_uuid,
-                "aborted": true,
-            }))?;
-            if self.include_partials {
-                let stop_uuid = self.next_uuid();
-                self.write_stdout_json(&json!({
-                    "type": "stream_event",
-                    "event": {
-                        "type": "content_block_stop",
-                        "index": block.index,
-                    },
-                    "session_id": self.session_id,
-                    "parent_tool_use_id": null,
-                    "uuid": stop_uuid,
-                    "api_message_id": msg.message_id,
-                }))?;
+            if let Some(content) = partial_content {
+                let block_uuid = block.uuid.unwrap_or_else(|| self.next_uuid());
+                self.write_assistant_snapshot(&msg.message_id, block_uuid, content, true, None)?;
             }
+            self.write_stream_event(
+                &msg.message_id,
+                json!({
+                    "type": "content_block_stop",
+                    "index": block.index,
+                }),
+            )?;
         }
         self.close_assistant_message(&msg.message_id, None)
     }
@@ -463,21 +489,14 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         I: IntoIterator<Item = Cow<'c, str>>,
     {
         let (msg_id, block_idx) = self.ensure_message_open(open_message, message_id)?;
-        if self.include_partials {
-            let start_uuid = self.next_uuid();
-            self.write_stdout_json(&json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_start",
-                    "index": block_idx,
-                    "content_block": { "type": "text", "text": "" }
-                },
-                "session_id": self.session_id,
-                "parent_tool_use_id": null,
-                "uuid": start_uuid,
-                "api_message_id": msg_id,
-            }))?;
-        }
+        self.write_stream_event(
+            &msg_id,
+            json!({
+                "type": "content_block_start",
+                "index": block_idx,
+                "content_block": { "type": "text", "text": "" }
+            }),
+        )?;
 
         if let Some(open) = open_message.as_mut() {
             open.active_block = Some(ActiveBlock {
@@ -490,10 +509,10 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         }
 
         for chunk in chunks {
-            if let StepFlow::Interrupted(req_id) =
-                self.wait_or_poll_mid_turn(Duration::from_millis(chunk_delay_ms))?
+            if let StepFlow::Interrupted(req) =
+                self.wait_or_poll_mid_turn(Duration::from_millis(chunk_delay_ms), WaitKind::Delay)?
             {
-                return Ok(StepFlow::Interrupted(req_id));
+                return Ok(StepFlow::Interrupted(req));
             }
             if let Some(open) = open_message.as_mut()
                 && let Some(ActiveBlock {
@@ -503,21 +522,14 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             {
                 accumulated.push_str(&chunk);
             }
-            if self.include_partials {
-                let delta_uuid = self.next_uuid();
-                self.write_stdout_json(&json!({
-                    "type": "stream_event",
-                    "event": {
-                        "type": "content_block_delta",
-                        "index": block_idx,
-                        "delta": { "type": "text_delta", "text": chunk.as_ref() }
-                    },
-                    "session_id": self.session_id,
-                    "parent_tool_use_id": null,
-                    "uuid": delta_uuid,
-                    "api_message_id": msg_id,
-                }))?;
-            }
+            self.write_stream_event(
+                &msg_id,
+                json!({
+                    "type": "content_block_delta",
+                    "index": block_idx,
+                    "delta": { "type": "text_delta", "text": chunk.as_ref() }
+                }),
+            )?;
         }
 
         let accumulated = open_message
@@ -530,83 +542,21 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             .unwrap_or_default();
 
         let block_uuid = uuid.map(str::to_owned).unwrap_or_else(|| self.next_uuid());
-        self.write_stdout_json(&json!({
-            "type": "assistant",
-            "message": {
-                "id": msg_id,
-                "type": "message",
-                "role": "assistant",
-                "model": self.scenario.model,
-                "content": [{ "type": "text", "text": accumulated }],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": { "input_tokens": 10, "output_tokens": 10 }
-            },
-            "parent_tool_use_id": null,
-            "session_id": self.session_id,
-            "uuid": block_uuid,
-        }))?;
+        self.write_assistant_snapshot(
+            &msg_id,
+            block_uuid,
+            json!([{ "type": "text", "text": accumulated }]),
+            false,
+            None,
+        )?;
         self.last_text = Some(accumulated);
-
-        if self.include_partials {
-            let stop_uuid = self.next_uuid();
-            self.write_stdout_json(&json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_stop",
-                    "index": block_idx,
-                },
-                "session_id": self.session_id,
-                "parent_tool_use_id": null,
-                "uuid": stop_uuid,
-                "api_message_id": msg_id,
-            }))?;
-        }
-        Ok(StepFlow::Continue)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stream_tool_progress<'c, I>(
-        &mut self,
-        open_message: &mut Option<OpenAssistantMessage>,
-        single_uuid: Option<&str>,
-        tool_use_id: &str,
-        tool_name: &str,
-        chunks: I,
-        is_single: bool,
-        chunk_delay_ms: u64,
-    ) -> Result<StepFlow, RunError>
-    where
-        I: IntoIterator<Item = Cow<'c, str>>,
-    {
-        if let Some(open) = open_message.take() {
-            self.close_assistant_message(&open.message_id, Some("tool_use"))?;
-        }
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            if let StepFlow::Interrupted(req_id) =
-                self.wait_or_poll_mid_turn(Duration::from_millis(chunk_delay_ms))?
-            {
-                return Ok(StepFlow::Interrupted(req_id));
-            }
-            let progress_uuid = if idx == 0 && is_single {
-                single_uuid
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.next_uuid())
-            } else {
-                self.next_uuid()
-            };
-            self.write_stdout_json(&json!({
-                "type": "tool_progress",
-                "tool_use_id": tool_use_id,
-                "tool_name": tool_name,
-                "parent_tool_use_id": null,
-                "elapsed_time_seconds": idx + 1,
-                "output": chunk.as_ref(),
-                "content": chunk.as_ref(),
-                "session_id": self.session_id,
-                "uuid": progress_uuid,
-            }))?;
-        }
+        self.write_stream_event(
+            &msg_id,
+            json!({
+                "type": "content_block_stop",
+                "index": block_idx,
+            }),
+        )?;
         Ok(StepFlow::Continue)
     }
 
@@ -617,23 +567,26 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         emitted_result: &mut bool,
     ) -> Result<StepFlow, RunError> {
         for action in actions {
-            if let StepFlow::Interrupted(req_id) = self.wait_or_poll_mid_turn(Duration::ZERO)? {
-                return Ok(StepFlow::Interrupted(req_id));
+            if let StepFlow::Interrupted(req) =
+                self.wait_or_poll_mid_turn(Duration::ZERO, WaitKind::Delay)?
+            {
+                return Ok(StepFlow::Interrupted(req));
             }
             match action {
                 Action::Delay { ms } => {
-                    if let StepFlow::Interrupted(req_id) =
-                        self.wait_or_poll_mid_turn(Duration::from_millis(*ms))?
+                    if let StepFlow::Interrupted(req) =
+                        self.wait_or_poll_mid_turn(Duration::from_millis(*ms), WaitKind::Delay)?
                     {
-                        return Ok(StepFlow::Interrupted(req_id));
+                        return Ok(StepFlow::Interrupted(req));
                     }
                 }
                 Action::WaitForInterrupt { timeout_ms } => {
                     let wait = timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_INTERRUPT_MS);
-                    if let StepFlow::Interrupted(req_id) =
-                        self.wait_or_poll_mid_turn(Duration::from_millis(wait))?
-                    {
-                        return Ok(StepFlow::Interrupted(req_id));
+                    if let StepFlow::Interrupted(req) = self.wait_or_poll_mid_turn(
+                        Duration::from_millis(wait),
+                        WaitKind::InterruptBarrier,
+                    )? {
+                        return Ok(StepFlow::Interrupted(req));
                     }
                 }
                 Action::Text {
@@ -642,39 +595,29 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     chunks,
                     chunk_delay_ms,
                 } => {
-                    if let StepFlow::Interrupted(req_id) = self.stream_text_block(
+                    if let StepFlow::Interrupted(req) = self.stream_text_block(
                         open_message,
                         message_id.as_deref(),
                         uuid.as_deref(),
                         chunks.iter().map(|s| Cow::Borrowed(s.as_str())),
                         *chunk_delay_ms,
                     )? {
-                        return Ok(StepFlow::Interrupted(req_id));
+                        return Ok(StepFlow::Interrupted(req));
                     }
                 }
                 Action::TextBurst {
                     message_id,
                     uuid,
-                    chunk_count,
-                    chunk_text,
-                    indexed,
-                    chunk_delay_ms,
+                    burst,
                 } => {
-                    let iter = (0..*chunk_count).map(|idx| {
-                        if *indexed {
-                            Cow::Owned(format!("{chunk_text}{idx}"))
-                        } else {
-                            Cow::Borrowed(chunk_text.as_str())
-                        }
-                    });
-                    if let StepFlow::Interrupted(req_id) = self.stream_text_block(
+                    if let StepFlow::Interrupted(req) = self.stream_text_block(
                         open_message,
                         message_id.as_deref(),
                         uuid.as_deref(),
-                        iter,
-                        *chunk_delay_ms,
+                        burst.chunks(),
+                        burst.chunk_delay_ms,
                     )? {
-                        return Ok(StepFlow::Interrupted(req_id));
+                        return Ok(StepFlow::Interrupted(req));
                     }
                 }
                 Action::Thinking {
@@ -687,21 +630,14 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     let (msg_id, block_idx) =
                         self.ensure_message_open(open_message, message_id.as_deref())?;
                     let sig = signature.as_deref().unwrap_or("sig_fake");
-                    if self.include_partials {
-                        let start_uuid = self.next_uuid();
-                        self.write_stdout_json(&json!({
-                            "type": "stream_event",
-                            "event": {
-                                "type": "content_block_start",
-                                "index": block_idx,
-                                "content_block": { "type": "thinking", "thinking": "", "signature": "" }
-                            },
-                            "session_id": self.session_id,
-                            "parent_tool_use_id": null,
-                            "uuid": start_uuid,
-                            "api_message_id": msg_id,
-                        }))?;
-                    }
+                    self.write_stream_event(
+                        &msg_id,
+                        json!({
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": { "type": "thinking", "thinking": "", "signature": "" }
+                        }),
+                    )?;
                     if let Some(open) = open_message.as_mut() {
                         open.active_block = Some(ActiveBlock {
                             index: block_idx,
@@ -714,10 +650,11 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     }
 
                     for chunk in chunks {
-                        if let StepFlow::Interrupted(req_id) =
-                            self.wait_or_poll_mid_turn(Duration::from_millis(*chunk_delay_ms))?
-                        {
-                            return Ok(StepFlow::Interrupted(req_id));
+                        if let StepFlow::Interrupted(req) = self.wait_or_poll_mid_turn(
+                            Duration::from_millis(*chunk_delay_ms),
+                            WaitKind::Delay,
+                        )? {
+                            return Ok(StepFlow::Interrupted(req));
                         }
                         if let Some(open) = open_message.as_mut()
                             && let Some(ActiveBlock {
@@ -727,21 +664,14 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         {
                             accumulated.push_str(chunk);
                         }
-                        if self.include_partials {
-                            let delta_uuid = self.next_uuid();
-                            self.write_stdout_json(&json!({
-                                "type": "stream_event",
-                                "event": {
-                                    "type": "content_block_delta",
-                                    "index": block_idx,
-                                    "delta": { "type": "thinking_delta", "thinking": chunk }
-                                },
-                                "session_id": self.session_id,
-                                "parent_tool_use_id": null,
-                                "uuid": delta_uuid,
-                                "api_message_id": msg_id,
-                            }))?;
-                        }
+                        self.write_stream_event(
+                            &msg_id,
+                            json!({
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": { "type": "thinking_delta", "thinking": chunk }
+                            }),
+                        )?;
                     }
 
                     let accumulated = open_message
@@ -753,58 +683,34 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         })
                         .unwrap_or_default();
 
-                    if self.include_partials {
-                        let sig_uuid = self.next_uuid();
-                        self.write_stdout_json(&json!({
-                            "type": "stream_event",
-                            "event": {
-                                "type": "content_block_delta",
-                                "index": block_idx,
-                                "delta": { "type": "signature_delta", "signature": sig }
-                            },
-                            "session_id": self.session_id,
-                            "parent_tool_use_id": null,
-                            "uuid": sig_uuid,
-                            "api_message_id": msg_id,
-                        }))?;
-                    }
+                    self.write_stream_event(
+                        &msg_id,
+                        json!({
+                            "type": "content_block_delta",
+                            "index": block_idx,
+                            "delta": { "type": "signature_delta", "signature": sig }
+                        }),
+                    )?;
 
                     let block_uuid = uuid.clone().unwrap_or_else(|| self.next_uuid());
-                    self.write_stdout_json(&json!({
-                        "type": "assistant",
-                        "message": {
-                            "id": msg_id,
-                            "type": "message",
-                            "role": "assistant",
-                            "model": self.scenario.model,
-                            "content": [{
-                                "type": "thinking",
-                                "thinking": accumulated,
-                                "signature": sig,
-                            }],
-                            "stop_reason": null,
-                            "stop_sequence": null,
-                            "usage": { "input_tokens": 10, "output_tokens": 10 }
-                        },
-                        "parent_tool_use_id": null,
-                        "session_id": self.session_id,
-                        "uuid": block_uuid,
-                    }))?;
-
-                    if self.include_partials {
-                        let stop_uuid = self.next_uuid();
-                        self.write_stdout_json(&json!({
-                            "type": "stream_event",
-                            "event": {
-                                "type": "content_block_stop",
-                                "index": block_idx,
-                            },
-                            "session_id": self.session_id,
-                            "parent_tool_use_id": null,
-                            "uuid": stop_uuid,
-                            "api_message_id": msg_id,
-                        }))?;
-                    }
+                    self.write_assistant_snapshot(
+                        &msg_id,
+                        block_uuid,
+                        json!([{
+                            "type": "thinking",
+                            "thinking": accumulated,
+                            "signature": sig,
+                        }]),
+                        false,
+                        None,
+                    )?;
+                    self.write_stream_event(
+                        &msg_id,
+                        json!({
+                            "type": "content_block_stop",
+                            "index": block_idx,
+                        }),
+                    )?;
                 }
                 Action::ToolUse {
                     message_id,
@@ -817,35 +723,24 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 } => {
                     let (msg_id, block_idx) =
                         self.ensure_message_open(open_message, message_id.as_deref())?;
-                    if self.include_partials {
-                        let start_uuid = self.next_uuid();
-                        self.write_stdout_json(&json!({
-                            "type": "stream_event",
-                            "event": {
-                                "type": "content_block_start",
-                                "index": block_idx,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": tool_use_id,
-                                    "name": name,
-                                    "input": {}
-                                }
-                            },
-                            "session_id": self.session_id,
-                            "parent_tool_use_id": null,
-                            "uuid": start_uuid,
-                            "api_message_id": msg_id,
-                        }))?;
-                    }
+                    self.write_stream_event(
+                        &msg_id,
+                        json!({
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": tool_use_id,
+                                "name": name,
+                                "input": {}
+                            }
+                        }),
+                    )?;
                     if let Some(open) = open_message.as_mut() {
                         open.active_block = Some(ActiveBlock {
                             index: block_idx,
                             uuid: uuid.clone(),
-                            kind: ActiveBlockKind::ToolUse {
-                                tool_use_id: tool_use_id.clone(),
-                                name: name.clone(),
-                                input: input.clone(),
-                            },
+                            kind: ActiveBlockKind::ToolUse,
                         });
                     }
 
@@ -859,29 +754,23 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     };
 
                     for fragment in fragments {
-                        if let StepFlow::Interrupted(req_id) =
-                            self.wait_or_poll_mid_turn(Duration::from_millis(*chunk_delay_ms))?
-                        {
-                            return Ok(StepFlow::Interrupted(req_id));
+                        if let StepFlow::Interrupted(req) = self.wait_or_poll_mid_turn(
+                            Duration::from_millis(*chunk_delay_ms),
+                            WaitKind::Delay,
+                        )? {
+                            return Ok(StepFlow::Interrupted(req));
                         }
-                        if self.include_partials {
-                            let delta_uuid = self.next_uuid();
-                            self.write_stdout_json(&json!({
-                                "type": "stream_event",
-                                "event": {
-                                    "type": "content_block_delta",
-                                    "index": block_idx,
-                                    "delta": {
-                                        "type": "input_json_delta",
-                                        "partial_json": fragment,
-                                    }
-                                },
-                                "session_id": self.session_id,
-                                "parent_tool_use_id": null,
-                                "uuid": delta_uuid,
-                                "api_message_id": msg_id,
-                            }))?;
-                        }
+                        self.write_stream_event(
+                            &msg_id,
+                            json!({
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": fragment,
+                                }
+                            }),
+                        )?;
                     }
 
                     if let Some(open) = open_message.as_mut() {
@@ -889,89 +778,25 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     }
 
                     let block_uuid = uuid.clone().unwrap_or_else(|| self.next_uuid());
-                    self.write_stdout_json(&json!({
-                        "type": "assistant",
-                        "message": {
-                            "id": msg_id,
-                            "type": "message",
-                            "role": "assistant",
-                            "model": self.scenario.model,
-                            "content": [{
-                                "type": "tool_use",
-                                "id": tool_use_id,
-                                "name": name,
-                                "input": input,
-                            }],
-                            "stop_reason": null,
-                            "stop_sequence": null,
-                            "usage": { "input_tokens": 10, "output_tokens": 10 }
-                        },
-                        "parent_tool_use_id": null,
-                        "session_id": self.session_id,
-                        "uuid": block_uuid,
-                        "wire_tool_inputs": { tool_use_id: input },
-                    }))?;
-
-                    if self.include_partials {
-                        let stop_uuid = self.next_uuid();
-                        self.write_stdout_json(&json!({
-                            "type": "stream_event",
-                            "event": {
-                                "type": "content_block_stop",
-                                "index": block_idx,
-                            },
-                            "session_id": self.session_id,
-                            "parent_tool_use_id": null,
-                            "uuid": stop_uuid,
-                            "api_message_id": msg_id,
-                        }))?;
-                    }
-                }
-                Action::ToolProgress {
-                    uuid,
-                    tool_use_id,
-                    tool_name,
-                    chunks,
-                    chunk_delay_ms,
-                } => {
-                    if let StepFlow::Interrupted(req_id) = self.stream_tool_progress(
-                        open_message,
-                        uuid.as_deref(),
-                        tool_use_id,
-                        tool_name,
-                        chunks.iter().map(|s| Cow::Borrowed(s.as_str())),
-                        chunks.len() == 1,
-                        *chunk_delay_ms,
-                    )? {
-                        return Ok(StepFlow::Interrupted(req_id));
-                    }
-                }
-                Action::ToolOutputBurst {
-                    tool_use_id,
-                    tool_name,
-                    chunk_count,
-                    chunk_text,
-                    indexed,
-                    chunk_delay_ms,
-                } => {
-                    let iter = (0..*chunk_count).map(|idx| {
-                        if *indexed {
-                            Cow::Owned(format!("{chunk_text}{idx}"))
-                        } else {
-                            Cow::Borrowed(chunk_text.as_str())
-                        }
-                    });
-                    if let StepFlow::Interrupted(req_id) = self.stream_tool_progress(
-                        open_message,
-                        None,
-                        tool_use_id,
-                        tool_name,
-                        iter,
+                    self.write_assistant_snapshot(
+                        &msg_id,
+                        block_uuid,
+                        json!([{
+                            "type": "tool_use",
+                            "id": tool_use_id,
+                            "name": name,
+                            "input": input,
+                        }]),
                         false,
-                        *chunk_delay_ms,
-                    )? {
-                        return Ok(StepFlow::Interrupted(req_id));
-                    }
+                        Some(json!({ tool_use_id: input })),
+                    )?;
+                    self.write_stream_event(
+                        &msg_id,
+                        json!({
+                            "type": "content_block_stop",
+                            "index": block_idx,
+                        }),
+                    )?;
                 }
                 Action::ToolResult {
                     uuid,
@@ -1031,6 +856,50 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             }
         }
         Ok(StepFlow::Continue)
+    }
+
+    fn run_action_sequence_allowing_interrupts(
+        &mut self,
+        actions: &[Action],
+        open_message: &mut Option<OpenAssistantMessage>,
+        emitted_result: &mut bool,
+    ) -> Result<Option<i32>, RunError> {
+        let mut remaining = actions;
+        while !remaining.is_empty() {
+            match self.execute_actions(remaining, open_message, emitted_result)? {
+                StepFlow::Exited(code) => return Ok(Some(code)),
+                StepFlow::Continue => break,
+                StepFlow::Interrupted(req) => {
+                    self.send_interrupt_ack(&req)?;
+                    self.abort_open_assistant_message(open_message)?;
+                    remaining = &[];
+                }
+            }
+        }
+        if let Some(open) = open_message.take() {
+            self.close_assistant_message(&open.message_id, None)?;
+        }
+        Ok(None)
+    }
+
+    fn run_next_turn(
+        &mut self,
+        turns: &mut VecDeque<(usize, &'a TurnSpec)>,
+        user_entry: &StdinLogEntry,
+    ) -> Result<Option<i32>, RunError> {
+        let Some((turn_idx, turn_spec)) = turns.pop_front() else {
+            return Err(RunError::UnexpectedTurn {
+                scripted_turns: self.scenario.turns.len(),
+                prompt: user_entry.prompt_text.clone().unwrap_or_default(),
+            });
+        };
+        if let Some(code) = self.execute_turn(turn_idx, turn_spec, user_entry)? {
+            return Ok(Some(code));
+        }
+        if self.scenario.exit_after_turns && turns.is_empty() {
+            return Ok(Some(self.scenario.exit_code));
+        }
+        Ok(None)
     }
 
     fn execute_turn(
@@ -1112,20 +981,17 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     self.emit_result(result_spec)?;
                 }
             }
-            StepFlow::Interrupted(req_id) => {
-                self.send_interrupt_ack(&req_id, false)?;
+            StepFlow::Interrupted(req) => {
+                self.send_interrupt_ack(&req)?;
                 self.abort_open_assistant_message(&mut open_message)?;
-                if !turn.on_interrupt.is_empty() {
-                    if let StepFlow::Exited(code) = self.execute_actions(
+                if !turn.on_interrupt.is_empty()
+                    && let Some(code) = self.run_action_sequence_allowing_interrupts(
                         &turn.on_interrupt,
                         &mut open_message,
                         &mut emitted_result,
-                    )? {
-                        return Ok(Some(code));
-                    }
-                    if let Some(open) = open_message.take() {
-                        self.close_assistant_message(&open.message_id, None)?;
-                    }
+                    )?
+                {
+                    return Ok(Some(code));
                 }
                 if !emitted_result {
                     let interrupted_spec = TurnResultSpec {
@@ -1244,7 +1110,7 @@ where
     W: Write,
     E: Write,
 {
-    let (session_id, resumed) = cli.effective_session(scenario);
+    let resolved_session = cli.resolve_session(scenario);
     let include_partials = scenario
         .include_partial_messages
         .unwrap_or(!cli.print_mode || cli.include_partial_messages);
@@ -1252,7 +1118,7 @@ where
         .replay_user_messages
         .unwrap_or(!cli.print_mode || cli.replay_user_messages);
 
-    let mut logger = match cli.effective_stdin_log(scenario, env) {
+    let mut logger = match cli.resolve_stdin_log(scenario, env) {
         Some(path) => Some(StdinLogger::open(&path)?),
         None => None,
     };
@@ -1296,8 +1162,8 @@ where
 
     let mut ctx = EngineContext {
         scenario,
-        session_id,
-        resumed,
+        session_id: resolved_session.id,
+        resumed: resolved_session.resumed,
         include_partials,
         replay_users,
         stdout,
@@ -1313,17 +1179,12 @@ where
     if !scenario.on_start.is_empty() {
         let mut open_message = None;
         let mut emitted_result = false;
-        match ctx.execute_actions(&scenario.on_start, &mut open_message, &mut emitted_result)? {
-            StepFlow::Exited(code) => return Ok(code),
-            StepFlow::Interrupted(req_id) => {
-                ctx.send_interrupt_ack(&req_id, false)?;
-                ctx.abort_open_assistant_message(&mut open_message)?;
-            }
-            StepFlow::Continue => {
-                if let Some(open) = open_message.take() {
-                    ctx.close_assistant_message(&open.message_id, Some("end_turn"))?;
-                }
-            }
+        if let Some(code) = ctx.run_action_sequence_allowing_interrupts(
+            &scenario.on_start,
+            &mut open_message,
+            &mut emitted_result,
+        )? {
+            return Ok(code);
         }
     }
 
@@ -1331,17 +1192,8 @@ where
 
     loop {
         if let Some(user_entry) = ctx.queued_users.pop_front() {
-            let Some((turn_idx, turn_spec)) = turns.pop_front() else {
-                return Err(RunError::UnexpectedTurn {
-                    scripted_turns: scenario.turns.len(),
-                    prompt: user_entry.prompt_text.unwrap_or_default(),
-                });
-            };
-            if let Some(code) = ctx.execute_turn(turn_idx, turn_spec, &user_entry)? {
+            if let Some(code) = ctx.run_next_turn(&mut turns, &user_entry)? {
                 return Ok(code);
-            }
-            if scenario.exit_after_turns && turns.is_empty() {
-                return Ok(scenario.exit_code);
             }
             continue;
         }
@@ -1350,9 +1202,8 @@ where
             break;
         }
 
-        let event = match ctx.rx.recv() {
-            Ok(ev) => ev,
-            Err(_) => break,
+        let Ok(event) = ctx.rx.recv() else {
+            break;
         };
 
         match event {
@@ -1360,22 +1211,13 @@ where
             InboundEvent::IoError(err) => return Err(RunError::Io(err)),
             InboundEvent::Entry(entry) => match entry.kind {
                 StdinFrameKind::ControlRequest => {
-                    if let Some(req_id) = ctx.handle_non_turn_control(&entry)? {
-                        ctx.send_interrupt_ack(&req_id, false)?;
+                    if let ControlOutcome::Interrupt(req) = ctx.handle_control_request(&entry)? {
+                        ctx.send_interrupt_ack(&req)?;
                     }
                 }
                 StdinFrameKind::User => {
-                    let Some((turn_idx, turn_spec)) = turns.pop_front() else {
-                        return Err(RunError::UnexpectedTurn {
-                            scripted_turns: scenario.turns.len(),
-                            prompt: entry.prompt_text.unwrap_or_default(),
-                        });
-                    };
-                    if let Some(code) = ctx.execute_turn(turn_idx, turn_spec, &entry)? {
+                    if let Some(code) = ctx.run_next_turn(&mut turns, &entry)? {
                         return Ok(code);
-                    }
-                    if scenario.exit_after_turns && turns.is_empty() {
-                        return Ok(scenario.exit_code);
                     }
                 }
                 StdinFrameKind::KeepAlive
@@ -1387,6 +1229,15 @@ where
     }
 
     Ok(scenario.exit_code)
+}
+
+fn queued_entry_id(entry: &StdinLogEntry) -> String {
+    entry
+        .raw
+        .get("uuid")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("queued_{}", entry.seq))
 }
 
 fn build_initialize_response(

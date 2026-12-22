@@ -46,8 +46,7 @@ pub struct StdinLogEntry {
 }
 
 impl StdinLogEntry {
-    /// Builds a log entry from a raw stdin line and its sequence number.
-    pub fn from_line(seq: u64, line: &str) -> Self {
+    pub(crate) fn from_line(seq: u64, line: &str) -> Self {
         let Ok(raw) = serde_json::from_str::<Value>(line) else {
             return Self {
                 seq,
@@ -114,8 +113,7 @@ impl StdinLogEntry {
     }
 }
 
-/// Extracts concatenated plain-text content from a Claude `{"type": "user", ...}` frame.
-pub fn extract_user_prompt_text(msg: &Value) -> String {
+pub(crate) fn extract_user_prompt_text(msg: &Value) -> String {
     let Some(content) = msg.get("message").and_then(|m| m.get("content")) else {
         return String::new();
     };
@@ -136,15 +134,13 @@ pub fn extract_user_prompt_text(msg: &Value) -> String {
     String::new()
 }
 
-/// Appends [`StdinLogEntry`] records to an on-disk NDJSON file, flushing each entry immediately.
-pub struct StdinLogger {
+pub(crate) struct StdinLogger {
     file: File,
     next_seq: u64,
 }
 
 impl StdinLogger {
-    /// Opens (creating parent directories if needed) `path` in append mode.
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -159,8 +155,7 @@ impl StdinLogger {
         Ok(Self { file, next_seq })
     }
 
-    /// Appends one raw stdin line to the log file and flushes it to the OS immediately.
-    pub fn record_line(&mut self, line: &str) -> io::Result<StdinLogEntry> {
+    pub(crate) fn record_line(&mut self, line: &str) -> io::Result<StdinLogEntry> {
         let entry = StdinLogEntry::from_line(self.next_seq, line);
         self.next_seq += 1;
         serde_json::to_writer(&mut self.file, &entry).map_err(io::Error::other)?;

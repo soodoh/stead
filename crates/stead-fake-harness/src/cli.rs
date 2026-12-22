@@ -19,9 +19,10 @@ pub const ENV_STDIN_LOG: &str = "STEAD_FAKE_HARNESS_STDIN_LOG";
 pub const DEFAULT_SESSION_ID: &str = "00000000-0000-4000-8000-000000000000";
 
 /// How the session id was supplied on the command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SessionFlag {
     /// Neither `--session-id` nor `--resume` was passed.
+    #[default]
     Unspecified,
     /// Started a new session with `--session-id <id>`.
     New {
@@ -35,6 +36,13 @@ pub enum SessionFlag {
     },
 }
 
+/// Effective session identity resolved from CLI flags and scenario defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedSession {
+    pub(crate) id: String,
+    pub(crate) resumed: bool,
+}
+
 /// Parsed command-line options accepted by `stead-fake-harness`.
 ///
 /// Supports both `stead-fake-harness`'s own flags (`--scenario`, `--scenario-json`,
@@ -42,7 +50,7 @@ pub enum SessionFlag {
 /// `--output-format`, `--input-format`, `--include-partial-messages`,
 /// `--replay-user-messages`, and standard permission/model flags) so the binary can be
 /// placed on `PATH` as `claude`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliOptions {
     /// Print `stead-fake-harness <version>` and exit `0`.
     pub show_version: bool,
@@ -60,21 +68,6 @@ pub struct CliOptions {
     pub scenario_json: Option<String>,
     /// Explicit stdin log file path from `--stdin-log`.
     pub stdin_log: Option<PathBuf>,
-}
-
-impl Default for CliOptions {
-    fn default() -> Self {
-        Self {
-            show_version: false,
-            session_flag: SessionFlag::Unspecified,
-            print_mode: false,
-            include_partial_messages: false,
-            replay_user_messages: false,
-            scenario_path: None,
-            scenario_json: None,
-            stdin_log: None,
-        }
-    }
 }
 
 /// Error returned when parsing CLI flags or loading a [`Scenario`].
@@ -132,7 +125,6 @@ impl CliOptions {
         let mut opts = Self::default();
         let mut new_session_id: Option<String> = None;
         let mut resume_session_id: Option<String> = None;
-        let mut fork_session = false;
 
         let mut i = 0;
         while i < args.len() {
@@ -146,8 +138,6 @@ impl CliOptions {
                 opts.include_partial_messages = true;
             } else if arg == "--replay-user-messages" {
                 opts.replay_user_messages = true;
-            } else if arg == "--fork-session" {
-                fork_session = true;
             } else if let Some(val) = take_opt(&args, &mut i, "--scenario")? {
                 opts.scenario_path = Some(PathBuf::from(val));
             } else if let Some(val) = take_opt(&args, &mut i, "--scenario-json")? {
@@ -198,13 +188,12 @@ impl CliOptions {
         }
 
         opts.session_flag = match (new_session_id, resume_session_id) {
-            (Some(_), Some(_)) if !fork_session => {
+            (Some(_), Some(_)) => {
                 return Err(ConfigError::InvalidArgs(
-                    "--session-id and --resume cannot be combined without --fork-session"
-                        .to_owned(),
+                    "--session-id and --resume cannot be combined".to_owned(),
                 ));
             }
-            (Some(session_id), _) => SessionFlag::New { session_id },
+            (Some(session_id), None) => SessionFlag::New { session_id },
             (None, Some(session_id)) => SessionFlag::Resume { session_id },
             (None, None) => SessionFlag::Unspecified,
         };
@@ -241,23 +230,27 @@ impl CliOptions {
         Err(ConfigError::MissingScenario)
     }
 
-    /// Resolves the effective session id and whether it is a resumed session.
-    pub fn effective_session(&self, scenario: &Scenario) -> (String, bool) {
+    pub(crate) fn resolve_session(&self, scenario: &Scenario) -> ResolvedSession {
         match &self.session_flag {
-            SessionFlag::New { session_id } => (session_id.clone(), false),
-            SessionFlag::Resume { session_id } => (session_id.clone(), true),
-            SessionFlag::Unspecified => (
-                scenario
+            SessionFlag::New { session_id } => ResolvedSession {
+                id: session_id.clone(),
+                resumed: false,
+            },
+            SessionFlag::Resume { session_id } => ResolvedSession {
+                id: session_id.clone(),
+                resumed: true,
+            },
+            SessionFlag::Unspecified => ResolvedSession {
+                id: scenario
                     .session_id
                     .clone()
                     .unwrap_or_else(|| DEFAULT_SESSION_ID.to_owned()),
-                false,
-            ),
+                resumed: false,
+            },
         }
     }
 
-    /// Resolves the effective stdin log path, if any.
-    pub fn effective_stdin_log(
+    pub(crate) fn resolve_stdin_log(
         &self,
         scenario: &Scenario,
         env: &BTreeMap<String, String>,
@@ -321,8 +314,6 @@ fn is_known_claude_bool_flag(arg: &str) -> bool {
             | "--allow-dangerously-skip-permissions"
             | "--no-session-persistence"
             | "--strict-mcp-config"
-            | "--forward-subagent-text"
-            | "--include-hook-events"
             | "--await-initialize"
             | "--disable-slash-commands"
             | "--no-chrome"
@@ -362,7 +353,6 @@ fn is_known_claude_value_flag(arg: &str) -> bool {
             | "--agent"
             | "--agents"
             | "--plugin-dir"
-            | "--resume-session-at"
             | "--json-schema"
             | "--debug-file"
     )
