@@ -11,15 +11,14 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use stead_cli::connect::{
     Connections, LocalConnectConfig, StartOutput, StartSpawnError, SteadyLauncher,
 };
-use stead_fake_harness::Scenario;
+use stead_fake_harness::{ENV_SCENARIO_JSON, ENV_SCENARIO_PATH, ENV_STDIN_LOG, Scenario};
 
-use super::{PATIENCE, Scratch};
+use super::{Scratch, wait_for};
 
 /// The real binaries, which cargo builds side by side.
 #[derive(Clone, Debug)]
@@ -71,6 +70,10 @@ impl Isolation {
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
             "XDG_CONFIG_HOME",
+            // These would override the scenario in `STEAD_HOME`.
+            ENV_SCENARIO_JSON,
+            ENV_SCENARIO_PATH,
+            ENV_STDIN_LOG,
         ] {
             command.env_remove(variable);
         }
@@ -226,21 +229,14 @@ impl E2e {
 
     /// Kills every process on this `STEAD_HOME`, and returns once none is left.
     fn end_processes(&self) -> Result<(), String> {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
+        let mut left = Vec::new();
+        wait_for(|| {
             // Each pass looks again, for what a process started just before it was killed.
-            let left = processes_on(&self.home());
-            if left.is_empty() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("processes {left:?} outlived the end-to-end test"));
-            }
-            for pid in left {
-                kill(pid);
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+            left = processes_on(&self.home());
+            left.iter().copied().for_each(kill);
+            left.is_empty().then_some(())
+        })
+        .ok_or_else(|| format!("processes {left:?} outlived the end-to-end test"))
     }
 }
 

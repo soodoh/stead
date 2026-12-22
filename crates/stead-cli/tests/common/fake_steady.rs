@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -170,9 +171,19 @@ fn end_of(entries: &[Entry]) -> Cursor {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // A failed assertion in a responder poisons the lock. The test fails on what follows;
-    // teardown must still work.
+    // A failed assertion in a responder poisons the lock. Teardown must still work, and
+    // reports it.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits for one of the fake Steady's threads, and fails the test if it panicked, for
+/// example on an assertion in a responder.
+fn join(thread: JoinHandle<()>) {
+    if let Err(panic) = thread.join()
+        && !thread::panicking()
+    {
+        resume_unwind(panic);
+    }
 }
 
 fn now() -> Timestamp {
@@ -273,10 +284,12 @@ impl Shared {
     }
 
     fn close(connections: Connections) {
-        for (served, reader) in connections {
+        for (served, _) in &connections {
             // It fails only when the client closed first.
             let _ = served.stream.shutdown(Shutdown::Both);
-            let _ = reader.join();
+        }
+        for (_, reader) in connections {
+            join(reader);
         }
     }
 }
@@ -439,8 +452,8 @@ impl Drop for FakeSteady {
         // Stop listening first, so a client that reconnects at once finds nothing there.
         if let Some(socket) = self.socket.take() {
             socket.stop.store(true, Ordering::Release);
-            let _ = socket.accept.join();
             let _ = fs::remove_file(&socket.path);
+            join(socket.accept);
         }
         let connections = lock(&self.shared.connections).take();
         Shared::close(connections.unwrap_or_default());

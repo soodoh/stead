@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::thread;
+
 use common::fake_steady::{ENVIRONMENT_ID, FakeSteady, fixture_thread_log};
 use common::{PATIENCE, Scratch};
 use serde_json::json;
@@ -186,6 +188,19 @@ fn every_request_is_recorded_including_those_the_session_answers() {
             RequestBody::TestIncrement,
         ]
     );
+}
+
+#[test]
+fn a_failed_assertion_in_a_response_fails_the_test() {
+    let test = thread::spawn(|| {
+        let steady = FakeSteady::new();
+        steady.respond_with(|_, _| panic!("the wrong request"));
+        let client = steady.client();
+        client.request(RequestBody::TestIncrement);
+        steady.wait_for_request(|body| *body == RequestBody::TestIncrement);
+    });
+    let panic = test.join().expect_err("the test fails");
+    assert_eq!(panic.downcast_ref(), Some(&"the wrong request"));
 }
 
 #[test]

@@ -6,12 +6,11 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use common::app_driver::AppDriver;
 use common::e2e::{E2e, kill};
 use common::probe_app::ProbeApp;
-use common::{PATIENCE, Scratch, write_script};
+use common::{Scratch, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_client::ClientEvent;
 use stead_fake_harness::Scenario;
@@ -23,11 +22,8 @@ fn process_exists(pid: i32) -> bool {
 
 /// Waits for `pid`, whose parent is init, to be gone and reaped.
 fn assert_ends(pid: i32) {
-    let deadline = Instant::now() + PATIENCE;
-    while process_exists(pid) {
-        assert!(Instant::now() < deadline, "process {pid} is still running");
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for(|| (!process_exists(pid)).then_some(()))
+        .unwrap_or_else(|| panic!("process {pid} is still running"));
 }
 
 #[test]
@@ -136,12 +132,8 @@ fn teardown_ends_a_detached_holder_and_its_claude() {
 
 /// The pid a process writes to the file at `path`.
 fn wait_for_pid(path: &Path) -> i32 {
-    let deadline = Instant::now() + PATIENCE;
-    while !path.exists() {
-        assert!(Instant::now() < deadline, "no pid at {}", path.display());
-        thread::sleep(Duration::from_millis(5));
-    }
-    fs::read_to_string(path).unwrap().trim().parse().unwrap()
+    let pid = wait_for(|| fs::read_to_string(path).ok()).expect("the process writes its pid");
+    pid.trim().parse().unwrap()
 }
 
 fn missing_binary_message(built: &[&str]) -> String {

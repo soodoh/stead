@@ -25,41 +25,44 @@ pub const SIZES: [Size; 3] = [Size::new(120, 40), Size::new(80, 24), Size::new(6
 pub enum AppInput {
     /// A client state event from an Environment.
     Environment(EnvironmentEvent),
-    /// A key, mouse or resize event from the terminal.
-    Terminal(Event),
+    /// A key, mouse or resize event from the terminal `stead` itself runs in.
+    Tty(Event),
     /// Time passed.
     Tick,
 }
 
 /// What the driver needs from an app.
+///
+/// An app that returns effects rather than sending requests itself implements it with a
+/// `handle` that carries those effects out on `client`.
 pub trait HeadlessApp {
-    /// Handles one input. Requests the app makes in response go out through `client`.
+    /// Handles one input, sending any requests it leads to through `client`.
     fn handle(&mut self, input: AppInput, client: &Client);
     /// Draws the whole screen.
     fn render(&self, frame: &mut Frame<'_>);
 }
 
 /// The driven app's connection.
-pub enum Link {
+pub enum AppConnection {
     /// A bare client, such as [`FakeSteady::client`](super::FakeSteady::client).
     Client(Client),
     /// `stead`'s own connections, which restart a local Steady that dies.
     Connections(Connections),
 }
 
-impl From<Client> for Link {
+impl From<Client> for AppConnection {
     fn from(client: Client) -> Self {
         Self::Client(client)
     }
 }
 
-impl From<Connections> for Link {
+impl From<Connections> for AppConnection {
     fn from(connections: Connections) -> Self {
         Self::Connections(connections)
     }
 }
 
-impl Link {
+impl AppConnection {
     fn client(&self) -> &Client {
         match self {
             Self::Client(client) => client,
@@ -71,15 +74,15 @@ impl Link {
 /// Drives `app` over one connection. It starts at the first of [`SIZES`].
 pub struct AppDriver<A> {
     app: A,
-    link: Link,
+    connection: AppConnection,
     size: Size,
 }
 
 impl<A: HeadlessApp> AppDriver<A> {
-    pub fn new(app: A, link: impl Into<Link>) -> Self {
+    pub fn new(app: A, connection: impl Into<AppConnection>) -> Self {
         let mut driver = Self {
             app,
-            link: link.into(),
+            connection: connection.into(),
             size: SIZES[0],
         };
         driver.resize(SIZES[0]);
@@ -87,20 +90,20 @@ impl<A: HeadlessApp> AppDriver<A> {
     }
 
     fn handle(&mut self, input: AppInput) {
-        self.app.handle(input, self.link.client());
+        self.app.handle(input, self.connection.client());
     }
 
     pub fn key(&mut self, key: impl Into<KeyEvent>) {
-        self.handle(AppInput::Terminal(Event::Key(key.into())));
+        self.handle(AppInput::Tty(Event::Key(key.into())));
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent) {
-        self.handle(AppInput::Terminal(Event::Mouse(mouse)));
+        self.handle(AppInput::Tty(Event::Mouse(mouse)));
     }
 
     pub fn resize(&mut self, size: Size) {
         self.size = size;
-        self.handle(AppInput::Terminal(Event::Resize(size.width, size.height)));
+        self.handle(AppInput::Tty(Event::Resize(size.width, size.height)));
     }
 
     pub fn tick(&mut self) {
@@ -123,7 +126,7 @@ impl<A: HeadlessApp> AppDriver<A> {
         let mut seen = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let Ok(event) = self.link.client().events().recv_timeout(left) else {
+            let Ok(event) = self.connection.client().events().recv_timeout(left) else {
                 panic!(
                     "the client state event never came; got {seen:#?}\n{}",
                     self.screen()

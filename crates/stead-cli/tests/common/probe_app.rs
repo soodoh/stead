@@ -37,18 +37,18 @@ impl HeadlessApp for ProbeApp {
     fn handle(&mut self, input: AppInput, client: &Client) {
         match input {
             AppInput::Tick => self.ticks += 1,
-            AppInput::Terminal(Event::Key(key)) => match key.code {
+            AppInput::Tty(Event::Key(key)) => match key.code {
                 KeyCode::Enter => {
                     client.request(RequestBody::TestIncrement);
                 }
                 KeyCode::Char(typed) => self.typed.push(typed),
                 _ => {}
             },
-            AppInput::Terminal(Event::Mouse(mouse)) => {
+            AppInput::Tty(Event::Mouse(mouse)) => {
                 self.clicked = Some((mouse.column, mouse.row));
             }
-            AppInput::Terminal(Event::Resize(width, height)) => self.size = (width, height),
-            AppInput::Terminal(_) => {}
+            AppInput::Tty(Event::Resize(width, height)) => self.size = (width, height),
+            AppInput::Tty(_) => {}
             AppInput::Environment(event) => match event.event {
                 ClientEvent::Connected { .. } => {
                     self.connection = "connected";
