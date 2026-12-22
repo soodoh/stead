@@ -377,6 +377,10 @@ version = "0.0.0"
 [[package]]
 name = "stead-fake-harness"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "stead-harness"

@@ -1,7 +1,57 @@
 //! A scriptable fake harness for Steady's tests. It is never shipped.
 
-fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+use std::collections::BTreeMap;
+use std::io;
+use std::process::ExitCode;
+
+use stead_fake_harness::{CliOptions, run};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match CliOptions::parse(&args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("stead-fake-harness: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if cli.show_version {
         println!("stead-fake-harness {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let scenario = match cli.load_scenario(&env) {
+        Ok(scenario) => scenario,
+        Err(err) => {
+            eprintln!("stead-fake-harness: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match run(
+        &cli,
+        &scenario,
+        &env,
+        io::stdin(),
+        io::stdout(),
+        io::stderr(),
+    ) {
+        Ok(code) => exit_code_from_i32(code),
+        Err(err) => {
+            eprintln!("stead-fake-harness: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn exit_code_from_i32(code: i32) -> ExitCode {
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else if let Ok(byte) = u8::try_from(code) {
+        ExitCode::from(byte)
+    } else {
+        std::process::exit(code);
     }
 }
