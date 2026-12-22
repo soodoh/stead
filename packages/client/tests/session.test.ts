@@ -349,4 +349,347 @@ describe("ClientSession (sans-IO core)", () => {
 			isMutatingRequest({ type: "test_increment" } as unknown as RequestBody),
 		).toBe(true);
 	});
+
+	test("buffers chunked snapshots until end, folds live entries, ignores duplicates, and resumes from committed cursor on reconnect", () => {
+		const THREAD_ID = "01KCRT0000THREAD0000000001";
+		const EPOCH = "01KCRT0000EP0CH00000000001";
+		const session = new ClientSession(
+			{ build: BUILD, clientKind: "stead", auth: { type: "local" } },
+			{ backoff: { initialMs: 10, maxMs: 10, jitter: 0 } },
+		);
+
+		// Queue both a request and a subscription before the connection opens:
+		// on welcome, subscriptions must be sent before pending requests.
+		const reqId = session.request({ type: "ping" });
+		const subId = session.subscribeThreadLog(THREAD_ID);
+		expect(reqId).toBe(1);
+		expect(subId).toBe(1);
+		expect(session.threadLog(subId)).toEqual({
+			threadId: THREAD_ID,
+			subscriptionId: subId,
+			cursor: undefined,
+			items: [],
+			hasSnapshotBase: false,
+		});
+
+		session.start();
+		session.transportConnected();
+		session.handleFrame(serverHello());
+		session.drainOutputs();
+		session.handleFrame(control({ type: "welcome" }));
+
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: { type: "connected", environment_id: ENV_ID },
+			},
+			{
+				kind: "send",
+				frame: control({
+					type: "request",
+					id: 1,
+					body: {
+						type: "subscribe",
+						subscription_id: 1,
+						stream: { type: "thread_log", thread_id: THREAD_ID },
+					},
+				}),
+			},
+			{
+				kind: "send",
+				frame: control({
+					type: "request",
+					id: 2,
+					body: { type: "ping" },
+				}),
+			},
+		]);
+
+		session.handleFrame(
+			control({ type: "response", id: 1, result: { type: "subscribed" } }),
+		);
+		session.handleFrame(
+			control({ type: "response", id: 2, result: { type: "pong" } }),
+		);
+		expect(session.drainOutputs()).toEqual([
+			{ kind: "event", event: { type: "subscribed", subscription_id: 1 } },
+			{
+				kind: "event",
+				event: { type: "response", request_id: 1, result: { type: "pong" } },
+			},
+		]);
+
+		// First chunk arrives: must not commit or emit yet.
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_chunk",
+				subscription_id: 1,
+				items: [
+					{
+						id: "item-1",
+						session_index: 0,
+						origin: "live",
+						type: "assistant_message",
+						text: "Hel",
+					},
+				],
+			}),
+		);
+		expect(session.drainOutputs()).toEqual([]);
+		expect(session.threadLog(1)?.items).toEqual([]);
+		expect(session.threadLog(1)?.cursor).toBeUndefined();
+
+		// Snapshot end commits the buffered items and cursor.
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_end",
+				subscription_id: 1,
+				cursor: { epoch: EPOCH, seq: 1 },
+			}),
+		);
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "thread_log_snapshot",
+					subscription_id: 1,
+					cursor: { epoch: EPOCH, seq: 1 },
+					items: [
+						{
+							id: "item-1",
+							session_index: 0,
+							origin: "live",
+							type: "assistant_message",
+							text: "Hel",
+						},
+					],
+				},
+			},
+		]);
+
+		// Duplicate entry at seq 1 is ignored.
+		session.handleFrame(
+			control({
+				type: "thread_log_entry",
+				subscription_id: 1,
+				cursor: { epoch: EPOCH, seq: 1 },
+				entry: {
+					seq: 1,
+					timestamp: "2026-12-18T09:30:01.000Z",
+					body: {
+						type: "patch",
+						item_id: "item-1",
+						patch: { type: "append_text", text: "DUP" },
+					},
+				},
+			}),
+		);
+		expect(session.drainOutputs()).toEqual([]);
+
+		// New entry at seq 2 folds in and advances committed cursor.
+		session.handleFrame(
+			control({
+				type: "thread_log_entry",
+				subscription_id: 1,
+				cursor: { epoch: EPOCH, seq: 2 },
+				entry: {
+					seq: 2,
+					timestamp: "2026-12-18T09:30:02.000Z",
+					body: {
+						type: "patch",
+						item_id: "item-1",
+						patch: { type: "append_text", text: "lo" },
+					},
+				},
+			}),
+		);
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "thread_log_entry",
+					subscription_id: 1,
+					cursor: { epoch: EPOCH, seq: 2 },
+				},
+			},
+		]);
+		expect(session.threadLog(1)).toEqual({
+			threadId: THREAD_ID,
+			subscriptionId: 1,
+			cursor: { epoch: EPOCH, seq: 2 },
+			items: [
+				{
+					id: "item-1",
+					session_index: 0,
+					origin: "live",
+					type: "assistant_message",
+					text: "Hello",
+				},
+			],
+			hasSnapshotBase: true,
+		});
+
+		// Partial snapshot chunk arrives, then connection drops before snapshot_end.
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_chunk",
+				subscription_id: 1,
+				items: [
+					{
+						id: "partial",
+						session_index: 0,
+						origin: "live",
+						type: "turn_started",
+					},
+				],
+			}),
+		);
+		session.transportDisconnected(100);
+		session.drainOutputs();
+		session.tick(110);
+		session.drainOutputs();
+		session.transportConnected();
+		session.handleFrame(serverHello());
+		session.drainOutputs();
+		session.handleFrame(control({ type: "welcome" }));
+
+		// Resubscribes from the committed cursor (seq 2) and discarded the partial snapshot.
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: { type: "connected", environment_id: ENV_ID },
+			},
+			{
+				kind: "send",
+				frame: control({
+					type: "request",
+					id: 1,
+					body: {
+						type: "subscribe",
+						subscription_id: 1,
+						stream: {
+							type: "thread_log",
+							thread_id: THREAD_ID,
+							cursor: { epoch: EPOCH, seq: 2 },
+						},
+					},
+				}),
+			},
+		]);
+		expect(session.threadLog(1)?.items).toEqual([
+			{
+				id: "item-1",
+				session_index: 0,
+				origin: "live",
+				type: "assistant_message",
+				text: "Hello",
+			},
+		]);
+	});
+
+	test("holds closing subscription ids until unsubscribe completes and releases them on disconnect", () => {
+		const THREAD_ID = "01KCRT0000THREAD0000000001";
+		const session = new ClientSession({
+			build: BUILD,
+			clientKind: "stead",
+			auth: { type: "local" },
+		});
+		openSession(session);
+
+		const sub1 = session.subscribeThreadLog(THREAD_ID);
+		expect(sub1).toBe(1);
+		session.drainOutputs();
+		session.handleFrame(
+			control({ type: "response", id: 1, result: { type: "subscribed" } }),
+		);
+		session.drainOutputs();
+
+		// Unsubscribe sends request and forgets subscription immediately, but holds id 1 while in flight.
+		session.unsubscribe(1);
+		expect(session.threadLog(1)).toBeUndefined();
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "send",
+				frame: control({
+					type: "request",
+					id: 2,
+					body: { type: "unsubscribe", subscription_id: 1 },
+				}),
+			},
+		]);
+
+		// Subscribing while id 1 is closing picks id 2 instead of reusing 1.
+		const sub2 = session.subscribeThreadLog(THREAD_ID);
+		expect(sub2).toBe(2);
+		session.drainOutputs();
+
+		// Late frame for id 1 is ignored.
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_end",
+				subscription_id: 1,
+				cursor: { epoch: "01KCRT0000EP0CH00000000001", seq: 0 },
+			}),
+		);
+		expect(session.drainOutputs()).toEqual([]);
+
+		// Disconnect resolves any pending closing unsubscribe immediately.
+		session.transportDisconnected(100);
+		expect(session.drainOutputs()).toEqual([
+			{ kind: "event", event: { type: "disconnected" } },
+			{ kind: "event", event: { type: "unsubscribed", subscription_id: 1 } },
+			{ kind: "schedule_tick", atMs: expect.any(Number) },
+		]);
+
+		// Unsubscribing while disconnected emits unsubscribed immediately.
+		session.unsubscribe(2);
+		expect(session.drainOutputs()).toEqual([
+			{ kind: "event", event: { type: "unsubscribed", subscription_id: 2 } },
+		]);
+	});
+
+	test("handles large snapshot chunks without overflowing the call stack", () => {
+		const THREAD_ID = "01KCRT0000THREAD0000000001";
+		const EPOCH = "01KCRT0000EP0CH00000000001";
+		const session = new ClientSession({
+			build: BUILD,
+			clientKind: "stead",
+			auth: { type: "local" },
+		});
+		openSession(session);
+
+		const subId = session.subscribeThreadLog(THREAD_ID);
+		session.drainOutputs();
+		session.handleFrame(
+			control({ type: "response", id: 1, result: { type: "subscribed" } }),
+		);
+		session.drainOutputs();
+
+		// Over 65,536 items would overflow the JS call stack if spread into Array.prototype.push.
+		const COUNT = 70_000;
+		const items = Array.from({ length: COUNT }, (_, index) => ({
+			id: `item-${index}`,
+			session_index: 0,
+			origin: "live" as const,
+			type: "turn_started" as const,
+		}));
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_chunk",
+				subscription_id: subId,
+				items,
+			}),
+		);
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_end",
+				subscription_id: subId,
+				cursor: { epoch: EPOCH, seq: COUNT },
+			}),
+		);
+
+		const state = session.threadLog(subId);
+		expect(state?.items.length).toBe(COUNT);
+		expect(state?.cursor).toEqual({ epoch: EPOCH, seq: COUNT });
+	});
 });

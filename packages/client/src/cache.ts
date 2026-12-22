@@ -1,0 +1,257 @@
+import type { Cursor, ThreadId } from "./generated/protocol.ts";
+import type { SubscriptionId, ThreadLogState } from "./session.ts";
+
+/** A listener notified when an external store's snapshot changes. */
+export type ExternalStoreListener = () => void;
+
+/**
+ * Minimal external store interface compatible with React's `useSyncExternalStore`
+ * (`useSyncExternalStore(store.subscribe, store.getSnapshot)`), with no React dependency.
+ */
+export interface ExternalStore<T> {
+	/** Subscribes `listener` to state changes and returns an unsubscribe function. */
+	subscribe(listener: ExternalStoreListener): () => void;
+	/** Returns the current snapshot; returns the exact same reference between changes. */
+	getSnapshot(): T;
+}
+
+/** Immutable snapshot of all Thread logs held in a `ThreadLogCache`. */
+export interface ThreadLogCacheSnapshot {
+	/** Folded Thread logs indexed by `ThreadId`. */
+	readonly threads: ReadonlyMap<ThreadId, ThreadLogState>;
+	/** Folded Thread logs indexed by `SubscriptionId`. */
+	readonly subscriptions: ReadonlyMap<SubscriptionId, ThreadLogState>;
+}
+
+function cursorsEqual(a: Cursor | undefined, b: Cursor | undefined): boolean {
+	if (a === b) {
+		return true;
+	}
+	if (a === undefined || b === undefined) {
+		return false;
+	}
+	return a.epoch === b.epoch && a.seq === b.seq;
+}
+
+function notifySet(listeners: Set<ExternalStoreListener> | undefined): void {
+	if (listeners === undefined || listeners.size === 0) {
+		return;
+	}
+	for (const listener of [...listeners]) {
+		if (listeners.has(listener)) {
+			listener();
+		}
+	}
+}
+
+/**
+ * Whether `candidate` should replace `current` as a Thread's representative. The choice
+ * is sticky, so subscriptions catching up in turn cannot move the Thread backwards: only
+ * a subscription with a snapshot base replaces one without.
+ */
+function replacesRepresentative(
+	current: ThreadLogState | undefined,
+	candidate: ThreadLogState,
+): boolean {
+	return (
+		current === undefined ||
+		(candidate.hasSnapshotBase && !current.hasSnapshotBase)
+	);
+}
+
+/** Picks a representative subscription for `threadId` from `subscriptions`. */
+function findSubscriptionForThread(
+	subscriptions: ReadonlyMap<SubscriptionId, ThreadLogState>,
+	threadId: ThreadId,
+): ThreadLogState | undefined {
+	let match: ThreadLogState | undefined;
+	for (const state of subscriptions.values()) {
+		if (state.threadId === threadId && replacesRepresentative(match, state)) {
+			match = state;
+		}
+	}
+	return match;
+}
+
+/**
+ * In-memory synced cache of folded Thread logs with an `ExternalStore` interface
+ * (`subscribe` and `getSnapshot`) that React can read through `useSyncExternalStore`.
+ *
+ * Nothing is persisted across launches: every instance starts empty and builds
+ * state from snapshots and live entries.
+ */
+export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
+	private snapshot: ThreadLogCacheSnapshot = {
+		threads: new Map(),
+		subscriptions: new Map(),
+	};
+	private readonly listeners = new Set<ExternalStoreListener>();
+	private readonly threadListeners = new Map<
+		ThreadId,
+		Set<ExternalStoreListener>
+	>();
+
+	/** Subscribes `listener` to any change in the cache; returns an unsubscribe function. */
+	readonly subscribe = (listener: ExternalStoreListener): (() => void) => {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	};
+
+	/** Returns the current immutable cache snapshot (identical reference between changes). */
+	readonly getSnapshot = (): ThreadLogCacheSnapshot => {
+		return this.snapshot;
+	};
+
+	/** Returns the current folded state for `threadId`, if subscribed. */
+	getThread(threadId: ThreadId): ThreadLogState | undefined {
+		return this.snapshot.threads.get(threadId);
+	}
+
+	/** Returns the current folded state for `subscriptionId`, if subscribed. */
+	getSubscription(subscriptionId: SubscriptionId): ThreadLogState | undefined {
+		return this.snapshot.subscriptions.get(subscriptionId);
+	}
+
+	/**
+	 * Returns an `ExternalStore` scoped to a single `threadId`, notifying listeners only
+	 * when that Thread's state changes. Its methods are pre-bound for `useSyncExternalStore`.
+	 */
+	thread(threadId: ThreadId): ExternalStore<ThreadLogState | undefined> {
+		return {
+			subscribe: (listener: ExternalStoreListener): (() => void) => {
+				let set = this.threadListeners.get(threadId);
+				if (set === undefined) {
+					set = new Set();
+					this.threadListeners.set(threadId, set);
+				}
+				set.add(listener);
+				return () => {
+					const current = this.threadListeners.get(threadId);
+					if (current === undefined) {
+						return;
+					}
+					current.delete(listener);
+					if (current.size === 0) {
+						this.threadListeners.delete(threadId);
+					}
+				};
+			},
+			getSnapshot: (): ThreadLogState | undefined => {
+				return this.snapshot.threads.get(threadId);
+			},
+		};
+	}
+
+	/**
+	 * Synchronizes one subscription's folded state into the cache.
+	 * No-ops when the subscription already holds the same `threadId`, `cursor`, `items`, and
+	 * `hasSnapshotBase`. The Thread's entry stays on its current subscription unless only the
+	 * new one has a snapshot base.
+	 */
+	syncSubscription(state: ThreadLogState): void {
+		const prev = this.snapshot.subscriptions.get(state.subscriptionId);
+		if (
+			prev !== undefined &&
+			prev.threadId === state.threadId &&
+			cursorsEqual(prev.cursor, state.cursor) &&
+			prev.items === state.items &&
+			prev.hasSnapshotBase === state.hasSnapshotBase
+		) {
+			return;
+		}
+
+		const nextState: ThreadLogState = {
+			threadId: state.threadId,
+			subscriptionId: state.subscriptionId,
+			cursor:
+				state.cursor !== undefined
+					? { epoch: state.cursor.epoch, seq: state.cursor.seq }
+					: undefined,
+			items: state.items,
+			hasSnapshotBase: state.hasSnapshotBase,
+		};
+
+		const nextSubscriptions = new Map(this.snapshot.subscriptions);
+		nextSubscriptions.set(nextState.subscriptionId, nextState);
+
+		const nextThreads = new Map(this.snapshot.threads);
+		const affectedThreads = new Set<ThreadId>();
+
+		if (prev !== undefined && prev.threadId !== nextState.threadId) {
+			const prevRepresentative = nextThreads.get(prev.threadId);
+			if (prevRepresentative?.subscriptionId === nextState.subscriptionId) {
+				const fallback = findSubscriptionForThread(
+					nextSubscriptions,
+					prev.threadId,
+				);
+				if (fallback !== undefined) {
+					nextThreads.set(prev.threadId, fallback);
+				} else {
+					nextThreads.delete(prev.threadId);
+				}
+				affectedThreads.add(prev.threadId);
+			}
+		}
+
+		const currentThread = nextThreads.get(nextState.threadId);
+		if (
+			currentThread?.subscriptionId === nextState.subscriptionId ||
+			replacesRepresentative(currentThread, nextState)
+		) {
+			nextThreads.set(nextState.threadId, nextState);
+			affectedThreads.add(nextState.threadId);
+		}
+
+		this.commit(
+			{ threads: nextThreads, subscriptions: nextSubscriptions },
+			affectedThreads,
+		);
+	}
+
+	/**
+	 * Removes a subscription from the cache; falls back to another subscription for
+	 * the same Thread if one exists.
+	 */
+	removeSubscription(subscriptionId: SubscriptionId): void {
+		const prev = this.snapshot.subscriptions.get(subscriptionId);
+		if (prev === undefined) {
+			return;
+		}
+
+		const nextSubscriptions = new Map(this.snapshot.subscriptions);
+		nextSubscriptions.delete(subscriptionId);
+
+		const nextThreads = new Map(this.snapshot.threads);
+		const affectedThreads = new Set<ThreadId>();
+		if (nextThreads.get(prev.threadId)?.subscriptionId === subscriptionId) {
+			const fallback = findSubscriptionForThread(
+				nextSubscriptions,
+				prev.threadId,
+			);
+			if (fallback !== undefined) {
+				nextThreads.set(prev.threadId, fallback);
+			} else {
+				nextThreads.delete(prev.threadId);
+			}
+			affectedThreads.add(prev.threadId);
+		}
+
+		this.commit(
+			{ threads: nextThreads, subscriptions: nextSubscriptions },
+			affectedThreads,
+		);
+	}
+
+	private commit(
+		nextSnapshot: ThreadLogCacheSnapshot,
+		affectedThreads: ReadonlySet<ThreadId>,
+	): void {
+		this.snapshot = nextSnapshot;
+		notifySet(this.listeners);
+		for (const threadId of affectedThreads) {
+			notifySet(this.threadListeners.get(threadId));
+		}
+	}
+}

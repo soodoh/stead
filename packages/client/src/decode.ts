@@ -1,0 +1,480 @@
+import type {
+	Attachment,
+	Entry,
+	EntryBody,
+	InterruptReason,
+	Item,
+	ItemStatus,
+	JsonValue,
+	Origin,
+	Patch,
+	Resolution,
+	ToolKind,
+	TurnOutcome,
+} from "./generated/protocol.ts";
+
+export const MAX_U32 = 0xffff_ffff;
+
+export const ITEM_COMMON_KEYS = new Set([
+	"id",
+	"turn_id",
+	"scope",
+	"session_index",
+	"anchor",
+	"origin",
+	"rewound_by",
+	"resolution",
+]);
+
+const ORIGINS = new Set<Origin>([
+	"live",
+	"during_takeover",
+	"external",
+	"migrated",
+]);
+
+const TOOL_KINDS = new Set<ToolKind>([
+	"command",
+	"edit",
+	"read",
+	"search",
+	"mcp",
+	"other",
+]);
+
+const ITEM_STATUSES = new Set<ItemStatus>([
+	"pending",
+	"in_progress",
+	"completed",
+	"failed",
+]);
+
+const INTERRUPT_REASONS = new Set<InterruptReason>([
+	"user",
+	"steady_restart",
+	"holder_lost",
+]);
+
+type ItemCommon = Pick<
+	Item,
+	| "id"
+	| "turn_id"
+	| "scope"
+	| "session_index"
+	| "anchor"
+	| "origin"
+	| "rewound_by"
+	| "resolution"
+>;
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isU32(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= 0 &&
+		value <= MAX_U32
+	);
+}
+
+export function isNonNegativeSafeInt(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function isJsonValue(value: unknown): value is JsonValue {
+	if (value === null) {
+		return true;
+	}
+	switch (typeof value) {
+		case "boolean":
+		case "string":
+			return true;
+		case "number":
+			return Number.isFinite(value);
+		case "object":
+			if (Array.isArray(value)) {
+				return value.every(isJsonValue);
+			}
+			for (const entry of Object.values(value)) {
+				if (!isJsonValue(entry)) {
+					return false;
+				}
+			}
+			return true;
+		default:
+			return false;
+	}
+}
+
+export function cloneJson(value: JsonValue): JsonValue {
+	if (value === null || typeof value !== "object") {
+		return value;
+	}
+	if (Array.isArray(value)) {
+		return value.map(cloneJson);
+	}
+	// `fromEntries` defines own properties, so a `__proto__` key survives the clone.
+	return Object.fromEntries(
+		Object.entries(value).flatMap(([k, v]) =>
+			v === undefined ? [] : [[k, cloneJson(v)]],
+		),
+	);
+}
+
+export function decodeResolution(value: unknown): Resolution | undefined {
+	if (!isRecord(value) || !Object.hasOwn(value, "answer")) {
+		return undefined;
+	}
+	if (!isJsonValue(value.answer)) {
+		return undefined;
+	}
+	if (
+		value.device_id !== undefined &&
+		value.device_id !== null &&
+		typeof value.device_id !== "string"
+	) {
+		return undefined;
+	}
+	const out: Resolution = { answer: cloneJson(value.answer) };
+	if (typeof value.device_id === "string") {
+		out.device_id = value.device_id;
+	}
+	return out;
+}
+
+function decodeAttachment(value: unknown): Attachment | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return undefined;
+	}
+	switch (value.type) {
+		case "path":
+			return typeof value.path === "string"
+				? { type: "path", path: value.path }
+				: undefined;
+		case "content":
+			return typeof value.content_ref === "string"
+				? { type: "content", content_ref: value.content_ref }
+				: undefined;
+		default:
+			return undefined;
+	}
+}
+
+function decodeTurnOutcome(value: unknown): TurnOutcome | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return undefined;
+	}
+	switch (value.type) {
+		case "completed":
+			return { type: "completed" };
+		case "failed":
+			return { type: "failed" };
+		case "interrupted":
+			return typeof value.reason === "string" &&
+				INTERRUPT_REASONS.has(value.reason as InterruptReason)
+				? { type: "interrupted", reason: value.reason as InterruptReason }
+				: undefined;
+		default:
+			return undefined;
+	}
+}
+
+function decodeOptionalString(
+	value: unknown,
+): { ok: true; value: string | undefined } | { ok: false } {
+	if (value === undefined || value === null) {
+		return { ok: true, value: undefined };
+	}
+	if (typeof value === "string") {
+		return { ok: true, value };
+	}
+	return { ok: false };
+}
+
+function decodeItemCommon(
+	raw: Record<string, unknown>,
+): ItemCommon | undefined {
+	if (
+		typeof raw.id !== "string" ||
+		!isU32(raw.session_index) ||
+		typeof raw.origin !== "string" ||
+		!ORIGINS.has(raw.origin as Origin)
+	) {
+		return undefined;
+	}
+	const turnId = decodeOptionalString(raw.turn_id);
+	const scope = decodeOptionalString(raw.scope);
+	const anchor = decodeOptionalString(raw.anchor);
+	const rewoundBy = decodeOptionalString(raw.rewound_by);
+	if (!turnId.ok || !scope.ok || !anchor.ok || !rewoundBy.ok) {
+		return undefined;
+	}
+
+	let resolution: Resolution | undefined;
+	if (raw.resolution !== undefined && raw.resolution !== null) {
+		resolution = decodeResolution(raw.resolution);
+		if (resolution === undefined) {
+			return undefined;
+		}
+	}
+
+	const common: ItemCommon = {
+		id: raw.id,
+		session_index: raw.session_index,
+		origin: raw.origin as Origin,
+	};
+	if (turnId.value !== undefined) {
+		common.turn_id = turnId.value;
+	}
+	if (scope.value !== undefined) {
+		common.scope = scope.value;
+	}
+	if (anchor.value !== undefined) {
+		common.anchor = anchor.value;
+	}
+	if (rewoundBy.value !== undefined) {
+		common.rewound_by = rewoundBy.value;
+	}
+	if (resolution !== undefined) {
+		common.resolution = resolution;
+	}
+	return common;
+}
+
+/**
+ * Validates and decodes one wire `Item`, converting any unrecognized `type` into
+ * `{ ...common, type: "unknown", name, raw }`, matching `stead-protocol::thread_log::Item`.
+ * Returns `undefined` when common fields or a known kind's required fields are malformed.
+ */
+export function decodeItem(value: unknown): Item | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return undefined;
+	}
+	const common = decodeItemCommon(value);
+	if (common === undefined) {
+		return undefined;
+	}
+
+	switch (value.type) {
+		case "turn_started":
+			return { ...common, type: "turn_started" };
+		case "turn_finished": {
+			const outcome = decodeTurnOutcome(value.outcome);
+			if (outcome === undefined) {
+				return undefined;
+			}
+			return { ...common, type: "turn_finished", outcome };
+		}
+		case "user_message": {
+			if (typeof value.text !== "string" || !Array.isArray(value.attachments)) {
+				return undefined;
+			}
+			const attachments: Attachment[] = [];
+			for (const rawAttachment of value.attachments) {
+				const attachment = decodeAttachment(rawAttachment);
+				if (attachment === undefined) {
+					return undefined;
+				}
+				attachments.push(attachment);
+			}
+			return {
+				...common,
+				type: "user_message",
+				text: value.text,
+				attachments,
+			};
+		}
+		case "assistant_message":
+			return typeof value.text === "string"
+				? { ...common, type: "assistant_message", text: value.text }
+				: undefined;
+		case "reasoning":
+			return typeof value.text === "string"
+				? { ...common, type: "reasoning", text: value.text }
+				: undefined;
+		case "tool_call": {
+			if (
+				typeof value.call_id !== "string" ||
+				typeof value.tool_name !== "string" ||
+				typeof value.tool_kind !== "string" ||
+				!TOOL_KINDS.has(value.tool_kind as ToolKind) ||
+				!Object.hasOwn(value, "input") ||
+				!isJsonValue(value.input) ||
+				typeof value.title !== "string" ||
+				typeof value.output !== "string" ||
+				typeof value.status !== "string" ||
+				!ITEM_STATUSES.has(value.status as ItemStatus)
+			) {
+				return undefined;
+			}
+			return {
+				...common,
+				type: "tool_call",
+				call_id: value.call_id,
+				tool_name: value.tool_name,
+				tool_kind: value.tool_kind as ToolKind,
+				input: cloneJson(value.input),
+				title: value.title,
+				output: value.output,
+				status: value.status as ItemStatus,
+			};
+		}
+		case "unknown": {
+			if (
+				typeof value.name !== "string" ||
+				!Object.hasOwn(value, "raw") ||
+				!isJsonValue(value.raw)
+			) {
+				return undefined;
+			}
+			return {
+				...common,
+				type: "unknown",
+				name: value.name,
+				raw: cloneJson(value.raw),
+			};
+		}
+		default: {
+			// Unknown item kind: keep the common fields on the Item and preserve the type tag
+			// plus all kind-specific fields in `raw`.
+			const rawEntries: Array<[string, JsonValue]> = [];
+			for (const [k, v] of Object.entries(value)) {
+				if (ITEM_COMMON_KEYS.has(k)) {
+					continue;
+				}
+				if (!isJsonValue(v)) {
+					return undefined;
+				}
+				rawEntries.push([k, cloneJson(v)]);
+			}
+			return {
+				...common,
+				type: "unknown",
+				name: value.type,
+				raw: Object.fromEntries(rawEntries),
+			};
+		}
+	}
+}
+
+/**
+ * Validates and decodes one wire `Patch`, converting any unrecognized `type` into
+ * `{ type: "unknown", name, raw }`, matching `stead-protocol::thread_log::Patch`.
+ * Returns `undefined` when a known patch type's required fields are malformed.
+ */
+export function decodePatch(value: unknown): Patch | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") {
+		return undefined;
+	}
+	switch (value.type) {
+		case "append_text":
+			return typeof value.text === "string"
+				? { type: "append_text", text: value.text }
+				: undefined;
+		case "append_output":
+			return typeof value.output === "string"
+				? { type: "append_output", output: value.output }
+				: undefined;
+		case "set_status":
+			return typeof value.status === "string" &&
+				ITEM_STATUSES.has(value.status as ItemStatus)
+				? { type: "set_status", status: value.status as ItemStatus }
+				: undefined;
+		case "set_anchor":
+			return typeof value.anchor === "string"
+				? { type: "set_anchor", anchor: value.anchor }
+				: undefined;
+		case "resolve": {
+			const resolution = decodeResolution(value.resolution);
+			return resolution !== undefined
+				? { type: "resolve", resolution }
+				: undefined;
+		}
+		case "mark_rewound":
+			return typeof value.rewind_id === "string"
+				? { type: "mark_rewound", rewind_id: value.rewind_id }
+				: undefined;
+		case "unknown": {
+			if (
+				typeof value.name !== "string" ||
+				!Object.hasOwn(value, "raw") ||
+				!isJsonValue(value.raw)
+			) {
+				return undefined;
+			}
+			return {
+				type: "unknown",
+				name: value.name,
+				raw: cloneJson(value.raw),
+			};
+		}
+		default: {
+			if (!isJsonValue(value)) {
+				return undefined;
+			}
+			return {
+				type: "unknown",
+				name: value.type,
+				raw: cloneJson(value),
+			};
+		}
+	}
+}
+
+/**
+ * Validates and decodes one wire `Entry`, normalizing unknown item kinds and unknown patches.
+ * Returns `undefined` when the entry envelope or a known variant is malformed.
+ */
+export function decodeEntry(value: unknown): Entry | undefined {
+	if (
+		!isRecord(value) ||
+		!isNonNegativeSafeInt(value.seq) ||
+		typeof value.timestamp !== "string" ||
+		!isRecord(value.body) ||
+		typeof value.body.type !== "string"
+	) {
+		return undefined;
+	}
+	const turnId = decodeOptionalString(value.turn_id);
+	if (!turnId.ok) {
+		return undefined;
+	}
+
+	let body: EntryBody;
+	switch (value.body.type) {
+		case "create": {
+			const item = decodeItem(value.body.item);
+			if (item === undefined) {
+				return undefined;
+			}
+			body = { type: "create", item };
+			break;
+		}
+		case "patch": {
+			if (typeof value.body.item_id !== "string") {
+				return undefined;
+			}
+			const patch = decodePatch(value.body.patch);
+			if (patch === undefined) {
+				return undefined;
+			}
+			body = { type: "patch", item_id: value.body.item_id, patch };
+			break;
+		}
+		default:
+			return undefined;
+	}
+
+	const entry: Entry = {
+		seq: value.seq,
+		timestamp: value.timestamp,
+		body,
+	};
+	if (turnId.value !== undefined) {
+		entry.turn_id = turnId.value;
+	}
+	return entry;
+}
