@@ -133,7 +133,9 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&scratch);
     let transcript = scrub::transcript(&recorded?, &literals(&work))?;
 
-    let dir = root.join("crates/stead-harness/fixtures/claude").join(&version);
+    let dir = root
+        .join("crates/stead-harness/fixtures/claude")
+        .join(&version);
     let path = dir.join(format!("{}.jsonl", scenario.name));
     let io = |err: std::io::Error| format!("{}: {err}", path.display());
     std::fs::create_dir_all(&dir).map_err(io)?;
@@ -292,9 +294,7 @@ impl<'a> Recording<'a> {
         self.send(Command::prompt_text(next_id(), turn.prompt))?;
         let mut interrupted = false;
         loop {
-            let events = self
-                .read()?
-                .ok_or("claude's output ended during a Turn")?;
+            let events = self.read()?.ok_or("claude's output ended during a Turn")?;
             for event in events {
                 match event {
                     EventKind::AssistantTextDelta { .. } if turn.interrupt && !interrupted => {
@@ -416,7 +416,14 @@ fn literals(work: &Path) -> Vec<Literal> {
 fn pin_events(root: &Path, transcript: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
-        .args(["test", "--locked", "-p", "stead-harness", "--test", "claude_replay"])
+        .args([
+            "test",
+            "--locked",
+            "-p",
+            "stead-harness",
+            "--test",
+            "claude_replay",
+        ])
         .args(["--", "--exact", "recorded_events_and_wire_bytes_match"])
         .env("UPDATE_HARNESS_EVENTS", transcript)
         .current_dir(root)

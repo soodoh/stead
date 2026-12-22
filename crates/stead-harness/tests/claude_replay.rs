@@ -231,8 +231,8 @@ fn recorded_events_and_wire_bytes_match() {
     }
     for transcript in &transcripts {
         let pinned = transcript.path.with_extension("events.jsonl");
-        let expected = fs::read_to_string(&pinned)
-            .unwrap_or_else(|err| panic!("{}: {err}", pinned.display()));
+        let expected =
+            fs::read_to_string(&pinned).unwrap_or_else(|err| panic!("{}: {err}", pinned.display()));
         assert_eq!(event_lines(transcript), expected, "{}", transcript.name);
     }
 }
@@ -294,7 +294,11 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 }
                 EventKind::SessionStarted {
                     harness_version, ..
-                } => assert_eq!(harness_version.as_ref(), Some(&transcript.version), "{name}"),
+                } => assert_eq!(
+                    harness_version.as_ref(),
+                    Some(&transcript.version),
+                    "{name}"
+                ),
                 _ => {}
             }
             // A `claude_uuid` anchor names a line Claude wrote.
@@ -317,16 +321,23 @@ fn each_scenario_shows_what_it_was_recorded_for() {
 
         match transcript.scenario.as_str() {
             "streaming" => {
-                assert!(has(|k| matches!(k, EventKind::ReasoningDelta { .. })), "{name}");
+                assert!(
+                    has(|k| matches!(k, EventKind::ReasoningDelta { .. })),
+                    "{name}"
+                );
                 assert!(
                     has(|k| matches!(k, EventKind::ToolCallStarted { tool_name, .. }
                         if tool_name == "Read")),
                     "{name}"
                 );
                 assert!(
-                    has(|k| matches!(k, EventKind::ToolCallFinished {
-                        status: ToolCallStatus::Completed, ..
-                    })),
+                    has(|k| matches!(
+                        k,
+                        EventKind::ToolCallFinished {
+                            status: ToolCallStatus::Completed,
+                            ..
+                        }
+                    )),
                     "{name}"
                 );
                 assert!(!assistant_text(&events).is_empty(), "{name}");

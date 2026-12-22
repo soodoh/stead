@@ -71,8 +71,7 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
     };
     let mut records = Vec::new();
     for (number, line) in raw.lines().enumerate() {
-        let unreadable =
-            |err: serde_json::Error| format!("transcript line {}: {err}", number + 1);
+        let unreadable = |err: serde_json::Error| format!("transcript line {}: {err}", number + 1);
         let record: &RawValue = serde_json::from_str(line).map_err(unreadable)?;
         let value: Value = serde_json::from_str(line).map_err(unreadable)?;
         if !value["stdin"].is_null() {
@@ -347,8 +346,8 @@ fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<St
     let kind = object["type"].as_str().unwrap_or_default();
     let is_number = value.starts_with(|first: char| first.is_ascii_digit());
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
-    let catalogue = (path == ["stdout"] && kind == "system")
-        || path == ["stdout", "response", "response"];
+    let catalogue =
+        (path == ["stdout"] && kind == "system") || path == ["stdout", "response", "response"];
     let blank = match key {
         _ if catalogue && CATALOGUES.contains(&key) => match value.as_bytes().first()? {
             b'[' => "[]",
@@ -489,7 +488,8 @@ mod tests {
 
     #[test]
     fn a_line_with_nothing_private_keeps_every_byte() {
-        let line = r#"{"stdout":{"type":"result","zeta":1.50,"alpha":"a\/b é","list":[true,null]}}"#;
+        let line =
+            r#"{"stdout":{"type":"result","zeta":1.50,"alpha":"a\/b é","list":[true,null]}}"#;
         assert_eq!(scrubbed(&[line], &[]), [line]);
     }
 
@@ -535,7 +535,9 @@ mod tests {
         let line = r#"{"stdout":{"a":"/tmp/rec-1/work/n.txt","b":"/home/ann/.claude/projects/-tmp-rec-1-work/","c":"/Users/ann/x","d":"mail ann.o@corp.example.org, not common@inline","e":"sk-ant-api03-abcdefgh12345678 and ghp_abcdefgh1234567890 task-list-of-things","f":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig","g":"key=hunter2-hunter2","h":"-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\ndone"}}"#;
         assert_eq!(
             scrubbed(&[line], &literals),
-            [r#"{"stdout":{"a":"/work/n.txt","b":"/home/user/.claude/projects/-work/","c":"/Users/user/x","d":"mail user@example.com, not common@inline","e":"<secret> and <secret> task-list-of-things","f":"<secret>","g":"key=<secret>","h":"<secret>\ndone"}}"#]
+            [
+                r#"{"stdout":{"a":"/work/n.txt","b":"/home/user/.claude/projects/-work/","c":"/Users/user/x","d":"mail user@example.com, not common@inline","e":"<secret> and <secret> task-list-of-things","f":"<secret>","g":"key=<secret>","h":"<secret>\ndone"}}"#
+            ]
         );
     }
 
@@ -598,7 +600,10 @@ mod tests {
 
     /// The `.events.jsonl` files beside the transcripts are derived from them.
     fn is_transcript(path: &Path) -> bool {
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
         name.ends_with(".jsonl") && !name.ends_with(".events.jsonl")
     }
 
