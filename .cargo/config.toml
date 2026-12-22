@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[env]
+# Builds for x86_64 musl compile C (the bundled SQLite) with Zig: tests and releases alike.
+CC_x86_64_unknown_linux_musl = { value = "scripts/zig-cc-x86_64-linux-musl.sh", relative = true }

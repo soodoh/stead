@@ -1,8 +1,10 @@
 # Toolchain pins for contributors, CI (jdx/mise-action) and the T3 worker.
 # `mise run check` runs everything Linux PR CI runs.
 [tools]
-rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt" }
-# The vendored libghostty-vt build needs Zig 0.17.x (ADR 0016).
+# The musl target is for check:test-musl; Linux releases ship only musl (ADR 0016).
+rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt", targets = "x86_64-unknown-linux-musl" }
+# The vendored libghostty-vt build needs Zig 0.17.x (ADR 0016). Zig is also the C compiler for musl
+# (.cargo/config.toml).
 zig = "0.17.1"
 bun = "1.5.0"
 cargo-nextest = "0.9.154"
@@ -12,7 +14,7 @@ cargo-deny = "0.22.3"
 # so the two can't drift apart.
 [tasks.check]
 description = "Run every check Linux PR CI runs"
-depends = ["check:skills", "check:lint", "check:test", "check:deny"]
+depends = ["check:skills", "check:lint", "check:test", "check:test-musl", "check:deny"]
 
 [tasks.install]
 description = "Install the bun dependencies from the lockfile"
@@ -50,6 +52,20 @@ run = [
   "bun test",
   "bun run build:web",
 ]
+
+[tasks."check:test-musl"]
+description = "Rust tests on x86_64 musl, on Linux x86_64 only (CI's Test (x86_64 musl) job)"
+env = { INSTA_UPDATE = "no" }
+# The musl binaries only run on x86_64 Linux, so other machines skip this.
+run = """
+if [ "$(uname -sm)" != "Linux x86_64" ]; then
+  echo "check:test-musl needs x86_64 Linux; skipped"
+  exit 0
+fi
+# `mise install` adds the target, but `mise run` need not run it on a toolchain that predates it.
+rustup target add x86_64-unknown-linux-musl
+cargo nextest run --workspace --locked --target x86_64-unknown-linux-musl
+"""
 
 [tasks."check:deny"]
 description = "Licences, bans and sources, and advisories when the graph changed (CI's Supply chain job)"
