@@ -46,6 +46,15 @@ enum Input {
     },
 }
 
+/// Ids that count up from 1, so that a run's entries come out the same every time.
+fn sequential_ids() -> impl FnMut() -> Ulid {
+    let mut ids = 0u128;
+    move || {
+        ids += 1;
+        Ulid::from_u128(ids)
+    }
+}
+
 /// Runs a golden file's steps in a Thread's first Harness session.
 fn golden(name: &str) -> MappingState {
     golden_in_session(0, name)
@@ -66,11 +75,7 @@ fn golden_in_session(session_index: u32, name: &str) -> MappingState {
     let steps: Vec<Step> = serde_json::from_str(&text)
         .unwrap_or_else(|err| panic!("{name}.json doesn't decode: {err}"));
 
-    let mut ids = 0u128;
-    let mut new_id = || {
-        ids += 1;
-        Ulid::from_u128(ids)
-    };
+    let mut new_id = sequential_ids();
     let mut state = MappingState::new(session_index);
     for (number, step) in steps.into_iter().enumerate() {
         let persisted = serde_json::to_string(&state).unwrap();
@@ -198,26 +203,24 @@ fn pinned_claude_events() -> Vec<PathBuf> {
     files
 }
 
-/// Maps one file of pinned events and folds what comes out, checking that every item gets
-/// the first anchor its events carried, that a finished Turn leaves none open and that no
-/// event goes unrecognized.
+/// Maps one file of pinned events and folds what comes out, checking that every assistant
+/// message, reasoning block and tool call gets the first anchor its events carried, that
+/// none is left open when its Turn finishes and that no event goes unrecognized.
 fn check_pinned_events(path: &Path) {
     let file = path.display();
     let text = std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{file}: {err}"));
 
-    let mut ids = 0u128;
-    let mut new_id = || {
-        ids += 1;
-        Ulid::from_u128(ids)
-    };
+    let mut new_id = sequential_ids();
     let mut state = MappingState::new(0);
     let mut items = Items::new();
     let mut seq = 0;
-    let mut started = BTreeMap::new();
+    let mut item_ids = BTreeMap::new();
     let mut anchors = BTreeMap::new();
     // A folded message or reasoning block has no status, so what is open comes from the
     // entries.
     let mut open = BTreeSet::new();
+    // Turns are followed from the events, so that a mapper that loses a boundary is caught.
+    let mut in_turn = false;
     for (number, line) in text.lines().enumerate() {
         let context = format!("{file} line {}", number + 1);
         let event: Event =
@@ -234,9 +237,6 @@ fn check_pinned_events(path: &Path) {
                     | ItemKind::ToolCall { .. } => {
                         open.insert(item.id.clone());
                         created = Some(item.id.clone());
-                    }
-                    ItemKind::TurnFinished { .. } => {
-                        assert!(open.is_empty(), "{context}: still open: {open:?}");
                     }
                     _ => {}
                 },
@@ -260,14 +260,22 @@ fn check_pinned_events(path: &Path) {
             };
             items = fold(items, &entry);
         }
+        match event.kind {
+            EventKind::TurnStarted => in_turn = true,
+            EventKind::TurnFinished { .. } => {
+                in_turn = false;
+                assert!(open.is_empty(), "{context}: still open: {open:?}");
+            }
+            _ => {}
+        }
 
         let Some(harness_item) = HarnessItem::of(&event) else {
             continue;
         };
         if let Some(item_id) = created {
-            started.insert(harness_item.clone(), item_id);
+            item_ids.insert(harness_item.clone(), item_id);
         }
-        let item_id: &ItemId = started
+        let item_id: &ItemId = item_ids
             .get(&harness_item)
             .unwrap_or_else(|| panic!("{context}: no item for {harness_item:?}"));
         if let Some(anchor) = event.anchor {
@@ -286,15 +294,12 @@ fn check_pinned_events(path: &Path) {
         );
     }
     // A recording may stop in the middle of a Turn, but not leave an item open outside one.
-    assert!(
-        open.is_empty() || state.is_working(),
-        "{file}: still open: {open:?}"
-    );
+    assert!(open.is_empty() || in_turn, "{file}: still open: {open:?}");
     assert_eq!(state.unrecognized_count(), 0, "{file}: unrecognized events");
 }
 
 #[test]
-fn the_pinned_claude_events_fold_to_anchored_and_finished_items() {
+fn the_pinned_claude_events_keep_their_anchors_and_leave_nothing_open() {
     for path in pinned_claude_events() {
         check_pinned_events(&path);
     }
