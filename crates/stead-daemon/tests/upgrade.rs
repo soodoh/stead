@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, says, shape};
-use common::process::{ALREADY_RUNNING, Scratch};
+use common::process::{ALREADY_RUNNING, Scratch, request_restart, restart, restarted};
 use common::{Home, PATIENCE, next_event, outcome, said, wait_for, write_script};
-use stead_client::{Client, ClientEvent, RequestId};
+use stead_client::ClientEvent;
 use stead_daemon::build;
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
@@ -25,28 +25,12 @@ use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{
     Auth, Build, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, RejectReason, Upgrade,
 };
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody};
 
 const STEADY: &str = env!("CARGO_BIN_EXE_steady");
 
 /// How long a test gives Steady to do what it shouldn't.
 const A_WHILE: Duration = Duration::from_millis(100);
-
-/// Asks for a restart into the `steady` at `path`.
-fn request_restart(client: &Client, path: &Path) -> RequestId {
-    client.request(RequestBody::SteadyRestart {
-        path: path.to_str().unwrap().to_owned(),
-    })
-}
-
-/// The outcome of asking for a restart into the `steady` at `path`.
-fn restart(client: &Client, path: &Path) -> Outcome {
-    outcome(client, request_restart(client, path))
-}
-
-fn restarted() -> Outcome {
-    Outcome::Result(ResponseBody::SteadyRestarted)
-}
 
 /// A `steady` of build `build` that notes the descriptors it is handed, and takes a moment
 /// before it goes on as the real one.
@@ -141,10 +125,7 @@ fn restarts_mid_turn_lose_and_repeat_nothing_and_leave_the_harness_running() {
         scenario = scenario.with_turn(says(&format!("Answer {answer}")));
     }
     let claude = FakeClaude::install_at(&scratch.bin().join("claude"), &scenario);
-    // Copied by another process, so that this one never has the binary open for writing.
-    let copy = scratch.root.join("steady-copy");
-    let copied = Command::new("cp").arg(STEADY).arg(&copy).status().unwrap();
-    assert!(copied.success());
+    let copy = scratch.copy_steady();
 
     scratch.serve();
     let thread = Follower::of_a_new_thread_on(scratch.connect());
