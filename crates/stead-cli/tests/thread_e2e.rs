@@ -3,9 +3,13 @@
 mod common;
 
 use std::io::{BufRead, BufReader};
+use std::iter;
 use std::process::Command;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 
-use common::e2e::E2e;
+use common::PATIENCE;
+use common::e2e::{E2e, Process};
 use serde_json::{Value, json};
 use stead_fake_harness::{Action, Scenario, TurnSpec};
 
@@ -31,6 +35,25 @@ fn stead(e2e: &E2e, args: &[&str]) -> Command {
 
 fn json_of(output: &str) -> Value {
     serde_json::from_str(output).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+}
+
+/// The lines `process` prints. One that doesn't come within [`PATIENCE`] fails the test,
+/// where a plain read would hang it.
+fn lines(process: &mut Process) -> impl Iterator<Item = String> + use<> {
+    let stdout = BufReader::new(process.stdout.take().unwrap());
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in stdout.lines() {
+            if sender.send(line.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    iter::from_fn(move || match receiver.recv_timeout(PATIENCE) {
+        Ok(line) => Some(line),
+        Err(RecvTimeoutError::Disconnected) => None,
+        Err(RecvTimeoutError::Timeout) => panic!("nothing was printed within {PATIENCE:?}"),
+    })
 }
 
 /// Creates a Thread, and returns its id.
@@ -114,12 +137,10 @@ fn clients_that_start_steady_at_once_all_succeed() {
     let mut created: Vec<String> = clients
         .into_iter()
         .map(|mut client| {
-            let mut line = String::new();
-            let stdout = client.stdout.take().unwrap();
-            BufReader::new(stdout).read_line(&mut line).unwrap();
+            let line = lines(&mut client).next().expect("the new Thread's id");
             let status = client.wait().unwrap();
             assert_eq!(status.code(), Some(0));
-            line.trim().to_owned()
+            line
         })
         .collect();
 
@@ -146,9 +167,8 @@ fn an_interrupted_or_failed_turn_makes_send_wait_exit_1() {
 
     let mut follow = e2e.spawn(on(&e2e, &thread, &["thread", "show", "--follow", "--json"]));
     let mut waiter = e2e.spawn(on(&e2e, &thread, &["thread", "send", "Go", "--wait"]));
-    let lines = BufReader::new(follow.stdout.take().unwrap()).lines();
-    let working = lines
-        .map(|line| json_of(&line.unwrap()))
+    let working = lines(&mut follow)
+        .map(|line| json_of(&line))
         .find(|item| item["text"] == "Working");
     assert!(working.is_some(), "--follow streams the reply");
 
@@ -156,11 +176,10 @@ fn an_interrupted_or_failed_turn_makes_send_wait_exit_1() {
         run(on(&e2e, &thread, &["thread", "interrupt"]), 0),
         "interrupt requested\n"
     );
-    let mut outcome = String::new();
-    BufReader::new(waiter.stdout.take().unwrap())
-        .read_line(&mut outcome)
-        .unwrap();
-    assert_eq!(outcome, "interrupted (user)\n");
+    assert_eq!(
+        lines(&mut waiter).next().as_deref(),
+        Some("interrupted (user)")
+    );
     assert_eq!(waiter.wait().unwrap().code(), Some(1));
 
     // A message sent while the agent works gets its own Turn's outcome.
@@ -177,9 +196,7 @@ fn an_interrupted_or_failed_turn_makes_send_wait_exit_1() {
     assert_eq!(sent["thread_id"], *thread);
     assert!(sent["item_id"].is_string(), "{sent}");
     let mut follow = e2e.spawn(on(&e2e, &thread, &["thread", "show", "--follow", "--json"]));
-    let mut items = BufReader::new(follow.stdout.take().unwrap())
-        .lines()
-        .map(|line| json_of(&line.unwrap()));
+    let mut items = lines(&mut follow).map(|line| json_of(&line));
     assert!(items.any(|item| item["text"] == "Busy"));
     let mut waiter = e2e.spawn(on(&e2e, &thread, &["thread", "send", "Second", "--wait"]));
     assert!(items.any(|item| item["text"] == "Second"));
@@ -191,11 +208,7 @@ fn an_interrupted_or_failed_turn_makes_send_wait_exit_1() {
         )),
         json!({ "thread_id": thread })
     );
-    let mut outcome = String::new();
-    BufReader::new(waiter.stdout.take().unwrap())
-        .read_line(&mut outcome)
-        .unwrap();
-    assert_eq!(outcome, "completed\n");
+    assert_eq!(lines(&mut waiter).next().as_deref(), Some("completed"));
     assert_eq!(waiter.wait().unwrap().code(), Some(0));
 
     // A Harness that dies mid-Turn fails it.
