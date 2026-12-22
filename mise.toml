@@ -20,6 +20,13 @@ depends = ["check:skills", "check:lint", "check:test", "check:test-musl", "check
 description = "Install the bun dependencies from the lockfile"
 run = "bun install --frozen-lockfile"
 
+[tasks.test]
+description = "Run Rust tests, e.g. `mise run test -- -p stead-daemon`"
+run = [
+  "cargo build --workspace --bins --locked",
+  "cargo nextest run --locked",
+]
+
 [tasks."check:skills"]
 description = "Check the vendored skills against skills-lock.json"
 run = "bash scripts/check-skills-lock.sh"

@@ -31,7 +31,8 @@ impl FakeClaude {
         let binary = steady.with_file_name("stead-fake-harness");
         assert!(
             binary.is_file(),
-            "`stead-fake-harness` is not built; build it with `cargo build --workspace --bins`"
+            "`stead-fake-harness` is not built; build it and run these tests with \
+             `mise run test -- -p stead-daemon`"
         );
         let dir = path.with_file_name("fake");
         fs::create_dir_all(&dir).unwrap();
