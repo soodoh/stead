@@ -10,7 +10,7 @@ use stead_protocol::thread_log::{
 };
 
 use super::{GUTTER, gutter};
-use crate::text::{one_line, outcome_name, truncate, wrap};
+use crate::text::{one_line, outcome_name, status_name, truncate, wrap};
 
 /// How many lines of a running tool call's output show.
 const OUTPUT_LINES: usize = 5;
@@ -37,6 +37,17 @@ pub(crate) fn height_of(items: &Items, id: &ItemId, width: u16) -> usize {
     // It is nearly always among the last.
     let at = items.iter().rposition(|item| item.id == *id);
     at.map_or(0, |at| block(&items[at], &items[..at], width).len())
+}
+
+/// How many lines come after the item with this id, which is none if there is no such item.
+pub(crate) fn lines_after(items: &Items, id: &ItemId, width: u16) -> usize {
+    let items = items.as_slice();
+    let Some(at) = items.iter().rposition(|item| item.id == *id) else {
+        return 0;
+    };
+    (at + 1..items.len())
+        .map(|at| block(&items[at], &items[..at], width).len())
+        .sum()
 }
 
 /// The lines of `item`, with the blank one that sets it apart from the items `before` it.
@@ -126,13 +137,13 @@ fn one_liner(mark: &str, text: &str, width: usize) -> Line<'static> {
 
 /// A tool call's title and status, then the end of its output while it runs.
 fn tool_call(title: &str, output: &str, status: ItemStatus, width: usize) -> Vec<Line<'static>> {
-    let (mark, name, color) = match status {
-        ItemStatus::Pending => ("○", "pending", Color::Yellow),
-        ItemStatus::InProgress => ("●", "running", Color::Yellow),
-        ItemStatus::Completed => ("✓", "completed", Color::Green),
-        ItemStatus::Failed => ("✗", "failed", Color::Red),
+    let (mark, color) = match status {
+        ItemStatus::Pending => ("○", Color::Yellow),
+        ItemStatus::InProgress => ("●", Color::Yellow),
+        ItemStatus::Completed => ("✓", Color::Green),
+        ItemStatus::Failed => ("✗", Color::Red),
     };
-    let status_text = format!(" ({name})");
+    let status_text = format!(" ({})", status_name(status));
     // The status stays when the title is cut.
     let title_width = width.saturating_sub(Span::raw(status_text.as_str()).width());
     let mut lines = vec![Line::from(vec![

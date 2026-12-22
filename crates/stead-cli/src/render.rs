@@ -1,5 +1,5 @@
 //! Draws the TUI: the conversation, over the composer, over a one-line status. Everything
-//! here is a pure function of the [`View`] and the size.
+//! here is a pure function of the [`ViewState`] and the size.
 
 pub(crate) mod conversation;
 
@@ -9,7 +9,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{Connection, ThreadStatus, View};
+use crate::app::{ConnectionState, ThreadStatus, ViewState};
 use crate::composer::Composer;
 use crate::text::{one_line, truncate};
 
@@ -52,7 +52,8 @@ impl Areas {
 }
 
 fn composer_width(area: Rect) -> usize {
-    area.width.saturating_sub(GUTTER).into()
+    // After a full row, the cursor needs a column too.
+    area.width.saturating_sub(GUTTER + 1).into()
 }
 
 /// How big the conversation is on a screen of this size.
@@ -62,7 +63,7 @@ pub(crate) fn conversation_size(composer: &Composer, size: Size) -> Size {
 }
 
 /// Draws the whole screen.
-pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) {
+pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
     let areas = Areas::new(view.composer, frame.area());
     draw_conversation(frame, view, areas.conversation);
     let rule = "─".repeat(areas.rule.width.into());
@@ -71,7 +72,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) {
     draw_status(frame, view, areas.status);
 }
 
-fn draw_conversation(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
+fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let height = usize::from(area.height);
     let mut lines = conversation::tail(view.items, area.width, view.scroll + height);
     let end = lines.len().saturating_sub(view.scroll).max(height);
@@ -112,11 +113,11 @@ fn gutter(mark: &str) -> Span<'static> {
     Span::raw(format!("{mark:<width$}", width = usize::from(GUTTER)))
 }
 
-fn draw_status(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
+fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let connection = match view.connection {
-        Connection::Connecting => "connecting".yellow(),
-        Connection::Connected => "connected".green(),
-        Connection::Reconnecting => "reconnecting".yellow(),
+        ConnectionState::Connecting => "connecting".yellow(),
+        ConnectionState::Connected => "connected".green(),
+        ConnectionState::Reconnecting => "reconnecting".yellow(),
     };
     let spinner = SPINNER[view.ticks % SPINNER.len()];
     let status = match view.status {
@@ -126,8 +127,8 @@ fn draw_status(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
         ThreadStatus::Interrupting => format!("{spinner} interrupting"),
     };
     let mut spans = vec![connection, " · ".dim(), status.into()];
-    if view.unsent > 0 && view.connection != Connection::Connected {
-        spans.extend([" · ".dim(), format!("{} unsent", view.unsent).yellow()]);
+    if view.sending > 0 && view.connection != ConnectionState::Connected {
+        spans.extend([" · ".dim(), format!("{} sending", view.sending).yellow()]);
     }
     let hint = match (view.scroll, view.status) {
         (1.., _) => "↓ more below",

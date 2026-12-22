@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use stead_protocol::thread::Thread;
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, ItemStatus};
 
-use crate::text::{one_line, outcome_name, printable, wire_name};
+use crate::text::{one_line, outcome_name, printable, status_name, wire_name};
 
 /// One Thread as a line: id, state, directory and title.
 pub(super) fn thread_line(thread: &Thread) -> String {
@@ -123,7 +123,7 @@ impl Transcript {
         let from = std::mem::replace(&mut shown.len, output.len());
         let added = output.get(from..).unwrap_or_default();
         let heading = |status: &str| format!("tool: {} ({status})", one_line(title));
-        let status = wire_name(&status).replace('_', " ");
+        let status = status_name(status);
         if from == 0 && new_status {
             self.line(out, &item.id, &heading(&status));
             out.push_str(self.finish());

@@ -21,7 +21,7 @@ const CWD: &str = "/work/stead";
 const THREAD: &str = "01KCRT00000000000000000001";
 const TURN: &str = "01KCRT000000000000000TVRN1";
 
-/// An idle Thread. The TUI reads what a Thread is doing off its log, not from here.
+/// An idle Thread.
 fn a_thread(id: &str, cwd: &str, title: Option<&str>) -> Thread {
     fake_steady::a_thread(id, cwd, title, ThreadState::Idle)
 }
@@ -172,7 +172,16 @@ fn is_response(event: &ClientEvent) -> bool {
 
 /// The TUI with the Thread open, whose log so far is what was appended before.
 fn open(steady: &FakeSteady) -> AppDriver<SteadTui> {
-    answer(steady, vec![a_thread(THREAD, CWD, Some("Fix the build"))]);
+    open_in_state(steady, ThreadState::Idle)
+}
+
+/// Like [`open`], with what Steady says the Thread is doing when the TUI asks.
+fn open_in_state(steady: &FakeSteady, state: ThreadState) -> AppDriver<SteadTui> {
+    let title = Some("Fix the build");
+    answer(
+        steady,
+        vec![fake_steady::a_thread(THREAD, CWD, title, state)],
+    );
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
     driver.wait_for(is_snapshot);
     driver
@@ -409,7 +418,9 @@ fn a_message_waiting_for_its_turn_counts_as_working() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
     log.append([user("m1", "One")]);
-    let mut driver = open(&steady);
+    let mut driver = open_in_state(&steady, ThreadState::Working);
+    assert_shows(&driver, "working");
+    driver.wait_for(is_response);
     assert_shows(&driver, "working");
 
     // Sent while the first Turn runs, the second message waits for its own.
@@ -419,11 +430,58 @@ fn a_message_waiting_for_its_turn_counts_as_working() {
     );
     assert_shows(&driver, "working");
 
-    // Steady gives up on a message with an empty Turn that didn't complete.
-    let failed = json!({ "type": "failed" });
+    // An interrupt that comes before any output leaves the third message waiting.
+    let by_user = json!({ "type": "interrupted", "reason": "user" });
     let empty = create("s2", json!({ "type": "turn_started" }));
-    log.stream(&mut driver, [empty, finished("f2", failed)]);
+    log.stream(
+        &mut driver,
+        [
+            user("m3", "Three"),
+            anchor("m2"),
+            empty,
+            finished("f2", by_user),
+        ],
+    );
+    driver.wait_for(is_response);
+    assert_shows(&driver, "working");
+}
+
+#[test]
+fn a_message_steady_gave_up_on_leaves_the_thread_idle() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([user("m1", "One"), started()]);
+    let mut driver = open(&steady);
+    driver.key(control('c'));
+    driver.wait_for(is_response);
+    // The Harness died. Only Steady knows that no Turn is due for the message.
+    log.stream(&mut driver, [finished("f1", json!({ "type": "failed" }))]);
+    assert_shows(&driver, "working");
+    driver.wait_for(is_response);
     assert_shows(&driver, "idle");
+    // A later message waits again.
+    log.stream(&mut driver, [user("m2", "Two")]);
+    assert_shows(&driver, "working");
+}
+
+#[test]
+fn a_change_above_a_scrolled_conversation_does_not_move_it() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([
+        started(),
+        tool("t1", "first", "in_progress"),
+        append_output("t1", "a\nb\nc\nd\ne"),
+        text("a1", "assistant_message", "1.\n2.\n3.\n4.\n5.\n6.\n7.\n8."),
+    ]);
+    let mut driver = open(&steady);
+    driver.resize(Size::new(40, 8));
+    driver.mouse(wheel(MouseEventKind::ScrollUp));
+    assert_shows(&driver, "5.");
+    assert_hides(&driver, "6.");
+    log.stream(&mut driver, [set_status("t1", "completed")]);
+    assert_shows(&driver, "5.");
+    assert_hides(&driver, "6.");
 }
 
 #[test]
@@ -433,7 +491,8 @@ fn a_turn_that_ends_before_the_interrupt_arrives_leaves_the_thread_idle() {
     refuse(&steady, ErrorCode::ThreadNotWorking, "no Turn", |body| {
         matches!(body, RequestBody::ThreadInterrupt { .. })
     });
-    let mut driver = open(&steady);
+    let mut driver = open_in_state(&steady, ThreadState::Working);
+    driver.wait_for(is_response);
     driver.key(control('c'));
     driver.wait_for(is_response);
     assert_shows(&driver, "connected · idle · Fix the build");

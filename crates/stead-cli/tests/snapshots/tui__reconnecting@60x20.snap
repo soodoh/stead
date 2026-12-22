@@ -20,4 +20,4 @@ source: crates/stead-cli/tests/tui.rs
 "                                                            "
 "────────────────────────────────────────────────────────────"
 "›                                                           "
-"reconnecting · ⠋ working · 1 unsent · Fix the… C-c interrupt"
+"reconnecting · ⠋ working · 1 sending · Fix th… C-c interrupt"

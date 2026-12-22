@@ -14,7 +14,7 @@ source: crates/stead-cli/tests/tui.rs
 "✗ cargo build (failed)                                                                                                  "
 "✓ Read crates/stead-cli/src/lib.rs (completed)                                                                          "
 "? Unknown item: plan                                                                                                    "
-"● cargo test --workspace (running)                                                                                      "
+"● cargo test --workspace (in progress)                                                                                  "
 "  │ line 2                                                                                                              "
 "  │ line 3                                                                                                              "
 "  │ line 4                                                                                                              "

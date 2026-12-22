@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::text::{TAB, printable};
 
-/// The message being written.
+/// The Draft being written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Composer {
     text: String,
@@ -21,7 +21,7 @@ pub struct ComposerRows {
     pub rows: Vec<String>,
     /// The row the cursor is in.
     pub cursor_row: usize,
-    /// The column the cursor is in.
+    /// The column the cursor is in, which is one past the row's width after a full row.
     pub cursor_column: usize,
 }
 
@@ -109,11 +109,6 @@ impl Composer {
             }
         }
         if self.cursor == self.text.len() {
-            // Past a full row, the next character goes on a new one.
-            if column > 0 && column >= width {
-                rows.push(String::new());
-                column = 0;
-            }
             cursor = (rows.len() - 1, column);
         }
         ComposerRows {
@@ -188,7 +183,7 @@ mod tests {
     #[test]
     fn rows_break_anywhere_and_know_where_the_cursor_is() {
         let mut composer = composer("abcdef\n日本");
-        assert_eq!(shown(&composer, 4), ["abcd", "ef", "日本", "|"]);
+        assert_eq!(shown(&composer, 4), ["abcd", "ef", "日本|"]);
         composer.left();
         assert_eq!(shown(&composer, 4), ["abcd", "ef", "日|本"]);
         composer.home();

@@ -2,7 +2,7 @@
 //! made safe for a terminal, and wrapping by display width.
 
 use serde_json::Value;
-use stead_protocol::thread_log::{InterruptReason, TurnOutcome};
+use stead_protocol::thread_log::{InterruptReason, ItemStatus, TurnOutcome};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -17,6 +17,11 @@ pub(crate) fn outcome_name(outcome: TurnOutcome) -> &'static str {
             InterruptReason::HolderLost => "interrupted (holder lost)",
         },
     }
+}
+
+/// Where a tool call has got to, in words.
+pub(crate) fn status_name(status: ItemStatus) -> String {
+    wire_name(&status).replace('_', " ")
 }
 
 /// The name a unit variant has on the wire.

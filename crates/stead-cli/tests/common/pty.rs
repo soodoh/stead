@@ -51,11 +51,13 @@ impl Pty {
             .stdin(stdio())
             .stdout(stdio())
             .stderr(stdio());
-        // SAFETY: setsid and ioctl are async-signal-safe, and touch no memory here.
+        // SAFETY: setsid is async-signal-safe, and touches no memory.
         unsafe {
             command.pre_exec(|| {
-                // The terminal becomes the controlling one of a session of its own.
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                // The command must not find the terminal the tests run in. Its own doesn't
+                // become its controlling one either, because macOS would take that away from
+                // this process too once the command exits.
+                if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())

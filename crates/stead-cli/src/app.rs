@@ -4,7 +4,8 @@
 //! returns the [`Effect`]s to carry out. [`App::view`] is the state to draw. Nothing here
 //! touches a socket or a terminal, so tests drive it directly.
 //!
-//! The Thread's state isn't sent live yet, so the app reads it off the Thread log.
+//! The Thread's state isn't sent live yet, so the app reads it off the Thread log, and asks
+//! Steady where the log doesn't say.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,9 +17,9 @@ use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
-use stead_protocol::thread::Thread;
+use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{
-    Entry, Item, ItemKind, Items, ThreadId, TurnOutcome, changed_item, fold,
+    Entry, EntryBody, Item, ItemKind, Items, ThreadId, changed_item, fold,
 };
 
 use crate::composer::Composer;
@@ -63,13 +64,14 @@ pub enum Exit {
 
 /// Where the connection to Steady is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Connection {
+pub(crate) enum ConnectionState {
     Connecting,
     Connected,
     Reconnecting,
 }
 
-/// What the open Thread is doing.
+/// What the status line says the open Thread is doing. Unlike the protocol's `ThreadState`, it
+/// covers what only this client knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThreadStatus {
     /// Its log hasn't arrived yet.
@@ -81,10 +83,10 @@ pub(crate) enum ThreadStatus {
     Interrupting,
 }
 
-/// Everything there is to draw.
+/// Everything there is to draw, which [`render::draw`] takes.
 #[derive(Clone, Copy, Debug)]
-pub struct View<'a> {
-    pub(crate) connection: Connection,
+pub struct ViewState<'a> {
+    pub(crate) connection: ConnectionState,
     pub(crate) status: ThreadStatus,
     /// The Thread's title, or else its directory.
     pub(crate) name: &'a str,
@@ -92,12 +94,20 @@ pub struct View<'a> {
     /// How many lines the conversation is scrolled up from its end.
     pub(crate) scroll: usize,
     pub(crate) composer: &'a Composer,
-    /// How many messages Steady hasn't accepted yet.
-    pub(crate) unsent: usize,
+    /// How many messages Steady hasn't answered yet.
+    pub(crate) sending: usize,
     /// What went wrong with the last request.
     pub(crate) notice: Option<&'a str>,
     /// Counts up as time passes.
     pub(crate) ticks: usize,
+}
+
+/// A request Steady hasn't answered.
+#[derive(Debug)]
+struct Asked {
+    body: RequestBody,
+    /// How many items there were when it was sent.
+    items: usize,
 }
 
 /// The TUI's state.
@@ -105,7 +115,7 @@ pub struct View<'a> {
 pub struct App {
     cwd: String,
     size: Size,
-    connection: Connection,
+    connection: ConnectionState,
     /// The open Thread, once Steady has said which it is.
     thread: Option<Thread>,
     /// Whether the Thread's log has arrived.
@@ -115,7 +125,7 @@ pub struct App {
     /// due. The messages among them don't wait for a Turn.
     settled: usize,
     /// The requests Steady hasn't answered.
-    unanswered: BTreeMap<RequestId, RequestBody>,
+    unanswered: BTreeMap<RequestId, Asked>,
     composer: Composer,
     scroll: usize,
     notice: Option<String>,
@@ -128,7 +138,7 @@ impl App {
         Self {
             cwd,
             size: Size::default(),
-            connection: Connection::Connecting,
+            connection: ConnectionState::Connecting,
             thread: None,
             loaded: false,
             items: Items::new(),
@@ -142,16 +152,16 @@ impl App {
     }
 
     /// What to draw now.
-    pub fn view(&self) -> View<'_> {
+    pub fn view(&self) -> ViewState<'_> {
         let title = self.thread.as_ref().and_then(|it| it.title.as_deref());
-        View {
+        ViewState {
             connection: self.connection,
             status: self.status(),
             name: title.unwrap_or(&self.cwd),
             items: &self.items,
             scroll: self.scroll,
             composer: &self.composer,
-            unsent: self.unsent(),
+            sending: self.sending(),
             notice: self.notice.as_deref(),
             ticks: self.ticks,
         }
@@ -171,19 +181,20 @@ impl App {
 
     /// Records the id that the request of an [`Effect::Request`] was sent under.
     pub fn requested(&mut self, id: RequestId, body: RequestBody) {
-        self.unanswered.insert(id, body);
+        let items = self.items.len();
+        self.unanswered.insert(id, Asked { body, items });
     }
 
     fn client_event(&mut self, event: ClientEvent) -> Vec<Effect> {
         match event {
             ClientEvent::Connected { .. } => {
-                let first = self.connection == Connection::Connecting;
-                self.connection = Connection::Connected;
+                let first = self.connection == ConnectionState::Connecting;
+                self.connection = ConnectionState::Connected;
                 if first {
                     return vec![Effect::Request(RequestBody::ThreadList)];
                 }
             }
-            ClientEvent::Disconnected => self.connection = Connection::Reconnecting,
+            ClientEvent::Disconnected => self.connection = ConnectionState::Reconnecting,
             ClientEvent::Rejected { reason } => return vec![Effect::Exit(Exit::Rejected(reason))],
             ClientEvent::Response {
                 request_id,
@@ -199,8 +210,14 @@ impl App {
                 self.loaded = true;
                 self.settled = 0;
                 self.clamp_scroll();
+                return self.check_waiting_messages();
             }
-            ClientEvent::ThreadLogEntry { entry, .. } => self.fold(&entry),
+            ClientEvent::ThreadLogEntry { entry, .. } => {
+                self.fold_entry(&entry);
+                if matches!(&entry.body, EntryBody::Create { item } if is_turn_end(item)) {
+                    return self.check_waiting_messages();
+                }
+            }
             ClientEvent::SubscribeFailed { error, .. } => {
                 return vec![Effect::Exit(Exit::Failed(error.message))];
             }
@@ -210,8 +227,17 @@ impl App {
     }
 
     /// Takes Steady's answer to a request.
-    fn answered(&mut self, asked: RequestBody, outcome: Outcome) -> Vec<Effect> {
-        match (asked, outcome) {
+    fn answered(&mut self, asked: Asked, outcome: Outcome) -> Vec<Effect> {
+        match (asked.body, outcome) {
+            (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads }))
+                if let Some(open) = &self.thread =>
+            {
+                let now = threads.iter().find(|thread| thread.id == open.id);
+                if now.is_some_and(|thread| thread.state == ThreadState::Idle) {
+                    self.settled = asked.items;
+                }
+                Vec::new()
+            }
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
                 // Steady lists Threads oldest first.
                 let newest = threads
@@ -235,10 +261,14 @@ impl App {
             (RequestBody::ThreadInterrupt { .. }, Outcome::Error(error)) => {
                 // The Turn has ended meanwhile, which is what the user wanted.
                 if error.code == ErrorCode::ThreadNotWorking {
-                    self.settled = self.items.len();
+                    self.settled = asked.items;
                 } else {
                     self.fail(error);
                 }
+                Vec::new()
+            }
+            (_, Outcome::Error(error)) if self.thread.is_some() => {
+                self.fail(error);
                 Vec::new()
             }
             (_, Outcome::Error(error)) => vec![Effect::Exit(Exit::Failed(error.message))],
@@ -255,12 +285,25 @@ impl App {
         self.notice = Some(error.message);
     }
 
-    fn fold(&mut self, entry: &Entry) {
+    /// Asks Steady what the Thread is doing if messages seem to wait for a Turn with none
+    /// running. When the Harness died, Steady may have given up on them, and the log doesn't
+    /// say on which.
+    fn check_waiting_messages(&self) -> Vec<Effect> {
+        let items = self.items.as_slice();
+        if !is_turn_running(items) && is_message_waiting(items, self.settled) {
+            return vec![Effect::Request(RequestBody::ThreadList)];
+        }
+        Vec::new()
+    }
+
+    /// Folds an entry in. A conversation that is scrolled up stays where it is when something
+    /// below what it shows changes height.
+    fn fold_entry(&mut self, entry: &Entry) {
         let id = changed_item(entry);
         let width = self.conversation_size().width;
-        // A conversation that is scrolled up stays where it is while its end grows.
         let height = |items: &Items| conversation::height_of(items, &id, width);
-        let before = (self.scroll > 0).then(|| height(&self.items));
+        let is_below = conversation::lines_after(&self.items, &id, width) < self.scroll;
+        let before = is_below.then(|| height(&self.items));
         self.items = fold(std::mem::take(&mut self.items), entry);
         if let Some(before) = before {
             self.scroll = (self.scroll + height(&self.items)).saturating_sub(before);
@@ -339,12 +382,17 @@ impl App {
     }
 
     fn status(&self) -> ThreadStatus {
-        let interrupting = |body: &RequestBody| matches!(body, RequestBody::ThreadInterrupt { .. });
+        let interrupting =
+            |asked: &Asked| matches!(asked.body, RequestBody::ThreadInterrupt { .. });
+        let items = self.items.as_slice();
         if !self.loaded {
             ThreadStatus::Opening
         } else if self.unanswered.values().any(interrupting) {
             ThreadStatus::Interrupting
-        } else if self.unsent() > 0 || is_working(self.items.as_slice(), self.settled) {
+        } else if self.sending() > 0
+            || is_turn_running(items)
+            || is_message_waiting(items, self.settled)
+        {
             ThreadStatus::Working
         } else {
             ThreadStatus::Idle
@@ -352,8 +400,8 @@ impl App {
     }
 
     /// How many messages Steady hasn't answered yet.
-    fn unsent(&self) -> usize {
-        let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { .. });
+    fn sending(&self) -> usize {
+        let is_send = |asked: &&Asked| matches!(asked.body, RequestBody::ThreadSend { .. });
         self.unanswered.values().filter(is_send).count()
     }
 
@@ -381,42 +429,26 @@ impl App {
     }
 }
 
-/// Whether the Thread with these items has a Turn that is running or due.
-///
-/// A Turn is due while a message waits for the Harness to take it. The Harness's echo then
-/// anchors the message. One that Steady gave up on, because the Harness died, gets no anchor
-/// but an empty Turn that didn't complete. The first `settled` items hold no such message.
-fn is_working(items: &[Item], settled: usize) -> bool {
-    // A Subagent's items say nothing about the Thread's own Turn.
-    let mut own = items
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, item)| item.scope.is_none())
-        .peekable();
-    let mut in_last_turn = true;
-    while let Some((at, item)) = own.next() {
-        match &item.kind {
-            ItemKind::TurnStarted if in_last_turn => return true,
-            ItemKind::TurnFinished { outcome } => {
-                in_last_turn = false;
-                let gave_up = *outcome != TurnOutcome::Completed
-                    && own
-                        .peek()
-                        .is_some_and(|(_, before)| before.kind == ItemKind::TurnStarted);
-                if gave_up {
-                    return false;
-                }
-            }
-            // Messages are taken in order, so none before this one still waits.
-            ItemKind::UserMessage { .. } if item.anchor.is_some() => {
-                if !in_last_turn {
-                    return false;
-                }
-            }
-            ItemKind::UserMessage { .. } if at >= settled => return true,
-            _ => {}
-        }
-    }
-    false
+fn is_turn_end(item: &Item) -> bool {
+    matches!(item.kind, ItemKind::TurnFinished { .. })
+}
+
+/// The Thread's own items, last first. A Subagent's say nothing about the Thread's Turn.
+fn own_items_reversed(items: &[Item]) -> impl Iterator<Item = &Item> {
+    items.iter().rev().filter(|item| item.scope.is_none())
+}
+
+fn is_turn_running(items: &[Item]) -> bool {
+    own_items_reversed(items)
+        .find(|item| item.kind == ItemKind::TurnStarted || is_turn_end(item))
+        .is_some_and(|item| item.kind == ItemKind::TurnStarted)
+}
+
+/// Whether a message after the first `settled` items waits for the Harness to take it, which
+/// anchors the message.
+fn is_message_waiting(items: &[Item], settled: usize) -> bool {
+    // Messages are taken in order, so none before the last one taken still waits.
+    own_items_reversed(items.get(settled..).unwrap_or_default())
+        .find(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+        .is_some_and(|item| item.anchor.is_none())
 }
