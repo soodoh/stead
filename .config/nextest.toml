@@ -1,9 +1,9 @@
 # nextest only marks a slow test SLOW unless told to end it, so one hung test would hold a CI job
-# until the job's own timeout and hide every other result.
+# until the job's own timeout, with no summary and none of the later steps.
 #
 # A test still running after 4 periods (120 s) fails as a timeout. nextest sends SIGTERM to the
-# test's process group, then SIGKILL after a 10 s grace period. Detached holders and Steady
-# processes are outside that group, so a terminated test may leave them running. That is
-# acceptable on a CI runner.
+# test's process group, then SIGKILL after a 10 s grace period. Processes that have left that group,
+# such as detached holders and Steady processes, may be left running. That is acceptable on a CI
+# runner; after a timeout on your own machine, check for them.
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 4 }
