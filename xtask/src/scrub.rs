@@ -25,6 +25,9 @@ use serde_json::value::RawValue;
 pub struct Literal {
     pub private: String,
     pub placeholder: String,
+    /// Whether it is a path, which only counts where it ends: `/home/ann` is not part of
+    /// `/home/anna`.
+    pub is_path: bool,
 }
 
 /// Members of Claude's `init` message and `initialize` answer that list what is installed or
@@ -48,12 +51,15 @@ const CATALOGUES: &[&str] = &[
 const SECRET_PREFIXES: &[&str] = &[
     "AIza",
     "AKIA",
+    "ASIA",
     "eyJ",
     "ghp_",
     "gho_",
     "ghs_",
     "ghu_",
     "github_pat_",
+    "glpat-",
+    "npm_",
     "sk-",
     "xoxb-",
     "xoxp-",
@@ -198,7 +204,7 @@ impl Scrubber<'_> {
                 let object: Value = serde_json::from_str(text)?;
                 let mut written = Vec::new();
                 for (key, value) in members {
-                    let new_key = serde_json::to_string(&self.text(&key))?;
+                    let new_key = serde_json::to_string(&self.redacted(&key))?;
                     let new_value = match blanked(&object, path, &key, value.get()) {
                         Some(blank) => blank,
                         None => {
@@ -233,7 +239,7 @@ impl Scrubber<'_> {
                     }
                     _ => None,
                 };
-                let new = fragment.unwrap_or_else(|| self.text(&string));
+                let new = fragment.unwrap_or_else(|| self.redacted(&string));
                 if new == string {
                     text.to_owned()
                 } else {
@@ -244,7 +250,7 @@ impl Scrubber<'_> {
         })
     }
 
-    fn text(&mut self, text: &str) -> String {
+    fn redacted(&mut self, text: &str) -> String {
         let found = self.redactions(text);
         replace(text, 0..text.len(), &found)
     }
@@ -258,6 +264,11 @@ impl Scrubber<'_> {
                 continue;
             }
             for (start, part) in text.match_indices(&literal.private) {
+                let end = start + part.len();
+                let goes_on = |next: char| next.is_alphanumeric() || next == '_';
+                if literal.is_path && text[end..].starts_with(goes_on) {
+                    continue;
+                }
                 let placeholder = literal.placeholder.clone();
                 found.push((start..start + part.len(), Find::Fixed(placeholder)));
             }
@@ -272,6 +283,9 @@ impl Scrubber<'_> {
                 if let Some(range) = id_at(text, at, prefix) {
                     found.push((range, Find::Numbered(prefix)));
                 }
+            }
+            if let Some(range) = arn_at(text, at) {
+                found.push((range, Find::Fixed("<arn>".to_owned())));
             }
             if let Some(range) = secret_at(text, at) {
                 found.push((range, Find::Fixed("<secret>".to_owned())));
@@ -294,7 +308,7 @@ impl Scrubber<'_> {
             end = range.end;
             let placeholder = match find {
                 Find::Fixed(placeholder) => placeholder,
-                Find::Numbered(kind) => self.number(kind, &text[range.clone()]),
+                Find::Numbered(kind) => self.placeholder_for(kind, &text[range.clone()]),
             };
             redactions.push((range, placeholder));
         }
@@ -302,7 +316,7 @@ impl Scrubber<'_> {
     }
 
     /// The placeholder for an identifier, which is the same every time it appears.
-    fn number(&mut self, kind: &'static str, id: &str) -> String {
+    fn placeholder_for(&mut self, kind: &'static str, id: &str) -> String {
         if let Some(placeholder) = self.placeholders.get(id) {
             return placeholder.clone();
         }
@@ -354,12 +368,7 @@ fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<St
             b'{' => "{}",
             _ => "\"\"",
         },
-        // The adapter reads every model, and one is enough to show their shape. The rest
-        // depend on the account.
-        "models" if catalogue => {
-            let first: Vec<&RawValue> = serde_json::from_str(value).ok()?;
-            return Some(format!("[{}]", first.first()?.get()));
-        }
+        "models" if catalogue => return Some(one_model(value)),
         "pid" if catalogue && is_number => "0",
         // The account's usage limits.
         "rate_limit_info" if kind == "rate_limit_event" => "{}",
@@ -372,13 +381,26 @@ fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<St
     Some(blank.to_owned())
 }
 
+/// The model catalogue depends on the account, so one made-up entry stands for it, holding
+/// what the adapter reads: whether any model can think.
+fn one_model(models: &str) -> String {
+    let models: Vec<Value> = serde_json::from_str(models).unwrap_or_default();
+    if models.is_empty() {
+        return "[]".to_owned();
+    }
+    let thinks = models
+        .iter()
+        .any(|model| model["supportsAdaptiveThinking"] != false);
+    format!(r#"[{{"value":"default","supportsAdaptiveThinking":{thinks}}}]"#)
+}
+
 fn starts_a_word(text: &str, at: usize) -> bool {
     !text[..at].ends_with(|before: char| before.is_ascii_alphanumeric() || before == '_')
 }
 
-/// The length of the run of bytes at `at` that `belongs` accepts.
-fn run(text: &str, at: usize, belongs: impl Fn(u8) -> bool) -> usize {
-    text.as_bytes()[at..]
+/// How many bytes at the start of `text` `belongs` accepts.
+fn prefix_len(text: &str, belongs: impl Fn(u8) -> bool) -> usize {
+    text.as_bytes()
         .iter()
         .take_while(|&&byte| belongs(byte))
         .count()
@@ -390,17 +412,38 @@ fn uuid_at(text: &str, at: usize) -> Option<Range<usize>> {
         8 | 13 | 18 | 23 => *byte == b'-',
         _ => byte.is_ascii_hexdigit(),
     });
-    let bounded = starts_a_word(text, at)
-        && !text[at + 36..].starts_with(|after: char| after.is_ascii_alphanumeric());
-    (shaped && bounded).then_some(at..at + 36)
+    // Only a match is sure to be ASCII, so that `text` can be sliced at both of its ends.
+    if !shaped || !starts_a_word(text, at) {
+        return None;
+    }
+    let goes_on = text[at + 36..].starts_with(|after: char| after.is_ascii_alphanumeric());
+    (!goes_on).then_some(at..at + 36)
 }
 
-/// An id of the Messages API, such as `msg_011Ci…`. Its digit tells it from a field name.
+/// An id of the Messages API, such as `msg_011Ci…`, or `msg_bdrk_01…` through a cloud
+/// provider. Its digit tells it from a field name.
 fn id_at(text: &str, at: usize, prefix: &str) -> Option<Range<usize>> {
     let rest = text[at..].strip_prefix(prefix)?;
-    let length = run(rest, 0, |byte| byte.is_ascii_alphanumeric());
+    let provider = ["bdrk_", "vrtx_"]
+        .iter()
+        .find(|provider| rest.starts_with(**provider))
+        .map_or(0, |provider| provider.len());
+    let rest = &rest[provider..];
+    let length = prefix_len(rest, |byte| byte.is_ascii_alphanumeric());
     let is_id = length >= 4 && rest[..length].bytes().any(|byte| byte.is_ascii_digit());
-    (is_id && starts_a_word(text, at)).then_some(at..at + prefix.len() + length)
+    (is_id && starts_a_word(text, at)).then_some(at..at + prefix.len() + provider + length)
+}
+
+/// An AWS resource name, which holds the account's number.
+fn arn_at(text: &str, at: usize) -> Option<Range<usize>> {
+    if !text[at..].starts_with("arn:aws") || !starts_a_word(text, at) {
+        return None;
+    }
+    let name = &text[at..];
+    let length = prefix_len(name, |byte| {
+        byte.is_ascii_alphanumeric() || b":/._-".contains(&byte)
+    });
+    Some(at..at + name[..length].trim_end_matches('.').len())
 }
 
 /// A token with a well-known prefix, a `Bearer` credential, or a PEM private key.
@@ -416,7 +459,7 @@ fn secret_at(text: &str, at: usize) -> Option<Range<usize>> {
     }
     let token = |byte: u8| byte.is_ascii_alphanumeric() || b"._-+/=".contains(&byte);
     if let Some(credential) = rest.strip_prefix("Bearer ") {
-        let length = run(credential, 0, token);
+        let length = prefix_len(credential, token);
         let start = at + "Bearer ".len();
         return (length >= 16).then_some(start..start + length);
     }
@@ -426,7 +469,7 @@ fn secret_at(text: &str, at: usize) -> Option<Range<usize>> {
     if !prefixed || !starts_a_word(text, at) || text[..at].ends_with('-') {
         return None;
     }
-    let length = run(text, at, token);
+    let length = prefix_len(rest, token);
     (length >= 16).then_some(at..at + length)
 }
 
@@ -435,12 +478,13 @@ fn email_around(text: &str, at: usize) -> Option<Range<usize>> {
     if text.as_bytes()[at] != b'@' {
         return None;
     }
-    let local = text.as_bytes()[..at]
-        .iter()
+    let local: usize = text[..at]
+        .chars()
         .rev()
-        .take_while(|&&byte| byte.is_ascii_alphanumeric() || b"._%+-".contains(&byte))
-        .count();
-    let domain = run(text, at + 1, |byte| {
+        .take_while(|&c| c.is_alphanumeric() || "._%+-".contains(c))
+        .map(char::len_utf8)
+        .sum();
+    let domain = prefix_len(&text[at + 1..], |byte| {
         byte.is_ascii_alphanumeric() || b".-".contains(&byte)
     });
     let host = text[at + 1..at + 1 + domain].trim_end_matches(['.', '-']);
@@ -456,9 +500,11 @@ fn user_name_at(text: &str, at: usize) -> Option<Range<usize>> {
     if !before.ends_with("/home/") && !before.ends_with("/Users/") {
         return None;
     }
-    let length = run(text, at, |byte| {
+    let length = prefix_len(&text[at..], |byte| {
         byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
     });
+    // A full stop after the name ends a sentence.
+    let length = text[at..at + length].trim_end_matches('.').len();
     (length > 0).then_some(at..at + length)
 }
 
@@ -472,6 +518,7 @@ mod tests {
         Literal {
             private: private.to_owned(),
             placeholder: placeholder.to_owned(),
+            is_path: private.starts_with(['/', '-']),
         }
     }
 
@@ -590,6 +637,60 @@ mod tests {
                 r#"{"stdout":{"type":"result","duration_ms":0,"ttft_ms":0,"durationMs":0,"num_turns":1}}"#,
             ]
         );
+    }
+
+    #[test]
+    fn text_outside_ascii_is_scanned_without_splitting_a_character() {
+        let lines = [
+            r#"{"stdin":{"content":"Réponds avec un seul mot, s'il te plaît, merci beaucoup"}}"#,
+            r#"{"stdout":{"a":"The closest is 12 × 7 + 30 = 114, then (30 − 12) × 7 = 126 — done, that is all of it."}}"#,
+        ];
+        assert_eq!(scrubbed(&lines, &[]), lines);
+    }
+
+    #[test]
+    fn a_path_is_replaced_only_where_it_ends_at_a_boundary() {
+        let literals = [
+            literal("/home/dev", "/home/user"),
+            literal("-home-dev", "-home-user"),
+        ];
+        let line = r#"{"stdout":{"a":"/home/developer/x my-home-devices /home/dev/y -home-dev-z in /home/dev."}}"#;
+        assert_eq!(
+            scrubbed(&[line], &literals),
+            [
+                r#"{"stdout":{"a":"/home/user/x my-home-devices /home/user/y -home-user-z in /home/user."}}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn ids_and_credentials_of_other_providers_are_redacted() {
+        let line = r#"{"stdout":{"a":"msg_bdrk_01XFDUDYJgAA toolu_vrtx_01A09q90qw90","b":"glpat-abcdefgh1234567890 npm_abcdefgh1234567890abcd ASIAABCDEFGH12345678","c":"josé.núñez@corp.example.org","d":"arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/acme."}}"#;
+        assert_eq!(
+            scrubbed(&[line], &[]),
+            [
+                r#"{"stdout":{"a":"msg_0001 toolu_0001","b":"<secret> <secret> <secret>","c":"user@example.com","d":"<arn>."}}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_model_entry_keeps_only_what_the_adapter_reads() {
+        let answer = |models: &str| {
+            format!(
+                r#"{{"stdout":{{"type":"control_response","response":{{"response":{{"models":{models}}}}}}}}}"#
+            )
+        };
+        let line = answer(
+            r#"[{"value":"acme","resolvedModel":"acme-profile","supportsAdaptiveThinking":false},{"value":"b","supportsAdaptiveThinking":true}]"#,
+        );
+        assert_eq!(
+            scrubbed(&[&line], &[]),
+            [answer(
+                r#"[{"value":"default","supportsAdaptiveThinking":true}]"#
+            )]
+        );
+        assert_eq!(scrubbed(&[&answer("[]")], &[]), [answer("[]")]);
     }
 
     #[test]

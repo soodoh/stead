@@ -28,6 +28,8 @@ const SCENARIOS: [&str; 3] = ["interrupt", "resume", "streaming"];
 #[derive(Deserialize)]
 struct Launch {
     session_id: NativeSessionId,
+    /// Whether the process resumed the session rather than starting it.
+    resume: bool,
 }
 
 enum Record {
@@ -84,21 +86,33 @@ fn transcript_path(version: &str, scenario: &str) -> PathBuf {
     fixtures().join(version).join(format!("{scenario}.jsonl"))
 }
 
-/// Every recorded transcript. A version being recorded may not have them all yet, which
+/// The scenarios recorded for a version, from its files, so that none goes unchecked. A
+/// version being recorded may not have them all yet, which
 /// [`every_version_records_every_scenario`] reports on its own.
+fn scenarios(version: &str) -> Vec<String> {
+    let mut scenarios: Vec<String> = fs::read_dir(fixtures().join(version))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let scenario = name.strip_suffix(".jsonl")?;
+            (!scenario.ends_with(".events")).then(|| scenario.to_owned())
+        })
+        .collect();
+    scenarios.sort();
+    scenarios
+}
+
+/// Every recorded transcript.
 fn transcripts() -> Vec<Transcript> {
     let mut transcripts = Vec::new();
     for version in versions() {
-        for scenario in SCENARIOS {
-            let path = transcript_path(&version, scenario);
-            if !path.exists() {
-                continue;
-            }
+        for scenario in scenarios(&version) {
+            let path = transcript_path(&version, &scenario);
             let text = fs::read_to_string(&path).unwrap();
             transcripts.push(Transcript {
                 name: format!("{version}/{scenario}"),
                 version: version.clone(),
-                scenario: scenario.to_owned(),
+                scenario,
                 path,
                 records: text.lines().map(record).collect(),
             });
@@ -352,16 +366,19 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 );
             }
             "resume" => {
-                let sessions: Vec<&NativeSessionId> = transcript
+                let launches: Vec<&Launch> = transcript
                     .records
                     .iter()
                     .filter_map(|record| match record {
-                        Record::Launch(launch) => Some(&launch.session_id),
+                        Record::Launch(launch) => Some(launch),
                         _ => None,
                     })
                     .collect();
-                assert_eq!(sessions.len(), 2, "{name}");
-                assert_eq!(sessions[0], sessions[1], "{name}");
+                let [first, second] = launches.as_slice() else {
+                    panic!("{name}: expected two processes");
+                };
+                assert!(!first.resume && second.resume, "{name}");
+                assert_eq!(first.session_id, second.session_id, "{name}");
                 assert_eq!(
                     outcomes(&events),
                     [TurnOutcome::Completed, TurnOutcome::Completed],

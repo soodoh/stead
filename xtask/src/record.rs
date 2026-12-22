@@ -1,12 +1,12 @@
-//! `cargo xtask record-harness <harness> <scenario>`: drives a real harness CLI through its
+//! `cargo xtask record-harness <harness> <scenario>`: drives a real Harness through its
 //! adapter and commits the scrubbed transcript under
 //! `crates/stead-harness/fixtures/<harness>/<version>/`.
 //!
-//! The adapter writes everything that goes to the CLI, so a replay of the transcript must
+//! The adapter writes everything that goes to the Harness, so a replay of the transcript must
 //! write the same bytes. The format is described in
 //! `crates/stead-harness/tests/claude_replay.rs`.
 //!
-//! Recording spends real tokens, on a cheap model, with the CLI's login.
+//! Recording spends real tokens, on a cheap model, with the user's own login.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -131,7 +131,16 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     forget_sessions(&work);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
-    let transcript = scrub::transcript(&recorded?, &literals(&work))?;
+    let config = claude_config_dir();
+    let literals = literals(
+        &work,
+        std::env::home_dir().as_deref(),
+        std::env::var_os("CLAUDE_CONFIG_DIR")
+            .as_ref()
+            .and(config.as_deref()),
+        std::env::vars(),
+    );
+    let transcript = scrub::transcript(&recorded?, &literals)?;
 
     let dir = root
         .join("crates/stead-harness/fixtures/claude")
@@ -369,44 +378,60 @@ fn project_dir_name(path: &str) -> String {
         .collect()
 }
 
+fn claude_config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
+}
+
 /// Deletes the sessions the recording left in Claude's storage.
 fn forget_sessions(work: &Path) {
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".claude")));
-    if let (Some(config), Some(work)) = (config, work.to_str()) {
+    if let (Some(config), Some(work)) = (claude_config_dir(), work.to_str()) {
         // The working directory's name is unique to this recording, and so is this one.
         let _ = std::fs::remove_dir_all(config.join("projects").join(project_dir_name(work)));
     }
 }
 
-/// What this machine would put on the wire.
-fn literals(work: &Path) -> Vec<Literal> {
+/// What this machine would put on the wire: the working directory, the user's home and
+/// configuration directories, and the secrets in `environment`.
+fn literals(
+    work: &Path,
+    home: Option<&Path>,
+    config: Option<&Path>,
+    environment: impl IntoIterator<Item = (String, String)>,
+) -> Vec<Literal> {
     let mut literals = Vec::new();
-    let mut add = |private: String, placeholder: &str| {
+    let mut add = |private: String, placeholder: &str, is_path: bool| {
         literals.push(Literal {
             private,
             placeholder: placeholder.to_owned(),
+            is_path,
         });
     };
-    let mut path = |path: &Path, placeholder: &str| {
-        if let Some(path) = path.to_str() {
-            add(path.to_owned(), placeholder);
-            add(project_dir_name(path), &project_dir_name(placeholder));
+    let paths = [
+        (Some(work), "/work"),
+        (home, "/home/user"),
+        (config, "/home/user/.claude"),
+    ];
+    for (path, placeholder) in paths {
+        let Some(path) = path.and_then(Path::to_str) else {
+            continue;
+        };
+        add(path.to_owned(), placeholder, true);
+        // The dashed name of a top-level directory such as `/root` is an everyday word.
+        if path.matches('/').count() > 1 {
+            let placeholder = project_dir_name(placeholder);
+            add(project_dir_name(path), &placeholder, true);
         }
-    };
-    path(work, "/work");
-    if let Some(home) = std::env::home_dir() {
-        path(&home, "/home/user");
     }
-    for (name, value) in std::env::vars() {
-        let secret = ["KEY", "TOKEN", "SECRET", "PASSWORD"]
-            .iter()
-            .any(|word| name.contains(word));
+    for (name, value) in environment {
+        let secret = name
+            .split('_')
+            .any(|word| ["APIKEY", "KEY", "PASSWORD", "SECRET", "TOKEN"].contains(&word));
         if secret && value.len() >= 8 {
-            add(value, "<secret>");
+            add(value, "<secret>", false);
         } else if name == "ANTHROPIC_BASE_URL" && !value.is_empty() {
-            add(value, "https://api.example.com");
+            add(value, "https://api.example.com", false);
         }
     }
     literals
@@ -434,4 +459,59 @@ fn pin_events(root: &Path, transcript: &str) -> Result<(), String> {
     }
     println!("Review the diff of the transcript and its events before committing.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::literals;
+    use crate::scrub::transcript;
+
+    fn scrubbed(text: &str, environment: &[(&str, &str)]) -> String {
+        let environment = environment
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+        let literals = literals(
+            Path::new("/tmp/rec-1/work"),
+            Some(Path::new("/root")),
+            Some(Path::new("/srv/acme/ann/claude")),
+            environment,
+        );
+        let line = format!("{{\"stdout\":\"{text}\"}}\n");
+        let scrubbed = transcript(&line, &literals).unwrap();
+        scrubbed["{\"stdout\":\"".len()..scrubbed.len() - "\"}\n".len()].to_owned()
+    }
+
+    #[test]
+    fn a_custom_config_directory_is_replaced() {
+        assert_eq!(
+            scrubbed(
+                "/srv/acme/ann/claude/output-styles -srv-acme-ann-claude",
+                &[]
+            ),
+            "/home/user/.claude/output-styles -home-user--claude"
+        );
+    }
+
+    #[test]
+    fn a_top_level_home_leaves_words_that_hold_its_name_alone() {
+        assert_eq!(
+            scrubbed("sudo-rootless /rootfs chroot-root /root/x", &[]),
+            "sudo-rootless /rootfs chroot-root /home/user/x"
+        );
+    }
+
+    #[test]
+    fn only_variables_named_as_secrets_are_redacted() {
+        let environment = [
+            ("MONKEY", "assistant"),
+            ("KEYBOARD_LAYOUT", "colemak-dh"),
+            ("GITLAB_TOKEN", "opaque-value"),
+        ];
+        assert_eq!(
+            scrubbed("assistant colemak-dh opaque-value", &environment),
+            "assistant colemak-dh <secret>"
+        );
+    }
 }
