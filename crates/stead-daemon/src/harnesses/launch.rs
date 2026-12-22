@@ -53,7 +53,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         adapter: ClaudeAdapter::new(native_id.clone()),
         cursor: 0,
     };
-    let request = (context.launch_request)(PathBuf::from(cwd), session);
+    let request = (context.launch_profile)(PathBuf::from(cwd), session);
     let spawn = process
         .adapter
         .headless_launch_spec(&request)
@@ -82,7 +82,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             holders::insert(tx, &holder)?;
             harness_sessions::start_process(tx, &thread_id, &native_id, &session_process)?;
             for input in &opening.inputs {
-                outbox::give(tx, &thread_id, input)?;
+                outbox::record_input(tx, &thread_id, input)?;
             }
             Ok(())
         }

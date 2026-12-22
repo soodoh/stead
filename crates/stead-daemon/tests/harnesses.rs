@@ -16,6 +16,8 @@ use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, Scenario, TurnSpec, read_stdin_log};
 use stead_holder::client::HolderClient;
+use stead_holder::protocol::{HolderMessage, Signal};
+use stead_holder::spool::Record;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::ThreadState;
@@ -563,6 +565,122 @@ fn a_restarted_steady_goes_on_with_the_process_the_last_one_left() {
         ]
     );
     assert_eq!(claude.received(), ["initialize", "First", "Second"]);
+    assert_eq!(claude.launches().len(), 1);
+}
+
+/// Runs `change` on the home's database, from outside any Steady.
+fn tamper(home: &Home, change: &str) {
+    let database = rusqlite::Connection::open(home.paths().database()).unwrap();
+    database.busy_timeout(PATIENCE).unwrap();
+    database.execute_batch(change).unwrap();
+}
+
+/// Makes every commit of a batch fail, as a full disk would.
+const FAIL_COMMITS: &str = "CREATE TRIGGER fails BEFORE UPDATE OF cursor ON holders
+                            BEGIN SELECT RAISE(ABORT, 'a test fails this'); END";
+
+#[test]
+fn a_batch_that_fails_to_commit_is_read_again() {
+    let home = Home::new();
+    let turn = TurnSpec::new().with_action(Action::text_burst(300, "w", true, 2));
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("w0");
+    let [socket] = home.holder_sockets().try_into().unwrap();
+    tamper(&home, FAIL_COMMITS);
+    // Some of the batches that fail are the last of their connection.
+    for _ in 0..20 {
+        let _ = HolderClient::connect(&socket);
+        thread::sleep(Duration::from_millis(10));
+    }
+    tamper(&home, "DROP TRIGGER fails");
+    let items = thread.wait_for_turns(1);
+    assert_eq!(
+        shape(&items)[2..],
+        [format!("assistant: {}", burst(300)), "completed".to_owned()]
+    );
+    assert_eq!(claude.received(), ["initialize", "Go"]);
+}
+
+#[test]
+fn a_steady_that_cannot_commit_still_stops_and_the_next_one_goes_on() {
+    let home = Home::new();
+    let turn = TurnSpec::new().with_action(Action::text_burst(200, "w", true, 1));
+    let claude = FakeClaude::install(
+        &home,
+        &Scenario::claude().with_turn(turn).with_turn(says("Two")),
+    );
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("w0");
+    tamper(&home, FAIL_COMMITS);
+    // Accepted, but it can't reach the Harness before this Steady stops.
+    thread::sleep(Duration::from_millis(50));
+    thread.send("Again");
+    let thread_id = thread.thread_id.clone();
+    drop(thread);
+    drop(steady);
+    tamper(&home, "DROP TRIGGER fails");
+
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let thread = Follower::follow(client, thread_id);
+    let said: Vec<_> = shape(&thread.wait_for_turns(2))
+        .into_iter()
+        .filter(|item| item.starts_with("assistant"))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            format!("assistant: {}", burst(200)),
+            "assistant: Two".to_owned()
+        ]
+    );
+    assert_eq!(claude.received(), ["initialize", "Go", "Again"]);
+}
+
+#[test]
+fn a_holder_whose_exit_was_never_acknowledged_is_ended_by_the_next_steady() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(says("One")));
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    drop(thread);
+    drop(steady);
+    let [socket] = home.holder_sockets().try_into().unwrap();
+    // The process exits, and Steady commits that and crashes before it can say so.
+    let mut holder = HolderClient::connect(&socket).unwrap();
+    holder.signal(Signal::Kill).unwrap();
+    holder.read_from(0).unwrap();
+    let exit = loop {
+        match holder.next_message_timeout(PATIENCE).unwrap().unwrap() {
+            HolderMessage::Record(record) if matches!(record.record, Record::Exit { .. }) => {
+                break record.seq;
+            }
+            HolderMessage::CursorOutOfRange { acknowledged, .. } => {
+                holder.read_from(acknowledged).unwrap();
+            }
+            _ => {}
+        }
+    };
+    drop(holder);
+    tamper(
+        &home,
+        &format!(
+            r#"UPDATE holders SET state = '"exited"', cursor = {exit};
+               UPDATE harness_sessions SET holder_id = NULL, adapter_state = NULL;"#
+        ),
+    );
+
+    let _steady = home.start(options(&home));
+    wait_for("the end of the holder", || {
+        (home.holder_sockets().is_empty() && home.spools().is_empty()).then_some(())
+    });
     assert_eq!(claude.launches().len(), 1);
 }
 

@@ -19,7 +19,7 @@ use stead_harness::launch::HeadlessSession;
 use stead_protocol::thread_log::ThreadId;
 
 use crate::connections::Clock;
-use crate::database::{Database, outbox};
+use crate::database::{Database, holders, outbox};
 use crate::paths::Paths;
 
 mod ingest;
@@ -29,7 +29,7 @@ mod runner;
 use runner::Runner;
 
 /// How a Harness profile launches a session in a directory.
-pub type LaunchRequest =
+pub type LaunchProfile =
     Arc<dyn Fn(PathBuf, HeadlessSession) -> HeadlessLaunchRequest + Send + Sync>;
 
 /// What every runner works with.
@@ -43,7 +43,7 @@ pub struct Context {
     /// The `steady` that runs as each holder.
     pub steady_binary: PathBuf,
     /// The Harness profile every Thread runs under.
-    pub launch_request: LaunchRequest,
+    pub launch_profile: LaunchProfile,
 }
 
 /// What the supervisor is told.
@@ -85,7 +85,8 @@ pub struct Harnesses {
 }
 
 impl Harnesses {
-    /// Starts a runner for every Thread that `notifications` names from now on.
+    /// Starts a runner for every Thread that already has something in its outbox, and for
+    /// every one that `notifications` names from now on.
     pub fn start(
         context: Context,
         notifier: &Notifier,
@@ -130,6 +131,9 @@ struct RunnerHandle {
 
 impl Supervisor {
     fn run(&mut self, inbox: &Receiver<Event>) {
+        if let Err(error) = self.pick_up() {
+            tracing::error!(%error, "cannot pick up what the last Steady left");
+        }
         while let Ok(event) = inbox.recv() {
             match event {
                 Event::CommandAccepted(thread_id) => match self.runners.get(&thread_id) {
@@ -147,6 +151,26 @@ impl Supervisor {
         for runner in std::mem::take(&mut self.runners).into_values() {
             let _ = runner.thread.join();
         }
+    }
+
+    /// Finishes what the last Steady committed to and may not have got to.
+    fn pick_up(&mut self) -> rusqlite::Result<()> {
+        let (exited, waiting) = self
+            .context
+            .database
+            .read(|connection| Ok((holders::exited(connection)?, outbox::threads(connection)?)))?;
+        for holder in exited {
+            // A holder takes its socket along once its exit is acknowledged.
+            if holder.paths.socket.exists()
+                && let Err(error) = runner::acknowledge_exit(&holder.paths.socket, holder.cursor)
+            {
+                tracing::warn!(holder_id = %holder.id, %error, "cannot end a holder");
+            }
+        }
+        for thread_id in waiting {
+            self.start_runner(thread_id);
+        }
+        Ok(())
     }
 
     fn start_runner(&mut self, thread_id: ThreadId) {

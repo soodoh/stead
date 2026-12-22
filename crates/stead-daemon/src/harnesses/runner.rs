@@ -17,7 +17,7 @@
 //! already has.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -45,6 +45,8 @@ const BATCH_WINDOW: Duration = Duration::from_millis(5);
 const BATCH_BYTES: usize = 1024 * 1024;
 /// How many messages from the holder wait for the runner before the holder has to.
 const QUEUED_MESSAGES: usize = 64;
+/// How long a holder that is being stopped may take over each message.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the runner waits after a failure, doubled for each in a row up to the most.
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const LAST_RETRY: Duration = Duration::from_secs(5);
@@ -169,12 +171,7 @@ impl Runner {
                     adapter,
                     cursor: holder.cursor,
                 },
-                Err(error) => {
-                    if let Ok(client) = HolderClient::connect(&holder.paths.socket) {
-                        let _ = client.signal(Signal::Kill);
-                    }
-                    return self.give_up(holder.id, &error);
-                }
+                Err(error) => return self.give_up(holder.id, &holder.paths.socket, &error),
             },
             None if waiting.is_empty() => return Ok(Attempt::Done),
             None => match launch::launch(&self.context, &self.thread_id)? {
@@ -184,7 +181,9 @@ impl Runner {
         };
         let client = match HolderClient::connect(&process.socket) {
             Ok(client) => client,
-            Err(error) if is_gone(&error) => return self.give_up(process.holder_id, &error),
+            Err(error) if is_gone(&error) => {
+                return self.give_up(process.holder_id, &process.socket, &error);
+            }
             Err(error) => return Err(error.into()),
         };
         let (holder_id, version) = (process.holder_id.clone(), client.protocol_version());
@@ -192,14 +191,18 @@ impl Runner {
 
         let (reader, writer) = client.split();
         let wakes = self.wakes.clone();
-        thread::Builder::new()
+        let reading = thread::Builder::new()
             .name("steady-holder".to_owned())
             .spawn(move || forward(reader, &wakes))?;
         let served = self.serve(process, &writer, retry);
         if served.is_err() {
-            // What the reader still has to say must not reach the next attempt.
+            // What the reader still has to say must not reach the next attempt. It may be
+            // waiting for room to say it.
             writer.shutdown();
-            while !matches!(self.inbox.recv(), Ok(Wake::Disconnected) | Err(_)) {}
+            while !reading.is_finished() {
+                let _ = self.inbox.recv_timeout(FIRST_RETRY);
+            }
+            while self.inbox.try_recv().is_ok() {}
         }
         if self.is_stopping() {
             writer.shutdown();
@@ -207,13 +210,17 @@ impl Runner {
         served
     }
 
-    /// Records that the process is lost to Steady, which can't talk to its holder any more.
+    /// Stops what is left of a process that Steady can't go on with, and records that it is
+    /// lost.
     fn give_up(
         &self,
         holder_id: HolderId,
+        socket: &Path,
         reason: &dyn std::error::Error,
     ) -> Result<Attempt, Error> {
         tracing::error!(thread_id = %self.thread_id, %holder_id, %reason, "lost a holder");
+        // It fails when the holder has gone, which is the usual reason.
+        let _ = stop_holder(socket);
         ingest::end_process(
             &self.context,
             &self.thread_id,
@@ -242,9 +249,8 @@ impl Runner {
                 return Ok(Attempt::Done);
             }
             if arrived.out_of_range {
-                let _ = writer.signal(Signal::Kill);
                 let reason = io::Error::other("the spool doesn't go on from what was committed");
-                return self.give_up(process.holder_id, &reason);
+                return self.give_up(process.holder_id, &process.socket, &reason);
             }
             let commands = if arrived.exited {
                 // They are for the next process.
@@ -284,8 +290,9 @@ impl Runner {
             ingest::apply(tx, &thread_id, &holder_id, &batch, now)?;
             Ok(batch)
         })?;
-        if read {
-            let _ = writer.acknowledge(batch.cursor);
+        if read && writer.acknowledge(batch.cursor).is_err() && batch.exited {
+            // Any other batch is acknowledged with the next one, but this is the last.
+            let _ = acknowledge_exit(&process.socket, batch.cursor);
         }
         database.publish(&changes);
         for input in &batch.inputs {
@@ -336,7 +343,9 @@ impl Runner {
             if is_whole || bytes >= BATCH_BYTES {
                 return arrived;
             }
-            let left = until.saturating_duration_since(Instant::now());
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                return arrived;
+            };
             next = self.inbox.recv_timeout(left);
         }
     }
@@ -380,17 +389,39 @@ fn send(writer: &HolderWriter, input: &Input) {
     }
 }
 
-/// Whether a failure to connect means that there is no holder Steady could ever talk to.
+/// Whether a failure to connect means that there is no holder any more. One that is there but
+/// refuses still runs its process, and a second beside it would share the Harness session.
 fn is_gone(error: &ClientError) -> bool {
-    match error {
-        ClientError::Io(error) => matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-        ),
-        // It speaks another protocol version, and always will.
-        ClientError::Rejected { .. } => true,
-        _ => false,
+    matches!(error, ClientError::Io(error) if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ))
+}
+
+/// Acknowledges the exit of a holder's process, which ends the holder, over a connection of
+/// its own.
+pub fn acknowledge_exit(socket: &Path, exit: Seq) -> Result<(), ClientError> {
+    HolderClient::connect(socket)?.acknowledge(exit)
+}
+
+/// Kills a holder's process and acknowledges its exit, without looking at what it spooled.
+fn stop_holder(socket: &Path) -> Result<(), ClientError> {
+    let mut holder = HolderClient::connect(socket)?;
+    holder.signal(Signal::Kill)?;
+    holder.read_from(0)?;
+    while let Some(message) = holder.next_message_timeout(STOP_TIMEOUT)? {
+        match message {
+            HolderMessage::Record(SpooledRecord {
+                seq,
+                record: Record::Exit { .. },
+            }) => return holder.acknowledge(seq),
+            HolderMessage::CursorOutOfRange { acknowledged, .. } => {
+                holder.read_from(acknowledged)?;
+            }
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// A Harness process, as of the last batch.

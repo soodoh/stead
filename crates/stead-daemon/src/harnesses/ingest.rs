@@ -44,7 +44,7 @@ pub struct Batch {
 pub enum ProcessEnd {
     /// It exited, and its holder said so.
     Exited,
-    /// Its holder went away first.
+    /// Its holder went away first, or Steady could no longer go on with it.
     HolderLost,
     /// It couldn't be started.
     NeverStarted,
@@ -62,7 +62,7 @@ pub fn apply(
         outbox::remove(tx, command_id)?;
     }
     for input in &batch.inputs {
-        outbox::give(tx, thread_id, input)?;
+        outbox::record_input(tx, thread_id, input)?;
     }
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;

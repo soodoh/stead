@@ -421,7 +421,7 @@ fn a_database_from_before_threads_gains_them() {
 }
 
 #[test]
-fn a_message_from_before_steady_ran_harnesses_is_sent_with_the_next_one() {
+fn a_message_from_before_steady_ran_harnesses_is_sent_once_it_does() {
     let home = Home::new();
     let paths = home.paths();
     let item_id = ItemId::new("01HF7YAT00OLDMESSAGE000000");
@@ -451,6 +451,7 @@ fn a_message_from_before_steady_ran_harnesses_is_sent_with_the_next_one() {
         .unwrap();
 
     let _steady = home.start(options(&home));
+    assert_eq!(received(&home, 1), ["Old"]);
     let (client, _) = home.connect();
     send(&client, &thread_id, "New");
     assert_eq!(received(&home, 2), ["Old", "New"]);

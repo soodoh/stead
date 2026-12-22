@@ -10,6 +10,7 @@ use stead_harness::{NativeSessionId, StateBlob};
 use stead_holder::paths::HolderId;
 use stead_protocol::thread_log::ThreadId;
 
+use super::holders::decode_id;
 use super::{WriteTx, json};
 use crate::mapper::{MappingState, SessionUpdate};
 
@@ -71,9 +72,8 @@ pub fn current(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resul
         .query_row([thread_id.as_str()], |row| {
             let holder_id = row
                 .get::<_, Option<String>>(2)?
-                .map(HolderId::new)
-                .transpose()
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                .map(|text| decode_id(text, 2))
+                .transpose()?;
             let process = match holder_id {
                 Some(holder_id) => Some(SessionProcess {
                     holder_id,
@@ -105,6 +105,17 @@ pub fn set_mapping(
     tx.prepare_cached(current!("UPDATE harness_sessions SET mapping_state = ?2"))?
         .execute(params![thread_id.as_str(), json::encode(state)?])?;
     Ok(())
+}
+
+/// Changes the mapper's state for a Thread's current Harness session.
+pub fn update_mapping(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    change: impl FnOnce(&mut MappingState),
+) -> rusqlite::Result<()> {
+    let mut state = mapping(tx, thread_id)?;
+    change(&mut state);
+    set_mapping(tx, thread_id, &state)
 }
 
 /// Records the process about to run a Thread's current Harness session, and the id the

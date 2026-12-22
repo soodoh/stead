@@ -107,7 +107,7 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE TABLE harness_sessions (
         thread_id TEXT NOT NULL REFERENCES threads (id),
         session_index INTEGER NOT NULL,
-        -- The Harness's own id for it, chosen when its first process is launched.
+        -- The Harness's own id for it. Every launch chooses another until it is resumable.
         native_id TEXT,
         -- Whether the Harness has started a Turn in it, so there is something to resume.
         resumable INTEGER NOT NULL DEFAULT 0,

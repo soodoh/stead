@@ -20,7 +20,7 @@ use tracing::level_filters::LevelFilter;
 use crate::build;
 use crate::connections::{Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database};
-use crate::harnesses::{self, Harnesses, LaunchRequest, Notifications, Notifier};
+use crate::harnesses::{self, Harnesses, LaunchProfile, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
 use crate::logging;
@@ -78,7 +78,7 @@ pub struct Options {
     /// The `steady` that runs as the holders' processes.
     pub steady_binary: PathBuf,
     /// The Harness profile every Thread runs under.
-    pub launch_request: LaunchRequest,
+    pub launch_profile: LaunchProfile,
 }
 
 impl Default for Options {
@@ -90,7 +90,7 @@ impl Default for Options {
             migrations: database::MIGRATIONS.to_vec(),
             // It fails only when the system can't say, and then PATH has to do.
             steady_binary: std::env::current_exe().unwrap_or_else(|_| "steady".into()),
-            launch_request: Arc::new(profile::implicit_claude),
+            launch_profile: Arc::new(profile::implicit_claude),
         }
     }
 }
@@ -258,7 +258,7 @@ impl Recovery for Steady {
             clock: Arc::clone(&self.options.clock),
             paths: self.paths.clone(),
             steady_binary: self.options.steady_binary.clone(),
-            launch_request: Arc::clone(&self.options.launch_request),
+            launch_profile: Arc::clone(&self.options.launch_profile),
         };
         self.harnesses = Some(Harnesses::start(context, &self.notifier, notifications)?);
         Ok(())

@@ -4,7 +4,7 @@
 //!
 //! 1. [`push`] adds it with everything else its request changes, before the Harness hears of
 //!    it, so a crash loses none.
-//! 2. [`give`] adds the bytes the adapter turned it into, with the adapter's state after it.
+//! 2. [`record_input`] adds the bytes the adapter turned it into, with the adapter's state after it.
 //!    Only then are they sent to the holder. What the adapter writes of its own accord starts
 //!    here.
 //! 3. [`remove`] takes it out once the holder has recorded writing it. Until then it is sent
@@ -56,6 +56,14 @@ pub fn push(tx: &mut WriteTx<'_>, thread_id: &ThreadId, command: &Command) -> ru
     Ok(())
 }
 
+/// The Threads whose Harnesses are still to be sent something.
+pub fn threads(connection: &Connection) -> rusqlite::Result<Vec<ThreadId>> {
+    connection
+        .prepare_cached("SELECT DISTINCT thread_id FROM outbox")?
+        .query_map([], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
+        .collect()
+}
+
 /// The commands the Thread's adapter hasn't been given, in the order they were accepted in.
 pub fn accepted(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<Vec<Command>> {
     connection
@@ -72,7 +80,11 @@ pub fn accepted(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resu
 
 /// Records what the Thread's adapter wants written to its process: for the command with the
 /// input's id, or of its own accord when there is none.
-pub fn give(tx: &mut WriteTx<'_>, thread_id: &ThreadId, input: &Input) -> rusqlite::Result<()> {
+pub fn record_input(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    input: &Input,
+) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO outbox (command_id, thread_id, bytes, send_order)
          VALUES (?1, ?2, ?3, (
@@ -122,16 +134,15 @@ pub fn settle(
     thread_id: &ThreadId,
     keep: Keep,
 ) -> rusqlite::Result<BTreeSet<CommandId>> {
-    let (unwritten, unsent) = match keep {
-        Keep::Unwritten => (true, true),
-        Keep::Unsent => (false, true),
-        Keep::Nothing => (false, false),
+    let goes = match keep {
+        Keep::Unwritten => "FALSE",
+        Keep::Unsent => "bytes IS NOT NULL",
+        Keep::Nothing => "TRUE",
     };
-    tx.prepare_cached(
-        "DELETE FROM outbox WHERE thread_id = ?1
-         AND (body IS NULL OR retried OR NOT iif(bytes IS NULL, ?3, ?2))",
-    )?
-    .execute(params![thread_id.as_str(), unwritten, unsent])?;
+    tx.prepare_cached(&format!(
+        "DELETE FROM outbox WHERE thread_id = ?1 AND (body IS NULL OR retried OR {goes})"
+    ))?
+    .execute([thread_id.as_str()])?;
     tx.prepare_cached(
         "UPDATE outbox SET bytes = NULL, send_order = NULL, retried = 1 WHERE thread_id = ?1",
     )?

@@ -4,7 +4,8 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::spool::Seq;
@@ -31,7 +32,7 @@ pub enum HolderState {
     Running,
     /// Its process exited, and everything it spooled has been read.
     Exited,
-    /// It never started, or went away before its process was known to have exited.
+    /// It never started, or Steady lost it before its process was known to have exited.
     Lost,
 }
 
@@ -84,22 +85,42 @@ pub fn insert(tx: &mut WriteTx<'_>, holder: &Holder) -> rusqlite::Result<()> {
 pub fn get(connection: &Connection, id: &HolderId) -> rusqlite::Result<Option<Holder>> {
     connection
         .prepare_cached(
-            "SELECT kind, owner_id, socket, spool, pid, protocol_version, state, cursor
-             FROM holders WHERE id = ?1 AND owner_kind = 'thread'",
+            "SELECT id, kind, owner_id, socket, spool, pid, protocol_version, state, cursor
+             FROM holders WHERE id = ?1",
         )?
-        .query_row([id.as_str()], |row| {
-            Ok(Holder {
-                id: id.clone(),
-                kind: json::get(row, 0)?,
-                thread_id: ThreadId::new(row.get::<_, String>(1)?),
-                paths: HolderPaths::new(row.get::<_, String>(2)?, row.get::<_, String>(3)?),
-                pid: row.get(4)?,
-                protocol_version: row.get(5)?,
-                state: json::get(row, 6)?,
-                cursor: from_sql(row.get(7)?),
-            })
-        })
+        .query_row([id.as_str()], decode)
         .optional()
+}
+
+/// The holders whose processes have exited.
+pub fn exited(connection: &Connection) -> rusqlite::Result<Vec<Holder>> {
+    connection
+        .prepare_cached(
+            "SELECT id, kind, owner_id, socket, spool, pid, protocol_version, state, cursor
+             FROM holders WHERE state = ?1",
+        )?
+        .query_map([json::encode(&HolderState::Exited)?], decode)?
+        .collect()
+}
+
+fn decode(row: &Row<'_>) -> rusqlite::Result<Holder> {
+    Ok(Holder {
+        id: decode_id(row.get(0)?, 0)?,
+        kind: json::get(row, 1)?,
+        thread_id: ThreadId::new(row.get::<_, String>(2)?),
+        paths: HolderPaths::new(row.get::<_, String>(3)?, row.get::<_, String>(4)?),
+        pid: row.get(5)?,
+        protocol_version: row.get(6)?,
+        state: json::get(row, 7)?,
+        cursor: from_sql(row.get(8)?),
+    })
+}
+
+/// The holder id that `column` holds as `text`.
+pub(super) fn decode_id(text: String, column: usize) -> rusqlite::Result<HolderId> {
+    HolderId::new(text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
+    })
 }
 
 /// Records that a holder has started, with its process id.

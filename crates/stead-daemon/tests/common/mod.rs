@@ -98,7 +98,8 @@ impl Home {
         files_in(&self.root.join("state/holders"))
     }
 
-    /// How the tests' Steady runs: the tests' build and clock, and [`Say`].
+    /// How the tests' Steady runs: the tests' build and clock, [`Say`], and real holders for
+    /// whatever is installed as `claude`.
     pub fn options(&self) -> Options {
         let now = Arc::clone(&self.now);
         let claude = self.claude();
@@ -109,7 +110,7 @@ impl Home {
             }),
             requests: Arc::new(Say::default()),
             steady_binary: env!("CARGO_BIN_EXE_steady").into(),
-            launch_request: Arc::new(move |cwd, session| {
+            launch_profile: Arc::new(move |cwd, session| {
                 profile::implicit_claude(cwd, session).with_binary(&claude)
             }),
             ..Options::default()

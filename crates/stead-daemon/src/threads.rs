@@ -15,6 +15,7 @@ use stead_protocol::{Timestamp, Ulid};
 
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, outbox, threads};
+use crate::mapper::MappingState;
 use crate::{profile, random};
 
 /// The index of a Thread's first Harness session, which is its only one for now.
@@ -83,9 +84,9 @@ pub fn send(
     let item_id = ItemId::new(fresh_id(now)?.to_string());
     let prompt = Command::prompt_text(fresh_command_id(now)?, text.as_str());
     outbox::push(tx, thread_id, &prompt)?;
-    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
-    mapping.user_message_accepted(prompt.id, item_id.clone());
-    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+    harness_sessions::update_mapping(tx, thread_id, |mapping| {
+        mapping.user_message_accepted(prompt.id, item_id.clone());
+    })?;
     let item = Item {
         id: item_id.clone(),
         turn_id: None,
@@ -132,9 +133,7 @@ pub fn interrupt(
     }
     let interrupt = Command::interrupt(fresh_command_id(now)?);
     outbox::push(tx, thread_id, &interrupt)?;
-    let mut mapping = harness_sessions::mapping(tx, thread_id)?;
-    mapping.user_interrupted();
-    harness_sessions::set_mapping(tx, thread_id, &mapping)?;
+    harness_sessions::update_mapping(tx, thread_id, MappingState::user_interrupted)?;
     Ok(Outcome::Result(ResponseBody::ThreadInterruptRequested))
 }
 

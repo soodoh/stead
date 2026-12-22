@@ -93,10 +93,10 @@ pub struct SessionUpdate {
     pub capabilities: Capabilities,
 }
 
-/// What one event maps to.
+/// What one event, or the end of the process, maps to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mapped {
-    /// The mapping state after the event.
+    /// The mapping state after it.
     pub state: MappingState,
     /// The entries to append to the Thread log, in order.
     pub entries: Vec<MappedEntry>,
