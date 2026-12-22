@@ -159,8 +159,9 @@ pub const MIGRATIONS: &[&str] = &[
 ",
     "
     -- No Thread log said which Turn took each message before this. So every message the
-    -- Harness isn't still to take gets the `set_turn` entry it lacks, at the end of its log:
-    -- a client that resumes from an earlier entry must be sent it.
+    -- Harness isn't still to take gets the `set_turn` entry it lacks, unless no Turn started
+    -- after it. The entry has the message's timestamp, and goes at the end of the log: a
+    -- client that resumes from an earlier entry must be sent it.
     WITH
     messages AS MATERIALIZED (
         SELECT thread_id, seq,

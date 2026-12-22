@@ -203,7 +203,7 @@ pub enum ItemKind {
     },
     /// A message the user sent.
     ///
-    /// A [`Origin::Live`] message outside any Subagent gets its Turn once, from the entry that
+    /// An [`Origin::Live`] message outside any Subagent gets its Turn once, from the entry that
     /// creates it or from exactly one [`Patch::SetTurn`], and keeps it. So its
     /// [`Item::turn_id`] says what has become of it:
     ///
@@ -385,7 +385,8 @@ pub enum Patch {
     ///
     /// Its entry belongs to that same Turn, and comes after the Turn's
     /// [`ItemKind::TurnStarted`] and before its [`ItemKind::TurnFinished`]. Only the entries
-    /// Steady added to logs from before this patch existed come later, at the end of the log.
+    /// Steady added to logs from before this patch existed come later. They are at the end of
+    /// what the log was then, with the timestamp of the message.
     SetTurn {
         /// The Turn.
         turn_id: TurnId,

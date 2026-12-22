@@ -157,7 +157,7 @@ fn a_message_no_turn_took_gets_the_next_one_even_if_steady_has_to_write_it() {
 }
 
 #[test]
-fn a_thread_works_until_the_turn_of_a_message_echoed_between_turns_has_ended() {
+fn a_thread_works_while_a_message_echoed_between_turns_has_no_turn() {
     let mut new_id = sequential_ids();
     let mut state = MappingState::new(0);
     let command_id = CommandId::new("command-1");

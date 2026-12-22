@@ -230,8 +230,8 @@ impl App {
                 Vec::new()
             }
             (RequestBody::ThreadInterrupt { .. }, Outcome::Error(error)) => {
-                // Otherwise the Turn has ended meanwhile, which is what the user wanted, and the
-                // log says so.
+                // A Turn that has ended meanwhile is what the user wanted, and the log says that
+                // it has.
                 if error.code != ErrorCode::ThreadNotWorking {
                     self.fail(error);
                 }
