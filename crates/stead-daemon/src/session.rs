@@ -1,0 +1,177 @@
+//! Steady core behind the protocol's server session: the storage traits over the
+//! [`Store`], and the requests Steady answers.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rusqlite::Connection;
+use stead_protocol::Timestamp;
+use stead_protocol::handshake::Build;
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError};
+use stead_protocol::server::{
+    BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, Principal,
+    RecordedResponse, RequestHandler, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
+};
+use stead_protocol::stream::Cursor;
+use stead_protocol::thread_log::{Entry, ThreadId};
+
+use crate::store::{Store, WriteTx, dedupe, thread_log};
+
+/// The mutating requests Steady answers.
+pub trait Requests: Send + Sync {
+    /// Applies `body` for `principal` at `now` inside `tx`, and returns its outcome, which
+    /// is recorded for dedupe in the same transaction.
+    ///
+    /// To refuse a request, return an [`Outcome::Error`] before changing anything: that
+    /// outcome commits too. An `Err` means the database failed. It rolls everything back
+    /// and drops the connection, and the client sends the request again on its next one.
+    fn apply(
+        &self,
+        tx: &mut WriteTx<'_>,
+        principal: Principal,
+        body: RequestBody,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome>;
+}
+
+/// This build's requests. There are none until Threads land.
+pub struct SteadyRequests;
+
+impl Requests for SteadyRequests {
+    fn apply(
+        &self,
+        _: &mut WriteTx<'_>,
+        _: Principal,
+        _: RequestBody,
+        _: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        Ok(unknown_request())
+    }
+}
+
+fn unknown_request() -> Outcome {
+    Outcome::Error(RequestError {
+        code: ErrorCode::UnknownRequest,
+        message: "this Steady doesn't answer the request type".to_owned(),
+    })
+}
+
+/// Whether the database has failed under a connection. The session's storage traits have no
+/// way to say so, and anything the session makes of the failure would mislead the client,
+/// so the connection drops instead of sending it. The client then reconnects and resumes.
+#[derive(Clone, Default)]
+pub struct StorageFailure(Rc<Cell<bool>>);
+
+impl StorageFailure {
+    /// Whether the database has failed.
+    pub fn happened(&self) -> bool {
+        self.0.get()
+    }
+
+    fn check<T>(&self, result: rusqlite::Result<T>) -> Option<T> {
+        result
+            .inspect_err(|error| {
+                tracing::error!(%error, "the database failed; dropping the connection");
+                self.0.set(true);
+            })
+            .ok()
+    }
+}
+
+/// What one connection's server session reaches Steady through.
+pub struct SteadyCore {
+    /// The database.
+    pub store: Arc<Store>,
+    /// The requests Steady answers.
+    pub requests: Arc<dyn Requests>,
+    /// Set once the database has failed.
+    pub failure: StorageFailure,
+}
+
+impl BuildMismatchPolicy for SteadyCore {
+    fn local_build_mismatch(&mut self, _: &Build) -> BuildMismatchDecision {
+        BuildMismatchDecision::Refuse
+    }
+}
+
+impl DedupeStore for SteadyCore {
+    fn recorded_response(&mut self, key: &DedupeKey) -> Option<RecordedResponse> {
+        self.read(|connection| dedupe::recorded(connection, key))
+    }
+}
+
+impl RequestHandler for SteadyCore {
+    fn handle_request(
+        &mut self,
+        principal: Principal,
+        body: RequestBody,
+        dedupe_key: Option<DedupeKey>,
+        now: Timestamp,
+    ) -> Outcome {
+        // Only a mutating request has a key, and Steady answers no other kind yet.
+        let Some(key) = dedupe_key else {
+            return unknown_request();
+        };
+        // The session looks the key up first, and may have failed to.
+        if self.failure.happened() {
+            return unknown_request();
+        }
+        let requests = Arc::clone(&self.requests);
+        let outcome = self.store.write(move |tx| {
+            dedupe::once(tx, &key, now, |tx| requests.apply(tx, principal, body, now))
+        });
+        self.failure.check(outcome).unwrap_or_else(unknown_request)
+    }
+}
+
+impl SteadyCore {
+    fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<Option<T>>) -> Option<T> {
+        self.failure.check(self.store.read(query)).flatten()
+    }
+
+    /// The cursor of the entry `seq` of any Thread's log.
+    fn cursor(&self, seq: u64) -> Cursor {
+        Cursor {
+            epoch: self.store.epoch(),
+            seq,
+        }
+    }
+}
+
+impl ThreadLogSource for SteadyCore {
+    fn thread_log_head(&mut self, thread_id: &ThreadId) -> Option<ThreadLogHead> {
+        let last_seq = self.read(|connection| thread_log::last_seq(connection, thread_id))?;
+        Some(ThreadLogHead {
+            cursor: self.cursor(last_seq),
+            retained_from_seq: 1,
+        })
+    }
+
+    fn thread_log_entries_after(
+        &mut self,
+        thread_id: &ThreadId,
+        cursor: &Cursor,
+        limit: usize,
+    ) -> Option<Vec<Entry>> {
+        if cursor.epoch != self.store.epoch() {
+            return None;
+        }
+        self.read(|connection| {
+            let entries = thread_log::entries_after(connection, thread_id, cursor.seq, limit)?;
+            if entries.is_empty() && thread_log::last_seq(connection, thread_id)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(entries))
+        })
+    }
+
+    fn thread_log_snapshot(&mut self, thread_id: &ThreadId) -> Option<ThreadLogSnapshot> {
+        let (last_seq, items) =
+            self.read(|connection| thread_log::snapshot(connection, thread_id))?;
+        Some(ThreadLogSnapshot {
+            cursor: self.cursor(last_seq),
+            items,
+        })
+    }
+}

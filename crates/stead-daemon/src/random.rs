@@ -1,0 +1,20 @@
+//! Fresh ids and nonces, from the operating system's CSPRNG.
+
+use std::io;
+
+use stead_protocol::{Nonce, Timestamp, Ulid};
+
+/// A fresh ULID: `now` in milliseconds, then 80 random bits.
+pub fn ulid(now: Timestamp) -> io::Result<Ulid> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random[6..])?;
+    let millis = u128::try_from(now.unix_millis()).unwrap_or(0) & ((1 << 48) - 1);
+    Ok(Ulid::from_u128(millis << 80 | u128::from_be_bytes(random)))
+}
+
+/// A fresh nonce for one connection's `server_hello`.
+pub fn nonce() -> io::Result<Nonce> {
+    let mut bytes = [0; Nonce::LEN];
+    getrandom::fill(&mut bytes)?;
+    Ok(Nonce::from_bytes(bytes))
+}

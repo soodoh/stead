@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io;
+use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -21,13 +22,12 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 
 /// What Steady does with a connection the listener admitted.
 pub trait ConnectionHandler {
-    /// Takes over an admitted connection.
-    fn handle(&mut self, stream: UnixStream);
+    /// Takes over an admitted connection, and says whether to accept more.
+    fn handle(&mut self, stream: UnixStream) -> ControlFlow<()>;
 }
 
-/// Accepts connections forever, passes those whose peer's effective uid is `own_uid` to
-/// `handler`, and closes the
-/// rest at once. It returns only if accepting fails for good.
+/// Accepts connections until `handler` breaks, passes it those whose peer's effective uid
+/// is `own_uid`, and closes the rest at once. It fails only if accepting fails for good.
 pub fn serve(
     listener: &UnixListener,
     own_uid: u32,
@@ -44,8 +44,10 @@ pub fn serve(
             }
             Err(error) => return Err(error),
         };
-        if let Some(stream) = admit(stream, own_uid) {
-            handler.handle(stream);
+        if let Some(stream) = admit(stream, own_uid)
+            && handler.handle(stream).is_break()
+        {
+            return Ok(());
         }
     }
 }

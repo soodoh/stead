@@ -6,16 +6,24 @@
 //! - [`lock`]: the single-instance lock;
 //! - [`start`]: `steady start`, which detaches a `steady serve`;
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
+//! - [`connections`]: the open connections, each running the protocol's server session;
+//! - [`session`]: what those sessions reach Steady through, and the requests it answers;
+//! - [`store`]: the SQLite database, its migrations and its single writer;
+//! - [`random`]: fresh ids and nonces;
 //! - [`startup`]: the ordered recovery start;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
 #![deny(missing_docs)]
 
 pub mod build;
+pub mod connections;
 pub mod listener;
 pub mod lock;
 pub mod logging;
 pub mod paths;
+pub mod random;
 pub mod serve;
+pub mod session;
 pub mod start;
 pub mod startup;
+pub mod store;

@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 const SOCKET_NAME: &str = "steady.sock";
 /// The single-instance lock's file name, in the runtime directory.
 const LOCK_NAME: &str = "steady.lock";
+/// The database's file name, in the data directory.
+const DATABASE_NAME: &str = "steady.db";
 /// Steady's log file name, in the state directory.
 const LOG_NAME: &str = "steady.log";
 
@@ -128,6 +130,11 @@ impl Paths {
     /// The single-instance lock.
     pub fn lock(&self) -> PathBuf {
         self.runtime.join(LOCK_NAME)
+    }
+
+    /// Steady's database. Its backups sit beside it as `steady.db.bak-<version>`.
+    pub fn database(&self) -> PathBuf {
+        self.data.join(DATABASE_NAME)
     }
 
     /// Steady's log file. Rotated copies sit beside it as `steady.log.1`, `steady.log.2`, …
