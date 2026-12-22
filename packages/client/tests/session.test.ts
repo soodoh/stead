@@ -345,6 +345,15 @@ describe("ClientSession (sans-IO core)", () => {
 			false,
 		);
 		expect(isMutatingRequest({ type: "unsupported" })).toBe(false);
+		expect(isMutatingRequest({ type: "thread_list" })).toBe(false);
+		const thread_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+		expect(isMutatingRequest({ type: "thread_create", cwd: "/" })).toBe(true);
+		expect(
+			isMutatingRequest({ type: "thread_send", thread_id, text: "Hello" }),
+		).toBe(true);
+		expect(isMutatingRequest({ type: "thread_interrupt", thread_id })).toBe(
+			true,
+		);
 		expect(
 			isMutatingRequest({ type: "test_increment" } as unknown as RequestBody),
 		).toBe(true);

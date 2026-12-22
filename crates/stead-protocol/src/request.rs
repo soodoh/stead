@@ -17,10 +17,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::UuidV7;
 use crate::stream::{Stream, SubscriptionId};
+use crate::thread::Thread;
+use crate::thread_log::{ItemId, ThreadId};
 
 /// How long the server remembers the response to a mutating request, for dedupe: 24 hours.
 /// A repeat at least this long after the first was answered is applied again.
 pub const DEDUPE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The longest text a `thread_send` may carry, in bytes of UTF-8: 2 MiB. However much of it
+/// JSON escapes, the message then fits in one frame when Steady sends it to a client.
+pub const MAX_MESSAGE_LEN: usize = 2 * 1024 * 1024;
+
+/// The longest title a Thread may have, in bytes of UTF-8: 1 KiB.
+pub const MAX_TITLE_LEN: usize = 1024;
 
 /// A request from the client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,10 +73,38 @@ pub enum RequestBody {
         /// The subscription to end.
         subscription_id: SubscriptionId,
     },
+    /// Creates a Thread with an empty Thread log, under the implicit Claude Harness
+    /// profile. Steady answers [`ResponseBody::ThreadCreated`], and starts no Harness until
+    /// the Thread is sent a message.
+    ThreadCreate {
+        /// The directory the Thread's Harness runs in: an absolute path to a directory on
+        /// the Environment.
+        cwd: String,
+        /// The Thread's title, if it gets one now: not blank, and at most
+        /// [`MAX_TITLE_LEN`] long.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Asks for every Thread. Steady answers [`ResponseBody::ThreadList`].
+    ThreadList,
+    /// Sends a Thread's agent a message. Steady answers [`ResponseBody::ThreadSent`] once
+    /// the message is in the Thread log, which is before the Harness has it.
+    ThreadSend {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
+        text: String,
+    },
+    /// Interrupts a Thread's Turn, whether it is running or about to. Steady answers
+    /// [`ResponseBody::ThreadInterruptRequested`] once it has recorded the request; the
+    /// Thread log says when the Turn has ended.
+    ThreadInterrupt {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
     /// A request that adds one to a counter, answered with
     /// [`ResponseBody::TestIncremented`]. It exists only with the `test-support` feature,
-    /// so that the conformance fixtures can show dedupe before any feature spec adds a
-    /// real mutating request.
+    /// so that the conformance fixtures can show dedupe apart from any feature.
     #[cfg(feature = "test-support")]
     TestIncrement,
     /// A request of a kind this build doesn't know. It still decodes, so the server can
@@ -80,8 +117,13 @@ impl RequestBody {
     /// Whether this request changes anything, and so must carry a `client_request_id`.
     pub fn mutates(&self) -> bool {
         match self {
-            Self::Ping | Self::Subscribe { .. } | Self::Unsubscribe { .. } | Self::Unsupported => {
-                false
+            Self::Ping
+            | Self::Subscribe { .. }
+            | Self::Unsubscribe { .. }
+            | Self::ThreadList
+            | Self::Unsupported => false,
+            Self::ThreadCreate { .. } | Self::ThreadSend { .. } | Self::ThreadInterrupt { .. } => {
+                true
             }
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
@@ -126,6 +168,23 @@ pub enum ResponseBody {
     Subscribed,
     /// The answer to [`RequestBody::Unsubscribe`].
     Unsubscribed,
+    /// The answer to [`RequestBody::ThreadCreate`].
+    ThreadCreated {
+        /// The new Thread.
+        thread: Thread,
+    },
+    /// The answer to [`RequestBody::ThreadList`].
+    ThreadList {
+        /// Every Thread, in the order of their ids, so the oldest is first.
+        threads: Vec<Thread>,
+    },
+    /// The answer to [`RequestBody::ThreadSend`].
+    ThreadSent {
+        /// The `user_message` item the message became.
+        item_id: ItemId,
+    },
+    /// The answer to [`RequestBody::ThreadInterrupt`].
+    ThreadInterruptRequested,
     /// The answer to `test_increment`, with the counter's new value. It exists only with
     /// the `test-support` feature.
     #[cfg(feature = "test-support")]
@@ -159,10 +218,18 @@ pub enum ErrorCode {
     UnknownRequest,
     /// A `subscribe` asks for a stream of a kind this build doesn't know.
     UnknownStream,
-    /// A `subscribe` names a Thread that Steady doesn't have.
+    /// The request names a Thread that Steady doesn't have.
     UnknownThread,
     /// A `subscribe` picks a subscription id that is already in use on this connection.
     SubscriptionIdInUse,
     /// An `unsubscribe` names a subscription that isn't open on this connection.
     UnknownSubscription,
+    /// A `thread_create` has a `cwd` that isn't an absolute path to a directory.
+    InvalidCwd,
+    /// A `thread_create` has a title that is blank or longer than [`MAX_TITLE_LEN`].
+    InvalidTitle,
+    /// A `thread_send` has a text that is blank or longer than [`MAX_MESSAGE_LEN`].
+    InvalidMessage,
+    /// A `thread_interrupt` names a Thread that has no Turn to interrupt.
+    ThreadNotWorking,
 }

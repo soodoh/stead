@@ -1,4 +1,5 @@
 //! A real Steady in this process, on a scratch `STEAD_HOME`, driven through `stead-client`.
+#![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::time::Duration;
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection, RequestId};
 use stead_daemon::database::WriteTx;
 use stead_daemon::database::thread_log::{self, NewEntry};
+use stead_daemon::database::threads;
 use stead_daemon::paths::Paths;
 use stead_daemon::serve::{self, Options, RunningSteady};
 use stead_daemon::session::Requests;
@@ -16,6 +18,7 @@ use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::handshake::{Build, ClientKind};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::server::Principal;
+use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{EntryBody, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
@@ -135,9 +138,9 @@ pub fn thread_id() -> ThreadId {
     ThreadId::new("01HF7YAT00TESTTHREAD000000")
 }
 
-/// Answers `test_increment`, the only mutating request so far, by adding the user message
-/// "message <seq>" to a Thread's log and returning its seq. It creates the Thread for the
-/// first message.
+/// Answers `test_increment`, instead of the requests Steady answers, by adding the user
+/// message "message <seq>" to a Thread's log and returning its seq. It creates the Thread
+/// for the first message.
 #[derive(Default)]
 pub struct Say {
     /// How many times to fail, as a broken database would, after adding the message.
@@ -157,7 +160,14 @@ impl Requests for Say {
         assert_eq!(body, RequestBody::TestIncrement);
         let last_seq = thread_log::last_seq(tx, &thread_id())?;
         if last_seq.is_none() {
-            thread_log::create(tx, &thread_id())?;
+            let thread = Thread {
+                id: thread_id(),
+                cwd: "/".to_owned(),
+                title: None,
+                state: ThreadState::Idle,
+                profile: "claude".to_owned(),
+            };
+            threads::create(tx, &thread)?;
         }
         let seq = last_seq.unwrap_or(0) + 1;
         let text = if self.oversized == Some(seq) {
