@@ -1,0 +1,20 @@
+//! Steady, Stead's headless daemon, behind the `steady` binary. It owns Threads, Terminals,
+//! Projects, workflows and settings.
+//!
+//! - [`paths`]: where Steady keeps its files, by XDG or under `STEAD_HOME`;
+//! - [`serve`]: `steady serve`, the foreground daemon, with its single-instance lock;
+//! - [`start`]: `steady start`, which detaches a `steady serve`;
+//! - [`listener`]: the Unix socket listener and its peer-uid check;
+//! - [`startup`]: the ordered recovery start;
+//! - [`logging`]: JSON-lines logs rotated by size;
+//! - [`build`]: the build identity `steady --build` prints.
+#![deny(missing_docs)]
+
+pub mod build;
+pub mod listener;
+pub mod lock;
+pub mod logging;
+pub mod paths;
+pub mod serve;
+pub mod start;
+pub mod startup;

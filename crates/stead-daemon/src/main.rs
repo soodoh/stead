@@ -1,7 +1,91 @@
 //! `steady`, Stead's headless daemon. It owns Threads, Terminals, Projects, workflows and settings.
 
-fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("steady {}", env!("CARGO_PKG_VERSION"));
+use std::process::ExitCode;
+
+use stead_daemon::paths::Paths;
+use stead_daemon::start::Started;
+use stead_daemon::{build, serve, start};
+
+const USAGE: &str = "usage: steady <serve | start | --build | --version>
+
+  serve      run Steady in the foreground
+  start      start a detached Steady, and wait until its socket accepts
+  --build    print this build's identity as JSON
+  --version  print the version
+
+`steady serve` exits with 75 when another Steady is already running.";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["--version"] => {
+            println!("steady {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        ["--build"] => {
+            println!("{}", build::line());
+            ExitCode::SUCCESS
+        }
+        ["serve"] => run_serve(),
+        ["start"] => run_start(),
+        ["--help" | "-h"] => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
     }
+}
+
+fn paths() -> Result<Paths, ExitCode> {
+    Paths::from_env().map_err(|error| {
+        eprintln!("steady: cannot find Steady's directories: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+fn run_serve() -> ExitCode {
+    let paths = match paths() {
+        Ok(paths) => paths,
+        Err(code) => return code,
+    };
+    match serve::serve(&paths) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("steady: {error}");
+            exit_code(error.exit_code())
+        }
+    }
+}
+
+fn run_start() -> ExitCode {
+    let paths = match paths() {
+        Ok(paths) => paths,
+        Err(code) => return code,
+    };
+    let steady = match std::env::current_exe() {
+        Ok(steady) => steady,
+        Err(error) => {
+            eprintln!("steady: cannot find this binary: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match start::start(&paths, &steady) {
+        Ok(Started::Started) => ExitCode::SUCCESS,
+        Ok(Started::AlreadyRunning) => {
+            eprintln!("steady: already running");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("steady: cannot start Steady: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn exit_code(code: i32) -> ExitCode {
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
