@@ -1,0 +1,345 @@
+import {
+	CodecError,
+	decodeFrame,
+	encodeFrame,
+	type WireMessage,
+} from "./codec.ts";
+import type { RequestBody, UuidV7 } from "./generated/protocol.ts";
+import {
+	type BackoffConfig,
+	type ClientConfig,
+	type ClientEvent,
+	ClientSession,
+	isMutatingRequest,
+	type RequestId,
+} from "./session.ts";
+import {
+	type Clock,
+	systemClock,
+	type TransportConnection,
+	type TransportDialer,
+} from "./transport.ts";
+import { newUuidV7 } from "./uuid.ts";
+
+/** Buffered single-consumer async stream of `ClientEvent`s in the order they happened. */
+export interface ClientEventStream
+	extends AsyncIterableIterator<ClientEvent, undefined> {
+	/** Pops the next buffered event without waiting, or `undefined` if empty. */
+	tryNext(): ClientEvent | undefined;
+}
+
+class EventQueue implements ClientEventStream {
+	private readonly buffer: ClientEvent[] = [];
+	private readonly waiters: Array<
+		(result: IteratorResult<ClientEvent, undefined>) => void
+	> = [];
+	private closed = false;
+
+	tryNext(): ClientEvent | undefined {
+		return this.buffer.shift();
+	}
+
+	next(): Promise<IteratorResult<ClientEvent, undefined>> {
+		const queued = this.buffer.shift();
+		if (queued !== undefined) {
+			return Promise.resolve({ value: queued, done: false });
+		}
+		if (this.closed) {
+			return Promise.resolve({ value: undefined, done: true });
+		}
+		return new Promise((resolve) => {
+			this.waiters.push(resolve);
+		});
+	}
+
+	[Symbol.asyncIterator](): AsyncIterableIterator<ClientEvent, undefined> {
+		return this;
+	}
+
+	push(event: ClientEvent): void {
+		if (this.closed) {
+			return;
+		}
+		const waiter = this.waiters.shift();
+		if (waiter !== undefined) {
+			waiter({ value: event, done: false });
+		} else {
+			this.buffer.push(event);
+		}
+	}
+
+	close(): void {
+		if (this.closed) {
+			return;
+		}
+		this.closed = true;
+		while (this.waiters.length > 0) {
+			const waiter = this.waiters.shift();
+			waiter?.({ value: undefined, done: true });
+		}
+	}
+}
+
+/** Configuration for connecting a `Client`. */
+export interface ClientOptions {
+	config: ClientConfig;
+	dial: TransportDialer;
+	backoff?: Partial<BackoffConfig>;
+	clock?: Clock;
+	random?: () => number;
+}
+
+interface LiveConnection {
+	generation: number;
+	connection: TransportConnection;
+	opened: boolean;
+}
+
+/**
+ * Protocol client wrapping the sans-IO `ClientSession` with a transport and reconnect clock.
+ *
+ * The public interface is small: connect over a transport, send requests, and read one
+ * stream of `ClientEvent`s.
+ */
+export class Client {
+	private readonly eventQueue = new EventQueue();
+	/** The client's one stream of state events, in the order they happened. */
+	readonly events: ClientEventStream = this.eventQueue;
+
+	private readonly session: ClientSession;
+	private readonly dial: TransportDialer;
+	private readonly clock: Clock;
+	private generation = 0;
+	private live: LiveConnection | null = null;
+	private cancelTick: (() => void) | null = null;
+	private flushing = false;
+
+	private constructor(options: ClientOptions) {
+		this.session = new ClientSession(options.config, {
+			backoff: options.backoff,
+			random: options.random,
+		});
+		this.dial = options.dial;
+		this.clock = options.clock ?? systemClock;
+		this.session.start();
+		this.flushOutputs();
+	}
+
+	/** Connects to Steady over `options.dial`, reconnecting with backoff until closed or rejected. */
+	static connect(options: ClientOptions): Client {
+		return new Client(options);
+	}
+
+	/**
+	 * Sends `body`, now or on the next connection, re-sending until answered.
+	 * Mutating requests automatically receive a fresh UUIDv7 `client_request_id`
+	 * that is preserved across reconnects.
+	 */
+	request(body: RequestBody): RequestId {
+		const clientRequestId = isMutatingRequest(body) ? newUuidV7() : undefined;
+		return this.requestWithClientRequestId(body, clientRequestId);
+	}
+
+	/**
+	 * Like `request`, with a caller-chosen `clientRequestId` (or none when omitted/null).
+	 */
+	requestWithClientRequestId(
+		body: RequestBody,
+		clientRequestId?: UuidV7 | null,
+	): RequestId {
+		const id = this.session.request(body, clientRequestId);
+		this.flushOutputs();
+		return id;
+	}
+
+	/** Closes the active connection, stops reconnecting, and ends the event stream. */
+	close(): void {
+		this.clearTickTimer();
+		this.session.close();
+		this.flushOutputs();
+		this.eventQueue.close();
+	}
+
+	private flushOutputs(): void {
+		if (this.flushing) {
+			return;
+		}
+		this.flushing = true;
+		try {
+			while (true) {
+				const output = this.session.pollOutput();
+				if (output === undefined) {
+					return;
+				}
+				switch (output.kind) {
+					case "connect":
+						this.tryConnect();
+						break;
+					case "send":
+						this.sendFrame(output.frame);
+						break;
+					case "close":
+						this.closeLive();
+						break;
+					case "schedule_tick":
+						this.scheduleTick(output.atMs);
+						break;
+					case "event":
+						this.eventQueue.push(output.event);
+						break;
+				}
+			}
+		} finally {
+			this.flushing = false;
+		}
+	}
+
+	private tryConnect(): void {
+		this.clearTickTimer();
+		const generation = ++this.generation;
+		let dialing = true;
+		let openedSync = false;
+		let closedSync = false;
+		let connection: TransportConnection;
+		try {
+			connection = this.dial({
+				onOpen: () => {
+					if (dialing) {
+						openedSync = true;
+						return;
+					}
+					this.handleOpen(generation);
+				},
+				onMessage: (message) => {
+					this.handleMessage(generation, message);
+				},
+				onClose: () => {
+					if (dialing) {
+						closedSync = true;
+						return;
+					}
+					this.handleClose(generation);
+				},
+			});
+		} catch {
+			this.session.transportConnectFailed(this.clock.now());
+			return;
+		}
+		dialing = false;
+		this.live = { generation, connection, opened: false };
+		if (openedSync) {
+			this.handleOpen(generation);
+		}
+		if (closedSync) {
+			this.handleClose(generation);
+		}
+	}
+
+	private handleOpen(generation: number): void {
+		if (this.live === null || this.live.generation !== generation) {
+			return;
+		}
+		this.live.opened = true;
+		this.session.transportConnected();
+		this.flushOutputs();
+	}
+
+	private handleMessage(generation: number, message: WireMessage): void {
+		if (this.live === null || this.live.generation !== generation) {
+			return;
+		}
+		let frame: ReturnType<typeof decodeFrame>;
+		try {
+			frame = decodeFrame(message);
+		} catch (error) {
+			if (error instanceof CodecError) {
+				try {
+					const closing = encodeFrame({
+						kind: "control",
+						frame: error.closingFrame(),
+					});
+					this.live.connection.send(closing);
+				} catch {
+					// Best effort before closing.
+				}
+			}
+			this.closeLive();
+			this.session.transportDisconnected(this.clock.now());
+			this.flushOutputs();
+			return;
+		}
+		this.session.handleFrame(frame);
+		this.flushOutputs();
+	}
+
+	private handleClose(generation: number): void {
+		if (this.live === null || this.live.generation !== generation) {
+			return;
+		}
+		const wasOpened = this.live.opened;
+		this.live = null;
+		this.generation++;
+		if (wasOpened) {
+			this.session.transportDisconnected(this.clock.now());
+		} else {
+			this.session.transportConnectFailed(this.clock.now());
+		}
+		this.flushOutputs();
+	}
+
+	private sendFrame(frame: Parameters<typeof encodeFrame>[0]): void {
+		if (this.live === null) {
+			return;
+		}
+		let encoded: WireMessage;
+		try {
+			encoded = encodeFrame(frame);
+		} catch {
+			// A frame over the 16 MiB limit cannot be sent; Steady would refuse it.
+			return;
+		}
+		try {
+			this.live.connection.send(encoded);
+		} catch {
+			this.closeLive();
+			this.session.transportDisconnected(this.clock.now());
+		}
+	}
+
+	private closeLive(): void {
+		const live = this.live;
+		this.live = null;
+		this.generation++;
+		if (live !== null) {
+			try {
+				live.connection.close();
+			} catch {
+				// Already closed.
+			}
+		}
+	}
+
+	private scheduleTick(atMs: number): void {
+		this.clearTickTimer();
+		const delayMs = Math.max(0, atMs - this.clock.now());
+		this.cancelTick = this.clock.setTimeout(() => {
+			this.cancelTick = null;
+			this.session.tick(this.clock.now());
+			this.flushOutputs();
+			// Guard against early timer wakeups so reconnect never stalls.
+			const remainingAt = this.session.nextTickAt();
+			if (this.cancelTick === null && remainingAt !== undefined) {
+				this.scheduleTick(remainingAt);
+			}
+		}, delayMs);
+	}
+
+	private clearTickTimer(): void {
+		const cancel = this.cancelTick;
+		if (cancel === null) {
+			return;
+		}
+		this.cancelTick = null;
+		cancel();
+	}
+}
