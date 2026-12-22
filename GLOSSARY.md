@@ -73,8 +73,8 @@ Taking a **Thread** back to an earlier point in its conversation. Everything aft
 _Avoid_: undo, rollback, revert
 
 **Migration**:
-Bringing a **Harness session** that Stead did not start into Stead as a **Thread**. The session stays where it is, and the Thread can be continued.
-_Avoid_: import (when you mean bringing in a **Harness session**)
+Bringing the **Harness sessions** on one machine that Stead did not start into Stead as **Threads**, each session exactly once. The sessions stay where they are, and what T3 Code knew about them (titles, Projects, and which sessions and **Subagents** form one thread) decides which Thread each one joins.
+_Avoid_: import (when you mean bringing in a **Harness session**), T3 import
 
 **Subagent**:
 A helper agent that a **Harness** starts during a **Thread**'s turn. It belongs to its parent **Thread** rather than being one, yet it can be opened, watched live, searched, and talked to through its parent **Thread**.

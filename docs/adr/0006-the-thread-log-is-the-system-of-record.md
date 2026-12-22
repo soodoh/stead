@@ -1,6 +1,6 @@
 # The Thread log is the system of record
 
-Steady keeps its own full **Thread log** for every **Thread**, written from the live protocol stream as events arrive. Stead shows, searches, forks, rewinds and hands off from this log. A **Harness session** is only what resumes the model's context, and one Thread can go through several of them. Steady reads harness storage in only three cases: catching up after **Takeover**, catching up after an external writer, and **Migration**.
+Steady keeps its own full **Thread log** for every **Thread**, written from the live protocol stream as events arrive. Stead shows, searches, forks, rewinds and hands off from this log. A **Harness session** is only what resumes the model's context, and one Thread can go through several of them. Steady reads harness storage in only three cases: catching up after **Takeover**, catching up after an external writer, and **Migration**. Migration also reads T3 Code's store, for metadata only ([ADR 0017](0017-migration-reads-t3-codes-store-as-a-metadata-overlay.md)).
 
 ## Considered Options
 
