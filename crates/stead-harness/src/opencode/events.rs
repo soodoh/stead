@@ -18,7 +18,7 @@ pub(super) struct SessionMessages<'a> {
     pub(super) messages: Vec<Message>,
     /// Whether opencode is still adding to it.
     pub(super) being_written: bool,
-    /// For a fork, the place of the last message it copied.
+    /// For a fork, the place its copies end at or before.
     pub(super) copied_through: Option<i64>,
 }
 
@@ -181,6 +181,8 @@ impl Teller<'_> {
                     told.push(EventKind::TurnStarted);
                 }
             }
+            let abandoned = matches!(&message.body, Body::Assistant(step)
+                if self.is_abandoned(step, &messages[index + 1..]));
             let mut ended = None;
             match &message.body {
                 Body::User(content) => told.push(EventKind::UserMessage {
@@ -217,7 +219,7 @@ impl Teller<'_> {
                             }
                             // Encrypted reasoning leaves a block with nothing to show.
                             Part::Text(_) | Part::Reasoning(_) => {}
-                            Part::Tool(tool) => self.tool(&mut told, tool, started),
+                            Part::Tool(tool) => self.tool(&mut told, tool, abandoned, started),
                             Part::Unknown { wire_type, raw } => {
                                 told.push(EventKind::Unrecognized {
                                     wire_type: wire_type.clone(),
@@ -246,12 +248,13 @@ impl Teller<'_> {
             if open && ends_the_copies && ended.is_none() {
                 ended = Some(outcome_of(last_step));
             }
-            // A Turn without a marker ends where the model answered and the user spoke
-            // next, or where the messages do.
+            // A Turn without a marker ends where the model answered, or opencode died, and the
+            // user spoke next, or where the messages do.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let ends = match messages[index + 1..].iter().find_map(turn_part) {
                     Some(Body::User(_)) => {
-                        matches!(&message.body, Body::Assistant(step) if is_answer(step))
+                        abandoned
+                            || matches!(&message.body, Body::Assistant(step) if is_answer(step))
                     }
                     Some(_) => false,
                     None => !self.source.being_written,
@@ -275,6 +278,16 @@ impl Teller<'_> {
         records
     }
 
+    /// Whether opencode's process died during a step, going by the messages after it. A step
+    /// that is still running has no other after it, though it can have a queued prompt.
+    fn is_abandoned(&self, step: &Assistant, later: &[Message]) -> bool {
+        !step.completed
+            && (!self.source.being_written
+                || later
+                    .iter()
+                    .any(|message| matches!(message.body, Body::Assistant(_))))
+    }
+
     /// Ends the Turn, or for a Subagent tells that it finished.
     fn end(&self, told: &mut Told, outcome: TurnOutcome, result: Option<String>) {
         let Some(subagent) = self.scope.clone() else {
@@ -294,7 +307,8 @@ impl Teller<'_> {
         told.push_in(self.parent_scope.clone(), kind);
     }
 
-    fn tool(&self, told: &mut Told, tool: &Tool, started: &mut BTreeSet<String>) {
+    /// Tells a tool call. One with no result from an `abandoned` step never gets one.
+    fn tool(&self, told: &mut Told, tool: &Tool, abandoned: bool, started: &mut BTreeSet<String>) {
         let call_id = ToolCallId::new(&tool.call_id);
         told.push(EventKind::ToolCallStarted {
             call_id: call_id.clone(),
@@ -325,7 +339,7 @@ impl Teller<'_> {
         let (status, result) = match &tool.state {
             ToolState::Completed(output) => (ToolCallStatus::Completed, Some(output)),
             ToolState::Failed(error) => (ToolCallStatus::Failed, Some(error)),
-            ToolState::Open if self.source.being_written => return,
+            ToolState::Open if self.source.being_written && !abandoned => return,
             ToolState::Open => (ToolCallStatus::Failed, None),
         };
         told.push(EventKind::ToolCallFinished {

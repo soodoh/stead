@@ -778,6 +778,140 @@ fn a_shell_command_2x_imported_from_1x_reads_outside_any_turn() {
     assert_tells_the_command(&events);
 }
 
+/// Adds a message with one text part to a 1.x session. `data` is what else it holds.
+fn say_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, data: &Value) {
+    let part = json!({"type": "text", "text": id});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{data}'); \
+         INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{part}')"
+    ));
+}
+
+#[test]
+fn a_1x_turn_that_opencode_died_in_ends_at_the_next_prompt() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    let step = json!({"role": "assistant", "time": {"created": time}});
+    say_in_1x(&home, &main, "partial", time + 1, &step);
+    let call = json!({
+        "type": "tool", "tool": "bash", "callID": "call_cut",
+        "state": {"status": "running", "input": {"command": "ls"}},
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_z', 'msg_partial', '{main}', {time}, {time}, '{call}')"
+    ));
+    say_in_1x(&home, &main, "next", time + 2, &json!({"role": "user"}));
+
+    // The step may still be running, with the prompt queued behind it.
+    let open = [
+        "turn_started",
+        "user_message",
+        "assistant_message_started",
+        "assistant_text_delta",
+        "assistant_message_finished",
+        "tool_call_started",
+        "user_message",
+    ];
+    assert_eq!(shape(&home.read(&main)[before..]), open);
+
+    // A later step says that it isn't, even while that one runs.
+    let interrupted = [
+        "turn_started",
+        "user_message",
+        "assistant_message_started",
+        "assistant_text_delta",
+        "assistant_message_finished",
+        "tool_call_started",
+        "tool_call_finished",
+        "turn_finished",
+    ];
+    let answered = [
+        "turn_started",
+        "user_message",
+        "assistant_message_started",
+        "assistant_text_delta",
+        "assistant_message_finished",
+    ];
+    let step = json!({"role": "assistant", "time": {"created": time + 3}});
+    say_in_1x(&home, &main, "answer", time + 3, &step);
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before..]),
+        [&interrupted[..], &answered].concat()
+    );
+
+    home.execute(
+        "UPDATE message SET data = json_set(data, '$.finish', 'stop', '$.time.completed', 1) \
+         WHERE id = 'msg_answer'",
+    );
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before..]),
+        [&interrupted[..], &answered, &["turn_finished"]].concat()
+    );
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+}
+
+#[test]
+fn a_1x_prompt_sent_while_a_step_ran_stays_in_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    let step = |finish: &str| json!({"role": "assistant", "finish": finish, "time": {"created": time, "completed": time}});
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    say_in_1x(&home, &main, "working", time + 1, &step("tool-calls"));
+    say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
+    say_in_1x(&home, &main, "answer", time + 3, &step("stop"));
+
+    let events = home.read(&main);
+    assert_eq!(prompts(&events[before..]), ["first", "queued"]);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+}
+
+#[test]
+fn an_unfinished_turn_2x_imported_from_1x_ends_at_the_next_prompt() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    // The import leaves out when the step completed, and writes no end-of-Turn markers.
+    home.execute(&format!(
+        "INSERT INTO session_message VALUES \
+         ('msg_a', '{main}', 'user', 90, 1798100000000, 1798100000000, \
+         '{{\"text\":\"first\"}}'), \
+         ('msg_b', '{main}', 'assistant', 91, 1798100000001, 1798100000001, \
+         '{{\"time\":{{\"created\":1798100000001}},\"content\":[]}}'), \
+         ('msg_c', '{main}', 'user', 92, 1798100000002, 1798100000002, \
+         '{{\"text\":\"next\"}}'), \
+         ('msg_d', '{main}', 'assistant', 93, 1798100000003, 1798100000003, \
+         '{{\"finish\":\"stop\",\"content\":[],\
+         \"time\":{{\"created\":1798100000003,\"completed\":1798100000003}}}}')"
+    ));
+
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before..]),
+        [
+            "turn_started",
+            "user_message",
+            "turn_finished",
+            "turn_started",
+            "user_message",
+            "turn_finished",
+        ]
+    );
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+}
+
 #[test]
 fn a_fork_point_names_a_message_the_original_reads_as_events() {
     let home = Home::recorded(V2);

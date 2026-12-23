@@ -86,6 +86,8 @@ pub(super) enum Body {
 
 pub(super) struct Assistant {
     pub(super) parts: Vec<Part>,
+    /// Whether opencode saw it end. It stays unset when opencode's process dies during the step.
+    pub(super) completed: bool,
     /// Why the step ended, such as `stop` or `tool-calls`.
     pub(super) finish: Option<String>,
     pub(super) error: Option<Failure>,
@@ -488,12 +490,17 @@ fn child(name: &str, metadata: &Value) -> Option<String> {
     id.map(str::to_owned)
 }
 
+/// Whether an assistant message, of either layout, records when it ended.
+fn is_completed(data: &Value) -> bool {
+    !data["time"]["completed"].is_null()
+}
+
 /// The body of an assistant message: a step of the model's answer, or a command the user ran.
 /// 1.x stores a `!command` as a step that completed with neither `finish` nor `error` and holds
 /// only the shell call, and 2.x imports it in that shape. It reads as a 2.x shell command does,
 /// outside any Turn.
-fn assistant(data: &Value, step: Assistant) -> Body {
-    if !data["time"]["completed"].is_null()
+fn assistant(step: Assistant) -> Body {
+    if step.completed
         && step.finish.is_none()
         && step.error.is_none()
         && let [Part::Tool(tool)] = step.parts.as_slice()
@@ -580,13 +587,14 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
                 let step: Step = decode(&kind, &data)?;
                 let step = Assistant {
                     parts: parts.into_iter().chain(step.content).map(v2_part).collect(),
+                    completed: is_completed(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
                         aborted: error.kind == "aborted",
                         message: error.message,
                     }),
                 };
-                assistant(&data, step)
+                assistant(step)
             }
             "shell" => {
                 let command: Command = decode(&kind, &data)?;
@@ -726,6 +734,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             Ok(step) => {
                 let step = Assistant {
                     parts: parts.into_iter().filter_map(v1_part).collect(),
+                    completed: is_completed(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
                         aborted: error.name == "MessageAbortedError",
@@ -734,7 +743,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                             .map_or(error.name, str::to_owned),
                     }),
                 };
-                assistant(&data, step)
+                assistant(step)
             }
             Err(unknown) => unknown,
         },
