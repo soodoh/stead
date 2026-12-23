@@ -1,6 +1,6 @@
 # The Thread log is the system of record
 
-Steady keeps its own full **Thread log** for every **Thread**, written from the live protocol stream as events arrive. Stead shows, searches, forks, rewinds and hands off from this log. A **Harness session** is only what resumes the model's context, and one Thread can go through several of them. Steady reads harness storage in only three cases: catching up after **Takeover**, catching up after an external writer, and **Migration**. Migration also reads T3 Code's store, for metadata only ([ADR 0017](0017-migration-reads-t3-codes-store-as-a-metadata-overlay.md)).
+Steady keeps its own full **Thread log** for every **Thread**, written from the live protocol stream as events arrive. Stead shows, searches, forks, rewinds and hands off from this log. A **Harness session** is only what resumes the model's context, and one Thread can go through several of them. Steady reads harness storage in only two cases: catching up after an external writer, such as the harness's own CLI running in a **Terminal**, and **Migration**. Migration also reads T3 Code's store, for metadata only ([ADR 0017](0017-migration-reads-t3-codes-store-as-a-metadata-overlay.md)).
 
 ## Considered Options
 
@@ -12,5 +12,5 @@ Steady keeps its own full **Thread log** for every **Thread**, written from the 
 - A switch to a **Harness profile** with a different **Continuation key** starts a new harness session with a **Handoff**, a budgeted digest of the log. Native resume is used only when the key matches.
 - Rewind marks items in the log instead of deleting them. A **Harness** deleting its own files costs only native resume, never history.
 - The **Handoff** fallback for Fork, Rewind and switching is a deliberate degraded path, not emulation. It does not contradict ADR 0005's rule that Stead hides what a harness can't do and never emulates it, because a Handoff starts a new session seeded from the Thread log instead of faking a native fork or rewind.
-- Turns added outside Steady's control (Takeover, external writers) must be found and imported per harness, anchored on harness ids such as Claude uuids, pi entry ids and agy step indexes, not byte offsets.
+- Turns that an external writer adds to a Thread's current harness session must be found and imported per harness, anchored on harness ids such as Claude uuids, pi entry ids and agy step indexes, not byte offsets. Steady doesn't follow an external writer that moves to another session, as Claude's `/clear` and `/branch` do.
 - Search is one SQLite FTS5 index over the log. Harness sessions that were never migrated are not searchable.

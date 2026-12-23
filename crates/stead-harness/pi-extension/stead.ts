@@ -4,12 +4,10 @@
  * into pi's own config.
  *
  * pi's RPC wire doesn't name its version or the entries it adds to a session, and has no way to
- * rewind. So in RPC mode this reports the first two and provides the third. In pi's own TUI,
- * during a Takeover, it tells Steady when the user moves to another session.
+ * rewind. So in RPC mode this reports the first two and provides the third.
  *
  * `src/pi/wire.rs` reads what this writes in RPC mode, so change them together.
  */
-import { spawn } from "node:child_process";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -26,35 +24,17 @@ type Report =
 
 /** The status key and custom entry type that are Stead's. */
 const KEY = "stead";
-/** Set by the holder in everything it runs. */
-const HOLDER_SOCKET = "STEAD_HOLDER_SOCKET";
-/** Names the `steady` whose `hook` command reaches the holder. */
-const STEADY = "STEAD_STEADY_BIN";
-/** How long pi waits for `steady hook`, which only has to reach the holder. */
-const HOOK_TIMEOUT_MS = 5_000;
-
-/**
- * Where the process keeps the session it was in last. pi loads extensions anew for every
- * session, so nothing in this file would remember it.
- */
-const LAST_SESSION = Symbol.for("stead.last-session");
-const shared = globalThis as { [LAST_SESSION]?: string };
-
 export default function stead(pi: ExtensionAPI): void {
 	/** The entries that were reported or were there before. */
 	const known = new Set<string>();
 
-	pi.on("session_start", async (event, ctx) => {
-		const id = ctx.sessionManager.getSessionId();
-		const from = shared[LAST_SESSION];
-		shared[LAST_SESSION] = id;
+	pi.on("session_start", (_event, ctx) => {
 		for (const entry of ctx.sessionManager.getEntries()) {
 			known.add(entry.id);
 		}
 		if (ctx.mode === "rpc") {
+			const id = ctx.sessionManager.getSessionId();
 			report(ctx, { type: "session", id, version: VERSION });
-		} else if (ctx.mode === "tui" && from !== undefined && from !== id) {
-			await reportSwitch(ctx, { from, to: id, reason: event.reason });
 		}
 	});
 
@@ -169,45 +149,4 @@ function lastToKeep(session: SessionManager, target: string): string {
 		}
 	}
 	return last;
-}
-
-/** Hands a session switch to the holder, which queues it for Steady. */
-async function reportSwitch(
-	ctx: ExtensionContext,
-	change: { from: string; to: string; reason?: string },
-): Promise<void> {
-	if (!process.env[HOLDER_SOCKET]) {
-		return;
-	}
-	const frame = { harness: "pi", type: "session_switched", ...change };
-	try {
-		await hook(JSON.stringify(frame));
-	} catch (error) {
-		const reason = error instanceof Error ? error.message : String(error);
-		ctx.ui.notify(
-			`Stead can't follow this session switch: ${reason}`,
-			"warning",
-		);
-	}
-}
-
-function hook(payload: string): Promise<void> {
-	return new Promise((resolve, reject) => {
-		const steady = process.env[STEADY] || "steady";
-		const child = spawn(steady, ["hook"], {
-			stdio: ["pipe", "ignore", "ignore"],
-			timeout: HOOK_TIMEOUT_MS,
-		});
-		child.on("error", reject);
-		child.on("close", (code, signal) => {
-			if (code === 0) {
-				resolve();
-			} else {
-				reject(new Error(`steady hook ended with ${signal ?? code}`));
-			}
-		});
-		// It fails when the hook couldn't start or ended early, which the events above report.
-		child.stdin.on("error", () => {});
-		child.stdin.end(payload);
-	});
 }

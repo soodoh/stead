@@ -11,20 +11,20 @@
 //! # What every reader has to get right
 //!
 //! Harnesses store more than one plain conversation, and each of these cases has been read
-//! wrongly before. `tests/session_checks` checks what holds for any session, and the tests of
-//! each reader call it on their pinned sessions and on handwritten ones. They also cover each case
+//! wrongly before. `tests/session_checks` checks what holds for any session. The tests of each
+//! reader should call it on their pinned sessions and on handwritten ones, and cover each case
 //! below that the reader's Harness can write.
 //!
 //! ## Turns
 //!
-//! A Turn lasts from the message that starts it until the Harness stops and waits for the user.
-//! Turns never overlap, and only a Turn that is open can finish. A Subagent has no Turns: events
+//! A Turn lasts until the Harness stops and waits for the user. A message starts it, or the
+//! Harness itself. Turns never overlap, and only a Turn that is open can finish. A Subagent has no Turns: events
 //! with a scope never include one.
 //!
 //! - **A Harness that continues by itself** is still in the same Turn. It may get a nudge to go
 //!   on, a stop hook that blocks, or an output token limit. What looks like the last answer in
 //!   the storage doesn't end the Turn when such a continuation follows it. Work that starts
-//!   after the Harness had stopped, such as when a background task ends and wakes it, is a new
+//!   after the Harness had stopped, such as when Background work ends and wakes it, is a new
 //!   Turn, even without a message from the user.
 //! - **A process that died in the middle of a Turn** leaves it without an end. The next prompt
 //!   starts a Turn of its own, and the old one finishes before it, as
@@ -106,8 +106,10 @@
 //! ```
 
 use std::fmt;
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -141,7 +143,8 @@ pub trait SessionReader {
 pub trait GrowthCheck: SessionReader {
     /// Returns whether `session` holds anything after the record that `after` names, which is
     /// whether [`read`](SessionReader::read) returns any event from there. A reader whose answer
-    /// can differ from that documents when.
+    /// can differ from that documents when. Both may leave out records that add nothing to the
+    /// conversation, such as a new title, until something follows them.
     ///
     /// Steady asks before every Turn, so while nothing was added this must cost much less than a
     /// [`read`](SessionReader::read).
@@ -290,4 +293,11 @@ impl std::error::Error for ReaderError {
             Self::SessionNotFound(_) | Self::AnchorNotFound(_) | Self::Flagged(_) => None,
         }
     }
+}
+
+/// Whether the file at `path` changed less than `within` ago.
+pub(crate) fn changed_within(path: &Path, within: Duration) -> bool {
+    let modified = fs::metadata(path).and_then(|file| file.modified());
+    // A time in the future is a clock that was set back, and counts as just now.
+    modified.is_ok_and(|modified| modified.elapsed().unwrap_or_default() < within)
 }

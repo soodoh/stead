@@ -65,11 +65,14 @@ pub fn check_home(reader: &dyn SessionReader) {
 }
 
 /// Checks the order of a session's Turns, and that reading on from any of its anchors gives
-/// exactly the later events. Returns all of its events.
+/// exactly the later events. A new title that nothing follows may be left out of them. Returns
+/// all of the session's events.
 pub fn check_session(reader: &dyn SessionReader, session: &NativeSessionId) -> Vec<SessionEvent> {
     let whole = read(reader, session, None);
     check_turns(session, &whole);
-    if let Some(last) = whole.last() {
+    let is_title =
+        |event: &SessionEvent| matches!(event.event.kind, EventKind::TitleChanged { .. });
+    if let Some(last) = whole.iter().rfind(|event| !is_title(event)) {
         assert!(
             last.event.anchor.is_some(),
             "{session}: a catch-up can't go on from the last event: {last:?}"
@@ -78,11 +81,12 @@ pub fn check_session(reader: &dyn SessionReader, session: &NativeSessionId) -> V
     for anchor in anchors(&whole) {
         let is_at_anchor = |event: &SessionEvent| event.event.anchor.as_ref() == Some(anchor);
         let last = whole.iter().rposition(is_at_anchor).unwrap();
-        assert_eq!(
-            read(reader, session, Some(anchor)),
-            whole[last + 1..],
-            "{session} after {anchor:?}"
-        );
+        let later = &whole[last + 1..];
+        let rest = read(reader, session, Some(anchor));
+        if rest.is_empty() && later.iter().all(is_title) {
+            continue;
+        }
+        assert_eq!(rest, later, "{session} after {anchor:?}");
     }
     whole
 }
