@@ -1,0 +1,23 @@
+{
+	"seq": 20,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000020",
+			"session_index": 0,
+			"origin": "live",
+			"type": "approval_request",
+			"request_id": "req-7f3a",
+			"call_id": "toolu_01ABCDEF",
+			"tool_name": "Bash",
+			"tool_kind": "command",
+			"input": {
+				"command": "cargo publish"
+			},
+			"title": "cargo publish",
+			"can_always_allow": true
+		}
+	}
+}

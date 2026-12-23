@@ -238,6 +238,8 @@ pub fn shape(items: &[Item]) -> Vec<String> {
                 ..
             } => format!("{tool_name}: {output} ({status:?})"),
             ItemKind::Unknown { name, .. } => format!("unknown: {name}"),
+            // Steady writes none of the other kinds yet.
+            kind => format!("{kind:?}"),
         })
         .collect()
 }

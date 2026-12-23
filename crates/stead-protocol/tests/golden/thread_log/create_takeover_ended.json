@@ -1,0 +1,13 @@
+{
+	"seq": 32,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000032",
+			"session_index": 0,
+			"origin": "live",
+			"type": "takeover_ended"
+		}
+	}
+}

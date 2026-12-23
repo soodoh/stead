@@ -1,0 +1,28 @@
+{
+	"seq": 23,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000023",
+			"session_index": 0,
+			"origin": "live",
+			"type": "todo_list",
+			"todos": [
+				{
+					"text": "Read the error",
+					"status": "completed"
+				},
+				{
+					"text": "Fix it",
+					"status": "in_progress"
+				},
+				{
+					"text": "Run the tests",
+					"status": "pending"
+				}
+			]
+		}
+	}
+}

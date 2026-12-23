@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# Reads the database `cargo xtask record-harness opencode` records.
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 serde = "1.0.230"
 # The scrubber rewrites a transcript through `RawValue`, which keeps the bytes it leaves alone.
 serde_json = { version = "1.0.157", features = ["raw_value"] }

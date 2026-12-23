@@ -19,6 +19,7 @@
 //!   protocol.
 //! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
 //! - [`gemini`]: The read-only [`GeminiReader`] of Gemini CLI's chat files, for Migration.
+//! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -34,6 +35,7 @@ pub mod gemini;
 mod id;
 mod json;
 pub mod launch;
+pub mod opencode;
 pub mod reader;
 pub mod request;
 mod sqlite;
@@ -63,6 +65,7 @@ pub use launch::{
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
     TakeoverLaunchRequest, UsageWindow,
 };
+pub use opencode::OpencodeReader;
 pub use reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,
     SessionReader,

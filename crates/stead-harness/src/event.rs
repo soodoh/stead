@@ -57,6 +57,8 @@ pub enum AnchorKind {
     AcpMessageId,
     /// A Gemini CLI chat file message identifier.
     GeminiMessageId,
+    /// An opencode message identifier, as in its database.
+    OpencodeMessageId,
 }
 
 /// A Harness-native pointer to an item in a Harness session, serialized as `{kind, value}`.
@@ -100,6 +102,11 @@ impl Anchor {
     /// Creates a [`AnchorKind::GeminiMessageId`] anchor.
     pub fn gemini_message_id(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::GeminiMessageId, value)
+    }
+
+    /// Creates a [`AnchorKind::OpencodeMessageId`] anchor.
+    pub fn opencode_message_id(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::OpencodeMessageId, value)
     }
 }
 

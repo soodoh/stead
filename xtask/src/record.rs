@@ -1,5 +1,5 @@
 //! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what it
-//! produced, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
 //!
 //! - `claude` is driven through its adapter, and the transcript of the wire is kept. The
 //!   adapter writes everything that goes to the Harness, so a replay of the transcript must
@@ -7,8 +7,10 @@
 //!   `crates/stead-harness/tests/claude_replay.rs`.
 //! - `gemini` has no adapter of its own, only a session reader, so the session files it leaves
 //!   are kept (see [`gemini`]).
+//! - `opencode` is recorded from its database, in `record_opencode.rs`.
 //!
-//! Recording spends real tokens, on a cheap model, with the user's own login or API key.
+//! Recording Claude or Gemini CLI spends real tokens, on a cheap model, with the user's own
+//! login or API key.
 
 mod gemini;
 
@@ -26,6 +28,7 @@ use stead_harness::event::{EventKind, NativeSessionId, TurnOutcome};
 use stead_harness::launch::HeadlessLaunchRequest;
 use uuid::Uuid;
 
+use crate::record_opencode;
 use crate::scrub::{self, Literal};
 
 struct Scenario {
@@ -131,10 +134,11 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     match harness {
-        "claude" => claude(root, scenario),
+        "claude" => run_claude(root, scenario),
         "gemini" => gemini::run(root, scenario),
+        "opencode" => record_opencode::run(root, scenario),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, gemini"
+            "unknown harness {harness:?}; known: claude, gemini, opencode"
         )),
     }
 }
@@ -155,7 +159,7 @@ fn environment() -> impl Iterator<Item = (String, String)> {
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 }
 
-fn claude(root: &Path, scenario: &str) -> Result<(), String> {
+fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
     let known = || SCENARIOS.iter().map(|known| known.name);
     let scenario = SCENARIOS
         .iter()
@@ -453,7 +457,7 @@ fn forget_sessions(work: &Path) {
 
 /// What this machine would put on the wire: the working directory, the user's home and
 /// configuration directories, and the secrets in `environment`.
-fn literals(
+pub fn literals(
     work: &Path,
     home: Option<&Path>,
     config: Option<&Path>,
@@ -498,8 +502,9 @@ fn literals(
     literals
 }
 
-/// Writes the Harness events of the new recording beside it, through the test that pins them.
-fn pin_events(root: &Path, test: &str, name: &str, recording: &str) -> Result<(), String> {
+/// Writes the Harness events of the new recording beside it, through `name`, the test in
+/// `tests/<test>.rs` that pins them.
+pub fn pin_events(root: &Path, test: &str, name: &str, recording: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
         .args(["test", "--locked", "-p", "stead-harness", "--test", test])
