@@ -84,10 +84,6 @@ _Avoid_: child thread, sidechain
 A **Thread** that another Thread started to do one task, given only that task and none of its parent's history. It remembers its parent, and it can be opened and messaged like any other Thread.
 _Avoid_: subtask
 
-**Takeover**:
-The state of a **Thread** while its **Harness session** is open in the **Harness**'s own interface instead of under **Steady**'s control. It ends when that interface exits.
-_Avoid_: escape hatch, native mode, detach
-
 **Fresh session**:
 Starting a new **Harness session** for a **Thread** without carrying any context into it. Earlier conversation stays visible in the **Thread** but never reaches the new session.
 _Avoid_: clear, reset, new chat
