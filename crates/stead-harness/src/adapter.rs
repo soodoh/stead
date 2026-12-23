@@ -26,6 +26,7 @@ use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
     ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
+use crate::pi::PiEntries;
 
 /// Current outer envelope version of [`StateBlob`].
 pub const STATE_BLOB_ENVELOPE_VERSION: u32 = 1;
@@ -123,6 +124,9 @@ pub enum AdapterOutput {
     WriteBytes(WriteBytes),
     /// Request that Steady (through the holder) terminate the Harness process.
     RequestExit(ExitRequest),
+    /// A running pi's session entries, which
+    /// [`PiAdapter::request_entries`](crate::pi::PiAdapter::request_entries) asked for.
+    Entries(PiEntries),
 }
 
 impl AdapterOutput {

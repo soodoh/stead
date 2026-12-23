@@ -13,8 +13,8 @@
 {"type":"assistant_text_delta","message_id":"1798015129992:0","delta":"The tools "}
 {"type":"assistant_text_delta","message_id":"1798015129992:0","delta":"are done."}
 {"anchor":{"kind":"pi_entry_id","value":"8e5ad2ff"},"type":"assistant_message_finished","message_id":"1798015129992:0"}
-{"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}
-{"type":"turn_finished","outcome":{"type":"completed"}}
+{"anchor":{"kind":"pi_entry_id","value":"8e5ad2ff"},"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"8e5ad2ff"},"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"pi_entry_id","value":"662e9aa1"},"type":"user_message","command_id":"cmd-6","content":[{"type":"text","text":"ASK"}]}
 {"anchor":{"kind":"pi_entry_id","value":"09bdf4bd"},"type":"tool_call_started","call_id":"call_q","tool_name":"ask","tool_kind":"other","input":{},"title":"ask"}
@@ -23,8 +23,8 @@
 {"type":"notice","level":"warning","text":"asked"}
 {"type":"tool_output_delta","call_id":"call_q","delta":"[null,false,null,null]"}
 {"type":"tool_call_finished","call_id":"call_q","status":"completed","result":{"content":[{"text":"[null,false,null,null]","type":"text"}],"details":{}}}
-{"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}
-{"type":"turn_finished","outcome":{"type":"interrupted"}}
+{"anchor":{"kind":"pi_entry_id","value":"bb786724"},"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"bb786724"},"type":"turn_finished","outcome":{"type":"interrupted"}}
 {"type":"notice","level":"info","text":"hello!"}
 {"type":"turn_started"}
 {"type":"user_message","command_id":"cmd-8","content":[{"type":"text","text":"/hello"}]}

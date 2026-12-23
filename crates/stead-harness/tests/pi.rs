@@ -382,6 +382,11 @@ fn at(entry: &str, kind: EventKind) -> Event {
     Event::new(kind).with_anchor(Anchor::pi_entry_id(entry))
 }
 
+/// The events with this entry as their anchor.
+fn all_at<const N: usize>(entry: &str, events: [Event; N]) -> [Event; N] {
+    events.map(|event| event.with_anchor(Anchor::pi_entry_id(entry)))
+}
+
 fn echo(id: Option<&str>, text: &str) -> EventKind {
     EventKind::UserMessage {
         command_id: id.map(CommandId::new),
@@ -598,10 +603,41 @@ fn a_prompt_becomes_a_turn_with_its_messages_anchored_at_their_entries() {
                     message_id: whole_id
                 }
             ),
-            usage(1),
-            finished(TurnOutcome::Completed),
+            at("e2", usage(1).kind),
+            at("e2", finished(TurnOutcome::Completed).kind),
         ]
     );
+}
+
+#[test]
+fn a_turn_ends_at_the_last_entry_that_was_added_in_it() {
+    let mut adapter = in_turn();
+    let calls = json!([{"type": "toolCall", "id": "a", "name": "bash", "arguments": {}}]);
+    let lines = [
+        assistant_end(2, "toolUse", calls),
+        entry("e2", "assistant", 2),
+        message("message_end", &json!({"role": "toolResult", "content": []})),
+        entry("e3", "toolResult", 3),
+        // It says nothing, so no other event has its entry.
+        assistant_end(4, "aborted", json!([])),
+        entry("e4", "assistant", 4),
+        settled(true),
+    ];
+    // A new process of Steady carries on in the middle.
+    feed(&mut adapter, &lines[..6]);
+    let mut adapter = restart(&adapter);
+    let _ = adapter.drain_outputs();
+    feed(&mut adapter, &lines[6..]);
+    assert_eq!(
+        events(&mut adapter),
+        all_at("e4", [usage(2), finished(TurnOutcome::Interrupted)])
+    );
+
+    // A Turn that adds nothing to the session has no anchor.
+    send(&mut adapter, "cmd-2", prompt("/handled"));
+    feed(&mut adapter, &[disposition("cmd-2", "handled")]);
+    let events = events(&mut adapter);
+    assert_eq!(events.last(), Some(&finished(TurnOutcome::Completed)));
 }
 
 #[test]
@@ -708,7 +744,7 @@ fn a_turn_adds_up_what_its_responses_tools_and_compactions_used() {
     feed(&mut adapter, &lines);
     assert_eq!(
         events(&mut adapter),
-        [usage(4), finished(TurnOutcome::Completed)]
+        all_at("e1", [usage(4), finished(TurnOutcome::Completed)])
     );
 }
 
@@ -750,7 +786,8 @@ fn a_turn_ends_the_way_its_last_response_did() {
         // A retried error doesn't count.
         let retried = assistant_end(2, "error", json!([]));
         feed(&mut adapter, &[retried, last, settled(false)]);
-        assert_eq!(events(&mut adapter), [usage(2), expected], "{stop_reason}");
+        let expected = all_at("e1", [usage(2), expected]);
+        assert_eq!(events(&mut adapter), expected, "{stop_reason}");
     }
 }
 
@@ -976,7 +1013,10 @@ fn an_interrupt_ends_the_turn_and_a_message_pi_had_not_taken_starts_the_next() {
     ];
     feed(&mut adapter, &lines);
     let (ended, records) = drain(&mut adapter);
-    assert_eq!(ended, [usage(1), finished(TurnOutcome::Interrupted)]);
+    assert_eq!(
+        ended,
+        all_at("e1", [usage(1), finished(TurnOutcome::Interrupted)])
+    );
     // pi keeps the message until its next prompt, so the adapter takes it back.
     assert_eq!(
         records,
@@ -1661,12 +1701,18 @@ fn the_end_of_the_output_settles_everything_open() {
                 message_id: MessageId::new("2:0")
             }),
             withdrawn("d1"),
-            event(EventKind::ToolCallFinished {
-                call_id: ToolCallId::new("a"),
-                status: ToolCallStatus::Failed,
-                result: None,
-            }),
-            failed("pi's output ended before the Turn finished"),
+            at(
+                "e1",
+                EventKind::ToolCallFinished {
+                    call_id: ToolCallId::new("a"),
+                    status: ToolCallStatus::Failed,
+                    result: None,
+                }
+            ),
+            at(
+                "e1",
+                failed("pi's output ended before the Turn finished").kind
+            ),
         ]
     );
 }

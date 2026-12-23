@@ -5,11 +5,11 @@
 {"type":"assistant_text_delta","message_id":"1798015128852:0","delta":"word0 "}
 {"type":"assistant_text_delta","message_id":"1798015128852:0","delta":"word1 "}
 {"anchor":{"kind":"pi_entry_id","value":"8577df98"},"type":"assistant_message_finished","message_id":"1798015128852:0"}
-{"type":"turn_finished","outcome":{"type":"interrupted"}}
+{"anchor":{"kind":"pi_entry_id","value":"8577df98"},"type":"turn_finished","outcome":{"type":"interrupted"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"pi_entry_id","value":"0c9263ef"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Faster"}]}
 {"type":"assistant_message_started","message_id":"1798015128979:0"}
 {"type":"assistant_text_delta","message_id":"1798015128979:0","delta":"ok"}
 {"anchor":{"kind":"pi_entry_id","value":"bd320a66"},"type":"assistant_message_finished","message_id":"1798015128979:0"}
-{"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}
-{"type":"turn_finished","outcome":{"type":"completed"}}
+{"anchor":{"kind":"pi_entry_id","value":"bd320a66"},"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"bd320a66"},"type":"turn_finished","outcome":{"type":"completed"}}
