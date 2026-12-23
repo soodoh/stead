@@ -14,6 +14,7 @@ function state(
 	subscriptionId: number,
 	seq: number,
 	hasSnapshotBase: boolean,
+	isTailWindow = false,
 ): ThreadLogState {
 	return {
 		threadId: THREAD_A,
@@ -21,6 +22,7 @@ function state(
 		cursor: { epoch: EPOCH_1, seq },
 		items: [assistantItem("m1", `v${seq}`)],
 		hasSnapshotBase,
+		isTailWindow,
 	};
 }
 
@@ -92,6 +94,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: cursor1,
 			items: items1,
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 
 		const afterSnapshot = getSnapshot();
@@ -104,6 +107,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: cursor1,
 			items: items1,
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 
 		// Syncing identical state is a no-op: no notification, same snapshot ref.
@@ -113,6 +117,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: cursor1,
 			items: items1,
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 		expect(getSnapshot()).toBe(afterSnapshot);
 		expect(seen).toHaveLength(1);
@@ -126,6 +131,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: cursor2,
 			items: items2,
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 
 		const afterEntry = getSnapshot();
@@ -173,6 +179,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: { epoch: EPOCH_1, seq: 1 },
 			items: [assistantItem("a1", "Hi")],
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 		expect(callsA).toBe(1);
 		expect(callsB).toBe(0);
@@ -187,6 +194,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: { epoch: EPOCH_2, seq: 1 },
 			items: [assistantItem("b1", "Hey")],
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 		expect(callsA).toBe(1);
 		expect(callsB).toBe(1);
@@ -222,6 +230,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: { epoch: EPOCH_1, seq: 2 },
 			items: [assistantItem("m1", "v1")],
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 		const syncedSnap = threadStore.getSnapshot();
 		expect(threadNotifies).toBe(1);
@@ -233,6 +242,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: undefined,
 			items: [],
 			hasSnapshotBase: false,
+			isTailWindow: false,
 		});
 		expect(threadStore.getSnapshot()).toBe(syncedSnap);
 		expect(threadNotifies).toBe(1);
@@ -270,6 +280,23 @@ describe("ThreadLogCache (external store)", () => {
 		expect(cache.getThread(THREAD_A)?.subscriptionId).toBe(4);
 	});
 
+	test("a whole Thread log takes over from a tail window, live and on removal", () => {
+		const cache = new ThreadLogCache();
+		const represented = () => cache.getThread(THREAD_A)?.subscriptionId;
+		cache.syncSubscription(state(1, 5, true, true));
+		cache.syncSubscription(state(2, 5, true, true));
+		cache.syncSubscription(state(3, 5, true));
+		expect(represented()).toBe(3);
+
+		cache.syncSubscription(state(4, 5, true));
+		cache.removeSubscription(3);
+		expect(represented()).toBe(4);
+
+		cache.syncSubscription(state(5, 5, false));
+		cache.removeSubscription(4);
+		expect(represented()).toBe(1);
+	});
+
 	test("handles listener unsubscribe and re-subscribe safely during notification", () => {
 		const cache = new ThreadLogCache();
 		let secondCalled = 0;
@@ -292,6 +319,7 @@ describe("ThreadLogCache (external store)", () => {
 			cursor: { epoch: EPOCH_1, seq: 1 },
 			items: [],
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 		// Second listener was unsubscribed by the first; late listener was added during this notify.
 		expect(secondCalled).toBe(0);
