@@ -49,6 +49,7 @@ pub struct ApprovalOption {
 /// What choosing an [`ApprovalOption`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ApprovalOptionKind {
     /// Allows this one action.
     AllowOnce,

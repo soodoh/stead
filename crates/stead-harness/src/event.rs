@@ -196,6 +196,7 @@ impl TodoItem {
 /// How far a [`TodoItem`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TodoStatus {
     /// Not started.
     Pending,
@@ -205,7 +206,7 @@ pub enum TodoStatus {
     Completed,
 }
 
-/// Why a Thread's current Harness session changed.
+/// Why a conversation moved to another Harness session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -214,13 +215,14 @@ pub enum SwitchCause {
     FreshSession,
     /// The user moved to another session in the Harness's own TUI during a Takeover.
     Takeover,
-    /// A native Fork, which `to` is the new session of.
+    /// A native Fork: `from` is the parent Thread's session and `to` the new Thread's.
     Fork,
 }
 
 /// How serious a [`Notice`](EventKind::Notice) is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NoticeLevel {
     /// Something worth knowing.
     Info,
@@ -248,6 +250,7 @@ pub struct HarnessCommand {
 /// Whether a [`HarnessCommand`] is a command or a skill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum HarnessCommandKind {
     /// A slash command.
     Command,

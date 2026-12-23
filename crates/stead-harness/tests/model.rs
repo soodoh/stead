@@ -1135,3 +1135,30 @@ fn session_reader_records_roundtrip() {
         );
     }
 }
+
+#[test]
+fn a_harness_offers_only_the_access_levels_it_has_the_capability_for() {
+    let pi = Capabilities::from_iter([Capability::Steer, Capability::FullAccess]);
+    let claude = Capabilities::from_iter([
+        Capability::SupervisedAccess,
+        Capability::AutoAcceptEditsAccess,
+        Capability::AutoAccess,
+        Capability::FullAccess,
+    ]);
+    let offered = |capabilities: &Capabilities| -> Vec<AccessLevel> {
+        AccessLevel::ALL
+            .into_iter()
+            .filter(|level| capabilities.supports(level.capability()))
+            .collect()
+    };
+    assert_eq!(offered(&pi), [AccessLevel::FullAccess]);
+    assert_eq!(
+        offered(&claude),
+        [
+            AccessLevel::Supervised,
+            AccessLevel::AutoAcceptEdits,
+            AccessLevel::Auto,
+            AccessLevel::FullAccess,
+        ]
+    );
+}

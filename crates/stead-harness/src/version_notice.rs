@@ -32,17 +32,12 @@ impl SessionVersionNotice {
         if std::mem::replace(&mut self.checked, true) {
             return None;
         }
-        let TestedVersionRange::Range { min, max } = tested else {
+        if *tested == TestedVersionRange::Untested {
             return None;
-        };
-        let versions = match max {
-            Some(max) if max == min => min.to_string(),
-            Some(max) => format!("{min} to {max}"),
-            None => format!("{min} or later"),
-        };
+        }
         let Some(reported) = reported else {
             return Some(warning(format!(
-                "{harness} didn't report its version. Stead was tested with {versions}. \
+                "{harness} didn't report its version. Stead was tested with {tested}. \
                  {STILL_RUNS}"
             )));
         };
@@ -50,11 +45,11 @@ impl SessionVersionNotice {
             VersionCheck::Tested | VersionCheck::Untested => None,
             VersionCheck::OutsideRange => Some(warning(format!(
                 "{harness} {reported} is outside the versions Stead was tested with \
-                 ({versions}). {STILL_RUNS}"
+                 ({tested}). {STILL_RUNS}"
             ))),
             VersionCheck::Unparseable => Some(warning(format!(
                 "Stead can't tell whether {harness} {reported:?} is one of the versions it was \
-                 tested with ({versions}). {STILL_RUNS}"
+                 tested with ({tested}). {STILL_RUNS}"
             ))),
         }
     }

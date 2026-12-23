@@ -91,6 +91,26 @@ pub enum AccessLevel {
     FullAccess,
 }
 
+impl AccessLevel {
+    /// Every level, from the most to the least supervised.
+    pub const ALL: [Self; 4] = [
+        Self::Supervised,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    /// The capability that a Harness needs to be set to this level.
+    pub const fn capability(self) -> Capability {
+        match self {
+            Self::Supervised => Capability::SupervisedAccess,
+            Self::AutoAcceptEdits => Capability::AutoAcceptEditsAccess,
+            Self::Auto => Capability::AutoAccess,
+            Self::FullAccess => Capability::FullAccess,
+        }
+    }
+}
+
 /// A canonical, ordered set of [`Capability`] flags.
 ///
 /// Adapters declare a static [`Capabilities`] set and narrow it with
@@ -481,6 +501,24 @@ impl TestedVersionRange {
         match HarnessVersion::parse(reported) {
             Ok(version) => self.check(&version),
             Err(_) => VersionCheck::Unparseable,
+        }
+    }
+}
+
+/// Shows the tested versions, such as `2.1.0 to 2.1.50`, `2.0.0 or later` or `none`.
+impl fmt::Display for TestedVersionRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Untested => f.write_str("none"),
+            Self::Range { min, max: None } => write!(f, "{min} or later"),
+            Self::Range {
+                min,
+                max: Some(max),
+            } if min == max => write!(f, "{min}"),
+            Self::Range {
+                min,
+                max: Some(max),
+            } => write!(f, "{min} to {max}"),
         }
     }
 }
