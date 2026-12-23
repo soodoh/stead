@@ -1,6 +1,7 @@
 //! An in-memory transport: each connection the client dials is a pair of channels, whose
 //! server end goes to the script runner.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -60,30 +61,54 @@ pub struct ServerEnd {
 }
 
 /// What the client did on a connection, as far as the runner waited.
+#[derive(Debug, PartialEq)]
 pub enum Received {
     Frame(Value),
+    /// A binary stream frame: its stream id and bytes.
+    Stream(u32, Vec<u8>),
     Nothing,
     Closed,
+}
+
+impl fmt::Display for Received {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame(frame) => write!(f, "sent {frame}"),
+            Self::Stream(stream_id, bytes) => {
+                write!(f, "sent {bytes:02x?} on the stream {stream_id}")
+            }
+            Self::Nothing => f.write_str("sent nothing"),
+            Self::Closed => f.write_str("closed the connection"),
+        }
+    }
 }
 
 impl ServerEnd {
     /// Sends one JSON control frame, exactly as the script spells it.
     pub fn send(&self, frame: &Value) {
-        let payload = serde_json::to_vec(frame).unwrap();
+        self.send_frame(0, &serde_json::to_vec(frame).unwrap());
+    }
+
+    /// Sends one binary stream frame.
+    pub fn send_stream(&self, stream_id: u32, bytes: &[u8]) {
+        self.send_frame(1, &[&stream_id.to_be_bytes(), bytes].concat());
+    }
+
+    fn send_frame(&self, kind: u8, payload: &[u8]) {
         let len = u32::try_from(payload.len() + 1).unwrap();
         let mut bytes = len.to_be_bytes().to_vec();
-        bytes.push(0);
-        bytes.extend_from_slice(&payload);
+        bytes.push(kind);
+        bytes.extend_from_slice(payload);
         // The client may already have closed its end; the script then fails on its next
         // expected frame.
         let _ = self.to_client.send(bytes);
     }
 
-    /// The next control frame the client sent, as raw JSON, waiting up to `timeout`.
+    /// The next frame the client sent, a control frame as raw JSON, waiting up to `timeout`.
     pub fn receive(&mut self, timeout: Duration) -> Result<Received, String> {
         loop {
             if let Some(frame) = self.take_frame()? {
-                return Ok(Received::Frame(frame));
+                return Ok(frame);
             }
             match self.from_client.recv_timeout(timeout) {
                 Ok(chunk) => self.buf.extend_from_slice(&chunk),
@@ -93,7 +118,7 @@ impl ServerEnd {
         }
     }
 
-    fn take_frame(&mut self) -> Result<Option<Value>, String> {
+    fn take_frame(&mut self) -> Result<Option<Received>, String> {
         let Some((prefix, rest)) = self.buf.split_first_chunk::<4>() else {
             return Ok(None);
         };
@@ -104,13 +129,20 @@ impl ServerEnd {
         let (&kind, payload) = frame
             .split_first()
             .ok_or("the client sent an empty frame")?;
-        if kind != 0 {
-            return Err(format!("the client sent a frame of kind {kind}"));
-        }
-        let value = serde_json::from_slice(payload)
-            .map_err(|err| format!("the client sent a frame that isn't JSON: {err}"))?;
+        let received = match kind {
+            0 => serde_json::from_slice(payload)
+                .map(Received::Frame)
+                .map_err(|err| format!("the client sent a frame that isn't JSON: {err}"))?,
+            1 => {
+                let (stream_id, bytes) = payload
+                    .split_first_chunk::<4>()
+                    .ok_or("the client sent a stream frame without a stream id")?;
+                Received::Stream(u32::from_be_bytes(*stream_id), bytes.to_vec())
+            }
+            kind => return Err(format!("the client sent a frame of kind {kind}")),
+        };
         self.buf.drain(..4 + len);
-        Ok(Some(value))
+        Ok(Some(received))
     }
 
     /// Closes the connection: the client reads end of file.
