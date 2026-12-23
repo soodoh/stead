@@ -216,12 +216,14 @@ fn an_adapter_supports_no_takeover_one_shot_or_probe_unless_it_says_so() {
     let takeover = adapter.takeover_launch_spec(&TakeoverLaunchRequest {
         cwd: cwd.clone(),
         session_id: None,
+        state_dir: None,
         profile: profile.clone(),
     });
     let one_shot = adapter.one_shot_launch_spec(&OneShotLaunchRequest {
         cwd: cwd.clone(),
         model: "small".to_owned(),
         prompt: "hi".to_owned(),
+        state_dir: None,
         profile: profile.clone(),
     });
     let probe = adapter.probe_launch_spec(&ProbeLaunchRequest {

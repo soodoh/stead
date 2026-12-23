@@ -400,6 +400,15 @@ pub trait Adapter: Sized {
         }
     }
 
+    /// The approval requests and questions still waiting for an answer, oldest first, as the
+    /// events that opened them.
+    ///
+    /// They are part of the [saved state](Self::save_state), so Steady can ask the user again
+    /// after a restart even when the Harness doesn't.
+    fn open_requests(&self) -> Vec<Event> {
+        Vec::new()
+    }
+
     /// Feeds raw bytes read from the Harness process's stdout or stderr.
     fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]);
 
