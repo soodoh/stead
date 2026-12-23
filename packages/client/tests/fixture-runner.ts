@@ -7,6 +7,8 @@ import {
 	PROTOCOL_MAJOR,
 	type RequestBody,
 	type SubscriptionId,
+	type TerminalId,
+	type TerminalSize,
 	type ThreadId,
 	type UuidV7,
 } from "../src/index.ts";
@@ -45,11 +47,24 @@ export type FixtureAction =
 			client_request_id?: UuidV7;
 	  }
 	| { type: "subscribe"; thread_id: ThreadId; cursor?: Cursor }
-	| { type: "unsubscribe"; subscription_id: SubscriptionId };
+	| { type: "unsubscribe"; subscription_id: SubscriptionId }
+	| { type: "attach_terminal"; terminal_id: TerminalId; size: TerminalSize }
+	| {
+			type: "terminal_input";
+			subscription_id: SubscriptionId;
+			bytes: string;
+	  }
+	| {
+			type: "resize_terminal";
+			subscription_id: SubscriptionId;
+			size: TerminalSize;
+	  };
 
 export type FixtureStep =
 	| { step: "server"; frame: unknown }
 	| { step: "client"; frame: unknown }
+	| { step: "server_stream"; stream_id: number; bytes: string }
+	| { step: "client_stream"; stream_id: number; bytes: string }
 	| { step: "server_closes" }
 	| { step: "append"; thread_id: string; entries: unknown[] }
 	| {
@@ -58,6 +73,8 @@ export type FixtureStep =
 			epoch: string;
 			entries: unknown[];
 	  }
+	| { step: "terminal_output"; terminal_id: TerminalId; bytes: string }
+	| { step: "other_view_resizes"; terminal_id: TerminalId; size: TerminalSize }
 	| { step: "client_event"; event: unknown }
 	| { step: "action"; action: FixtureAction };
 
@@ -69,9 +86,13 @@ export interface FixtureScript {
 const KNOWN_STEPS = new Set([
 	"server",
 	"client",
+	"server_stream",
+	"client_stream",
 	"server_closes",
 	"append",
 	"replace_thread_log",
+	"terminal_output",
+	"other_view_resizes",
 	"client_event",
 	"action",
 ]);
@@ -82,6 +103,9 @@ const KNOWN_ACTIONS = new Set([
 	"request",
 	"subscribe",
 	"unsubscribe",
+	"attach_terminal",
+	"terminal_input",
+	"resize_terminal",
 ]);
 
 export function parseScript(text: string): FixtureScript {
@@ -282,11 +306,20 @@ export function playScriptAgainstClient(
 							client.unsubscribe(step.action.subscription_id);
 							break;
 						}
+						case "attach_terminal":
+						case "terminal_input":
+						case "resize_terminal":
+							return `line ${line}: the client has no Terminal streams yet (#338)`;
 					}
 					break;
 				}
+				case "server_stream":
+				case "client_stream":
+					return `line ${line}: the client has no Terminal streams yet (#338)`;
 				case "append":
-				case "replace_thread_log": {
+				case "replace_thread_log":
+				case "terminal_output":
+				case "other_view_resizes": {
 					// Server-side setup/mutation steps are ignored in client mode.
 					break;
 				}

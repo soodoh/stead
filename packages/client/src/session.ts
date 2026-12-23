@@ -231,6 +231,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "ping":
 		case "subscribe":
 		case "unsubscribe":
+		case "terminal_resize":
 		case "thread_list":
 		case "unsupported":
 			return false;

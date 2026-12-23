@@ -19,6 +19,8 @@ mod validate;
 pub use op::{LayoutOp, LayoutRefusal, MoveDirection, Reapplied, TabPosition};
 pub use validate::LayoutViolation;
 
+pub use crate::terminal::TerminalId;
+
 use std::fmt;
 
 use serde::de::{self, Deserializer};
@@ -27,11 +29,6 @@ use serde_json::{Map, Value};
 
 use crate::string_id::string_id;
 
-string_id!(
-    /// A Steady-assigned Terminal id.
-    #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
-    TerminalId
-);
 string_id!(
     /// A Tab's id, unique within its Thread's layout. Whoever adds the Tab picks it.
     #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
