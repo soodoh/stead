@@ -17,6 +17,7 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
+//! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -28,7 +29,9 @@ pub mod command;
 pub mod driver;
 pub mod event;
 mod id;
+mod jsonl;
 pub mod launch;
+pub mod pi;
 pub mod reader;
 pub mod request;
 pub mod time;
@@ -52,9 +55,10 @@ pub use event::{
 };
 pub use launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport, StateFile,
     TakeoverLaunchRequest, UsageWindow,
 };
+pub use pi::PiAdapter;
 pub use reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,
     SessionReader,

@@ -1,0 +1,31 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.10.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","questions","full_access","compact","rename","fresh_session","rewind","fork"]}
+{"type":"turn_started"}
+{"anchor":{"kind":"pi_entry_id","value":"23d798ca"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"TOOLS please"}]}
+{"type":"reasoning_started","reasoning_id":"1798014645078:0"}
+{"type":"reasoning_delta","reasoning_id":"1798014645078:0","delta":"I need "}
+{"type":"reasoning_delta","reasoning_id":"1798014645078:0","delta":"two tools."}
+{"type":"assistant_message_started","message_id":"1798014645078:1"}
+{"type":"assistant_text_delta","message_id":"1798014645078:1","delta":"Running them."}
+{"anchor":{"kind":"pi_entry_id","value":"af5e2231"},"type":"reasoning_finished","reasoning_id":"1798014645078:0"}
+{"anchor":{"kind":"pi_entry_id","value":"af5e2231"},"type":"assistant_message_finished","message_id":"1798014645078:1"}
+{"anchor":{"kind":"pi_entry_id","value":"af5e2231"},"type":"tool_call_started","call_id":"call_a","tool_name":"bash","tool_kind":"command","input":{"command":"echo one; sleep 0.3; echo two"},"title":"echo one; sleep 0.3; echo two"}
+{"anchor":{"kind":"pi_entry_id","value":"af5e2231"},"type":"tool_call_started","call_id":"call_b","tool_name":"read","tool_kind":"read","input":{"path":"missing.txt"},"title":"missing.txt"}
+{"type":"tool_output_delta","call_id":"call_b","delta":"ENOENT: no such file or directory, access '/work/missing.txt'"}
+{"type":"tool_call_finished","call_id":"call_b","status":"failed","result":{"content":[{"text":"ENOENT: no such file or directory, access '/work/missing.txt'","type":"text"}],"details":{}}}
+{"type":"tool_output_delta","call_id":"call_a","delta":"one\n"}
+{"type":"tool_output_delta","call_id":"call_a","delta":"two\n"}
+{"type":"tool_call_finished","call_id":"call_a","status":"completed","result":{"content":[{"text":"one\ntwo\n","type":"text"}],"structuredContent":{"exit_code":0,"output":"one\ntwo\n","truncated":false,"wall_time_seconds":0.3}}}
+{"type":"assistant_message_started","message_id":"1798014645426:0"}
+{"type":"assistant_text_delta","message_id":"1798014645426:0","delta":"The tools "}
+{"type":"assistant_text_delta","message_id":"1798014645426:0","delta":"are done."}
+{"anchor":{"kind":"pi_entry_id","value":"9731e4cb"},"type":"assistant_message_finished","message_id":"1798014645426:0"}
+{"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"title_changed","title":"Two tools"}
+{"type":"turn_started"}
+{"anchor":{"kind":"pi_entry_id","value":"86d716da"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with ok"}]}
+{"type":"assistant_message_started","message_id":"1798014645435:0"}
+{"type":"assistant_text_delta","message_id":"1798014645435:0","delta":"ok"}
+{"anchor":{"kind":"pi_entry_id","value":"81c7b74b"},"type":"assistant_message_finished","message_id":"1798014645435:0"}
+{"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}

@@ -1,0 +1,1425 @@
+//! Public-seam tests for the pi adapter: launch requests, commands and RPC records go in; launch
+//! specs, Harness events and stdin records come out.
+//!
+//! The wire lines are trimmed copies of what `pi --mode rpc` 1.10.0 writes. `pi_replay.rs`
+//! replays whole transcripts.
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use stead_harness::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob};
+use stead_harness::capabilities::{Capability, VersionCheck};
+use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
+use stead_harness::event::{
+    Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
+    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+};
+use stead_harness::launch::{
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OneShotLaunchRequest,
+    OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+};
+use stead_harness::pi::PiAdapter;
+use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
+
+const SESSION: &str = "7d0c9f5e-3f0b-4c62-9d0e-5a1c8d2b7f11";
+const EXTENSION_FLAGS: [&str; 2] = ["--extension", "/state/pi/stead.ts"];
+
+fn new_session() -> HeadlessSession {
+    HeadlessSession::New {
+        session_id: Some(NativeSessionId::new(SESSION)),
+    }
+}
+
+fn request(session: HeadlessSession) -> HeadlessLaunchRequest {
+    HeadlessLaunchRequest {
+        session,
+        ..HeadlessLaunchRequest::new_session("/work")
+    }
+    .with_state_dir("/state")
+}
+
+// --- Launch specs -------------------------------------------------------------------------
+
+/// The arguments of a launch for `session`, after the ones that load the extension.
+fn session_args(session: HeadlessSession) -> Vec<String> {
+    let adapter = PiAdapter::new(session.clone());
+    let spec = adapter.headless_launch_spec(&request(session)).unwrap();
+    assert_eq!(spec.binary, PathBuf::from("pi"));
+    assert_eq!(spec.cwd, PathBuf::from("/work"));
+    assert!(spec.home_files.is_empty(), "nothing goes into pi's config");
+    let [file] = &spec.state_files[..] else {
+        panic!("expected the extension, got {:?}", spec.state_files);
+    };
+    assert_eq!(file.relative_path, PathBuf::from("pi/stead.ts"));
+    assert!(file.contents.contains("export default function stead("));
+    assert_eq!(spec.args[..2], EXTENSION_FLAGS);
+    assert_eq!(spec.args[2..4], ["--mode", "rpc"]);
+    spec.args[4..].to_vec()
+}
+
+#[test]
+fn every_session_launches_rpc_mode_with_the_stead_extension() {
+    assert_eq!(session_args(new_session()), ["--session-id", SESSION]);
+    let unnamed = HeadlessSession::New { session_id: None };
+    assert!(session_args(unnamed).is_empty());
+    let resumed = HeadlessSession::Resume {
+        session_id: NativeSessionId::new(SESSION),
+    };
+    assert_eq!(session_args(resumed), ["--session", SESSION]);
+    let forked = HeadlessSession::Fork {
+        parent_session_id: NativeSessionId::new("parent"),
+        at: Some(Anchor::pi_entry_id("e5")),
+        session_id: Some(NativeSessionId::new(SESSION)),
+    };
+    assert_eq!(
+        session_args(forked),
+        ["--fork", "parent", "--session-id", SESSION]
+    );
+}
+
+#[test]
+fn a_launch_applies_the_profile_without_letting_it_override_the_wire() {
+    let mut request = request(new_session())
+        .with_binary("/opt/pi")
+        .with_home_dir("/homes/work");
+    request.profile.extra_args = vec!["--mode".to_owned(), "json".to_owned()];
+    request.profile.env.insert("FOO".to_owned(), "bar".into());
+    let spec = PiAdapter::new(new_session())
+        .headless_launch_spec(&request)
+        .unwrap();
+
+    assert_eq!(spec.binary, PathBuf::from("/opt/pi"));
+    // pi lets the last repeated flag win.
+    assert_eq!(spec.args[..2], ["--mode", "json"]);
+    assert_eq!(spec.args[4..6], ["--mode", "rpc"]);
+    assert_eq!(spec.env["FOO"], "bar");
+    assert_eq!(spec.env["PI_CODING_AGENT_DIR"], "/homes/work");
+}
+
+#[test]
+fn a_launch_needs_steadys_state_directory_and_the_adapters_own_session() {
+    let adapter = PiAdapter::new(new_session());
+    let mut no_state_dir = request(new_session());
+    no_state_dir.state_dir = None;
+    let other = request(HeadlessSession::New { session_id: None });
+    for request in [no_state_dir, other] {
+        assert!(matches!(
+            adapter.headless_launch_spec(&request),
+            Err(LaunchError::InvalidRequest(_))
+        ));
+    }
+}
+
+fn one_shot(prompt: &str) -> OneShotLaunchRequest {
+    OneShotLaunchRequest {
+        cwd: "/tmp".into(),
+        model: "anthropic/claude-haiku-5-5".to_owned(),
+        prompt: prompt.to_owned(),
+        state_dir: Some("/state".into()),
+        profile: LaunchProfile::default(),
+    }
+}
+
+#[test]
+fn a_one_shot_asks_the_model_once_and_saves_no_session() {
+    let adapter = PiAdapter::new(new_session());
+    let spec = adapter
+        .one_shot_launch_spec(&one_shot("- a title"))
+        .unwrap();
+    assert_eq!(spec.args[..2], EXTENSION_FLAGS);
+    assert_eq!(spec.state_files.len(), 1);
+    for flag in ["--print", "--no-session", "--no-tools"] {
+        assert!(spec.args.iter().any(|arg| arg == flag), "{flag}");
+    }
+    let end = ["--model", "anthropic/claude-haiku-5-5", "--", "- a title"];
+    assert!(spec.args.ends_with(&end.map(str::to_owned)));
+
+    // pi would read a file or run a command.
+    for (prompt, sent) in [("@you: hi", " @you: hi"), ("/new", " /new")] {
+        let spec = adapter.one_shot_launch_spec(&one_shot(prompt)).unwrap();
+        assert_eq!(spec.args.last().unwrap(), sent);
+    }
+}
+
+#[test]
+fn a_one_shots_answer_is_the_last_assistant_text() {
+    let adapter = PiAdapter::new(new_session());
+    let answer = |message: Value| {
+        let mut lines = format!("{}\n", json!({"type": "session", "id": "x"}));
+        lines += &format!("{}\n", assistant_end(1, "error", json!([])));
+        lines += &format!("{message}\n{}\n", json!({"type": "agent_settled"}));
+        adapter.parse_one_shot(lines.as_bytes())
+    };
+    let thinking = json!({"type": "thinking", "thinking": "hm"});
+    let content = json!([thinking, {"type": "text", "text": "A title\n"}]);
+    assert_eq!(
+        answer(assistant_end(2, "stop", content)),
+        Ok("A title".to_owned())
+    );
+    let mut failed = assistant_end(2, "error", json!([]));
+    failed["message"]["errorMessage"] = json!("no such model");
+    assert_eq!(
+        answer(failed),
+        Err(OutputError::Failed("no such model".to_owned()))
+    );
+    for output in ["", "not json\n"] {
+        assert!(matches!(
+            adapter.parse_one_shot(output.as_bytes()),
+            Err(OutputError::Malformed(_))
+        ));
+    }
+}
+
+#[test]
+fn the_version_probe_runs_pi_version_and_reads_its_answer() {
+    let adapter = PiAdapter::new(new_session());
+    let probe = |probe| ProbeLaunchRequest {
+        cwd: "/tmp".into(),
+        probe,
+        profile: LaunchProfile::default(),
+    };
+    let spec = adapter
+        .probe_launch_spec(&probe(ProbeKind::Version))
+        .unwrap();
+    assert_eq!(spec.binary, PathBuf::from("pi"));
+    assert_eq!(spec.args, ["--version"]);
+    assert_eq!(
+        adapter.parse_probe(ProbeKind::Version, b"1.10.0\n"),
+        Ok(ProbeReport::Version {
+            version: "1.10.0".to_owned()
+        })
+    );
+    assert!(matches!(
+        adapter.probe_launch_spec(&probe(ProbeKind::Usage)),
+        Err(LaunchError::Unsupported(_))
+    ));
+}
+
+// --- Wire helpers -------------------------------------------------------------------------
+
+fn report(report: &Value) -> Value {
+    json!({
+        "type": "extension_ui_request",
+        "id": "r",
+        "method": "setStatus",
+        "statusKey": "stead",
+        "statusText": report.to_string(),
+    })
+}
+
+fn session_report(id: &str, version: &str, reason: &str) -> Value {
+    report(&json!({"type": "session", "id": id, "version": version, "reason": reason}))
+}
+
+fn entry(id: &str, role: &str, timestamp: i64) -> Value {
+    report(&json!({"type": "entry", "id": id, "role": role, "timestamp": timestamp}))
+}
+
+fn response(id: &str, data: Value) -> Value {
+    json!({"id": id, "type": "response", "command": "x", "success": true, "data": data})
+}
+
+fn refusal(id: &str, error: &str) -> Value {
+    json!({"id": id, "type": "response", "command": "x", "success": false, "error": error})
+}
+
+fn disposition(id: &str, disposition: &str) -> Value {
+    response(id, json!({"disposition": disposition}))
+}
+
+fn state(data: &Value) -> Value {
+    let mut state = json!({
+        "sessionId": SESSION,
+        "sessionFile": "/s.jsonl",
+        "model": {"id": "small", "reasoning": true, "input": ["text", "image"]},
+    });
+    for (key, value) in data.as_object().unwrap() {
+        state[key] = value.clone();
+    }
+    response("stead-1", state)
+}
+
+fn message(event: &str, message: &Value) -> Value {
+    json!({"type": event, "message": message})
+}
+
+fn user_end(text: &str, timestamp: i64) -> Value {
+    let content = json!([{"type": "text", "text": text}]);
+    let user = json!({"role": "user", "content": content, "timestamp": timestamp});
+    message("message_end", &user)
+}
+
+fn assistant(timestamp: i64, stop_reason: &str, content: Value) -> Value {
+    json!({
+        "role": "assistant",
+        "content": content,
+        "provider": "anthropic",
+        "model": "haiku",
+        "usage": {
+            "input": 10, "output": 5, "cacheRead": 100, "cacheWrite": 2,
+            "cost": {"total": 0.25},
+        },
+        "stopReason": stop_reason,
+        "timestamp": timestamp,
+    })
+}
+
+fn assistant_start(timestamp: i64) -> Value {
+    message("message_start", &assistant(timestamp, "pending", json!([])))
+}
+
+fn assistant_end(timestamp: i64, stop_reason: &str, content: Value) -> Value {
+    message("message_end", &assistant(timestamp, stop_reason, content))
+}
+
+fn update(event: Value) -> Value {
+    json!({"type": "message_update", "assistantMessageEvent": event})
+}
+
+fn agent_start() -> Value {
+    json!({"type": "agent_start"})
+}
+
+fn settled(aborted: bool) -> Value {
+    json!({"type": "agent_settled", "aborted": aborted})
+}
+
+fn feed(adapter: &mut PiAdapter, lines: &[Value]) {
+    for line in lines {
+        adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+    }
+}
+
+/// Drains the outputs into the events and the records written, each with its command's id.
+fn drain(adapter: &mut PiAdapter) -> (Vec<Event>, Vec<(Option<String>, Value)>) {
+    let mut events = Vec::new();
+    let mut records = Vec::new();
+    for output in adapter.drain_outputs() {
+        match output {
+            AdapterOutput::Event { event } => events.push(event),
+            AdapterOutput::WriteBytes(write) => {
+                let text = String::from_utf8(write.bytes).unwrap();
+                assert!(text.ends_with('\n'));
+                for line in text.lines() {
+                    let id = write.command_id.as_ref().map(ToString::to_string);
+                    records.push((id, serde_json::from_str(line).unwrap()));
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    (events, records)
+}
+
+/// Drains the outputs, failing if anything was written.
+fn events(adapter: &mut PiAdapter) -> Vec<Event> {
+    let (events, records) = drain(adapter);
+    assert!(records.is_empty(), "unexpected {records:?}");
+    events
+}
+
+/// Sends a command and returns the records written for it, failing if there were events.
+fn send(adapter: &mut PiAdapter, id: &str, body: CommandBody) -> Vec<Value> {
+    adapter.handle_command(Command::new(CommandId::new(id), body));
+    let (events, records) = drain(adapter);
+    assert!(events.is_empty(), "unexpected {events:?}");
+    records
+        .into_iter()
+        .map(|(command_id, record)| {
+            assert_eq!(command_id.as_deref(), Some(id));
+            record
+        })
+        .collect()
+}
+
+fn prompt(text: &str) -> CommandBody {
+    CommandBody::Prompt {
+        content: vec![ContentBlock::text(text)],
+    }
+}
+
+fn steer(text: &str) -> CommandBody {
+    CommandBody::Steer {
+        content: vec![ContentBlock::text(text)],
+    }
+}
+
+fn prompt_record(id: &str, text: &str, behavior: &str) -> Value {
+    json!({"id": id, "type": "prompt", "message": text, "streamingBehavior": behavior})
+}
+
+/// An adapter whose session has started.
+fn started() -> PiAdapter {
+    let mut adapter = PiAdapter::new(new_session());
+    feed(
+        &mut adapter,
+        &[
+            session_report(SESSION, "1.10.0", "startup"),
+            state(&json!({})),
+        ],
+    );
+    let _ = adapter.drain_outputs();
+    adapter
+}
+
+/// An adapter in a Turn that the prompt `cmd-1` started, up to its user message.
+fn in_turn() -> PiAdapter {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    let lines = [
+        disposition("cmd-1", "started"),
+        agent_start(),
+        user_end("go", 1),
+        entry("e1", "user", 1),
+    ];
+    feed(&mut adapter, &lines);
+    let _ = adapter.drain_outputs();
+    adapter
+}
+
+fn event(kind: EventKind) -> Event {
+    Event::new(kind)
+}
+
+fn at(entry: &str, kind: EventKind) -> Event {
+    Event::new(kind).with_anchor(Anchor::pi_entry_id(entry))
+}
+
+fn echo(id: Option<&str>, text: &str) -> EventKind {
+    EventKind::UserMessage {
+        command_id: id.map(CommandId::new),
+        content: vec![ContentBlock::text(text)],
+    }
+}
+
+fn finished(outcome: TurnOutcome) -> Event {
+    event(EventKind::TurnFinished { outcome })
+}
+
+fn failed(error: &str) -> Event {
+    finished(TurnOutcome::Failed {
+        error: error.to_owned(),
+    })
+}
+
+fn notice(level: NoticeLevel, text: &str) -> Event {
+    let text = text.to_owned();
+    event(EventKind::Notice { level, text })
+}
+
+fn usage(responses: u64) -> Event {
+    event(EventKind::TurnUsage {
+        input_tokens: 10 * responses,
+        cache_read_tokens: 100 * responses,
+        cache_write_tokens: 2 * responses,
+        output_tokens: 5 * responses,
+        model: "anthropic/haiku".to_owned(),
+        cost: Some(Cost {
+            nanos: 250_000_000 * responses,
+            currency: "USD".to_owned(),
+        }),
+    })
+}
+
+// --- Session start ------------------------------------------------------------------------
+
+/// The events of a start with this version and state.
+fn start(version: &str, data: &Value) -> Vec<Event> {
+    let mut adapter = PiAdapter::new(new_session());
+    let (none, records) = drain(&mut adapter);
+    assert!(none.is_empty());
+    assert_eq!(
+        records,
+        [(None, json!({"id": "stead-1", "type": "get_state"}))]
+    );
+    feed(
+        &mut adapter,
+        &[session_report(SESSION, version, "startup"), state(data)],
+    );
+    events(&mut adapter)
+}
+
+#[test]
+fn the_session_starts_with_its_id_version_and_full_access_only() {
+    let events = start("1.10.0", &json!({}));
+    let [
+        Event {
+            kind:
+                EventKind::SessionStarted {
+                    session_id,
+                    harness_version,
+                    capabilities,
+                },
+            ..
+        },
+    ] = &events[..]
+    else {
+        panic!("unexpected {events:?}");
+    };
+    assert_eq!(session_id.as_str(), SESSION);
+    assert_eq!(harness_version.as_deref(), Some("1.10.0"));
+    assert_eq!(
+        *capabilities,
+        PiAdapter::new(new_session()).static_capabilities()
+    );
+    for present in [
+        Capability::FullAccess,
+        Capability::Steer,
+        Capability::Interrupt,
+        Capability::Compact,
+        Capability::Rename,
+        Capability::FreshSession,
+        Capability::Fork,
+        Capability::Rewind,
+        Capability::Questions,
+    ] {
+        assert!(capabilities.supports(present), "{present:?}");
+    }
+    for absent in [
+        Capability::Approvals,
+        Capability::PlanMode,
+        Capability::SupervisedAccess,
+        Capability::AutoAcceptEditsAccess,
+        Capability::AutoAccess,
+    ] {
+        assert!(!capabilities.supports(absent), "{absent:?}");
+    }
+}
+
+#[test]
+fn pis_state_narrows_the_capabilities() {
+    let missing = |data: Value| {
+        let events = start("1.10.0", &data);
+        let EventKind::SessionStarted { capabilities, .. } = &events[0].kind else {
+            panic!("unexpected {events:?}");
+        };
+        let all = PiAdapter::new(new_session()).static_capabilities();
+        all.iter()
+            .filter(|&one| !capabilities.supports(one))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        missing(json!({"model": {"reasoning": false, "input": ["text"]}})),
+        [Capability::Reasoning, Capability::NativeAttachments]
+    );
+    assert_eq!(
+        missing(json!({"sessionFile": null})),
+        [Capability::Resume, Capability::Fork]
+    );
+}
+
+#[test]
+fn a_version_outside_the_tested_range_gets_one_notice() {
+    let tested = PiAdapter::new(new_session()).tested_versions();
+    assert_eq!(tested.check_str("1.10.0"), VersionCheck::Tested);
+    assert_eq!(tested.check_str("2.0.0"), VersionCheck::OutsideRange);
+
+    let events = start("2.0.0", &json!({}));
+    assert_eq!(events.len(), 2);
+    let EventKind::Notice { level, text } = &events[1].kind else {
+        panic!("unexpected {events:?}");
+    };
+    assert_eq!(*level, NoticeLevel::Warning);
+    assert!(text.contains("2.0.0"), "{text}");
+}
+
+// --- Turns --------------------------------------------------------------------------------
+
+#[test]
+fn a_prompt_becomes_a_turn_with_its_messages_anchored_at_their_entries() {
+    let mut adapter = started();
+    assert_eq!(
+        send(&mut adapter, "cmd-1", prompt("go")),
+        [prompt_record("cmd-1", "go", "followUp")]
+    );
+    let lines = [
+        disposition("cmd-1", "started"),
+        agent_start(),
+        json!({"type": "turn_start"}),
+        message("message_end", &json!({"role": "system", "content": ""})),
+        entry("e0", "system", 1),
+        user_end("go", 1),
+    ];
+    feed(&mut adapter, &lines);
+    // The echo waits for its entry.
+    assert_eq!(events(&mut adapter), [event(EventKind::TurnStarted)]);
+    feed(&mut adapter, &[entry("e1", "user", 1)]);
+    assert_eq!(events(&mut adapter), [at("e1", echo(Some("cmd-1"), "go"))]);
+
+    let content = json!([
+        {"type": "thinking", "thinking": "hm"},
+        {"type": "text", "text": "Hello"},
+        {"type": "text", "text": "Not streamed"},
+    ]);
+    let lines = [
+        assistant_start(2),
+        update(json!({"type": "thinking_start", "contentIndex": 0})),
+        update(json!({"type": "thinking_delta", "contentIndex": 0, "delta": "hm"})),
+        update(json!({"type": "text_delta", "contentIndex": 1, "delta": "Hel"})),
+        update(json!({"type": "text_delta", "contentIndex": 1, "delta": "lo"})),
+        update(json!({"type": "text_end", "contentIndex": 1, "content": "Hello"})),
+        assistant_end(2, "stop", content),
+        entry("e2", "assistant", 2),
+        json!({"type": "turn_end"}),
+        json!({"type": "agent_end"}),
+        settled(false),
+    ];
+    feed(&mut adapter, &lines);
+    let reasoning_id = ReasoningId::new("2:0");
+    let (message_id, whole_id) = (MessageId::new("2:1"), MessageId::new("2:2"));
+    let text = |message_id: &MessageId, delta: &str| {
+        event(EventKind::AssistantTextDelta {
+            message_id: message_id.clone(),
+            delta: delta.to_owned(),
+        })
+    };
+    let started = |message_id: &MessageId| {
+        event(EventKind::AssistantMessageStarted {
+            message_id: message_id.clone(),
+        })
+    };
+    assert_eq!(
+        events(&mut adapter),
+        [
+            event(EventKind::ReasoningStarted {
+                reasoning_id: reasoning_id.clone()
+            }),
+            event(EventKind::ReasoningDelta {
+                reasoning_id: reasoning_id.clone(),
+                delta: "hm".to_owned()
+            }),
+            started(&message_id),
+            text(&message_id, "Hel"),
+            text(&message_id, "lo"),
+            started(&whole_id),
+            text(&whole_id, "Not streamed"),
+            at("e2", EventKind::ReasoningFinished { reasoning_id }),
+            at("e2", EventKind::AssistantMessageFinished { message_id }),
+            at(
+                "e2",
+                EventKind::AssistantMessageFinished {
+                    message_id: whole_id
+                }
+            ),
+            usage(1),
+            finished(TurnOutcome::Completed),
+        ]
+    );
+}
+
+#[test]
+fn a_message_whose_entry_is_never_named_goes_on_without_an_anchor() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    let lines = [
+        disposition("cmd-1", "started"),
+        agent_start(),
+        user_end("go", 1),
+        // Another message's.
+        entry("e0", "user", 7),
+        assistant_start(2),
+    ];
+    feed(&mut adapter, &lines);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            event(EventKind::TurnStarted),
+            event(echo(Some("cmd-1"), "go"))
+        ]
+    );
+}
+
+#[test]
+fn tool_calls_are_anchored_at_their_message_and_stream_what_is_new() {
+    let mut adapter = in_turn();
+    let calls = json!([{"type": "toolCall", "id": "a", "name": "bash", "arguments": {}}]);
+    let text = |text: &str| json!({"content": [{"type": "text", "text": text}]});
+    let start = |id: &str, name: &str, args: Value| json!({"type": "tool_execution_start", "toolCallId": id, "toolName": name, "args": args});
+    let partial = |id: &str, result: Value| json!({"type": "tool_execution_update", "toolCallId": id, "partialResult": result});
+    let end = |id: &str, result: &Value, is_error: bool| json!({"type": "tool_execution_end", "toolCallId": id, "result": result, "isError": is_error});
+    let lines = [
+        assistant_start(2),
+        assistant_end(2, "toolUse", calls),
+        entry("e2", "assistant", 2),
+        start("a", "bash", json!({"command": "make\nmake test"})),
+        start("b", "agent", json!({"path": "x"})),
+        partial("a", json!({"content": []})),
+        partial("a", text("one\ntwo\n")),
+        partial("b", text("1 of 2")),
+        partial("b", text("2 of 2")),
+        end("b", &text("done"), false),
+        partial("a", text("two\nthree\n")),
+        end("a", &text("three\n\nexit 1"), true),
+    ];
+    feed(&mut adapter, &lines);
+    let started = |id: &str, tool_name: &str, tool_kind, input, title: &str| {
+        at(
+            "e2",
+            EventKind::ToolCallStarted {
+                call_id: ToolCallId::new(id),
+                tool_name: tool_name.to_owned(),
+                tool_kind,
+                input,
+                title: title.to_owned(),
+            },
+        )
+    };
+    let output = |id: &str, delta: &str| {
+        event(EventKind::ToolOutputDelta {
+            call_id: ToolCallId::new(id),
+            delta: delta.to_owned(),
+        })
+    };
+    let ended = |id: &str, status, result| {
+        event(EventKind::ToolCallFinished {
+            call_id: ToolCallId::new(id),
+            status,
+            result: Some(result),
+        })
+    };
+    let command = json!({"command": "make\nmake test"});
+    assert_eq!(
+        events(&mut adapter),
+        [
+            started("a", "bash", ToolKind::Command, command, "make"),
+            started("b", "agent", ToolKind::Other, json!({"path": "x"}), "agent"),
+            output("a", "one\ntwo\n"),
+            output("b", "1 of 2"),
+            output("b", "\ndone"),
+            ended("b", ToolCallStatus::Completed, text("done")),
+            output("a", "three\n"),
+            output("a", "\nexit 1"),
+            ended("a", ToolCallStatus::Failed, text("three\n\nexit 1")),
+        ]
+    );
+}
+
+#[test]
+fn a_turn_adds_up_what_its_responses_tools_and_compactions_used() {
+    let mut adapter = in_turn();
+    let used = json!({"input": 10, "output": 5, "cacheRead": 100, "cacheWrite": 2, "cost": {"total": 0.25}});
+    let lines = [
+        assistant_end(2, "toolUse", json!([])),
+        message(
+            "message_end",
+            &json!({"role": "toolResult", "usage": used, "content": []}),
+        ),
+        json!({"type": "compaction_end", "reason": "threshold", "result": {"usage": used}}),
+        assistant_end(3, "stop", json!([])),
+        settled(false),
+    ];
+    feed(&mut adapter, &lines);
+    assert_eq!(
+        events(&mut adapter),
+        [usage(4), finished(TurnOutcome::Completed)]
+    );
+}
+
+#[test]
+fn a_turn_ends_the_way_its_last_response_did() {
+    for (stop_reason, expected) in [
+        ("stop", finished(TurnOutcome::Completed)),
+        ("length", finished(TurnOutcome::Completed)),
+        ("aborted", finished(TurnOutcome::Interrupted)),
+        ("error", failed("overloaded")),
+    ] {
+        let mut adapter = in_turn();
+        let mut last = assistant_end(3, stop_reason, json!([]));
+        last["message"]["errorMessage"] = json!("overloaded");
+        // A retried error doesn't count.
+        let retried = assistant_end(2, "error", json!([]));
+        feed(&mut adapter, &[retried, last, settled(false)]);
+        assert_eq!(events(&mut adapter), [usage(2), expected], "{stop_reason}");
+    }
+}
+
+#[test]
+fn a_message_that_no_run_takes_gets_a_turn_of_its_own() {
+    // An extension handled it.
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("/hello"));
+    feed(&mut adapter, &[disposition("cmd-1", "handled")]);
+    let turn = |outcome| {
+        let echo = event(echo(Some("cmd-1"), "/hello"));
+        [event(EventKind::TurnStarted), echo, outcome]
+    };
+    assert_eq!(events(&mut adapter), turn(finished(TurnOutcome::Completed)));
+
+    // pi refused it.
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("/hello"));
+    feed(&mut adapter, &[refusal("cmd-1", "no API key")]);
+    assert_eq!(events(&mut adapter), turn(failed("no API key")));
+
+    // The run failed before it got to the message.
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("/hello"));
+    feed(
+        &mut adapter,
+        &[disposition("cmd-1", "started"), settled(false)],
+    );
+    let outcome = failed("pi stopped before the model answered");
+    assert_eq!(events(&mut adapter), turn(outcome));
+}
+
+#[test]
+fn attachments_are_sent_as_images_and_file_mentions() {
+    let mut adapter = started();
+    let image = json!({"type": "image", "data": "AA==", "mimeType": "image/png"});
+    let content = vec![
+        ContentBlock::text("look"),
+        ContentBlock::attachment(Attachment::path("/work/a b.txt")),
+        ContentBlock::attachment(Attachment::native(image.clone())),
+    ];
+    let mut expected = prompt_record("cmd-1", "look\n@\"/work/a b.txt\"", "followUp");
+    expected["images"] = json!([image]);
+    let sent = send(
+        &mut adapter,
+        "cmd-1",
+        CommandBody::Prompt {
+            content: content.clone(),
+        },
+    );
+    assert_eq!(sent, [expected]);
+
+    let pdf = Attachment::native(json!({"type": "document"}));
+    let content = vec![ContentBlock::attachment(pdf)];
+    adapter.handle_command(Command::prompt(CommandId::new("cmd-2"), content));
+    let (events, records) = drain(&mut adapter);
+    assert!(matches!(
+        events[..],
+        [Event {
+            kind: EventKind::Notice { .. },
+            ..
+        }]
+    ));
+    assert_eq!(records[0].1, prompt_record("cmd-2", "", "followUp"));
+}
+
+// --- Steering and interrupts --------------------------------------------------------------
+
+fn queues(steering: &[&str], follow_up: &[&str]) -> Value {
+    json!({"type": "queue_update", "steering": steering, "followUp": follow_up})
+}
+
+#[test]
+fn messages_sent_into_a_turn_are_echoed_when_pi_takes_them() {
+    let mut adapter = in_turn();
+    assert_eq!(
+        send(&mut adapter, "later", prompt("then this")),
+        [prompt_record("later", "then this", "followUp")]
+    );
+    assert_eq!(
+        send(&mut adapter, "steer", steer("/skill:x")),
+        [prompt_record("steer", "/skill:x", "steer")]
+    );
+    let lines = [
+        // An extension's own message, before both of these.
+        queues(&["from an extension"], &[]),
+        queues(&["from an extension"], &["then this"]),
+        disposition("later", "queued"),
+        queues(&["from an extension", "expanded"], &["then this"]),
+        disposition("steer", "queued"),
+    ];
+    feed(&mut adapter, &lines);
+    assert!(events(&mut adapter).is_empty());
+
+    let taken = [
+        (
+            "from an extension",
+            None,
+            queues(&["expanded"], &["then this"]),
+        ),
+        ("expanded", Some("steer"), queues(&[], &["then this"])),
+        ("then this", Some("later"), queues(&[], &[])),
+    ];
+    for (timestamp, (text, command_id, queues)) in (10..).zip(taken) {
+        let named = entry("e", "user", timestamp);
+        feed(&mut adapter, &[queues, user_end(text, timestamp), named]);
+        assert_eq!(events(&mut adapter), [at("e", echo(command_id, text))]);
+    }
+}
+
+#[test]
+fn an_interrupt_ends_the_turn_and_a_message_pi_had_not_taken_starts_the_next() {
+    let mut adapter = in_turn();
+    send(&mut adapter, "cmd-2", steer("wait"));
+    feed(
+        &mut adapter,
+        &[queues(&["wait"], &[]), disposition("cmd-2", "queued")],
+    );
+    assert_eq!(
+        send(&mut adapter, "stop", CommandBody::Interrupt),
+        [json!({"id": "stop", "type": "abort"})]
+    );
+    let lines = [
+        assistant_end(2, "aborted", json!([])),
+        settled(true),
+        response("stop", Value::Null),
+    ];
+    feed(&mut adapter, &lines);
+    let (ended, records) = drain(&mut adapter);
+    assert_eq!(ended, [usage(1), finished(TurnOutcome::Interrupted)]);
+    // pi keeps the message until its next prompt, so the adapter takes it back.
+    assert_eq!(
+        records,
+        [(None, json!({"id": "stead-2", "type": "clear_queue"}))]
+    );
+    // What comes meanwhile goes after it.
+    assert!(send(&mut adapter, "cmd-3", prompt("next")).is_empty());
+    let cleared = json!({"steering": ["wait"], "followUp": []});
+    feed(
+        &mut adapter,
+        &[queues(&[], &[]), response("stead-2", cleared)],
+    );
+    let (none, records) = drain(&mut adapter);
+    assert!(none.is_empty());
+    let expected = [
+        // A holder writes each command only once.
+        (None, prompt_record("cmd-2", "wait", "steer")),
+        (
+            Some("cmd-3".to_owned()),
+            prompt_record("cmd-3", "next", "followUp"),
+        ),
+    ];
+    assert_eq!(records, expected);
+    let lines = [
+        disposition("cmd-2", "started"),
+        agent_start(),
+        user_end("wait", 5),
+        entry("e5", "user", 5),
+    ];
+    feed(&mut adapter, &lines);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            event(EventKind::TurnStarted),
+            at("e5", echo(Some("cmd-2"), "wait"))
+        ]
+    );
+}
+
+#[test]
+fn an_interrupt_waits_until_pi_has_started_on_the_prompt() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    assert!(send(&mut adapter, "stop", CommandBody::Interrupt).is_empty());
+    feed(&mut adapter, &[disposition("cmd-1", "started")]);
+    let (_, records) = drain(&mut adapter);
+    assert_eq!(
+        records,
+        [(
+            Some("stop".to_owned()),
+            json!({"id": "stop", "type": "abort"})
+        )]
+    );
+}
+
+// --- Sessions -----------------------------------------------------------------------------
+
+#[test]
+fn a_compaction_waits_for_the_turn_and_holds_back_what_comes_after_it() {
+    let mut adapter = in_turn();
+    let compact = CommandBody::Compact {
+        instructions: Some("the API".to_owned()),
+    };
+    assert!(send(&mut adapter, "compact", compact).is_empty());
+    assert!(send(&mut adapter, "cmd-2", prompt("next")).is_empty());
+    // A steer is for the Turn that is running.
+    assert_eq!(send(&mut adapter, "steer", steer("hey")).len(), 1);
+    let lines = [
+        queues(&["hey"], &[]),
+        disposition("steer", "queued"),
+        queues(&[], &[]),
+        user_end("hey", 2),
+        assistant_end(3, "stop", json!([])),
+        settled(false),
+    ];
+    feed(&mut adapter, &lines);
+    let (_, records) = drain(&mut adapter);
+    let compact = json!({"id": "compact", "type": "compact", "customInstructions": "the API"});
+    assert_eq!(records, [(Some("compact".to_owned()), compact)]);
+
+    feed(&mut adapter, &[refusal("compact", "too small")]);
+    let (events, records) = drain(&mut adapter);
+    let text = "pi couldn't compact the context: too small";
+    assert_eq!(events, [notice(NoticeLevel::Error, text)]);
+    let next = prompt_record("cmd-2", "next", "followUp");
+    assert_eq!(records, [(Some("cmd-2".to_owned()), next)]);
+}
+
+#[test]
+fn a_fresh_session_switches_to_pis_new_one() {
+    let mut adapter = started();
+    assert_eq!(
+        send(&mut adapter, "fresh", CommandBody::FreshSession),
+        [json!({"id": "fresh", "type": "new_session"})]
+    );
+    // pi would still give it to the old session.
+    assert!(send(&mut adapter, "cmd-1", prompt("hi")).is_empty());
+    let lines = [
+        session_report("new-id", "1.10.0", "new"),
+        response("fresh", json!({"cancelled": false})),
+    ];
+    feed(&mut adapter, &lines);
+    let (events, records) = drain(&mut adapter);
+    let switched = |from: &str, to: &str, cause| {
+        event(EventKind::SessionSwitched {
+            from: NativeSessionId::new(from),
+            to: NativeSessionId::new(to),
+            cause,
+        })
+    };
+    assert_eq!(
+        events,
+        [switched(SESSION, "new-id", SwitchCause::FreshSession)]
+    );
+    assert_eq!(records.len(), 1);
+
+    // An extension's command can switch too.
+    feed(&mut adapter, &[session_report("third", "1.10.0", "resume")]);
+    let (events, _) = drain(&mut adapter);
+    assert_eq!(events, [switched("new-id", "third", SwitchCause::Takeover)]);
+}
+
+#[test]
+fn a_fresh_session_that_an_extension_cancels_gets_a_notice() {
+    let mut adapter = started();
+    send(&mut adapter, "fresh", CommandBody::FreshSession);
+    feed(
+        &mut adapter,
+        &[response("fresh", json!({"cancelled": true}))],
+    );
+    let text = "pi couldn't start a new session: an extension cancelled it";
+    assert_eq!(events(&mut adapter), [notice(NoticeLevel::Error, text)]);
+}
+
+#[test]
+fn a_rename_reaches_pi_and_its_new_title_comes_back() {
+    let mut adapter = started();
+    let title = "A title".to_owned();
+    assert_eq!(
+        send(
+            &mut adapter,
+            "rename",
+            CommandBody::Rename {
+                title: title.clone()
+            }
+        ),
+        [json!({"id": "rename", "type": "set_session_name", "name": "A title"})]
+    );
+    let lines = [
+        json!({"type": "session_info_changed", "name": "A title"}),
+        response("rename", Value::Null),
+        json!({"type": "session_info_changed"}),
+    ];
+    feed(&mut adapter, &lines);
+    assert_eq!(
+        events(&mut adapter),
+        [event(EventKind::TitleChanged { title })]
+    );
+}
+
+fn rewind_error(error: &str) -> Value {
+    json!({
+        "type": "extension_error",
+        "extensionPath": "command:stead-rewind",
+        "event": "command",
+        "error": error,
+    })
+}
+
+#[test]
+fn a_rewind_runs_the_extensions_command() {
+    let mut adapter = started();
+    let rewind = CommandBody::RewindTo {
+        anchor: Anchor::pi_entry_id("e5"),
+    };
+    assert_eq!(
+        send(&mut adapter, "rewind", rewind.clone()),
+        [json!({"id": "rewind", "type": "prompt", "message": "/stead-rewind e5"})]
+    );
+    assert!(send(&mut adapter, "cmd-1", prompt("hi")).is_empty());
+    feed(&mut adapter, &[disposition("rewind", "handled")]);
+    let (none, records) = drain(&mut adapter);
+    assert!(none.is_empty(), "a Rewind is no Turn: {none:?}");
+    assert_eq!(records.len(), 1);
+
+    let mut adapter = started();
+    send(&mut adapter, "rewind", rewind);
+    let lines = [rewind_error("no entry"), disposition("rewind", "handled")];
+    feed(&mut adapter, &lines);
+    let text = "pi couldn't rewind the session: no entry";
+    assert_eq!(events(&mut adapter), [notice(NoticeLevel::Error, text)]);
+}
+
+fn forked(at: Option<&str>) -> PiAdapter {
+    PiAdapter::new(HeadlessSession::Fork {
+        parent_session_id: NativeSessionId::new("parent"),
+        at: at.map(Anchor::pi_entry_id),
+        session_id: Some(NativeSessionId::new(SESSION)),
+    })
+}
+
+#[test]
+fn a_fork_at_an_item_is_cut_there_before_anything_else() {
+    let mut adapter = forked(Some("e5"));
+    let _ = adapter.drain_outputs();
+    assert!(send(&mut adapter, "cmd-1", prompt("hi")).is_empty());
+    let start = [
+        session_report(SESSION, "1.10.0", "startup"),
+        state(&json!({})),
+    ];
+    feed(&mut adapter, &start);
+    let (events, records) = drain(&mut adapter);
+    let switched = event(EventKind::SessionSwitched {
+        from: NativeSessionId::new("parent"),
+        to: NativeSessionId::new(SESSION),
+        cause: SwitchCause::Fork,
+    });
+    assert_eq!(events.last(), Some(&switched));
+    let cut = json!({"id": "stead-2", "type": "prompt", "message": "/stead-rewind e5"});
+    assert_eq!(records, [(None, cut)]);
+    feed(&mut adapter, &[disposition("stead-2", "handled")]);
+    let (none, records) = drain(&mut adapter);
+    assert!(none.is_empty());
+    let first = prompt_record("cmd-1", "hi", "followUp");
+    assert_eq!(records, [(Some("cmd-1".to_owned()), first)]);
+}
+
+#[test]
+fn a_whole_fork_takes_its_first_prompt_at_once() {
+    let mut adapter = forked(None);
+    let _ = adapter.drain_outputs();
+    assert_eq!(send(&mut adapter, "cmd-1", prompt("hi")).len(), 1);
+}
+
+#[test]
+fn a_fork_that_cannot_be_cut_ends_without_taking_a_prompt() {
+    let mut adapter = forked(Some("e5"));
+    adapter.handle_command(Command::new(CommandId::new("cmd-1"), prompt("hi")));
+    feed(&mut adapter, &[state(&json!({}))]);
+    let _ = adapter.drain_outputs();
+    let lines = [rewind_error("no entry"), disposition("stead-2", "handled")];
+    feed(&mut adapter, &lines);
+    let outputs = adapter.drain_outputs();
+    assert!(
+        matches!(
+            &outputs[..],
+            [AdapterOutput::Event { event }, AdapterOutput::RequestExit(exit)]
+                if matches!(event.kind, EventKind::Notice { level: NoticeLevel::Error, .. })
+                    && exit.reason.contains("no entry")
+        ),
+        "{outputs:?}"
+    );
+}
+
+// --- Dialogs ------------------------------------------------------------------------------
+
+fn dialog(id: &str, method: &str, fields: &Value) -> Value {
+    let mut dialog = json!({"type": "extension_ui_request", "id": id, "method": method});
+    for (key, value) in fields.as_object().unwrap() {
+        dialog[key] = value.clone();
+    }
+    dialog
+}
+
+fn restart(adapter: &PiAdapter) -> PiAdapter {
+    let bytes = adapter.save_state().unwrap().to_bytes().unwrap();
+    PiAdapter::restore_state(&StateBlob::from_bytes(&bytes).unwrap()).unwrap()
+}
+
+fn withdrawn(id: &str) -> Event {
+    event(EventKind::RequestWithdrawn {
+        request_id: RequestId::new(id),
+    })
+}
+
+fn answer(id: &str, selected: Option<&str>, text: Option<&str>) -> CommandBody {
+    CommandBody::AnswerQuestion {
+        request_id: RequestId::new(id),
+        answers: vec![QuestionAnswer {
+            question_id: QuestionId::new("answer"),
+            selected: selected.map(OptionId::new).into_iter().collect(),
+            text: text.map(str::to_owned),
+        }],
+    }
+}
+
+/// Every dialog pi has, with an answer, what the user is asked and what pi is told.
+#[test]
+fn a_dialog_can_be_asked_again_and_answered_after_a_restart() {
+    let cases = [
+        (
+            dialog(
+                "d1",
+                "select",
+                &json!({"title": "Color?", "options": ["red", "blue"]}),
+            ),
+            answer("d1", Some("1"), None),
+            json!({"text": "Color?", "options": ["red", "blue"], "free_text": false}),
+            json!({"value": "blue"}),
+        ),
+        (
+            dialog(
+                "d1",
+                "confirm",
+                &json!({"title": "Sure?", "message": "It is gone then."}),
+            ),
+            answer("d1", Some("no"), None),
+            json!({"text": "Sure?\n\nIt is gone then.", "options": ["Yes", "No"], "free_text": false}),
+            json!({"confirmed": false}),
+        ),
+        (
+            dialog("d1", "input", &json!({"title": "Name?"})),
+            answer("d1", None, Some("Bob")),
+            json!({"text": "Name?", "options": [], "free_text": true}),
+            json!({"value": "Bob"}),
+        ),
+        (
+            dialog("d1", "editor", &json!({"title": "Edit", "prefill": "a\nb"})),
+            answer("d1", None, Some("a\nc")),
+            json!({"text": "Edit\n\na\nb", "options": [], "free_text": true}),
+            json!({"value": "a\nc"}),
+        ),
+        (
+            dialog("d1", "input", &json!({"title": "Name?"})),
+            CommandBody::DismissQuestion {
+                request_id: RequestId::new("d1"),
+            },
+            json!({"text": "Name?", "options": [], "free_text": true}),
+            json!({"cancelled": true}),
+        ),
+    ];
+    for (dialog, answer, shown, told) in cases {
+        let mut adapter = in_turn();
+        feed(&mut adapter, &[dialog]);
+        let asked = events(&mut adapter);
+        let [
+            Event {
+                kind:
+                    EventKind::QuestionAsked {
+                        request_id,
+                        questions,
+                        ..
+                    },
+                ..
+            },
+        ] = &asked[..]
+        else {
+            panic!("unexpected {asked:?}");
+        };
+        assert_eq!(request_id.as_str(), "d1");
+        let options: Vec<&str> = questions[0]
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        let question = &questions[0];
+        assert_eq!(
+            json!({"text": question.text, "options": options, "free_text": question.free_text}),
+            shown
+        );
+
+        let mut adapter = restart(&adapter);
+        assert_eq!(adapter.open_requests(), asked);
+        let mut expected = json!({"type": "extension_ui_response", "id": "d1"});
+        for (key, value) in told.as_object().unwrap() {
+            expected[key] = value.clone();
+        }
+        assert_eq!(send(&mut adapter, "cmd-2", answer), [expected]);
+        assert!(adapter.open_requests().is_empty());
+    }
+}
+
+#[test]
+fn an_answer_that_fits_no_open_dialog_is_not_sent() {
+    let mut adapter = in_turn();
+    let select = json!({"title": "Color?", "options": ["red"]});
+    feed(&mut adapter, &[dialog("d1", "select", &select)]);
+    let _ = adapter.drain_outputs();
+    for body in [
+        answer("d1", Some("7"), None),
+        answer("gone", Some("0"), None),
+    ] {
+        adapter.handle_command(Command::new(CommandId::new("cmd-2"), body));
+        let events = events(&mut adapter);
+        assert!(matches!(
+            events[..],
+            [Event {
+                kind: EventKind::Notice { .. },
+                ..
+            }]
+        ));
+    }
+    assert_eq!(adapter.open_requests().len(), 1);
+}
+
+#[test]
+fn an_interrupt_cancels_the_dialogs_that_would_keep_pi_from_stopping() {
+    let mut adapter = in_turn();
+    let name = json!({"title": "Name?"});
+    feed(&mut adapter, &[dialog("d1", "input", &name)]);
+    let _ = adapter.drain_outputs();
+    let interrupt = Command::interrupt(CommandId::new("stop"));
+    adapter.handle_command(interrupt);
+    let (events, records) = drain(&mut adapter);
+    let cancelled =
+        |id: &str| json!({"type": "extension_ui_response", "id": id, "cancelled": true});
+    assert_eq!(events, [withdrawn("d1")]);
+    let stop = || Some("stop".to_owned());
+    assert_eq!(
+        records,
+        [
+            (stop(), cancelled("d1")),
+            (stop(), json!({"id": "stop", "type": "abort"})),
+        ]
+    );
+    // The tool goes on to its next question.
+    feed(&mut adapter, &[dialog("d2", "input", &name)]);
+    let (events, records) = drain(&mut adapter);
+    assert!(events.is_empty());
+    assert_eq!(records, [(None, cancelled("d2"))]);
+}
+
+#[test]
+fn a_dialog_is_withdrawn_once_pi_stops_waiting() {
+    let mut adapter = in_turn();
+    let timed = json!({"title": "Sure?", "timeout": 5000});
+    feed(&mut adapter, &[dialog("d1", "confirm", &timed)]);
+    let _ = adapter.drain_outputs();
+    let now = ClockTick::from_unix_millis(1_000_000);
+    assert!(adapter.next_tick().is_some_and(|tick| tick <= now));
+    adapter.tick(now);
+    let mut adapter = restart(&adapter);
+    let deadline = ClockTick::from_unix_millis(1_005_000);
+    assert_eq!(adapter.next_tick(), Some(deadline));
+    adapter.tick(ClockTick::from_unix_millis(1_004_999));
+    assert!(events(&mut adapter).is_empty());
+    adapter.tick(deadline);
+    assert_eq!(events(&mut adapter), [withdrawn("d1")]);
+    assert_eq!(adapter.next_tick(), None);
+}
+
+// --- Everything else ----------------------------------------------------------------------
+
+#[test]
+fn what_extensions_say_and_get_wrong_become_notices() {
+    let mut adapter = started();
+    let error = json!({
+        "type": "extension_error", "extensionPath": "/x.ts", "event": "tool_call", "error": "oops",
+    });
+    let lines = [
+        dialog("1", "notify", &json!({"message": "hi"})),
+        dialog(
+            "2",
+            "notify",
+            &json!({"message": "careful", "notifyType": "warning"}),
+        ),
+        error,
+        json!({"type": "compaction_end", "reason": "threshold", "errorMessage": "too long"}),
+        dialog("3", "setTitle", &json!({"title": "pi"})),
+        dialog("4", "setStatus", &json!({"statusKey": "other"})),
+        dialog("5", "setWidget", &json!({"widgetKey": "w"})),
+        dialog("6", "set_editor_text", &json!({"text": "t"})),
+    ];
+    feed(&mut adapter, &lines);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            notice(NoticeLevel::Info, "hi"),
+            notice(NoticeLevel::Warning, "careful"),
+            notice(NoticeLevel::Warning, "A pi extension failed (/x.ts): oops"),
+            notice(NoticeLevel::Warning, "too long"),
+        ]
+    );
+}
+
+#[test]
+fn unknown_and_changed_records_are_unrecognized() {
+    let mut adapter = started();
+    let cases = [
+        (json!({"type": "new_thing", "x": 1}), "new_thing"),
+        (
+            json!({"type": "message_end", "message": {"role": "oracle"}}),
+            "message_end/oracle",
+        ),
+        (
+            json!({"type": "tool_execution_start"}),
+            "tool_execution_start",
+        ),
+        (
+            dialog("1", "hologram", &json!({})),
+            "extension_ui_request/hologram",
+        ),
+        (
+            update(json!({"type": "smell_delta"})),
+            "message_update/smell_delta",
+        ),
+        (response("nobody", json!({})), "response/x"),
+        (report(&json!({"type": "future"})), "stead_report"),
+    ];
+    for (raw, wire_type) in cases {
+        feed(&mut adapter, std::slice::from_ref(&raw));
+        let wire_type = Some(wire_type.to_owned());
+        assert_eq!(
+            events(&mut adapter),
+            [event(EventKind::Unrecognized { wire_type, raw })]
+        );
+    }
+    adapter.feed_output(OutputStream::Stdout, b"Warning: not JSON\n\n");
+    let raw = json!("Warning: not JSON");
+    assert_eq!(
+        events(&mut adapter),
+        [event(EventKind::Unrecognized {
+            wire_type: None,
+            raw
+        })]
+    );
+    adapter.feed_output(OutputStream::Stderr, b"diagnostics\n");
+    assert!(events(&mut adapter).is_empty());
+}
+
+#[test]
+fn a_command_pi_has_no_answer_to_gets_a_notice() {
+    let mut adapter = started();
+    let body = CommandBody::SetPlanMode { enabled: true };
+    adapter.handle_command(Command::new(CommandId::new("cmd-1"), body));
+    assert_eq!(
+        events(&mut adapter),
+        [notice(NoticeLevel::Warning, "Stead can't do that with pi.")]
+    );
+}
+
+#[test]
+fn the_end_of_the_output_settles_everything_open() {
+    let mut adapter = in_turn();
+    let start = json!({
+        "type": "tool_execution_start", "toolCallId": "a", "toolName": "ask", "args": {},
+    });
+    let delta = update(json!({"type": "text_delta", "contentIndex": 0, "delta": "Hi"}));
+    let lines = [
+        start,
+        dialog("d1", "input", &json!({"title": "Name?"})),
+        assistant_start(2),
+        delta,
+    ];
+    feed(&mut adapter, &lines);
+    let _ = adapter.drain_outputs();
+    adapter.finish_output(OutputStream::Stdout);
+    assert_eq!(
+        events(&mut adapter),
+        [
+            event(EventKind::AssistantMessageFinished {
+                message_id: MessageId::new("2:0")
+            }),
+            withdrawn("d1"),
+            event(EventKind::ToolCallFinished {
+                call_id: ToolCallId::new("a"),
+                status: ToolCallStatus::Failed,
+                result: None,
+            }),
+            failed("pi's output ended before the Turn finished"),
+        ]
+    );
+}

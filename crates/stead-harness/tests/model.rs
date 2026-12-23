@@ -17,8 +17,8 @@ use stead_harness::event::{
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, ProbeKind, ProbeLaunchRequest, ProbeReport, TakeoverLaunchRequest,
-    UsageWindow,
+    OneShotLaunchRequest, ProbeKind, ProbeLaunchRequest, ProbeReport, StateFile,
+    TakeoverLaunchRequest, UsageWindow,
 };
 use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionEvent};
 use stead_harness::request::{
@@ -416,6 +416,10 @@ fn launch_spec_and_headless_requests_are_plain_data_and_roundtrip() {
         home_files: vec![
             HomeFile::utf8(".config/settings.json", r#"{"ok":true}"#).with_mode(0o600),
         ],
+        state_files: vec![StateFile {
+            relative_path: PathBuf::from("pi/stead.ts"),
+            contents: "export default 1;".to_owned(),
+        }],
     };
     assert_json_roundtrip(
         &spec,
@@ -428,6 +432,10 @@ fn launch_spec_and_headless_requests_are_plain_data_and_roundtrip() {
                 "relative_path": ".config/settings.json",
                 "contents": r#"{"ok":true}"#.as_bytes(),
                 "mode": 0o600
+            }],
+            "state_files": [{
+                "relative_path": "pi/stead.ts",
+                "contents": "export default 1;"
             }]
         }),
     );
@@ -449,12 +457,14 @@ fn launch_spec_and_headless_requests_are_plain_data_and_roundtrip() {
     );
 
     let resume_req =
-        HeadlessLaunchRequest::resume("/workspace/repo", NativeSessionId::new("sess-old"));
+        HeadlessLaunchRequest::resume("/workspace/repo", NativeSessionId::new("sess-old"))
+            .with_state_dir("/state");
     assert_json_roundtrip(
         &resume_req,
         json!({
             "cwd": "/workspace/repo",
-            "session": { "type": "resume", "session_id": "sess-old" }
+            "session": { "type": "resume", "session_id": "sess-old" },
+            "state_dir": "/state"
         }),
     );
 }
@@ -975,11 +985,13 @@ fn takeover_one_shot_and_probe_requests_carry_the_profile() {
         &TakeoverLaunchRequest {
             cwd: PathBuf::from("/repo"),
             session_id: Some(NativeSessionId::new("sess-1")),
+            state_dir: Some(PathBuf::from("/state")),
             profile: profile.clone(),
         },
         json!({
             "cwd": "/repo",
             "session_id": "sess-1",
+            "state_dir": "/state",
             "binary": "/opt/claude",
             "extra_args": ["--verbose"],
             "env": { "A": "1" },
@@ -991,6 +1003,7 @@ fn takeover_one_shot_and_probe_requests_carry_the_profile() {
         &TakeoverLaunchRequest {
             cwd: PathBuf::from("/repo"),
             session_id: None,
+            state_dir: None,
             profile: LaunchProfile::default(),
         },
         json!({ "cwd": "/repo" }),
@@ -1000,6 +1013,7 @@ fn takeover_one_shot_and_probe_requests_carry_the_profile() {
             cwd: PathBuf::from("/tmp"),
             model: "haiku".to_owned(),
             prompt: "Write a title".to_owned(),
+            state_dir: None,
             profile: LaunchProfile::default(),
         },
         json!({ "cwd": "/tmp", "model": "haiku", "prompt": "Write a title" }),
