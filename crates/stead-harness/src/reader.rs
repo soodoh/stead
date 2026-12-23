@@ -63,7 +63,8 @@ pub trait SessionReader {
 
 /// A [`SessionReader`] that can cheaply tell whether a session has grown.
 pub trait GrowthCheck: SessionReader {
-    /// Returns whether `session` holds anything after the record that `after` names.
+    /// Returns whether `session` holds anything after the record that `after` names. A reader
+    /// may leave out records that add nothing to the conversation, such as a new title.
     ///
     /// Steady asks before every Turn, so this must cost much less than a
     /// [`read`](SessionReader::read).

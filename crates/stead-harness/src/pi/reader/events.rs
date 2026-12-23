@@ -57,20 +57,29 @@ impl Entry {
         Some(name.trim()).filter(|name| !name.is_empty())
     }
 
-    /// Whether the entry adds to the conversation. A result of a call, an answer that was cut
-    /// before it said anything, a name, a Rewind's marker or a model change doesn't.
+    /// Whether the entry adds to the conversation. A name, a Rewind's marker or a model change
+    /// doesn't.
     pub(super) fn adds_to_conversation(&self) -> bool {
-        adds_to_conversation(&Mapper::default().map(self))
+        adds_to_conversation(&Mapper::default().map_entry(self))
+    }
+
+    pub(super) fn is_tool_result(&self) -> bool {
+        self.role() == Some("toolResult")
+    }
+
+    /// Whether this is the marker the Stead pi extension leaves after what a Rewind kept.
+    pub(super) fn is_rewind(&self) -> bool {
+        self.kind == "custom"
+            && self.raw["customType"] == "stead"
+            && self.raw["data"]["rewoundTo"].is_string()
     }
 
     /// Whether the conversation left the branch it was on to get to this entry, which
     /// `previous` comes before in the file. A Rewind's marker says so even when it kept
     /// everything.
-    pub(super) fn leaves_branch(&self, previous: Option<&Entry>) -> bool {
-        let is_rewind = self.kind == "custom"
-            && self.raw["customType"] == "stead"
-            && self.raw["data"]["rewoundTo"].is_string();
-        is_rewind || previous.is_some_and(|previous| self.parent_id.as_ref() != Some(&previous.id))
+    fn leaves_branch(&self, previous: Option<&Entry>) -> bool {
+        self.is_rewind()
+            || previous.is_some_and(|previous| self.parent_id.as_ref() != Some(&previous.id))
     }
 
     /// Whether pi still has to answer after this entry, or `None` when it isn't a message of
@@ -84,12 +93,22 @@ impl Entry {
     }
 }
 
-/// Whether the events of an entry add to the conversation, rather than only finish what an
-/// earlier entry began. The former have an anchor, or are of a kind the reader doesn't know.
+/// Whether the events of an entry add to the conversation, which those with an anchor do.
 pub(super) fn adds_to_conversation(events: &[SessionEvent]) -> bool {
-    events.iter().any(|event| {
-        event.event.anchor.is_some() || matches!(event.event.kind, EventKind::Unrecognized { .. })
-    })
+    events.iter().any(|event| event.event.anchor.is_some())
+}
+
+/// What comes after the first Rewind's marker in `new`, which is the end of a path, if the
+/// Rewind was to the message right before `new`. It kept that message's results, so the Thread
+/// has all that comes before the marker.
+pub(super) fn since_rewind<'a>(entries: &[Entry], new: &'a [usize]) -> Option<&'a [usize]> {
+    let marker = new.iter().position(|&place| entries[place].is_rewind())?;
+    let (kept, since) = new.split_at(marker);
+    let only_results = kept.iter().all(|&place| {
+        let entry = &entries[place];
+        entry.is_tool_result() || !entry.adds_to_conversation()
+    });
+    only_results.then_some(since)
 }
 
 /// The path to the last entry, which pi takes for the leaf when it opens the file.
@@ -124,8 +143,8 @@ pub(super) fn branch(entries: &[Entry], leaf: &str) -> Vec<usize> {
 
 /// Maps the entries of one branch, in order.
 ///
-/// What an entry gives depends only on the entries up to it. So reading a session in parts
-/// gives the same events as reading it at once.
+/// What an entry gives depends only on the entries up to it. So reading a session in parts, each
+/// [`after`](Mapper::after) the last, gives the same events as reading it at once.
 #[derive(Default)]
 pub(super) struct Mapper {
     turn_open: bool,
@@ -150,13 +169,26 @@ impl Mapper {
         }
     }
 
-    /// Notes that the conversation left its branch before the next entry.
-    pub(super) fn leave_branch(&mut self) {
-        self.turn_left |= self.turn_open;
+    /// The mapper that has mapped the entry `last` and what it follows on its own branch, which
+    /// is where a Thread is whose last anchor that is.
+    pub(super) fn after(entries: &[Entry], last: &str) -> Self {
+        let mut mapper = Self::default();
+        for place in branch(entries, last) {
+            mapper.map(entries, place);
+        }
+        mapper
     }
 
-    /// Returns the events of the next entry.
-    pub(super) fn map(&mut self, entry: &Entry) -> Vec<SessionEvent> {
+    /// Returns the events of the next entry, which is at `place`.
+    pub(super) fn map(&mut self, entries: &[Entry], place: usize) -> Vec<SessionEvent> {
+        let entry = &entries[place];
+        if entry.leaves_branch(place.checked_sub(1).map(|before| &entries[before])) {
+            self.turn_left |= self.turn_open;
+        }
+        self.map_entry(entry)
+    }
+
+    fn map_entry(&mut self, entry: &Entry) -> Vec<SessionEvent> {
         self.anchor = Some(Anchor::pi_entry_id(&entry.id));
         self.timestamp = entry.timestamp;
         match entry.kind.as_str() {
@@ -205,7 +237,10 @@ impl Mapper {
                 // pi died before these finished, or a Rewind or `/tree` left the Turn. Any
                 // other message into an open Turn steers it.
                 if self.turn_left || !self.open_calls.is_empty() {
+                    // This entry is the prompt's, and a Rewind to that end must not keep it.
+                    let anchor = self.anchor.take();
                     self.finish_turn(TurnOutcome::Interrupted);
+                    self.anchor = anchor;
                 }
                 self.ensure_turn();
                 let kind = EventKind::UserMessage {
@@ -299,7 +334,7 @@ impl Mapper {
         let result = Value::Object(result);
         let output = tools::output_text(&result);
         if !output.is_empty() {
-            self.emit(EventKind::ToolOutputDelta {
+            self.emit_anchored(EventKind::ToolOutputDelta {
                 call_id: call_id.clone(),
                 delta: output,
             });
@@ -309,7 +344,7 @@ impl Mapper {
         } else {
             ToolCallStatus::Completed
         };
-        self.emit(EventKind::ToolCallFinished {
+        self.emit_anchored(EventKind::ToolCallFinished {
             call_id,
             status,
             result: Some(result),
@@ -326,7 +361,7 @@ impl Mapper {
     /// Ends the Turn, and fails the calls that will never get a result.
     fn finish_turn(&mut self, outcome: TurnOutcome) {
         for call_id in std::mem::take(&mut self.open_calls) {
-            self.emit(EventKind::ToolCallFinished {
+            self.emit_anchored(EventKind::ToolCallFinished {
                 call_id: ToolCallId::new(call_id),
                 status: ToolCallStatus::Failed,
                 result: None,
@@ -335,13 +370,13 @@ impl Mapper {
         self.turn_open = false;
         self.turn_left = false;
         if let Some(usage) = std::mem::take(&mut self.usage).event() {
-            self.emit(usage);
+            self.emit_anchored(usage);
         }
-        self.emit(EventKind::TurnFinished { outcome });
+        self.emit_anchored(EventKind::TurnFinished { outcome });
     }
 
     fn unrecognized(&mut self, wire_type: String, raw: Value) {
-        self.emit(EventKind::Unrecognized {
+        self.emit_anchored(EventKind::Unrecognized {
             wire_type: Some(wire_type),
             raw,
         });
@@ -354,7 +389,7 @@ impl Mapper {
         });
     }
 
-    /// Emits an event that the adapter anchors at its entry.
+    /// Emits an event that is anchored at the current entry.
     fn emit_anchored(&mut self, kind: EventKind) {
         let mut event = Event::new(kind);
         event.anchor.clone_from(&self.anchor);

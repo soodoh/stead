@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use stead_harness::reader::{GrowthCheck, SessionEvent, SessionReader};
-use stead_harness::{EventKind, TurnOutcome};
+use stead_harness::{EventKind, ToolCallStatus, TurnOutcome};
 
 use crate::home::{
     Home, anchor, answer, assistant, call, id, kinds, message, said, tool_result, turns, user,
@@ -46,8 +46,32 @@ fn last_anchor(events: &[SessionEvent]) -> String {
     anchors.next().unwrap().value.clone()
 }
 
+fn has_grown(home: &Home, after: &str) -> bool {
+    home.reader().has_grown(&id("s"), &anchor(after)).unwrap()
+}
+
+fn read(home: &Home, after: &str) -> Vec<SessionEvent> {
+    home.reader().read(&id("s"), Some(&anchor(after))).unwrap()
+}
+
+/// What a running pi that holds `entries` gives after the anchor.
+fn read_running(home: &Home, entries: &[Value], after: &str) -> Vec<SessionEvent> {
+    let at = entries.iter().position(|entry| entry["id"] == after);
+    let response = json!({
+        "type": "response",
+        "command": "get_entries",
+        "success": true,
+        "data": {
+            "entries": entries[at.unwrap() + 1..],
+            "leafId": entries.last().unwrap()["id"],
+        },
+    });
+    let running = ask(adapter("s"), Some(&anchor(after)), response);
+    home.reader().read_running(&id("s"), &running).unwrap()
+}
+
 #[test]
-fn what_only_finishes_the_last_message_is_no_growth() {
+fn a_session_read_to_its_end_has_not_grown() {
     let interrupted_tool = vec![
         user("u1", None, "List"),
         call("a1", "u1", "c1"),
@@ -55,46 +79,99 @@ fn what_only_finishes_the_last_message_is_no_growth() {
         cut("a2", "t1", "aborted"),
     ];
     let failed_without_output = vec![user("u1", None, "List"), cut("a1", "u1", "error")];
-    let mut rewound_to_a_call = tool_turn();
-    rewound_to_a_call.push(marker("m1", "t1"));
     let mut named = tool_turn();
     named.push(name("n1", "a2", "Files"));
+    let mut unknown = tool_turn();
+    unknown.push(json!({"type": "hologram", "id": "h1", "parentId": "a2"}));
 
     for (case, entries) in [
         ("an interrupt during a tool", interrupted_tool),
         ("an error without content", failed_without_output),
-        ("a Rewind to a calling message", rewound_to_a_call),
         ("a name at the end", named),
+        ("an entry of an unknown kind", unknown),
     ] {
         let home = Home::empty();
         home.write("s", &entries);
         let whole = home.reader().read(&id("s"), None).unwrap();
-        let after = anchor(&last_anchor(&whole));
-        let read = home.reader().read(&id("s"), Some(&after)).unwrap();
-        assert_eq!(read, [], "{case}");
-        assert!(
-            !home.reader().has_grown(&id("s"), &after).unwrap(),
-            "{case}"
-        );
+        let after = last_anchor(&whole);
+        assert_eq!(read(&home, &after), [], "{case}");
+        assert!(!has_grown(&home, &after), "{case}");
+    }
+}
+
+/// Catch-up can read a session while another pi is still at work in it. Whatever ends that work
+/// is read later, also when a prompt follows.
+#[test]
+fn the_end_of_a_turn_that_was_read_while_it_ran_is_read_later() {
+    let during_a_tool = vec![user("u1", None, "List"), call("a1", "u1", "c1")];
+    let while_thinking = vec![user("u1", None, "List")];
+    for (stop, error) in [("aborted", false), ("error", true)] {
+        let after_the_tool = vec![
+            tool_result("t1", "a1", "c1", "aborted"),
+            cut("a2", "t1", stop),
+        ];
+        let at_once = vec![cut("a1", "u1", stop)];
+        for (before, end, output) in [
+            (&during_a_tool, after_the_tool, true),
+            (&while_thinking, at_once, false),
+        ] {
+            let home = Home::empty();
+            let mut entries = before.clone();
+            let path = home.write("s", &entries);
+            let first = home.reader().read(&id("s"), None).unwrap();
+            assert_eq!(turns(&first), [None]);
+            let after = last_anchor(&first);
+            assert!(!has_grown(&home, &after));
+
+            for entry in end {
+                Home::append(&path, &format!("{entry}\n"));
+                entries.push(entry);
+            }
+            assert!(has_grown(&home, &after));
+            let rest = read(&home, &after);
+            let results = rest.iter().filter(|event| {
+                matches!(
+                    event.event.kind,
+                    EventKind::ToolCallFinished {
+                        result: Some(_),
+                        ..
+                    }
+                )
+            });
+            assert_eq!(results.count(), usize::from(output));
+            let ended = turns(&rest);
+            let [Some(outcome)] = &ended[..] else {
+                panic!("not one end: {ended:?}");
+            };
+            assert_eq!(matches!(outcome, TurnOutcome::Failed { .. }), error);
+            assert_eq!(read_running(&home, &entries, &after), rest);
+            // In parts it is what it is at once.
+            let whole = home.reader().read(&id("s"), None).unwrap();
+            assert_eq!([first, rest.clone()].concat(), whole);
+            let end = last_anchor(&rest);
+            assert!(!has_grown(&home, &end));
+
+            let prompt = user("u2", Some(&end), "Again");
+            Home::append(&path, &format!("{prompt}\n"));
+            entries.push(prompt);
+            let with_prompt = read(&home, &after);
+            assert!(with_prompt.starts_with(&rest), "{with_prompt:?}");
+            assert_eq!(said(&with_prompt), ["Again"]);
+            assert_eq!(turns(&with_prompt), [Some(outcome.clone()), None]);
+            assert_eq!(read_running(&home, &entries, &after), with_prompt);
+            assert_eq!(turns(&read(&home, &end)), [None]);
+        }
     }
 }
 
 #[test]
-fn what_finished_the_anchored_work_is_not_read_again_before_a_new_prompt() {
+fn a_name_is_read_with_what_follows_it() {
     let home = Home::empty();
-    home.write(
-        "s",
-        &[
-            user("u1", None, "List"),
-            call("a1", "u1", "c1"),
-            tool_result("t1", "a1", "c1", "aborted"),
-            cut("a2", "t1", "aborted"),
-            // A name is kept, since nothing else would say it.
-            name("n1", "a2", "Files"),
-            user("u2", Some("n1"), "Again"),
-        ],
-    );
-    let events = home.reader().read(&id("s"), Some(&anchor("a1"))).unwrap();
+    let mut entries = tool_turn();
+    entries.push(name("n1", "a2", "Files"));
+    entries.push(user("u2", Some("n1"), "Again"));
+    home.write("s", &entries);
+    let events = read(&home, "a2");
     assert_eq!(
         kinds(&events)[..2],
         [
@@ -105,22 +182,6 @@ fn what_finished_the_anchored_work_is_not_read_again_before_a_new_prompt() {
         ]
     );
     assert_eq!(said(&events), ["Again"]);
-    assert_eq!(turns(&events), [None]);
-}
-
-#[test]
-fn results_the_model_or_a_steering_message_goes_on_from_are_read() {
-    for next in [answer("x", "t1", "Listed"), user("x", Some("t1"), "Faster")] {
-        let home = Home::empty();
-        let mut entries = tool_turn()[..3].to_vec();
-        entries.push(next);
-        home.write("s", &entries);
-        let events = home.reader().read(&id("s"), Some(&anchor("a1"))).unwrap();
-        assert!(
-            matches!(events[0].event.kind, EventKind::ToolOutputDelta { .. }),
-            "{events:?}"
-        );
-    }
 }
 
 #[test]
@@ -134,15 +195,16 @@ fn an_answer_that_said_nothing_after_a_prompt_is_part_of_reading_that_prompt() {
     ));
 }
 
-/// The three ways to leave a Turn in its middle, each followed by a prompt: the entries, and
-/// the anchor the Thread ends at.
-fn left_mid_turn() -> [(&'static str, Vec<Value>, &'static str); 3] {
-    let then_prompt = |mut entries: Vec<Value>, parent: &str| {
-        entries.push(user("u3", Some(parent), "Instead"));
-        entries.push(answer("a3", "u3", "Sure"));
-        entries
-    };
+fn then_prompt(mut entries: Vec<Value>, parent: &str) -> Vec<Value> {
+    entries.push(user("u3", Some(parent), "Instead"));
+    entries.push(answer("a3", "u3", "Sure"));
+    entries
+}
 
+/// The ways to go back into the middle of a Turn that ended, each followed by a prompt: the
+/// entries, and the anchor the Thread ends at. A Rewind takes the Thread back too, and pi's
+/// `/tree`, which leaves no marker, doesn't.
+fn left_mid_turn() -> [(&'static str, Vec<Value>, &'static str); 4] {
     let mut to_a_call = tool_turn();
     to_a_call.push(marker("m1", "t1"));
 
@@ -161,22 +223,16 @@ fn left_mid_turn() -> [(&'static str, Vec<Value>, &'static str); 3] {
             "a1",
         ),
         ("a Rewind to a prompt", then_prompt(to_a_prompt, "m1"), "u2"),
-        // pi's `/tree` leaves no marker.
         (
             "a `/tree` to a tool result",
             then_prompt(tool_turn(), "t1"),
-            "a1",
+            "a2",
         ),
-    ]
-}
-
-/// The Turn that was left and the one the prompt starts.
-fn interrupted_then_completed() -> [Option<TurnOutcome>; 4] {
-    [
-        None,
-        Some(TurnOutcome::Interrupted),
-        None,
-        Some(TurnOutcome::Completed),
+        (
+            "a `/tree` to a calling message",
+            then_prompt(tool_turn(), "a1"),
+            "a2",
+        ),
     ]
 }
 
@@ -185,31 +241,76 @@ fn a_prompt_after_a_turn_was_left_starts_a_new_one() {
     for (case, entries, after) in left_mid_turn() {
         let home = Home::empty();
         home.write("s", &entries);
+        // Read at once, nothing else ends the Turn that was left.
         let whole = home.reader().read(&id("s"), None).unwrap();
         let turns_of_whole = turns(&whole);
-        let last_two = &turns_of_whole[turns_of_whole.len() - 4..];
-        assert_eq!(last_two, interrupted_then_completed(), "{case}");
+        assert_eq!(
+            turns_of_whole[turns_of_whole.len() - 4..],
+            [
+                None,
+                Some(TurnOutcome::Interrupted),
+                None,
+                Some(TurnOutcome::Completed),
+            ],
+            "{case}"
+        );
 
-        let after = anchor(after);
-        let read = home.reader().read(&id("s"), Some(&after)).unwrap();
-        assert_eq!(turns(&read), interrupted_then_completed()[1..], "{case}");
-        assert_eq!(said(&read), ["Instead", "Sure"], "{case}");
-        assert!(home.reader().has_grown(&id("s"), &after).unwrap(), "{case}");
-
-        // pi holds what came after the anchor.
-        let at = entries
-            .iter()
-            .position(|entry| entry["id"] == after.value.as_str());
-        let response = json!({
-            "type": "response",
-            "command": "get_entries",
-            "success": true,
-            "data": {"entries": entries[at.unwrap() + 1..], "leafId": "a3"},
-        });
-        let running = ask(adapter("s"), Some(&after), response);
-        let from_pi = home.reader().read_running(&id("s"), &running).unwrap();
-        assert_eq!(from_pi, read, "{case}");
+        // The Thread has seen it end.
+        let events = read(&home, after);
+        assert_eq!(events[0].event.kind, EventKind::TurnStarted, "{case}");
+        assert_eq!(
+            turns(&events),
+            [None, Some(TurnOutcome::Completed)],
+            "{case}"
+        );
+        assert_eq!(said(&events), ["Instead", "Sure"], "{case}");
+        assert!(has_grown(&home, after), "{case}");
+        assert_eq!(read_running(&home, &entries, after), events, "{case}");
     }
+}
+
+/// The Thread was read while the Turn ran, and never saw it end.
+#[test]
+fn a_turn_that_was_open_at_the_anchor_ends_when_it_was_left() {
+    let mut entries = vec![user("u0", None, "Hi"), answer("a0", "u0", "Hello")];
+    entries.extend(tool_turn());
+    entries[2]["parentId"] = json!("a0");
+    // The call has its result where `/tree` went to `t1`, and never gets it where to `a0`.
+    for (parent, status) in [
+        ("t1", ToolCallStatus::Completed),
+        ("a0", ToolCallStatus::Failed),
+    ] {
+        let home = Home::empty();
+        let entries = then_prompt(entries.clone(), parent);
+        home.write("s", &entries);
+        let events = read(&home, "a1");
+        let finished = events.iter().find_map(|event| match event.event.kind {
+            EventKind::ToolCallFinished { status, .. } => Some(status),
+            _ => None,
+        });
+        assert_eq!(finished, Some(status), "{parent}");
+        assert_eq!(
+            turns(&events),
+            [
+                Some(TurnOutcome::Interrupted),
+                None,
+                Some(TurnOutcome::Completed)
+            ],
+            "{parent}"
+        );
+        assert_eq!(read_running(&home, &entries, "a1"), events, "{parent}");
+    }
+}
+
+#[test]
+fn the_results_a_rewind_kept_are_no_growth() {
+    let home = Home::empty();
+    let mut entries = tool_turn();
+    entries.push(marker("m1", "t1"));
+    home.write("s", &entries);
+    assert_eq!(read(&home, "a1"), []);
+    assert_eq!(read_running(&home, &entries, "a1"), []);
+    assert!(!has_grown(&home, "a1"));
 }
 
 #[test]

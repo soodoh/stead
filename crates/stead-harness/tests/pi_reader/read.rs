@@ -96,9 +96,11 @@ fn a_session_reads_as_the_events_the_adapter_would_emit() {
         vec![
             thought_finished(&block(first, 0)),
             text_finished(&block(first, 1)),
+            usage(1),
+            completed(),
         ],
     );
-    push(None, vec![usage(1), completed(), EventKind::TurnStarted]);
+    push(None, vec![EventKind::TurnStarted]);
     push(Some("u2"), vec![prompt("Run the tools")]);
     push(None, text(&block(calls, 0), "Running them.").to_vec());
     push(Some("a2"), vec![text_finished(&block(calls, 0))]);
@@ -123,7 +125,7 @@ fn a_session_reads_as_the_events_the_adapter_would_emit() {
     );
     let missing = "ENOENT: no such file or directory, access '/work/missing.txt'";
     push(
-        None,
+        Some("t1"),
         vec![
             EventKind::ToolOutputDelta {
                 call_id: ToolCallId::new("call_bash"),
@@ -134,6 +136,11 @@ fn a_session_reads_as_the_events_the_adapter_would_emit() {
                 status: ToolCallStatus::Completed,
                 result: Some(json!({"content": [{"type": "text", "text": "hello\n"}]})),
             },
+        ],
+    );
+    push(
+        Some("t2"),
+        vec![
             EventKind::ToolOutputDelta {
                 call_id: ToolCallId::new("call_read"),
                 delta: missing.to_owned(),
@@ -161,23 +168,21 @@ fn a_session_reads_as_the_events_the_adapter_would_emit() {
         vec![
             thought_finished(&block(last, 0)),
             text_finished(&block(last, 1)),
+            usage(2),
+            completed(),
         ],
     );
     push(
         None,
-        vec![
-            usage(2),
-            completed(),
-            EventKind::TitleChanged {
-                title: "Try the tools".to_owned(),
-            },
-        ],
+        vec![EventKind::TitleChanged {
+            title: "Try the tools".to_owned(),
+        }],
     );
 
     let entries = entry_ids(&home);
     let name = |anchor: Option<&str>| {
         anchor.map(|anchor| {
-            let at = ["u1", "a1", "u2", "a2", "a3"]
+            let at = ["u1", "a1", "u2", "a2", "t1", "t2", "a3"]
                 .iter()
                 .position(|name| *name == anchor)
                 .unwrap();
@@ -217,7 +222,7 @@ fn entries(home: &Home, roles: &[&str]) -> Vec<serde_json::Value> {
 }
 
 fn entry_ids(home: &Home) -> Vec<String> {
-    entries(home, &["user", "assistant"])
+    entries(home, &["user", "assistant", "toolResult"])
         .iter()
         .map(|entry| entry["id"].as_str().unwrap().to_owned())
         .collect()
@@ -344,6 +349,8 @@ fn a_call_pi_died_during_fails_when_the_conversation_goes_on() {
             EventKind::TurnStarted,
         ]
     );
+    // They came with the prompt's entry, which a Rewind to them must not keep.
+    assert_eq!(anchors(&events), [None, None, None, Some("u2")]);
 }
 
 #[test]

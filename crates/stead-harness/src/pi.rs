@@ -16,6 +16,11 @@
 //! for the extension to name their entry, which it does right after. A tool call has the entry of
 //! the message that made it.
 //!
+//! The end of a Turn has the last entry that was added in it, so that a Thread's last anchor
+//! covers the results and empty answers no other event is anchored at. A call's output and result
+//! have no anchor: pi adds the results to the session only once every call of the message is done,
+//! which is too long to hold them back.
+//!
 //! # Turns
 //!
 //! A Turn goes on until pi settles, over retries, compactions and queued messages. A message sent
@@ -98,6 +103,9 @@ pub struct PiAdapter {
     held: Option<HeldMessage>,
     /// The entry of the last assistant message.
     calls_anchor: Option<Anchor>,
+    /// The last entry added in the running Turn.
+    #[serde(default)]
+    last_entry: Option<Anchor>,
     open_calls: BTreeMap<String, OpenCall>,
     dialogs: Vec<OpenDialog>,
     outputs: VecDeque<AdapterOutput>,
@@ -359,6 +367,7 @@ impl PiAdapter {
             message: None,
             held: None,
             calls_anchor: None,
+            last_entry: None,
             open_calls: BTreeMap::new(),
             dialogs: Vec::new(),
             outputs: VecDeque::new(),
@@ -772,6 +781,7 @@ impl PiAdapter {
                 timestamp,
             } => {
                 let anchor = Anchor::pi_entry_id(id);
+                self.last_entry = Some(anchor.clone());
                 if role == "assistant" {
                     self.calls_anchor = Some(anchor.clone());
                 }
@@ -933,15 +943,16 @@ impl PiAdapter {
     }
 
     fn end_turn(&mut self, outcome: TurnOutcome) {
-        self.fail_open_calls();
+        let anchor = self.last_entry.take();
+        self.fail_open_calls(anchor.as_ref());
         self.interrupting = false;
         if self.turn.take().is_none() {
             return;
         }
         if let Some(usage) = std::mem::take(&mut self.usage).event() {
-            self.emit(None, usage);
+            self.emit(anchor.clone(), usage);
         }
-        self.emit(None, EventKind::TurnFinished { outcome });
+        self.emit(anchor, EventKind::TurnFinished { outcome });
     }
 
     fn update_queues(&mut self, steering: Vec<String>, follow_up: Vec<String>) {
@@ -1144,14 +1155,14 @@ impl PiAdapter {
     }
 
     /// Fails the calls that will never get a result.
-    fn fail_open_calls(&mut self) {
+    fn fail_open_calls(&mut self, anchor: Option<&Anchor>) {
         for call_id in std::mem::take(&mut self.open_calls).into_keys() {
             let failed = EventKind::ToolCallFinished {
                 call_id: ToolCallId::new(call_id),
                 status: ToolCallStatus::Failed,
                 result: None,
             };
-            self.emit(None, failed);
+            self.emit(anchor.cloned(), failed);
         }
     }
 

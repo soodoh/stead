@@ -1,49 +1,4 @@
-//! The session reader for pi's v3 session tree.
-//!
-//! [`PiReader`] is created for pi's agent directory, `~/.pi/agent` or a Harness profile's
-//! `PI_CODING_AGENT_DIR`. pi keeps each session in a file of its own under `sessions/`, or in
-//! the directory that `sessionDir` in the agent's `settings.json` names.
-//!
-//! # A running pi
-//!
-//! While a pi process is in the session, its entries come from the process: ask with
-//! [`PiAdapter::request_entries`](super::PiAdapter::request_entries), and give the
-//! [`PiEntries`] it puts out to [`read_running`](PiReader::read_running). With no such process,
-//! [`read`](SessionReader::read) reads the file. Both give the same events. A process doesn't
-//! see what another program adds to its session file, which the file and
-//! [`has_grown`](GrowthCheck::has_grown) do.
-//!
-//! # Events
-//!
-//! - **Anchors** are entry ids.
-//! - **The tree.** The conversation is the path from the last entry to the root, so what a
-//!   Rewind or pi's `/tree` left behind is left out. Reading after an anchor gives what is on
-//!   that path and was added after the anchor's entry, also when the anchor's own branch was
-//!   left since.
-//! - **Reading on.** What only finishes the anchored work, such as the results of its calls or
-//!   an answer cut before it said anything, is no growth: alone it reads as nothing, and before
-//!   a new Turn it is left out, since the Thread has it. It is read when the model or a steering
-//!   message goes on from it.
-//! - **Turns** end when the model answers without calling a tool, fails or is aborted. One that
-//!   a Rewind or `/tree` left in its middle ends as interrupted at the next prompt. A
-//!   message that pi retries therefore shows as a failed Turn before the one that answers. The
-//!   file doesn't say when pi took a queued message, or that a tool ended the run, so a
-//!   message queued for after an answer starts a Turn of its own, and one that follows such a
-//!   tool stays in its Turn. So does one sent after pi died with no call left to answer.
-//! - A shell command the user ran with `!` is left out, as the adapter never sees one.
-//! - **Usage.** A compaction pi makes on its own after the final answer isn't counted, since the
-//!   file doesn't tell it from one the user asked for.
-//! - **Title.** A session is titled only once it is named. A name alone is no growth. One given
-//!   on a branch that was left since shows only in [`discover`](SessionReader::discover).
-//! - A session in format version 1, which pi converts when it next opens it, is flagged.
-//!
-//! # Discovery
-//!
-//! - A **Fork** is a session that pi recorded a parent for. Its fork point is the last user or
-//!   assistant message of its conversation that the parent holds too, and reading it with that
-//!   anchor leaves the copied messages out. pi records no Subagents.
-//! - A session counts as **being written** when its file changed in the last minute, or in the
-//!   last hour with a message pi still has to answer.
+//! The session reader for pi's v3 session tree. [`PiReader`] says what it does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -53,10 +8,10 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use self::events::{Entry, Mapper, adds_to_conversation, branch, current_branch};
+use self::events::{Entry, Mapper, adds_to_conversation, branch, current_branch, since_rewind};
 use self::files::{EntriesFromEnd, FirstLine, Header};
 use crate::command::CommandId;
-use crate::event::{Anchor, AnchorKind, EventKind, NativeSessionId};
+use crate::event::{Anchor, AnchorKind, NativeSessionId};
 use crate::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ReaderError, SessionEvent,
     SessionReader, changed_within,
@@ -86,7 +41,55 @@ pub struct PiEntries {
     pub(super) leaf_id: Option<String>,
 }
 
-/// Reads the pi sessions of one agent directory. The module docs say how.
+/// Reads the pi sessions of one agent directory: `~/.pi/agent`, or a Harness profile's
+/// `PI_CODING_AGENT_DIR`.
+///
+/// pi keeps each session in a file of its own under `sessions/`, or in the directory that
+/// `sessionDir` in the agent's `settings.json` names.
+///
+/// # A running pi
+///
+/// While a pi process is in the session, its entries come from the process: ask with
+/// [`PiAdapter::request_entries`](super::PiAdapter::request_entries), and give the
+/// [`PiEntries`] it puts out to [`read_running`](Self::read_running). With no such process,
+/// [`read`](SessionReader::read) reads the file. Both give the same events, unless another
+/// program adds to the session file too. The process doesn't see what that adds, which the file
+/// and [`has_grown`](GrowthCheck::has_grown) do. When it was added during a Turn of the process,
+/// a steering message after it starts a new Turn in the file, and stays in the Turn here.
+///
+/// # Events
+///
+/// - **Anchors** are entry ids. What finishes a call or a Turn is anchored at the entry that
+///   says so. The end that a Turn gets only from the next prompt has no anchor of its own.
+/// - **The tree.** The conversation is the path from the last entry to the root, so what a
+///   Rewind or pi's `/tree` left behind is left out. Reading after an anchor gives what is on
+///   that path and was added after the anchor's entry, also when the anchor's own branch was
+///   left since.
+/// - **Reading on.** A read after an anchor goes on from the Turn and the calls that were open
+///   at the anchor, so it ends no Turn that had ended there. The results that a Rewind kept
+///   after the anchored message are left out, since the Thread has them.
+/// - **Turns** end when the model answers without calling a tool, fails or is aborted. One that
+///   a Rewind or `/tree` left in its middle ends as interrupted at the next prompt. A
+///   message that pi retries therefore shows as a failed Turn before the one that answers. The
+///   file doesn't say when pi took a queued message, or that a tool ended the run, so a
+///   message queued for after an answer starts a Turn of its own, and one that follows such a
+///   tool stays in its Turn. So does one sent after pi died with no call left to answer.
+/// - A shell command the user ran with `!` is left out, as the adapter never sees one.
+/// - **Usage.** A compaction pi makes on its own after the final answer isn't counted, since the
+///   file doesn't tell it from one the user asked for.
+/// - **Title.** A session is titled only once it is named. A name alone is no growth, and is
+///   read with what follows it. One given on a branch that was left since shows only in
+///   [`discover`](SessionReader::discover).
+/// - A session in format version 1, which pi converts when it next opens it, is flagged.
+///
+/// # Discovery
+///
+/// - A **Fork** is a session that pi recorded a parent for. Its fork point is the last user or
+///   assistant message of its conversation that the parent holds too. Reading it with that
+///   anchor leaves out the copied messages, except the results of calls that message made. pi
+///   records no Subagents.
+/// - A session counts as **being written** when its file changed in the last minute, or in the
+///   last hour with a message pi still has to answer.
 #[derive(Debug, Clone)]
 pub struct PiReader {
     home: PathBuf,
@@ -157,12 +160,12 @@ impl PiReader {
                 .iter()
                 .find_map(|&place| entries[place].role())
                 .is_some_and(|role| role == "assistant" || role == "toolResult");
-        let mapper = if starts_in_turn {
-            Mapper::in_turn()
-        } else {
-            Mapper::default()
+        let mapper = match after {
+            Some(_) if starts_in_turn => Mapper::in_turn(),
+            Some(after) => Mapper::after(&entries, after),
+            None => return Ok(map_all(&entries, &path)),
         };
-        Ok(map(mapper, &entries, &path, after.map(|_| new_from)))
+        Ok(map_new(mapper, &entries, &path, new_from))
     }
 
     /// The entries of the file up to the anchored one, or none when the file can't say.
@@ -241,16 +244,15 @@ impl SessionReader for PiReader {
     ) -> Result<Vec<SessionEvent>, ReaderError> {
         let path = self.find(session)?;
         let entries = files::entries(&path)?;
-        let new_from = match after {
-            Some(anchor) => {
-                let id = anchored_entry(anchor)?;
-                let place = entries.iter().position(|entry| entry.id == id);
-                Some(place.ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))? + 1)
-            }
-            None => None,
-        };
         let path = current_branch(&entries);
-        Ok(map(Mapper::default(), &entries, &path, new_from))
+        let Some(anchor) = after else {
+            return Ok(map_all(&entries, &path));
+        };
+        let id = anchored_entry(anchor)?;
+        let place = entries.iter().position(|entry| entry.id == id);
+        let place = place.ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))?;
+        let mapper = Mapper::after(&entries, id);
+        Ok(map_new(mapper, &entries, &path, place + 1))
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {
@@ -281,6 +283,8 @@ impl GrowthCheck for PiReader {
         let path = self.find(session)?;
         let mut entries = EntriesFromEnd::open(&path)?;
         let mut grown = false;
+        // Whether a Rewind kept the entries that are still to come.
+        let mut kept = false;
         // The next entry up the branch. The last one of the file starts it.
         let mut wanted: Option<Option<String>> = None;
         while let Some(entry) = entries.next_entry()? {
@@ -291,7 +295,8 @@ impl GrowthCheck for PiReader {
                 .as_ref()
                 .is_none_or(|wanted| wanted.as_ref() == Some(&entry.id))
             {
-                grown |= entry.adds_to_conversation();
+                kept |= entry.is_rewind();
+                grown |= entry.adds_to_conversation() && !(kept && entry.is_tool_result());
                 wanted = Some(entry.parent_id);
             }
         }
@@ -307,49 +312,38 @@ fn anchored_entry(anchor: &Anchor) -> Result<&str, ReaderError> {
     }
 }
 
-/// The events of the entries at `path`, or for a read after an anchor, of those at `new_from`
-/// or later.
-fn map(
+/// The events of the entries at `path`.
+fn map_all(entries: &[Entry], path: &[usize]) -> Vec<SessionEvent> {
+    let mut mapper = Mapper::default();
+    path.iter()
+        .flat_map(|&place| mapper.map(entries, place))
+        .collect()
+}
+
+/// The events of those entries at `path` that are at `new_from` or later, for a Thread that is
+/// where `mapper` is.
+fn map_new(
     mut mapper: Mapper,
     entries: &[Entry],
     path: &[usize],
-    new_from: Option<usize>,
+    new_from: usize,
 ) -> Vec<SessionEvent> {
-    let mut events = Vec::new();
-    // What only finished the anchored work, until something is added to the conversation.
-    let mut finishing = Vec::new();
-    let mut added = new_from.is_none();
-    for &place in path {
-        let entry = &entries[place];
-        if entry.leaves_branch(place.checked_sub(1).map(|before| &entries[before])) {
-            mapper.leave_branch();
-        }
-        // Earlier entries still say which calls and which Turn are open.
-        let mapped = mapper.map(entry);
-        if new_from.is_some_and(|new_from| place < new_from) {
-            continue;
-        }
-        if !added && adds_to_conversation(&mapped) {
-            added = true;
-            // A new Turn says that the anchored work was over, so the Thread has its end. A
-            // name is news whenever it was given.
-            if mapped
-                .iter()
-                .any(|event| event.event.kind == EventKind::TurnStarted)
-            {
-                finishing.retain(|event: &SessionEvent| {
-                    matches!(event.event.kind, EventKind::TitleChanged { .. })
-                });
-            }
-            events.append(&mut finishing);
-        }
-        if added {
-            events.extend(mapped);
-        } else {
-            finishing.extend(mapped);
-        }
+    let mut new = &path[path.partition_point(|&place| place < new_from)..];
+    if let Some(since) = since_rewind(entries, new) {
+        // pi rewinds only between Turns.
+        mapper = Mapper::default();
+        new = since;
     }
-    events
+    let mapped: Vec<Vec<SessionEvent>> = new
+        .iter()
+        .map(|&place| mapper.map(entries, place))
+        .collect();
+    // A name alone is no growth.
+    if mapped.iter().any(|events| adds_to_conversation(events)) {
+        mapped.concat()
+    } else {
+        Vec::new()
+    }
 }
 
 /// What Migration learns from the file at `path`, or `None` when it holds no session.
@@ -421,7 +415,7 @@ fn fork_origin(header: &Header, entries: &[Entry]) -> Option<ForkOrigin> {
         _ => (files::id_in_name(parent)?.to_owned(), Vec::new()),
     };
     let held: BTreeSet<&str> = held.iter().map(|entry| entry.id.as_str()).collect();
-    // Thread items are anchored at these, and at neither tool results nor names.
+    // Thread items are created at these. A tool result only finishes one.
     let is_message = |entry: &&Entry| matches!(entry.role(), Some("user" | "assistant"));
     let at = current_branch(entries)
         .iter()
