@@ -8,8 +8,9 @@
 //! so Steady applies it once however many times it is sent.
 //!
 //! The app talks to it through a small interface: [`Client::request`],
-//! [`Client::subscribe_thread_log`] and [`Client::unsubscribe`] go out now or on the next
-//! connection, and everything that happens comes back as [`ClientEvent`]s on
+//! [`Client::subscribe_thread_log`], [`Client::attach_terminal`],
+//! [`Client::resize_terminal`] and [`Client::unsubscribe`] go out now or on the next
+//! connection, [`Client::terminal_input`] goes out now or never, and everything that happens comes back as [`ClientEvent`]s on
 //! [`Client::events`].
 //!
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
@@ -33,6 +34,7 @@ use stead_protocol::client::{ClientSession, Output};
 use stead_protocol::codec::{Frame, ProtocolError, length_prefixed};
 use stead_protocol::request::RequestBody;
 use stead_protocol::stream::{Cursor, SubscriptionId};
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Items, ThreadId};
 
 pub use socket::local_socket_path;
@@ -226,7 +228,28 @@ impl Client {
         self.with_session(|session| session.subscribe_thread_log(thread_id, cursor))
     }
 
-    /// Ends a subscription.
+    /// Attaches a View of `size` to a Terminal. [`ClientEvent::TerminalAttached`] brings its
+    /// snapshot, then [`ClientEvent::TerminalOutput`] its live output. The View survives
+    /// reconnects: each new connection attaches it again, with a fresh snapshot.
+    pub fn attach_terminal(&self, terminal_id: TerminalId, size: TerminalSize) -> SubscriptionId {
+        self.with_session(|session| session.attach_terminal(terminal_id, size))
+    }
+
+    /// Sends input to an attached Terminal, at most once. Without an open connection it is
+    /// dropped, so keys pressed while Steady is away don't reach the program later.
+    pub fn terminal_input(&self, subscription_id: SubscriptionId, bytes: &[u8]) {
+        self.with_session(|session| session.terminal_input(subscription_id, bytes));
+    }
+
+    /// Changes the size of a View attached to a Terminal, now or when the next connection
+    /// attaches it. When that changes the Terminal's own size,
+    /// [`ClientEvent::TerminalResync`] follows.
+    pub fn resize_terminal(&self, subscription_id: SubscriptionId, size: TerminalSize) {
+        self.with_session(|session| session.resize_terminal(subscription_id, size));
+    }
+
+    /// Ends a subscription. For a Terminal's, that detaches the View, and the Terminal keeps
+    /// running.
     pub fn unsubscribe(&self, subscription_id: SubscriptionId) {
         self.with_session(|session| session.unsubscribe(subscription_id));
     }

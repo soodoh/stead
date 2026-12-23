@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::UuidV7;
 use crate::stream::{Stream, SubscriptionId};
+use crate::terminal::TerminalSize;
 use crate::thread::Thread;
 use crate::thread_log::{ItemId, ThreadId};
 
@@ -59,8 +60,8 @@ pub enum RequestBody {
     /// Checks that the connection is alive. The server answers [`ResponseBody::Pong`].
     Ping,
     /// Subscribes to a [`Stream`] under an id the client picks. The server answers
-    /// [`ResponseBody::Subscribed`], then delivers the stream's frames. See
-    /// [`stream`](crate::stream).
+    /// [`ResponseBody::Subscribed`], or [`ResponseBody::TerminalAttached`] for a Terminal,
+    /// then delivers the stream's frames. See [`stream`](crate::stream).
     Subscribe {
         /// The client's id for the subscription, not in use on this connection.
         subscription_id: SubscriptionId,
@@ -72,6 +73,18 @@ pub enum RequestBody {
     Unsubscribe {
         /// The subscription to end.
         subscription_id: SubscriptionId,
+    },
+    /// Changes the size of a View attached to a Terminal, and makes it the View that sets the
+    /// Terminal's size. The server answers [`ResponseBody::TerminalResized`]. If the
+    /// Terminal's size changes, a [`TerminalResync`](crate::stream::TerminalResync) follows.
+    ///
+    /// It acts only on this connection's View, which the next connection attaches anew with
+    /// its size, so it doesn't count as mutating and is never re-sent.
+    TerminalResize {
+        /// The View's subscription.
+        subscription_id: SubscriptionId,
+        /// The View's new size.
+        size: TerminalSize,
     },
     /// Creates a Thread with an empty Thread log, under the implicit Claude Harness
     /// profile. Steady answers [`ResponseBody::ThreadCreated`], and starts no Harness until
@@ -130,6 +143,7 @@ impl RequestBody {
             Self::Ping
             | Self::Subscribe { .. }
             | Self::Unsubscribe { .. }
+            | Self::TerminalResize { .. }
             | Self::ThreadList
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
@@ -177,8 +191,19 @@ pub enum ResponseBody {
     Pong,
     /// The answer to [`RequestBody::Subscribe`]. The stream's frames follow.
     Subscribed,
+    /// The answer to a [`RequestBody::Subscribe`] to a Terminal. The snapshot's bytes follow
+    /// in binary frames, then live output.
+    TerminalAttached {
+        /// The Terminal's size, which the snapshot was taken at. It isn't always the size the
+        /// View asked for.
+        size: TerminalSize,
+        /// How many bytes of snapshot follow.
+        snapshot_len: u64,
+    },
     /// The answer to [`RequestBody::Unsubscribe`].
     Unsubscribed,
+    /// The answer to [`RequestBody::TerminalResize`].
+    TerminalResized,
     /// The answer to [`RequestBody::ThreadCreate`].
     ThreadCreated {
         /// The new Thread.
@@ -233,9 +258,12 @@ pub enum ErrorCode {
     UnknownStream,
     /// The request names a Thread that Steady doesn't have.
     UnknownThread,
+    /// A `subscribe` names a Terminal that Steady doesn't have.
+    UnknownTerminal,
     /// A `subscribe` picks a subscription id that is already in use on this connection.
     SubscriptionIdInUse,
-    /// An `unsubscribe` names a subscription that isn't open on this connection.
+    /// An `unsubscribe` names a subscription that isn't open on this connection, or a
+    /// `terminal_resize` one that isn't a Terminal's.
     UnknownSubscription,
     /// A `thread_create` has a `cwd` that isn't an absolute path to a directory.
     InvalidCwd,

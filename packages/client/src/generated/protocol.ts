@@ -53,7 +53,7 @@ export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": 
 /**
  * Why the server refused it.
  */
-reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "protocol_error", 
+reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "terminal_resync" } & TerminalResync | { "type": "protocol_error", 
 /**
  * Why the connection is closing, for people rather than programs.
  */
@@ -142,7 +142,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "subscription_id_in_use" | "unknown_subscription" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
 
 /**
  * The Harness's own id for an item: a Claude uuid, a pi entry id or an agy step index.
@@ -419,7 +419,15 @@ stream: Stream, } | { "type": "unsubscribe",
 /**
  * The subscription to end.
  */
-subscription_id: number, } | { "type": "thread_create", 
+subscription_id: number, } | { "type": "terminal_resize", 
+/**
+ * The View's subscription.
+ */
+subscription_id: number, 
+/**
+ * The View's new size.
+ */
+size: TerminalSize, } | { "type": "thread_create", 
 /**
  * The directory the Thread's Harness runs in: an absolute path to a directory on
  * the Environment.
@@ -489,7 +497,16 @@ id: number, } & ({ "result": ResponseBody } | { "error": RequestError });
  * Each feature spec adds its own variants, so matches outside this crate need a wildcard
  * arm.
  */
-export type ResponseBody = { "type": "pong" } | { "type": "subscribed" } | { "type": "unsubscribed" } | { "type": "thread_created", 
+export type ResponseBody = { "type": "pong" } | { "type": "subscribed" } | { "type": "terminal_attached", 
+/**
+ * The Terminal's size, which the snapshot was taken at. It isn't always the size the
+ * View asked for.
+ */
+size: TerminalSize, 
+/**
+ * How many bytes of snapshot follow.
+ */
+snapshot_len: number, } | { "type": "unsubscribed" } | { "type": "terminal_resized" } | { "type": "thread_created", 
 /**
  * The new Thread.
  */
@@ -568,8 +585,7 @@ children: Array<SplitChild>, };
 /**
  * What a client subscribes to.
  *
- * Later work adds the Environment index and Terminals, so matches outside this crate need
- * a wildcard arm.
+ * Later work adds the Environment index, so matches outside this crate need a wildcard arm.
  */
 export type Stream = { "type": "thread_log", 
 /**
@@ -579,7 +595,15 @@ thread_id: ThreadId,
 /**
  * Where the client stopped, or `None` for a snapshot.
  */
-cursor?: Cursor | null, } | { "type": "unsupported" };
+cursor?: Cursor | null, } | { "type": "terminal", 
+/**
+ * The Terminal.
+ */
+terminal_id: TerminalId, 
+/**
+ * The View's size.
+ */
+size: TerminalSize, } | { "type": "unsupported" };
 
 /**
  * A Steady-assigned Subagent id (a ULID).
@@ -616,6 +640,37 @@ export type TabId = string;
  * A Steady-assigned Terminal id.
  */
 export type TerminalId = string;
+
+/**
+ * A Terminal's size changed, or the View fell behind: the View starts over from a fresh
+ * snapshot, whose bytes follow in binary frames.
+ */
+export type TerminalResync = { 
+/**
+ * The subscription it belongs to.
+ */
+subscription_id: number, 
+/**
+ * The Terminal's size, which the snapshot was taken at.
+ */
+size: TerminalSize, 
+/**
+ * How many bytes of snapshot follow.
+ */
+snapshot_len: number, };
+
+/**
+ * A size in character cells: a Terminal's, or that of a View of one.
+ */
+export type TerminalSize = { 
+/**
+ * How many columns wide it is.
+ */
+columns: number, 
+/**
+ * How many rows high it is.
+ */
+rows: number, };
 
 /**
  * A Thread's metadata.

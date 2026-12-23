@@ -17,6 +17,12 @@
 //!     logs are never pruned). Snapshots fold every entry, as a snapshot Steady kept would. A log may
 //!     also set `snapshot_seq`: its snapshots then fold only the entries up to that seq, as
 //!     a snapshot Steady cached earlier would, rather than every entry.
+//!   - `terminals` (by default none) are the Terminals Steady has, each with its
+//!     `terminal_id`, its `size` (`columns` and `rows`), and the `screen` it starts with, as
+//!     bytes. Its program echoes its input, as a shell's line editor does, and prints what
+//!     `terminal_output` steps say. Its snapshot is every byte it has shown, starting with
+//!     `screen`: played into an empty mirror, they draw what the Terminal shows. Its size
+//!     follows the View with the latest attach, resize or input.
 //!   - `outcomes` (by default none) are what Steady's request handler answers the requests of
 //!     Steady core's features with, in order: each a response's `result` or `error`.
 //!   - `client` configures the client that the client run plays: the `protocol_major` it
@@ -31,11 +37,14 @@
 //!   `server` may also set `snapshot_chunk_bytes`, the session's snapshot chunk budget; 1
 //!   puts each item in a chunk of its own.
 //!
-//!   Apart from the Thread logs, the in-memory storage starts empty. Its request handler
+//!   Apart from the Thread logs and the Terminals, the in-memory storage starts empty. Its request handler
 //!   answers `test_increment` by adding one to a counter, and any other request with the next
 //!   of `outcomes`. It records the response to a mutating request for dedupe.
 //! - `server`: the server sends `frame`, a JSON control frame.
 //! - `client`: the client sends `frame`, a JSON control frame.
+//! - `server_stream`: the server sends a binary stream frame, with this `stream_id` and
+//!   `bytes`.
+//! - `client_stream`: the client sends a binary stream frame, likewise.
 //! - `server_closes`: the server closes the connection.
 //! - `append`: Steady appends `entries` (in seq order) to the log of `thread_id`, then tells
 //!   the session the log grew. With no entries, it only tells the session, as a spurious
@@ -43,6 +52,9 @@
 //! - `replace_thread_log`: Steady's storage for the log of `thread_id` is replaced, as a
 //!   database restore would, with a new `epoch` and `entries` (and no `snapshot_seq`); then
 //!   Steady tells the session the log changed.
+//! - `terminal_output`: the program in the Terminal `terminal_id` prints `bytes`.
+//! - `terminal_resize`: a View on another connection makes the Terminal `terminal_id` this
+//!   `size`, by having its latest input.
 //! - `client_event`: the client state `event` the client emits at this point.
 //! - `action`: the client API `action` taken at this point, tagged by its `type`:
 //!   - `drop_transport`: the transport dies, and frames still in flight are lost. The
@@ -53,25 +65,35 @@
 //!     has one.
 //!   - `subscribe`: the app subscribes to the log of `thread_id`, from `cursor` if the
 //!     action has one.
-//!   - `unsubscribe`: the app ends the subscription `subscription_id`.
+//!   - `unsubscribe`: the app ends the subscription `subscription_id`, which for a Terminal's
+//!     detaches the View.
+//!   - `attach_terminal`: the app attaches a View of this `size` to the Terminal
+//!     `terminal_id`.
+//!   - `terminal_input`: the app sends `bytes` to the Terminal attached as `subscription_id`.
+//!   - `resize_terminal`: the app's View attached as `subscription_id` changes to `size`.
+//!
+//! Terminal bytes, in steps and in client state events, are lowercase hex, since they need
+//! not be UTF-8.
 //!
 //! Run against the server session, `client` frames are inputs and `server` frames and
 //! closes are the expected outputs, which must match exactly and in order. Run against the
 //! client, it is the mirror image: `server` frames and closes are inputs, `client` frames
 //! and client state events are the expected outputs, and actions drive the client API.
 //! The server run skips `client_event` steps and the actions that only drive the client;
-//! the client run skips `append` and `replace_thread_log`, which only drive Steady, and
-//! `advance_clock`, since the client's clock only paces its reconnects.
+//! the client run skips `append`, `replace_thread_log`, `terminal_output` and
+//! `terminal_resize`, which only drive Steady, and `advance_clock`, since the client's clock only paces its reconnects.
 #![allow(
     dead_code,
     reason = "the server run (stead-protocol) and the client run (stead-client) each read only their side's fields"
 )]
 
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::Outcome;
 use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ThreadId};
 use stead_protocol::{Nonce, Timestamp, Ulid, UuidV7};
 
@@ -93,6 +115,8 @@ pub struct Setup {
     pub now: Timestamp,
     #[serde(default)]
     pub thread_logs: Vec<ThreadLogSetup>,
+    #[serde(default)]
+    pub terminals: Vec<TerminalSetup>,
     #[serde(default)]
     pub outcomes: Vec<Outcome>,
     #[serde(default)]
@@ -124,6 +148,38 @@ pub struct ThreadLogSetup {
     #[serde(default)]
     pub snapshot_seq: Option<u64>,
     pub entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalSetup {
+    pub terminal_id: TerminalId,
+    pub size: TerminalSize,
+    pub screen: Hex,
+}
+
+/// Bytes, which a script spells as lowercase hex.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hex(pub Vec<u8>);
+
+impl<'de> Deserialize<'de> for Hex {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        };
+        let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+        let bytes: Option<Vec<u8>> = pairs
+            .iter()
+            .map(|&[high, low]| Some(digit(high)? << 4 | digit(low)?))
+            .collect();
+        bytes
+            .filter(|_| rest.is_empty())
+            .map(Self)
+            .ok_or_else(|| D::Error::custom(format!("{text:?} isn't lowercase hex")))
+    }
 }
 
 fn first_seq() -> u64 {
@@ -172,6 +228,14 @@ pub enum Step {
     Client {
         frame: Value,
     },
+    ServerStream {
+        stream_id: u32,
+        bytes: Hex,
+    },
+    ClientStream {
+        stream_id: u32,
+        bytes: Hex,
+    },
     ServerCloses,
     Append {
         thread_id: ThreadId,
@@ -181,6 +245,14 @@ pub enum Step {
         thread_id: ThreadId,
         epoch: Epoch,
         entries: Vec<Entry>,
+    },
+    TerminalOutput {
+        terminal_id: TerminalId,
+        bytes: Hex,
+    },
+    TerminalResize {
+        terminal_id: TerminalId,
+        size: TerminalSize,
     },
     ClientEvent {
         event: Value,
@@ -210,6 +282,18 @@ pub enum Action {
     },
     Unsubscribe {
         subscription_id: SubscriptionId,
+    },
+    AttachTerminal {
+        terminal_id: TerminalId,
+        size: TerminalSize,
+    },
+    TerminalInput {
+        subscription_id: SubscriptionId,
+        bytes: Hex,
+    },
+    ResizeTerminal {
+        subscription_id: SubscriptionId,
+        size: TerminalSize,
     },
 }
 
