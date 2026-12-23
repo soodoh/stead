@@ -1,0 +1,16 @@
+{
+	"seq": 24,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000024",
+			"session_index": 0,
+			"origin": "live",
+			"type": "turn_diff",
+			"start_ref": "refs/stead/checkpoints/01KCRT0000THREAD0000000001/01KCRT0000TURN000000000001/start",
+			"end_ref": "refs/stead/checkpoints/01KCRT0000THREAD0000000001/01KCRT0000TURN000000000001/end"
+		}
+	}
+}
