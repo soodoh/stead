@@ -338,7 +338,7 @@ impl ThreadLayout {
             return Ok(Place::Conversation);
         }
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if let TabKind::Terminal { root, .. } = &mut tab.kind
+            if let Some(root) = tab.root_mut()
                 && root.pane(terminal).is_some()
             {
                 return Ok(Place::Tab { index, root });
@@ -352,7 +352,7 @@ impl ThreadLayout {
         self.conversation_pane
             .take_if(|pane| pane.terminal == *terminal);
         self.tabs.retain_mut(|tab| {
-            let TabKind::Terminal { root, .. } = &mut tab.kind else {
+            let Some(root) = tab.root_mut() else {
                 return true;
             };
             match root.clone().without(terminal) {
@@ -386,10 +386,7 @@ impl ThreadLayout {
         {
             slot.terminal.clone_from(&other.pane);
         }
-        for tab in &mut self.tabs {
-            let TabKind::Terminal { root, .. } = &mut tab.kind else {
-                continue;
-            };
+        for root in self.tabs.iter_mut().filter_map(Tab::root_mut) {
             for slot in root.panes_mut() {
                 match replacement_for(&slot.pane) {
                     Some(other) if both_in_tabs => slot.clone_from(other),

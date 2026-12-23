@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::{LayoutNode, MAX_SPLIT_DEPTH, TabId, TabKind, TerminalId, ThreadLayout};
+use super::{LayoutNode, MAX_SPLIT_DEPTH, TabId, TerminalId, ThreadLayout};
 
 /// A rule a [`ThreadLayout`] breaks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +72,7 @@ impl ThreadLayout {
             if !tabs.insert(&tab.id) {
                 return Err(LayoutViolation::DuplicateTab(tab.id.clone()));
             }
-            if let TabKind::Terminal { root, .. } = &tab.kind {
+            if let Some(root) = tab.root() {
                 validate_node(root, &tab.id, 0)?;
             }
         }

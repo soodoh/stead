@@ -947,6 +947,10 @@ fn an_operation_is_dropped_when_its_tab_is_unknown_or_an_unknown_tab_is_gone() {
         move_tab("web", MoveDirection::Right).reapply(&example()),
         Reapplied::Dropped(LayoutRefusal::UnknownTab(tab("web")))
     );
+    assert_eq!(
+        open_tab("new", "new", TabPosition::After(tab("web"))).reapply(&example()),
+        Reapplied::Dropped(LayoutRefusal::UnknownTab(tab("web")))
+    );
 }
 
 #[test]
@@ -1115,6 +1119,13 @@ fn a_whole_number_that_lost_its_decimal_point_is_no_change() {
     let float = tabs([browser_tab_with("/root/zoom", json!(1.0))]);
     let integer = tabs([browser_tab_with("/root/zoom", json!(1))]);
     assert_eq!(float.check_client_edit(&integer), Ok(()));
+    // `JSON.stringify` rounds the digits of a large float, but they read as the same float.
+    let large = tabs([browser_tab_with("/root/zoom", json!(9223372036854775808.0))]);
+    let rounded = tabs([browser_tab_with(
+        "/root/zoom",
+        json!(9223372036854776000_u64),
+    )]);
+    assert_eq!(large.check_client_edit(&rounded), Ok(()));
     // The other way isn't harmless: a build that knows the kind may only take an integer there.
     assert_eq!(
         integer.check_client_edit(&float),

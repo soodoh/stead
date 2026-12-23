@@ -95,10 +95,8 @@ impl ThreadLayout {
             .iter()
             .map(|pane| &pane.terminal)
             .collect();
-        for tab in &self.tabs {
-            if let TabKind::Terminal { root, .. } = &tab.kind {
-                terminals.extend(root.panes().into_iter().map(|pane| &pane.pane));
-            }
+        for root in self.tabs.iter().filter_map(Tab::root) {
+            terminals.extend(root.panes().into_iter().map(|pane| &pane.pane));
         }
         terminals
     }
@@ -234,6 +232,23 @@ pub struct Tab {
     /// What sort of Tab it is, tagged by a `kind` field, and what it shows.
     #[serde(flatten)]
     pub kind: TabKind,
+}
+
+impl Tab {
+    /// What a terminal Tab holds, or `None` for a Tab of any other kind.
+    fn root(&self) -> Option<&LayoutNode> {
+        match &self.kind {
+            TabKind::Terminal { root, .. } => Some(root),
+            TabKind::Unknown { .. } => None,
+        }
+    }
+
+    fn root_mut(&mut self) -> Option<&mut LayoutNode> {
+        match &mut self.kind {
+            TabKind::Terminal { root, .. } => Some(root),
+            TabKind::Unknown { .. } => None,
+        }
+    }
 }
 
 /// What a [`Tab`] shows.
