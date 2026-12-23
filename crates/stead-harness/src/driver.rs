@@ -22,6 +22,10 @@ pub const DEFAULT_READ_BUFFER_SIZE: usize = 8 * 1024;
 /// One item yielded by [`Driver::next`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every one is an event, so boxing them would cost more than it saves"
+)]
 pub enum DriverEvent {
     /// A normalized Harness [`Event`] emitted by the adapter.
     Event(Event),

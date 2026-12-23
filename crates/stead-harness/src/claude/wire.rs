@@ -305,8 +305,11 @@ pub(super) fn wire_type(message: &Value) -> Option<String> {
     })
 }
 
-/// One JSON line for Claude's stdin.
-pub(super) fn line(message: &Value) -> Vec<u8> {
+/// One JSON line for Claude's stdin. Its keys are sorted, as in the recorded transcripts,
+/// which `serde_json` does by itself only without its `preserve_order` feature. The ACP crate
+/// turns that on.
+pub(super) fn line(mut message: Value) -> Vec<u8> {
+    message.sort_all_objects();
     format!("{message}\n").into_bytes()
 }
 

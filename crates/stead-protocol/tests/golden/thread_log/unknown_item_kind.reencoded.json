@@ -11,8 +11,8 @@
 			"type": "unknown",
 			"name": "plan",
 			"raw": {
-				"steps": ["Read the test", "Fix the bug"],
-				"type": "plan"
+				"type": "plan",
+				"steps": ["Read the test", "Fix the bug"]
 			}
 		}
 	}

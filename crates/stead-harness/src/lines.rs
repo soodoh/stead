@@ -1,17 +1,17 @@
-//! Splits Claude's output into lines, keeping the unfinished one across reads and restarts.
+//! Splits a Harness's output into lines, keeping the unfinished one across reads and restarts.
 
 use serde::{Deserialize, Serialize};
 
-/// The bytes of the line Claude has not finished writing yet.
+/// The bytes of the line the Harness has not finished writing yet.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(from = "SavedLine", into = "SavedLine")]
-pub(super) struct LineBuffer {
+pub(crate) struct LineBuffer {
     partial: Vec<u8>,
 }
 
 impl LineBuffer {
     /// Adds `bytes` and returns every line they complete, without its newline.
-    pub(super) fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut lines = Vec::new();
         let mut rest = bytes;
         while let Some(newline) = rest.iter().position(|&byte| byte == b'\n') {
@@ -24,7 +24,7 @@ impl LineBuffer {
     }
 
     /// Empties the buffer and returns the unfinished line.
-    pub(super) fn take(&mut self) -> Vec<u8> {
+    pub(crate) fn take(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.partial)
     }
 }

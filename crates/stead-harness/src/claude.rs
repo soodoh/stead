@@ -12,7 +12,6 @@
 //! input is complete, with their anchor from the start.
 
 mod launch;
-mod lines;
 mod tools;
 mod wire;
 
@@ -29,8 +28,7 @@ use crate::event::{
     ToolCallId, ToolCallStatus, TurnOutcome,
 };
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
-
-use lines::LineBuffer;
+use crate::lines::LineBuffer;
 
 /// Drives one Claude Code process.
 ///
@@ -168,7 +166,7 @@ impl ClaudeAdapter {
     fn control_request(&mut self, request: ControlRequest) -> Vec<u8> {
         self.requests_sent += 1;
         let request_id = format!("stead-{}", self.requests_sent);
-        let bytes = wire::line(&wire::control_request(&request_id, request.subtype()));
+        let bytes = wire::line(wire::control_request(&request_id, request.subtype()));
         self.pending_requests.insert(request_id, request);
         bytes
     }
@@ -220,7 +218,7 @@ impl ClaudeAdapter {
             wire::Message::ControlRequest { request_id } => {
                 // At full access Claude has nothing to ask. If it does anyway, it would wait
                 // for an answer forever.
-                let refusal = wire::line(&wire::control_refusal(&request_id));
+                let refusal = wire::line(wire::control_refusal(&request_id));
                 self.outputs
                     .push_back(AdapterOutput::write_protocol(refusal));
                 self.emit_unrecognized(wire::wire_type(&raw), raw);
@@ -593,7 +591,7 @@ impl Adapter for ClaudeAdapter {
         let bytes = match command.body {
             CommandBody::Prompt { content } => {
                 let uuid = wire::prompt_uuid(&command.id);
-                let bytes = wire::line(&wire::prompt(&uuid, &content));
+                let bytes = wire::line(wire::prompt(&uuid, &content));
                 self.pending_prompts.insert(uuid, command.id.clone());
                 bytes
             }

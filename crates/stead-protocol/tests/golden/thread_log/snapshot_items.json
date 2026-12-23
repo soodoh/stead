@@ -19,8 +19,8 @@
 		"type": "unknown",
 		"name": "question",
 		"raw": {
-			"prompt": "Run the migration?",
-			"type": "question"
+			"type": "question",
+			"prompt": "Run the migration?"
 		}
 	}
 ]

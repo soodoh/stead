@@ -15,12 +15,14 @@
 //! - [`time`]: Instants that Harnesses report.
 //! - [`adapter`]: The sans-IO [`Adapter`] state-machine contract and
 //!   versioned [`StateBlob`] serialization.
+//! - [`acp`]: The generic [`AcpAdapter`] for every Harness that speaks the Agent Client Protocol.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
 
+pub mod acp;
 pub mod adapter;
 pub mod capabilities;
 pub mod claude;
@@ -29,11 +31,13 @@ pub mod driver;
 pub mod event;
 mod id;
 pub mod launch;
+mod lines;
 pub mod reader;
 pub mod request;
 pub mod time;
 pub mod version_notice;
 
+pub use acp::AcpAdapter;
 pub use adapter::{
     Adapter, AdapterOutput, ClockTick, ExitRequest, OutputStream, STATE_BLOB_ENVELOPE_VERSION,
     StateBlob, StateError, WriteBytes,
