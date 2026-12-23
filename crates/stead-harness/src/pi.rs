@@ -1,6 +1,7 @@
 //! The native pi adapter (ADR 0005): `pi --mode rpc`, with the Stead pi extension loaded.
 //!
-//! pi has no approvals and no plan mode, so it always runs at full access.
+//! pi has no approvals and no plan mode, so it always runs at full access. [`PiReader`] reads
+//! pi's sessions.
 //!
 //! # The Stead pi extension
 //!
@@ -15,6 +16,11 @@
 //! for the extension to name their entry, which it does right after. A tool call has the entry of
 //! the message that made it.
 //!
+//! The end of a Turn has the last entry that was added in it, so that a Thread's last anchor
+//! covers the results and empty answers no other event is anchored at. A call's output and result
+//! have no anchor: pi adds the results to the session only once every call of the message is done,
+//! which is too long to hold them back.
+//!
 //! # Turns
 //!
 //! A Turn goes on until pi settles, over retries, compactions and queued messages. A message sent
@@ -22,6 +28,7 @@
 
 mod dialog;
 mod launch;
+mod reader;
 mod tools;
 mod wire;
 
@@ -47,6 +54,8 @@ use crate::launch::{
 use crate::request::{QuestionAnswer, RequestId};
 use crate::version_notice::SessionVersionNotice;
 
+pub use reader::{PiEntries, PiReader};
+
 use wire::{Dialog, StopReason, WireEvent};
 
 /// Drives one pi process.
@@ -67,6 +76,9 @@ pub struct PiAdapter {
     requests_sent: u64,
     /// Requests pi hasn't answered, except prompts, by the id they were sent with.
     requests: BTreeMap<String, Request>,
+    /// The anchor that each unanswered [`PiAdapter::request_entries`] asked after.
+    #[serde(default)]
+    entry_requests: BTreeMap<String, Option<Anchor>>,
     /// Messages pi hasn't added to the session, in the order they were sent.
     prompts: Vec<Prompt>,
     steering: Queue,
@@ -91,6 +103,9 @@ pub struct PiAdapter {
     held: Option<HeldMessage>,
     /// The entry of the last assistant message.
     calls_anchor: Option<Anchor>,
+    /// The last entry added in the running Turn.
+    #[serde(default)]
+    last_entry: Option<Anchor>,
     open_calls: BTreeMap<String, OpenCall>,
     dialogs: Vec<OpenDialog>,
     outputs: VecDeque<AdapterOutput>,
@@ -338,6 +353,7 @@ impl PiAdapter {
             lines: LineBuffer::default(),
             requests_sent: 0,
             requests: BTreeMap::new(),
+            entry_requests: BTreeMap::new(),
             prompts: Vec::new(),
             steering: Queue::default(),
             follow_up: Queue::default(),
@@ -351,12 +367,26 @@ impl PiAdapter {
             message: None,
             held: None,
             calls_anchor: None,
+            last_entry: None,
             open_calls: BTreeMap::new(),
             dialogs: Vec::new(),
             outputs: VecDeque::new(),
         };
         adapter.request_own(Request::State, |id| json!({"id": id, "type": "get_state"}));
         adapter
+    }
+
+    /// Asks pi for the entries of its session after the one that `after` names, or for all of
+    /// them. The answer comes out as [`AdapterOutput::Entries`], which
+    /// [`PiReader::read_running`] reads. The holder writes each `command_id` once.
+    pub fn request_entries(&mut self, command_id: CommandId, after: Option<&Anchor>) {
+        let mut record = json!({"id": command_id, "type": "get_entries"});
+        if let Some(anchor) = after {
+            record["since"] = Value::String(anchor.value.clone());
+        }
+        self.entry_requests
+            .insert(command_id.to_string(), after.cloned());
+        self.write(command_id, &record);
     }
 
     fn emit(&mut self, anchor: Option<Anchor>, kind: EventKind) {
@@ -528,10 +558,34 @@ impl PiAdapter {
             self.reclaim_queued();
         } else if let Some(request) = self.requests.remove(&id) {
             self.handle_request_response(request, result);
+        } else if let Some(after) = self.entry_requests.remove(&id) {
+            self.put_out_entries(CommandId::new(id), after, result);
         } else {
             return self.emit_unrecognized(wire::wire_type(&raw), raw);
         }
         self.send_deferred();
+    }
+
+    /// Puts out pi's answer to [`request_entries`](Self::request_entries). One it refused says
+    /// nothing in the Thread, because the session file answers then.
+    fn put_out_entries(
+        &mut self,
+        command_id: CommandId,
+        after: Option<Anchor>,
+        result: Result<Value, String>,
+    ) {
+        let mut data = result.unwrap_or_default();
+        let entries = match data.get_mut("entries").map(Value::take) {
+            Some(Value::Array(entries)) => Some(entries),
+            _ => None,
+        };
+        self.outputs.push_back(AdapterOutput::Entries(PiEntries {
+            command_id,
+            session_id: self.session_id.clone(),
+            after,
+            entries,
+            leaf_id: data["leafId"].as_str().map(str::to_owned),
+        }));
     }
 
     /// Handles what pi did with the prompt at this index: it started on it, queued it, had an
@@ -727,6 +781,7 @@ impl PiAdapter {
                 timestamp,
             } => {
                 let anchor = Anchor::pi_entry_id(id);
+                self.last_entry = Some(anchor.clone());
                 if role == "assistant" {
                     self.calls_anchor = Some(anchor.clone());
                 }
@@ -888,15 +943,16 @@ impl PiAdapter {
     }
 
     fn end_turn(&mut self, outcome: TurnOutcome) {
-        self.fail_open_calls();
+        let anchor = self.last_entry.take();
+        self.fail_open_calls(anchor.as_ref());
         self.interrupting = false;
         if self.turn.take().is_none() {
             return;
         }
         if let Some(usage) = std::mem::take(&mut self.usage).event() {
-            self.emit(None, usage);
+            self.emit(anchor.clone(), usage);
         }
-        self.emit(None, EventKind::TurnFinished { outcome });
+        self.emit(anchor, EventKind::TurnFinished { outcome });
     }
 
     fn update_queues(&mut self, steering: Vec<String>, follow_up: Vec<String>) {
@@ -1048,13 +1104,7 @@ impl PiAdapter {
 
     fn start_call(&mut self, call_id: String, tool_name: String, input: Value) {
         self.ensure_turn();
-        let started = EventKind::ToolCallStarted {
-            call_id: ToolCallId::new(&call_id),
-            tool_kind: tools::kind(&tool_name),
-            title: tools::title(&tool_name, &input),
-            tool_name: tool_name.clone(),
-            input,
-        };
+        let started = tools::started(&call_id, tool_name.clone(), input);
         let call = OpenCall {
             tool_name,
             output: String::new(),
@@ -1105,14 +1155,14 @@ impl PiAdapter {
     }
 
     /// Fails the calls that will never get a result.
-    fn fail_open_calls(&mut self) {
+    fn fail_open_calls(&mut self, anchor: Option<&Anchor>) {
         for call_id in std::mem::take(&mut self.open_calls).into_keys() {
             let failed = EventKind::ToolCallFinished {
                 call_id: ToolCallId::new(call_id),
                 status: ToolCallStatus::Failed,
                 result: None,
             };
-            self.emit(None, failed);
+            self.emit(anchor.cloned(), failed);
         }
     }
 
