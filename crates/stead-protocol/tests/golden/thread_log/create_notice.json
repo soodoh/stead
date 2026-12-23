@@ -1,0 +1,15 @@
+{
+	"seq": 36,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000036",
+			"session_index": 0,
+			"origin": "live",
+			"type": "notice",
+			"level": "warning",
+			"text": "Couldn't fetch origin/main, so the Worktree starts from the last known one."
+		}
+	}
+}

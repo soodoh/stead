@@ -1,0 +1,15 @@
+{
+	"seq": 28,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000028",
+			"session_index": 0,
+			"origin": "live",
+			"type": "rewind",
+			"rewind_id": "01KCRT0000RWND000000000001",
+			"target_item_id": "01KCRT0000ITEM000000000002"
+		}
+	}
+}

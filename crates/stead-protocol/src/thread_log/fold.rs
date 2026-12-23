@@ -148,9 +148,29 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
             Patch::SetStatus { status },
             ItemKind::ToolCall {
                 status: current, ..
+            }
+            | ItemKind::SubagentStarted {
+                status: current, ..
             },
         ) => {
             *current = *status;
+        }
+        (Patch::SetPlan { text }, ItemKind::Plan { text: current }) => current.clone_from(text),
+        (Patch::SetTodos { todos }, ItemKind::TodoList { todos: current }) => {
+            current.clone_from(todos);
+        }
+        (
+            Patch::SetContextUsage {
+                used_tokens,
+                window_tokens,
+            },
+            ItemKind::ContextUsage {
+                used_tokens: used,
+                window_tokens: window,
+            },
+        ) => {
+            *used = *used_tokens;
+            *window = *window_tokens;
         }
         (Patch::SetAnchor { anchor }, _) => item.anchor = Some(anchor.clone()),
         (Patch::SetTurn { turn_id }, _) => item.turn_id = Some(turn_id.clone()),
@@ -172,7 +192,15 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
                 },
             });
         }
-        (Patch::AppendText { .. } | Patch::AppendOutput { .. } | Patch::SetStatus { .. }, _) => {}
+        (
+            Patch::AppendText { .. }
+            | Patch::AppendOutput { .. }
+            | Patch::SetStatus { .. }
+            | Patch::SetPlan { .. }
+            | Patch::SetTodos { .. }
+            | Patch::SetContextUsage { .. },
+            _,
+        ) => {}
     }
     None
 }

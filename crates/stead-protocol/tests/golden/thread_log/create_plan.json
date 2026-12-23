@@ -1,0 +1,15 @@
+{
+	"seq": 22,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000022",
+			"session_index": 0,
+			"origin": "live",
+			"type": "plan",
+			"text": "# Fix the build\n\n1. Read the error\n2. Fix it"
+		}
+	}
+}
