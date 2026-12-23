@@ -112,6 +112,44 @@ fn unknown_fields_survive_a_round_trip_at_every_level() {
 }
 
 #[test]
+fn a_tab_of_an_unknown_kind_keeps_its_kind_name_and_all_its_json() {
+    let layout = golden("unknown_tabs");
+    let unknown = |id: &str, kind: &str, extra: Value| Tab {
+        id: TabId::new(id),
+        kind: TabKind::Unknown {
+            kind: kind.to_owned(),
+            extra: extra.as_object().unwrap().clone(),
+        },
+    };
+    let expected = [
+        unknown(
+            "tab_01",
+            "browser",
+            json!({
+                "name": 7,
+                "root": { "pane": "trm_01" },
+                "tabs": [{ "scroll": 0.1, "url": "http://localhost:3000/" }, null],
+                "zoom": 1.0,
+            }),
+        ),
+        Tab {
+            id: TabId::new("tab_02"),
+            kind: TabKind::Terminal {
+                name: None,
+                root: pane("trm_01"),
+                extra: Default::default(),
+            },
+        },
+        // The name isn't special: a Tab can be of a kind called `unknown`.
+        unknown("tab_03", "unknown", json!({})),
+    ];
+    assert_eq!(layout.tabs, expected);
+    // The browser Tab's `root` isn't a Pane, so `trm_01` is only in the terminal Tab.
+    assert_eq!(layout.terminals(), [&TerminalId::new("trm_01")]);
+    assert_eq!(layout.validate(|_| true), Ok(()));
+}
+
+#[test]
 fn another_version_is_rejected_before_its_shape_is_read() {
     let later = json!({ "version": 2, "tabs": { "by": "someone else" } });
     assert_eq!(
@@ -144,13 +182,29 @@ fn a_document_of_the_wrong_shape_is_malformed() {
         ),
         (
             "/tabs/0",
-            json!({ "id": "tab_01", "kind": "conversation" }),
-            "unknown variant `conversation`",
+            json!({ "kind": "browser" }),
+            "missing field `id`",
+        ),
+        (
+            "/tabs/0",
+            json!({ "id": 1, "kind": "browser" }),
+            "invalid type: integer `1`",
+        ),
+        ("/tabs/0", json!({ "id": "tab_01" }), "missing field `kind`"),
+        (
+            "/tabs/0",
+            json!({ "id": "tab_01", "kind": null }),
+            "invalid type: null",
         ),
         (
             "/tabs/0",
             json!({ "id": "tab_01", "kind": "terminal", "name": null }),
             "missing field `root`",
+        ),
+        (
+            "/tabs/0/root/children/0/node",
+            json!({ "browser": "http://localhost:3000/" }),
+            "needs either a `pane` or a `split`",
         ),
         (
             "/tabs/0/root",
