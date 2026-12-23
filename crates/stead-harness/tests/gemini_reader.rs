@@ -41,9 +41,14 @@ impl Home {
 
     /// A home holding the recorded session.
     fn recorded() -> Self {
+        Self::recorded_by(VERSION)
+    }
+
+    /// A home holding the session that the Gemini CLI of `version` recorded.
+    fn recorded_by(version: &str) -> Self {
         let home = Self::new();
         copy(
-            &fixtures().join(VERSION).join("session"),
+            &fixtures().join(version).join("session"),
             &home.0.path().join(".gemini"),
         );
         home
@@ -154,17 +159,21 @@ fn lines(events: &[SessionEvent]) -> Vec<String> {
 
 #[test]
 fn recorded_session_reads_as_pinned() {
-    let name = format!("{VERSION}/session");
-    let events: String = Home::recorded()
-        .read(SESSION)
-        .iter()
-        .map(|event| serde_json::to_string(event).unwrap() + "\n")
-        .collect();
-    let pinned = fixtures().join(format!("{name}.events.jsonl"));
-    if std::env::var("UPDATE_HARNESS_EVENTS").is_ok_and(|updated| updated == name) {
-        fs::write(&pinned, &events).unwrap();
+    let updated = std::env::var("UPDATE_HARNESS_EVENTS").unwrap_or_default();
+    for version in fs::read_dir(fixtures()).unwrap() {
+        let version = version.unwrap().file_name().into_string().unwrap();
+        let name = format!("{version}/session");
+        let events: String = Home::recorded_by(&version)
+            .read(SESSION)
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap() + "\n")
+            .collect();
+        let pinned = fixtures().join(format!("{name}.events.jsonl"));
+        if updated == name {
+            fs::write(&pinned, &events).unwrap();
+        }
+        assert_eq!(events, fs::read_to_string(&pinned).unwrap(), "{name}");
     }
-    assert_eq!(events, fs::read_to_string(&pinned).unwrap());
 }
 
 #[test]
