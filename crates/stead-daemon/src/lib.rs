@@ -17,6 +17,7 @@
 //! - [`startup`]: the ordered recovery start;
 //! - [`upgrade`]: replacing this Steady with another in place;
 //! - [`mapper`]: Harness events mapped into Thread log entries;
+//! - [`t3_store`]: T3 Code's store, read for Migration's metadata overlay;
 //! - [`logging`]: JSON-lines logs rotated by size;
 //! - [`build`]: the build identity `steady --build` prints.
 #![deny(missing_docs)]
@@ -38,5 +39,6 @@ pub mod serve;
 pub mod session;
 pub mod start;
 pub mod startup;
+pub mod t3_store;
 pub mod threads;
 pub mod upgrade;
