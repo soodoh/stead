@@ -10,21 +10,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{Harness, Location, Problems, ProviderInstance, count};
+use super::{Harness, Location, Problems, ProviderInstance, count, expand_home};
 
-/// The drivers T3 has an instance of, under the driver's name, without being told.
-const DEFAULT_INSTANCES: [&str; 3] = ["antigravity", "claudeAgent", "codex"];
+/// The drivers Stead has a Harness for that T3 has an instance of, under the driver's name,
+/// without being told.
+const DEFAULT_INSTANCES: [&str; 5] = ["antigravity", "claudeAgent", "codex", "opencode", "pi"];
 
+/// A Project's settings only turn these instances on or off, so they aren't read.
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Settings {
-    provider_instances: BTreeMap<String, Instance>,
-    project_settings_overrides: BTreeMap<String, ProjectOverrides>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct ProjectOverrides {
     provider_instances: BTreeMap<String, Instance>,
 }
 
@@ -49,11 +44,15 @@ struct Variable {
 /// Why an instance's home isn't known.
 struct Secret;
 
-/// The instances whose Harness Stead has, by id.
-pub(super) fn instances(
-    location: &Location,
-    problems: &mut Problems,
-) -> io::Result<Vec<ProviderInstance>> {
+/// What the settings say of the instances whose Harness Stead has.
+pub(super) struct Providers {
+    /// Those whose home is known, by id.
+    pub(super) instances: Vec<ProviderInstance>,
+    /// The Harness each one runs, by id.
+    pub(super) harnesses: BTreeMap<String, Harness>,
+}
+
+pub(super) fn providers(location: &Location, problems: &mut Problems) -> io::Result<Providers> {
     let settings = match fs::read(location.userdata.join("settings.json")) {
         Ok(json) => serde_json::from_slice(&json).unwrap_or_else(|_| {
             count(problems, "T3's settings are not in the expected shape");
@@ -63,13 +62,7 @@ pub(super) fn instances(
         Err(error) => return Err(error),
     };
 
-    // A Project's settings can add an instance, but not change one the settings already have.
     let mut all = settings.provider_instances;
-    for overrides in settings.project_settings_overrides.into_values() {
-        for (id, instance) in overrides.provider_instances {
-            all.entry(id).or_insert(instance);
-        }
-    }
     for driver in DEFAULT_INSTANCES {
         all.entry(driver.to_owned()).or_insert_with(|| Instance {
             driver: driver.to_owned(),
@@ -77,17 +70,23 @@ pub(super) fn instances(
         });
     }
 
-    let mut instances = Vec::new();
+    let mut providers = Providers {
+        instances: Vec::new(),
+        harnesses: BTreeMap::new(),
+    };
     for (id, instance) in all {
         let Some(harness) = harness(&instance) else {
             continue;
         };
+        providers.harnesses.insert(id.clone(), harness);
         match home(location, &id, harness, &instance) {
-            Ok(home) => instances.push(ProviderInstance { id, harness, home }),
+            Ok(home) => providers
+                .instances
+                .push(ProviderInstance { id, harness, home }),
             Err(Secret) => count(problems, "a provider instance's home is stored as a secret"),
         }
     }
-    Ok(instances)
+    Ok(providers)
 }
 
 /// The Harness an instance runs, if Stead has it.
@@ -127,11 +126,7 @@ fn home(
     }
 
     // T3 expands `~` to its own user's home, in settings and variables alike.
-    let expand = |path: &str| match path.strip_prefix('~') {
-        Some("") => location.user_home.clone(),
-        Some(rest) if rest.starts_with('/') => location.user_home.join(&rest[1..]),
-        _ => location.user_home.join(path),
-    };
+    let expand = |path: &str| expand_home(path, &location.user_home, &location.user_home);
     let variable = |name: &str| match instance.environment.iter().rfind(|v| v.name == name) {
         Some(variable) if variable.sensitive && variable.value.is_empty() => Err(Secret),
         Some(variable) if !variable.value.trim().is_empty() => {
@@ -145,7 +140,7 @@ fn home(
     };
     let user_home = || Ok(variable("HOME")?.unwrap_or_else(|| location.user_home.clone()));
     // What the settings say, or else the variable, or else the usual place.
-    let first_of = |setting: Option<&str>, name: &str, usual: &str| match setting {
+    let configured = |setting: Option<&str>, name: &str, usual: &str| match setting {
         Some(path) => Ok(expand(path)),
         None => match variable(name)? {
             Some(path) => Ok(path),
@@ -154,15 +149,15 @@ fn home(
     };
 
     match harness {
-        Harness::Claude => first_of(setting("homePath"), "CLAUDE_CONFIG_DIR", ".claude"),
+        Harness::Claude => configured(setting("homePath"), "CLAUDE_CONFIG_DIR", ".claude"),
         // With a shadow home, T3 shares the sessions of the home the settings name.
         Harness::Codex if setting("shadowHomePath").is_some() => match setting("homePath") {
             Some(path) => Ok(expand(path)),
             None => Ok(user_home()?.join(".codex")),
         },
-        Harness::Codex => first_of(setting("homePath"), "CODEX_HOME", ".codex"),
-        Harness::Agy => first_of(None, "GEMINI_HOME", ".gemini"),
-        Harness::Pi => first_of(None, "PI_CODING_AGENT_DIR", ".pi/agent"),
+        Harness::Codex => configured(setting("homePath"), "CODEX_HOME", ".codex"),
+        Harness::Agy => configured(None, "GEMINI_HOME", ".gemini"),
+        Harness::Pi => configured(None, "PI_CODING_AGENT_DIR", ".pi/agent"),
         Harness::Opencode => match variable("XDG_DATA_HOME")? {
             Some(data) => Ok(data.join("opencode")),
             None => Ok(user_home()?.join(".local/share/opencode")),
@@ -172,6 +167,6 @@ fn home(
             Some(home) => Ok(home.join(".gemini")),
             None => Ok(user_home()?.join(".gemini")),
         },
-        Harness::Copilot => first_of(None, "COPILOT_HOME", ".copilot"),
+        Harness::Copilot => configured(None, "COPILOT_HOME", ".copilot"),
     }
 }

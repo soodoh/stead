@@ -125,10 +125,10 @@ fn instance(id: &str, harness: Harness, home: impl Into<PathBuf>) -> ProviderIns
     }
 }
 
-fn session(provider: &str, harness: Option<Harness>, native_id: &str) -> NativeSession {
+fn session(driver: &str, harness: Option<Harness>, native_id: &str) -> NativeSession {
     NativeSession {
-        provider: provider.to_owned(),
-        instance: provider.to_owned(),
+        driver: driver.to_owned(),
+        instance: driver.to_owned(),
         harness,
         native_id: native_id.to_owned(),
     }
@@ -358,14 +358,14 @@ fn each_provider_instance_has_its_harness_and_home() {
                 Harness::Agy,
                 agy("b3df330cd1c917804029b268a89ac19f4a7b8292945fd289a84d347ad74154fb")
             ),
-            // T3 has a default instance of these three whether or not the settings list it.
+            // T3 has a default instance of its own drivers whether or not the settings
+            // list it, and a Project's settings only turn an instance on or off.
             instance(
                 "antigravity",
                 Harness::Agy,
                 agy("ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32")
             ),
             instance("claude-env", Harness::Claude, "/made-up/claude-env"),
-            instance("claude-project", Harness::Claude, "/made-up/claude-project"),
             instance("claude-work", Harness::Claude, user("claude-work")),
             instance("claudeAgent", Harness::Claude, user(".claude")),
             instance("codex", Harness::Codex, user(".codex")),
@@ -378,6 +378,7 @@ fn each_provider_instance_has_its_harness_and_home() {
                 Harness::GeminiCli,
                 "/made-up/gemini-user/.gemini"
             ),
+            instance("opencode", Harness::Opencode, user(".local/share/opencode")),
             instance(
                 "opencode-work",
                 Harness::Opencode,
@@ -394,7 +395,7 @@ fn a_session_of_an_acp_instance_belongs_to_the_harness_the_instance_runs() {
         assert_eq!(
             thread(overlay, "thread-acp").sessions,
             [NativeSession {
-                provider: "acpRegistry".to_owned(),
+                driver: "acpRegistry".to_owned(),
                 instance: "copilot-work".to_owned(),
                 harness: Some(Harness::Copilot),
                 native_id: "copilot-session".to_owned(),
@@ -410,7 +411,7 @@ fn settings_it_cannot_use_are_counted_and_the_threads_are_still_read() {
     let ids = |overlay: &Overlay| -> Vec<String> {
         overlay.instances.iter().map(|i| i.id.clone()).collect()
     };
-    let defaults = ["antigravity", "claudeAgent", "codex"];
+    let defaults = ["antigravity", "claudeAgent", "codex", "opencode", "pi"];
 
     fs::remove_file(home.settings()).unwrap();
     let overlay = home.overlay();
@@ -436,7 +437,7 @@ fn settings_it_cannot_use_are_counted_and_the_threads_are_still_read() {
     )
     .unwrap();
     let overlay = home.overlay();
-    assert_eq!(ids(&overlay), ["antigravity", "codex"]);
+    assert_eq!(ids(&overlay), ["antigravity", "codex", "opencode", "pi"]);
     assert_eq!(
         overlay
             .problems
@@ -452,7 +453,7 @@ fn its_summary_is_counts_and_nothing_from_the_store() {
     assert_eq!(
         home.read().summary(),
         "T3 store: read at schema version 164
-provider instances: 12 (Claude 4, Codex 2, agy 2, pi 1, opencode 1, Gemini CLI 1, Copilot 1)
+provider instances: 12 (Claude 3, Codex 2, agy 2, pi 1, opencode 2, Gemini CLI 1, Copilot 1)
 Projects: 2
 threads: 12
   pinned: 1
@@ -520,4 +521,23 @@ fn t3s_home_is_dot_t3_unless_t3code_home_says_otherwise() {
         );
     }
     assert_eq!(resolve(&[("T3CODE_HOME", "/srv/t3")]), None);
+}
+
+#[test]
+fn an_instance_whose_home_is_secret_still_names_its_sessions_harness() {
+    let home = T3Home::new();
+    let _t3 = home.generate(TESTED_SCHEMA_VERSIONS[0]);
+    fs::write(
+        home.settings(),
+        r#"{"providerInstances": {"copilot-work": {"driver": "acpRegistry",
+            "config": {"agentId": "github-copilot-cli"},
+            "environment": [{"name": "COPILOT_HOME", "value": "", "sensitive": true}]}}}"#,
+    )
+    .unwrap();
+    let overlay = home.overlay();
+    assert!(overlay.instances.iter().all(|i| i.id != "copilot-work"));
+    assert_eq!(
+        thread(&overlay, "thread-acp").sessions[0].harness,
+        Some(Harness::Copilot)
+    );
 }

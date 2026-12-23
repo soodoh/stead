@@ -70,11 +70,9 @@
 	"projectSettingsOverrides": {
 		"project-tools": {
 			"providerInstances": {
-				"claude-project": {
-					"driver": "claudeAgent",
-					"config": { "homePath": "/made-up/claude-project" }
-				},
-				"claude-work": { "driver": "claudeAgent", "enabled": true }
+				"claudeAgent": { "enabled": true },
+				"codex": { "enabled": false },
+				"made-up-instance": { "enabled": true }
 			}
 		}
 	}

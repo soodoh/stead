@@ -1,26 +1,23 @@
 //! The store's threads, from T3's projections of them. Only the columns and payload fields
 //! named here are read.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use rusqlite::{Connection, Row};
+use serde_json::Value;
 
-use super::{
-    Harness, NativeSession, Problems, ProviderInstance, PullRequest, T3Project, T3Thread, Worktree,
-    count,
-};
+use super::{Harness, NativeSession, Problems, PullRequest, T3Project, T3Thread, Worktree, count};
 
 /// Every thread that isn't deleted, oldest first.
 pub(super) fn read(
     store: &Connection,
-    instances: &[ProviderInstance],
+    harnesses: &BTreeMap<String, Harness>,
     problems: &mut Problems,
 ) -> rusqlite::Result<Vec<T3Thread>> {
     let projects = projects(store)?;
     let workflow_runs = workflow_runs(store)?;
-    let mut sessions = sessions(store, instances, problems)?;
-    let mut pull_requests = pull_requests(store, problems)?;
+    let mut sessions = sessions(store, harnesses, problems)?;
     let provider_thread_owners = provider_thread_owners(store)?;
 
     // A payload that isn't JSON reads as an empty one, so the thread's columns still count.
@@ -43,7 +40,8 @@ pub(super) fn read(
                 json_extract(payload, '$.forkedFrom.type') AS fork_type,
                 json_extract(payload, '$.forkedFrom.threadId') AS fork_thread,
                 json_extract(payload, '$.forkedFrom.providerThreadId') AS fork_provider_thread,
-                json_extract(payload, '$.workflowRun.runId') AS run_id
+                json_extract(payload, '$.workflowRun.runId') AS run_id,
+                json_extract(payload, '$.pullRequests') AS pull_requests
          FROM thread
          ORDER BY created_at, thread_id",
     )?;
@@ -81,7 +79,7 @@ pub(super) fn read(
             worktree,
             pinned: row.get("pinned")?,
             archived: row.get("archived")?,
-            pull_requests: pull_requests.remove(&id).unwrap_or_default(),
+            pull_requests: pull_requests(row.get("pull_requests")?, problems),
             sessions: sessions.remove(&id).unwrap_or_default(),
             subagent_of,
             forked_from: forked_from(row, &provider_thread_owners, problems)?,
@@ -138,7 +136,7 @@ fn workflow_runs(store: &Connection) -> rusqlite::Result<HashMap<String, bool>> 
 /// for a session, which never ran, so each session is listed once.
 fn sessions(
     store: &Connection,
-    instances: &[ProviderInstance],
+    harnesses: &BTreeMap<String, Harness>,
     problems: &mut Problems,
 ) -> rusqlite::Result<HashMap<String, Vec<NativeSession>>> {
     let mut statement = store.prepare(
@@ -161,7 +159,7 @@ fn sessions(
         let Some(native_id) = row.get::<_, Option<String>>(3)? else {
             continue;
         };
-        let (Some(thread), Some(provider), Some(instance)) = (
+        let (Some(thread), Some(driver), Some(instance)) = (
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
             row.get::<_, Option<String>>(2)?,
@@ -175,20 +173,15 @@ fn sessions(
         let of_thread = sessions.entry(thread).or_default();
         if of_thread
             .iter()
-            .any(|known| known.provider == provider && known.native_id == native_id)
+            .any(|known| known.driver == driver && known.native_id == native_id)
         {
             continue;
         }
         // Only its instance says which Harness an ACP session belongs to.
-        let harness = Harness::of_driver(&provider).or_else(|| {
-            instances
-                .iter()
-                .find(|known| known.id == instance)
-                .map(|known| known.harness)
-        });
+        let harness = Harness::of_driver(&driver).or_else(|| harnesses.get(&instance).copied());
         of_thread.push(NativeSession {
             harness,
-            provider,
+            driver,
             instance,
             native_id,
         });
@@ -208,43 +201,22 @@ fn provider_thread_owners(store: &Connection) -> rusqlite::Result<HashMap<String
         .collect()
 }
 
-/// Each thread's linked PRs, in the order T3 keeps them.
-fn pull_requests(
-    store: &Connection,
-    problems: &mut Problems,
-) -> rusqlite::Result<HashMap<String, Vec<PullRequest>>> {
-    let mut statement = store.prepare(
-        "SELECT thread_id,
-                json_extract(link.value, '$.host'),
-                json_extract(link.value, '$.repository'),
-                json_extract(link.value, '$.number'),
-                json_extract(link.value, '$.url')
-         FROM orchestration_v2_projection_threads AS thread,
-              json_each(
-                  CASE WHEN json_valid(thread.payload_json) THEN thread.payload_json ELSE '{}' END,
-                  '$.pullRequests'
-              ) AS link
-         WHERE thread.deleted_at IS NULL AND link.type = 'object'
-         ORDER BY thread_id, link.key",
-    )?;
-    let mut rows = statement.query([])?;
-    let mut links: HashMap<String, Vec<PullRequest>> = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let link = (|| {
-            Some(PullRequest {
-                host: row.get(1).ok()?,
-                repository: row.get(2).ok()?,
-                number: u64::try_from(row.get::<_, i64>(3).ok()?).ok()?,
-                url: row.get(4).ok()?,
-            })
-        })();
-        match link {
-            Some(link) => links.entry(row.get(0)?).or_default().push(link),
-            None => count(
-                problems,
-                "a PR link lacks a host, repository, number or URL",
-            ),
-        }
-    }
-    Ok(links)
+/// A thread's linked PRs, in the order T3 keeps them, from their JSON array.
+fn pull_requests(json: Option<String>, problems: &mut Problems) -> Vec<PullRequest> {
+    let links: Vec<Value> = json
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    links
+        .into_iter()
+        .filter_map(|link| {
+            serde_json::from_value(link)
+                .inspect_err(|_| {
+                    count(
+                        problems,
+                        "a PR link lacks a host, repository, number or URL",
+                    )
+                })
+                .ok()
+        })
+        .collect()
 }

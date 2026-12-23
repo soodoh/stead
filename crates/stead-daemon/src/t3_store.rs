@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
 
 mod settings;
 mod summary;
@@ -54,17 +55,22 @@ impl Location {
         let t3 = variable("T3CODE_HOME").unwrap_or_default();
         let t3 = match t3.to_str().map(str::trim) {
             Some("") => user_home.join(".t3"),
-            Some("~") => user_home.clone(),
-            Some(path) => match path.strip_prefix("~/") {
-                Some(rest) => user_home.join(rest),
-                None => cwd.join(path),
-            },
+            Some(path) => expand_home(path, &user_home, cwd),
             None => cwd.join(t3),
         };
         Some(Self {
             userdata: t3.join("userdata"),
             user_home,
         })
+    }
+}
+
+/// A path as T3 takes it: `~` is the user's home, and a relative path is under `base`.
+fn expand_home(path: &str, user_home: &Path, base: &Path) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some("") => user_home.to_owned(),
+        Some(rest) if rest.starts_with('/') => user_home.join(&rest[1..]),
+        _ => base.join(path),
     }
 }
 
@@ -178,7 +184,7 @@ pub struct Worktree {
 }
 
 /// A PR linked to a thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct PullRequest {
     /// The forge's host.
     pub host: String,
@@ -193,8 +199,9 @@ pub struct PullRequest {
 /// A Harness session a thread used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeSession {
-    /// T3's name for the provider that ran it, such as `claudeAgent`.
-    pub provider: String,
+    /// T3's driver that ran it, such as `claudeAgent`: the provider in T3's (provider,
+    /// native id).
+    pub driver: String,
     /// The id of the provider instance that ran it.
     pub instance: String,
     /// The Harness it belongs to, if Stead has it.
@@ -204,7 +211,7 @@ pub struct NativeSession {
 }
 
 /// A Harness Stead drives, as far as T3 can run it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Harness {
     /// Claude Code.
     Claude,
@@ -223,6 +230,18 @@ pub enum Harness {
 }
 
 impl Harness {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Agy => "agy",
+            Self::Pi => "pi",
+            Self::Opencode => "opencode",
+            Self::GeminiCli => "Gemini CLI",
+            Self::Copilot => "Copilot",
+        }
+    }
+
     /// The Harness a T3 driver runs, when the driver alone says so.
     fn of_driver(driver: &str) -> Option<Self> {
         match driver {
@@ -285,8 +304,11 @@ pub fn read(location: &Location) -> Result<T3Read, ReadError> {
     match found {
         Some(schema_version) if TESTED_SCHEMA_VERSIONS.contains(&schema_version) => {
             let mut problems = Problems::new();
-            let instances = settings::instances(location, &mut problems)?;
-            let threads = threads::read(&snapshot, &instances, &mut problems)?;
+            let settings::Providers {
+                instances,
+                harnesses,
+            } = settings::providers(location, &mut problems)?;
+            let threads = threads::read(&snapshot, &harnesses, &mut problems)?;
             Ok(T3Read::Read(Overlay {
                 schema_version,
                 instances,

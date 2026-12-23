@@ -1,19 +1,9 @@
 //! What a read found, as counts alone, for checking the reader against a real store.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::{Harness, Overlay, T3Read, T3Thread};
-
-const HARNESSES: [(Harness, &str); 7] = [
-    (Harness::Claude, "Claude"),
-    (Harness::Codex, "Codex"),
-    (Harness::Agy, "agy"),
-    (Harness::Pi, "pi"),
-    (Harness::Opencode, "opencode"),
-    (Harness::GeminiCli, "Gemini CLI"),
-    (Harness::Copilot, "Copilot"),
-];
+use super::{Overlay, T3Read, T3Thread};
 
 impl T3Read {
     /// What was found, as counts and schema problems. It holds nothing from the store but its
@@ -29,14 +19,15 @@ impl T3Read {
 
 fn counts(overlay: &Overlay) -> String {
     let threads = &overlay.threads;
-    let number = |counted: fn(&T3Thread) -> bool| threads.iter().filter(|t| counted(t)).count();
-    let instances: Vec<String> = HARNESSES
-        .iter()
-        .filter_map(|(harness, name)| {
-            let of_it = overlay.instances.iter().filter(|i| i.harness == *harness);
-            let count = of_it.count();
-            (count > 0).then(|| format!("{name} {count}"))
-        })
+    let threads_where =
+        |counted: fn(&T3Thread) -> bool| threads.iter().filter(|t| counted(t)).count();
+    let mut by_harness = BTreeMap::new();
+    for instance in &overlay.instances {
+        *by_harness.entry(instance.harness).or_insert(0) += 1;
+    }
+    let instances: Vec<String> = by_harness
+        .into_iter()
+        .map(|(harness, count)| format!("{} {count}", harness.name()))
         .collect();
     let projects: BTreeSet<_> = threads
         .iter()
@@ -66,18 +57,18 @@ native sessions: {}
         instances.join(", "),
         projects.len(),
         threads.len(),
-        number(|t| t.pinned),
-        number(|t| t.archived),
-        number(|t| t.worktree.is_some()),
-        number(|t| !t.pull_requests.is_empty()),
+        threads_where(|t| t.pinned),
+        threads_where(|t| t.archived),
+        threads_where(|t| t.worktree.is_some()),
+        threads_where(|t| !t.pull_requests.is_empty()),
         threads.iter().map(|t| t.pull_requests.len()).sum::<usize>(),
-        number(|t| t.forked_from.is_some()),
-        number(|t| t.subagent_of.is_some()),
-        number(|t| t.subagent_of.is_some() && t.sessions.is_empty()),
-        number(|t| t.workflow_run_ended.is_some()),
-        number(|t| t.workflow_run_ended == Some(true)),
+        threads_where(|t| t.forked_from.is_some()),
+        threads_where(|t| t.subagent_of.is_some()),
+        threads_where(|t| t.subagent_of.is_some() && t.sessions.is_empty()),
+        threads_where(|t| t.workflow_run_ended.is_some()),
+        threads_where(|t| t.workflow_run_ended == Some(true)),
         sessions().count(),
-        number(|t| t.sessions.len() > 1),
+        threads_where(|t| t.sessions.len() > 1),
         sessions().filter(|s| s.harness.is_none()).count(),
     );
     if overlay.problems.is_empty() {
