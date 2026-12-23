@@ -189,7 +189,7 @@ pub const DEFS: &[Def] = &[
     d!(Timeline, "queue", "Edit queued messages", ["Q"], []),
     // composer, typing (vim INSERT, emacs always)
     d!(Compose, "send", "Send / steer", ["Enter"], ["Enter"]),
-    d!(Compose, "queue_msg", "Popover: next · suggestion: accept · list item: indent", ["Tab"], ["Tab"]),
+    d!(Compose, "queue_msg", "Accept the popover's highlighted item, or the suggestion", ["Tab"], ["Tab"]),
     d!(Compose, "edit_queue", "Popover: previous · line up · sent messages", ["Up"], ["Up"]),
     d!(Compose, "newline", "New line (continues a list)", ["C-j", "S-Enter"], ["C-j", "S-Enter"]),
     d!(Compose, "paste_image", "Paste an image", ["C-v"], []),

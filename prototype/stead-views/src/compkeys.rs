@@ -159,9 +159,9 @@ impl App {
             let n = p.items.len();
             c.sel = c.sel.min(n - 1);
             match (k.code, ctrl, alt) {
-                (KeyCode::Down | KeyCode::Tab, false, false) | (KeyCode::Char('n'), true, false) => c.sel = (c.sel + 1) % n,
-                (KeyCode::Up | KeyCode::BackTab, false, false) | (KeyCode::Char('p'), true, false) => c.sel = (c.sel + n - 1) % n,
-                (KeyCode::Enter, false, false) if !k.modifiers.contains(Mods::SHIFT) => c.accept(&p, c.sel),
+                (KeyCode::Down, false, false) | (KeyCode::Char('n'), true, false) => c.sel = (c.sel + 1) % n,
+                (KeyCode::Up, false, false) | (KeyCode::Char('p'), true, false) => c.sel = (c.sel + n - 1) % n,
+                (KeyCode::Enter | KeyCode::Tab, false, false) if !k.modifiers.contains(Mods::SHIFT) => c.accept(&p, c.sel),
                 (KeyCode::Esc, ..) | (KeyCode::Char('g'), true, _) => c.closed = Some(p.start),
                 _ => return self.text_key(c, k, normal),
             }
@@ -232,17 +232,8 @@ impl App {
                     c.sel = 0;
                 }
             }
-            (KeyCode::Tab, false, false) => {
-                if c.closed.is_some() {
-                    c.closed = None;
-                } else if marker(&flat(&c.cells[ls..le]).iter().collect::<String>()).is_some() && !c.in_code(c.cur) {
-                    c.save();
-                    c.cells.splice(ls..ls, [Cell::Ch(' '), Cell::Ch(' ')]);
-                    c.cur += 2;
-                } else if c.in_code(c.cur) {
-                    c.insert("  ");
-                }
-            }
+            // kept free for another binding
+            (KeyCode::Tab, false, false) => {}
             (KeyCode::Char('v'), true, false) => {
                 c.save();
                 c.images += 1;
