@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use serde_json::{Map, Value};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use super::events;
 use crate::event::NativeSessionId;
@@ -476,10 +474,5 @@ pub(super) fn io_error(path: &Path, source: io::Error) -> ReaderError {
 
 /// The time Gemini CLI wrote, such as `2026-12-23T07:43:33.302Z`.
 pub(super) fn timestamp(value: &Value) -> Option<Timestamp> {
-    let nanos = OffsetDateTime::parse(value.as_str()?, &Rfc3339)
-        .ok()?
-        .unix_timestamp_nanos();
-    i64::try_from(nanos / 1_000_000)
-        .ok()
-        .map(Timestamp::from_unix_millis)
+    Timestamp::from_rfc3339(value.as_str()?)
 }
