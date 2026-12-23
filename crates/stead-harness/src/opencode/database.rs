@@ -1,12 +1,12 @@
 //! opencode's database, in either layout, as the sessions and messages the reader works on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, Row, params};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -18,17 +18,11 @@ use crate::reader::{FlagReason, ReaderError};
 /// How long a read waits for a lock opencode holds.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    /// 1.x, from 1.2 on.
-    V1,
-    /// 2.x.
-    V2,
-}
-
 pub(super) struct Database {
     connection: Connection,
-    layout: Layout,
+    /// Whether it has 1.x's tables, which 2.x keeps and no longer writes.
+    has_v1: bool,
+    has_v2: bool,
     path: PathBuf,
 }
 
@@ -42,12 +36,13 @@ pub(super) struct Session {
     pub(super) updated: i64,
     pub(super) fork: Option<Fork>,
     /// The first message of a revert that opencode has staged but not yet carried out.
-    revert: Option<String>,
+    pub(super) revert: Option<String>,
     /// When the running or last Turn started, and when the last one ended (2.x).
     pub(super) running_since: Option<i64>,
     pub(super) idle_since: Option<i64>,
-    /// Whether only its messages can say that a Turn is unfinished (1.x).
-    pub(super) has_no_markers: bool,
+    /// Whether 1.x's tables hold it, where only its messages can say that a Turn is
+    /// unfinished.
+    pub(super) is_v1: bool,
 }
 
 /// The fork a 2.x session records.
@@ -207,17 +202,15 @@ impl Database {
             |row| row.get(0),
         )?;
         let has = |name: &str| tables.iter().any(|table| table == name);
-        // An upgrade to 2.x keeps the 1.x tables, which it no longer writes.
-        let layout = if has("session_v2") {
-            Layout::V2
-        } else if has("session") && has("message") && has("part") {
-            Layout::V1
-        } else {
+        let has_v1 = has("session") && has("message") && has("part");
+        let has_v2 = has("session_v2");
+        if !has_v1 && !has_v2 {
             return Err(undecodable("it holds no opencode session tables"));
-        };
+        }
         Ok(Self {
             connection,
-            layout,
+            has_v1,
+            has_v2,
             path: path.to_owned(),
         })
     }
@@ -233,18 +226,48 @@ impl Database {
 
     /// Every session, oldest first.
     pub(super) fn sessions(&self) -> Result<Vec<Session>, ReaderError> {
-        let v2 = self.layout == Layout::V2;
-        let sql = match self.layout {
-            Layout::V1 => {
+        let mut sessions = Vec::new();
+        if self.has_v2 {
+            sessions = self.session_rows(
+                false,
                 "SELECT id, parent_id, title, directory, time_created, time_updated, revert, \
-                 NULL, NULL, NULL, NULL FROM session ORDER BY time_created, id"
-            }
-            Layout::V2 => {
+                 fork_session_id, fork_boundary, time_busy, time_idle FROM session_v2",
+            )?;
+        }
+        if self.has_v1 && !self.is_import_done()? {
+            let imported: BTreeSet<String> =
+                sessions.iter().map(|session| session.id.clone()).collect();
+            let rest = self.session_rows(
+                true,
                 "SELECT id, parent_id, title, directory, time_created, time_updated, revert, \
-                 fork_session_id, fork_boundary, time_busy, time_idle \
-                 FROM session_v2 ORDER BY time_created, id"
-            }
-        };
+                 NULL, NULL, NULL, NULL FROM session",
+            )?;
+            sessions.extend(
+                rest.into_iter()
+                    .filter(|session| !imported.contains(&session.id)),
+            );
+        }
+        sessions.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+        Ok(sessions)
+    }
+
+    /// Whether 2.x has brought every 1.x session into its own tables, after which one that is
+    /// only in 1.x's was deleted.
+    fn is_import_done(&self) -> Result<bool, ReaderError> {
+        if !self.has_v2 {
+            return Ok(false);
+        }
+        let states = self.rows(
+            "SELECT value FROM kv WHERE key = 'migration.v1-v2'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
+        Ok(states.iter().any(|state| {
+            serde_json::from_str::<Value>(state).is_ok_and(|state| state["phase"] == "completed")
+        }))
+    }
+
+    fn session_rows(&self, is_v1: bool, sql: &str) -> Result<Vec<Session>, ReaderError> {
         self.rows(sql, [], |row| {
             let title: Option<String> = row.get(2)?;
             let directory: String = row.get(3)?;
@@ -271,27 +294,27 @@ impl Database {
                     .map(|revert| revert.message_id),
                 running_since: row.get(9)?,
                 idle_since: row.get(10)?,
-                has_no_markers: !v2,
+                is_v1,
             })
         })
     }
 
     /// A session's own messages, in order, up to the one a staged revert starts at.
     pub(super) fn messages(&self, session: &Session) -> Result<Vec<Message>, ReaderError> {
-        let v2 = self.layout == Layout::V2;
-        let (messages, parts) = match self.layout {
-            Layout::V1 => (
+        let (messages, parts) = if session.is_v1 {
+            (
                 "SELECT id, 0, time_created, time_updated, data, NULL FROM message \
                  WHERE session_id = ?1 ORDER BY time_created, id",
                 "SELECT message_id, time_updated, data FROM part \
                  WHERE session_id = ?1 ORDER BY message_id, id",
-            ),
-            Layout::V2 => (
+            )
+        } else {
+            (
                 "SELECT id, seq, time_created, time_updated, data, type FROM session_message \
                  WHERE session_id = ?1 ORDER BY seq",
                 "SELECT message_id, time_updated, data FROM session_part \
                  WHERE session_id = ?1 ORDER BY message_id, ordinal",
-            ),
+            )
         };
 
         let mut parts_of: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
@@ -332,13 +355,12 @@ impl Database {
                 .iter()
                 .map(|part| json(part))
                 .collect::<Result<Vec<_>, _>>()?;
-            let body = if v2 {
-                v2_body(kind.unwrap_or_default(), data, parts)
-            } else {
-                v1_body(data, parts)
+            let (seq, body) = match kind {
+                Some(kind) => (seq, v2_body(kind, data, parts)),
+                None => (index, v1_body(data, parts)),
             };
             messages.push(Message {
-                seq: if v2 { seq } else { index },
+                seq,
                 id,
                 created,
                 updated: updated.max(parts_updated),
@@ -350,32 +372,27 @@ impl Database {
 
     /// The place of a message in its 2.x session, if the session still has it.
     pub(super) fn seq(&self, session: &str, message: &str) -> Result<Option<i64>, ReaderError> {
-        self.connection
-            .query_row(
-                "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
-                params![session, message],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| io_error(&self.path, io::Error::other(error)))
+        let found = self.rows(
+            "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+            params![session, message],
+            |row| row.get(0),
+        )?;
+        Ok(found.first().copied())
     }
 
-    /// The last message of a 2.x session up to `seq` that reads as at least one event.
-    pub(super) fn last_told_message(
+    /// When a message was made, if its session still has it.
+    pub(super) fn created(
         &self,
-        session: &str,
-        seq: i64,
-    ) -> Result<Option<String>, ReaderError> {
-        self.connection
-            .query_row(
-                "SELECT id FROM session_message WHERE session_id = ?1 AND seq <= ?2 \
-                 AND type IN ('user', 'assistant', 'shell', 'model-switched', 'idle') \
-                 ORDER BY seq DESC LIMIT 1",
-                params![session, seq],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| io_error(&self.path, io::Error::other(error)))
+        session: &Session,
+        message: &str,
+    ) -> Result<Option<i64>, ReaderError> {
+        let sql = if session.is_v1 {
+            "SELECT time_created FROM message WHERE session_id = ?1 AND id = ?2"
+        } else {
+            "SELECT time_created FROM session_message WHERE session_id = ?1 AND id = ?2"
+        };
+        let found = self.rows(sql, params![session.id, message], |row| row.get(0))?;
+        Ok(found.first().copied())
     }
 }
 
@@ -386,7 +403,13 @@ fn rows<T>(
     params: impl rusqlite::Params,
     decode: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, ReaderError> {
-    let failed = |error| io_error(path, io::Error::other(error));
+    let failed = |error| match error {
+        // The file reads fine, but a column holds something else than the reader decodes.
+        rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::Utf8Error(..) => undecodable(error.to_string()),
+        error => io_error(path, io::Error::other(error)),
+    };
     let mut statement = connection.prepare(sql).map_err(failed)?;
     let rows = statement
         .query_map(params, |row| decode(row))

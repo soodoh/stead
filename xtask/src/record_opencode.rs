@@ -99,7 +99,12 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(&path, transcript).map_err(io)?;
     println!("Wrote {}", path.display());
-    record::pin_events(root, "opencode", &format!("{version}/{scenario}"))
+    record::pin_events(
+        root,
+        "opencode",
+        "recorded_events_match",
+        &format!("{version}/{scenario}"),
+    )
 }
 
 /// The version `opencode --version` reports, such as `2.6.7`.

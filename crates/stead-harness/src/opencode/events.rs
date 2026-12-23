@@ -13,11 +13,13 @@ use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
 /// A session and its messages.
-pub(super) struct Thread<'a> {
+pub(super) struct SessionMessages<'a> {
     pub(super) session: &'a Session,
     pub(super) messages: Vec<Message>,
     /// Whether opencode is still adding to it.
-    pub(super) written: bool,
+    pub(super) being_written: bool,
+    /// For a fork, the place of the last message it copied.
+    pub(super) copied_through: Option<i64>,
 }
 
 /// The events of one message.
@@ -36,6 +38,11 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
         Some(_) => true,
         None => false,
     }
+}
+
+/// Whether a message is a prompt or a step of the answer to one.
+fn is_in_turn(body: &Body) -> bool {
+    matches!(body, Body::User(_) | Body::Assistant(_))
 }
 
 /// The body of a message that belongs to a Turn.
@@ -71,19 +78,19 @@ fn outcome_of(step: Option<&Assistant>) -> TurnOutcome {
 }
 
 /// The records of a session and its Subagents, in the order their messages were made. The
-/// session comes first in `threads`, and each Subagent's after the one that started it.
-pub(super) fn records(threads: &[Thread<'_>]) -> Vec<Record> {
+/// session comes first in `tree`, and each Subagent's after the one that started it.
+pub(super) fn records(tree: &[SessionMessages<'_>]) -> Vec<Record> {
     // The Subagents whose start a tool call already told.
     let mut started = BTreeSet::new();
     let mut told: Vec<VecDeque<Record>> = Vec::new();
-    for (index, thread) in threads.iter().enumerate() {
+    for (index, thread) in tree.iter().enumerate() {
         let scope_of =
-            |id: &str| (id != threads[0].session.id.as_str()).then(|| SubagentScope::new(id));
+            |id: &str| (id != tree[0].session.id.as_str()).then(|| SubagentScope::new(id));
         let teller = Teller {
             thread,
             scope: scope_of(&thread.session.id),
             parent_scope: thread.session.parent_id.as_deref().and_then(scope_of),
-            children: threads
+            children: tree
                 .iter()
                 .filter(|child| child.session.parent_id.as_ref() == Some(&thread.session.id))
                 .map(|child| child.session)
@@ -106,7 +113,7 @@ pub(super) fn records(threads: &[Thread<'_>]) -> Vec<Record> {
 }
 
 struct Teller<'a> {
-    thread: &'a Thread<'a>,
+    thread: &'a SessionMessages<'a>,
     /// The scope of its events, or `None` for the session being read.
     scope: Option<SubagentScope>,
     /// The scope of the session that started it.
@@ -165,7 +172,7 @@ impl Teller<'_> {
                 };
                 told.push_in(self.parent_scope.clone(), kind);
             }
-            if matches!(message.body, Body::User(_) | Body::Assistant(_)) && !open {
+            if is_in_turn(&message.body) && !open {
                 open = true;
                 last_step = None;
                 last_text = None;
@@ -232,15 +239,22 @@ impl Teller<'_> {
                     raw: raw.clone(),
                 }),
             }
+            // A Turn that a fork copied is over where the copies end.
+            let ends_the_copies = self.thread.copied_through.is_some_and(|last| {
+                message.seq <= last && messages.get(index + 1).is_none_or(|next| next.seq > last)
+            });
+            if open && ends_the_copies && ended.is_none() {
+                ended = Some(outcome_of(last_step));
+            }
             // A Turn without a marker ends where the model answered and the user spoke
             // next, or where the messages do.
-            if open && matches!(message.body, Body::User(_) | Body::Assistant(_)) {
+            if open && ended.is_none() && is_in_turn(&message.body) {
                 let ends = match messages[index + 1..].iter().find_map(turn_part) {
                     Some(Body::User(_)) => {
                         matches!(&message.body, Body::Assistant(step) if is_answer(step))
                     }
                     Some(_) => false,
-                    None => !self.thread.written,
+                    None => !self.thread.being_written,
                 };
                 if ends {
                     ended = Some(outcome_of(last_step));
@@ -311,7 +325,7 @@ impl Teller<'_> {
         let (status, result) = match &tool.state {
             ToolState::Completed(output) => (ToolCallStatus::Completed, Some(output)),
             ToolState::Failed(error) => (ToolCallStatus::Failed, Some(error)),
-            ToolState::Open if self.thread.written => return,
+            ToolState::Open if self.thread.being_written => return,
             ToolState::Open => (ToolCallStatus::Failed, None),
         };
         told.push(EventKind::ToolCallFinished {
@@ -333,7 +347,7 @@ impl Teller<'_> {
         });
         let status = match shell.succeeded {
             Some(true) => ToolCallStatus::Completed,
-            None if self.thread.written => return,
+            None if self.thread.being_written => return,
             _ => ToolCallStatus::Failed,
         };
         told.push(EventKind::ToolCallFinished {

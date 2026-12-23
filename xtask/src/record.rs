@@ -2,9 +2,9 @@
 //! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
 //! `opencode` is recorded from its database, in `record_opencode.rs`.
 //!
-//! Claude is driven through its adapter. The adapter writes everything that goes to the Harness, so a replay of the transcript must
-//! write the same bytes. The format is described in
-//! `crates/stead-harness/tests/claude_replay.rs`.
+//! Claude is driven through its adapter. The adapter writes everything that goes to the
+//! Harness, so a replay of the transcript must write the same bytes. The format is
+//! described in `crates/stead-harness/tests/claude_replay.rs`.
 //!
 //! Recording spends real tokens, on a cheap model, with the user's own login.
 
@@ -181,7 +181,12 @@ fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(&path, transcript).map_err(io)?;
     println!("Wrote {}", path.display());
-    pin_events(root, "claude", &format!("{version}/{}", scenario.name))
+    pin_events(
+        root,
+        "claude_replay",
+        "recorded_events_and_wire_bytes_match",
+        &format!("{version}/{}", scenario.name),
+    )
 }
 
 /// The version `claude --version` reports, such as `2.1.348`.
@@ -477,13 +482,9 @@ pub fn literals(
     literals
 }
 
-/// Writes the Harness events of the new transcript beside it, through the Harness's test of
-/// its fixtures.
-pub fn pin_events(root: &Path, harness: &str, transcript: &str) -> Result<(), String> {
-    let (test, name) = match harness {
-        "claude" => ("claude_replay", "recorded_events_and_wire_bytes_match"),
-        _ => ("opencode", "recorded_events_match"),
-    };
+/// Writes the Harness events of the new transcript beside it, through `name`, the test in
+/// `tests/<test>.rs` that pins them.
+pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
         .args(["test", "--locked", "-p", "stead-harness", "--test", test])

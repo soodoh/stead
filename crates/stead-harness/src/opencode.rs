@@ -11,7 +11,9 @@
 //! - A fork holds copies of the original's messages under new ids. Reading it with the anchor
 //!   of its [`ForkOrigin`] leaves the copies out. opencode 1.x records no forks.
 //! - opencode doesn't say whether a program has a session open, so a session counts as being
-//!   written when a Turn in it is unfinished and it changed in the last ten minutes.
+//!   written when a Turn in it is unfinished and it changed in the last hour.
+//! - While 2.x is still bringing 1.x's sessions into its own tables, the rest are read from
+//!   1.x's.
 //!
 //! Nothing is written to the database. While no write-ahead log holds data, it is opened as
 //! immutable, so that SQLite creates no file beside it. Otherwise SQLite needs the `-shm` file
@@ -25,7 +27,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use self::database::{Database, Message, Session};
-use self::events::{Record, Thread};
+use self::events::{Record, SessionMessages};
 use crate::event::{Anchor, AnchorKind, NativeSessionId, SubagentScope};
 use crate::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
@@ -33,7 +35,7 @@ use crate::reader::{
 use crate::time::Timestamp;
 
 /// How long a session with an unfinished Turn counts as being written after it last changed.
-const WRITING_WINDOW_MS: i64 = 10 * 60 * 1000;
+const WRITING_WINDOW_MS: i64 = 60 * 60 * 1000;
 
 /// Reads the opencode sessions in one data directory. The module docs say how.
 #[derive(Debug, Clone)]
@@ -86,28 +88,37 @@ fn read(
         .ok_or_else(|| ReaderError::SessionNotFound(session.clone()))?;
 
     // The session and every Subagent under it, each before its own.
-    let mut tree = vec![root];
+    let mut subtree = vec![root];
     let mut seen = BTreeSet::from([root.id.as_str()]);
     let mut next = 0;
-    while let Some(parent) = tree.get(next) {
-        for child in children.get(parent.id.as_str()).into_iter().flatten() {
-            if seen.insert(child.id.as_str()) {
-                tree.push(child);
+    while let Some(&parent) = subtree.get(next) {
+        // A staged revert takes back the Subagents started from its message on.
+        let reverted_from = match &parent.revert {
+            Some(message) => database.created(parent, message)?,
+            None => None,
+        };
+        for &child in children.get(parent.id.as_str()).into_iter().flatten() {
+            if reverted_from.is_none_or(|from| child.created < from) && seen.insert(&child.id) {
+                subtree.push(child);
             }
         }
         next += 1;
     }
-    let mut threads = Vec::new();
-    for found in tree {
+    let fork = fork_point(database, &sessions, root)?;
+    let mut tree = Vec::new();
+    for found in subtree {
         let messages = database.messages(found)?;
-        let written = is_being_written(found, &messages, now);
-        threads.push(Thread {
+        tree.push(SessionMessages {
             session: found,
+            being_written: is_being_written(found, &messages, now),
             messages,
-            written,
+            copied_through: fork
+                .as_ref()
+                .filter(|_| found.id == root.id)
+                .map(|fork| fork.copied_seq),
         });
     }
-    let mut records = events::records(&threads);
+    let mut records = events::records(&tree);
 
     if let Some(anchor) = after {
         let lost = || ReaderError::AnchorNotFound(anchor.clone());
@@ -120,7 +131,7 @@ fn read(
         if let Some(position) = position {
             records.drain(..=position);
         } else {
-            let fork = fork_point(database, root)?
+            let fork = fork
                 .filter(|fork| fork.at.as_ref() == Some(anchor))
                 .ok_or_else(lost)?;
             records.retain(|record| record.session_id != root.id || record.seq > fork.copied_seq);
@@ -151,17 +162,37 @@ struct ForkPoint {
     at: Option<Anchor>,
 }
 
-fn fork_point(database: &Database, session: &Session) -> Result<Option<ForkPoint>, ReaderError> {
+fn fork_point(
+    database: &Database,
+    sessions: &[Session],
+    session: &Session,
+) -> Result<Option<ForkPoint>, ReaderError> {
     let Some(fork) = &session.fork else {
+        return Ok(None);
+    };
+    let Some(original) = sessions.iter().find(|found| found.id == fork.session_id) else {
         return Ok(None);
     };
     let Some(boundary) = database.seq(&fork.session_id, &fork.message_id)? else {
         return Ok(None);
     };
     let copied_seq = boundary - i64::from(fork.before);
-    let at = database
-        .last_told_message(&fork.session_id, copied_seq)?
-        .map(Anchor::opencode_message_id);
+    let messages = match database.messages(original) {
+        Ok(messages) => messages,
+        // The original is flagged itself, and the fork's own messages still read.
+        Err(ReaderError::Flagged(_)) => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let told = events::records(&[SessionMessages {
+        session: original,
+        messages,
+        being_written: false,
+        copied_through: None,
+    }]);
+    let at = told
+        .iter()
+        .rfind(|record| record.seq <= copied_seq && !record.events.is_empty())
+        .map(|record| Anchor::opencode_message_id(&record.message_id));
     Ok(Some(ForkPoint { copied_seq, at }))
 }
 
@@ -175,7 +206,7 @@ fn last_write(session: &Session, messages: &[Message]) -> i64 {
 fn is_being_written(session: &Session, messages: &[Message], now: i64) -> bool {
     // An unset time sorts before every set one.
     let unfinished = session.running_since > session.idle_since
-        || (session.has_no_markers && events::awaits_more(messages));
+        || (session.is_v1 && events::awaits_more(messages));
     let changed = last_write(session, messages).max(session.running_since.unwrap_or_default());
     unfinished && now.saturating_sub(changed) < WRITING_WINDOW_MS
 }
@@ -242,7 +273,7 @@ fn discover(database: &Database, now: i64) -> Result<Vec<DiscoveredSession>, Rea
             if let Some(fork) = &session.fork {
                 found.fork = Some(ForkOrigin {
                     session_id: NativeSessionId::new(&fork.session_id),
-                    at: fork_point(database, session)?.and_then(|point| point.at),
+                    at: fork_point(database, &sessions, session)?.and_then(|point| point.at),
                 });
             }
             found.being_written = summary.being_written;

@@ -49,7 +49,15 @@ impl Home {
     /// The home as the recorded opencode left it.
     fn recorded(version: &str) -> Self {
         let home = Self::empty();
-        let database = home.database();
+        home.load(version);
+        home
+    }
+
+    /// Adds the tables and rows recorded for `version` to the database.
+    fn load(&self, version: &str) {
+        let mut database = self.database();
+        // One commit for the lot, rather than one for each row.
+        let database = database.transaction().unwrap();
         for line in fs::read_to_string(fixture(version)).unwrap().lines() {
             let record: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
             let (kind, value) = record.into_iter().next().unwrap();
@@ -75,7 +83,7 @@ impl Home {
             );
             database.execute(&insert, params_from_iter(values)).unwrap();
         }
-        home
+        database.commit().unwrap();
     }
 
     fn database(&self) -> Connection {
@@ -565,6 +573,90 @@ fn an_unanswered_prompt_leaves_the_turn_open_only_while_it_is_being_written() {
 }
 
 #[test]
+fn a_staged_revert_takes_its_subagents_with_it() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let prompt = home.read(&main)[0].event.anchor.clone().unwrap();
+    home.execute(&format!(
+        "UPDATE session_v2 SET revert = '{{\"messageID\":\"{}\"}}' WHERE id = '{main}'",
+        prompt.value
+    ));
+
+    assert_eq!(home.read(&main), []);
+}
+
+#[test]
+fn a_fork_taken_mid_turn_starts_its_own_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let fork = home
+        .discover()
+        .into_iter()
+        .find(|session| session.fork.is_some())
+        .unwrap()
+        .session_id;
+    // Through the original's first step, which called tools and waited for them.
+    let step = home.read(&main)[2].event.anchor.clone().unwrap();
+    home.execute(&format!(
+        "UPDATE session_v2 SET fork_boundary = \
+         '{{\"type\":\"through\",\"messageID\":\"{}\"}}' WHERE id = '{fork}'; \
+         DELETE FROM session_message WHERE session_id = '{fork}' AND seq BETWEEN 6 AND 41",
+        step.value
+    ));
+
+    let at = home
+        .discover()
+        .into_iter()
+        .find_map(|session| session.fork)
+        .and_then(|fork| fork.at);
+    assert_eq!(at, Some(step.clone()));
+    let own = home.reader().read(&fork, Some(&step)).unwrap();
+    assert_eq!(shape(&own)[..2], ["turn_started", "user_message"]);
+}
+
+#[test]
+fn a_fork_point_names_a_message_the_original_reads_as_events() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let last = home.read(&main).last().unwrap().event.anchor.clone();
+    // An empty prompt just before the end of what was copied, which reads as nothing.
+    home.execute(&format!(
+        "UPDATE session_message SET seq = 39 WHERE session_id = '{main}' AND seq = 41; \
+         INSERT INTO session_message VALUES \
+         ('msg_new', '{main}', 'user', 40, 1798100000000, 1798100000000, '{{\"text\":\"\"}}'); \
+         UPDATE session_v2 SET fork_boundary = \
+         '{{\"type\":\"through\",\"messageID\":\"msg_new\"}}' \
+         WHERE fork_session_id = '{main}'"
+    ));
+
+    let at = home
+        .discover()
+        .into_iter()
+        .find_map(|session| session.fork)
+        .and_then(|fork| fork.at);
+    assert_eq!(at, last);
+}
+
+#[test]
+fn sessions_2x_has_not_brought_over_yet_are_read_from_1x() {
+    let home = Home::recorded(V2);
+    home.load(V1);
+    home.execute(
+        "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+         INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"sessions\"}')",
+    );
+    let sessions = home.discover();
+    assert_eq!(sessions.len(), 5);
+    for session in sessions {
+        assert!(!home.read(&session.session_id).is_empty());
+    }
+
+    // Once it has, what is only in 1.x's tables was deleted since.
+    home.execute("UPDATE kv SET value = '{\"phase\":\"completed\"}'");
+    assert_eq!(home.discover().len(), 3);
+}
+
+#[test]
 fn a_staged_revert_hides_what_it_took_back() {
     let home = Home::recorded(V2);
     let fork = home
@@ -608,6 +700,19 @@ fn a_message_that_is_not_json_flags_only_its_session() {
         home.reader().read(&child, None),
         Err(ReaderError::Flagged(FlagReason::Undecodable { .. }))
     ));
+}
+
+#[test]
+fn a_column_of_the_wrong_type_flags_only_its_session() {
+    let home = Home::recorded(V2);
+    let (_, child) = home.main_and_child();
+    home.execute(&format!(
+        "UPDATE session_message SET data = x'00' WHERE session_id = '{child}' AND type = 'user'"
+    ));
+
+    let sessions = home.discover();
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions.iter().filter(|s| s.flagged.is_some()).count(), 2);
 }
 
 #[test]
