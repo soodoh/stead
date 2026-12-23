@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::reader::{FlagReason, ReaderError};
+use crate::time::Timestamp;
 
 /// The file Copilot appends a session's events to.
 const EVENTS: &str = "events.jsonl";
@@ -20,7 +21,7 @@ pub(super) struct Record {
     #[serde(rename = "type")]
     pub(super) kind: String,
     #[serde(default)]
-    pub(super) timestamp: Option<String>,
+    timestamp: Option<String>,
     /// The Subagent the record belongs to.
     #[serde(default, rename = "agentId")]
     pub(super) agent_id: Option<String>,
@@ -35,6 +36,11 @@ impl Record {
     /// A member of the record's data that is a string with something in it.
     pub(super) fn text(&self, key: &str) -> Option<&str> {
         self.data[key].as_str().filter(|text| !text.is_empty())
+    }
+
+    /// When Copilot wrote the record.
+    pub(super) fn timestamp(&self) -> Option<Timestamp> {
+        self.timestamp.as_deref().and_then(Timestamp::from_rfc3339)
     }
 }
 

@@ -155,15 +155,7 @@ fn describe(session_id: NativeSessionId, dir: &Path) -> DiscoveredSession {
         .cwd
         .or_else(|| records.iter().rev().find_map(working_directory));
     // Copilot doesn't keep `updated_at` up to date.
-    let last = records
-        .iter()
-        .filter_map(|record| {
-            record
-                .timestamp
-                .as_deref()
-                .and_then(Timestamp::from_rfc3339)
-        })
-        .max();
+    let last = records.iter().filter_map(Record::timestamp).max();
     session.updated_at = session.updated_at.max(last);
     session.fork = fork_origin(&records);
     session

@@ -1,6 +1,6 @@
 //! Turning a session's records into Harness events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -12,16 +12,22 @@ use crate::event::{
     ToolCallStatus, ToolKind, TurnOutcome,
 };
 use crate::reader::SessionEvent;
-use crate::time::Timestamp;
 
 /// The events of the records, each with the index of the record it came from.
 ///
 /// Copilot's `assistant.turn_start` and `turn_end` frame one call of the model. A Turn goes
 /// from a message until the agent stops to wait for the user: it answers without asking for a
 /// tool or autopilot accepts that its task is done, and neither autopilot nor a stop hook sends
-/// it back to work. It can also be cut short.
+/// it back to work. It can also be cut short. A command the user runs neither starts nor ends one.
 pub(super) fn map(records: &[Record]) -> Vec<(usize, SessionEvent)> {
-    let mut mapper = Mapper::default();
+    let mut mapper = Mapper {
+        user_calls: records
+            .iter()
+            .filter(|record| record.kind == "tool.user_requested")
+            .filter_map(|record| record.text("toolCallId").map(str::to_owned))
+            .collect(),
+        ..Mapper::default()
+    };
     for (index, record) in records.iter().enumerate() {
         mapper.index = index;
         mapper.record(record, &records[index + 1..]);
@@ -50,8 +56,8 @@ struct Mapper {
     subagents: HashMap<String, SubagentScope>,
     /// The last reply of each Subagent.
     last_replies: HashMap<SubagentScope, String>,
-    /// The tool call of a command the user ran while the agent was idle.
-    user_call: Option<String>,
+    /// The tool calls of the commands the user ran, in the whole session.
+    user_calls: HashSet<String>,
 }
 
 impl Mapper {
@@ -75,14 +81,7 @@ impl Mapper {
                 self.stop_reasons
                     .extend(stop_reason(record).map(str::to_owned));
             }
-            "tool.execution_start" => self.tool_started(record, scope),
-            // A command the user runs has no `execution_start`.
-            "tool.user_requested" => {
-                if scope.is_none() && !self.turn_open {
-                    self.user_call = record.text("toolCallId").map(str::to_owned);
-                }
-                self.tool_started(record, scope);
-            }
+            "tool.execution_start" | "tool.user_requested" => self.tool_started(record, scope),
             // Autopilot ends the Turn with a tool call rather than a reply.
             "session.task_complete" if scope.is_none() && ends_task(&record.data) => {
                 self.answered = true;
@@ -102,7 +101,7 @@ impl Mapper {
                 self.subagent_finished(record, SubagentOutcome::Failed { error });
             }
             "abort" if scope.is_none() => self.finish_turn(record, TurnOutcome::Interrupted),
-            "session.error" if scope.is_none() && !carries_on(later) => {
+            "session.error" if scope.is_none() && !self.carries_on(later) => {
                 let error = record.text("message").unwrap_or_default().to_owned();
                 self.finish_turn(record, TurnOutcome::Failed { error });
             }
@@ -142,10 +141,7 @@ impl Mapper {
     fn emit(&mut self, record: &Record, scope: Option<SubagentScope>, kind: EventKind) {
         let mut event = Event::new(kind).with_anchor(Anchor::copilot_event_id(record.id.clone()));
         event.scope = scope;
-        let timestamp = record
-            .timestamp
-            .as_deref()
-            .and_then(Timestamp::from_rfc3339);
+        let timestamp = record.timestamp();
         self.events
             .push((self.index, SessionEvent { timestamp, event }));
     }
@@ -183,6 +179,8 @@ impl Mapper {
                 self.finish_turn(record, TurnOutcome::Interrupted);
             }
             self.start_turn(record);
+        } else if !is_from_user(record) && !is_from_agent(record) {
+            return;
         }
         let mut content = Vec::new();
         if let Some(text) = record.text("content") {
@@ -252,7 +250,7 @@ impl Mapper {
     /// that has blocked too often, so what it said has to follow.
     fn is_sent_back(&self, later: &[Record]) -> bool {
         let mut reasons: Vec<&str> = self.stop_reasons.iter().map(String::as_str).collect();
-        for record in top_level(later) {
+        for record in self.top_level(later) {
             match record.kind.as_str() {
                 "hook.end" => reasons.extend(stop_reason(record)),
                 "user.message" if record.data["isAutopilotContinuation"] == true => return true,
@@ -273,22 +271,51 @@ impl Mapper {
                         && originating_message.is_some()
                         && originating_message == self.originating_message.as_deref();
                 }
-                "tool.execution_start"
-                | "tool.user_requested"
-                | "abort"
-                | "session.shutdown"
-                | "session.resume" => return false,
+                "tool.execution_start" | "abort" | "session.shutdown" | "session.resume" => {
+                    return false;
+                }
                 _ => {}
             }
         }
         false
     }
 
+    /// Whether the agent goes on after an error, as it does after a rate limit that Copilot gets
+    /// around by changing model, before anything else starts or ends its process.
+    fn carries_on(&self, later: &[Record]) -> bool {
+        self.top_level(later)
+            .find_map(|record| match record.kind.as_str() {
+                "assistant.message" | "tool.execution_start" => Some(true),
+                "abort" | "session.shutdown" | "session.resume" => Some(false),
+                "user.message" if is_from_user(record) && record.data["delivery"] == "idle" => {
+                    Some(false)
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// The records that belong to no Subagent and to no command the user ran.
+    fn top_level<'a>(&self, records: &'a [Record]) -> impl Iterator<Item = &'a Record> {
+        records.iter().filter(|record| {
+            record.agent_id.is_none()
+                && record.text("parentToolCallId").is_none()
+                && !self.is_user_call(record)
+        })
+    }
+
+    /// Whether a `tool.*` record is about a command the user ran.
+    fn is_user_call(&self, record: &Record) -> bool {
+        record
+            .text("toolCallId")
+            .is_some_and(|call| self.user_calls.contains(call))
+    }
+
     fn tool_started(&mut self, record: &Record, scope: Option<SubagentScope>) {
         let Some(call) = record.text("toolCallId") else {
             return;
         };
-        if scope.is_none() {
+        if scope.is_none() && !self.is_user_call(record) {
             self.start_turn(record);
         }
         // A command the user ran may be followed by its `execution_start` too.
@@ -342,10 +369,6 @@ impl Mapper {
             result: output.map(|text| json!(text)),
         };
         self.emit(record, scope, kind);
-        if self.user_call.as_deref() == Some(call) {
-            self.user_call = None;
-            self.finish_turn(record, TurnOutcome::Completed);
-        }
     }
 
     /// The Subagent that a `subagent.*` record is about.
@@ -404,28 +427,6 @@ impl Mapper {
     }
 }
 
-/// The records that belong to no Subagent.
-fn top_level(records: &[Record]) -> impl Iterator<Item = &Record> {
-    records
-        .iter()
-        .filter(|record| record.agent_id.is_none() && record.text("parentToolCallId").is_none())
-}
-
-/// Whether the agent goes on after an error, as it does after a rate limit that Copilot gets
-/// around by changing model, before anything else starts or ends its process.
-fn carries_on(later: &[Record]) -> bool {
-    top_level(later)
-        .find_map(|record| match record.kind.as_str() {
-            "assistant.message" | "tool.execution_start" => Some(true),
-            "abort" | "session.shutdown" | "session.resume" => Some(false),
-            "user.message" if is_from_user(record) && record.data["delivery"] == "idle" => {
-                Some(false)
-            }
-            _ => None,
-        })
-        .unwrap_or(false)
-}
-
 /// What a stop hook that blocked the agent's stop told it to go on with.
 fn stop_reason(record: &Record) -> Option<&str> {
     let output = &record.data["output"];
@@ -452,7 +453,7 @@ fn ends_task(data: &Value) -> bool {
     }
 }
 
-/// Whether a top-level `user.message` is the user's own, by the rule Copilot's timeline
+/// Whether a `user.message` is the user's own, by the rule Copilot's timeline
 /// shows messages by. The rest are prompts it puts in their place, such as a skill's text or
 /// one agent's message to another.
 fn is_from_user(record: &Record) -> bool {
@@ -465,6 +466,13 @@ fn is_from_user(record: &Record) -> bool {
             .iter()
             .any(|prefix| source.starts_with(prefix)),
     }
+}
+
+/// Whether a `user.message` comes from another agent, as the task of a Subagent does.
+fn is_from_agent(record: &Record) -> bool {
+    record
+        .text("source")
+        .is_some_and(|source| source.starts_with("agent-"))
 }
 
 /// A file or other thing the user attached.

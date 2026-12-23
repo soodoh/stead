@@ -392,31 +392,140 @@ fn a_turn_that_autopilot_marks_done_is_completed() {
     );
 }
 
-/// Predates the shell-command rule in `stead_harness::reader` (#462), which says a shell command
-/// the user ran outside a Turn starts no Turn and leaves none open.
+/// The user runs `echo hi` with `!`, as the call `c`.
+fn command(number: u32) -> String {
+    tool(
+        number,
+        "tool.user_requested",
+        r#"{"toolCallId":"c","toolName":"bash","arguments":{"command":"echo hi"}}"#,
+    )
+}
+
+fn command_started(number: u32) -> String {
+    tool(
+        number,
+        "tool.execution_start",
+        r#"{"toolCallId":"c","toolName":"bash","arguments":{"command":"echo hi"}}"#,
+    )
+}
+
+fn command_finished(number: u32) -> String {
+    tool(
+        number,
+        "tool.execution_complete",
+        r#"{"toolCallId":"c","success":true,"isUserRequested":true,"result":{"content":"hi"}}"#,
+    )
+}
+
 #[test]
-fn a_command_the_user_runs_is_a_tool_call_in_a_turn_of_its_own() {
+fn a_command_the_user_runs_while_the_agent_is_idle_is_outside_any_turn() {
+    for started in [String::new(), command_started(2)] {
+        let home = TempHome::new();
+        let log = [command(1), started.clone(), command_finished(3)];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        assert_eq!(
+            sketch_of(&home),
+            ["tool bash Command \"echo hi\"", "tool_finished Completed",],
+            "{started}"
+        );
+    }
+}
+
+#[test]
+fn a_command_that_never_finished_leaves_no_turn_open() {
+    for started in [String::new(), command_started(2)] {
+        let home = TempHome::new();
+        let log = [
+            command(1),
+            started.clone(),
+            prompt(3, "a"),
+            // Were it to finish after all, that isn't the end of the prompt's Turn.
+            command_finished(4),
+            reply(5, "done"),
+            turn_end(6),
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        assert_eq!(
+            sketch_of(&home),
+            [
+                "tool bash Command \"echo hi\"",
+                "turn_started",
+                "user \"a\"",
+                "tool_finished Completed",
+                "assistant \"done\"",
+                "turn_finished Completed",
+            ],
+            "{started}"
+        );
+    }
+}
+
+#[test]
+fn a_command_the_user_runs_during_a_turn_does_not_change_how_it_ends() {
     let home = TempHome::new();
     let log = [
-        tool(
-            1,
-            "tool.user_requested",
-            r#"{"toolCallId":"c","toolName":"bash","arguments":{"command":"echo hi"}}"#,
-        ),
-        tool(
-            2,
-            "tool.execution_complete",
-            r#"{"toolCallId":"c","success":true,"isUserRequested":true,"result":{"content":"hi"}}"#,
-        ),
+        prompt(1, "a"),
+        reply(2, "done"),
+        command(3),
+        command_started(4),
+        command_finished(5),
+        turn_end(6),
     ];
     home.write(SESSION, "events.jsonl", &log.concat());
     assert_eq!(
         sketch_of(&home),
         [
             "turn_started",
+            "user \"a\"",
+            "assistant \"done\"",
             "tool bash Command \"echo hi\"",
             "tool_finished Completed",
             "turn_finished Completed",
+        ]
+    );
+}
+
+#[test]
+fn a_command_the_user_runs_before_an_autopilot_nudge_does_not_split_the_turn() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        reply(2, "one"),
+        turn_end(3),
+        command(4),
+        command_started(5),
+        command_finished(6),
+        nudge(7),
+        reply(8, "two"),
+        turn_end(9),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    let turns: Vec<String> = sketch_of(&home)
+        .into_iter()
+        .filter(|line| line.starts_with("turn"))
+        .collect();
+    assert_eq!(turns, ["turn_started", "turn_finished Completed"]);
+}
+
+#[test]
+fn a_command_the_user_runs_after_an_error_is_not_the_agent_recovering() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        line(2, "session.error", "", r#"{"message":"quota"}"#),
+        command(3),
+        command_started(4),
+        command_finished(5),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "turn_finished Failed { error: \"quota\" }",
+            "tool bash Command \"echo hi\"",
+            "tool_finished Completed",
         ]
     );
 }
@@ -752,6 +861,30 @@ fn only_the_messages_copilot_shows_are_the_users() {
         };
         assert_eq!(sketch_of(&home), expected, "{source}");
     }
+}
+
+#[test]
+fn a_subagents_task_is_its_user_message_and_what_copilot_adds_is_not() {
+    let home = TempHome::new();
+    let to_subagent =
+        |number: u32, data: &str| line(number, "user.message", r#""agentId":"s","#, data);
+    let log = [
+        prompt(1, "a"),
+        to_subagent(2, r#"{"content":"the task","source":"agent-x"}"#),
+        to_subagent(3, r#"{"content":"a skill's text","source":"skill-pdf"}"#),
+        // The schema lets a message have no source.
+        to_subagent(4, r#"{"content":"another task"}"#),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "[s] user \"the task\"",
+            "[s] user \"another task\"",
+        ]
+    );
 }
 
 #[test]
