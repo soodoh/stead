@@ -83,6 +83,23 @@ string_id!(
     ContentRef
 );
 string_id!(
+    /// The id the Harness gave an approval request or a question. It stays the same when the
+    /// Harness asks again after a restart.
+    HarnessRequestId
+);
+string_id!(
+    /// One of the Harness's own ids for a Subagent, such as a Claude tool-use id or task id.
+    HarnessSubagentId
+);
+string_id!(
+    /// A Harness profile's slug, as in `[profiles.<slug>]`.
+    ProfileSlug
+);
+string_id!(
+    /// The hidden git ref of a checkpoint, under `refs/stead/checkpoints/`.
+    CheckpointRef
+);
+string_id!(
     /// The Harness's own id for an item: a Claude uuid, a pi entry id or an agy step index.
     /// It is opaque to the protocol, and Steady uses it for catch-up and Fork translation.
     HarnessAnchor
@@ -139,7 +156,9 @@ pub struct Item {
     /// the message: see [`ItemKind::UserMessage`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
-    /// The Subagent the item belongs to, or `None` for the Thread itself.
+    /// The Subagent the item belongs to, or `None` for the Thread itself. The Subagent's
+    /// [`ItemKind::SubagentStarted`] item has the scope of whatever started it, so scopes nest
+    /// to any depth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<SubagentId>,
     /// The index of the Harness session the item belongs to, counting the Thread's Harness
@@ -177,16 +196,68 @@ pub enum Origin {
     Migrated,
 }
 
-/// The answer to an item that waited on the user, such as an approval request or a question.
+/// The answer to an item that waited on the user: an approval request or a question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Resolution {
-    /// The answer, shaped by the kind of item it answers.
+    /// The answer, shaped by the kind of item it answers: an [`ApprovalAnswer`] for an
+    /// [`ItemKind::ApprovalRequest`] and a [`QuestionAnswer`] for an [`ItemKind::Question`].
+    /// It stays JSON so that the answer to an unknown kind of item still decodes.
     pub answer: Value,
     /// The Device that answered, or `None` when the answer came over the Unix socket or SSH,
-    /// which need no Device.
+    /// which need no Device, or when nobody answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<DeviceId>,
+}
+
+/// The answer to an [`ItemKind::ApprovalRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ApprovalAnswer {
+    /// What was decided.
+    pub decision: ApprovalDecision,
+}
+
+/// What became of an approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// The user allowed this one call.
+    AllowOnce,
+    /// The user allowed this call and the ones like it from now on.
+    AllowAlways,
+    /// The user refused.
+    Deny,
+    /// Nobody decided: the Harness withdrew the request, or its process was lost.
+    Cancelled,
+}
+
+/// The answer to an [`ItemKind::Question`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum QuestionAnswer {
+    /// The user answered.
+    Answered {
+        /// The answer to each of the question's prompts, in the same order.
+        answers: Vec<PromptAnswer>,
+    },
+    /// The user dismissed the question, to reply with a message instead.
+    Dismissed,
+    /// Nobody answered: the Harness withdrew the question, or its process was lost.
+    Cancelled,
+}
+
+/// The answer to one [`QuestionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct PromptAnswer {
+    /// The labels of the choices picked.
+    pub choices: Vec<String>,
+    /// The answer the user typed instead of picking a choice, or beside the ones picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
 }
 
 /// An item's kind, with the state that belongs to that kind.
@@ -247,6 +318,129 @@ pub enum ItemKind {
         /// Where the call has got to.
         status: ItemStatus,
     },
+    /// The Harness asks whether it may call a tool. It waits until [`Patch::Resolve`] records
+    /// an [`ApprovalAnswer`].
+    ApprovalRequest {
+        /// The Harness's id for the request.
+        request_id: HarnessRequestId,
+        /// The tool call that waits on the answer, if the Harness names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<ToolCallId>,
+        /// The tool's name, as the Harness reports it.
+        tool_name: String,
+        /// What sort of tool it is.
+        tool_kind: ToolKind,
+        /// The input the tool would get.
+        input: Value,
+        /// A short description of the call for display.
+        title: String,
+        /// Whether the Harness takes [`ApprovalDecision::AllowAlways`] as an answer.
+        can_always_allow: bool,
+    },
+    /// The agent asks the user something. It waits until [`Patch::Resolve`] records a
+    /// [`QuestionAnswer`].
+    Question {
+        /// The Harness's id for the question.
+        request_id: HarnessRequestId,
+        /// What it asks. A Harness can ask several things at once, which are answered
+        /// together.
+        prompts: Vec<QuestionPrompt>,
+    },
+    /// The plan the agent proposes, which [`Patch::SetPlan`] rewrites.
+    Plan {
+        /// The latest plan, as Markdown.
+        text: String,
+    },
+    /// The agent's list of what it has to do, which [`Patch::SetTodos`] rewrites.
+    TodoList {
+        /// The latest list, in the agent's order.
+        todos: Vec<Todo>,
+    },
+    /// What a Turn changed in the workspace: the difference between its two checkpoints.
+    TurnDiff {
+        /// The checkpoint from the start of the Turn.
+        start_ref: CheckpointRef,
+        /// The checkpoint from the end of the Turn.
+        end_ref: CheckpointRef,
+    },
+    /// How full the model's context window is, which [`Patch::SetContextUsage`] updates.
+    ContextUsage {
+        /// The tokens in the context window.
+        used_tokens: u64,
+        /// The most tokens it can hold.
+        window_tokens: u64,
+    },
+    /// A Subagent started. The item's own scope is the Subagent that started this one, or none
+    /// if the Thread's agent did. [`Patch::SetStatus`] records how it ends.
+    SubagentStarted {
+        /// The Subagent, which the items it produces have as their scope.
+        subagent_id: SubagentId,
+        /// What it was started to do.
+        description: String,
+        /// Every id the Harness knows it by.
+        harness_ids: Vec<HarnessSubagentId>,
+        /// Where its work has got to.
+        status: ItemStatus,
+    },
+    /// A Handoff started a Harness session from a digest of the Thread log.
+    Handoff {
+        /// The [`Item::session_index`] of the Harness session the digest was made from.
+        from_session_index: u32,
+        /// The [`Item::session_index`] of the new Harness session.
+        to_session_index: u32,
+        /// Why the session couldn't continue natively.
+        reason: HandoffReason,
+        /// The estimated size of the digest, in tokens.
+        digest_tokens: u64,
+    },
+    /// A Rewind took the Thread back to an earlier item. Each item it left behind gets a
+    /// [`Patch::MarkRewound`] with the same Rewind id. This marker isn't one of them.
+    Rewind {
+        /// The Rewind's id.
+        rewind_id: RewindId,
+        /// The last item the Thread keeps.
+        target_item_id: ItemId,
+    },
+    /// A Fresh session began. The agent knows nothing of the items before it.
+    FreshSession,
+    /// The Thread switched to another Harness profile.
+    ProfileChanged {
+        /// The profile it ran under before.
+        from_profile: ProfileSlug,
+        /// The profile it runs under now.
+        to_profile: ProfileSlug,
+        /// How its context came along.
+        switch: ProfileSwitch,
+    },
+    /// A Takeover began.
+    TakeoverStarted,
+    /// A Takeover ended. The items caught up from it come before this one, with
+    /// [`Origin::DuringTakeover`].
+    TakeoverEnded,
+    /// Another program wrote to the Harness session, and Steady caught the Thread log up. The
+    /// items it caught up have [`Origin::External`].
+    ExternalCatchUp,
+    /// Where a Fork came from. It is the first item of the forked Thread.
+    ForkOrigin {
+        /// The Thread it was forked from.
+        parent_thread_id: ThreadId,
+        /// The item in that Thread it was forked at.
+        parent_item_id: ItemId,
+    },
+    /// A link to another Thread.
+    ThreadLink {
+        /// The other Thread.
+        thread_id: ThreadId,
+        /// What the other Thread is to this one.
+        relation: ThreadRelation,
+    },
+    /// Something the user should know, such as a Harness version Stead wasn't tested with.
+    Notice {
+        /// How serious it is.
+        level: NoticeLevel,
+        /// What it says.
+        text: String,
+    },
     /// An item kind this build doesn't know. Views show it as a placeholder.
     Unknown {
         /// The kind name it was sent with, or the type of the unknown patch it came from.
@@ -267,6 +461,23 @@ impl ItemKind {
         "assistant_message",
         "reasoning",
         "tool_call",
+        "approval_request",
+        "question",
+        "plan",
+        "todo_list",
+        "turn_diff",
+        "context_usage",
+        "subagent_started",
+        "handoff",
+        "rewind",
+        "fresh_session",
+        "profile_changed",
+        "takeover_started",
+        "takeover_ended",
+        "external_catch_up",
+        "fork_origin",
+        "thread_link",
+        "notice",
         "unknown",
     ];
 }
@@ -336,6 +547,103 @@ pub enum ToolKind {
     Other,
 }
 
+/// One thing an [`ItemKind::Question`] asks. The user can always type an answer of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct QuestionPrompt {
+    /// A few words that say what it is about, if the Harness gives any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// The question.
+    pub text: String,
+    /// The answers it offers, which may be none.
+    pub choices: Vec<QuestionChoice>,
+    /// Whether the user may pick more than one choice.
+    pub multi_select: bool,
+}
+
+/// An answer a [`QuestionPrompt`] offers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct QuestionChoice {
+    /// The answer, which names it among the prompt's choices.
+    pub label: String,
+    /// What picking it means, if the Harness says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One thing on an agent's [`ItemKind::TodoList`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Todo {
+    /// What there is to do.
+    pub text: String,
+    /// Where it has got to.
+    pub status: TodoStatus,
+}
+
+/// Where a [`Todo`] has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    /// Not started yet.
+    Pending,
+    /// Being worked on.
+    InProgress,
+    /// Done.
+    Completed,
+}
+
+/// Why a Handoff was needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffReason {
+    /// The Thread switched to a Harness profile with another Continuation key.
+    ProfileSwitch,
+    /// The Harness couldn't fork at the chosen item.
+    Fork,
+    /// The Harness couldn't rewind to the chosen item.
+    Rewind,
+    /// The Harness session couldn't be resumed.
+    Recovery,
+}
+
+/// How a Thread's context came along when it switched Harness profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSwitch {
+    /// The new profile continues the same Harness session.
+    Native,
+    /// The new profile starts a Harness session with a Handoff.
+    Handoff,
+}
+
+/// What a linked Thread is to the Thread that links it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadRelation {
+    /// A Delegated thread that this Thread started.
+    Delegated,
+}
+
+/// How serious an [`ItemKind::Notice`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeLevel {
+    /// Worth knowing.
+    Info,
+    /// Something may not work as expected.
+    Warning,
+    /// Something went wrong.
+    Error,
+}
+
 /// Where an item's work has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -369,10 +677,27 @@ pub enum Patch {
         /// The output to append.
         output: String,
     },
-    /// Sets a tool call's status.
+    /// Sets the status of a tool call or a Subagent.
     SetStatus {
         /// The new status.
         status: ItemStatus,
+    },
+    /// Replaces the text of a plan.
+    SetPlan {
+        /// The whole new plan, as Markdown.
+        text: String,
+    },
+    /// Replaces the todos of a todo list.
+    SetTodos {
+        /// The whole new list.
+        todos: Vec<Todo>,
+    },
+    /// Updates a context usage item.
+    SetContextUsage {
+        /// The tokens in the context window now.
+        used_tokens: u64,
+        /// The most tokens it can hold now.
+        window_tokens: u64,
     },
     /// Records the Harness's own id for the item. It says nothing else about the item: which
     /// Turn takes a message is for [`Patch::SetTurn`] to say.
@@ -417,6 +742,9 @@ impl Patch {
         "append_text",
         "append_output",
         "set_status",
+        "set_plan",
+        "set_todos",
+        "set_context_usage",
         "set_anchor",
         "set_turn",
         "resolve",

@@ -144,11 +144,39 @@ export function fold(items: readonly Item[], entry: Entry): Item[] {
 			return next;
 		}
 		case "set_status": {
-			if (target.type !== "tool_call") {
+			if (target.type !== "tool_call" && target.type !== "subagent_started") {
 				return [...items];
 			}
 			const next = [...items];
 			next[at] = { ...target, status: patch.status };
+			return next;
+		}
+		case "set_plan": {
+			if (target.type !== "plan") {
+				return [...items];
+			}
+			const next = [...items];
+			next[at] = { ...target, text: patch.text };
+			return next;
+		}
+		case "set_todos": {
+			if (target.type !== "todo_list") {
+				return [...items];
+			}
+			const next = [...items];
+			next[at] = { ...target, todos: patch.todos };
+			return next;
+		}
+		case "set_context_usage": {
+			if (target.type !== "context_usage") {
+				return [...items];
+			}
+			const next = [...items];
+			next[at] = {
+				...target,
+				used_tokens: patch.used_tokens,
+				window_tokens: patch.window_tokens,
+			};
 			return next;
 		}
 		case "set_anchor": {

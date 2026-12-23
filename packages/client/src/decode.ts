@@ -2,13 +2,21 @@ import type {
 	Attachment,
 	Entry,
 	EntryBody,
+	HandoffReason,
 	InterruptReason,
 	Item,
 	ItemStatus,
 	JsonValue,
+	NoticeLevel,
 	Origin,
 	Patch,
+	ProfileSwitch,
+	QuestionChoice,
+	QuestionPrompt,
 	Resolution,
+	ThreadRelation,
+	Todo,
+	TodoStatus,
 	ToolKind,
 	TurnOutcome,
 } from "./generated/protocol.ts";
@@ -54,6 +62,25 @@ const INTERRUPT_REASONS = new Set<InterruptReason>([
 	"steady_restart",
 	"holder_lost",
 ]);
+
+const TODO_STATUSES = new Set<TodoStatus>([
+	"pending",
+	"in_progress",
+	"completed",
+]);
+
+const HANDOFF_REASONS = new Set<HandoffReason>([
+	"profile_switch",
+	"fork",
+	"rewind",
+	"recovery",
+]);
+
+const PROFILE_SWITCHES = new Set<ProfileSwitch>(["native", "handoff"]);
+
+const THREAD_RELATIONS = new Set<ThreadRelation>(["delegated"]);
+
+const NOTICE_LEVELS = new Set<NoticeLevel>(["info", "warning", "error"]);
 
 type ItemCommon = Pick<
 	Item,
@@ -194,6 +221,82 @@ function decodeOptionalString(
 	return { ok: false };
 }
 
+/** Whether `value` is one of an enum's names. */
+function isOneOf<T extends string>(
+	names: ReadonlySet<T>,
+	value: unknown,
+): value is T {
+	return typeof value === "string" && (names as ReadonlySet<string>).has(value);
+}
+
+/** Decodes every element of an array, or nothing if any of them is malformed. */
+function decodeArray<T>(
+	value: unknown,
+	decode: (element: unknown) => T | undefined,
+): T[] | undefined {
+	if (!Array.isArray(value)) {
+		return undefined;
+	}
+	const out: T[] = [];
+	for (const element of value) {
+		const decoded = decode(element);
+		if (decoded === undefined) {
+			return undefined;
+		}
+		out.push(decoded);
+	}
+	return out;
+}
+
+function decodeString(value: unknown): string | undefined {
+	return typeof value === "string" ? value : undefined;
+}
+
+function decodeTodo(value: unknown): Todo | undefined {
+	return isRecord(value) &&
+		typeof value.text === "string" &&
+		isOneOf(TODO_STATUSES, value.status)
+		? { text: value.text, status: value.status }
+		: undefined;
+}
+
+function decodeQuestionChoice(value: unknown): QuestionChoice | undefined {
+	if (!isRecord(value) || typeof value.label !== "string") {
+		return undefined;
+	}
+	const description = decodeOptionalString(value.description);
+	if (!description.ok) {
+		return undefined;
+	}
+	return {
+		label: value.label,
+		...(description.value !== undefined
+			? { description: description.value }
+			: {}),
+	};
+}
+
+function decodeQuestionPrompt(value: unknown): QuestionPrompt | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.text !== "string" ||
+		typeof value.multi_select !== "boolean"
+	) {
+		return undefined;
+	}
+	const header = decodeOptionalString(value.header);
+	const choices = decodeArray(value.choices, decodeQuestionChoice);
+	if (!header.ok || choices === undefined) {
+		return undefined;
+	}
+	return {
+		...(header.value !== undefined ? { header: header.value } : {}),
+		text: value.text,
+		choices,
+		multi_select: value.multi_select,
+	};
+}
+
 function decodeItemCommon(
 	raw: Record<string, unknown>,
 ): ItemCommon | undefined {
@@ -322,6 +425,153 @@ export function decodeItem(value: unknown): Item | undefined {
 				status: value.status as ItemStatus,
 			};
 		}
+		case "approval_request": {
+			const callId = decodeOptionalString(value.call_id);
+			if (
+				typeof value.request_id !== "string" ||
+				!callId.ok ||
+				typeof value.tool_name !== "string" ||
+				!isOneOf(TOOL_KINDS, value.tool_kind) ||
+				!Object.hasOwn(value, "input") ||
+				!isJsonValue(value.input) ||
+				typeof value.title !== "string" ||
+				typeof value.can_always_allow !== "boolean"
+			) {
+				return undefined;
+			}
+			return {
+				...common,
+				type: "approval_request",
+				request_id: value.request_id,
+				...(callId.value !== undefined ? { call_id: callId.value } : {}),
+				tool_name: value.tool_name,
+				tool_kind: value.tool_kind,
+				input: cloneJson(value.input),
+				title: value.title,
+				can_always_allow: value.can_always_allow,
+			};
+		}
+		case "question": {
+			const prompts = decodeArray(value.prompts, decodeQuestionPrompt);
+			return typeof value.request_id === "string" && prompts !== undefined
+				? { ...common, type: "question", request_id: value.request_id, prompts }
+				: undefined;
+		}
+		case "plan":
+			return typeof value.text === "string"
+				? { ...common, type: "plan", text: value.text }
+				: undefined;
+		case "todo_list": {
+			const todos = decodeArray(value.todos, decodeTodo);
+			return todos !== undefined
+				? { ...common, type: "todo_list", todos }
+				: undefined;
+		}
+		case "turn_diff":
+			return typeof value.start_ref === "string" &&
+				typeof value.end_ref === "string"
+				? {
+						...common,
+						type: "turn_diff",
+						start_ref: value.start_ref,
+						end_ref: value.end_ref,
+					}
+				: undefined;
+		case "context_usage":
+			return isNonNegativeSafeInt(value.used_tokens) &&
+				isNonNegativeSafeInt(value.window_tokens)
+				? {
+						...common,
+						type: "context_usage",
+						used_tokens: value.used_tokens,
+						window_tokens: value.window_tokens,
+					}
+				: undefined;
+		case "subagent_started": {
+			const harnessIds = decodeArray(value.harness_ids, decodeString);
+			if (
+				typeof value.subagent_id !== "string" ||
+				typeof value.description !== "string" ||
+				harnessIds === undefined ||
+				!isOneOf(ITEM_STATUSES, value.status)
+			) {
+				return undefined;
+			}
+			return {
+				...common,
+				type: "subagent_started",
+				subagent_id: value.subagent_id,
+				description: value.description,
+				harness_ids: harnessIds,
+				status: value.status,
+			};
+		}
+		case "handoff":
+			return isU32(value.from_session_index) &&
+				isU32(value.to_session_index) &&
+				isOneOf(HANDOFF_REASONS, value.reason) &&
+				isNonNegativeSafeInt(value.digest_tokens)
+				? {
+						...common,
+						type: "handoff",
+						from_session_index: value.from_session_index,
+						to_session_index: value.to_session_index,
+						reason: value.reason,
+						digest_tokens: value.digest_tokens,
+					}
+				: undefined;
+		case "rewind":
+			return typeof value.rewind_id === "string" &&
+				typeof value.target_item_id === "string"
+				? {
+						...common,
+						type: "rewind",
+						rewind_id: value.rewind_id,
+						target_item_id: value.target_item_id,
+					}
+				: undefined;
+		case "profile_changed":
+			return typeof value.from_profile === "string" &&
+				typeof value.to_profile === "string" &&
+				isOneOf(PROFILE_SWITCHES, value.switch)
+				? {
+						...common,
+						type: "profile_changed",
+						from_profile: value.from_profile,
+						to_profile: value.to_profile,
+						switch: value.switch,
+					}
+				: undefined;
+		case "fresh_session":
+		case "takeover_started":
+		case "takeover_ended":
+		case "external_catch_up":
+			return { ...common, type: value.type };
+		case "fork_origin":
+			return typeof value.parent_thread_id === "string" &&
+				typeof value.parent_item_id === "string"
+				? {
+						...common,
+						type: "fork_origin",
+						parent_thread_id: value.parent_thread_id,
+						parent_item_id: value.parent_item_id,
+					}
+				: undefined;
+		case "thread_link":
+			return typeof value.thread_id === "string" &&
+				isOneOf(THREAD_RELATIONS, value.relation)
+				? {
+						...common,
+						type: "thread_link",
+						thread_id: value.thread_id,
+						relation: value.relation,
+					}
+				: undefined;
+		case "notice":
+			return isOneOf(NOTICE_LEVELS, value.level) &&
+				typeof value.text === "string"
+				? { ...common, type: "notice", level: value.level, text: value.text }
+				: undefined;
 		case "unknown": {
 			if (
 				typeof value.name !== "string" ||
@@ -382,6 +632,23 @@ export function decodePatch(value: unknown): Patch | undefined {
 			return typeof value.status === "string" &&
 				ITEM_STATUSES.has(value.status as ItemStatus)
 				? { type: "set_status", status: value.status as ItemStatus }
+				: undefined;
+		case "set_plan":
+			return typeof value.text === "string"
+				? { type: "set_plan", text: value.text }
+				: undefined;
+		case "set_todos": {
+			const todos = decodeArray(value.todos, decodeTodo);
+			return todos !== undefined ? { type: "set_todos", todos } : undefined;
+		}
+		case "set_context_usage":
+			return isNonNegativeSafeInt(value.used_tokens) &&
+				isNonNegativeSafeInt(value.window_tokens)
+				? {
+						type: "set_context_usage",
+						used_tokens: value.used_tokens,
+						window_tokens: value.window_tokens,
+					}
 				: undefined;
 		case "set_anchor":
 			return typeof value.anchor === "string"

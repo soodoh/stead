@@ -59,6 +59,11 @@ export type FixtureStep =
 			entries: unknown[];
 	  }
 	| { step: "client_event"; event: unknown }
+	| {
+			step: "client_thread_log";
+			subscription_id: SubscriptionId;
+			items: unknown[];
+	  }
 	| { step: "action"; action: FixtureAction };
 
 export interface FixtureScript {
@@ -73,6 +78,7 @@ const KNOWN_STEPS = new Set([
 	"append",
 	"replace_thread_log",
 	"client_event",
+	"client_thread_log",
 	"action",
 ]);
 
@@ -248,6 +254,13 @@ export function playScriptAgainstClient(
 					}
 					if (!Bun.deepEquals(emitted, step.event, true)) {
 						return `line ${line}: expected the event ${JSON.stringify(step.event)}, but the client emitted ${JSON.stringify(emitted)}`;
+					}
+					break;
+				}
+				case "client_thread_log": {
+					const held = client.threadLog(step.subscription_id)?.items;
+					if (!Bun.deepEquals(held, step.items, true)) {
+						return `line ${line}: expected the client to hold ${JSON.stringify(step.items)}, but it holds ${JSON.stringify(held)}`;
 					}
 					break;
 				}

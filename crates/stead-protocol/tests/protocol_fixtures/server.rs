@@ -261,6 +261,7 @@ pub fn run(script: &Script) -> Result<(), String> {
                 continue;
             }
             Step::ClientEvent { .. }
+            | Step::ClientThreadLog { .. }
             | Step::Action {
                 action:
                     Action::Request { .. } | Action::Subscribe { .. } | Action::Unsubscribe { .. },

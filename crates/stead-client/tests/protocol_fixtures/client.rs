@@ -89,6 +89,18 @@ pub fn run(script: &Script) -> Result<(), String> {
                     ));
                 }
             },
+            Step::ClientThreadLog {
+                subscription_id,
+                items,
+            } => {
+                let held = client.thread_log(*subscription_id).map(|(_, items)| items);
+                let held = serde_json::to_value(held).unwrap();
+                if &held != items {
+                    return Err(format!(
+                        "line {line}: expected the client to hold {items}, but it holds {held}"
+                    ));
+                }
+            }
             Step::Action {
                 action:
                     Action::Request {

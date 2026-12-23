@@ -44,6 +44,9 @@
 //!   database restore would, with a new `epoch` and `entries` (and no `snapshot_seq`); then
 //!   Steady tells the session the log changed.
 //! - `client_event`: the client state `event` the client emits at this point.
+//! - `client_thread_log`: the `items` that the client's subscription `subscription_id` holds at
+//!   this point, folded from the snapshot and the entries it has received. An event for a live
+//!   entry carries only the cursor, so this is what checks the client's fold.
 //! - `action`: the client API `action` taken at this point, tagged by its `type`:
 //!   - `drop_transport`: the transport dies, and frames still in flight are lost. The
 //!     client reconnects, so the next connection begins, with the same setup and the same
@@ -59,7 +62,8 @@
 //! closes are the expected outputs, which must match exactly and in order. Run against the
 //! client, it is the mirror image: `server` frames and closes are inputs, `client` frames
 //! and client state events are the expected outputs, and actions drive the client API.
-//! The server run skips `client_event` steps and the actions that only drive the client;
+//! The server run skips `client_event` and `client_thread_log` steps and the actions that only
+//! drive the client;
 //! the client run skips `append` and `replace_thread_log`, which only drive Steady, and
 //! `advance_clock`, since the client's clock only paces its reconnects.
 #![allow(
@@ -184,6 +188,10 @@ pub enum Step {
     },
     ClientEvent {
         event: Value,
+    },
+    ClientThreadLog {
+        subscription_id: SubscriptionId,
+        items: Value,
     },
     Action {
         action: Action,

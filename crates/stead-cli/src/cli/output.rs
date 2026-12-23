@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use stead_protocol::thread::Thread;
 use stead_protocol::thread_log::{Item, ItemId, ItemKind, ItemStatus};
 
-use crate::text::{one_line, outcome_name, printable, status_name, wire_name};
+use crate::text::{kind_name, one_line, outcome_name, printable, status_name, wire_name};
 
 /// One Thread as a line: id, state, directory and title.
 pub(super) fn thread_line(thread: &Thread) -> String {
@@ -68,6 +68,8 @@ impl Transcript {
             ItemKind::Unknown { name, .. } => {
                 self.once(&mut out, item, &format!("unknown: {}", one_line(name)));
             }
+            // Steady writes none of the other kinds yet.
+            kind => self.once(&mut out, item, &format!("item: {}", kind_name(kind))),
         }
         out
     }
