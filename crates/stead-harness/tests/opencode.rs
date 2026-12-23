@@ -685,6 +685,7 @@ fn a_fork_taken_mid_turn_starts_its_own_turn() {
     assert_eq!(at, Some(step.clone()));
     let own = home.reader().read(&fork, Some(&step)).unwrap();
     assert_eq!(shape(&own)[..2], ["turn_started", "user_message"]);
+    check_home(&home.reader());
 }
 
 #[test]
@@ -718,6 +719,7 @@ fn a_fork_taken_mid_step_points_at_the_last_message_it_copied() {
     assert_eq!(at, Some(prompt.clone()));
     let own = home.reader().read(&fork, Some(&prompt)).unwrap();
     assert_eq!(shape(&own)[..2], ["turn_started", "user_message"]);
+    check_home(&home.reader());
 }
 
 /// Adds what 1.x stores for a `!command`: a prompt of its own making and a step that holds the
@@ -809,6 +811,7 @@ fn a_1x_shell_command_reads_outside_any_turn() {
         outcomes(&events),
         [TurnOutcome::Completed, TurnOutcome::Completed]
     );
+    check_home(&home.reader());
 }
 
 #[test]
@@ -848,6 +851,7 @@ fn a_shell_command_2x_imported_from_1x_reads_outside_any_turn() {
         ]
     );
     assert_tells_the_command(&events);
+    check_home(&home.reader());
 }
 
 /// Adds a message with one text part to a 1.x session. `data` is what else it holds.
@@ -928,6 +932,7 @@ fn a_1x_turn_that_opencode_died_in_ends_at_the_next_prompt() {
         outcomes(&events[before..]),
         [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
+    check_home(&home.reader());
 }
 
 #[test]
@@ -982,6 +987,7 @@ fn an_unfinished_turn_2x_imported_from_1x_ends_at_the_next_prompt() {
         outcomes(&events[before..]),
         [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
+    check_home(&home.reader());
 }
 
 #[test]
@@ -1048,6 +1054,7 @@ fn a_staged_revert_hides_what_it_took_back() {
     ));
 
     assert!(!texts(&home.read(&fork)).contains(&"ok"));
+    check_home(&home.reader());
 }
 
 #[test]
@@ -1087,6 +1094,26 @@ fn a_column_of_the_wrong_type_flags_only_its_session() {
     let sessions = home.discover();
     assert_eq!(sessions.len(), 3);
     assert_eq!(sessions.iter().filter(|s| s.flagged.is_some()).count(), 1);
+}
+
+#[test]
+fn a_staged_revert_at_an_unreadable_message_flags_only_its_session() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let prompt = home.read(&main)[0].event.anchor.clone().unwrap().value;
+    home.execute(&format!(
+        "UPDATE session_v2 SET revert = '{{\"messageID\":\"{prompt}\"}}' WHERE id = '{main}'; \
+         UPDATE session_message SET time_created = x'00' WHERE id = '{prompt}'"
+    ));
+
+    let sessions = home.discover();
+    assert_eq!(sessions.len(), 3);
+    let flagged: Vec<&NativeSessionId> = sessions
+        .iter()
+        .filter(|session| session.flagged.is_some())
+        .map(|session| &session.session_id)
+        .collect();
+    assert_eq!(flagged, [&main]);
 }
 
 #[test]

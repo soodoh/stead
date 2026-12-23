@@ -11,14 +11,15 @@
 //! - A session's Subagents are sessions of their own. Reading one gives its conversation, with
 //!   its session id as the scope. Reading the session that started it tells only that it started
 //!   and finished, in the same scope. The finish has the anchor of the Subagent's message that
-//!   ended it, and is left out while the Subagent's session can't be read.
+//!   ended it. It is left out while the Subagent's session can't be read, and, as a Turn stays
+//!   open, when nothing says that the Subagent's last step ended.
 //! - A revert that opencode has staged but not carried out takes back the Subagents started from
 //!   its message on: they are neither told nor listed.
 //! - A fork holds copies of the original's messages under new ids. Reading it with the anchor
 //!   of its [`ForkOrigin`] leaves the copies out. opencode 1.x records no forks.
 //! - opencode doesn't say whether a program has a session open, so a session counts as being
-//!   written when a Turn in it is unfinished and it changed in the last hour, or when that holds
-//!   for a Subagent under it.
+//!   written when a Turn in it is unfinished and it changed in the last hour, or when a Subagent
+//!   under it counts as being written.
 //! - While 2.x is still bringing 1.x's sessions into its own tables, the rest are read from
 //!   1.x's.
 //!
@@ -104,7 +105,7 @@ fn read(
     let reverted_from = reverted_from(database, root)?;
     let mut subagents = Vec::new();
     for &child in children.get(root.id.as_str()).into_iter().flatten() {
-        if reverted_from.is_some_and(|from| child.created >= from) {
+        if is_taken_back(child, reverted_from) {
             continue;
         }
         let messages = match database.messages(child) {
@@ -165,23 +166,31 @@ fn reverted_from(database: &Database, session: &Session) -> Result<Option<i64>, 
     }
 }
 
+fn is_taken_back(child: &Session, reverted_from: Option<i64>) -> bool {
+    reverted_from.is_some_and(|from| child.created >= from)
+}
+
 /// The Subagent sessions that staged reverts took back, with those under them.
 fn taken_back<'a>(
     database: &Database,
     sessions: &'a [Session],
 ) -> Result<BTreeSet<&'a str>, ReaderError> {
     let children = children(sessions);
-    let of = |parent: &str| children.get(parent).into_iter().flatten().copied();
-    let mut found = Vec::new();
+    let children_of = |parent: &str| children.get(parent).into_iter().flatten().copied();
+    let mut pending = Vec::new();
     for session in sessions {
-        if let Some(from) = reverted_from(database, session)? {
-            found.extend(of(&session.id).filter(|child| child.created >= from));
-        }
+        let from = match reverted_from(database, session) {
+            Ok(from) => from,
+            // The session is flagged itself, and the others are still listed.
+            Err(ReaderError::Flagged(_)) => None,
+            Err(error) => return Err(error),
+        };
+        pending.extend(children_of(&session.id).filter(|child| is_taken_back(child, from)));
     }
     let mut taken = BTreeSet::new();
-    while let Some(session) = found.pop() {
+    while let Some(session) = pending.pop() {
         if taken.insert(session.id.as_str()) {
-            found.extend(of(&session.id));
+            pending.extend(children_of(&session.id));
         }
     }
     Ok(taken)

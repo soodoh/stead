@@ -79,25 +79,22 @@ fn outcome_of(step: Option<&Assistant>) -> TurnOutcome {
 
 /// The records a read of a session holds, in the order their messages were made: its own, and
 /// those of its Subagents that tell that one started or finished.
-pub(super) fn records(
-    read: &SessionMessages<'_>,
-    subagents: &[SessionMessages<'_>],
-) -> Vec<Record> {
-    let session = read.session;
+pub(super) fn records(own: &SessionMessages<'_>, subagents: &[SessionMessages<'_>]) -> Vec<Record> {
+    let session = own.session;
     let scope = session
         .parent_id
         .is_some()
         .then(|| SubagentScope::new(&session.id));
     // The Subagents whose start a tool call already told.
     let mut started = BTreeSet::new();
-    let own = Teller {
-        source: read,
+    let teller = Teller {
+        source: own,
         telling: Telling::Read,
         scope: scope.clone(),
         children: subagents.iter().map(|child| child.session).collect(),
         unstarted: false,
     };
-    let mut told = vec![own.tell(&mut started)];
+    let mut told = vec![teller.tell(&mut started)];
     for source in subagents {
         let subagent = SubagentScope::new(&source.session.id);
         let teller = Teller {
@@ -327,12 +324,11 @@ impl Teller<'_> {
 
     /// Ends the Turn, or tells the parent's read that the Subagent finished.
     fn end(&self, told: &mut Told, outcome: TurnOutcome, result: Option<String>) {
-        // A Subagent's session has no Turn to end.
-        let (Some(subagent), Telling::Subagent { parent }) = (&self.scope, &self.telling) else {
-            if self.scope.is_none() {
-                told.push(EventKind::TurnFinished { outcome });
-            }
-            return;
+        let parent = match &self.telling {
+            Telling::Subagent { parent } => parent,
+            // A Subagent's session has no Turn to end.
+            Telling::Read if self.scope.is_some() => return,
+            Telling::Read => return told.push(EventKind::TurnFinished { outcome }),
         };
         let outcome = match outcome {
             TurnOutcome::Completed => SubagentOutcome::Completed,
@@ -340,7 +336,7 @@ impl Teller<'_> {
             TurnOutcome::Interrupted => SubagentOutcome::Stopped,
         };
         let kind = EventKind::SubagentFinished {
-            subagent: subagent.clone(),
+            subagent: SubagentScope::new(&self.source.session.id),
             outcome,
             result,
         };
