@@ -3,6 +3,7 @@
 mod deps;
 mod gen_ts;
 mod record;
+mod record_copilot;
 mod scrub;
 
 use std::path::{Path, PathBuf};

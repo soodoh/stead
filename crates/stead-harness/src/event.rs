@@ -55,6 +55,8 @@ pub enum AnchorKind {
     AgyStepIndex,
     /// An ACP v2 message identifier.
     AcpMessageId,
+    /// A Copilot CLI session event's `id`.
+    CopilotEventId,
 }
 
 /// A Harness-native pointer to an item in a Harness session, serialized as `{kind, value}`.
@@ -93,6 +95,11 @@ impl Anchor {
     /// Creates a [`AnchorKind::AcpMessageId`] anchor.
     pub fn acp_message_id(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::AcpMessageId, value)
+    }
+
+    /// Creates a [`AnchorKind::CopilotEventId`] anchor.
+    pub fn copilot_event_id(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::CopilotEventId, value)
     }
 }
 

@@ -17,6 +17,7 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
+//! - [`copilot`]: The [`CopilotReader`] of Copilot CLI's session files, for Migration.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -25,6 +26,7 @@ pub mod adapter;
 pub mod capabilities;
 pub mod claude;
 pub mod command;
+pub mod copilot;
 pub mod driver;
 pub mod event;
 mod id;
@@ -44,6 +46,7 @@ pub use capabilities::{
 };
 pub use claude::ClaudeAdapter;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
+pub use copilot::CopilotReader;
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{
     Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,

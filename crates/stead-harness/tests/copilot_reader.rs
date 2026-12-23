@@ -1,0 +1,547 @@
+//! Seam 2 for the Copilot reader: the pinned session files in
+//! `fixtures/copilot/<version>/session-state/` go in, and Harness events with anchors and
+//! Migration's facts come out. `cargo xtask record-harness copilot session` records them.
+//!
+//! The recording is one session that used a Subagent and was resumed once, and a Fork of it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::SystemTime;
+
+use stead_harness::copilot::CopilotReader;
+use stead_harness::event::{Anchor, AnchorKind, EventKind, NativeSessionId};
+use stead_harness::reader::{FlagReason, ParentLink, ReaderError, SessionEvent, SessionReader};
+use stead_harness::time::Timestamp;
+
+const VERSION: &str = "1.0.129";
+/// The recorded session.
+const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+/// Its Subagent's scope.
+const SUBAGENT: &str = "00000000-0000-4000-8000-000000000016";
+/// The Fork of the recorded session.
+const FORK: &str = "00000000-0000-4000-8000-000000000058";
+
+fn home() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/copilot")
+        .join(VERSION)
+}
+
+fn id(session: &str) -> NativeSessionId {
+    NativeSessionId::new(session)
+}
+
+fn read(session: &str) -> Vec<SessionEvent> {
+    CopilotReader::new(home()).read(&id(session), None).unwrap()
+}
+
+/// One line per event: what it is, what it says, and the Subagent it belongs to.
+fn sketch(events: &[SessionEvent]) -> Vec<String> {
+    events
+        .iter()
+        .map(|read| {
+            let event = &read.event;
+            let what = match &event.kind {
+                EventKind::TurnStarted => "turn_started".to_owned(),
+                EventKind::TurnFinished { outcome } => format!("turn_finished {outcome:?}"),
+                EventKind::UserMessage { content, .. } => {
+                    format!("user {}", serde_json::to_value(content).unwrap()[0]["text"])
+                }
+                EventKind::AssistantTextDelta { delta, .. } => format!("assistant {delta:?}"),
+                EventKind::ReasoningDelta { .. } => "reasoning".to_owned(),
+                EventKind::ToolCallStarted {
+                    tool_name,
+                    tool_kind,
+                    title,
+                    ..
+                } => format!("tool {tool_name} {tool_kind:?} {title:?}"),
+                EventKind::ToolCallFinished { status, .. } => format!("tool_finished {status:?}"),
+                EventKind::SubagentStarted {
+                    subagent,
+                    description,
+                    agent_type,
+                    ..
+                } => format!("subagent_started {subagent} {description:?} {agent_type:?}"),
+                EventKind::SubagentFinished {
+                    subagent, outcome, ..
+                } => format!("subagent_finished {subagent} {outcome:?}"),
+                EventKind::ModelChanged { model, .. } => format!("model_changed {model}"),
+                // The framing around the deltas above.
+                EventKind::AssistantMessageStarted { .. }
+                | EventKind::AssistantMessageFinished { .. }
+                | EventKind::ReasoningStarted { .. }
+                | EventKind::ReasoningFinished { .. }
+                | EventKind::ToolOutputDelta { .. } => return String::new(),
+                other => format!("{other:?}"),
+            };
+            match &event.scope {
+                Some(scope) => format!("[{scope}] {what}"),
+                None => what,
+            }
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+#[test]
+fn a_full_read_gives_both_turns_and_the_subagents_scope() {
+    let sub = |line: &str| format!("[{SUBAGENT}] {line}");
+    let lines: Vec<String> = sketch(&read(SESSION))
+        .into_iter()
+        .filter(|line| !line.ends_with("reasoning"))
+        // Its whole text is in the fixture, and is the model's to choose.
+        .map(|line| match line.split_once("user \"Read the file") {
+            Some((scope, _)) => format!("{scope}user \"Read the file…"),
+            None => line,
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "turn_started".to_owned(),
+            "user \"Use the task tool to have one sub-agent read notes.txt and add up its numbers. \
+             Wait for it, then reply with the sum only.\""
+                .to_owned(),
+            "tool task Other \"Sum numbers in notes.txt\"".to_owned(),
+            format!(
+                "subagent_started {SUBAGENT} \"Sum numbers in notes.txt\" \
+                 Some(\"general-purpose\")"
+            ),
+            sub("user \"Read the file…"),
+            sub("tool view Read \"/work/notes.txt\""),
+            sub("tool_finished Completed"),
+            sub("assistant \"**Sum: 49**\\n\\nBreakdown:\\n- 12\\n- 7\\n- 30\\n\\n12 + 7 + 30 = 49\""),
+            format!("subagent_finished {SUBAGENT} Completed"),
+            "tool_finished Completed".to_owned(),
+            "assistant \"49\"".to_owned(),
+            "turn_finished Completed".to_owned(),
+            "turn_started".to_owned(),
+            "user \"Which three numbers were in the file? Answer from memory, in one short line.\""
+                .to_owned(),
+            "assistant \"12, 7, 30\"".to_owned(),
+            "turn_finished Completed".to_owned(),
+        ]
+    );
+}
+
+/// The anchor of the event that ended the first Turn.
+fn first_turn_end(events: &[SessionEvent]) -> (usize, Anchor) {
+    let end = events
+        .iter()
+        .position(|read| matches!(read.event.kind, EventKind::TurnFinished { .. }))
+        .unwrap();
+    (end, events[end].event.anchor.clone().unwrap())
+}
+
+#[test]
+fn every_event_has_an_anchor_and_a_time() {
+    for read in read(SESSION) {
+        let anchor = read.event.anchor.unwrap();
+        assert_eq!(anchor.kind, AnchorKind::CopilotEventId);
+        assert!(read.timestamp.is_some());
+    }
+}
+
+#[test]
+fn a_read_after_an_anchor_returns_only_what_came_later() {
+    let reader = CopilotReader::new(home());
+    let all = read(SESSION);
+    let (end, anchor) = first_turn_end(&all);
+    let rest = reader.read(&id(SESSION), Some(&anchor)).unwrap();
+    assert_eq!(rest, all[end + 1..]);
+
+    let last = all.last().unwrap().event.anchor.clone().unwrap();
+    assert_eq!(reader.read(&id(SESSION), Some(&last)).unwrap(), []);
+}
+
+#[test]
+fn an_anchor_or_a_session_the_home_does_not_hold_is_an_error() {
+    let reader = CopilotReader::new(home());
+    for anchor in [
+        Anchor::copilot_event_id("00000000-0000-4000-8000-999999999999"),
+        Anchor::claude_uuid(first_turn_end(&read(SESSION)).1.value),
+    ] {
+        let err = reader.read(&id(SESSION), Some(&anchor)).unwrap_err();
+        assert!(matches!(err, ReaderError::AnchorNotFound(missing) if missing == anchor));
+    }
+    for session in [
+        "00000000-0000-4000-8000-999999999999",
+        "../session-state/00000000-0000-4000-8000-000000000001",
+        "",
+    ] {
+        let err = reader.read(&id(session), None).unwrap_err();
+        assert!(matches!(err, ReaderError::SessionNotFound(_)), "{err}");
+    }
+}
+
+/// `2026-12-23T07:49:00Z`, the minute of the recording.
+const RECORDED: i64 = 1_798_012_140_000;
+
+fn at(seconds_and_millis: i64) -> Option<Timestamp> {
+    Some(Timestamp::from_unix_millis(RECORDED + seconds_and_millis))
+}
+
+#[test]
+fn discovery_reports_each_session_and_where_the_fork_came_from() {
+    let reader = CopilotReader::new(home());
+    let found = reader.discover().unwrap();
+    let [source, fork] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+
+    assert_eq!(source.session_id, id(SESSION));
+    assert_eq!(source.cwd.as_deref(), Some(Path::new("/work")));
+    assert_eq!(
+        source.title.as_deref(),
+        Some(
+            "Use the task tool to have one sub-agent read notes.txt and add up its numbers. \
+             Wait for it, then reply with the sum only."
+        )
+    );
+    assert_eq!(source.created_at, at(34_358));
+    // The last event, not the time `workspace.yaml` stopped at.
+    assert_eq!(source.updated_at, at(39_407));
+    assert_eq!(source.parent, None);
+    assert_eq!(source.fork, None);
+    assert!(!source.being_written);
+    assert_eq!(source.flagged, None);
+
+    assert_eq!(fork.session_id, id(FORK));
+    assert!(fork.title.as_deref().unwrap().ends_with("(fork)"));
+    assert_eq!(fork.created_at, at(39_580));
+    let origin = fork.fork.as_ref().unwrap();
+    assert_eq!(origin.session_id, id(SESSION));
+    // The Fork holds the whole source, so nothing of either comes after the fork point.
+    let fork_point = origin.at.as_ref().unwrap();
+    assert_eq!(reader.read(&id(SESSION), Some(fork_point)).unwrap(), []);
+    assert_eq!(reader.read(&id(FORK), Some(fork_point)).unwrap(), []);
+    assert_eq!(sketch(&read(FORK)), sketch(&read(SESSION)));
+}
+
+/// A Copilot home in the temporary directory, removed when dropped.
+struct TempHome(PathBuf);
+
+impl TempHome {
+    fn new() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "stead-copilot-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        Self(home)
+    }
+
+    /// Writes a file of `session`.
+    fn write(&self, session: &str, name: &str, contents: &str) {
+        let dir = self.0.join("session-state").join(session);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(name), contents).unwrap();
+    }
+
+    fn reader(&self) -> CopilotReader {
+        CopilotReader::new(&self.0)
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A line of an event log. `extra` is more members of the record, each followed by a comma.
+fn line(number: u32, kind: &str, extra: &str, data: &str) -> String {
+    format!(
+        "{{\"type\":\"{kind}\",{extra}\"id\":\"e{number}\",\
+         \"timestamp\":\"2026-12-23T07:49:00.000Z\",\"data\":{data}}}\n"
+    )
+}
+
+fn prompt(number: u32, text: &str) -> String {
+    line(
+        number,
+        "user.message",
+        "",
+        &format!(r#"{{"content":"{text}","delivery":"idle"}}"#),
+    )
+}
+
+fn reply(number: u32, text: &str) -> String {
+    line(
+        number,
+        "assistant.message",
+        "",
+        &format!(r#"{{"messageId":"m{number}","content":"{text}","toolRequests":[]}}"#),
+    )
+}
+
+fn turn_end(number: u32) -> String {
+    line(number, "assistant.turn_end", "", "{}")
+}
+
+fn sketch_of(home: &TempHome) -> Vec<String> {
+    sketch(&home.reader().read(&id(SESSION), None).unwrap())
+}
+
+#[test]
+fn a_turn_that_is_aborted_fails_or_is_cut_off_says_so() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        line(2, "abort", "", r#"{"reason":"user_initiated"}"#),
+        prompt(3, "b"),
+        line(4, "session.error", "", r#"{"message":"quota"}"#),
+        prompt(5, "c"),
+        line(6, "session.shutdown", "", "{}"),
+        prompt(7, "d"),
+        // Still being written when it was read.
+        "{\"type\":\"assistant.mess".to_owned(),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "turn_finished Interrupted",
+            "turn_started",
+            "user \"b\"",
+            "turn_finished Failed { error: \"quota\" }",
+            "turn_started",
+            "user \"c\"",
+            "turn_finished Interrupted",
+            "turn_started",
+            "user \"d\"",
+        ]
+    );
+}
+
+#[test]
+fn a_message_sent_mid_turn_joins_it_and_copilots_own_are_left_out() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        line(
+            2,
+            "user.message",
+            "",
+            r#"{"content":"and b","delivery":"steering"}"#,
+        ),
+        line(
+            3,
+            "user.message",
+            "",
+            r#"{"content":"a skill's text","source":"skill-pdf"}"#,
+        ),
+        reply(4, "done"),
+        turn_end(5),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "user \"and b\"",
+            "assistant \"done\"",
+            "turn_finished Completed",
+        ]
+    );
+}
+
+#[test]
+fn older_history_moved_to_a_numbered_file_is_read_before_the_newer() {
+    let home = TempHome::new();
+    let older = [prompt(1, "a"), reply(2, "one"), turn_end(3)];
+    let newer = [
+        line(
+            4,
+            "session.journal_link",
+            "",
+            r#"{"version":1,"previousFile":"events.1.jsonl"}"#,
+        ),
+        // A copy that restores state, not something that happened again.
+        line(
+            5,
+            "user.message",
+            r#""checkpoint":true,"#,
+            r#"{"content":"a"}"#,
+        ),
+        prompt(6, "b"),
+    ];
+    home.write(SESSION, "events.1.jsonl", &older.concat());
+    home.write(SESSION, "events.jsonl", &newer.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "assistant \"one\"",
+            "turn_finished Completed",
+            "turn_started",
+            "user \"b\"",
+        ]
+    );
+}
+
+#[test]
+fn discovery_flags_the_sessions_it_cannot_read_and_lists_the_others() {
+    let home = TempHome::new();
+    let [empty_dir, garbled, looped, fine] = [1, 2, 3, 4].map(|number| {
+        let digit = char::from_digit(number, 10).unwrap();
+        SESSION.replace('1', &digit.to_string())
+    });
+    home.write(&empty_dir, "workspace.yaml", "name: 'no log'\ncwd: /work\n");
+    home.write(&garbled, "events.jsonl", "not json\n");
+    let link = line(
+        1,
+        "session.journal_link",
+        "",
+        r#"{"previousFile":"../../elsewhere"}"#,
+    );
+    home.write(&looped, "events.jsonl", &link);
+    let parent = "00000000-0000-4000-8000-0000000000aa";
+    let start = line(
+        1,
+        "session.start",
+        "",
+        &format!(
+            r#"{{"context":{{"cwd":"/from/events"}},"detachedFromSpawningParentSessionId":"{parent}"}}"#
+        ),
+    );
+    home.write(&fine, "events.jsonl", &start);
+    // Not sessions.
+    home.write(".session-operation-locks", "a.lock", "");
+    home.write("notes", "events.jsonl", "");
+
+    let found = home.reader().discover().unwrap();
+    let flags: Vec<(&str, bool)> = found
+        .iter()
+        .map(|session| (session.session_id.as_str(), session.flagged.is_some()))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            (empty_dir.as_str(), true),
+            (garbled.as_str(), true),
+            (looped.as_str(), true),
+            (fine.as_str(), false),
+        ]
+    );
+    assert_eq!(found[0].flagged, Some(FlagReason::MissingTranscript));
+    assert_eq!(found[0].title.as_deref(), Some("no log"));
+    assert_eq!(found[3].cwd.as_deref(), Some(Path::new("/from/events")));
+    assert_eq!(
+        found[3].parent,
+        Some(ParentLink {
+            session_id: id(parent),
+            subagent: None,
+        })
+    );
+    let err = home.reader().read(&id(&garbled), None).unwrap_err();
+    assert!(matches!(
+        err,
+        ReaderError::Flagged(FlagReason::Undecodable { .. })
+    ));
+}
+
+#[test]
+fn a_home_without_sessions_holds_none() {
+    assert_eq!(TempHome::new().reader().discover().unwrap(), []);
+}
+
+#[test]
+fn a_session_is_being_written_while_the_process_that_holds_it_runs() {
+    let home = TempHome::new();
+    home.write(SESSION, "events.jsonl", &prompt(1, "a"));
+    let being_written = || home.reader().discover().unwrap()[0].being_written;
+    assert!(!being_written());
+
+    // A Copilot that was killed leaves its lock behind. No process gets an id this high.
+    home.write(SESSION, "inuse.2147483646.lock", "2147483646");
+    assert!(!being_written());
+
+    let running = std::process::id();
+    home.write(
+        SESSION,
+        &format!("inuse.{running}.lock"),
+        &running.to_string(),
+    );
+    assert!(being_written());
+}
+
+/// Every file under `dir`, with its contents and when it last changed.
+fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            let changed = path.metadata().unwrap().modified().unwrap();
+            found.insert(path.clone(), (fs::read(path).unwrap(), changed));
+        }
+    }
+    found
+}
+
+#[test]
+fn reading_and_discovery_leave_the_home_as_it_was() {
+    let home = TempHome::new();
+    for (path, (contents, _)) in files(&self::home().join("session-state")) {
+        let session = path.parent().unwrap().file_name().unwrap();
+        home.write(
+            session.to_str().unwrap(),
+            path.file_name().unwrap().to_str().unwrap(),
+            std::str::from_utf8(&contents).unwrap(),
+        );
+    }
+    let before = files(&home.0);
+    home.reader().discover().unwrap();
+    home.reader().read(&id(SESSION), None).unwrap();
+    assert_eq!(files(&home.0), before);
+}
+
+/// The events of every recorded session, one per line, as the pinned files hold them.
+fn event_lines(version: &Path, session: &str) -> String {
+    CopilotReader::new(version)
+        .read(&id(session), None)
+        .unwrap()
+        .iter()
+        .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
+        .collect()
+}
+
+/// `events/<session>.jsonl` beside `session-state/` pins the events. After a deliberate change
+/// to them, rewrite them with `UPDATE_HARNESS_EVENTS=copilot/<version>` and review the diff.
+#[test]
+fn recorded_events_match() {
+    let fixtures = home().parent().unwrap().to_owned();
+    let update = std::env::var("UPDATE_HARNESS_EVENTS").ok();
+    for version in fs::read_dir(fixtures).unwrap() {
+        let version = version.unwrap().path();
+        let name = format!("copilot/{}", version.file_name().unwrap().to_str().unwrap());
+        let pinned = version.join("events");
+        let update = update.as_ref() == Some(&name);
+        if update {
+            let _ = fs::remove_dir_all(&pinned);
+            fs::create_dir_all(&pinned).unwrap();
+        }
+        for session in CopilotReader::new(&version).discover().unwrap() {
+            let session = session.session_id.as_str();
+            let path = pinned.join(format!("{session}.jsonl"));
+            let events = event_lines(&version, session);
+            if update {
+                fs::write(&path, &events).unwrap();
+            }
+            let expected =
+                fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            assert_eq!(events, expected, "{name}/{session}");
+        }
+    }
+}

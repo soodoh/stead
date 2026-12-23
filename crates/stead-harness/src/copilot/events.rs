@@ -1,0 +1,339 @@
+//! Turning a session's records into Harness events.
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+
+use super::history::Record;
+use super::{timestamp, tools};
+use crate::command::{Attachment, ContentBlock};
+use crate::event::{
+    Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
+    ToolCallStatus, ToolKind, TurnOutcome,
+};
+use crate::reader::SessionEvent;
+
+/// The events of the records, each with the index of the record it came from.
+///
+/// Copilot's `assistant.turn_start` and `turn_end` frame one call of the model. A Turn goes
+/// from a message until the agent answers without asking for a tool, or is cut short.
+pub(super) fn map(records: &[Record]) -> Vec<(usize, SessionEvent)> {
+    let mut mapper = Mapper::default();
+    for (index, record) in records.iter().enumerate() {
+        mapper.index = index;
+        mapper.record(record);
+    }
+    mapper.events
+}
+
+#[derive(Default)]
+struct Mapper {
+    events: Vec<(usize, SessionEvent)>,
+    /// The record being mapped.
+    index: usize,
+    turn_open: bool,
+    /// Whether the agent's latest message asked for no tool.
+    answered: bool,
+    /// The scope each tool call was made in.
+    calls: HashMap<String, Option<SubagentScope>>,
+    /// What each tool call that takes a prompt was given.
+    prompts: HashMap<String, String>,
+    /// The Subagent each tool call started.
+    subagents: HashMap<String, SubagentScope>,
+    /// What each Subagent said last.
+    said: HashMap<SubagentScope, String>,
+}
+
+impl Mapper {
+    fn record(&mut self, record: &Record) {
+        let scope = self.scope(record);
+        match record.kind.as_str() {
+            "user.message" => self.user_message(record, scope),
+            "assistant.message" => self.assistant_message(record, scope),
+            "assistant.turn_end" => {
+                if scope.is_none() && self.answered {
+                    self.finish_turn(record, TurnOutcome::Completed);
+                }
+            }
+            "tool.execution_start" => self.tool_started(record, scope),
+            "tool.execution_complete" => self.tool_finished(record, scope),
+            "subagent.started" => self.subagent_started(record),
+            "subagent.completed" => {
+                let outcome = if record.data["cancelled"] == true {
+                    SubagentOutcome::Stopped
+                } else {
+                    SubagentOutcome::Completed
+                };
+                self.subagent_finished(record, outcome);
+            }
+            "subagent.failed" => {
+                let error = record.text("error").unwrap_or_default().to_owned();
+                self.subagent_finished(record, SubagentOutcome::Failed { error });
+            }
+            "abort" if scope.is_none() => self.finish_turn(record, TurnOutcome::Interrupted),
+            "session.error" if scope.is_none() => {
+                let error = record.text("message").unwrap_or_default().to_owned();
+                self.finish_turn(record, TurnOutcome::Failed { error });
+            }
+            // A process that ended or took the session over left no Turn running.
+            "session.shutdown" => self.finish_turn(record, TurnOutcome::Interrupted),
+            "session.resume"
+                if record.data["sessionWasActive"] != true
+                    && record.data["continuePendingWork"] != true =>
+            {
+                self.finish_turn(record, TurnOutcome::Interrupted);
+            }
+            "session.model_change" if scope.is_none() => {
+                if let Some(model) = record.text("newModel") {
+                    let kind = EventKind::ModelChanged {
+                        model: model.to_owned(),
+                        effort: record.text("reasoningEffort").map(str::to_owned),
+                    };
+                    self.emit(record, None, kind);
+                }
+            }
+            // Everything else describes the Harness's own state rather than the conversation.
+            _ => {}
+        }
+    }
+
+    /// The Subagent a record belongs to. Older sessions name it by the tool call that
+    /// started it.
+    fn scope(&self, record: &Record) -> Option<SubagentScope> {
+        if let Some(agent) = &record.agent_id {
+            return Some(SubagentScope::new(agent.clone()));
+        }
+        let call = record.text("parentToolCallId")?;
+        let known = self.subagents.get(call).cloned();
+        Some(known.unwrap_or_else(|| SubagentScope::new(call)))
+    }
+
+    fn emit(&mut self, record: &Record, scope: Option<SubagentScope>, kind: EventKind) {
+        let mut event = Event::new(kind).with_anchor(Anchor::copilot_event_id(record.id.clone()));
+        event.scope = scope;
+        let timestamp = record.timestamp.as_deref().and_then(timestamp);
+        self.events
+            .push((self.index, SessionEvent { timestamp, event }));
+    }
+
+    fn start_turn(&mut self, record: &Record) {
+        if !self.turn_open {
+            self.turn_open = true;
+            self.emit(record, None, EventKind::TurnStarted);
+        }
+        self.answered = false;
+    }
+
+    fn finish_turn(&mut self, record: &Record, outcome: TurnOutcome) {
+        if self.turn_open {
+            self.turn_open = false;
+            self.answered = false;
+            self.emit(record, None, EventKind::TurnFinished { outcome });
+        }
+    }
+
+    fn user_message(&mut self, record: &Record, scope: Option<SubagentScope>) {
+        if scope.is_none() {
+            // What Copilot puts in the user's place is not shown as their message.
+            let source = record.text("source").unwrap_or_default();
+            if source == "system"
+                || source.starts_with("skill-")
+                || record.data["isAutopilotContinuation"] == true
+            {
+                return;
+            }
+            // A message that found the agent idle ends a Turn that never said it ended.
+            if record.data["delivery"] == "idle" {
+                self.finish_turn(record, TurnOutcome::Interrupted);
+            }
+            self.start_turn(record);
+        }
+        let mut content = Vec::new();
+        if let Some(text) = record.text("content") {
+            content.push(ContentBlock::text(text));
+        }
+        let attachments = record.data["attachments"].as_array();
+        content.extend(attachments.into_iter().flatten().map(attachment));
+        let kind = EventKind::UserMessage {
+            command_id: None,
+            content,
+        };
+        self.emit(record, scope, kind);
+    }
+
+    fn assistant_message(&mut self, record: &Record, scope: Option<SubagentScope>) {
+        let id = record.text("messageId").unwrap_or(&record.id);
+        if scope.is_none() {
+            self.start_turn(record);
+            self.answered = record.data["toolRequests"]
+                .as_array()
+                .is_none_or(Vec::is_empty);
+        }
+        if let Some(delta) = record.text("reasoningText") {
+            let reasoning_id = ReasoningId::new(id);
+            let kinds = [
+                EventKind::ReasoningStarted {
+                    reasoning_id: reasoning_id.clone(),
+                },
+                EventKind::ReasoningDelta {
+                    reasoning_id: reasoning_id.clone(),
+                    delta: delta.to_owned(),
+                },
+                EventKind::ReasoningFinished { reasoning_id },
+            ];
+            for kind in kinds {
+                self.emit(record, scope.clone(), kind);
+            }
+        }
+        // A message that only asks for tools often holds nothing but newlines.
+        if let Some(delta) = record
+            .text("content")
+            .filter(|text| !text.trim().is_empty())
+        {
+            if let Some(scope) = &scope {
+                self.said.insert(scope.clone(), delta.to_owned());
+            }
+            let message_id = MessageId::new(id);
+            let kinds = [
+                EventKind::AssistantMessageStarted {
+                    message_id: message_id.clone(),
+                },
+                EventKind::AssistantTextDelta {
+                    message_id: message_id.clone(),
+                    delta: delta.to_owned(),
+                },
+                EventKind::AssistantMessageFinished { message_id },
+            ];
+            for kind in kinds {
+                self.emit(record, scope.clone(), kind);
+            }
+        }
+    }
+
+    fn tool_started(&mut self, record: &Record, scope: Option<SubagentScope>) {
+        let Some(call) = record.text("toolCallId") else {
+            return;
+        };
+        if scope.is_none() {
+            self.start_turn(record);
+        }
+        self.calls.insert(call.to_owned(), scope.clone());
+        let name = record.text("toolName").unwrap_or_default();
+        let input = record.data["arguments"].clone();
+        if let Some(prompt) = input["prompt"].as_str() {
+            self.prompts.insert(call.to_owned(), prompt.to_owned());
+        }
+        // An MCP tool can use the same field names for anything, so only its name is a title.
+        let (tool_kind, title) = if record.text("mcpToolName").is_some() {
+            (ToolKind::Mcp, name.to_owned())
+        } else {
+            (tools::kind(name), tools::title(name, &input))
+        };
+        let kind = EventKind::ToolCallStarted {
+            call_id: ToolCallId::new(call),
+            tool_name: name.to_owned(),
+            tool_kind,
+            input,
+            title,
+        };
+        self.emit(record, scope, kind);
+    }
+
+    fn tool_finished(&mut self, record: &Record, scope: Option<SubagentScope>) {
+        let Some(call) = record.text("toolCallId") else {
+            return;
+        };
+        let call_id = ToolCallId::new(call);
+        let (status, output) = if record.data["success"] == true {
+            let output = &record.data["result"]["content"];
+            (ToolCallStatus::Completed, output)
+        } else {
+            let output = &record.data["error"]["message"];
+            (ToolCallStatus::Failed, output)
+        };
+        let output = output.as_str().filter(|text| !text.is_empty());
+        if let Some(delta) = output {
+            let kind = EventKind::ToolOutputDelta {
+                call_id: call_id.clone(),
+                delta: delta.to_owned(),
+            };
+            self.emit(record, scope.clone(), kind);
+        }
+        let kind = EventKind::ToolCallFinished {
+            call_id,
+            status,
+            result: output.map(|text| json!(text)),
+        };
+        self.emit(record, scope, kind);
+    }
+
+    /// The Subagent that a `subagent.*` record is about.
+    fn subagent(record: &Record) -> Option<SubagentScope> {
+        record
+            .agent_id
+            .as_deref()
+            .or_else(|| record.text("toolCallId"))
+            .map(SubagentScope::new)
+    }
+
+    /// The scope that started the Subagent of a `subagent.*` record.
+    fn starter(&self, record: &Record) -> Option<SubagentScope> {
+        let call = record.text("toolCallId")?;
+        match self.calls.get(call) {
+            Some(scope) => scope.clone(),
+            None => record.text("parentId").map(SubagentScope::new),
+        }
+    }
+
+    fn subagent_started(&mut self, record: &Record) {
+        let Some(subagent) = Self::subagent(record) else {
+            return;
+        };
+        let call = record.text("toolCallId");
+        if let Some(call) = call {
+            self.subagents.insert(call.to_owned(), subagent.clone());
+        }
+        let kind = EventKind::SubagentStarted {
+            subagent,
+            call_id: call.map(ToolCallId::new),
+            description: record
+                .text("agentDescription")
+                .or_else(|| record.text("agentDisplayName"))
+                .unwrap_or_default()
+                .to_owned(),
+            agent_type: record
+                .text("agentType")
+                .or_else(|| record.text("agentName"))
+                .map(str::to_owned),
+            prompt: call.and_then(|call| self.prompts.get(call).cloned()),
+        };
+        self.emit(record, self.starter(record), kind);
+    }
+
+    fn subagent_finished(&mut self, record: &Record, outcome: SubagentOutcome) {
+        let Some(subagent) = Self::subagent(record) else {
+            return;
+        };
+        let kind = EventKind::SubagentFinished {
+            result: self.said.get(&subagent).cloned(),
+            subagent,
+            outcome,
+        };
+        self.emit(record, self.starter(record), kind);
+    }
+}
+
+/// A file or other thing the user attached.
+fn attachment(value: &Value) -> ContentBlock {
+    let path = match value["type"].as_str() {
+        Some("file" | "directory") => value["path"].as_str(),
+        _ => None,
+    };
+    ContentBlock::attachment(match path {
+        Some(path) => Attachment::path(path),
+        None => match value["mimeType"].as_str() {
+            Some(media_type) => Attachment::native_with_media_type(media_type, value.clone()),
+            None => Attachment::native(value.clone()),
+        },
+    })
+}

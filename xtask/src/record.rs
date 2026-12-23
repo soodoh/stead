@@ -1,6 +1,7 @@
-//! `cargo xtask record-harness <harness> <scenario>`: drives a real Harness through its
-//! adapter and commits the scrubbed transcript under
-//! `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! `cargo xtask record-harness <harness> <scenario>`: drives a real Harness and commits what
+//! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! `record_copilot` covers Copilot, whose session files are recorded. The rest of this module
+//! drives Claude through its adapter.
 //!
 //! The adapter writes everything that goes to the Harness, so a replay of the transcript must
 //! write the same bytes. The format is described in
@@ -22,6 +23,7 @@ use stead_harness::event::{EventKind, NativeSessionId, TurnOutcome};
 use stead_harness::launch::HeadlessLaunchRequest;
 use uuid::Uuid;
 
+use crate::record_copilot;
 use crate::scrub::{self, Literal};
 
 struct Scenario {
@@ -123,11 +125,17 @@ const CLAUDE_ARGS: &[&str] = &[
 ];
 
 /// How long Claude may stay silent before the recording is abandoned.
-const SILENCE_LIMIT: Duration = Duration::from_secs(180);
+pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
-    if harness != "claude" {
-        return Err(format!("unknown harness {harness:?}; known: claude"));
+    match harness {
+        "claude" => {}
+        "copilot" => return record_copilot::run(root, scenario),
+        _ => {
+            return Err(format!(
+                "unknown harness {harness:?}; known: claude, copilot"
+            ));
+        }
     }
     let known = || SCENARIOS.iter().map(|known| known.name);
     let scenario = SCENARIOS
@@ -426,7 +434,7 @@ fn forget_sessions(work: &Path) {
 
 /// What this machine would put on the wire: the working directory, the user's home and
 /// configuration directories, and the secrets in `environment`.
-fn literals(
+pub(crate) fn literals(
     work: &Path,
     home: Option<&Path>,
     config: Option<&Path>,
