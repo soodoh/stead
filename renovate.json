@@ -7,7 +7,7 @@
 	"internalChecksFilter": "strict",
 	"packageRules": [
 		{
-			"matchDepTypes": ["dependencies", "devDependencies"],
+			"matchDepTypes": ["dependencies", "devDependencies", "dev-dependencies"],
 			"rangeStrategy": "bump"
 		}
 	]
