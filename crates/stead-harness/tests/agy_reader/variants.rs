@@ -166,13 +166,16 @@ fn a_canceled_response_interrupts_the_turn_and_fails_its_calls() {
     );
 }
 
-/// Such a step gives no event, so its anchor never becomes the last one Steady knows. Without
-/// the check of every reader, the conversation would count as grown before each Turn.
+/// `check_growth` in [`events`] fails when the growth check counts the last step, which gives no
+/// event.
 #[test]
 fn an_empty_answer_is_no_growth() {
     let read = call("read_file", &json!({"Path": "a"}));
     let events = events(&[user(), read, result("a"), answer("")]);
-    assert_eq!(turns(&events), [None]);
+    assert!(matches!(
+        events.last(),
+        Some(EventKind::ToolCallFinished { .. })
+    ));
 }
 
 #[test]

@@ -472,7 +472,7 @@ pub(super) fn starts_as_subagent(records: &[Record]) -> bool {
 }
 
 /// Whether a prompt with the records `later` after it is the first one since everything agy did
-/// was stopped. Agy says so only right after that prompt.
+/// was stopped. Agy notes that right after such a prompt, not before it.
 fn is_first_after_stop(later: &[Record]) -> bool {
     later
         .iter()

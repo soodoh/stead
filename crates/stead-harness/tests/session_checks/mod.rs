@@ -1,11 +1,8 @@
 //! What the `stead_harness::reader` docs ask of every session reader, as checks that each
-//! reader's tests run on every session they build.
+//! reader's tests run on their pinned sessions and on handwritten ones.
 //!
 //! The cases that depend on what a Harness writes, such as a process that died in the middle of
 //! a Turn, can't be checked here. Each reader's own tests cover those.
-
-// Every test binary compiles its own copy and uses the part that fits its reader.
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,15 +10,27 @@ use stead_harness::reader::{GrowthCheck, SessionEvent, SessionReader};
 use stead_harness::{Anchor, EventKind, NativeSessionId, SubagentScope};
 
 /// Runs [`check_session`] on every readable session in the home, and checks that each
-/// Subagent's conversation comes back from only one of them.
+/// Subagent's conversation comes back from only one of them, with the scope its parent's read
+/// gives it. The second check leaves out a Fork without a known fork point, because what it
+/// inherited can't be told from its own items.
 pub fn check_home(reader: &dyn SessionReader) {
     let mut told_by: BTreeMap<SubagentScope, NativeSessionId> = BTreeMap::new();
+    let mut started: BTreeMap<NativeSessionId, BTreeSet<SubagentScope>> = BTreeMap::new();
+    let mut links = Vec::new();
     for session in reader.discover().unwrap() {
         if session.flagged.is_some() {
             continue;
         }
         let id = session.session_id;
-        check_session(reader, &id);
+        let starts =
+            check_session(reader, &id)
+                .into_iter()
+                .filter_map(|event| match event.event.kind {
+                    EventKind::SubagentStarted { subagent, .. } => Some(subagent),
+                    _ => None,
+                });
+        started.insert(id.clone(), starts.collect());
+        links.extend(session.parent.clone());
 
         // What a Fork inherited comes back from the session it was forked from too.
         let inherited = match session.fork {
@@ -41,6 +50,16 @@ pub fn check_home(reader: &dyn SessionReader) {
             if let Some(other) = told_by.insert(scope.clone(), id.clone()) {
                 panic!("{other} and {id} both return the conversation of Subagent {scope}");
             }
+        }
+    }
+    for link in links {
+        // The parent can be flagged or gone.
+        if let (Some(started), Some(subagent)) = (started.get(&link.session_id), link.subagent) {
+            assert!(
+                started.contains(&subagent),
+                "{} doesn't tell that it started Subagent {subagent}",
+                link.session_id
+            );
         }
     }
 }
@@ -69,6 +88,7 @@ pub fn check_session(reader: &dyn SessionReader, session: &NativeSessionId) -> V
 }
 
 /// Checks that the growth check agrees with what a read from the same anchor gives.
+#[allow(dead_code)] // Readers that only serve Migration have no growth check.
 pub fn check_growth(reader: &dyn GrowthCheck, session: &NativeSessionId) {
     for anchor in anchors(&read(reader, session, None)) {
         assert_eq!(

@@ -11,8 +11,9 @@
 //! # What every reader has to get right
 //!
 //! Harnesses store more than one plain conversation, and each of these cases has been read
-//! wrongly before. `tests/session_checks` checks what holds for any session. The tests of each
-//! reader call it on every session they build, and cover the cases its Harness can write.
+//! wrongly before. `tests/session_checks` checks what holds for any session, and the tests of
+//! each reader call it on their pinned sessions and on handwritten ones. They also cover each case
+//! below that the reader's Harness can write.
 //!
 //! ## Turns
 //!
@@ -27,9 +28,9 @@
 //!   Turn, even without a message from the user.
 //! - **A process that died in the middle of a Turn** leaves it without an end. The next prompt
 //!   starts a Turn of its own, and the old one finishes before it, as
-//!   [`Interrupted`](crate::TurnOutcome::Interrupted) or, where the Harness recorded an error,
-//!   [`Failed`](crate::TurnOutcome::Failed). As the last one of a session, the Turn stays open,
-//!   because the Harness may still be working on it.
+//!   [`Interrupted`](crate::TurnOutcome::Interrupted) or, where the Harness recorded that an
+//!   error ended it, [`Failed`](crate::TurnOutcome::Failed). As the last one of a session, the
+//!   Turn stays open, because the Harness may still be working on it.
 //! - **A message sent while the Harness was working** joins the open Turn. It must not be taken
 //!   for the prompt after a process that died. Its anchor is the one the adapter gives it on the
 //!   wire, also where the storage names its record differently, and
@@ -54,14 +55,14 @@
 //! - So reading after the anchor of any event gives exactly the events after the last one with
 //!   that anchor, and reading after the last event's anchor gives nothing. A catch-up that goes on
 //!   from there imports nothing twice.
-//! - An anchor names one record for good. Where a Harness uses its ids again after a revert or a
-//!   rewind, the reader has to make them distinct. An anchor that the session no longer holds is
+//! - An anchor names one record for good. Where a Harness uses its ids again after a rewind, the
+//!   reader has to make them distinct. An anchor that the session no longer holds is
 //!   [`AnchorNotFound`](ReaderError::AnchorNotFound), never another record.
 //!
 //! ## Forks, rewinds and compactions
 //!
-//! - A session reads as the conversation it holds now. What a rewind or a revert took back is
-//!   left out, also when a compaction came in between. What a compaction summarized stays.
+//! - A session reads as the conversation it holds now. What a rewind took back is left
+//!   out, also when a compaction came in between. What a compaction summarized stays.
 //! - A forked session's read starts with what it inherited. [`ForkOrigin::at`] is the last item
 //!   the Fork really kept. That can come before the point where the user forked, when the original
 //!   was still working. It comes from the Fork's own records, because the original may have been
@@ -142,7 +143,7 @@ pub trait GrowthCheck: SessionReader {
     /// whether [`read`](SessionReader::read) returns any event from there. A reader whose answer
     /// can differ from that documents when.
     ///
-    /// Steady asks before every Turn, so this must cost much less than a
+    /// Steady asks before every Turn, so while nothing was added this must cost much less than a
     /// [`read`](SessionReader::read).
     fn has_grown(&self, session: &NativeSessionId, after: &Anchor) -> Result<bool, ReaderError>;
 }
