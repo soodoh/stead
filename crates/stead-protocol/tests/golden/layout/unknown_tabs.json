@@ -1,0 +1,22 @@
+{
+	"version": 1,
+	"revision": 9,
+	"conversation_pane": null,
+	"tabs": [
+		{
+			"id": "tab_01",
+			"kind": "browser",
+			"name": 7,
+			"root": { "pane": "trm_01" },
+			"tabs": [{ "scroll": 0.1, "url": "http://localhost:3000/" }, null],
+			"zoom": 1.0
+		},
+		{
+			"id": "tab_02",
+			"kind": "terminal",
+			"name": null,
+			"root": { "pane": "trm_01" }
+		},
+		{ "id": "tab_03", "kind": "unknown" }
+	]
+}

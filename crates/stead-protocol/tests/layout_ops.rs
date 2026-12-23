@@ -1,13 +1,13 @@
 //! The layout document's rules and edits. Worked examples for `validate` and each operation
-//! come first, then re-applying one after a conflict, then the properties that hold for any
-//! sequence of edits.
+//! come first, then re-applying one after a conflict, then Steady's check of a client's edit, then
+//! the properties that hold for any sequence of edits.
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use stead_protocol::layout::{
-    LayoutOp, LayoutRefusal, LayoutViolation, MAX_SPLIT_DEPTH, MoveDirection, Reapplied,
-    SplitDirection, TabId, TabPosition, TerminalId, ThreadLayout, Weight,
+    ClientEditRefusal, LayoutOp, LayoutRefusal, LayoutViolation, MAX_SPLIT_DEPTH, MoveDirection,
+    Reapplied, SplitDirection, Tab, TabId, TabKind, TabPosition, TerminalId, ThreadLayout, Weight,
 };
 
 fn trm(id: &str) -> TerminalId {
@@ -41,6 +41,18 @@ fn below<const N: usize>(children: [(f64, Value); N]) -> Value {
 
 fn terminal_tab(id: &str, root: Value) -> Value {
     json!({ "id": id, "kind": "terminal", "name": null, "root": root })
+}
+
+/// A Tab of a kind this build doesn't know. Its other fields are named like a terminal Tab's,
+/// but don't mean the same.
+fn browser_tab(id: &str) -> Value {
+    json!({
+        "id": id,
+        "kind": "browser",
+        "name": ["docs"],
+        "root": { "pane": "a", "zoom": 1.0 },
+        "url": "http://localhost:3000/",
+    })
 }
 
 /// A document at revision 12.
@@ -164,6 +176,25 @@ fn validate_rejects_a_repeated_tab_id() {
         .validate(|_| true),
         Err(LayoutViolation::DuplicateTab(tab("one")))
     );
+}
+
+#[test]
+fn validate_checks_only_the_id_of_an_unknown_tab() {
+    let mut asked = Vec::new();
+    let document = tabs([browser_tab("web"), terminal_tab("one", pane("a"))]);
+    let result = document.validate(|terminal| {
+        asked.push(terminal.to_string());
+        true
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(asked, ["a"]);
+
+    for other in [browser_tab("web"), terminal_tab("web", pane("a"))] {
+        assert_eq!(
+            tabs([browser_tab("web"), other]).validate(|_| true),
+            Err(LayoutViolation::DuplicateTab(tab("web")))
+        );
+    }
 }
 
 /// A document whose only Tab nests `depth` splits, with Pane `p` in the innermost.
@@ -572,12 +603,15 @@ fn the_conversation_pane_moves_to_the_first_tab_and_leaves_none_behind() {
     );
 }
 
-#[test]
-fn a_tab_moves_one_place_and_stops_at_the_edges() {
-    let move_tab = |id: &str, direction| LayoutOp::MoveTab {
+fn move_tab(id: &str, direction: MoveDirection) -> LayoutOp {
+    LayoutOp::MoveTab {
         tab: tab(id),
         direction,
-    };
+    }
+}
+
+#[test]
+fn a_tab_moves_one_place_and_stops_at_the_edges() {
     let (left, right) = (MoveDirection::Left, MoveDirection::Right);
     let one = terminal_tab("one", pane("a"));
     let two = terminal_tab("two", pane("t"));
@@ -687,12 +721,15 @@ fn weights_need_panes_in_different_children_of_one_split_and_must_be_above_zero(
     }
 }
 
-#[test]
-fn a_terminal_tab_takes_a_name_and_loses_it() {
-    let rename = |id: &str, name: Option<&str>| LayoutOp::RenameTab {
+fn rename(id: &str, name: Option<&str>) -> LayoutOp {
+    LayoutOp::RenameTab {
         tab: tab(id),
         name: name.map(str::to_owned),
-    };
+    }
+}
+
+#[test]
+fn a_terminal_tab_takes_a_name_and_loses_it() {
     let plain = tabs([terminal_tab("one", pane("a"))]);
     let named = tabs([
         json!({ "id": "one", "kind": "terminal", "name": "servers", "root": { "pane": "a" } }),
@@ -733,7 +770,184 @@ fn the_conversation_pane_opens_visible_then_hides_and_shows() {
     );
 }
 
+// Unknown Tabs
+
+/// The conversation Pane holds `c`, and unknown Tabs `web` and `sim` are on either side of Tab
+/// `one`, which holds `a` beside `b`.
+fn with_unknown_tabs() -> ThreadLayout {
+    around_unknown_tabs(beside([(1.0, pane("a")), (1.0, pane("b"))]))
+}
+
+/// The same document, with `root` in Tab `one`.
+fn around_unknown_tabs(root: Value) -> ThreadLayout {
+    layout(
+        json!({ "terminal": "c", "visible": true }),
+        [
+            browser_tab("web"),
+            terminal_tab("one", root),
+            browser_tab("sim"),
+        ],
+    )
+}
+
+#[test]
+fn an_unknown_tab_moves_and_a_tab_moves_past_it() {
+    let before = with_unknown_tabs();
+    let [web, one, sim] = [0, 1, 2].map(|at| before.tabs[at].clone());
+    let ordered = |tabs: [&Tab; 3]| ThreadLayout {
+        tabs: tabs.map(Tab::clone).to_vec(),
+        ..before.clone()
+    };
+    let (left, right) = (MoveDirection::Left, MoveDirection::Right);
+    applies(&before, move_tab("web", right), ordered([&one, &web, &sim]));
+    applies(&before, move_tab("sim", left), ordered([&web, &sim, &one]));
+    applies(&before, move_tab("one", right), ordered([&web, &sim, &one]));
+    refuses(
+        &before,
+        move_tab("web", left),
+        LayoutRefusal::AtEdge(tab("web")),
+    );
+}
+
+#[test]
+fn a_tab_opens_after_an_unknown_tab_but_not_with_its_id() {
+    let before = tabs([browser_tab("web"), terminal_tab("one", pane("b"))]);
+    // The unknown Tab's JSON says `a`, but it doesn't show that Terminal.
+    applies(
+        &before,
+        open_tab("new", "a", TabPosition::After(tab("web"))),
+        tabs([
+            browser_tab("web"),
+            terminal_tab("new", pane("a")),
+            terminal_tab("one", pane("b")),
+        ]),
+    );
+    let in_use = LayoutRefusal::TabInUse(tab("web"));
+    refuses(
+        &before,
+        open_tab("web", "new", TabPosition::End),
+        in_use.clone(),
+    );
+    refuses(&before, to_new_tab("b", "web"), in_use);
+}
+
+#[test]
+fn an_unknown_tab_cannot_be_renamed_and_its_json_names_no_pane() {
+    refuses(
+        &with_unknown_tabs(),
+        rename("web", Some("docs")),
+        LayoutRefusal::NotTerminalTab(tab("web")),
+    );
+    let only_unknown = tabs([browser_tab("web")]);
+    let no_pane = LayoutRefusal::UnknownTerminal(trm("a"));
+    refuses(&only_unknown, remove("a"), no_pane.clone());
+    refuses(
+        &only_unknown,
+        split_pane("a", SplitDirection::Beside, "new"),
+        no_pane,
+    );
+}
+
+#[test]
+fn every_other_operation_leaves_unknown_tabs_as_and_where_they_are() {
+    let before = with_unknown_tabs();
+    applies(
+        &before,
+        split_pane("b", SplitDirection::Below, "new"),
+        around_unknown_tabs(beside([
+            (1.0, pane("a")),
+            (1.0, below([(1.0, pane("b")), (1.0, pane("new"))])),
+        ])),
+    );
+    applies(&before, remove("a"), around_unknown_tabs(pane("b")));
+    applies(
+        &before,
+        swap("a", "b"),
+        around_unknown_tabs(beside([(1.0, pane("b")), (1.0, pane("a"))])),
+    );
+    applies(
+        &before,
+        set_weights(SplitDirection::Beside, [("a", 3.0), ("b", 2.0)]),
+        around_unknown_tabs(beside([(3.0, pane("a")), (2.0, pane("b"))])),
+    );
+
+    let [web, one, sim] = [0, 1, 2].map(|at| before.tabs[at].clone());
+    let mut moved = around_unknown_tabs(pane("b"));
+    moved
+        .tabs
+        .insert(2, tabs([terminal_tab("new", pane("a"))]).tabs.remove(0));
+    applies(&before, to_new_tab("a", "new"), moved);
+
+    let mut swapped = around_unknown_tabs(beside([(1.0, pane("c")), (1.0, pane("b"))]));
+    swapped.conversation_pane.as_mut().unwrap().terminal = trm("a");
+    applies(&before, swap("a", "c"), swapped);
+
+    let mut renamed = before.clone();
+    let TabKind::Terminal { name, .. } = &mut renamed.tabs[1].kind else {
+        panic!("{one:?}");
+    };
+    *name = Some("servers".to_owned());
+    applies(&before, rename("one", Some("servers")), renamed);
+
+    let mut hidden = before.clone();
+    hidden.conversation_pane.as_mut().unwrap().visible = false;
+    let show = LayoutOp::ShowConversationPane { visible: false };
+    applies(&before, show, hidden);
+
+    let mut no_conversation_pane = before.clone();
+    no_conversation_pane.conversation_pane = None;
+    applies(&before, remove("c"), no_conversation_pane.clone());
+    let set = LayoutOp::SetConversationPane { terminal: trm("c") };
+    applies(&no_conversation_pane, set, before.clone());
+
+    // Tab `one` closes with its last Pane.
+    let only_unknown = ThreadLayout {
+        tabs: vec![web, sim],
+        ..before.clone()
+    };
+    applies(&around_unknown_tabs(pane("a")), remove("a"), only_unknown);
+}
+
 // Re-applying after a conflict
+
+#[test]
+fn an_operation_re_applies_next_to_an_unknown_tab_that_got_there_first() {
+    let two = || terminal_tab("two", pane("t"));
+    let one = || terminal_tab("one", pane("a"));
+    // The operation was first applied to a document with only `one` and `two`. Meanwhile
+    // Steady put an unknown Tab between them.
+    let latest = tabs([one(), browser_tab("web"), two()]);
+    assert_eq!(
+        open_tab("new", "new", TabPosition::After(tab("one"))).reapply(&latest),
+        Reapplied::Changed(tabs([
+            one(),
+            terminal_tab("new", pane("new")),
+            browser_tab("web"),
+            two(),
+        ]))
+    );
+    assert_eq!(
+        move_tab("two", MoveDirection::Left).reapply(&latest),
+        Reapplied::Changed(tabs([one(), two(), browser_tab("web")]))
+    );
+    assert_eq!(
+        remove("a").reapply(&latest),
+        Reapplied::Changed(tabs([browser_tab("web"), two()]))
+    );
+    assert_eq!(rename("one", None).reapply(&latest), Reapplied::Unchanged);
+}
+
+#[test]
+fn an_operation_is_dropped_when_its_tab_is_unknown_or_an_unknown_tab_is_gone() {
+    assert_eq!(
+        rename("web", None).reapply(&with_unknown_tabs()),
+        Reapplied::Dropped(LayoutRefusal::NotTerminalTab(tab("web")))
+    );
+    assert_eq!(
+        move_tab("web", MoveDirection::Right).reapply(&example()),
+        Reapplied::Dropped(LayoutRefusal::UnknownTab(tab("web")))
+    );
+}
 
 #[test]
 fn an_operation_re_applies_on_top_of_the_edit_that_got_there_first() {
@@ -816,6 +1030,98 @@ fn an_operation_that_is_already_in_effect_changes_nothing() {
     assert_eq!(hide.reapply(&example()), Reapplied::Unchanged);
 }
 
+// Checking a client's edit
+
+/// The browser Tab `web`, with the field at `pointer` replaced.
+fn browser_tab_with(pointer: &str, value: Value) -> Value {
+    let mut tab = browser_tab("web");
+    *tab.pointer_mut(pointer).unwrap() = value;
+    tab
+}
+
+#[test]
+fn a_client_may_move_unknown_tabs_and_edit_everything_else() {
+    let stored = with_unknown_tabs();
+    assert_eq!(stored.check_client_edit(&stored), Ok(()));
+    let edited = layout(
+        Value::Null,
+        [
+            browser_tab("sim"),
+            terminal_tab("new", pane("a")),
+            browser_tab("web"),
+            terminal_tab("other", pane("b")),
+        ],
+    );
+    assert_eq!(stored.check_client_edit(&edited), Ok(()));
+    let edited = tabs([browser_tab("web"), browser_tab("sim")]);
+    assert_eq!(stored.check_client_edit(&edited), Ok(()));
+}
+
+#[test]
+fn a_client_cannot_add_or_remove_an_unknown_tab() {
+    let without = tabs([terminal_tab("one", pane("a"))]);
+    let with = tabs([terminal_tab("one", pane("a")), browser_tab("web")]);
+    assert_eq!(
+        without.check_client_edit(&with),
+        Err(ClientEditRefusal::TabAdded(tab("web")))
+    );
+    assert_eq!(
+        with.check_client_edit(&without),
+        Err(ClientEditRefusal::TabRemoved(tab("web")))
+    );
+    // A new id makes it another Tab.
+    let refusal = tabs([browser_tab("web")]).check_client_edit(&tabs([browser_tab("new")]));
+    assert_eq!(refusal, Err(ClientEditRefusal::TabAdded(tab("new"))));
+}
+
+#[test]
+fn a_client_cannot_change_an_unknown_tab() {
+    let stored = tabs([browser_tab("web")]);
+    let mut more = browser_tab("web");
+    more["pinned"] = Value::Null;
+    let mut fewer = browser_tab("web");
+    fewer.as_object_mut().unwrap().remove("url");
+    for edited in [
+        more,
+        fewer,
+        browser_tab_with("/kind", json!("device")),
+        browser_tab_with("/url", json!("http://localhost:4000/")),
+        browser_tab_with("/name", json!([])),
+        browser_tab_with("/name", json!(["docs", "docs"])),
+        browser_tab_with("/name/0", json!("api")),
+        browser_tab_with("/root/zoom", json!(1.5)),
+        browser_tab_with("/root", json!({ "pane": "a" })),
+    ] {
+        assert_eq!(
+            stored.check_client_edit(&tabs([edited.clone()])),
+            Err(ClientEditRefusal::TabChanged(tab("web"))),
+            "{edited}"
+        );
+    }
+}
+
+#[test]
+fn a_client_cannot_turn_an_unknown_tab_into_a_terminal_tab_or_back() {
+    let unknown = tabs([browser_tab("web")]);
+    let terminal = tabs([terminal_tab("web", pane("a"))]);
+    let changed = Err(ClientEditRefusal::TabChanged(tab("web")));
+    assert_eq!(unknown.check_client_edit(&terminal), changed);
+    assert_eq!(terminal.check_client_edit(&unknown), changed);
+}
+
+/// JavaScript has one number type, so its `JSON.stringify` writes `1.0` as `1`.
+#[test]
+fn a_whole_number_that_lost_its_decimal_point_is_no_change() {
+    let float = tabs([browser_tab_with("/root/zoom", json!(1.0))]);
+    let integer = tabs([browser_tab_with("/root/zoom", json!(1))]);
+    assert_eq!(float.check_client_edit(&integer), Ok(()));
+    // The other way isn't harmless: a build that knows the kind may only take an integer there.
+    assert_eq!(
+        integer.check_client_edit(&float),
+        Err(ClientEditRefusal::TabChanged(tab("web")))
+    );
+}
+
 // Properties
 
 fn any_terminal() -> impl Strategy<Value = TerminalId> {
@@ -889,8 +1195,10 @@ proptest! {
         let mut current = ThreadLayout::new();
         current.revision = 7;
         current.extra.insert("later".to_owned(), json!([1, 2]));
+        current.tabs = tabs([browser_tab("tab0"), browser_tab("web")]).tabs;
         for op in ops {
             let Ok(next) = op.apply(&current) else { continue };
+            prop_assert_eq!(current.check_client_edit(&next), Ok(()), "{:?}", op);
             prop_assert_eq!(next.validate(|_| true), Ok(()), "{:?} on {:?}", op, current);
             let terminals: BTreeSet<_> = next.terminals().into_iter().cloned().collect();
             prop_assert_eq!(terminals, expected_terminals(&current, &op));

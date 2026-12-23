@@ -12,6 +12,9 @@ use super::{
 };
 
 /// An edit to a [`ThreadLayout`]. It names a Pane by the Terminal the Pane shows.
+///
+/// [`LayoutOp::MoveTab`] moves a Tab of any kind. Every other operation leaves the Tabs that
+/// aren't terminal Tabs unchanged, and in their order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutOp {
     /// Opens a terminal Tab with one Pane.
@@ -124,6 +127,8 @@ pub enum LayoutRefusal {
     UnknownTerminal(TerminalId),
     /// The layout has no such Tab.
     UnknownTab(TabId),
+    /// The Tab isn't a terminal Tab, and only a terminal Tab can be renamed.
+    NotTerminalTab(TabId),
     /// The Terminal to add is already in the layout.
     TerminalInUse(TerminalId),
     /// The new Tab's id is already another Tab's.
@@ -151,6 +156,7 @@ impl fmt::Display for LayoutRefusal {
         match self {
             Self::UnknownTerminal(terminal) => write!(f, "no Terminal {terminal} in the layout"),
             Self::UnknownTab(tab) => write!(f, "no Tab {tab} in the layout"),
+            Self::NotTerminalTab(tab) => write!(f, "Tab {tab} isn't a terminal Tab"),
             Self::TerminalInUse(terminal) => {
                 write!(f, "Terminal {terminal} is already in the layout")
             }
@@ -257,7 +263,9 @@ impl LayoutOp {
             Self::SetWeights { split, weights } => next.set_weights(*split, weights)?,
             Self::RenameTab { tab, name: new } => {
                 let at = next.tab_index(tab)?;
-                let TabKind::Terminal { name, .. } = &mut next.tabs[at].kind;
+                let TabKind::Terminal { name, .. } = &mut next.tabs[at].kind else {
+                    return Err(LayoutRefusal::NotTerminalTab(tab.clone()));
+                };
                 name.clone_from(new);
             }
             Self::SetConversationPane { terminal } => {
@@ -330,8 +338,9 @@ impl ThreadLayout {
             return Ok(Place::Conversation);
         }
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            let TabKind::Terminal { root, .. } = &mut tab.kind;
-            if root.pane(terminal).is_some() {
+            if let TabKind::Terminal { root, .. } = &mut tab.kind
+                && root.pane(terminal).is_some()
+            {
                 return Ok(Place::Tab { index, root });
             }
         }
@@ -343,7 +352,9 @@ impl ThreadLayout {
         self.conversation_pane
             .take_if(|pane| pane.terminal == *terminal);
         self.tabs.retain_mut(|tab| {
-            let TabKind::Terminal { root, .. } = &mut tab.kind;
+            let TabKind::Terminal { root, .. } = &mut tab.kind else {
+                return true;
+            };
             match root.clone().without(terminal) {
                 Some(rest) => {
                     *root = rest;
@@ -376,7 +387,9 @@ impl ThreadLayout {
             slot.terminal.clone_from(&other.pane);
         }
         for tab in &mut self.tabs {
-            let TabKind::Terminal { root, .. } = &mut tab.kind;
+            let TabKind::Terminal { root, .. } = &mut tab.kind else {
+                continue;
+            };
             for slot in root.panes_mut() {
                 match replacement_for(&slot.pane) {
                     Some(other) if both_in_tabs => slot.clone_from(other),
