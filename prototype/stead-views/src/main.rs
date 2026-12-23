@@ -5,6 +5,9 @@
 //! composer), a vim-modal composer, mouse, a thread-options popup, Shift-Tab mode cycling,
 //! configurable harness icons and a declarative statusline. Fake data; nothing talks to a steady.
 
+mod comp;
+mod compkeys;
+mod compui;
 mod config;
 mod convcopy;
 mod costs;
@@ -103,6 +106,10 @@ pub enum Hit {
     Toggle(&'static str),
     OptRow(usize),
     PickRow(usize),
+    /// A popover row, a pending message, and a prototype switch (its F-key).
+    Pop(usize),
+    Pend(usize),
+    Proto(u8),
     Send,
     Pane(usize, tabs::Leaf),
     Tab(usize),
@@ -262,6 +269,9 @@ pub struct App {
     pub side_palette: bool,
     /// The open popup's rect, for click-outside-to-close.
     pub modal: RefCell<Option<Rect>>,
+    /// The composer prototype (#444).
+    pub pvars: comp::Variants,
+    pub comps: HashMap<usize, comp::Comp>,
 }
 
 impl App {
@@ -341,6 +351,8 @@ impl App {
             side_new: true,
             side_palette: true,
             modal: RefCell::new(None),
+            pvars: Default::default(),
+            comps: HashMap::new(),
         }
     }
 
@@ -974,6 +986,11 @@ impl App {
 
     fn key(&mut self, raw: KeyEvent) {
         let k = keymap::norm(raw);
+        if let KeyCode::F(n) = k.code {
+            if self.proto_key(n) {
+                return;
+            }
+        }
         match k.code {
             KeyCode::F(2) => return self.cycle_panel_mode(),
             KeyCode::F(9) => return self.toggle_edge(),
@@ -1066,6 +1083,9 @@ impl App {
                 return;
             }
         }
+        if self.pending.is_empty() && self.v().picker.is_none() && self.v().options.is_none() && self.comp_key(k) {
+            return;
+        }
         let chain = self.chain();
         let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         // In a text context, a plain character is always text. That is the whole rule.
@@ -1133,10 +1153,13 @@ impl App {
                     self.vm().side_sel = i;
                     self.sidebar_open(i);
                 }
+                Hit::Proto(n) => self.key(KeyEvent::from(KeyCode::F(n))),
+                Hit::Pop(i) => self.comp_click_item(i),
+                Hit::Pend(i) => self.comp_click_pending(i),
                 Hit::Composer => {
+                    self.comp_click(col, row);
                     let v = self.vm();
                     v.focus = Focus::Composer;
-                    v.normal = false;
                     v.picker = None;
                     v.options = None;
                 }
@@ -1378,6 +1401,9 @@ impl App {
         let ctx = if ctx == Ctx::View { Ctx::Global } else { ctx };
         let digit = if let KeyCode::Char(c @ '1'..='9') = k.code { c as usize - '1' as usize } else { 0 };
         match (ctx, id) {
+            (Ctx::Global, "edit_pending") => self.edit_pending(true),
+            (Ctx::Global, "edit_pending_newer") => self.edit_pending(false),
+            (Ctx::Global, "send_other") => self.send_other(),
             (Ctx::Global, "help") => self.vm().help = true,
             (Ctx::Global | Ctx::Leader, "palette") => self.vm().picker = Some(Picker { kind: PickerKind::Palette, query: String::new(), sel: 0 }),
             (Ctx::Global, "new_thread") => self.new_thread(),
@@ -1614,12 +1640,7 @@ impl App {
             }
             (Ctx::Timeline, "open_pr") => self.toast = Some("gh pr view 57 --web".into()),
             (Ctx::Timeline, "queue") | (Ctx::Compose, "edit_queue") => {
-                let n = self.tid().and_then(|i| self.queues.get(&i)).map_or(0, |q| q.len());
-                if n > 0 && self.v().text.is_empty() {
-                    let v = self.vm();
-                    v.qsel = Some(n - 1);
-                    v.focus = Focus::Timeline;
-                }
+                self.with_comp(|_, c| c.psel = c.pend.len().checked_sub(1));
             }
 
             (Ctx::Compose, "send") | (Ctx::ComposeNormal, "send") => self.send(false),
@@ -2062,7 +2083,7 @@ fn main() -> std::io::Result<()> {
     let a = args();
     let mut app = App::new(a.preset, a.keys, a.ui);
     // snapshots stay pure unless given a state file; the real run persists by default
-    app.state_path = a.state.clone().or_else(|| if a.snap.is_none() { Some(std::env::var("XDG_STATE_HOME").map(|x| format!("{x}/stead-prototype/state.toml")).unwrap_or_else(|_| format!("{}/.local/state/stead-prototype/state.toml", std::env::var("HOME").unwrap_or_default()))) } else { None });
+    app.state_path = a.state.clone().or_else(|| if a.snap.is_none() { Some(std::env::var("XDG_STATE_HOME").map(|x| format!("{x}/stead-composer-prototype/state.toml")).unwrap_or_else(|_| format!("{}/.local/state/stead-composer-prototype/state.toml", std::env::var("HOME").unwrap_or_default()))) } else { None });
     app.load_state();
     let cwd = a.cwd.clone().unwrap_or_else(|| std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
     app.start_in(&cwd);
@@ -2077,16 +2098,24 @@ fn main() -> std::io::Result<()> {
         l.tabs.push(tabs::Tab::of(tabs::Leaf::Term(t)));
         app.layouts.insert(1, l);
     }
+    app.scene();
     if let Some(s) = a.snap {
         snap(&mut app, &s, a.size);
         return Ok(());
     }
     ratatui::run(|terminal| {
         crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture, crossterm::event::EnableBracketedPaste)?;
+        // reports C-Enter and S-Enter where the terminal can
+        let kitty = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+        if kitty {
+            crossterm::execute!(std::io::stdout(), crossterm::event::PushKeyboardEnhancementFlags(crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+        }
         while !app.quit {
             let w = terminal.size()?.width;
             app.narrow_hint = ui::focused_width(&app, w) < ui::NARROW;
             terminal.draw(|f| ui::draw(f, &app))?;
+            use crossterm::cursor::SetCursorStyle as Cs;
+            crossterm::execute!(std::io::stdout(), if app.v().normal { Cs::SteadyBlock } else { Cs::SteadyBar })?;
             // terminals update on their own, so poll instead of blocking
             if !event::poll(std::time::Duration::from_millis(16))? {
                 app.reap();
@@ -2102,6 +2131,8 @@ fn main() -> std::io::Result<()> {
                 Event::Paste(p) => {
                     if let Some(id) = app.focused_term() {
                         app.terms.borrow_mut().get_mut(&id).unwrap().paste(&p);
+                    } else {
+                        app.comp_paste(&p);
                     }
                 }
                 _ => {}
@@ -2109,7 +2140,10 @@ fn main() -> std::io::Result<()> {
             app.reap();
         }
         app.save_state();
-        crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture, crossterm::event::DisableBracketedPaste)?;
+        if kitty {
+            crossterm::execute!(std::io::stdout(), crossterm::event::PopKeyboardEnhancementFlags)?;
+        }
+        crossterm::execute!(std::io::stdout(), crossterm::cursor::SetCursorStyle::DefaultUserShape, crossterm::event::DisableMouseCapture, crossterm::event::DisableBracketedPaste)?;
         Ok(())
     })
 }

@@ -101,6 +101,9 @@ pub const DEFS: &[Def] = &[
     d!(Global, "prev_project", "Previous project", ["A-H", "C-Space ("], ["C-z ("]),
     d!(Global, "next_project", "Next project", ["A-L", "C-Space )"], ["C-z )"]),
     d!(Global, "projects", "Project picker", ["C-Space s"], ["C-z s"]),
+    d!(Global, "edit_pending", "Edit the newest pending message (again: an older one)", ["A-Up", "C-Space u"], ["A-Up", "C-z u"]),
+    d!(Global, "edit_pending_newer", "Edit a newer pending message, then back to the draft", ["A-Down", "C-Space U"], ["A-Down", "C-z U"]),
+    d!(Global, "send_other", "Send the other way (queue or steer); empty: send the oldest queued now", ["A-Enter", "C-Enter", "C-Space q"], ["A-Enter", "C-Enter", "C-z q"]),
     d!(Global, "options", "Thread options", ["C-Space o"], ["C-z o"]),
     // panes and tabs, herdr-style. Left/right at the edge of a tab moves to the next tab
     // when client.toml has `terminal.edge = "tab"` (the default); `"wrap"` cycles inside it.
@@ -186,10 +189,11 @@ pub const DEFS: &[Def] = &[
     d!(Timeline, "queue", "Edit queued messages", ["Q"], []),
     // composer, typing (vim INSERT, emacs always)
     d!(Compose, "send", "Send / steer", ["Enter"], ["Enter"]),
-    d!(Compose, "queue_msg", "Queue for after this turn", ["Tab"], ["Tab"]),
-    d!(Compose, "interrupt", "Interrupt and send", ["A-Enter"], ["A-Enter"]),
-    d!(Compose, "edit_queue", "Edit queued (empty composer)", ["Up"], ["Up"]),
-    d!(Compose, "normal", "NORMAL mode (edit the text)", ["Esc", "C-["], []),
+    d!(Compose, "queue_msg", "Popover: next · suggestion: accept · list item: indent", ["Tab"], ["Tab"]),
+    d!(Compose, "edit_queue", "Popover: previous · line up · sent messages", ["Up"], ["Up"]),
+    d!(Compose, "newline", "New line (continues a list)", ["C-j", "S-Enter"], ["C-j", "S-Enter"]),
+    d!(Compose, "paste_image", "Paste an image", ["C-v"], []),
+    d!(Compose, "normal", "Close the popover · dismiss the suggestion · NORMAL mode", ["Esc", "C-["], []),
     d!(Compose, "left", "Cursor left", ["Left"], ["C-b", "Left"]),
     d!(Compose, "right", "Cursor right", ["Right"], ["C-f", "Right"]),
     d!(Compose, "word_back", "Word back", ["C-Left"], ["A-b"]),

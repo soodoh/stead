@@ -1,5 +1,29 @@
 # PROTOTYPE: stead's views and navigation
 
+## Composer round ([#444](https://github.com/soodoh/stead/issues/444))
+
+Branch `prototype/stead-composer`. The composer in this app's Threads is replaced by a new one: a popover, chips, visible Markdown, pending messages and a suggested reply. The code is in `src/comp.rs` (text), `src/compkeys.rs` (keys) and `src/compui.rs` (drawing). `keys.toml` doesn't remap the composer's own keys here.
+
+```sh
+bun run prototype:composer              # vim keys
+bun run prototype:composer --emacs
+```
+
+The bottom bar is the switcher; click it or use the F-keys.
+
+| Key | Switches                                                                                  |
+| --- | ----------------------------------------------------------------------------------------- |
+| F6  | scene: suggestion, pending, question, usage limit, long Markdown, empty                   |
+| F9  | harness: Claude, pi, agy (can't withdraw, never says it read), an ACP agent (can't steer) |
+| F8  | next event: the agent reads a message, or the Turn ends                                   |
+| F2  | popover: A table, B compact with detail, C grouped without a box                          |
+| F3  | pending messages: A rows, B bubbles in the conversation, C one line                       |
+| F4  | chips: pill, icon, plain                                                                  |
+| F5  | vim or emacs                                                                              |
+| F7  | size: full, 120×40, 80×24, 60×20                                                          |
+
+This round takes over the F-keys described below.
+
 Throwaway. Answers [stead's views and navigation](https://github.com/soodoh/stead/issues/37), [stead's own terminals](https://github.com/soodoh/stead/issues/53) and [stead's pages](https://github.com/soodoh/stead/issues/52). Fake Thread data; the Terminals are real local PTYs; nothing talks to a steady. Never merged to `main`.
 
 ```sh

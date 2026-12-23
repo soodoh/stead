@@ -32,7 +32,7 @@ pub fn focused_width(app: &App, term_w: u16) -> u16 {
     }
 }
 
-fn hit(app: &App, r: Rect, h: Hit) {
+pub fn hit(app: &App, r: Rect, h: Hit) {
     app.hits.borrow_mut().push((r, h));
 }
 
@@ -42,10 +42,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     *app.modal.borrow_mut() = None;
     app.pane_rects.borrow_mut().clear();
     let [main, toast, bar] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(1)]).areas(f.area());
-    let main = if app.phone {
-        let w = PHONE_W + 2;
-        let r = Rect { x: main.x + main.width.saturating_sub(w) / 2, y: main.y, width: w.min(main.width), height: main.height };
-        let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Gray)).title(" phone width · 46 cols ".fg(Color::Gray));
+    let (sw, sh) = crate::comp::SIZES[app.pvars.size];
+    let main = if sw > 0 {
+        let r = Rect { x: main.x + main.width.saturating_sub(sw + 2) / 2, y: main.y, width: (sw + 2).min(main.width), height: (sh + 2).min(main.height) };
+        let fits = r.width == sw + 2 && r.height == sh + 2;
+        let b = Block::bordered().border_style(Style::new().fg(Color::Gray)).title(if fits { format!(" {sw}×{sh} ") } else { format!(" {sw}×{sh} doesn't fit: {}×{} ", r.width.saturating_sub(2), r.height.saturating_sub(2)) });
         let inner = b.inner(r);
         f.render_widget(b, r);
         inner
@@ -66,19 +67,20 @@ pub fn draw(f: &mut Frame, app: &App) {
         tl.push(Span::raw(t.clone()).fg(Color::Yellow));
     }
     f.render_widget(Line::from(tl), toast);
-    f.render_widget(
-        Line::from(vec![
-            " PROTOTYPE ".bold().fg(Color::Black).bg(Color::Yellow),
-            format!(" F2 terminal.panel: {} ", match app.panel { PanelMode::Bottom => "bottom", PanelMode::Right => "right", PanelMode::Full => "full" }).fg(Color::Black).bg(Color::LightGreen).bold(),
-            format!(" F3 pages: {} ", crate::pages::VARIANTS[app.pg.variant]).fg(Color::Black).bg(Color::LightGreen).bold(),
-            format!(" F9 terminal.edge: {} ", if app.edge_tab { "tab" } else { "wrap" }).fg(Color::Black).bg(Color::Gray),
-            format!(" F5 keys: {:?} ", app.keys.preset).fg(Color::Black).bg(Color::DarkGray),
-            format!(" F6 phone: {} ", if app.phone { "on" } else { "off" }).fg(Color::Black).bg(Color::Gray),
-            format!(" F7 statusline: {} ", app.ui.name).fg(Color::Black).bg(Color::DarkGray),
-            format!(" F8 vim mode: {:?} ", app.ui.mode_where).fg(Color::Black).bg(Color::Gray),
-        ]),
-        bar,
-    );
+    use crate::comp::*;
+    let p = app.pvars;
+    let size = if SIZES[p.size].0 == 0 { "full".to_string() } else { format!("{}×{}", SIZES[p.size].0, SIZES[p.size].1) };
+    let sw: [(u8, String); 8] = [(6, SCENES[p.scene].into()), (9, HARNESSES[p.harness].name.into()), (8, "next event".into()), (2, format!("popover {}", POPS[p.pop])), (3, format!("pending {}", STRIPS[p.strip])), (4, format!("chips {}", CHIPS[p.chip])), (5, format!("{:?}", app.keys.preset).to_lowercase()), (7, size)];
+    let mut l: Vec<Span> = vec![" PROTOTYPE ".bold().fg(Color::Black).bg(Color::Yellow)];
+    let mut x = bar.x + 11;
+    for (i, (n, t)) in sw.into_iter().enumerate() {
+        let s = format!(" F{n} {t} ");
+        let w = s.chars().count() as u16;
+        hit(app, Rect { x, width: w, ..bar }, Hit::Proto(n));
+        x += w;
+        l.push(s.fg(Color::Black).bg(if i % 2 == 0 { Color::Gray } else { Color::LightGreen }));
+    }
+    f.render_widget(Line::from(l), bar);
 }
 
 // ---------------- multiplexer chrome (fake) ----------------
@@ -663,15 +665,16 @@ fn thread(f: &mut Frame, body: Rect, app: &App, v: &View, id: usize, nar: bool) 
     let t = app.thread(id).clone();
     let col = centered(body, if nar { body.width } else { 100 });
     let col = Rect { x: col.x + u16::from(!nar), width: col.width.saturating_sub(if nar { 0 } else { 2 }), ..col };
-    let queue = app.queues.get(&id).cloned().unwrap_or_default();
-    let question_open = id == 2 && !app.answered.contains(&2);
-    let limited = t.status == Status::Limited;
-    let dock_h = if question_open { 6 } else if limited { 3 } else { 0 } + if queue.is_empty() { 0 } else { queue.len() as u16 + 1 };
     let sl = app.ui.lines.len() as u16;
-    let [log, dock, comp, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(dock_h), Constraint::Length(3), Constraint::Length(sl)]).areas(col);
+    let parts = crate::compui::measure(app, id, col, body.height + 3);
+    let [log, dock, comp, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(parts.dock_h), Constraint::Length(parts.comp_h), Constraint::Length(sl)]).areas(col);
     hit(app, log, Hit::Timeline);
 
     let mut lines = timeline(app, id, log.width as usize, v.expanded);
+    lines.extend(crate::compui::tail(app, id, log.width as usize));
+    if !lines.is_empty() {
+        lines.push(Line::from(""));
+    }
     if let Some(o) = t.origin.filter(|_| id != 1) {
         lines.insert(0, Line::from(format!("⇠ {o}").fg(Color::LightMagenta)).centered());
     }
@@ -704,40 +707,10 @@ fn thread(f: &mut Frame, body: Rect, app: &App, v: &View, id: usize, nar: bool) 
         }
     }
 
-    let mut d: Vec<Line> = vec![];
-    if question_open {
-        d.push(Line::from(vec![" ◆ ".fg(Color::Magenta), "Which build strategy should CI use?".bold()]));
-        for (n, o) in ["Vendor Zig 0.15 and build", "Prebuilt archive per target", "Both, prebuilt with Zig fallback"].iter().enumerate() {
-            d.push(Line::from(vec![format!("   {} ", n + 1).fg(Color::Black).bg(Color::Magenta), format!(" {o}").into()]));
-        }
-        d.push(Line::from("   …or type your own answer below".fg(DIM)));
-        d.push(Line::from(""));
-    }
-    if limited {
-        d.push(Line::from(" ⏸ Usage limit reached · resets 14:00 ".fg(Color::Black).bg(Color::LightRed)));
-        d.push(Line::from(vec![format!(" {} Resume now ", app.first_key(Ctx::Leader, "resume_now")).fg(Color::Gray).bg(CHIP), "  ".into(), format!(" {} Resume at reset {} ", app.first_key(Ctx::Leader, "resume_reset"), if app.limit_armed { "✓" } else { "○" }).fg(Color::Black).bg(if app.limit_armed { Color::Green } else { Color::Gray })]));
-        d.push(Line::from(""));
-    }
-    if !queue.is_empty() {
-        d.push(Line::from(format!(" Queued · {} edit", app.first_key(Ctx::Compose, "edit_queue")).fg(DIM)));
-        for (n, m) in queue.iter().enumerate() {
-            let l = Line::from(vec!["  ↳ ".fg(DIM), trunc(m, (col.width as usize).saturating_sub(6)).into()]);
-            d.push(if v.qsel == Some(n) { l.bg(SEL) } else { l });
-        }
-    }
-    f.render_widget(Paragraph::new(d), dock);
-
-    let (ph, c) = if question_open {
-        ("Answer the question… (steering disabled)", Color::Magenta)
-    } else if t.status == Status::Working && app.harness_of(id).can_steer() {
-        ("Steer the running turn · Tab queues instead", ACCENT)
-    } else if t.status == Status::Working {
-        ("This harness can't steer: Enter queues", Color::Yellow)
-    } else {
-        (if app.fresh.contains_key(&id) { "Describe the task · / commands · @ files" } else { "Ask for follow-up changes" }, ACCENT)
-    };
-    composer(f, comp, app, v, ph, c);
+    crate::compui::draw_dock(f, dock, app, &parts);
+    crate::compui::draw_composer(f, comp, app, v, id, &parts);
     statusline(f, status, app, id, nar);
+    crate::compui::draw_popover(f, body, comp, app, v, id);
 }
 
 fn timeline(app: &App, id: usize, w: usize, expanded: bool) -> Vec<Line<'static>> {
@@ -980,7 +953,7 @@ fn mark_tag(m: Mark) -> Option<Span<'static>> {
     }
 }
 
-fn wrap(s: &str, w: usize) -> Vec<String> {
+pub fn wrap(s: &str, w: usize) -> Vec<String> {
     let w = w.max(10);
     let mut out = vec![];
     let mut cur = String::new();
@@ -1174,7 +1147,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &App, v: &View) {
     f.render_widget(Paragraph::new(lines).scroll((v.help_scroll, 0)), inner);
 }
 
-fn trunc(s: &str, n: usize) -> String {
+pub fn trunc(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
     } else {
