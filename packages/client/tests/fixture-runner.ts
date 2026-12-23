@@ -80,6 +80,11 @@ export type FixtureStep =
 	| { step: "terminal_output"; terminal_id: TerminalId; bytes: string }
 	| { step: "other_view_resizes"; terminal_id: TerminalId; size: TerminalSize }
 	| { step: "client_event"; event: unknown }
+	| {
+			step: "client_thread_log";
+			subscription_id: SubscriptionId;
+			items: unknown[];
+	  }
 	| { step: "action"; action: FixtureAction };
 
 export interface FixtureScript {
@@ -101,6 +106,7 @@ const KNOWN_STEPS = new Set([
 	"terminal_output",
 	"other_view_resizes",
 	"client_event",
+	"client_thread_log",
 	"action",
 ]);
 
@@ -280,6 +286,13 @@ export function playScriptAgainstClient(
 					}
 					if (!Bun.deepEquals(emitted, step.event, true)) {
 						return `line ${line}: expected the event ${JSON.stringify(step.event)}, but the client emitted ${JSON.stringify(emitted)}`;
+					}
+					break;
+				}
+				case "client_thread_log": {
+					const held = client.threadLog(step.subscription_id)?.items;
+					if (!Bun.deepEquals(held, step.items, true)) {
+						return `line ${line}: expected the client to hold ${JSON.stringify(step.items)}, but it holds ${JSON.stringify(held)}`;
 					}
 					break;
 				}

@@ -91,6 +91,7 @@ fn the_required_fixtures_exist() {
                 "cursor_ahead",
             ],
         ),
+        ("fold", &["patches", "rewind", "item_kinds"]),
         ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {

@@ -4,8 +4,9 @@
 //! type derives `ts_rs::TS` with serde compatibility, so the generated types follow the serde
 //! wire shape, whose conventions `stead-protocol`'s crate docs give. The module
 //! declares [`ControlFrame`] and every type it reaches, so a new wire type is generated as
-//! soon as a control frame can carry it. It also declares [`ThreadLayout`], which no control
-//! frame carries yet. CI fails when the committed copy is stale.
+//! soon as a control frame can carry it. It also declares the shapes of a resolution's
+//! `answer`, which a control frame carries as plain JSON, and [`ThreadLayout`], which no
+//! control frame carries yet. CI fails when the committed copy is stale.
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashSet};
@@ -13,6 +14,7 @@ use std::path::Path;
 
 use stead_protocol::ControlFrame;
 use stead_protocol::layout::ThreadLayout;
+use stead_protocol::thread_log::{ApprovalAnswer, QuestionAnswer};
 use ts_rs::{Config, TS, TypeVisitor};
 
 /// The generated module, relative to the workspace root.
@@ -32,6 +34,8 @@ pub fn render() -> String {
         by_name: BTreeMap::new(),
     };
     declarations.visit::<ControlFrame>();
+    declarations.visit::<ApprovalAnswer>();
+    declarations.visit::<QuestionAnswer>();
     declarations.visit::<ThreadLayout>();
     let mut module = HEADER.to_owned();
     for declaration in declarations.by_name.values() {
@@ -200,6 +204,18 @@ mod tests {
         ] {
             assert_eq!(declaration(name), format!("export type {name} = string;"));
         }
+    }
+
+    #[test]
+    fn the_answers_a_resolution_carries_as_json_are_declared() {
+        assert_eq!(
+            declaration("ApprovalAnswer"),
+            "export type ApprovalAnswer = { decision: ApprovalDecision, };"
+        );
+        assert_eq!(
+            declaration("QuestionAnswer"),
+            r#"export type QuestionAnswer = { "type": "answered", answers: Array<PromptAnswer>, } | { "type": "dismissed" } | { "type": "cancelled" };"#
+        );
     }
 
     #[test]

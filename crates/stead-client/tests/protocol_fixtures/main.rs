@@ -99,6 +99,7 @@ fn the_client_run_skips_no_required_fixture() {
                 "cursor_ahead",
             ],
         ),
+        ("fold", &["patches", "rewind", "item_kinds"]),
         ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {

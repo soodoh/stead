@@ -1,0 +1,1153 @@
+//! The opencode session reader, over databases rebuilt from the sessions recorded in
+//! `fixtures/opencode/<version>/`. `cargo xtask record-harness opencode session` records them,
+//! with the opencode on `PATH`.
+//!
+//! A fixture has one record per line: `{"schema":…}` creates a table and `{"<table>":{…}}` is
+//! one row of it. `session.events.jsonl` beside it pins what every session reads as. After a
+//! deliberate change to them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/session` and
+//! review the diff.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, params_from_iter};
+use serde_json::{Value, json};
+use stead_harness::ContentBlock;
+use stead_harness::event::{
+    Anchor, Event, EventKind, NativeSessionId, SubagentOutcome, SubagentScope, ToolCallStatus,
+    ToolKind, TurnOutcome,
+};
+use stead_harness::opencode::OpencodeReader;
+use stead_harness::reader::{
+    DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
+};
+
+const V1: &str = "1.19.6";
+const V2: &str = "2.6.7";
+
+/// A Harness home holding one database, removed when dropped.
+struct Home {
+    path: PathBuf,
+}
+
+impl Home {
+    fn empty() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "stead-opencode-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    /// The home as the recorded opencode left it.
+    fn recorded(version: &str) -> Self {
+        let home = Self::empty();
+        home.load(version);
+        home
+    }
+
+    /// Adds the tables and rows recorded for `version` to the database.
+    fn load(&self, version: &str) {
+        let mut database = self.database();
+        // One commit for the lot, rather than one for each row.
+        let database = database.transaction().unwrap();
+        for line in fs::read_to_string(fixture(version)).unwrap().lines() {
+            let record: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
+            let (kind, value) = record.into_iter().next().unwrap();
+            if kind == "schema" {
+                database.execute_batch(value.as_str().unwrap()).unwrap();
+                continue;
+            }
+            let row = value.as_object().unwrap();
+            let columns: Vec<String> = row.keys().map(|column| format!("`{column}`")).collect();
+            let values = row.values().map(|value| match value {
+                Value::Null => rusqlite::types::Value::Null,
+                Value::Number(number) => number.as_i64().map_or_else(
+                    || rusqlite::types::Value::Real(number.as_f64().unwrap()),
+                    rusqlite::types::Value::Integer,
+                ),
+                Value::String(text) => rusqlite::types::Value::Text(text.clone()),
+                json => rusqlite::types::Value::Text(json.to_string()),
+            });
+            let holes = vec!["?"; row.len()].join(",");
+            let insert = format!(
+                "INSERT INTO {kind} ({}) VALUES ({holes})",
+                columns.join(",")
+            );
+            database.execute(&insert, params_from_iter(values)).unwrap();
+        }
+        database.commit().unwrap();
+    }
+
+    fn database(&self) -> Connection {
+        let database = Connection::open(self.path.join("opencode.db")).unwrap();
+        // The rows of one table come before those of the tables they refer to.
+        database.pragma_update(None, "foreign_keys", false).unwrap();
+        database
+    }
+
+    fn execute(&self, sql: &str) {
+        self.database().execute_batch(sql).unwrap();
+    }
+
+    fn reader(&self) -> OpencodeReader {
+        OpencodeReader::new(&self.path)
+    }
+
+    fn discover(&self) -> Vec<DiscoveredSession> {
+        self.reader().discover().unwrap()
+    }
+
+    /// The top-level session that isn't a fork, and its Subagent's session.
+    fn main_and_child(&self) -> (NativeSessionId, NativeSessionId) {
+        let sessions = self.discover();
+        let main = sessions
+            .iter()
+            .find(|session| session.parent.is_none() && session.fork.is_none())
+            .unwrap();
+        let child = sessions
+            .iter()
+            .find(|session| session.parent.is_some())
+            .unwrap();
+        (main.session_id.clone(), child.session_id.clone())
+    }
+
+    fn read(&self, session: &NativeSessionId) -> Vec<SessionEvent> {
+        self.reader().read(session, None).unwrap()
+    }
+
+    fn files(&self) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(&self.path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                (name, fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fixture(version: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/opencode")
+        .join(version)
+        .join("session.jsonl")
+}
+
+fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    since.as_millis().try_into().unwrap()
+}
+
+/// What each event is, in a word, with a `>` for one of a Subagent.
+fn shape(events: &[SessionEvent]) -> Vec<String> {
+    events
+        .iter()
+        .map(|SessionEvent { event, .. }| {
+            let value = serde_json::to_value(event).unwrap();
+            let scope = if event.scope.is_some() { ">" } else { "" };
+            format!("{scope}{}", value["type"].as_str().unwrap())
+        })
+        .collect()
+}
+
+fn texts(events: &[SessionEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::AssistantTextDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn prompts(events: &[SessionEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::UserMessage { content, .. } => match content.as_slice() {
+                [ContentBlock::Text { text }] => Some(text.as_str()),
+                other => panic!("not one text block: {other:?}"),
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn outcomes(events: &[SessionEvent]) -> Vec<TurnOutcome> {
+    events
+        .iter()
+        .filter_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_full_read_tells_the_conversation_with_its_subagent() {
+    let home = Home::recorded(V2);
+    let (main, child) = home.main_and_child();
+    let events = home.read(&main);
+
+    assert_eq!(
+        shape(&events),
+        [
+            "turn_started",
+            "user_message",
+            "reasoning_started",
+            "reasoning_delta",
+            "reasoning_finished",
+            "tool_call_started",
+            "subagent_started",
+            "tool_call_finished",
+            // The model read the file itself too.
+            "tool_call_started",
+            "tool_call_finished",
+            "reasoning_started",
+            "reasoning_delta",
+            "reasoning_finished",
+            "assistant_message_started",
+            "assistant_text_delta",
+            "assistant_message_finished",
+            ">user_message",
+            ">assistant_message_started",
+            ">assistant_text_delta",
+            ">assistant_message_finished",
+            ">tool_call_started",
+            ">tool_call_finished",
+            ">reasoning_started",
+            ">reasoning_delta",
+            ">reasoning_finished",
+            ">assistant_message_started",
+            ">assistant_text_delta",
+            ">assistant_message_finished",
+            "turn_finished",
+            "subagent_finished",
+            // The Subagent's report wakes the session for a second Turn.
+            "turn_started",
+            "reasoning_started",
+            "reasoning_delta",
+            "reasoning_finished",
+            "assistant_message_started",
+            "assistant_text_delta",
+            "assistant_message_finished",
+            "turn_finished",
+        ]
+    );
+    assert_eq!(
+        outcomes(&events),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    assert!(prompts(&events)[0].starts_with("Start a general subagent"));
+    assert_eq!(
+        texts(&events).last().unwrap(),
+        &"The sum of the numbers in `notes.txt` (12, 7, 30) is 49."
+    );
+    for SessionEvent { timestamp, event } in &events {
+        assert!(timestamp.is_some(), "{event:?}");
+        assert!(event.anchor.is_some(), "{event:?}");
+    }
+
+    let scope = SubagentScope::new(child.as_str());
+    for SessionEvent { event, .. } in &events {
+        match &event.kind {
+            EventKind::SubagentStarted {
+                subagent,
+                call_id,
+                agent_type,
+                ..
+            } => {
+                assert_eq!(subagent, &scope);
+                assert_eq!(event.scope, None);
+                assert!(call_id.is_some());
+                assert_eq!(agent_type.as_deref(), Some("general"));
+            }
+            EventKind::SubagentFinished {
+                subagent,
+                outcome,
+                result,
+            } => {
+                assert_eq!(subagent, &scope);
+                assert_eq!(outcome, &SubagentOutcome::Completed);
+                assert!(result.as_deref().unwrap().contains("49"));
+            }
+            _ => assert!(event.scope.is_none() || event.scope.as_ref() == Some(&scope)),
+        }
+    }
+}
+
+#[test]
+fn a_tool_call_carries_its_input_and_result() {
+    let home = Home::recorded(V2);
+    let (_, child) = home.main_and_child();
+    let events = home.read(&child);
+
+    let started = events
+        .iter()
+        .find_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::ToolCallStarted {
+                tool_name,
+                tool_kind,
+                input,
+                title,
+                ..
+            } => Some((tool_name.clone(), *tool_kind, input.clone(), title.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        started,
+        (
+            "read".to_owned(),
+            ToolKind::Read,
+            json!({"path": "notes.txt"}),
+            "notes.txt".to_owned()
+        )
+    );
+    let (status, result) = events
+        .iter()
+        .find_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::ToolCallFinished { status, result, .. } => Some((*status, result.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(status, ToolCallStatus::Completed);
+    assert_eq!(
+        result,
+        Some(json!("Read file notes.txt, lines 1-3\n1: 12\n2: 7\n3: 30"))
+    );
+    // Read on its own, the Subagent's session is an ordinary one.
+    assert!(events.iter().all(|event| event.event.scope.is_none()));
+}
+
+#[test]
+fn a_1x_database_reads_the_same_conversation() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let events = home.read(&main);
+
+    let shape = shape(&events);
+    assert_eq!(
+        shape[..6],
+        [
+            "turn_started",
+            "user_message",
+            "reasoning_started",
+            "reasoning_delta",
+            "reasoning_finished",
+            "tool_call_started",
+        ]
+    );
+    assert_eq!(shape.last().unwrap(), "turn_finished");
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+    for expected in [
+        "subagent_started",
+        ">tool_call_finished",
+        "subagent_finished",
+    ] {
+        assert!(shape.iter().any(|kind| kind == expected), "{expected}");
+    }
+    assert!(prompts(&events)[0].contains("Start a general subagent"));
+    assert!(texts(&events).last().unwrap().contains("49"));
+    let scope = SubagentScope::new(child.as_str());
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event.scope == Some(scope.clone()))
+    );
+}
+
+#[test]
+fn reading_from_an_anchor_returns_only_what_follows_its_record() {
+    for version in [V1, V2] {
+        let home = Home::recorded(version);
+        let (main, _) = home.main_and_child();
+        let all = home.read(&main);
+
+        // Every anchor, including those of the Subagent's records.
+        for (index, event) in all.iter().enumerate() {
+            let anchor = event.event.anchor.clone().unwrap();
+            let last = all
+                .iter()
+                .rposition(|other| other.event.anchor.as_ref() == Some(&anchor))
+                .unwrap();
+            assert!(last >= index);
+            let rest = home.reader().read(&main, Some(&anchor)).unwrap();
+            assert_eq!(rest, all[last + 1..], "{version}: {anchor:?}");
+        }
+    }
+}
+
+#[test]
+fn an_anchor_or_session_the_database_lacks_is_an_error() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+
+    for anchor in [
+        Anchor::opencode_message_id("msg_none"),
+        // Another Harness's anchor, even with a value this session has.
+        Anchor::claude_uuid(home.read(&main)[0].event.anchor.clone().unwrap().value),
+    ] {
+        let read = home.reader().read(&main, Some(&anchor));
+        assert!(matches!(read, Err(ReaderError::AnchorNotFound(found)) if found == anchor));
+    }
+    let missing = NativeSessionId::new("ses_none");
+    assert!(matches!(
+        home.reader().read(&missing, None),
+        Err(ReaderError::SessionNotFound(found)) if found == missing
+    ));
+}
+
+#[test]
+fn discovery_reports_every_session_with_its_links() {
+    let home = Home::recorded(V2);
+    let sessions = home.discover();
+    let (main, child) = home.main_and_child();
+    let by_id = |id: &NativeSessionId| {
+        sessions
+            .iter()
+            .find(|session| &session.session_id == id)
+            .unwrap()
+    };
+    assert_eq!(sessions.len(), 3);
+
+    let parent = by_id(&main);
+    assert_eq!(parent.cwd.as_deref(), Some(Path::new("/work")));
+    assert!(
+        parent
+            .title
+            .as_deref()
+            .unwrap()
+            .to_lowercase()
+            .contains("sum")
+    );
+    assert!(parent.created_at.unwrap() < parent.updated_at.unwrap());
+    assert_eq!((&parent.parent, &parent.fork), (&None, &None));
+    assert!(!parent.being_written);
+    assert_eq!(parent.flagged, None);
+
+    assert_eq!(
+        by_id(&child).parent,
+        Some(ParentLink {
+            session_id: main.clone(),
+            subagent: Some(SubagentScope::new(child.as_str())),
+        })
+    );
+
+    let fork = sessions
+        .iter()
+        .find(|session| session.fork.is_some())
+        .unwrap();
+    let last = home.read(&main).last().unwrap().event.anchor.clone();
+    assert_eq!(
+        fork.fork,
+        Some(ForkOrigin {
+            session_id: main,
+            at: last,
+        })
+    );
+    assert_eq!(fork.parent, None);
+}
+
+#[test]
+fn reading_a_fork_from_its_fork_point_leaves_out_what_it_copied() {
+    let home = Home::recorded(V2);
+    let fork = home
+        .discover()
+        .into_iter()
+        .find(|session| session.fork.is_some())
+        .unwrap();
+    let at = fork.fork.unwrap().at.unwrap();
+
+    let all = home.read(&fork.session_id);
+    // The fork has no Subagent of its own: the one it copied a call to is the original's.
+    assert!(all.iter().all(|event| event.event.scope.is_none()));
+    assert!(!shape(&all).contains(&"subagent_started".to_owned()));
+
+    let own = home.reader().read(&fork.session_id, Some(&at)).unwrap();
+    assert_eq!(prompts(&own), ["Reply with the single word: ok"]);
+    assert_eq!(texts(&own), ["ok"]);
+    assert_eq!(shape(&own)[0], "turn_started");
+    assert!(all.ends_with(&own));
+}
+
+#[test]
+fn a_1x_discovery_reports_the_child_and_no_fork() {
+    let home = Home::recorded(V1);
+    let sessions = home.discover();
+    let (main, child) = home.main_and_child();
+
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|session| session.fork.is_none()));
+    assert!(sessions.iter().all(|session| !session.being_written));
+    let cwd = sessions[0].cwd.as_deref();
+    assert_eq!(cwd, Some(Path::new("/work")));
+    let parent = sessions.iter().find(|s| s.session_id == child).unwrap();
+    assert_eq!(parent.parent.as_ref().unwrap().session_id, main);
+}
+
+#[test]
+fn a_running_turn_marks_the_session_and_its_parent_as_being_written() {
+    let home = Home::recorded(V2);
+    let (main, child) = home.main_and_child();
+    let now = now();
+    home.execute(&format!(
+        "UPDATE session_v2 SET time_busy = {now}, time_idle = NULL, time_updated = {now} \
+         WHERE id = '{child}'"
+    ));
+
+    let written: Vec<NativeSessionId> = home
+        .discover()
+        .into_iter()
+        .filter(|session| session.being_written)
+        .map(|session| session.session_id)
+        .collect();
+    assert_eq!(written.len(), 2);
+    assert!(written.contains(&main) && written.contains(&child));
+}
+
+#[test]
+fn a_turn_left_running_long_ago_is_not_being_written() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    home.execute(
+        "UPDATE session_v2 SET time_busy = 1, time_idle = NULL, time_updated = 0; \
+         UPDATE session_message SET time_updated = 0; UPDATE session_part SET time_updated = 0",
+    );
+
+    assert!(home.discover().iter().all(|session| !session.being_written));
+    assert_eq!(outcomes(&home.read(&main)).len(), 2);
+}
+
+#[test]
+fn an_unanswered_prompt_leaves_the_turn_open_only_while_it_is_being_written() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let insert = |time: i64| {
+        home.execute(&format!(
+            "DELETE FROM message WHERE id = 'msg_new'; \
+             INSERT INTO message VALUES ('msg_new', '{main}', {time}, {time}, \
+             '{{\"role\":\"user\",\"time\":{{\"created\":{time}}}}}'); \
+             DELETE FROM part WHERE id = 'prt_new'; \
+             INSERT INTO part VALUES ('prt_new', 'msg_new', '{main}', {time}, {time}, \
+             '{{\"type\":\"text\",\"text\":\"and again\"}}')"
+        ));
+    };
+
+    insert(now());
+    assert!(
+        home.discover()
+            .iter()
+            .any(|s| s.session_id == main && s.being_written)
+    );
+    let events = home.read(&main);
+    assert_eq!(shape(&events).last().unwrap(), "user_message");
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+
+    // Long after, nothing is going to answer it.
+    insert(1_798_100_000_000);
+    home.execute(
+        "UPDATE session SET time_updated = 0; UPDATE message SET time_updated = 0; \
+         UPDATE part SET time_updated = 0",
+    );
+    assert!(home.discover().iter().all(|session| !session.being_written));
+    assert_eq!(
+        outcomes(&home.read(&main)),
+        [TurnOutcome::Completed, TurnOutcome::Interrupted]
+    );
+}
+
+#[test]
+fn a_staged_revert_takes_its_subagents_with_it() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let prompt = home.read(&main)[0].event.anchor.clone().unwrap();
+    home.execute(&format!(
+        "UPDATE session_v2 SET revert = '{{\"messageID\":\"{}\"}}' WHERE id = '{main}'",
+        prompt.value
+    ));
+
+    assert_eq!(home.read(&main), []);
+}
+
+#[test]
+fn a_fork_taken_mid_turn_starts_its_own_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let fork = home
+        .discover()
+        .into_iter()
+        .find(|session| session.fork.is_some())
+        .unwrap()
+        .session_id;
+    // Through the original's first step, which called tools and waited for them.
+    let step = home.read(&main)[2].event.anchor.clone().unwrap();
+    home.execute(&format!(
+        "UPDATE session_v2 SET fork_boundary = \
+         '{{\"type\":\"through\",\"messageID\":\"{}\"}}' WHERE id = '{fork}'; \
+         DELETE FROM session_message WHERE session_id = '{fork}' AND seq BETWEEN 6 AND 41",
+        step.value
+    ));
+
+    let at = home
+        .discover()
+        .into_iter()
+        .find_map(|session| session.fork)
+        .and_then(|fork| fork.at);
+    assert_eq!(at, Some(step.clone()));
+    let own = home.reader().read(&fork, Some(&step)).unwrap();
+    assert_eq!(shape(&own)[..2], ["turn_started", "user_message"]);
+}
+
+#[test]
+fn a_fork_taken_mid_step_points_at_the_last_message_it_copied() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let fork = home
+        .discover()
+        .into_iter()
+        .find(|session| session.fork.is_some())
+        .unwrap()
+        .session_id;
+    let all = home.read(&main);
+    let prompt = all[0].event.anchor.clone().unwrap();
+    let step = all[2].event.anchor.clone().unwrap();
+    // The fork's boundary is the running step, which opencode doesn't copy.
+    home.execute(&format!(
+        "UPDATE session_message SET data = json_remove(data, '$.time.completed') \
+         WHERE id = '{}'; \
+         UPDATE session_v2 SET fork_boundary = \
+         '{{\"type\":\"through\",\"messageID\":\"{}\"}}' WHERE id = '{fork}'; \
+         DELETE FROM session_message WHERE session_id = '{fork}' AND seq BETWEEN 5 AND 41",
+        step.value, step.value
+    ));
+
+    let at = home
+        .discover()
+        .into_iter()
+        .find_map(|session| session.fork)
+        .and_then(|fork| fork.at);
+    assert_eq!(at, Some(prompt.clone()));
+    let own = home.reader().read(&fork, Some(&prompt)).unwrap();
+    assert_eq!(shape(&own)[..2], ["turn_started", "user_message"]);
+}
+
+/// Adds what 1.x stores for a `!command`: a prompt of its own making and a step that holds the
+/// call, with no `finish`.
+fn run_a_1x_command(home: &Home, session: &NativeSessionId, time: i64) {
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_cmd', '{session}', {time}, {time}, \
+         '{{\"role\":\"user\",\"time\":{{\"created\":{time}}}}}'); \
+         INSERT INTO part VALUES ('prt_cmd', 'msg_cmd', '{session}', {time}, {time}, \
+         '{{\"type\":\"text\",\"synthetic\":true,\
+         \"text\":\"The following tool was executed by the user\"}}'); \
+         INSERT INTO message VALUES ('msg_ran', '{session}', {time} + 1, {time} + 1, \
+         '{{\"role\":\"assistant\",\
+         \"time\":{{\"created\":{time},\"completed\":{time}}}}}'); \
+         INSERT INTO part VALUES ('prt_ran', 'msg_ran', '{session}', {time}, {time}, \
+         '{{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"call_ran\",\
+         \"state\":{{\"status\":\"completed\",\"input\":{{\"command\":\"ls\"}},\
+         \"output\":\"notes.txt\"}}}}')"
+    ));
+}
+
+/// The command a `!ls` reads as, and its result.
+fn assert_tells_the_command(events: &[SessionEvent]) {
+    let call = events
+        .iter()
+        .find_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::ToolCallStarted {
+                call_id,
+                tool_kind,
+                title,
+                ..
+            } if title == "ls" => Some((call_id.clone(), *tool_kind)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(call.1, ToolKind::Command);
+    assert!(events.iter().any(|SessionEvent { event, .. }| matches!(
+        &event.kind,
+        EventKind::ToolCallFinished { call_id, status: ToolCallStatus::Completed, result }
+            if *call_id == call.0 && *result == Some(json!("notes.txt"))
+    )));
+}
+
+#[test]
+fn a_1x_shell_command_reads_outside_any_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main);
+    let time = now();
+    run_a_1x_command(&home, &main, time);
+
+    // It has finished, so nothing is writing the session.
+    assert!(home.discover().iter().all(|session| !session.being_written));
+    let events = home.read(&main);
+    assert_eq!(events[..before.len()], before);
+    assert_eq!(
+        shape(&events[before.len()..]),
+        ["tool_call_started", "tool_call_finished"]
+    );
+    assert_tells_the_command(&events);
+
+    // The prompt after it starts its own Turn.
+    let next = time + 2;
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_next', '{main}', {next}, {next}, \
+         '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_next', 'msg_next', '{main}', {next}, {next}, \
+         '{{\"type\":\"text\",\"text\":\"and again\"}}'); \
+         INSERT INTO message VALUES ('msg_said', '{main}', {next} + 1, {next} + 1, \
+         '{{\"role\":\"assistant\",\"finish\":\"stop\"}}'); \
+         INSERT INTO part VALUES ('prt_said', 'msg_said', '{main}', {next}, {next}, \
+         '{{\"type\":\"text\",\"text\":\"done\"}}')"
+    ));
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before.len()..]),
+        [
+            "tool_call_started",
+            "tool_call_finished",
+            "turn_started",
+            "user_message",
+            "assistant_message_started",
+            "assistant_text_delta",
+            "assistant_message_finished",
+            "turn_finished",
+        ]
+    );
+    assert_eq!(
+        outcomes(&events),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+}
+
+#[test]
+fn a_shell_command_2x_imported_from_1x_reads_outside_any_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main);
+    // A prompt and its answer, then a `!ls`, with no end-of-Turn markers, as 2.x imports them.
+    home.execute(&format!(
+        "INSERT INTO session_message VALUES \
+         ('msg_a', '{main}', 'user', 90, 1798100000000, 1798100000000, \
+         '{{\"text\":\"first\"}}'), \
+         ('msg_b', '{main}', 'assistant', 91, 1798100000001, 1798100000001, \
+         '{{\"finish\":\"stop\",\"content\":[]}}'), \
+         ('msg_c', '{main}', 'synthetic', 92, 1798100000002, 1798100000002, \
+         '{{\"text\":\"The following tool was executed by the user\"}}'), \
+         ('msg_d', '{main}', 'assistant', 93, 1798100000003, 1798100000003, \
+         '{{\"time\":{{\"completed\":1798100000003}},\"content\":[{{\"type\":\"tool\",\
+         \"id\":\"call_ran\",\"name\":\"shell\",\"state\":{{\"status\":\"completed\",\
+         \"input\":{{\"command\":\"ls\"}},\
+         \"content\":[{{\"type\":\"text\",\"text\":\"notes.txt\"}}]}}}}]}}'), \
+         ('msg_e', '{main}', 'user', 94, 1798100000004, 1798100000004, \
+         '{{\"text\":\"second\"}}')"
+    ));
+
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before.len()..]),
+        [
+            "turn_started",
+            "user_message",
+            "turn_finished",
+            "tool_call_started",
+            "tool_call_finished",
+            "turn_started",
+            "user_message",
+            "turn_finished",
+        ]
+    );
+    assert_tells_the_command(&events);
+}
+
+/// Adds a message with one text part to a 1.x session. `data` is what else it holds.
+fn say_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, data: &Value) {
+    let part = json!({"type": "text", "text": id});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{data}'); \
+         INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{part}')"
+    ));
+}
+
+#[test]
+fn a_1x_turn_that_opencode_died_in_ends_at_the_next_prompt() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    let step = json!({"role": "assistant", "time": {"created": time}});
+    say_in_1x(&home, &main, "partial", time + 1, &step);
+    let call = json!({
+        "type": "tool", "tool": "bash", "callID": "call_cut",
+        "state": {"status": "running", "input": {"command": "ls"}},
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_z', 'msg_partial', '{main}', {time}, {time}, '{call}')"
+    ));
+    say_in_1x(&home, &main, "next", time + 2, &json!({"role": "user"}));
+
+    // The step may still be running, with the prompt queued behind it.
+    let open = [
+        "turn_started",
+        "user_message",
+        "assistant_message_started",
+        "assistant_text_delta",
+        "assistant_message_finished",
+        "tool_call_started",
+        "user_message",
+    ];
+    assert_eq!(shape(&home.read(&main)[before..]), open);
+
+    // A later step says that it isn't, even while that one runs.
+    let interrupted = [
+        "turn_started",
+        "user_message",
+        "assistant_message_started",
+        "assistant_text_delta",
+        "assistant_message_finished",
+        "tool_call_started",
+        "tool_call_finished",
+        "turn_finished",
+    ];
+    let answered = [
+        "turn_started",
+        "user_message",
+        "assistant_message_started",
+        "assistant_text_delta",
+        "assistant_message_finished",
+    ];
+    let step = json!({"role": "assistant", "time": {"created": time + 3}});
+    say_in_1x(&home, &main, "answer", time + 3, &step);
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before..]),
+        [&interrupted[..], &answered].concat()
+    );
+
+    home.execute(
+        "UPDATE message SET data = json_set(data, '$.finish', 'stop', '$.time.completed', 1) \
+         WHERE id = 'msg_answer'",
+    );
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before..]),
+        [&interrupted[..], &answered, &["turn_finished"]].concat()
+    );
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+}
+
+#[test]
+fn a_1x_prompt_sent_while_a_step_ran_stays_in_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    let step = |finish: &str| json!({"role": "assistant", "finish": finish, "time": {"created": time, "completed": time}});
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    say_in_1x(&home, &main, "working", time + 1, &step("tool-calls"));
+    say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
+    say_in_1x(&home, &main, "answer", time + 3, &step("stop"));
+
+    let events = home.read(&main);
+    assert_eq!(prompts(&events[before..]), ["first", "queued"]);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+}
+
+#[test]
+fn an_unfinished_turn_2x_imported_from_1x_ends_at_the_next_prompt() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    // The import leaves out when the step completed, and writes no end-of-Turn markers.
+    home.execute(&format!(
+        "INSERT INTO session_message VALUES \
+         ('msg_a', '{main}', 'user', 90, 1798100000000, 1798100000000, \
+         '{{\"text\":\"first\"}}'), \
+         ('msg_b', '{main}', 'assistant', 91, 1798100000001, 1798100000001, \
+         '{{\"time\":{{\"created\":1798100000001}},\"content\":[]}}'), \
+         ('msg_c', '{main}', 'user', 92, 1798100000002, 1798100000002, \
+         '{{\"text\":\"next\"}}'), \
+         ('msg_d', '{main}', 'assistant', 93, 1798100000003, 1798100000003, \
+         '{{\"finish\":\"stop\",\"content\":[],\
+         \"time\":{{\"created\":1798100000003,\"completed\":1798100000003}}}}')"
+    ));
+
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before..]),
+        [
+            "turn_started",
+            "user_message",
+            "turn_finished",
+            "turn_started",
+            "user_message",
+            "turn_finished",
+        ]
+    );
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+}
+
+#[test]
+fn a_fork_point_names_a_message_the_original_reads_as_events() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let last = home.read(&main).last().unwrap().event.anchor.clone();
+    // An empty prompt just before the end of what was copied, which reads as nothing.
+    home.execute(&format!(
+        "UPDATE session_message SET seq = 39 WHERE seq = 41; \
+         INSERT INTO session_message VALUES \
+         ('msg_new', '{main}', 'user', 40, 1798100000000, 1798100000000, '{{\"text\":\"\"}}'); \
+         UPDATE session_v2 SET fork_boundary = \
+         '{{\"type\":\"through\",\"messageID\":\"msg_new\"}}' \
+         WHERE fork_session_id = '{main}'"
+    ));
+
+    let at = home
+        .discover()
+        .into_iter()
+        .find_map(|session| session.fork)
+        .and_then(|fork| fork.at);
+    assert_eq!(at, last);
+}
+
+#[test]
+fn sessions_2x_has_not_brought_over_yet_are_read_from_1x() {
+    let home = Home::recorded(V2);
+    home.load(V1);
+    home.execute(
+        "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+         INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"sessions\"}')",
+    );
+    let sessions = home.discover();
+    assert_eq!(sessions.len(), 5);
+    for session in sessions {
+        assert!(!home.read(&session.session_id).is_empty());
+    }
+
+    // Once it has, what is only in 1.x's tables was deleted since.
+    home.execute("UPDATE kv SET value = '{\"phase\":\"completed\"}'");
+    assert_eq!(home.discover().len(), 3);
+}
+
+#[test]
+fn a_staged_revert_hides_what_it_took_back() {
+    let home = Home::recorded(V2);
+    let fork = home
+        .discover()
+        .into_iter()
+        .find(|session| session.fork.is_some())
+        .unwrap()
+        .session_id;
+    let prompt = home
+        .read(&fork)
+        .into_iter()
+        .rfind(|event| matches!(event.event.kind, EventKind::UserMessage { .. }))
+        .and_then(|event| event.event.anchor)
+        .unwrap();
+    home.execute(&format!(
+        "UPDATE session_v2 SET revert = '{{\"messageID\":\"{}\"}}' WHERE id = '{fork}'",
+        prompt.value
+    ));
+
+    assert!(!texts(&home.read(&fork)).contains(&"ok"));
+}
+
+#[test]
+fn a_message_that_is_not_json_flags_only_its_session() {
+    let home = Home::recorded(V2);
+    let (main, child) = home.main_and_child();
+    home.execute(&format!(
+        "UPDATE session_message SET data = '{{' WHERE session_id = '{child}' AND type = 'user'"
+    ));
+
+    let flagged: Vec<NativeSessionId> = home
+        .discover()
+        .into_iter()
+        .filter(|session| matches!(session.flagged, Some(FlagReason::Undecodable { .. })))
+        .map(|session| session.session_id)
+        .collect();
+    // The parent's conversation includes the Subagent's, so it can't be read either.
+    assert_eq!(flagged.len(), 2);
+    assert!(flagged.contains(&main) && flagged.contains(&child));
+    assert!(matches!(
+        home.reader().read(&child, None),
+        Err(ReaderError::Flagged(FlagReason::Undecodable { .. }))
+    ));
+}
+
+#[test]
+fn a_column_of_the_wrong_type_flags_only_its_session() {
+    let home = Home::recorded(V2);
+    let (_, child) = home.main_and_child();
+    home.execute(&format!(
+        "UPDATE session_message SET data = x'00' WHERE session_id = '{child}' AND type = 'user'"
+    ));
+
+    let sessions = home.discover();
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions.iter().filter(|s| s.flagged.is_some()).count(), 2);
+}
+
+#[test]
+fn a_message_type_the_reader_does_not_know_is_reported() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    home.execute(&format!(
+        "INSERT INTO session_message VALUES \
+         ('msg_new', '{main}', 'hologram', 99, 1798100000000, 1798100000000, '{{\"a\":1}}')"
+    ));
+
+    let events = home.read(&main);
+    let Event { kind, .. } = &events.last().unwrap().event;
+    assert_eq!(
+        kind,
+        &EventKind::Unrecognized {
+            wire_type: Some("hologram".to_owned()),
+            raw: json!({"a": 1}),
+        }
+    );
+}
+
+#[test]
+fn a_home_without_a_database_holds_no_sessions() {
+    let home = Home::empty();
+
+    assert_eq!(home.discover(), []);
+    assert!(matches!(
+        home.reader().read(&NativeSessionId::new("ses_1"), None),
+        Err(ReaderError::SessionNotFound(_))
+    ));
+    assert_eq!(home.files(), BTreeMap::new());
+}
+
+#[test]
+fn a_database_with_no_session_tables_is_an_error() {
+    let home = Home::empty();
+    home.execute("CREATE TABLE other (id TEXT)");
+
+    assert!(matches!(
+        home.reader().discover(),
+        Err(ReaderError::Flagged(FlagReason::Undecodable { .. }))
+    ));
+}
+
+#[test]
+fn reading_an_idle_database_leaves_the_home_as_it_was() {
+    let home = Home::recorded(V2);
+    home.execute("PRAGMA journal_mode = WAL");
+    let before = home.files();
+    assert_eq!(before.keys().collect::<Vec<_>>(), ["opencode.db"]);
+
+    let (main, _) = home.main_and_child();
+    home.read(&main);
+
+    assert_eq!(home.files(), before);
+}
+
+#[test]
+fn reading_while_opencode_writes_sees_what_it_committed_and_writes_no_data() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let writer = home.database();
+    writer
+        .execute_batch(&format!(
+            "PRAGMA journal_mode = WAL; \
+             INSERT INTO session_message VALUES \
+             ('msg_new', '{main}', 'user', 99, 1798100000000, 1798100000000, \
+             '{{\"text\":\"still here\"}}')"
+        ))
+        .unwrap();
+    let before = home.files();
+
+    assert_eq!(prompts(&home.read(&main)).last().unwrap(), &"still here");
+
+    let after = home.files();
+    for file in ["opencode.db", "opencode.db-wal"] {
+        assert_eq!(after[file], before[file], "{file}");
+    }
+}
+
+#[test]
+fn reading_a_log_that_lost_its_shm_file_leaves_the_home_as_it_was() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let writer = home.database();
+    writer
+        .execute_batch(&format!(
+            "PRAGMA journal_mode = WAL; \
+             INSERT INTO session_message VALUES \
+             ('msg_new', '{main}', 'user', 99, 1798100000000, 1798100000000, \
+             '{{\"text\":\"still here\"}}')"
+        ))
+        .unwrap();
+    // What a crash or a copy leaves: the database and its log, with nobody holding them.
+    let left = Home::empty();
+    for file in ["opencode.db", "opencode.db-wal"] {
+        fs::copy(home.path.join(file), left.path.join(file)).unwrap();
+    }
+    let before = left.files();
+
+    assert_eq!(prompts(&left.read(&main)).last().unwrap(), &"still here");
+
+    assert_eq!(left.files(), before);
+}
+
+fn event_lines(home: &Home) -> String {
+    let mut lines = String::new();
+    let mut sessions = home.discover();
+    sessions.sort_by_key(|session| session.created_at);
+    for session in sessions {
+        for event in home.read(&session.session_id) {
+            lines.push_str(&serde_json::to_string(&event).unwrap());
+            lines.push('\n');
+        }
+    }
+    lines
+}
+
+#[test]
+fn recorded_events_match() {
+    let mut versions = vec![V1.to_owned(), V2.to_owned()];
+    // Rewriting one fixture's events leaves the others alone, stale or not.
+    if let Ok(name) = std::env::var("UPDATE_HARNESS_EVENTS") {
+        let version = name.strip_suffix("/session").unwrap().to_owned();
+        let pinned = fixture(&version).with_extension("events.jsonl");
+        fs::write(pinned, event_lines(&Home::recorded(&version))).unwrap();
+        versions = vec![version];
+    }
+    for version in versions {
+        let pinned = fixture(&version).with_extension("events.jsonl");
+        let expected =
+            fs::read_to_string(&pinned).unwrap_or_else(|err| panic!("{}: {err}", pinned.display()));
+        assert_eq!(
+            event_lines(&Home::recorded(&version)),
+            expected,
+            "{version}"
+        );
+    }
+}
