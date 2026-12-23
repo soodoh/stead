@@ -24,8 +24,20 @@
 //!   scope and no Turns. Each conversation has its own step indexes, so each needs its own
 //!   anchor. A Subagent finishes with every report, so one that is sent another message finishes
 //!   again.
-//! - **A Turn** ends when agy answers and no Subagent is running. It has no end when agy was
-//!   killed or is still working.
+//! - **A Turn** ends when agy answers and no Subagent is running. When agy was killed, or the
+//!   user stopped everything, it ends as interrupted at the next prompt: agy then notes right
+//!   after that prompt that everything was stopped. Until then the Turn has no end, as while agy
+//!   is still working. The end of a background task can wake agy after its answer, which starts
+//!   another Turn.
+//! - **A message** from another conversation is the user's message only in a Subagent's own
+//!   conversation, where it is the task. Elsewhere it is a notice, as are agy's own messages.
+//!
+//! # Limits
+//!
+//! Agy can rewind a conversation, which removes its last steps from the database, and then uses
+//! their indexes again. What that does to the transcript isn't known: no recorded conversation
+//! was rewound. The reader takes every record of the transcript as part of the conversation, and
+//! can't tell an anchor from before a rewind from the new step with the same index.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -180,10 +192,10 @@ impl SessionReader for AgyReader {
         }
         let mut mapper = Mapper::new(session, self.scope(session, &records)?);
         let mut events = Vec::new();
-        for record in records {
+        let mut records = records.into_iter();
+        while let Some(record) = records.next() {
             let is_new = after.is_none_or(|(after, _)| record.step_index > after);
-            // Earlier records still say which calls and which Turn are open.
-            let mapped = mapper.map(record);
+            let mapped = mapper.map(record, records.as_slice());
             if is_new {
                 events.extend(mapped);
             }
@@ -217,7 +229,10 @@ impl GrowthCheck for AgyReader {
         let transcript = self.existing_transcript(session)?;
         let after_step = step(after)?;
         match transcript::last_step(&transcript)? {
-            Some(last) if last >= after_step => Ok(last > after_step),
+            Some(last) if last == after_step => Ok(false),
+            // The later steps can all be ones without events, such as an empty answer. A caller
+            // that finds growth reads the conversation anyway.
+            Some(last) if last > after_step => Ok(!self.read(session, Some(after))?.is_empty()),
             _ => Err(ReaderError::AnchorNotFound(after.clone())),
         }
     }

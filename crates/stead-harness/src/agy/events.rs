@@ -17,8 +17,8 @@ use crate::time::Timestamp;
 
 /// Maps the records of one conversation, in order.
 ///
-/// What a record gives depends only on the records up to it. So reading a conversation in parts
-/// gives the same events as reading it at once.
+/// Every record goes through one mapper, also those before the anchor of a read, because the
+/// earlier ones say which calls and which Turn are open.
 pub(super) struct Mapper<'a> {
     session: &'a NativeSessionId,
     /// The scope of every event, when the conversation is a Subagent's. A Subagent has no Turns
@@ -72,13 +72,19 @@ impl<'a> Mapper<'a> {
         }
     }
 
-    /// Returns the events of the next record.
-    pub fn map(&mut self, record: Record) -> Vec<SessionEvent> {
+    /// Returns the events of the next record, which `later` follow.
+    pub fn map(&mut self, record: Record, later: &[Record]) -> Vec<SessionEvent> {
         self.anchor = Some(anchor(record.step_index));
         self.timestamp = happened_at(&record);
         self.fail_calls_without_result(&record);
         match record.kind {
-            RecordKind::UserInput => self.user_message(user_request(&record.content)),
+            RecordKind::UserInput => {
+                if is_first_after_stop(later) {
+                    self.stop_subagents(|_| true);
+                    self.finish_turn(TurnOutcome::Interrupted);
+                }
+                self.user_message(user_request(&record.content));
+            }
             RecordKind::PlannerResponse => self.planner_response(&record),
             RecordKind::Generic => self.tool_result(record),
             RecordKind::SystemMessage => self.system_message(&record),
@@ -337,15 +343,14 @@ impl<'a> Mapper<'a> {
                 result: Some(text.to_owned()),
             };
             self.emit(finished);
-        } else if !is_conversation(sender) {
-            // Agy says so when it restarts or when the user stops everything.
-            if sender == "system" && text.contains("All your subagents") {
+        } else if self.scope.is_some() && is_conversation(sender) {
+            // The conversation that started this one, giving it its task.
+            self.user_message(text);
+        } else {
+            if stops_everything(sender, text) {
                 self.stop_subagents(|_| true);
             }
             self.notice(NoticeLevel::Info, text);
-        } else {
-            // The conversation that started this one, giving it its task.
-            self.user_message(text);
         }
     }
 
@@ -464,6 +469,22 @@ pub(super) fn starts_as_subagent(records: &[Record]) -> bool {
         .filter(|record| record.kind == RecordKind::SystemMessage)
         .and_then(|record| message(&record.content));
     first.is_some_and(|(sender, _)| is_conversation(sender))
+}
+
+/// Whether a prompt with the records `later` after it is the first one since everything agy did
+/// was stopped. Agy says so only right after that prompt.
+fn is_first_after_stop(later: &[Record]) -> bool {
+    later
+        .iter()
+        .take_while(|record| record.kind == RecordKind::SystemMessage)
+        .filter_map(|record| message(&record.content))
+        .any(|(sender, text)| stops_everything(sender, text))
+}
+
+/// Whether a message is agy's notice that it was started again, or that the user stopped
+/// everything.
+fn stops_everything(sender: &str, text: &str) -> bool {
+    sender == "system" && text.contains("All your subagents")
 }
 
 /// Whether a message's sender is a conversation rather than agy or a background task.
