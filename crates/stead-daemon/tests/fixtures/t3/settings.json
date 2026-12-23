@@ -1,0 +1,81 @@
+{
+	"providerInstances": {
+		"claude-work": {
+			"driver": "claudeAgent",
+			"config": { "homePath": "~/claude-work" }
+		},
+		"claude-env": {
+			"driver": "claudeAgent",
+			"enabled": false,
+			"environment": [
+				{
+					"name": "CLAUDE_CONFIG_DIR",
+					"value": "/made-up/claude-env",
+					"sensitive": false
+				}
+			]
+		},
+		"codex-shadow": {
+			"driver": "codex",
+			"config": {
+				"homePath": "/made-up/codex-shared",
+				"shadowHomePath": "~/codex-shadow"
+			}
+		},
+		"agy-work": {
+			"driver": "antigravity",
+			"environment": [
+				{
+					"name": "GEMINI_HOME",
+					"value": "/made-up/ignored",
+					"sensitive": false
+				}
+			]
+		},
+		"pi": { "driver": "pi", "config": {} },
+		"opencode-work": {
+			"driver": "opencode",
+			"environment": [
+				{
+					"name": "XDG_DATA_HOME",
+					"value": "~/opencode-data",
+					"sensitive": false
+				}
+			]
+		},
+		"copilot-work": {
+			"driver": "acpRegistry",
+			"config": { "source": "registry", "agentId": "github-copilot-cli" },
+			"environment": [
+				{
+					"name": "COPILOT_HOME",
+					"value": "/made-up/copilot",
+					"sensitive": false
+				}
+			]
+		},
+		"gemini-work": {
+			"driver": "acpRegistry",
+			"config": { "source": "local", "commandPath": "/made-up/bin/gemini" },
+			"environment": [
+				{ "name": "HOME", "value": "/made-up/gemini-user", "sensitive": false }
+			]
+		},
+		"some-acp-agent": {
+			"driver": "acpRegistry",
+			"config": { "agentId": "made-up-agent" }
+		},
+		"cursor": { "driver": "cursor" }
+	},
+	"projectSettingsOverrides": {
+		"project-tools": {
+			"providerInstances": {
+				"claude-project": {
+					"driver": "claudeAgent",
+					"config": { "homePath": "/made-up/claude-project" }
+				},
+				"claude-work": { "driver": "claudeAgent", "enabled": true }
+			}
+		}
+	}
+}
