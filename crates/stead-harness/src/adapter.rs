@@ -24,7 +24,7 @@ use crate::command::{Command, CommandId};
 use crate::event::Event;
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
-    ProbeLaunchRequest, ProbeReport, TakeoverLaunchRequest,
+    ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 
 /// Current outer envelope version of [`StateBlob`].
@@ -348,14 +348,13 @@ pub trait Adapter: Sized {
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError>;
 
-    /// Produces the [`LaunchSpec`] of the Harness's own TUI, for a Takeover or a sign-in
-    /// Terminal.
-    fn takeover_launch_spec(
+    /// Produces the [`LaunchSpec`] of the Harness's own TUI, for a sign-in Terminal.
+    fn sign_in_launch_spec(
         &self,
-        request: &TakeoverLaunchRequest,
+        request: &SignInLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         let _ = request;
-        Err(LaunchError::Unsupported("Takeover".to_owned()))
+        Err(LaunchError::Unsupported("sign-in".to_owned()))
     }
 
     /// Produces the [`LaunchSpec`] of a process that generates one text and exits.

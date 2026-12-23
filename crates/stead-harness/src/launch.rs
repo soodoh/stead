@@ -1,4 +1,4 @@
-//! Plain-data launch specifications (ADR 0014) for headless sessions, native Forks, Takeover
+//! Plain-data launch specifications (ADR 0014) for headless sessions, native Forks, sign-in
 //! TUIs, one-shot text generation and probes.
 //!
 //! `stead-harness` never spawns processes. Adapters return a [`LaunchSpec`] describing the
@@ -147,18 +147,11 @@ impl HeadlessLaunchRequest {
     }
 }
 
-/// Inputs for a [`LaunchSpec`] that opens the Harness's own TUI in a Terminal.
+/// Inputs for a [`LaunchSpec`] that opens the Harness's own TUI in a sign-in Terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TakeoverLaunchRequest {
+pub struct SignInLaunchRequest {
     /// Working directory for the Harness process.
     pub cwd: PathBuf,
-    /// The session to open for a Takeover, or `None` for a sign-in Terminal, which has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<NativeSessionId>,
-    /// Steady's state directory, where a Harness that needs files of Stead's own gets them, or
-    /// `None` when the caller has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_dir: Option<PathBuf>,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,

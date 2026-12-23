@@ -160,8 +160,6 @@ pub struct Item {
 pub enum Origin {
     /// Steady recorded it as it happened.
     Live,
-    /// Steady caught it up after a Takeover.
-    DuringTakeover,
     /// Steady caught it up after another program wrote to the Harness session.
     External,
     /// A Migration brought it in.
@@ -387,11 +385,6 @@ pub enum ItemKind {
         /// How its context came along.
         switch: ProfileSwitch,
     },
-    /// A Takeover began.
-    TakeoverStarted,
-    /// A Takeover ended. The items caught up from it come before this one, with
-    /// [`Origin::DuringTakeover`].
-    TakeoverEnded,
     /// Another program wrote to the Harness session, and Steady caught the Thread log up. The
     /// items it caught up have [`Origin::External`].
     ExternalCatchUp,
@@ -447,8 +440,6 @@ impl ItemKind {
         "rewind",
         "fresh_session",
         "profile_changed",
-        "takeover_started",
-        "takeover_ended",
         "external_catch_up",
         "fork_origin",
         "thread_link",

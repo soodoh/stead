@@ -1,13 +1,4 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import {
-	chmodSync,
-	mkdtempSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { expect, mock, test } from "bun:test";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -61,20 +52,14 @@ class Session {
 type Handler = Parameters<ExtensionAPI["on"]>[1];
 
 /** pi with only this extension, in a session. */
-function start(
-	session: Session,
-	mode: ExtensionContext["mode"],
-	reason: string,
-) {
+function start(session: Session, mode: ExtensionContext["mode"]) {
 	const handlers = new Map<string, Handler>();
 	let rewind: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 	const reports: unknown[] = [];
-	const warnings: string[] = [];
 	const ctx = {
 		mode,
 		sessionManager: session,
 		ui: {
-			notify: (message: string) => warnings.push(message),
 			setStatus(key: string, text: string | undefined) {
 				expect(key).toBe("stead");
 				reports.push(JSON.parse(text ?? ""));
@@ -94,45 +79,20 @@ function start(
 		},
 	});
 	const emit = async (event: string) => {
-		await handlers.get(event)?.({ reason }, ctx);
+		await handlers.get(event)?.({}, ctx);
 		return reports.splice(0);
 	};
 	return {
 		ctx,
 		emit,
-		warnings,
 		rewind: (args: string) => rewind(args, ctx),
 	};
-}
-
-let dir: string;
-const { STEAD_HOLDER_SOCKET, STEAD_STEADY_BIN } = process.env;
-
-beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), "stead-pi-extension-"));
-	delete (globalThis as Record<symbol, unknown>)[
-		Symbol.for("stead.last-session")
-	];
-});
-
-afterEach(() => {
-	rmSync(dir, { recursive: true });
-	restore("STEAD_HOLDER_SOCKET", STEAD_HOLDER_SOCKET);
-	restore("STEAD_STEADY_BIN", STEAD_STEADY_BIN);
-});
-
-function restore(name: string, value: string | undefined) {
-	if (value === undefined) {
-		delete process.env[name];
-	} else {
-		process.env[name] = value;
-	}
 }
 
 test("RPC mode reports the session and then each new entry once", async () => {
 	const session = new Session("s1");
 	session.add("user");
-	const pi = start(session, "rpc", "startup");
+	const pi = start(session, "rpc");
 	expect(await pi.emit("session_start")).toEqual([
 		{ type: "session", id: "s1", version: "1.10.0" },
 	]);
@@ -150,7 +110,7 @@ test("RPC mode reports the session and then each new entry once", async () => {
 test("other modes report no entries", async () => {
 	for (const mode of ["tui", "json", "print"] as const) {
 		const session = new Session("s1");
-		const pi = start(session, mode, "startup");
+		const pi = start(session, mode);
 		expect(await pi.emit("session_start")).toEqual([]);
 		session.add("user");
 		expect(await pi.emit("message_start")).toEqual([]);
@@ -168,7 +128,7 @@ test("a rewind keeps the target as the last entry, also once pi resumes", async 
 	]) {
 		session.add(role);
 	}
-	const pi = start(session, "rpc", "startup");
+	const pi = start(session, "rpc");
 	await pi.emit("session_start");
 	// A tool call keeps all the results.
 	await pi.rewind("e2");
@@ -189,14 +149,14 @@ test("a rewind keeps results that another extension's entries come between", asy
 	session.add("toolResult");
 	session.add("", { type: "custom", message: undefined });
 	session.add("assistant");
-	await start(session, "rpc", "startup").rewind("e1");
+	await start(session, "rpc").rewind("e1");
 	expect(session.resumed()).toEqual(["e1", "e3"]);
 });
 
 test("a rewind to the end keeps the whole conversation", async () => {
 	const session = new Session("s1");
 	session.add("user");
-	const pi = start(session, "rpc", "startup");
+	const pi = start(session, "rpc");
 	await pi.rewind("e1");
 	expect(session.resumed()).toEqual(["e1"]);
 });
@@ -205,59 +165,10 @@ test("a rewind that fails leaves the conversation as it was", async () => {
 	const session = new Session("s1");
 	session.add("user");
 	session.add("assistant");
-	const pi = start(session, "rpc", "startup");
+	const pi = start(session, "rpc");
 	await expect(pi.rewind("nope")).rejects.toThrow("no entry nope");
 	expect(session.entries).toHaveLength(2);
 	pi.ctx.navigateTree = async () => ({ cancelled: true });
 	await expect(pi.rewind("e1")).rejects.toThrow("cancelled");
 	expect(session.resumed()).toEqual(["e1", "e2"]);
-});
-
-/** A `steady` that writes down how it was called. */
-function fakeSteady(exitCode: number): string {
-	const log = join(dir, "log");
-	const steady = join(dir, "steady");
-	const script = `#!/bin/sh\n{ echo "$*"; cat; echo; } >> '${log}'\nexit ${exitCode}\n`;
-	writeFileSync(steady, script);
-	chmodSync(steady, 0o755);
-	process.env.STEAD_HOLDER_SOCKET = "/holder.sock";
-	process.env.STEAD_STEADY_BIN = steady;
-	return log;
-}
-
-test("a Takeover hands every session switch to steady hook", async () => {
-	const log = fakeSteady(0);
-	const switches = [
-		["s1", "startup"],
-		["s2", "new"],
-		["s2", "reload"],
-		["s3", "fork"],
-	] as const;
-	for (const [id, reason] of switches) {
-		const pi = start(new Session(id), "tui", reason);
-		await pi.emit("session_start");
-		expect(pi.warnings).toEqual([]);
-	}
-	const frame = (from: string, to: string, reason: string) =>
-		`hook\n${JSON.stringify({ harness: "pi", type: "session_switched", from, to, reason })}\n`;
-	expect(readFileSync(log, "utf8")).toBe(
-		frame("s1", "s2", "new") + frame("s2", "s3", "fork"),
-	);
-});
-
-test("a switch that can't be reported warns the user, and none is reported without a holder", async () => {
-	const switched = async () => {
-		await start(new Session("s1"), "tui", "startup").emit("session_start");
-		const pi = start(new Session("s2"), "tui", "new");
-		await pi.emit("session_start");
-		return pi.warnings;
-	};
-	fakeSteady(1);
-	expect(await switched()).toEqual([
-		"Stead can't follow this session switch: steady hook ended with 1",
-	]);
-	process.env.STEAD_STEADY_BIN = join(dir, "missing");
-	expect(await switched()).toHaveLength(1);
-	delete process.env.STEAD_HOLDER_SOCKET;
-	expect(await switched()).toEqual([]);
 });
