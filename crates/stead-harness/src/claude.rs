@@ -1,8 +1,9 @@
 //! The native Claude Code adapter (ADR 0005): `claude -p` over stream-json and the control
 //! protocol.
 //!
-//! This is the M1 slice, at full access: text, visible reasoning, tool calls, prompts and
-//! interrupts.
+//! It covers text, visible reasoning and tool calls, prompts, steering and interrupts, and how
+//! the user stays in control: approvals, questions, access levels, plan mode, the model and its
+//! effort, and the commands and skills Claude offers.
 //!
 //! # Anchors
 //!
@@ -11,26 +12,32 @@
 //! reasoning only the `*_finished` event has an anchor. Tool calls are reported once their
 //! input is complete, with their anchor from the start.
 
+mod attachments;
 mod launch;
 mod lines;
+mod modes;
+mod requests;
 mod tools;
 mod wire;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
-use crate::command::{Command, CommandBody, CommandId};
+use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
-    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
-    ToolCallId, ToolCallStatus, TurnOutcome,
+    Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId,
+    NoticeLevel, PlanContent, ReasoningId, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
 };
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
+use crate::request::{OptionId, RequestId};
 
 use lines::LineBuffer;
+use modes::Modes;
+use requests::{Ask, Choice, OpenRequest};
 
 /// Drives one Claude Code process.
 ///
@@ -53,6 +60,25 @@ pub struct ClaudeAdapter {
     /// Tool calls without a result yet.
     open_calls: Vec<OpenCall>,
     outputs: VecDeque<AdapterOutput>,
+    // The fields below came later. A process can outlive the Steady that started it, so a state
+    // saved without them still has to load.
+    /// Claude's requests that wait for the user, by request id.
+    #[serde(default)]
+    open_requests: BTreeMap<RequestId, OpenRequest>,
+    /// Claude's requests whose answer it hasn't echoed.
+    #[serde(default)]
+    unechoed_answers: BTreeSet<String>,
+    #[serde(default)]
+    modes: Modes,
+    /// Whether Claude takes a note on why a question has no answer.
+    #[serde(default)]
+    marks_unanswered: bool,
+    /// The commands Claude last advertised, until a Turn starts and tells which are skills.
+    #[serde(default)]
+    unsorted_commands: Option<Vec<HarnessCommand>>,
+    /// The names of the skills, as of the last Turn.
+    #[serde(default)]
+    skills: BTreeSet<String>,
 }
 
 /// A control request the adapter sent.
@@ -61,15 +87,9 @@ pub struct ClaudeAdapter {
 enum ControlRequest {
     Initialize,
     Interrupt,
-}
-
-impl ControlRequest {
-    fn subtype(self) -> &'static str {
-        match self {
-            Self::Initialize => "initialize",
-            Self::Interrupt => "interrupt",
-        }
-    }
+    SetPermissionMode,
+    ApplyFlagSettings,
+    GetSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,21 +176,44 @@ impl ClaudeAdapter {
             streams: Vec::new(),
             open_calls: Vec::new(),
             outputs: VecDeque::new(),
+            open_requests: BTreeMap::new(),
+            unechoed_answers: BTreeSet::new(),
+            modes: Modes::default(),
+            marks_unanswered: false,
+            unsorted_commands: None,
+            skills: BTreeSet::new(),
         };
-        let initialize = adapter.control_request(ControlRequest::Initialize);
-        adapter
-            .outputs
-            .push_back(AdapterOutput::write_protocol(initialize));
+        let initialize = json!({"subtype": "initialize"});
+        let initialize = adapter.control_request(ControlRequest::Initialize, &initialize);
+        adapter.write_protocol(initialize);
         adapter
     }
 
     /// Registers a control request and returns its bytes.
-    fn control_request(&mut self, request: ControlRequest) -> Vec<u8> {
+    fn control_request(&mut self, kind: ControlRequest, request: &Value) -> Vec<u8> {
         self.requests_sent += 1;
         let request_id = format!("stead-{}", self.requests_sent);
-        let bytes = wire::line(&wire::control_request(&request_id, request.subtype()));
-        self.pending_requests.insert(request_id, request);
+        let bytes = wire::line(&wire::control_request(&request_id, request));
+        self.pending_requests.insert(request_id, kind);
         bytes
+    }
+
+    fn permission_mode_request(&mut self, mode: &str) -> Vec<u8> {
+        self.control_request(
+            ControlRequest::SetPermissionMode,
+            &json!({"subtype": "set_permission_mode", "mode": mode}),
+        )
+    }
+
+    /// Asks which model and effort are in force. Claude doesn't say so when they change.
+    fn request_settings(&mut self) {
+        let request = json!({"subtype": "get_settings"});
+        let request = self.control_request(ControlRequest::GetSettings, &request);
+        self.write_protocol(request);
+    }
+
+    fn write_protocol(&mut self, bytes: Vec<u8>) {
+        self.outputs.push_back(AdapterOutput::write_protocol(bytes));
     }
 
     fn emit(&mut self, scope: Option<&SubagentScope>, anchor: Option<&Anchor>, kind: EventKind) {
@@ -179,6 +222,10 @@ impl ClaudeAdapter {
             anchor: anchor.cloned(),
             kind,
         }));
+    }
+
+    fn emit_notice(&mut self, level: NoticeLevel, text: String) {
+        self.emit(None, None, EventKind::Notice { level, text });
     }
 
     fn emit_unrecognized(&mut self, wire_type: Option<String>, raw: Value) {
@@ -204,9 +251,15 @@ impl ClaudeAdapter {
             return self.emit_unrecognized(wire::wire_type(&raw), raw);
         };
         match message {
-            wire::Message::System(wire::System::Init {
-                claude_code_version,
-            }) => self.start_session(claude_code_version, &[]),
+            wire::Message::System(wire::System::Init(init)) => self.handle_init(init),
+            wire::Message::System(wire::System::CommandsChanged { commands }) => {
+                self.publish_commands(commands);
+            }
+            wire::Message::System(wire::System::Status { permission_mode }) => {
+                if let Some(mode) = permission_mode {
+                    self.observe_mode(&mode);
+                }
+            }
             wire::Message::User(user) => self.handle_user(user),
             wire::Message::Assistant(assistant) => self.handle_assistant(assistant),
             wire::Message::StreamEvent {
@@ -217,19 +270,28 @@ impl ClaudeAdapter {
             wire::Message::ControlResponse { response } => {
                 self.handle_control_response(response, raw);
             }
-            wire::Message::ControlRequest { request_id } => {
-                // At full access Claude has nothing to ask. If it does anyway, it would wait
-                // for an answer forever.
-                let refusal = wire::line(&wire::control_refusal(&request_id));
-                self.outputs
-                    .push_back(AdapterOutput::write_protocol(refusal));
-                self.emit_unrecognized(wire::wire_type(&raw), raw);
+            wire::Message::ControlRequest {
+                request_id,
+                request,
+            } => match wire::ControlRequest::deserialize(&request) {
+                Ok(wire::ControlRequest::CanUseTool(request)) => {
+                    self.open_request(RequestId::new(request_id), request);
+                }
+                Err(_) => {
+                    // Unanswered, Claude would wait forever.
+                    let refusal = wire::line(&wire::control_refusal(&request_id));
+                    self.unechoed_answers.insert(request_id);
+                    self.write_protocol(refusal);
+                    self.emit_unrecognized(wire::wire_type(&raw), raw);
+                }
+            },
+            wire::Message::ControlCancelRequest { request_id } => {
+                self.withdraw_request(&RequestId::new(request_id));
             }
             wire::Message::System(_)
             | wire::Message::ActiveGoal
             | wire::Message::AuthStatus
             | wire::Message::CommandLifecycle
-            | wire::Message::ControlCancelRequest
             | wire::Message::KeepAlive
             | wire::Message::PromptSuggestion
             | wire::Message::RateLimitEvent
@@ -243,41 +305,301 @@ impl ClaudeAdapter {
             wire::ControlResponse::Success {
                 request_id,
                 response,
-            } => (request_id, Some(response.unwrap_or_default())),
-            wire::ControlResponse::Error { request_id } => (request_id, None),
+            } => (request_id, Ok(response.unwrap_or_default())),
+            wire::ControlResponse::Error { request_id, error } => {
+                (request_id, Err(error.unwrap_or_default()))
+            }
         };
         match (self.pending_requests.remove(&request_id), answer) {
-            (Some(ControlRequest::Interrupt), Some(_)) => return,
-            (Some(ControlRequest::Initialize), Some(answer)) => {
+            // A `status` follows with the new permission mode.
+            (Some(ControlRequest::Interrupt | ControlRequest::SetPermissionMode), Ok(_)) => return,
+            (Some(ControlRequest::Initialize), Ok(answer)) => {
                 if let Ok(answer) = wire::InitializeResponse::deserialize(answer) {
-                    return self.start_session(answer.claude_code_version, &answer.models);
+                    return self.start_session(answer);
                 }
             }
+            (Some(ControlRequest::ApplyFlagSettings), Ok(_)) => return self.request_settings(),
+            (Some(ControlRequest::GetSettings), answer) => {
+                return self.report_settings(answer.ok());
+            }
+            (
+                Some(
+                    request @ (ControlRequest::SetPermissionMode
+                    | ControlRequest::ApplyFlagSettings),
+                ),
+                Err(error),
+            ) => {
+                self.emit_notice(NoticeLevel::Error, format!("Claude refused: {error}"));
+                if matches!(request, ControlRequest::SetPermissionMode) && self.modes_are_settled()
+                {
+                    self.modes.refused();
+                    self.report_mode(self.modes.reported_plan_mode());
+                }
+                return;
+            }
+            (None, _) if self.unechoed_answers.remove(&request_id) => return,
             // An answer nobody waits for, or a refusal.
-            (None, _) | (_, None) => {}
+            (None, _) | (Some(ControlRequest::Initialize | ControlRequest::Interrupt), Err(_)) => {}
         }
         self.emit_unrecognized(wire::wire_type(&raw), raw);
     }
 
+    /// Reports the model and effort in force. An answer that can't be read isn't passed on,
+    /// because the rest of it is the user's settings, secrets included.
+    fn report_settings(&mut self, answer: Option<Value>) {
+        match answer.map(wire::SettingsResponse::deserialize) {
+            Some(Ok(wire::SettingsResponse { applied })) => {
+                let changed = EventKind::ModelChanged {
+                    model: applied.model,
+                    effort: applied.effort,
+                };
+                self.emit(None, None, changed);
+            }
+            _ => self.emit_notice(
+                NoticeLevel::Warning,
+                "Claude didn't say which model and effort it uses now".to_owned(),
+            ),
+        }
+    }
+
     /// Reports the session once: from the answer to `initialize`, or from the first Turn's
     /// `init` if there was no usable answer.
-    fn start_session(&mut self, harness_version: Option<String>, models: &[wire::Model]) {
+    fn start_session(&mut self, answer: wire::InitializeResponse) {
         if self.session_started {
             return;
         }
         self.session_started = true;
-        // Thinking is the only capability in the static set that Claude reports on.
         let mut capabilities = self.static_capabilities();
-        let denies_thinking = |model: &wire::Model| model.supports_thinking == Some(false);
-        if !models.is_empty() && models.iter().all(denies_thinking) {
-            capabilities.remove(Capability::Reasoning);
+        let models = &answer.models;
+        if !models.is_empty() {
+            let denies_thinking = |model: &wire::Model| model.supports_thinking == Some(false);
+            if models.iter().all(denies_thinking) {
+                capabilities.remove(Capability::Reasoning);
+            }
+            if !models.iter().any(|model| model.supports_effort) {
+                capabilities.remove(Capability::SetEffort);
+            }
+            if !models.iter().any(|model| model.supports_auto_mode) {
+                capabilities.remove(Capability::AutoAccess);
+            }
         }
         let started = EventKind::SessionStarted {
             session_id: self.session_id.clone(),
-            harness_version,
+            harness_version: answer.claude_code_version,
             capabilities,
         };
         self.emit(None, None, started);
+        if let Some(mode) = answer.current_permission_mode {
+            self.observe_mode(&mode);
+        }
+        if !answer.commands.is_empty() {
+            self.publish_commands(answer.commands);
+        }
+    }
+
+    fn handle_init(&mut self, init: wire::Init) {
+        self.start_session(wire::InitializeResponse {
+            claude_code_version: init.claude_code_version,
+            ..Default::default()
+        });
+        self.marks_unanswered = init
+            .capabilities
+            .iter()
+            .any(|capability| capability == "ask_user_question_unanswered_v1");
+        if let Some(mode) = init.permission_mode {
+            self.observe_mode(&mode);
+        }
+        self.skills = init.skills.into_iter().collect();
+        if let Some(unsorted) = self.unsorted_commands.take() {
+            let sorted = self.sort_commands(unsorted.clone());
+            if sorted != unsorted {
+                self.emit(None, None, EventKind::CommandsChanged { commands: sorted });
+            }
+        }
+    }
+
+    /// Reports the commands and skills Claude advertises. It names the skills among them only
+    /// when a Turn starts, so one it has just added passes for a command until then.
+    fn publish_commands(&mut self, commands: Vec<wire::SlashCommand>) {
+        let non_empty = |text: String| (!text.is_empty()).then_some(text);
+        let commands = commands.into_iter().map(|command| HarnessCommand {
+            name: command.name,
+            kind: HarnessCommandKind::Command,
+            description: non_empty(command.description),
+            argument_hint: non_empty(command.argument_hint),
+        });
+        let commands = self.sort_commands(commands.collect());
+        self.unsorted_commands = Some(commands.clone());
+        self.emit(None, None, EventKind::CommandsChanged { commands });
+    }
+
+    /// Tells the skills from the commands.
+    fn sort_commands(&self, mut commands: Vec<HarnessCommand>) -> Vec<HarnessCommand> {
+        for command in &mut commands {
+            command.kind = if self.skills.contains(&command.name) {
+                HarnessCommandKind::Skill
+            } else {
+                HarnessCommandKind::Command
+            };
+        }
+        commands
+    }
+
+    /// Whether Claude has answered every request for a permission mode.
+    fn modes_are_settled(&self) -> bool {
+        let mut pending = self.pending_requests.values();
+        !pending.any(|request| matches!(request, ControlRequest::SetPermissionMode))
+    }
+
+    fn observe_mode(&mut self, mode: &str) {
+        let next = self.modes.observe(mode, self.modes_are_settled());
+        self.report_mode(mode == modes::PLAN);
+        if let Some(next) = next {
+            let request = self.permission_mode_request(next);
+            self.write_protocol(request);
+        }
+    }
+
+    fn report_mode(&mut self, plan_mode: bool) {
+        if let Some(changed) = self.modes.changed(plan_mode) {
+            self.emit(None, None, changed);
+        }
+    }
+
+    fn open_request(&mut self, request_id: RequestId, request: wire::CanUseTool) {
+        // Claude names a Subagent by another id here, but the call it asks about is known.
+        let scope = self
+            .open_calls
+            .iter()
+            .find(|call| call.call_id.as_str() == request.tool_use_id)
+            .and_then(|call| call.scope.clone());
+        let (ask, asked) = Ask::new(request_id.clone(), request);
+        self.emit(scope.as_ref(), None, asked);
+        self.open_requests
+            .insert(request_id, OpenRequest { scope, ask });
+    }
+
+    fn withdraw_request(&mut self, request_id: &RequestId) {
+        if let Some(open) = self.open_requests.remove(request_id) {
+            let request_id = request_id.clone();
+            let withdrawn = EventKind::RequestWithdrawn { request_id };
+            self.emit(open.scope.as_ref(), None, withdrawn);
+        }
+    }
+
+    /// The bytes that settle an open request with the permission result `answer`.
+    fn settle_request(&mut self, request_id: &RequestId, answer: &Value) -> Vec<u8> {
+        self.open_requests.remove(request_id);
+        self.unechoed_answers.insert(request_id.to_string());
+        wire::line(&wire::control_answer(request_id.as_str(), answer))
+    }
+
+    fn answer_approval(
+        &mut self,
+        request_id: &RequestId,
+        option_id: &OptionId,
+        message: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let choice = self.ask(request_id)?.choice(option_id).cloned();
+        let choice = choice.ok_or_else(|| format!("That request has no option \"{option_id}\""))?;
+        let after_plan = match choice {
+            Choice::ApprovePlan => self.modes.approve_plan(),
+            _ => None,
+        };
+        Ok(self.settle_request(request_id, &choice.result(message, after_plan)))
+    }
+
+    /// What an open request asks.
+    fn ask(&self, request_id: &RequestId) -> Result<&Ask, String> {
+        self.open_requests
+            .get(request_id)
+            .map(|open| &open.ask)
+            .ok_or_else(|| "Claude no longer waits for that answer".to_owned())
+    }
+
+    /// The bytes that send a message, whose echo will name the command.
+    fn message(
+        &mut self,
+        command_id: &CommandId,
+        content: &[ContentBlock],
+        priority: Option<&str>,
+    ) -> Vec<u8> {
+        let uuid = wire::prompt_uuid(command_id);
+        let bytes = wire::line(&wire::prompt(&uuid, content, priority));
+        self.pending_prompts.insert(uuid, command_id.clone());
+        bytes
+    }
+
+    fn apply_settings(&mut self, settings: &Value) -> Vec<u8> {
+        self.control_request(
+            ControlRequest::ApplyFlagSettings,
+            &json!({"subtype": "apply_flag_settings", "settings": settings}),
+        )
+    }
+
+    /// Carries out a command. Returns the bytes to write for it, if it takes any, or why it
+    /// can't be done.
+    fn carry_out(
+        &mut self,
+        command_id: &CommandId,
+        body: CommandBody,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(Some(match body {
+            CommandBody::Prompt { content } => self.message(command_id, &content, None),
+            // `now` would end the Turn, and `later` would wait for the next one.
+            CommandBody::Steer { content } => self.message(command_id, &content, Some("next")),
+            CommandBody::Interrupt => {
+                self.control_request(ControlRequest::Interrupt, &json!({"subtype": "interrupt"}))
+            }
+            CommandBody::AnswerApproval {
+                request_id,
+                option_id,
+                message,
+            } => self.answer_approval(&request_id, &option_id, message.as_deref())?,
+            CommandBody::AnswerQuestion {
+                request_id,
+                answers,
+            } => {
+                let answer = self
+                    .ask(&request_id)?
+                    .answered(&answers, self.marks_unanswered)
+                    .ok_or("That doesn't answer what Claude asked")?;
+                self.settle_request(&request_id, &answer)
+            }
+            CommandBody::DismissQuestion { request_id } => {
+                let answer = self
+                    .ask(&request_id)?
+                    .dismissed(self.marks_unanswered)
+                    .ok_or("That request isn't a question")?;
+                self.settle_request(&request_id, &answer)
+            }
+            CommandBody::SetAccessLevel { level } => match self.modes.set_access_level(level) {
+                Some(mode) => self.permission_mode_request(mode),
+                None => {
+                    if self.modes.reported_plan_mode() {
+                        self.report_mode(true);
+                    }
+                    return Ok(None);
+                }
+            },
+            CommandBody::SetPlanMode { enabled } => {
+                let mode = self.modes.set_plan_mode(enabled);
+                self.permission_mode_request(mode)
+            }
+            CommandBody::SetModel { model } => self.apply_settings(&json!({"model": model})),
+            CommandBody::SetEffort { effort } => {
+                self.apply_settings(&json!({"effortLevel": effort}))
+            }
+            CommandBody::Compact { .. }
+            | CommandBody::Rename { .. }
+            | CommandBody::FreshSession
+            | CommandBody::StopSubagent { .. }
+            | CommandBody::BackgroundSubagent { .. }
+            | CommandBody::SteerSubagent { .. }
+            | CommandBody::RewindTo { .. } => {
+                return Err("Stead can't do that with Claude yet.".to_owned());
+            }
+        }))
     }
 
     /// Starts a Turn unless one is running. Claude doesn't announce Turns, so the first
@@ -302,6 +624,7 @@ impl ClaudeAdapter {
 
     fn handle_user(&mut self, user: wire::User) {
         let is_echo = user.is_echo();
+        let changes_settings = matches!(user.slash_command(), Some("effort" | "model"));
         let scope = user.parent_tool_use_id.map(SubagentScope::new);
         let scope = scope.as_ref();
         let anchor = user.uuid.as_ref().map(Anchor::claude_uuid);
@@ -315,7 +638,11 @@ impl ClaudeAdapter {
                 command_id,
                 content: wire::echoed_content(user.message.content),
             };
-            return self.emit(scope, anchor, echo);
+            self.emit(scope, anchor, echo);
+            if changes_settings {
+                self.request_settings();
+            }
+            return;
         }
         let Value::Array(blocks) = user.message.content else {
             return;
@@ -523,6 +850,10 @@ impl ClaudeAdapter {
             scope: scope.cloned(),
             call_id: call_id.clone(),
         });
+        let plan = input["plan"]
+            .as_str()
+            .filter(|_| tool_name == requests::PLAN_TOOL);
+        let plan = plan.map(str::to_owned);
         let started = EventKind::ToolCallStarted {
             call_id,
             tool_kind: tools::kind(&tool_name),
@@ -531,6 +862,10 @@ impl ClaudeAdapter {
             input,
         };
         self.emit(scope, anchor, started);
+        if let Some(text) = plan {
+            let plan = PlanContent::Markdown { text };
+            self.emit(scope, anchor, EventKind::PlanUpdated { plan });
+        }
     }
 }
 
@@ -558,6 +893,18 @@ impl Adapter for ClaudeAdapter {
             Capability::Reasoning,
             Capability::Interrupt,
             Capability::Resume,
+            Capability::PathAttachments,
+            Capability::NativeAttachments,
+            Capability::Steer,
+            Capability::Approvals,
+            Capability::Questions,
+            Capability::SupervisedAccess,
+            Capability::AutoAcceptEditsAccess,
+            Capability::AutoAccess,
+            Capability::FullAccess,
+            Capability::PlanMode,
+            Capability::SetModel,
+            Capability::SetEffort,
         ])
     }
 
@@ -569,7 +916,7 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
-    /// Launches `claude -p` at full access.
+    /// Launches `claude -p` at the requested access level.
     ///
     /// The request must name the session this adapter was created for, or, for a new session,
     /// leave its id out. A profile home directory becomes `CLAUDE_CONFIG_DIR`.
@@ -589,39 +936,19 @@ impl Adapter for ClaudeAdapter {
         }
     }
 
+    /// Encodes the images and PDFs that Claude sees as such.
+    fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
+        attachments::native(media_type, contents)
+    }
+
     fn handle_command(&mut self, command: Command) {
-        let bytes = match command.body {
-            CommandBody::Prompt { content } => {
-                let uuid = wire::prompt_uuid(&command.id);
-                let bytes = wire::line(&wire::prompt(&uuid, &content));
-                self.pending_prompts.insert(uuid, command.id.clone());
-                bytes
-            }
-            CommandBody::Interrupt => self.control_request(ControlRequest::Interrupt),
-            CommandBody::Steer { .. }
-            | CommandBody::AnswerApproval { .. }
-            | CommandBody::AnswerQuestion { .. }
-            | CommandBody::DismissQuestion { .. }
-            | CommandBody::SetAccessLevel { .. }
-            | CommandBody::SetPlanMode { .. }
-            | CommandBody::SetModel { .. }
-            | CommandBody::SetEffort { .. }
-            | CommandBody::Compact { .. }
-            | CommandBody::Rename { .. }
-            | CommandBody::FreshSession
-            | CommandBody::StopSubagent { .. }
-            | CommandBody::BackgroundSubagent { .. }
-            | CommandBody::SteerSubagent { .. }
-            | CommandBody::RewindTo { .. } => {
-                let notice = EventKind::Notice {
-                    level: NoticeLevel::Warning,
-                    text: "Stead can't do that with Claude yet.".to_owned(),
-                };
-                return self.emit(None, None, notice);
-            }
-        };
-        self.outputs
-            .push_back(AdapterOutput::write_for_command(command.id, bytes));
+        match self.carry_out(&command.id, command.body) {
+            Ok(Some(bytes)) => self
+                .outputs
+                .push_back(AdapterOutput::write_for_command(command.id, bytes)),
+            Ok(None) => {}
+            Err(problem) => self.emit_notice(NoticeLevel::Warning, problem),
+        }
     }
 
     fn tick(&mut self, _now: ClockTick) {}
@@ -637,6 +964,9 @@ impl Adapter for ClaudeAdapter {
         while let Some(stream) = self.streams.first() {
             let scope = stream.scope.clone();
             self.close_stream(scope.as_ref());
+        }
+        while let Some(request_id) = self.open_requests.keys().next().cloned() {
+            self.withdraw_request(&request_id);
         }
         self.fail_open_calls(|_| true);
         if std::mem::take(&mut self.turn_active) {

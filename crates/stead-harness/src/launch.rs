@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::capabilities::AccessLevel;
 use crate::event::{Anchor, NativeSessionId};
 use crate::time::Timestamp;
 
@@ -68,11 +69,16 @@ pub struct HeadlessLaunchRequest {
     pub cwd: PathBuf,
     /// Whether to start a new session, resume an existing one or fork one.
     pub session: HeadlessSession,
+    /// What the Harness may do without asking when it starts. An adapter refuses a level that
+    /// its static capabilities don't have.
+    pub access_level: AccessLevel,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,
 }
 
+/// Every new request asks for full access, the one level every Harness has.
+/// [`with_access_level`](Self::with_access_level) asks for another.
 impl HeadlessLaunchRequest {
     /// Creates a request to start a new headless Harness session in `cwd`.
     pub fn new_session(cwd: impl Into<PathBuf>) -> Self {
@@ -103,8 +109,16 @@ impl HeadlessLaunchRequest {
         Self {
             cwd: cwd.into(),
             session,
+            access_level: AccessLevel::FullAccess,
             profile: LaunchProfile::default(),
         }
+    }
+
+    /// Sets what the Harness may do without asking when it starts.
+    #[must_use]
+    pub fn with_access_level(mut self, access_level: AccessLevel) -> Self {
+        self.access_level = access_level;
+        self
     }
 
     /// Sets an upfront session id when starting a new session or forking one.

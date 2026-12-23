@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::capabilities::{
     Capabilities, HarnessVersion, NativeSessionSynthesis, TestedVersionRange,
 };
-use crate::command::{Command, CommandId};
+use crate::command::{Attachment, Command, CommandId};
 use crate::event::Event;
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
@@ -398,6 +398,17 @@ pub trait Adapter: Sized {
                 .ok_or_else(|| OutputError::Malformed("it has no version".to_owned())),
             ProbeKind::Usage => Err(OutputError::Unsupported("Usage probe".to_owned())),
         }
+    }
+
+    /// Encodes a file's contents as an attachment that goes into a prompt itself, or returns
+    /// `None` for a media type that the Harness only takes as a path.
+    ///
+    /// The adapter reads no files, so the caller does. A Harness with
+    /// [`Capability::NativeAttachments`](crate::capabilities::Capability::NativeAttachments)
+    /// has at least one such media type.
+    fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
+        let _ = (media_type, contents);
+        None
     }
 
     /// Feeds raw bytes read from the Harness process's stdout or stderr.

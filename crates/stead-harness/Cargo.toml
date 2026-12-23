@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # Saved adapter state has to read back exactly, floats included.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }

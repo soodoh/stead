@@ -1,0 +1,1424 @@
+//! Public-seam tests for how a user stays in control of the Claude Code adapter: approvals,
+//! questions, access levels, plan mode, the model, steering, commands and attachments.
+//!
+//! The wire lines are trimmed copies of what `claude -p` 2.1.348 writes.
+
+#[path = "common/claude.rs"]
+mod common;
+
+use common::{
+    adapter, assistant, events, feed, ready, restart, success, tool_result, unrecognized, written,
+};
+use serde_json::{Value, json};
+use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
+use stead_harness::capabilities::{AccessLevel, Capability};
+use stead_harness::claude::ClaudeAdapter;
+use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
+use stead_harness::event::{
+    Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, NoticeLevel, PlanContent,
+    SubagentScope, ToolCallId,
+};
+use stead_harness::request::{
+    ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer, QuestionId,
+    QuestionOption, RequestId,
+};
+
+fn command(id: &str, body: CommandBody) -> Command {
+    Command::new(CommandId::new(id), body)
+}
+
+/// Drains one warning or error notice and returns its text.
+fn notice(adapter: &mut ClaudeAdapter) -> String {
+    let mut events = events(adapter);
+    match events.pop().map(|event| event.kind) {
+        Some(EventKind::Notice {
+            level: NoticeLevel::Warning | NoticeLevel::Error,
+            text,
+        }) if events.is_empty() => text,
+        other => panic!("expected one notice, got {events:?} and {other:?}"),
+    }
+}
+
+// --- Approvals ------------------------------------------------------------------------------
+
+/// Claude's request ids are UUIDs that it makes up itself.
+const REQUEST: &str = "fbf6810c-cdcc-4c30-aa75-0946bb4403a8";
+
+fn can_use_tool(tool: &str, input: Value, more: Value) -> Value {
+    let mut request = json!({"subtype": "can_use_tool", "tool_name": tool, "display_name": tool,
+        "input": input, "tool_use_id": "toolu_1"});
+    let more = more.as_object().unwrap().clone();
+    request.as_object_mut().unwrap().extend(more);
+    json!({"type": "control_request", "request_id": REQUEST, "request": request})
+}
+
+fn touch() -> Value {
+    json!({"command": "touch made.txt", "description": "Create made.txt"})
+}
+
+/// What Claude suggests for a command that writes to the working directory.
+fn touch_suggestions() -> [Value; 3] {
+    [
+        json!({"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "touch made.txt"}],
+            "behavior": "allow", "destination": "localSettings"}),
+        json!({"type": "addDirectories", "directories": ["/work"], "destination": "session"}),
+        json!({"type": "setMode", "mode": "acceptEdits", "destination": "session"}),
+    ]
+}
+
+fn touch_request() -> Value {
+    can_use_tool(
+        "Bash",
+        touch(),
+        json!({"permission_suggestions": touch_suggestions()}),
+    )
+}
+
+fn option(id: &str, kind: ApprovalOptionKind, label: &str) -> ApprovalOption {
+    ApprovalOption {
+        id: OptionId::new(id),
+        kind,
+        label: label.to_owned(),
+    }
+}
+
+/// The options of the approval request that `line` opens.
+fn options(line: Value) -> Vec<ApprovalOption> {
+    let mut adapter = ready();
+    feed(&mut adapter, &[line]);
+    match events(&mut adapter).pop().unwrap().kind {
+        EventKind::ApprovalRequested { options, .. } => options,
+        other => panic!("expected an approval request, got {other:?}"),
+    }
+}
+
+fn answer_approval(option: &str, message: Option<&str>) -> Command {
+    command(
+        "cmd-1",
+        CommandBody::AnswerApproval {
+            request_id: RequestId::new(REQUEST),
+            option_id: OptionId::new(option),
+            message: message.map(str::to_owned),
+        },
+    )
+}
+
+/// What goes back to Claude for the request in `line` when the user chooses `option`.
+fn approval_answer(line: Value, option: &str, message: Option<&str>) -> Value {
+    let mut adapter = ready();
+    feed(&mut adapter, &[line]);
+    adapter.drain_outputs();
+    adapter.handle_command(answer_approval(option, message));
+    let (command_id, mut answer) = written(&mut adapter);
+    assert_eq!(command_id, Some(CommandId::new("cmd-1")));
+    assert_eq!(answer["type"], "control_response");
+    assert_eq!(answer["response"]["subtype"], "success");
+    assert_eq!(answer["response"]["request_id"], REQUEST);
+    answer["response"]["response"].take()
+}
+
+#[test]
+fn a_permission_request_becomes_an_approval_request_under_claudes_own_id() {
+    let mut adapter = ready();
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": touch()});
+    feed(&mut adapter, &[assistant("msg_1", "a-1", call)]);
+    adapter.drain_outputs();
+    let mut request = touch_request();
+    request["request"]["decision_reason"] =
+        json!("\u{1b}[31mtouch\u{1b}[0m writes a file\u{7}\nin /work");
+    feed(&mut adapter, &[request]);
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::ApprovalRequested {
+            request_id: RequestId::new(REQUEST),
+            call_id: Some(ToolCallId::new("toolu_1")),
+            title: "Create made.txt".to_owned(),
+            reason: Some("touch writes a file\nin /work".to_owned()),
+            input: touch(),
+            options: vec![
+                option("allow", ApprovalOptionKind::AllowOnce, "Allow once"),
+                option(
+                    "allow_always",
+                    ApprovalOptionKind::AllowAlways,
+                    "Always allow Bash(touch made.txt) in this project"
+                ),
+                option(
+                    "allow_mode",
+                    ApprovalOptionKind::AllowAlways,
+                    "Allow, and stop asking about edits"
+                ),
+                option("deny", ApprovalOptionKind::DenyOnce, "Deny"),
+            ],
+        })]
+    );
+}
+
+#[test]
+fn an_approval_is_answered_with_the_option_the_user_chose() {
+    assert_eq!(
+        approval_answer(touch_request(), "allow", None),
+        json!({"behavior": "allow", "decisionClassification": "user_temporary"})
+    );
+    // The access level only rises when the user picks the option that says so.
+    let [rule, directory, mode] = touch_suggestions();
+    assert_eq!(
+        approval_answer(touch_request(), "allow_always", None),
+        json!({"behavior": "allow", "decisionClassification": "user_permanent",
+            "updatedPermissions": [rule, directory]})
+    );
+    assert_eq!(
+        approval_answer(touch_request(), "allow_mode", None),
+        json!({"behavior": "allow", "decisionClassification": "user_permanent",
+            "updatedPermissions": [directory, mode]})
+    );
+    let denied = approval_answer(touch_request(), "deny", None);
+    assert_eq!(denied["behavior"], "deny");
+    assert_eq!(denied["decisionClassification"], "user_reject");
+    assert!(!denied["message"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn a_message_with_a_denial_reaches_claude_as_the_users_words() {
+    let denied = approval_answer(touch_request(), "deny", Some("Use mktemp instead."));
+    let message = denied["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("the user said:\nUse mktemp instead."),
+        "{message}"
+    );
+}
+
+#[test]
+fn always_allow_is_offered_only_where_claude_offers_it() {
+    let ids = |line| -> Vec<String> {
+        let options = options(line).into_iter();
+        options.map(|option| option.id.to_string()).collect()
+    };
+    assert_eq!(
+        ids(can_use_tool("Bash", touch(), json!({}))),
+        ["allow", "deny"]
+    );
+    // An edit has no rule to save, only the mode that allows them all.
+    let [_, directory, mode] = touch_suggestions();
+    assert_eq!(
+        ids(can_use_tool(
+            "Write",
+            json!({"file_path": "/work/a"}),
+            json!({"permission_suggestions": [mode]})
+        )),
+        ["allow", "allow_mode", "deny"]
+    );
+    assert_eq!(
+        ids(can_use_tool(
+            "Read",
+            json!({"file_path": "/work/a"}),
+            json!({"permission_suggestions": [directory]})
+        )),
+        ["allow", "allow_always", "deny"]
+    );
+    let restricted = |field: &str| {
+        let mut request = touch_request();
+        request["request"][field] = json!(true);
+        ids(request)
+    };
+    assert_eq!(
+        restricted("suppress_always_allow_rule"),
+        ["allow", "allow_mode", "deny"]
+    );
+    assert_eq!(restricted("auto_mode_unchecked"), ["allow", "deny"]);
+}
+
+#[test]
+fn an_always_allow_option_says_what_it_allows_and_for_how_long() {
+    let label = |suggestions: Value| {
+        let request = can_use_tool(
+            "Bash",
+            touch(),
+            json!({"permission_suggestions": suggestions}),
+        );
+        options(request)[1].label.clone()
+    };
+    let rule = |rules: Value, destination: &str| {
+        label(
+            json!([{"type": "addRules", "rules": rules, "behavior": "allow",
+            "destination": destination}]),
+        )
+    };
+    assert_eq!(
+        rule(json!([{"toolName": "WebFetch"}]), "session"),
+        "Always allow WebFetch in this session"
+    );
+    assert_eq!(
+        rule(
+            json!([{"toolName": "Bash", "ruleContent": "ls"}, {"toolName": "Read"}]),
+            "userSettings"
+        ),
+        "Always allow Bash(ls), Read everywhere"
+    );
+    let long = "x".repeat(200);
+    let cut = rule(
+        json!([{"toolName": "Bash", "ruleContent": format!("a\nb {long}")}]),
+        "projectSettings",
+    );
+    assert!(cut.starts_with("Always allow Bash(a b xxx"), "{cut}");
+    assert!(cut.ends_with("…) in this project"), "{cut}");
+    assert!(cut.chars().count() < 120, "{cut}");
+    assert_eq!(
+        label(
+            json!([{"type": "addDirectories", "directories": ["/etc", "/opt"],
+            "destination": "session"}])
+        ),
+        "Always allow work in /etc, /opt in this session"
+    );
+}
+
+#[test]
+fn a_subagents_approval_request_carries_its_scope() {
+    let mut adapter = ready();
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": touch()});
+    let mut line = assistant("msg_s", "s-1", call);
+    line["parent_tool_use_id"] = json!("toolu_agent");
+    feed(&mut adapter, &[line, touch_request()]);
+    let asked = events(&mut adapter).pop().unwrap();
+    assert!(matches!(asked.kind, EventKind::ApprovalRequested { .. }));
+    assert_eq!(asked.scope, Some(SubagentScope::new("toolu_agent")));
+}
+
+#[test]
+fn claudes_echo_of_an_answer_is_not_reported() {
+    let mut adapter = ready();
+    feed(&mut adapter, &[touch_request()]);
+    adapter.drain_outputs();
+    adapter.handle_command(answer_approval("allow", None));
+    let (_, answer) = written(&mut adapter);
+    feed(&mut adapter, std::slice::from_ref(&answer));
+    assert_eq!(events(&mut adapter), []);
+    // Only the one echo is expected.
+    feed(&mut adapter, std::slice::from_ref(&answer));
+    assert_eq!(
+        events(&mut adapter),
+        [unrecognized("control_response", answer)]
+    );
+}
+
+#[test]
+fn a_request_claude_takes_back_is_withdrawn_and_can_not_be_answered_any_more() {
+    let mut adapter = ready();
+    feed(&mut adapter, &[touch_request()]);
+    adapter.drain_outputs();
+    let cancel = json!({"type": "control_cancel_request", "request_id": REQUEST});
+    feed(&mut adapter, std::slice::from_ref(&cancel));
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::RequestWithdrawn {
+            request_id: RequestId::new(REQUEST),
+        })]
+    );
+    adapter.handle_command(answer_approval("allow", None));
+    notice(&mut adapter);
+
+    // One that was already answered has nothing left to withdraw.
+    feed(&mut adapter, &[cancel]);
+    assert_eq!(events(&mut adapter), []);
+}
+
+#[test]
+fn requests_still_open_when_the_output_ends_are_withdrawn() {
+    let mut adapter = ready();
+    feed(&mut adapter, &[touch_request()]);
+    adapter.drain_outputs();
+    adapter.finish_output(OutputStream::Stdout);
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::RequestWithdrawn {
+            request_id: RequestId::new(REQUEST),
+        })]
+    );
+}
+
+#[test]
+fn an_unknown_option_leaves_the_request_open() {
+    let mut adapter = ready();
+    feed(&mut adapter, &[touch_request()]);
+    adapter.drain_outputs();
+    adapter.handle_command(answer_approval("yes", None));
+    notice(&mut adapter);
+    adapter.handle_command(answer_approval("allow", None));
+    let (_, answer) = written(&mut adapter);
+    assert_eq!(answer["response"]["response"]["behavior"], "allow");
+}
+
+#[test]
+fn an_open_approval_survives_a_restart_under_the_same_id() {
+    let mut adapter = ready();
+    feed(&mut adapter, &[touch_request()]);
+    adapter.drain_outputs();
+
+    let mut restored = restart(&adapter);
+    restored.handle_command(answer_approval("allow_always", None));
+    let (_, answer) = written(&mut restored);
+    adapter.handle_command(answer_approval("allow_always", None));
+    assert_eq!(written(&mut adapter).1, answer);
+
+    // The answer is outstanding now, so its echo has to be known after another restart.
+    let mut restored = restart(&restored);
+    feed(&mut restored, &[answer]);
+    assert_eq!(events(&mut restored), []);
+}
+
+#[test]
+fn a_request_that_is_not_understood_is_refused_so_claude_never_waits() {
+    let unknown = [
+        json!({"type": "control_request", "request_id": "r-9",
+            "request": {"subtype": "hologram"}}),
+        json!({"type": "control_request", "request_id": "r-9",
+            "request": {"subtype": "can_use_tool", "tool_name": 7}}),
+        json!({"type": "control_request", "request_id": "r-9"}),
+    ];
+    for request in unknown {
+        let mut adapter = ready();
+        feed(&mut adapter, std::slice::from_ref(&request));
+        let outputs = adapter.drain_outputs();
+        let [
+            AdapterOutput::WriteBytes(write),
+            AdapterOutput::Event { event },
+        ] = outputs.as_slice()
+        else {
+            panic!("expected a refusal and an event, got {outputs:?}");
+        };
+        assert_eq!(*event, unrecognized("control_request", request));
+        assert_eq!(write.command_id, None);
+        let refusal: Value = serde_json::from_slice(&write.bytes).unwrap();
+        assert_eq!(refusal["type"], "control_response");
+        assert_eq!(refusal["response"]["subtype"], "error");
+        assert_eq!(refusal["response"]["request_id"], "r-9");
+        // Claude echoes refusals like any other answer.
+        feed(&mut adapter, &[refusal]);
+        assert_eq!(events(&mut adapter), []);
+    }
+}
+
+#[test]
+fn a_turn_goes_on_after_an_approval() {
+    let mut adapter = ready();
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": touch()});
+    feed(
+        &mut adapter,
+        &[assistant("msg_1", "a-1", call), touch_request()],
+    );
+    adapter.drain_outputs();
+    adapter.handle_command(answer_approval("deny", None));
+    adapter.drain_outputs();
+    feed(
+        &mut adapter,
+        &[
+            tool_result("u-1", "toolu_1", json!("rejected"), true),
+            success(),
+        ],
+    );
+    let kinds: Vec<EventKind> = events(&mut adapter).into_iter().map(|e| e.kind).collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                EventKind::ToolOutputDelta { .. },
+                EventKind::ToolCallFinished { .. },
+                EventKind::TurnFinished { .. }
+            ]
+        ),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn a_fresh_adapter_has_nothing_to_answer() {
+    let mut adapter = adapter();
+    adapter.drain_outputs();
+    adapter.handle_command(answer_approval("allow", None));
+    notice(&mut adapter);
+}
+
+// --- Questions ------------------------------------------------------------------------------
+
+fn color_and_fruits() -> Value {
+    json!([
+        {"question": "Which color?", "header": "Color", "multiSelect": false, "options": [
+            {"label": "Red", "description": "Choose red"}, {"label": "Blue", "description": ""}]},
+        {"question": "Which fruits?", "header": "Fruits", "multiSelect": true, "options": [
+            {"label": "Apple", "description": "a"}, {"label": "Pear", "description": "b"},
+            {"label": "Fig", "description": "c"}]},
+    ])
+}
+
+fn ask() -> Value {
+    can_use_tool(
+        "AskUserQuestion",
+        json!({"questions": color_and_fruits()}),
+        json!({"requires_user_interaction": true}),
+    )
+}
+
+/// The `init` that starts a Turn of a Claude with the optional parts of the protocol named.
+fn init_with(capabilities: &[&str]) -> Value {
+    json!({"type": "system", "subtype": "init", "claude_code_version": "2.1.348",
+        "permissionMode": "bypassPermissions", "skills": [], "capabilities": capabilities})
+}
+
+/// An adapter whose Claude waits for the answers to [`ask`].
+fn asked(capabilities: &[&str]) -> ClaudeAdapter {
+    let mut adapter = ready();
+    feed(&mut adapter, &[init_with(capabilities), ask()]);
+    adapter.drain_outputs();
+    adapter
+}
+
+const UNANSWERED: &str = "ask_user_question_unanswered_v1";
+
+fn choose(question: &str, selected: &[&str], text: Option<&str>) -> QuestionAnswer {
+    QuestionAnswer {
+        question_id: QuestionId::new(question),
+        selected: selected.iter().copied().map(OptionId::new).collect(),
+        text: text.map(str::to_owned),
+    }
+}
+
+fn answer_question(answers: Vec<QuestionAnswer>) -> Command {
+    let request_id = RequestId::new(REQUEST);
+    command(
+        "cmd-1",
+        CommandBody::AnswerQuestion {
+            request_id,
+            answers,
+        },
+    )
+}
+
+fn dismiss() -> Command {
+    let request_id = RequestId::new(REQUEST);
+    command("cmd-1", CommandBody::DismissQuestion { request_id })
+}
+
+/// The input Claude's ask tool runs with after `answer`.
+fn answered_input(adapter: &mut ClaudeAdapter, answer: Command) -> Value {
+    adapter.handle_command(answer);
+    let (command_id, mut answer) = written(adapter);
+    assert_eq!(command_id, Some(CommandId::new("cmd-1")));
+    assert_eq!(answer["response"]["request_id"], REQUEST);
+    assert_eq!(answer["response"]["response"]["behavior"], "allow");
+    answer["response"]["response"]["updatedInput"].take()
+}
+
+#[test]
+fn claudes_ask_tool_becomes_a_question() {
+    let mut adapter = ready();
+    feed(&mut adapter, &[ask()]);
+    let option = |id: &str, label: &str, description: Option<&str>| QuestionOption {
+        id: OptionId::new(id),
+        label: label.to_owned(),
+        description: description.map(str::to_owned),
+    };
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::QuestionAsked {
+            request_id: RequestId::new(REQUEST),
+            call_id: Some(ToolCallId::new("toolu_1")),
+            questions: vec![
+                Question {
+                    id: QuestionId::new("1"),
+                    header: Some("Color".to_owned()),
+                    text: "Which color?".to_owned(),
+                    options: vec![
+                        option("1", "Red", Some("Choose red")),
+                        option("2", "Blue", None),
+                    ],
+                    multi_select: false,
+                    free_text: true,
+                },
+                Question {
+                    id: QuestionId::new("2"),
+                    header: Some("Fruits".to_owned()),
+                    text: "Which fruits?".to_owned(),
+                    options: vec![
+                        option("1", "Apple", Some("a")),
+                        option("2", "Pear", Some("b")),
+                        option("3", "Fig", Some("c")),
+                    ],
+                    multi_select: true,
+                    free_text: true,
+                },
+            ],
+        })]
+    );
+}
+
+#[test]
+fn answers_go_back_to_claude_by_question_text() {
+    let mut adapter = asked(&[UNANSWERED]);
+    assert_eq!(
+        answered_input(
+            &mut adapter,
+            answer_question(vec![
+                choose("2", &["1", "3"], Some("kumquat")),
+                choose("1", &["2"], None),
+            ])
+        ),
+        json!({
+            "questions": color_and_fruits(),
+            "answers": {"Which color?": "Blue", "Which fruits?": "Apple, Fig, kumquat"},
+        })
+    );
+}
+
+#[test]
+fn a_question_left_out_of_the_answers_counts_as_skipped() {
+    let mut adapter = asked(&[UNANSWERED]);
+    assert_eq!(
+        answered_input(
+            &mut adapter,
+            answer_question(vec![
+                choose("1", &[], Some("Mauve")),
+                choose("2", &[], Some(" "))
+            ])
+        ),
+        json!({
+            "questions": color_and_fruits(),
+            "answers": {"Which color?": "Mauve"},
+            "annotations": {"Which fruits?": {"unanswered": "skipped"}},
+        })
+    );
+}
+
+#[test]
+fn a_dismissed_question_tells_claude_the_user_replied_in_chat() {
+    let note = json!({"unanswered": "replied_in_chat"});
+    assert_eq!(
+        answered_input(&mut asked(&[UNANSWERED]), dismiss()),
+        json!({
+            "questions": color_and_fruits(),
+            "answers": {},
+            "annotations": {"Which color?": note, "Which fruits?": note},
+        })
+    );
+    // A Claude that doesn't know the note could refuse the whole answer for it.
+    assert_eq!(
+        answered_input(&mut asked(&[]), dismiss()),
+        json!({"questions": color_and_fruits(), "answers": {}})
+    );
+}
+
+#[test]
+fn an_answer_that_does_not_fit_leaves_the_question_open() {
+    let mut adapter = asked(&[UNANSWERED]);
+    let wrong = [
+        answer_question(vec![choose("3", &["1"], None)]),
+        answer_question(vec![choose("1", &["9"], None)]),
+        answer_approval("allow", None),
+    ];
+    for answer in wrong {
+        adapter.handle_command(answer);
+        notice(&mut adapter);
+    }
+    answered_input(&mut adapter, dismiss());
+    adapter.handle_command(dismiss());
+    notice(&mut adapter);
+}
+
+#[test]
+fn an_open_question_survives_a_restart() {
+    let mut adapter = asked(&[UNANSWERED]);
+    let mut restored = restart(&adapter);
+    let answer = || answer_question(vec![choose("1", &["1"], None)]);
+    assert_eq!(
+        answered_input(&mut restored, answer()),
+        answered_input(&mut adapter, answer())
+    );
+}
+
+#[test]
+fn an_ask_without_questions_can_still_be_answered() {
+    let line = can_use_tool("AskUserQuestion", json!({"questions": "?"}), json!({}));
+    assert_eq!(options(line).len(), 2);
+}
+
+// --- Access levels and plan mode --------------------------------------------------------------
+
+/// Drains the outputs, asserting that the first ones are control requests, and returns those
+/// with the events after them.
+fn requested(adapter: &mut ClaudeAdapter) -> (Vec<Value>, Vec<Event>) {
+    let mut requests = Vec::new();
+    let mut events = Vec::new();
+    for output in adapter.drain_outputs() {
+        match output {
+            AdapterOutput::WriteBytes(write) => {
+                requests.push(serde_json::from_slice(&write.bytes).unwrap());
+            }
+            AdapterOutput::Event { event } => events.push(event),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    (requests, events)
+}
+
+fn set_level(level: AccessLevel) -> Command {
+    command("cmd-1", CommandBody::SetAccessLevel { level })
+}
+
+fn set_plan(enabled: bool) -> Command {
+    command("cmd-2", CommandBody::SetPlanMode { enabled })
+}
+
+fn accepted(request: &Value, response: Value) -> Value {
+    json!({"type": "control_response", "response": {"subtype": "success",
+        "request_id": request["request_id"], "response": response}})
+}
+
+fn refused(request: &Value, error: &str) -> Value {
+    json!({"type": "control_response", "response": {"subtype": "error",
+        "request_id": request["request_id"], "error": error}})
+}
+
+fn status(mode: &str) -> Value {
+    json!({"type": "system", "subtype": "status", "status": null, "permissionMode": mode})
+}
+
+fn mode_changed(access_level: Option<AccessLevel>, plan_mode: bool) -> Event {
+    Event::new(EventKind::ModeChanged {
+        access_level,
+        plan_mode,
+    })
+}
+
+/// Sends `command`, asserts that it asks Claude for `mode`, and lets Claude switch to it.
+fn switch(adapter: &mut ClaudeAdapter, command: Command, mode: &str) -> Vec<Event> {
+    let id = command.id.clone();
+    adapter.handle_command(command);
+    let (command_id, request) = written(adapter);
+    assert_eq!(command_id, Some(id));
+    assert_eq!(
+        request["request"],
+        json!({"subtype": "set_permission_mode", "mode": mode})
+    );
+    feed(
+        adapter,
+        &[accepted(&request, json!({"mode": mode})), status(mode)],
+    );
+    events(adapter)
+}
+
+#[test]
+fn each_access_level_is_one_of_claudes_permission_modes() {
+    let mut adapter = ready();
+    for (level, mode) in [
+        (AccessLevel::Supervised, "default"),
+        (AccessLevel::AutoAcceptEdits, "acceptEdits"),
+        (AccessLevel::Auto, "auto"),
+        (AccessLevel::FullAccess, "bypassPermissions"),
+    ] {
+        assert_eq!(
+            switch(&mut adapter, set_level(level), mode),
+            [mode_changed(Some(level), false)]
+        );
+    }
+}
+
+#[test]
+fn the_mode_is_what_claude_says_it_is() {
+    // Claude starts in another mode than it was launched with where settings turn that off.
+    let mut adapter = adapter();
+    let (_, request) = written(&mut adapter);
+    let mut response = common::initialize_response(&request["request_id"]);
+    response["response"]["response"]["current_permission_mode"] = json!("default");
+    feed(&mut adapter, &[response]);
+    assert_eq!(
+        events(&mut adapter)[1..],
+        [mode_changed(Some(AccessLevel::Supervised), false)]
+    );
+
+    // It also changes on its own, for example when the user picks that in an approval.
+    feed(&mut adapter, &[status("acceptEdits")]);
+    assert_eq!(
+        events(&mut adapter),
+        [mode_changed(Some(AccessLevel::AutoAcceptEdits), false)]
+    );
+    // Nothing is reported twice, and other statuses say nothing about the mode.
+    let requesting = json!({"type": "system", "subtype": "status", "status": "requesting"});
+    feed(&mut adapter, &[status("acceptEdits"), requesting]);
+    assert_eq!(events(&mut adapter), []);
+    feed(&mut adapter, &[status("dontAsk")]);
+    assert_eq!(events(&mut adapter), [mode_changed(None, false)]);
+}
+
+#[test]
+fn a_refused_access_level_is_reported_and_changes_nothing() {
+    let mut adapter = ready();
+    adapter.handle_command(set_level(AccessLevel::Auto));
+    let (_, request) = written(&mut adapter);
+    let error = "Cannot set permission mode to auto: auto mode disabled by settings";
+    feed(&mut adapter, &[refused(&request, error)]);
+    let text = notice(&mut adapter);
+    assert!(text.contains(error), "{text}");
+}
+
+#[test]
+fn plan_mode_keeps_the_access_level_beside_it() {
+    let mut adapter = ready();
+    assert_eq!(
+        switch(&mut adapter, set_plan(true), "plan"),
+        [mode_changed(Some(AccessLevel::FullAccess), true)]
+    );
+    assert_eq!(
+        switch(&mut adapter, set_plan(false), "bypassPermissions"),
+        [mode_changed(Some(AccessLevel::FullAccess), false)]
+    );
+}
+
+#[test]
+fn an_access_level_set_in_plan_mode_waits_until_plan_mode_ends() {
+    let mut adapter = ready();
+    switch(&mut adapter, set_plan(true), "plan");
+    // Asking Claude for it now would end plan mode.
+    adapter.handle_command(set_level(AccessLevel::Supervised));
+    assert_eq!(
+        events(&mut adapter),
+        [mode_changed(Some(AccessLevel::Supervised), true)]
+    );
+    let mut adapter = restart(&adapter);
+    assert_eq!(
+        switch(&mut adapter, set_plan(false), "default"),
+        [mode_changed(Some(AccessLevel::Supervised), false)]
+    );
+}
+
+#[test]
+fn an_access_level_set_right_after_plan_mode_does_not_end_it() {
+    let mut adapter = ready();
+    adapter.handle_command(set_level(AccessLevel::AutoAcceptEdits));
+    adapter.handle_command(set_plan(true));
+    adapter.handle_command(set_level(AccessLevel::Supervised));
+    let (requests, reported) = requested(&mut adapter);
+    let [edits, plan] = requests.as_slice() else {
+        panic!("expected two requests, got {requests:?}");
+    };
+    assert_eq!(reported, []);
+    feed(
+        &mut adapter,
+        &[
+            accepted(edits, json!({"mode": "acceptEdits"})),
+            status("acceptEdits"),
+            accepted(plan, json!({"mode": "plan"})),
+            status("plan"),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            mode_changed(Some(AccessLevel::AutoAcceptEdits), false),
+            mode_changed(Some(AccessLevel::Supervised), true),
+        ]
+    );
+}
+
+const PLAN: &str = "1. Run `touch made.txt`.\n";
+
+/// What Claude writes when it hands over its plan.
+fn plan_lines() -> [Value; 2] {
+    let input = json!({"plan": PLAN, "planFilePath": "/home/user/.claude/plans/p.md"});
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "ExitPlanMode", "input": input});
+    [
+        assistant("msg_1", "a-1", call),
+        can_use_tool(
+            "ExitPlanMode",
+            input,
+            json!({"requires_user_interaction": true}),
+        ),
+    ]
+}
+
+/// An adapter in plan mode that waits for the plan's approval, after `level` was set there.
+fn planned(level: Option<AccessLevel>) -> ClaudeAdapter {
+    let mut adapter = ready();
+    switch(&mut adapter, set_plan(true), "plan");
+    if let Some(level) = level {
+        adapter.handle_command(set_level(level));
+    }
+    feed(&mut adapter, &plan_lines());
+    adapter.drain_outputs();
+    adapter
+}
+
+/// Answers the plan's approval, and returns what goes back to Claude.
+fn answer_plan(adapter: &mut ClaudeAdapter, option: &str, message: Option<&str>) -> Value {
+    adapter.handle_command(answer_approval(option, message));
+    let (_, mut answer) = written(adapter);
+    answer["response"]["response"].take()
+}
+
+#[test]
+fn a_plan_is_reported_and_waits_for_approval() {
+    let mut adapter = ready();
+    switch(&mut adapter, set_plan(true), "plan");
+    feed(&mut adapter, &plan_lines());
+    let events = events(&mut adapter);
+    let [turn, call, plan, approval] = events.as_slice() else {
+        panic!("expected four events, got {events:?}");
+    };
+    assert_eq!(turn.kind, EventKind::TurnStarted);
+    assert!(matches!(call.kind, EventKind::ToolCallStarted { .. }));
+    assert_eq!(
+        *plan,
+        Event::new(EventKind::PlanUpdated {
+            plan: PlanContent::Markdown {
+                text: PLAN.to_owned()
+            },
+        })
+        .with_anchor(Anchor::claude_uuid("a-1"))
+    );
+    let EventKind::ApprovalRequested { title, options, .. } = &approval.kind else {
+        panic!("expected an approval request, got {approval:?}");
+    };
+    assert_eq!(title, "Approve the plan");
+    assert_eq!(
+        *options,
+        [
+            option("allow", ApprovalOptionKind::AllowOnce, "Approve the plan"),
+            option("deny", ApprovalOptionKind::DenyOnce, "Keep planning"),
+        ]
+    );
+}
+
+#[test]
+fn approving_a_plan_lets_claude_return_to_the_level_from_before() {
+    let mut adapter = planned(None);
+    assert_eq!(
+        answer_plan(&mut adapter, "allow", None),
+        json!({"behavior": "allow", "decisionClassification": "user_temporary"})
+    );
+    feed(&mut adapter, &[status("bypassPermissions")]);
+    assert_eq!(
+        events(&mut adapter),
+        [mode_changed(Some(AccessLevel::FullAccess), false)]
+    );
+}
+
+#[test]
+fn approving_a_plan_applies_the_level_set_meanwhile() {
+    let mut adapter = planned(Some(AccessLevel::Supervised));
+    let answer = answer_plan(&mut adapter, "allow", None);
+    assert_eq!(
+        answer["updatedPermissions"],
+        json!([{"type": "setMode", "mode": "default", "destination": "session"}])
+    );
+    feed(&mut adapter, &[status("default")]);
+    assert_eq!(
+        events(&mut adapter),
+        [mode_changed(Some(AccessLevel::Supervised), false)]
+    );
+}
+
+/// Claude checks whether a mode is turned off only when it is asked for, not when it comes
+/// with an approval.
+#[test]
+fn a_level_that_can_be_turned_off_is_asked_for_after_the_plan() {
+    let mut adapter = planned(Some(AccessLevel::Auto));
+    let answer = answer_plan(&mut adapter, "allow", None);
+    assert_eq!(answer["updatedPermissions"][0]["mode"], "default");
+
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &[status("default")]);
+    let (requests, reported) = requested(&mut adapter);
+    assert_eq!(
+        reported,
+        [mode_changed(Some(AccessLevel::Supervised), false)]
+    );
+    let [request] = requests.as_slice() else {
+        panic!("expected one request, got {requests:?}");
+    };
+    assert_eq!(request["request"]["mode"], "auto");
+    feed(&mut adapter, &[refused(request, "auto mode disabled")]);
+    notice(&mut adapter);
+    feed(&mut adapter, &[status("default")]);
+    assert_eq!(events(&mut adapter), []);
+}
+
+#[test]
+fn a_rejected_plan_stays_in_plan_mode() {
+    let mut adapter = planned(None);
+    let answer = answer_plan(&mut adapter, "deny", Some("Use made2.txt."));
+    assert_eq!(answer["behavior"], "deny");
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("Use made2.txt.")
+    );
+    // Still in plan mode, so a level still waits.
+    adapter.handle_command(set_level(AccessLevel::AutoAcceptEdits));
+    assert_eq!(
+        events(&mut adapter),
+        [mode_changed(Some(AccessLevel::AutoAcceptEdits), true)]
+    );
+}
+
+#[test]
+fn a_refusal_to_leave_plan_mode_keeps_it_on() {
+    let mut adapter = ready();
+    switch(&mut adapter, set_plan(true), "plan");
+    adapter.handle_command(set_level(AccessLevel::Auto));
+    adapter.handle_command(set_plan(false));
+    let (requests, _) = requested(&mut adapter);
+    feed(&mut adapter, &[refused(&requests[0], "no")]);
+    let reported = events(&mut adapter);
+    assert!(matches!(reported[0].kind, EventKind::Notice { .. }));
+    assert_eq!(
+        reported[1..],
+        [mode_changed(Some(AccessLevel::FullAccess), true)]
+    );
+    assert_eq!(
+        switch(&mut adapter, set_plan(false), "bypassPermissions"),
+        [mode_changed(Some(AccessLevel::FullAccess), false)]
+    );
+}
+
+// --- Model and effort -------------------------------------------------------------------------
+
+fn model_changed(model: &str, effort: Option<&str>) -> Event {
+    Event::new(EventKind::ModelChanged {
+        model: model.to_owned(),
+        effort: effort.map(str::to_owned),
+    })
+}
+
+/// Drains the one control request the adapter sends on its own, asserting its subtype.
+fn own_request(adapter: &mut ClaudeAdapter, subtype: &str) -> Value {
+    let (command_id, request) = written(adapter);
+    assert_eq!(command_id, None);
+    assert_eq!(request["request"], json!({"subtype": subtype}));
+    request
+}
+
+#[test]
+fn model_and_effort_go_through_the_flag_settings_and_report_what_applies() {
+    let changes = [
+        (
+            CommandBody::SetModel {
+                model: "haiku".to_owned(),
+            },
+            json!({"model": "haiku"}),
+        ),
+        (
+            CommandBody::SetEffort {
+                effort: "high".to_owned(),
+            },
+            json!({"effortLevel": "high"}),
+        ),
+    ];
+    for (body, settings) in changes {
+        let mut adapter = ready();
+        adapter.handle_command(command("cmd-1", body));
+        let (command_id, request) = written(&mut adapter);
+        assert_eq!(command_id, Some(CommandId::new("cmd-1")));
+        assert_eq!(
+            request["request"],
+            json!({"subtype": "apply_flag_settings", "settings": settings})
+        );
+
+        // Claude says only that it took the settings, and ignores an effort it doesn't know.
+        let mut applied = accepted(&request, json!(null));
+        applied["response"]
+            .as_object_mut()
+            .unwrap()
+            .remove("response");
+        feed(&mut adapter, &[applied]);
+        let mut adapter = restart(&adapter);
+        let request = own_request(&mut adapter, "get_settings");
+        let answer = json!({"effective": {"env": {"KEY": "secret"}}, "sources": [],
+            "applied": {"model": "claude-haiku-5-5", "effort": "high", "advisor": null}});
+        feed(&mut adapter, &[accepted(&request, answer)]);
+        assert_eq!(
+            events(&mut adapter),
+            [model_changed("claude-haiku-5-5", Some("high"))]
+        );
+    }
+}
+
+#[test]
+fn a_model_without_effort_levels_reports_none() {
+    let mut adapter = ready();
+    let model = "small".to_owned();
+    adapter.handle_command(command("cmd-1", CommandBody::SetModel { model }));
+    let (_, request) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&request, json!({}))]);
+    let request = own_request(&mut adapter, "get_settings");
+    let answer = json!({"applied": {"model": "small", "effort": null}});
+    feed(&mut adapter, &[accepted(&request, answer)]);
+    assert_eq!(events(&mut adapter), [model_changed("small", None)]);
+}
+
+#[test]
+fn a_refused_model_is_reported() {
+    let mut adapter = ready();
+    let model = "opus".to_owned();
+    adapter.handle_command(command("cmd-1", CommandBody::SetModel { model }));
+    let (_, request) = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[refused(&request, "Your organization blocks opus")],
+    );
+    let text = notice(&mut adapter);
+    assert!(text.contains("Your organization blocks opus"), "{text}");
+}
+
+#[test]
+fn settings_that_can_not_be_read_stay_out_of_the_log() {
+    let mut adapter = ready();
+    let model = "opus".to_owned();
+    adapter.handle_command(command("cmd-1", CommandBody::SetModel { model }));
+    let (_, request) = written(&mut adapter);
+    feed(&mut adapter, &[accepted(&request, json!({}))]);
+    let request = own_request(&mut adapter, "get_settings");
+    let answer = json!({"effective": {"env": {"KEY": "hunter2"}}});
+    feed(&mut adapter, &[accepted(&request, answer)]);
+    let text = notice(&mut adapter);
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
+#[test]
+fn a_model_or_effort_the_user_types_is_reported_too() {
+    for name in ["model", "effort"] {
+        let mut adapter = ready();
+        let typed = format!(
+            "<command-name>/{name}</command-name>\n<command-message>{name}</command-message>"
+        );
+        feed(&mut adapter, &[common::replay("u-1", json!(typed))]);
+        let (requests, echoed) = requested(&mut adapter);
+        assert!(matches!(echoed[1].kind, EventKind::UserMessage { .. }));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["request"], json!({"subtype": "get_settings"}));
+    }
+}
+
+// --- Steering, commands and attachments -------------------------------------------------------
+
+#[test]
+fn a_steer_asks_claude_to_take_the_message_at_the_next_step() {
+    let mut adapter = ready();
+    let content = vec![ContentBlock::text("Also check the docs")];
+    adapter.handle_command(command("cmd-1", CommandBody::Steer { content }));
+    let (command_id, message) = written(&mut adapter);
+    assert_eq!(command_id, Some(CommandId::new("cmd-1")));
+    assert_eq!(message["type"], "user");
+    assert_eq!(message["priority"], "next");
+    assert_eq!(
+        message["message"]["content"],
+        json!([{"type": "text", "text": "Also check the docs"}])
+    );
+
+    // Its echo names the command, as a prompt's does.
+    let uuid = message["uuid"].as_str().unwrap();
+    let content = message["message"]["content"].clone();
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &[common::replay(uuid, content)]);
+    assert!(matches!(
+        &events(&mut adapter)[1].kind,
+        EventKind::UserMessage { command_id: Some(id), .. } if id.as_str() == "cmd-1"
+    ));
+}
+
+#[test]
+fn a_slash_command_reaches_claude_as_it_was_typed() {
+    for typed in ["/compact keep the API notes", "/goal all tests pass"] {
+        let mut adapter = ready();
+        adapter.handle_command(Command::prompt_text(CommandId::new("cmd-1"), typed));
+        let (_, message) = written(&mut adapter);
+        assert_eq!(
+            message["message"]["content"],
+            json!([{"type": "text", "text": typed}])
+        );
+        assert_eq!(message.get("priority"), None);
+    }
+}
+
+#[test]
+fn what_a_slash_command_printed_is_not_a_user_message() {
+    let mut adapter = ready();
+    let mut summary = common::replay("u-1", json!("This session is being continued…"));
+    summary["isReplay"] = json!(false);
+    summary["isSynthetic"] = json!(true);
+    let mut printed = common::replay(
+        "u-2",
+        json!("<local-command-stdout>Compacted </local-command-stdout>"),
+    );
+    printed["local_command_run"] = json!({"command": "compact", "args": ""});
+    let echo = "<command-name>/compact</command-name>";
+    feed(
+        &mut adapter,
+        &[summary, printed, common::replay("u-3", json!(echo))],
+    );
+    let events = events(&mut adapter);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1].anchor, Some(Anchor::claude_uuid("u-3")));
+}
+
+fn advertised() -> Value {
+    json!([
+        {"name": "compact", "description": "Free up context",
+            "argumentHint": "<instructions>", "builtin": true},
+        {"name": "review", "description": "", "argumentHint": ""},
+    ])
+}
+
+fn harness_command(name: &str, kind: HarnessCommandKind) -> HarnessCommand {
+    HarnessCommand {
+        name: name.to_owned(),
+        kind,
+        description: None,
+        argument_hint: None,
+    }
+}
+
+fn compact_command() -> HarnessCommand {
+    HarnessCommand {
+        description: Some("Free up context".to_owned()),
+        argument_hint: Some("<instructions>".to_owned()),
+        ..harness_command("compact", HarnessCommandKind::Command)
+    }
+}
+
+fn commands_changed(commands: Vec<HarnessCommand>) -> Event {
+    Event::new(EventKind::CommandsChanged { commands })
+}
+
+#[test]
+fn advertised_commands_are_published_at_the_start_and_when_they_change() {
+    let mut adapter = adapter();
+    let (_, request) = written(&mut adapter);
+    let mut response = common::initialize_response(&request["request_id"]);
+    response["response"]["response"]["commands"] = advertised();
+    feed(&mut adapter, &[response]);
+    // Until the first Turn, Claude doesn't say which of them are skills.
+    assert_eq!(
+        events(&mut adapter)[2..],
+        [commands_changed(vec![
+            compact_command(),
+            harness_command("review", HarnessCommandKind::Command),
+        ])]
+    );
+
+    let mut adapter = restart(&adapter);
+    let mut init = init_with(&[]);
+    init["skills"] = json!(["review", "deploy"]);
+    feed(&mut adapter, &[init.clone(), init.clone()]);
+    assert_eq!(
+        events(&mut adapter),
+        [commands_changed(vec![
+            compact_command(),
+            harness_command("review", HarnessCommandKind::Skill),
+        ])]
+    );
+
+    let added = json!([{"name": "review"}, {"name": "ship"}]);
+    let changed = json!({"type": "system", "subtype": "commands_changed", "commands": added});
+    feed(&mut adapter, &[changed, init]);
+    assert_eq!(
+        events(&mut adapter),
+        [commands_changed(vec![
+            harness_command("review", HarnessCommandKind::Skill),
+            harness_command("ship", HarnessCommandKind::Command),
+        ])]
+    );
+}
+
+#[test]
+fn images_and_pdfs_become_claudes_own_content_blocks() {
+    let adapter = ready();
+    let image = adapter
+        .native_attachment("image/png", b"\x89PNG\xff")
+        .unwrap();
+    assert_eq!(
+        image,
+        Attachment::native_with_media_type(
+            "image/png",
+            json!({"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": "iVBOR/8="}})
+        )
+    );
+    let pdf = adapter
+        .native_attachment("application/pdf", b"%PDF")
+        .unwrap();
+    assert_eq!(
+        pdf,
+        Attachment::native_with_media_type(
+            "application/pdf",
+            json!({"type": "document", "source": {
+                "type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}})
+        )
+    );
+    // Claude reads anything else from its path.
+    for media_type in ["text/plain", "image/svg+xml", "application/zip"] {
+        assert_eq!(adapter.native_attachment(media_type, b"x"), None);
+    }
+}
+
+// --- What the live session supports -------------------------------------------------------------
+
+#[test]
+fn auto_mode_and_effort_are_dropped_when_no_model_has_them() {
+    let capabilities = |models: Value| {
+        let mut adapter = adapter();
+        let (_, request) = written(&mut adapter);
+        let mut response = common::initialize_response(&request["request_id"]);
+        response["response"]["response"]["models"] = models;
+        feed(&mut adapter, &[response]);
+        match events(&mut adapter).remove(0).kind {
+            EventKind::SessionStarted { capabilities, .. } => capabilities,
+            other => panic!("expected the session, got {other:?}"),
+        }
+    };
+    let all = capabilities(json!([
+        {"value": "a", "supportsEffort": true},
+        {"value": "b", "supportsAutoMode": true},
+    ]));
+    assert!(all.supports(Capability::SetEffort) && all.supports(Capability::AutoAccess));
+    let neither = capabilities(json!([{"value": "a"}]));
+    assert!(!neither.supports(Capability::SetEffort));
+    assert!(!neither.supports(Capability::AutoAccess));
+    assert!(neither.supports(Capability::SupervisedAccess));
+}
+
+// --- Every record boundary ------------------------------------------------------------------------
+
+/// One step of a session: a line from Claude or a command from Steady.
+enum Step {
+    Line(Value),
+    Command(Command),
+}
+
+/// A session that uses every control, with an approval, a question and a plan each left open
+/// over several records.
+fn controlled_session() -> Vec<Step> {
+    let request_of = |number: u32| json!({"request_id": format!("stead-{number}")});
+    let with_id = |mut line: Value, id: &str| {
+        line["request_id"] = json!(id);
+        line
+    };
+    let answer_to = |mut command: Command, id: &str| {
+        match &mut command.body {
+            CommandBody::AnswerApproval { request_id, .. }
+            | CommandBody::AnswerQuestion { request_id, .. }
+            | CommandBody::DismissQuestion { request_id } => *request_id = RequestId::new(id),
+            other => panic!("not an answer: {other:?}"),
+        }
+        command
+    };
+    let mut init = init_with(&[UNANSWERED]);
+    init["skills"] = json!(["review"]);
+    init["permissionMode"] = json!("default");
+    let echo = |id: &str| {
+        json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": id, "response": {"behavior": "allow"}}})
+    };
+    let [plan_call, plan_request] = plan_lines();
+    let mut started = common::initialize_response(&json!("stead-1"));
+    started["response"]["response"]["commands"] = advertised();
+    vec![
+        Step::Line(started),
+        Step::Command(set_level(AccessLevel::Supervised)),
+        Step::Line(accepted(&request_of(2), json!({"mode": "default"}))),
+        Step::Line(status("default")),
+        Step::Line(init),
+        Step::Line(with_id(touch_request(), "r-1")),
+        Step::Line(with_id(ask(), "r-2")),
+        Step::Line(json!({"type": "keep_alive"})),
+        Step::Command(answer_to(answer_approval("allow_always", None), "r-1")),
+        Step::Line(echo("r-1")),
+        Step::Command(answer_to(dismiss(), "r-2")),
+        Step::Line(echo("r-2")),
+        Step::Command(command(
+            "cmd-3",
+            CommandBody::SetEffort {
+                effort: "low".to_owned(),
+            },
+        )),
+        Step::Line(accepted(&request_of(3), json!({}))),
+        Step::Line(accepted(
+            &request_of(4),
+            json!({"applied": {"model": "m", "effort": "low"}}),
+        )),
+        Step::Command(set_plan(true)),
+        Step::Line(accepted(&request_of(5), json!({"mode": "plan"}))),
+        Step::Line(status("plan")),
+        Step::Command(set_level(AccessLevel::FullAccess)),
+        Step::Line(plan_call),
+        Step::Line(with_id(plan_request, "r-3")),
+        Step::Line(with_id(touch_request(), "r-4")),
+        Step::Command(answer_to(answer_approval("allow", None), "r-3")),
+        Step::Line(echo("r-3")),
+        Step::Line(status("default")),
+        Step::Line(accepted(
+            &request_of(6),
+            json!({"mode": "bypassPermissions"}),
+        )),
+        Step::Line(status("bypassPermissions")),
+        Step::Line(json!({"type": "control_cancel_request", "request_id": "r-4"})),
+        Step::Line(success()),
+    ]
+}
+
+#[test]
+fn open_requests_and_modes_resume_at_every_record_boundary() {
+    let run = |cut: Option<usize>| {
+        let mut adapter = adapter();
+        let mut outputs = adapter.drain_outputs();
+        for (number, step) in controlled_session().into_iter().enumerate() {
+            if cut == Some(number) {
+                adapter = restart(&adapter);
+            }
+            match step {
+                Step::Line(line) => feed(&mut adapter, &[line]),
+                Step::Command(command) => adapter.handle_command(command),
+            }
+            outputs.extend(adapter.drain_outputs());
+        }
+        outputs
+    };
+    let uninterrupted = run(None);
+    let stray = uninterrupted.iter().find(|output| {
+        matches!(output, AdapterOutput::Event { event } if matches!(
+            event.kind,
+            EventKind::Notice { .. } | EventKind::Unrecognized { .. }
+        ))
+    });
+    assert_eq!(stray, None);
+    for cut in 0..controlled_session().len() {
+        assert_eq!(run(Some(cut)), uninterrupted, "resuming at step {cut}");
+    }
+}
+
+/// A Claude process outlives an upgrade of Steady, so the state that the older one saved has to
+/// load. Steady would otherwise end the process.
+#[test]
+fn a_state_saved_before_these_controls_existed_still_loads() {
+    let mut adapter = ready();
+    let mut blob = adapter.save_state().unwrap();
+    let fields = blob.payload.as_object_mut().unwrap();
+    for field in [
+        "open_requests",
+        "unechoed_answers",
+        "modes",
+        "marks_unanswered",
+        "unsorted_commands",
+        "skills",
+    ] {
+        assert!(fields.remove(field).is_some(), "{field}");
+    }
+    let mut restored = ClaudeAdapter::restore_state(&blob).unwrap();
+    for adapter in [&mut adapter, &mut restored] {
+        feed(adapter, &[touch_request()]);
+        assert_eq!(events(adapter).len(), 1);
+    }
+    // It learns the mode again when the next Turn starts.
+    feed(&mut restored, &[init_with(&[])]);
+    assert_eq!(
+        events(&mut restored),
+        [mode_changed(Some(AccessLevel::FullAccess), false)]
+    );
+}

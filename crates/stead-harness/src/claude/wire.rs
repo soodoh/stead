@@ -27,13 +27,19 @@ pub(super) enum Message {
     },
     ControlRequest {
         request_id: String,
+        /// Kept raw so that one the adapter can't read is still refused.
+        #[serde(default)]
+        request: Value,
     },
-    // Known, with no M1 event. `conversation_reset` is left out on purpose: following Claude
+    /// Takes a control request back.
+    ControlCancelRequest {
+        request_id: String,
+    },
+    // Known, with no event yet. `conversation_reset` is left out on purpose: following Claude
     // to another session is M2, and until then the log has to show that it happened.
     ActiveGoal,
     AuthStatus,
     CommandLifecycle,
-    ControlCancelRequest,
     KeepAlive,
     PromptSuggestion,
     RateLimitEvent,
@@ -45,13 +51,18 @@ pub(super) enum Message {
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub(super) enum System {
     /// Starts every Turn, unlike the control protocol's `initialize`.
-    Init {
-        claude_code_version: Option<String>,
+    Init(Init),
+    CommandsChanged {
+        commands: Vec<SlashCommand>,
     },
-    // Known, with no M1 event.
+    Status {
+        /// Set when the permission mode changed.
+        #[serde(rename = "permissionMode")]
+        permission_mode: Option<String>,
+    },
+    // Known, with no event yet.
     ApiRetry,
     BackgroundTasksChanged,
-    CommandsChanged,
     CompactBoundary,
     ControlRequestProgress,
     ElicitationComplete,
@@ -70,7 +81,6 @@ pub(super) enum System {
     PluginInstall,
     SessionStateChanged,
     SessionWritesLost,
-    Status,
     TaskNotification,
     TaskProgress,
     TaskStarted,
@@ -78,6 +88,70 @@ pub(super) enum System {
     ThinkingTokens,
     UiInvalidate,
     WorkerShuttingDown,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Init {
+    pub(super) claude_code_version: Option<String>,
+    #[serde(rename = "permissionMode")]
+    pub(super) permission_mode: Option<String>,
+    /// The names of the commands that are skills.
+    pub(super) skills: Vec<String>,
+    /// The optional parts of the protocol that this Claude has.
+    pub(super) capabilities: Vec<String>,
+}
+
+/// A command or skill Claude advertises.
+#[derive(Deserialize)]
+pub(super) struct SlashCommand {
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) description: String,
+    #[serde(default, rename = "argumentHint")]
+    pub(super) argument_hint: String,
+}
+
+/// What Claude asks the adapter.
+#[derive(Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+pub(super) enum ControlRequest {
+    CanUseTool(CanUseTool),
+}
+
+/// Asks whether a tool may be used.
+#[derive(Deserialize)]
+pub(super) struct CanUseTool {
+    pub(super) tool_name: String,
+    pub(super) tool_use_id: String,
+    pub(super) input: Value,
+    pub(super) title: Option<String>,
+    pub(super) decision_reason: Option<String>,
+    /// Changes to the permissions that would make Claude stop asking.
+    #[serde(default)]
+    pub(super) permission_suggestions: Vec<Value>,
+    #[serde(default)]
+    pub(super) suppress_always_allow_rule: bool,
+    /// Whether auto mode couldn't check the call. An answer then covers this call only.
+    #[serde(default)]
+    pub(super) auto_mode_unchecked: bool,
+}
+
+/// A question in the input of Claude's ask tool.
+#[derive(Deserialize)]
+pub(super) struct Question {
+    pub(super) question: String,
+    pub(super) header: Option<String>,
+    #[serde(default)]
+    pub(super) options: Vec<QuestionOption>,
+    #[serde(default, rename = "multiSelect")]
+    pub(super) multi_select: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct QuestionOption {
+    pub(super) label: String,
+    pub(super) description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +167,8 @@ pub(super) struct User {
     is_synthetic: bool,
     /// Who wrote the message, when Claude says so.
     origin: Option<Origin>,
+    /// Set on what a slash command printed.
+    local_command_run: Option<Value>,
 }
 
 impl User {
@@ -103,7 +179,16 @@ impl User {
             .origin
             .as_ref()
             .is_none_or(|origin| origin.kind == "human");
-        self.is_replay && !self.is_synthetic && from_user
+        self.is_replay && !self.is_synthetic && from_user && self.local_command_run.is_none()
+    }
+
+    /// The slash command this is the echo of, if Claude ran it itself.
+    pub(super) fn slash_command(&self) -> Option<&str> {
+        let text = self.message.content.as_str()?;
+        let (name, _) = text
+            .strip_prefix("<command-name>/")?
+            .split_once("</command-name>")?;
+        Some(name)
     }
 }
 
@@ -237,6 +322,7 @@ pub(super) enum ControlResponse {
     },
     Error {
         request_id: String,
+        error: Option<String>,
     },
 }
 
@@ -245,6 +331,8 @@ pub(super) enum ControlResponse {
 #[serde(default)]
 pub(super) struct InitializeResponse {
     pub(super) claude_code_version: Option<String>,
+    pub(super) current_permission_mode: Option<String>,
+    pub(super) commands: Vec<SlashCommand>,
     pub(super) models: Vec<Model>,
 }
 
@@ -252,6 +340,25 @@ pub(super) struct InitializeResponse {
 pub(super) struct Model {
     #[serde(rename = "supportsAdaptiveThinking")]
     pub(super) supports_thinking: Option<bool>,
+    /// Left out when the model has no effort levels, as is the next one without auto mode.
+    #[serde(default, rename = "supportsEffort")]
+    pub(super) supports_effort: bool,
+    #[serde(default, rename = "supportsAutoMode")]
+    pub(super) supports_auto_mode: bool,
+}
+
+/// What the adapter reads from the answer to `get_settings`. The rest is the user's settings.
+#[derive(Deserialize)]
+pub(super) struct SettingsResponse {
+    pub(super) applied: AppliedSettings,
+}
+
+/// The settings in force after everything that can override them.
+#[derive(Deserialize)]
+pub(super) struct AppliedSettings {
+    pub(super) model: String,
+    /// `null` for a model without effort levels.
+    pub(super) effort: Option<String>,
 }
 
 /// Parses one line, or returns `None` if it isn't JSON.
@@ -310,11 +417,22 @@ pub(super) fn line(message: &Value) -> Vec<u8> {
     format!("{message}\n").into_bytes()
 }
 
-pub(super) fn control_request(request_id: &str, subtype: &str) -> Value {
+pub(super) fn control_request(request_id: &str, request: &Value) -> Value {
     json!({
         "type": "control_request",
         "request_id": request_id,
-        "request": {"subtype": subtype},
+        "request": request,
+    })
+}
+
+pub(super) fn control_answer(request_id: &str, answer: &Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": answer,
+        },
     })
 }
 
@@ -329,14 +447,19 @@ pub(super) fn control_refusal(request_id: &str) -> Value {
     })
 }
 
-pub(super) fn prompt(uuid: &str, content: &[ContentBlock]) -> Value {
+/// A user message. `priority` is when Claude takes it if a Turn is running.
+pub(super) fn prompt(uuid: &str, content: &[ContentBlock], priority: Option<&str>) -> Value {
     let content: Vec<Value> = content.iter().map(prompt_block).collect();
-    json!({
+    let mut message = json!({
         "type": "user",
         "uuid": uuid,
         "parent_tool_use_id": null,
         "message": {"role": "user", "content": content},
-    })
+    });
+    if let Some(priority) = priority {
+        message["priority"] = priority.into();
+    }
+    message
 }
 
 fn prompt_block(block: &ContentBlock) -> Value {

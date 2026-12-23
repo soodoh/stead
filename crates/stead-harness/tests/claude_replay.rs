@@ -18,12 +18,28 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
-use stead_harness::capabilities::VersionCheck;
+use stead_harness::capabilities::{AccessLevel, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Command, ContentBlock};
-use stead_harness::event::{Event, EventKind, NativeSessionId, ToolCallStatus, TurnOutcome};
+use stead_harness::event::{
+    Event, EventKind, NativeSessionId, PlanContent, ToolCallStatus, TurnOutcome,
+};
 
-const SCENARIOS: [&str; 5] = ["interrupt", "resume", "slash_command", "steer", "streaming"];
+const SCENARIOS: [&str; 13] = [
+    "approvals",
+    "attachments",
+    "compact",
+    "goal",
+    "interrupt",
+    "plan_mode",
+    "questions",
+    "resume",
+    "settings",
+    "slash_command",
+    "steer",
+    "steer_priority",
+    "streaming",
+];
 
 #[derive(Deserialize)]
 struct Launch {
@@ -292,6 +308,32 @@ fn outcomes(events: &[Event]) -> Vec<TurnOutcome> {
         .collect()
 }
 
+/// How many approvals and questions the user was asked, none of which Claude took back.
+fn asked(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|event| match event.kind {
+            EventKind::RequestWithdrawn { .. } => panic!("a request was withdrawn"),
+            EventKind::ApprovalRequested { .. } | EventKind::QuestionAsked { .. } => true,
+            _ => false,
+        })
+        .count()
+}
+
+/// Each access level and plan mode reported, in order.
+fn modes(events: &[Event]) -> Vec<(Option<AccessLevel>, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match event.kind {
+            EventKind::ModeChanged {
+                access_level,
+                plan_mode,
+            } => Some((access_level, plan_mode)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The commands whose echo is in each finished Turn.
 fn echoes_by_turn(events: &[Event]) -> Vec<Vec<&str>> {
     let mut turns = Vec::new();
@@ -424,7 +466,7 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     "{name}"
                 );
             }
-            "steer" => {
+            "steer" | "steer_priority" => {
                 // One Turn takes both the prompt and the message sent while it ran.
                 assert_eq!(echoes_by_turn(&events), [["cmd-1", "cmd-2"]], "{name}");
                 assert_eq!(outcomes(&events), [TurnOutcome::Completed], "{name}");
@@ -440,6 +482,118 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 // Only the second message asks for this word.
                 let reply = assistant_text(&events[steered..]).to_lowercase();
                 assert!(reply.contains("heron"), "{name}: {reply:?}");
+            }
+            "approvals" => {
+                // The user allowed the first two commands and denied the third.
+                let results: Vec<ToolCallStatus> = events
+                    .iter()
+                    .filter_map(|e| match e.kind {
+                        EventKind::ToolCallFinished { status, .. } => Some(status),
+                        _ => None,
+                    })
+                    .collect();
+                let (done, failed) = (ToolCallStatus::Completed, ToolCallStatus::Failed);
+                assert_eq!(results, [done, done, failed], "{name}");
+                assert_eq!(asked(&events), 3, "{name}");
+                assert_eq!(modes(&events), [(Some(AccessLevel::Supervised), false)]);
+            }
+            "questions" => {
+                assert_eq!(asked(&events), 2, "{name}");
+                let reply = assistant_text(&events).to_lowercase();
+                for answer in ["blue", "apple", "kumquat", "heron"] {
+                    assert!(reply.contains(answer), "{name}: no {answer} in {reply:?}");
+                }
+                // The message sent instead of the second answer is part of the same Turn.
+                assert_eq!(
+                    echoes_by_turn(&events),
+                    [vec!["cmd-1"], vec!["cmd-3", "cmd-5"]],
+                    "{name}"
+                );
+            }
+            "plan_mode" => {
+                let plans: Vec<&str> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::PlanUpdated {
+                            plan: PlanContent::Markdown { text },
+                        } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let [first, second] = plans.as_slice() else {
+                    panic!("{name}: expected two plans, got {plans:?}");
+                };
+                assert!(first.contains("hello.txt"), "{name}: {first:?}");
+                assert!(second.contains("heron.txt"), "{name}: {second:?}");
+                // It was launched accepting edits, and the level set while planning applies.
+                assert_eq!(
+                    modes(&events),
+                    [
+                        (Some(AccessLevel::AutoAcceptEdits), false),
+                        (Some(AccessLevel::Supervised), true),
+                        (Some(AccessLevel::Supervised), false),
+                    ],
+                    "{name}"
+                );
+                assert_eq!(asked(&events), 3, "{name}");
+            }
+            "settings" => {
+                let models: Vec<(&str, Option<&str>)> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ModelChanged { model, effort } => {
+                            Some((model.as_str(), effort.as_deref()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let [low, unknown, sonnet] = models.as_slice() else {
+                    panic!("{name}: expected three changes, got {models:?}");
+                };
+                assert_eq!(low.1, Some("low"), "{name}");
+                assert_eq!(
+                    unknown, low,
+                    "{name}: Claude took an effort it doesn't know"
+                );
+                assert!(low.0.contains("haiku"), "{name}: {low:?}");
+                assert!(sonnet.0.contains("sonnet"), "{name}: {sonnet:?}");
+                assert_eq!(
+                    modes(&events),
+                    [
+                        (Some(AccessLevel::FullAccess), false),
+                        (Some(AccessLevel::Supervised), false),
+                    ],
+                    "{name}"
+                );
+            }
+            "attachments" => {
+                let reply = assistant_text(&events).to_lowercase();
+                assert!(reply.contains("red"), "{name}: {reply:?}");
+                assert!(reply.contains("heron"), "{name}: {reply:?}");
+            }
+            "compact" => {
+                assert_eq!(
+                    echoes_by_turn(&events),
+                    [["cmd-1"], ["cmd-2"], ["cmd-3"]],
+                    "{name}"
+                );
+                // The summary and the command's output are no messages of the user's.
+                let messages = events
+                    .iter()
+                    .filter(|e| matches!(e.kind, EventKind::UserMessage { .. }));
+                assert_eq!(messages.count(), 3, "{name}");
+                let reply = assistant_text(&events).to_lowercase();
+                assert!(reply.contains("heron"), "{name}: {reply:?}");
+            }
+            "goal" => {
+                // Claude took the goal and worked towards it, all in one Turn.
+                assert_eq!(echoes_by_turn(&events), [["cmd-1"]], "{name}");
+                assert!(
+                    has(|k| matches!(k, EventKind::ToolCallFinished { .. })),
+                    "{name}"
+                );
+                let reply = assistant_text(&events);
+                assert!(reply.contains("49"), "{name}: {reply:?}");
             }
             other => panic!("unknown scenario {other}"),
         }
