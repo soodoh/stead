@@ -121,7 +121,7 @@
 					"type": "object"
 				},
 				{
-					"description": "The Thread's Takeover: the Harness's own TUI. A layout has at most one, and it never\nsplits.",
+					"description": "The Harness's own TUI, during a Takeover. A layout has at most one of these, and it\nnever splits.",
 					"properties": {
 						"kind": {
 							"const": "takeover",

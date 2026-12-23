@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use stead_protocol::layout::{
     LayoutOp, LayoutRefusal, LayoutViolation, MAX_SPLIT_DEPTH, MoveDirection, Reapplied,
-    SplitDirection, TabId, TabKind, TabPosition, TerminalId, ThreadLayout, Weight,
+    SplitDirection, TabId, TabKind, TabPosition, TerminalId, TerminalPlace, ThreadLayout, Weight,
 };
 
 fn trm(id: &str) -> TerminalId {
@@ -79,8 +79,8 @@ fn example() -> ThreadLayout {
 /// `op` turns the valid `before` into the valid `after`.
 #[track_caller]
 fn applies(before: &ThreadLayout, op: LayoutOp, after: ThreadLayout) {
-    assert_eq!(before.validate(|_| true), Ok(()));
-    assert_eq!(after.validate(|_| true), Ok(()));
+    assert_eq!(before.validate(|_, _| true), Ok(()));
+    assert_eq!(after.validate(|_, _| true), Ok(()));
     assert_eq!(op.apply(before), Ok(after), "{op:?}");
 }
 
@@ -92,24 +92,48 @@ fn refuses(before: &ThreadLayout, op: LayoutOp, refusal: LayoutRefusal) {
 // `validate`
 
 #[test]
-fn validate_accepts_the_example_and_asks_about_every_terminal_once() {
+fn validate_accepts_the_example_and_asks_about_every_terminal_and_where_it_is() {
     let mut asked = Vec::new();
-    let result = example().validate(|terminal| {
-        asked.push(terminal.to_string());
+    let result = example().validate(|terminal, place| {
+        asked.push((terminal.to_string(), place));
         true
     });
     assert_eq!(result, Ok(()));
-    assert_eq!(asked, ["c", "a", "b", "d", "t"]);
+    let (pane, takeover) = (TerminalPlace::Pane, TerminalPlace::TakeoverTab);
+    assert_eq!(
+        asked,
+        [
+            ("c", pane),
+            ("a", pane),
+            ("b", pane),
+            ("d", pane),
+            ("t", takeover)
+        ]
+        .map(|(id, place)| (id.to_owned(), place))
+    );
 }
 
 #[test]
 fn validate_rejects_a_terminal_that_the_caller_does_not_allow() {
     for id in ["c", "b", "t"] {
         assert_eq!(
-            example().validate(|terminal| *terminal != trm(id)),
-            Err(LayoutViolation::ForeignTerminal(trm(id)))
+            example().validate(|terminal, _| *terminal != trm(id)),
+            Err(LayoutViolation::TerminalNotAllowed(trm(id)))
         );
     }
+}
+
+#[test]
+fn validate_lets_the_caller_keep_the_takeover_terminal_in_its_own_tab() {
+    let allowed = |terminal: &TerminalId, place| {
+        (*terminal == trm("t")) == (place == TerminalPlace::TakeoverTab)
+    };
+    assert_eq!(example().validate(allowed), Ok(()));
+    let exchanged = tabs([terminal_tab("one", pane("t")), takeover_tab("two", "a")]);
+    assert_eq!(
+        exchanged.validate(allowed),
+        Err(LayoutViolation::TerminalNotAllowed(trm("t")))
+    );
 }
 
 #[test]
@@ -124,7 +148,7 @@ fn validate_rejects_a_terminal_that_appears_twice() {
         )]),
         tabs([terminal_tab("one", pane("a")), takeover_tab("two", "a")]),
     ] {
-        assert_eq!(document.validate(|_| true), twice);
+        assert_eq!(document.validate(|_, _| true), twice);
     }
 }
 
@@ -136,7 +160,7 @@ fn validate_rejects_a_split_with_fewer_than_two_children() {
         beside([(1.0, pane("a")), (1.0, below([(1.0, pane("b"))]))]),
     ] {
         assert_eq!(
-            tabs([terminal_tab("one", root)]).validate(|_| true),
+            tabs([terminal_tab("one", root)]).validate(|_, _| true),
             Err(LayoutViolation::TooFewChildren(tab("one")))
         );
     }
@@ -147,7 +171,7 @@ fn validate_rejects_a_weight_that_is_not_above_zero() {
     for weight in [0.0, -0.0, -1.0] {
         let root = beside([(1.0, pane("a")), (weight, pane("b"))]);
         assert_eq!(
-            tabs([terminal_tab("one", root)]).validate(|_| true),
+            tabs([terminal_tab("one", root)]).validate(|_, _| true),
             Err(LayoutViolation::WeightNotPositive(tab("one")))
         );
     }
@@ -158,7 +182,7 @@ fn validate_rejects_a_weight_that_is_not_above_zero() {
 #[test]
 fn validate_rejects_a_second_takeover_tab_and_a_repeated_tab_id() {
     assert_eq!(
-        tabs([takeover_tab("one", "a"), takeover_tab("two", "b")]).validate(|_| true),
+        tabs([takeover_tab("one", "a"), takeover_tab("two", "b")]).validate(|_, _| true),
         Err(LayoutViolation::SecondTakeoverTab)
     );
     assert_eq!(
@@ -166,7 +190,7 @@ fn validate_rejects_a_second_takeover_tab_and_a_repeated_tab_id() {
             terminal_tab("one", pane("a")),
             terminal_tab("one", pane("b"))
         ])
-        .validate(|_| true),
+        .validate(|_, _| true),
         Err(LayoutViolation::DuplicateTab(tab("one")))
     );
 }
@@ -186,13 +210,13 @@ fn nested(depth: usize) -> ThreadLayout {
 #[test]
 fn the_deepest_layout_still_decodes_inside_a_frame() {
     let deepest = nested(MAX_SPLIT_DEPTH);
-    assert_eq!(deepest.validate(|_| true), Ok(()));
+    assert_eq!(deepest.validate(|_, _| true), Ok(()));
     let json = serde_json::to_string(&deepest).unwrap();
     let wrapped = format!("{}{json}{}", "[".repeat(20), "]".repeat(20));
     assert!(serde_json::from_str::<Value>(&wrapped).is_ok());
 
     assert_eq!(
-        nested(MAX_SPLIT_DEPTH + 1).validate(|_| true),
+        nested(MAX_SPLIT_DEPTH + 1).validate(|_, _| true),
         Err(LayoutViolation::TooDeep(tab("one")))
     );
     for direction in [SplitDirection::Beside, SplitDirection::Below] {
@@ -200,7 +224,7 @@ fn the_deepest_layout_still_decodes_inside_a_frame() {
         // The innermost split runs `beside`, so splitting that way adds no level.
         match direction {
             SplitDirection::Beside => {
-                assert_eq!(op.apply(&deepest).unwrap().validate(|_| true), Ok(()));
+                assert_eq!(op.apply(&deepest).unwrap().validate(|_, _| true), Ok(()));
             }
             SplitDirection::Below => refuses(&deepest, op, LayoutRefusal::TooDeep(trm("p"))),
         }
@@ -607,8 +631,9 @@ fn a_tab_moves_one_place_and_stops_at_the_edges() {
 
 // Weights and names
 
-fn set_weights<const N: usize>(weights: [(&str, f64); N]) -> LayoutOp {
+fn set_weights<const N: usize>(split: SplitDirection, weights: [(&str, f64); N]) -> LayoutOp {
     LayoutOp::SetWeights {
+        split,
         weights: weights
             .into_iter()
             .map(|(pane, value)| (trm(pane), weight(value)))
@@ -632,12 +657,12 @@ fn weights_go_to_the_split_that_holds_the_panes_in_different_children() {
     // `d` stands for the child it is in, and `e` keeps its weight.
     applies(
         &before,
-        set_weights([("a", 1.25), ("d", 0.75)]),
+        set_weights(SplitDirection::Beside, [("a", 1.25), ("d", 0.75)]),
         document(1.25, 0.75, 2.0, 1.0, 1.0),
     );
     applies(
         &before,
-        set_weights([("d", 4.0), ("b", 3.0)]),
+        set_weights(SplitDirection::Below, [("d", 4.0), ("b", 3.0)]),
         document(1.0, 1.0, 3.0, 4.0, 1.0),
     );
 }
@@ -650,22 +675,42 @@ fn weights_need_panes_in_different_children_of_one_split_and_must_be_above_zero(
         .extend(tabs([terminal_tab("three", pane("e"))]).tabs);
     let not_one_split = LayoutRefusal::NotOneSplit;
     for (op, refusal) in [
-        (set_weights([]), not_one_split.clone()),
-        (set_weights([("a", 1.0)]), not_one_split.clone()),
-        (set_weights([("a", 1.0), ("a", 2.0)]), not_one_split.clone()),
-        // `b` and `d` are in the same child of the split that also holds `a`.
         (
-            set_weights([("a", 1.0), ("b", 2.0), ("d", 2.0)]),
+            set_weights(SplitDirection::Beside, []),
             not_one_split.clone(),
         ),
-        (set_weights([("a", 1.0), ("e", 2.0)]), not_one_split.clone()),
-        (set_weights([("c", 1.0), ("a", 2.0)]), not_one_split),
         (
-            set_weights([("a", 1.0), ("gone", 2.0)]),
+            set_weights(SplitDirection::Beside, [("a", 1.0)]),
+            not_one_split.clone(),
+        ),
+        (
+            set_weights(SplitDirection::Beside, [("a", 1.0), ("a", 2.0)]),
+            not_one_split.clone(),
+        ),
+        // `b` and `d` share a split, but it runs `below`.
+        (
+            set_weights(SplitDirection::Beside, [("b", 1.0), ("d", 2.0)]),
+            not_one_split.clone(),
+        ),
+        // `b` and `d` are in the same child of the split that also holds `a`.
+        (
+            set_weights(SplitDirection::Beside, [("a", 1.0), ("b", 2.0), ("d", 2.0)]),
+            not_one_split.clone(),
+        ),
+        (
+            set_weights(SplitDirection::Beside, [("a", 1.0), ("e", 2.0)]),
+            not_one_split.clone(),
+        ),
+        (
+            set_weights(SplitDirection::Beside, [("c", 1.0), ("a", 2.0)]),
+            not_one_split,
+        ),
+        (
+            set_weights(SplitDirection::Beside, [("a", 1.0), ("gone", 2.0)]),
             LayoutRefusal::UnknownTerminal(trm("gone")),
         ),
         (
-            set_weights([("a", 1.0), ("b", 0.0)]),
+            set_weights(SplitDirection::Beside, [("a", 1.0), ("b", 0.0)]),
             LayoutRefusal::WeightNotPositive,
         ),
     ] {
@@ -762,7 +807,7 @@ fn the_takeover_tab_comes_last_and_there_is_only_one() {
 
 #[test]
 fn an_operation_re_applies_on_top_of_the_edit_that_got_there_first() {
-    let op = set_weights([("a", 3.0), ("b", 1.0)]);
+    let op = set_weights(SplitDirection::Beside, [("a", 3.0), ("b", 1.0)]);
     // Meanwhile another Device split `a`, and Steady stored that as revision 13.
     let mut latest = split_pane("a", SplitDirection::Below, "new")
         .apply(&example())
@@ -794,7 +839,7 @@ fn an_operation_is_dropped_when_its_pane_or_tab_is_gone() {
         remove("b"),
         swap("a", "b"),
         to_new_tab("b", "new"),
-        set_weights([("b", 1.0), ("d", 2.0)]),
+        set_weights(SplitDirection::Below, [("b", 1.0), ("d", 2.0)]),
     ] {
         assert_eq!(op.reapply(&without_b), gone(), "{op:?}");
     }
@@ -830,6 +875,16 @@ fn an_operation_is_dropped_when_its_pane_or_tab_is_gone() {
 }
 
 #[test]
+fn weights_are_dropped_when_a_swap_leaves_the_panes_in_a_split_that_runs_the_other_way() {
+    let op = set_weights(SplitDirection::Beside, [("a", 3.0), ("b", 1.0)]);
+    let latest = swap("a", "d").apply(&example()).unwrap();
+    assert_eq!(
+        op.reapply(&latest),
+        Reapplied::Dropped(LayoutRefusal::NotOneSplit)
+    );
+}
+
+#[test]
 fn an_operation_that_is_already_in_effect_changes_nothing() {
     let hide = LayoutOp::ShowConversationPane { visible: false };
     assert_eq!(hide.reapply(&example()), Reapplied::Unchanged);
@@ -845,8 +900,11 @@ fn any_tab() -> impl Strategy<Value = TabId> {
     (0..5).prop_map(|n| tab(&format!("tab{n}")))
 }
 
+fn split_direction() -> impl Strategy<Value = SplitDirection> {
+    prop_oneof![Just(SplitDirection::Beside), Just(SplitDirection::Below)]
+}
+
 fn any_op() -> impl Strategy<Value = LayoutOp> {
-    let direction = prop_oneof![Just(SplitDirection::Beside), Just(SplitDirection::Below)];
     let position = prop_oneof![
         Just(TabPosition::AfterConversation),
         any_tab().prop_map(TabPosition::After),
@@ -856,7 +914,7 @@ fn any_op() -> impl Strategy<Value = LayoutOp> {
     prop_oneof![
         3 => (any_tab(), any_terminal(), position)
             .prop_map(|(tab, terminal, position)| LayoutOp::OpenTab { tab, terminal, position }),
-        6 => (any_terminal(), direction, any_terminal())
+        6 => (any_terminal(), split_direction(), any_terminal())
             .prop_map(|(pane, direction, terminal)| LayoutOp::SplitPane {
                 pane,
                 direction,
@@ -869,7 +927,8 @@ fn any_op() -> impl Strategy<Value = LayoutOp> {
             .prop_map(|(pane, tab)| LayoutOp::MovePaneToNewTab { pane, tab }),
         1 => (any_tab(), prop_oneof![Just(MoveDirection::Left), Just(MoveDirection::Right)])
             .prop_map(|(tab, direction)| LayoutOp::MoveTab { tab, direction }),
-        8 => weights.prop_map(|weights| LayoutOp::SetWeights {
+        8 => (split_direction(), weights).prop_map(|(split, weights)| LayoutOp::SetWeights {
+            split,
             weights: weights.into_iter().map(|(pane, value)| (pane, weight(value))).collect(),
         }),
         1 => (any_tab(), prop::option::of("[a-z]{0,3}"))
@@ -917,7 +976,7 @@ proptest! {
         current.extra.insert("later".to_owned(), json!([1, 2]));
         for op in ops {
             let Ok(next) = op.apply(&current) else { continue };
-            prop_assert_eq!(next.validate(|_| true), Ok(()), "{:?} on {:?}", op, current);
+            prop_assert_eq!(next.validate(|_, _| true), Ok(()), "{:?} on {:?}", op, current);
             let terminals: BTreeSet<_> = next.terminals().into_iter().cloned().collect();
             prop_assert_eq!(terminals, expected_terminals(&current, &op));
             prop_assert_eq!(next.revision, 7);

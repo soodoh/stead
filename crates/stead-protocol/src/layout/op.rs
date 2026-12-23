@@ -67,9 +67,13 @@ pub enum LayoutOp {
     /// Sets the weights of children of one split.
     ///
     /// Splits have no id, so each child is named by any Pane in it. The split is the one that
-    /// holds all the named Panes, each in a different child. This finds the same split again
-    /// after other edits. Children it doesn't name keep their weight.
+    /// holds all the named Panes, each in a different child. That finds the same split again
+    /// after Panes were split or removed. If a swap has brought the Panes together in a split
+    /// that runs the other way, the operation is refused. Children it doesn't name keep their
+    /// weight.
     SetWeights {
+        /// Which way the split runs.
+        split: SplitDirection,
         /// A Pane in each child to change, with that child's new weight. There are at least
         /// two.
         weights: Vec<(TerminalId, Weight)>,
@@ -155,7 +159,7 @@ pub enum LayoutRefusal {
     OnlyPane(TerminalId),
     /// The Tab is already the first or last, so it can't move that way.
     AtEdge(TabId),
-    /// The Panes aren't in different children of one split.
+    /// The Panes aren't in different children of one split that runs the given way.
     NotOneSplit,
     /// A weight isn't above zero.
     WeightNotPositive,
@@ -189,7 +193,9 @@ impl fmt::Display for LayoutRefusal {
                 write!(f, "the Pane of Terminal {terminal} already has its own Tab")
             }
             Self::AtEdge(tab) => write!(f, "Tab {tab} can't move further that way"),
-            Self::NotOneSplit => f.write_str("the Panes aren't in different parts of one split"),
+            Self::NotOneSplit => {
+                f.write_str("the Panes aren't in different parts of one split that runs that way")
+            }
             Self::WeightNotPositive => f.write_str("a weight must be above zero"),
             Self::TooDeep(terminal) => write!(
                 f,
@@ -245,7 +251,7 @@ impl LayoutOp {
                         return Err(LayoutRefusal::ConversationPaneNeverSplits);
                     }
                     Place::Takeover => return Err(LayoutRefusal::TakeoverPaneIsFixed),
-                    Place::Tab { root, .. } => split_pane(root, pane, *direction, terminal, 0)?,
+                    Place::Tab { root, .. } => root.split_pane(pane, *direction, terminal, 0)?,
                 }
             }
             Self::RemoveTerminal { terminal } => {
@@ -277,7 +283,7 @@ impl LayoutOp {
                 .ok_or_else(|| LayoutRefusal::AtEdge(tab.clone()))?;
                 next.tabs.swap(from, to);
             }
-            Self::SetWeights { weights } => next.set_weights(weights)?,
+            Self::SetWeights { split, weights } => next.set_weights(*split, weights)?,
             Self::RenameTab { tab, name: new } => {
                 let at = next.tab_index(tab)?;
                 match &mut next.tabs[at].kind {
@@ -412,10 +418,10 @@ impl ThreadLayout {
         let (first, second) = (self.tab_pane(pane)?, self.tab_pane(with)?);
         // The conversation Pane is no `PaneNode`, so with it only the Terminals change places,
         // and the fields this build doesn't know stay where they are.
-        let whole = first.is_some() && second.is_some();
+        let both_in_tabs = first.is_some() && second.is_some();
         let first = first.unwrap_or_else(|| PaneNode::new(pane));
         let second = second.unwrap_or_else(|| PaneNode::new(with));
-        let other = |held: &TerminalId| {
+        let replacement_for = |held: &TerminalId| {
             if held == pane {
                 Some(&second)
             } else if held == with {
@@ -425,7 +431,7 @@ impl ThreadLayout {
             }
         };
         if let Some(slot) = &mut self.conversation_pane
-            && let Some(other) = other(&slot.terminal)
+            && let Some(other) = replacement_for(&slot.terminal)
         {
             slot.terminal.clone_from(&other.pane);
         }
@@ -434,8 +440,8 @@ impl ThreadLayout {
                 continue;
             };
             for slot in root.panes_mut() {
-                match other(&slot.pane) {
-                    Some(other) if whole => slot.clone_from(other),
+                match replacement_for(&slot.pane) {
+                    Some(other) if both_in_tabs => slot.clone_from(other),
                     Some(other) => slot.pane.clone_from(&other.pane),
                     None => {}
                 }
@@ -453,7 +459,11 @@ impl ThreadLayout {
         }
     }
 
-    fn set_weights(&mut self, weights: &[(TerminalId, Weight)]) -> Result<(), LayoutRefusal> {
+    fn set_weights(
+        &mut self,
+        direction: SplitDirection,
+        weights: &[(TerminalId, Weight)],
+    ) -> Result<(), LayoutRefusal> {
         if weights.iter().any(|(_, weight)| !weight.is_positive()) {
             return Err(LayoutRefusal::WeightNotPositive);
         }
@@ -462,7 +472,7 @@ impl ThreadLayout {
         }
         let (first, _) = weights.first().ok_or(LayoutRefusal::NotOneSplit)?;
         match self.place(first)? {
-            Place::Tab { root, .. } => set_weights(root, weights),
+            Place::Tab { root, .. } => root.set_weights(direction, weights),
             Place::Conversation | Place::Takeover => Err(LayoutRefusal::NotOneSplit),
         }
     }
@@ -544,87 +554,90 @@ impl LayoutNode {
             }
         }
     }
-}
 
-/// Splits the Pane of `target` in `node`, which is inside `depth` splits. Does nothing when
-/// `node` doesn't hold it.
-fn split_pane(
-    node: &mut LayoutNode,
-    target: &TerminalId,
-    direction: SplitDirection,
-    terminal: &TerminalId,
-    depth: usize,
-) -> Result<(), LayoutRefusal> {
-    let split = match node {
-        LayoutNode::Pane(pane) => {
-            if pane.pane != *target {
+    /// Splits the Pane of `target`, in this node inside `depth` splits. Does nothing when the
+    /// node doesn't hold it.
+    fn split_pane(
+        &mut self,
+        target: &TerminalId,
+        direction: SplitDirection,
+        terminal: &TerminalId,
+        depth: usize,
+    ) -> Result<(), LayoutRefusal> {
+        let split = match self {
+            Self::Pane(pane) => {
+                if pane.pane != *target {
+                    return Ok(());
+                }
+                if depth == MAX_SPLIT_DEPTH {
+                    return Err(LayoutRefusal::TooDeep(target.clone()));
+                }
+                let children = vec![
+                    SplitChild::new(Weight::ONE, pane.clone()),
+                    SplitChild::new(Weight::ONE, PaneNode::new(terminal)),
+                ];
+                *self = Self::Split(SplitNode {
+                    split: direction,
+                    children,
+                    extra: Map::new(),
+                });
                 return Ok(());
             }
-            if depth == MAX_SPLIT_DEPTH {
-                return Err(LayoutRefusal::TooDeep(target.clone()));
+            Self::Split(split) => split,
+        };
+        let at = split.children.iter().position(
+            |child| matches!(&child.node, LayoutNode::Pane(pane) if pane.pane == *target),
+        );
+        if split.split == direction
+            && let Some(at) = at
+        {
+            let half = Weight(split.children[at].weight.0 / 2.0);
+            // Half of the smallest number there is rounds to zero. Such a Pane gets its own split.
+            if half.is_positive() {
+                split.children[at].weight = half;
+                let new = SplitChild::new(half, PaneNode::new(terminal));
+                split.children.insert(at + 1, new);
+                return Ok(());
             }
-            let children = vec![
-                SplitChild::new(Weight::ONE, pane.clone()),
-                SplitChild::new(Weight::ONE, PaneNode::new(terminal)),
-            ];
-            *node = LayoutNode::Split(SplitNode {
-                split: direction,
-                children,
-                extra: Map::new(),
-            });
-            return Ok(());
         }
-        LayoutNode::Split(split) => split,
-    };
-    let at = split
-        .children
-        .iter()
-        .position(|child| matches!(&child.node, LayoutNode::Pane(pane) if pane.pane == *target));
-    if split.split == direction
-        && let Some(at) = at
-    {
-        let half = Weight(split.children[at].weight.0 / 2.0);
-        // Half of the smallest number there is rounds to zero. Such a Pane gets its own split.
-        if half.is_positive() {
-            split.children[at].weight = half;
-            let new = SplitChild::new(half, PaneNode::new(terminal));
-            split.children.insert(at + 1, new);
-            return Ok(());
-        }
-    }
-    split
-        .children
-        .iter_mut()
-        .try_for_each(|child| split_pane(&mut child.node, target, direction, terminal, depth + 1))
-}
-
-/// Sets the weights in the split in `node` that holds each named Pane in a different child.
-fn set_weights(
-    node: &mut LayoutNode,
-    weights: &[(TerminalId, Weight)],
-) -> Result<(), LayoutRefusal> {
-    let LayoutNode::Split(split) = node else {
-        return Err(LayoutRefusal::NotOneSplit);
-    };
-    let children = weights
-        .iter()
-        .map(|(pane, _)| {
-            split
-                .children
-                .iter()
-                .position(|child| child.node.pane(pane).is_some())
+        split.children.iter_mut().try_for_each(|child| {
+            child
+                .node
+                .split_pane(target, direction, terminal, depth + 1)
         })
-        .collect::<Option<Vec<_>>>()
-        .ok_or(LayoutRefusal::NotOneSplit)?;
-    let distinct = children.iter().collect::<HashSet<_>>().len();
-    if distinct == 1 {
-        return set_weights(&mut split.children[children[0]].node, weights);
     }
-    if distinct < children.len() {
-        return Err(LayoutRefusal::NotOneSplit);
+
+    /// Sets the weights in the split that holds each named Pane in a different child.
+    fn set_weights(
+        &mut self,
+        direction: SplitDirection,
+        weights: &[(TerminalId, Weight)],
+    ) -> Result<(), LayoutRefusal> {
+        let Self::Split(split) = self else {
+            return Err(LayoutRefusal::NotOneSplit);
+        };
+        let children = weights
+            .iter()
+            .map(|(pane, _)| {
+                split
+                    .children
+                    .iter()
+                    .position(|child| child.node.pane(pane).is_some())
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(LayoutRefusal::NotOneSplit)?;
+        let distinct = children.iter().collect::<HashSet<_>>().len();
+        if distinct == 1 {
+            return split.children[children[0]]
+                .node
+                .set_weights(direction, weights);
+        }
+        if distinct < children.len() || split.split != direction {
+            return Err(LayoutRefusal::NotOneSplit);
+        }
+        for (child, (_, weight)) in children.into_iter().zip(weights) {
+            split.children[child].weight = *weight;
+        }
+        Ok(())
     }
-    for (child, (_, weight)) in children.into_iter().zip(weights) {
-        split.children[child].weight = *weight;
-    }
-    Ok(())
 }

@@ -4,7 +4,9 @@
 //! every transport shares one codec. A control frame is a [`ControlFrame`], which is JSON
 //! by the wire conventions:
 //!
-//! - Enums are internally tagged with a `type` field, and names are snake_case.
+//! - Enums are internally tagged with a `type` field, and names are snake_case. The
+//!   [`layout`] document has its own shape: `kind` tells its Tabs apart, and a node is told
+//!   by which fields it has.
 //! - Timestamps are [`Timestamp`]s: RFC 3339 UTC with milliseconds.
 //! - Ids are strings: a [`Ulid`] for ids Steady assigns, and a [`UuidV7`] for client
 //!   request ids. The exception is an id that only names something on one connection,

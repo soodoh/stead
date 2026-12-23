@@ -91,13 +91,13 @@ fn a_document_holds_the_conversation_pane_split_tabs_and_the_takeover_tab() {
         extra: Default::default(),
     };
     assert_eq!(golden("example"), expected);
-    assert_eq!(expected.validate(|_| true), Ok(()));
+    assert_eq!(expected.validate(|_, _| true), Ok(()));
 }
 
 #[test]
 fn a_new_layout_has_no_panes_or_tabs() {
     assert_eq!(golden("empty"), ThreadLayout::new());
-    assert_eq!(ThreadLayout::new().validate(|_| true), Ok(()));
+    assert_eq!(ThreadLayout::new().validate(|_, _| true), Ok(()));
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn unknown_fields_survive_a_round_trip_at_every_level() {
         layout.extra,
         *json!({ "preset": null }).as_object().unwrap()
     );
-    assert_eq!(layout.validate(|_| true), Ok(()));
+    assert_eq!(layout.validate(|_, _| true), Ok(()));
 }
 
 #[test]

@@ -84,21 +84,42 @@ impl ThreadLayout {
     /// Every Terminal in the layout: the conversation Pane's, then each Tab's from left to
     /// right.
     pub fn terminals(&self) -> Vec<&TerminalId> {
+        self.placed_terminals()
+            .into_iter()
+            .map(|(terminal, _)| terminal)
+            .collect()
+    }
+
+    /// [`terminals`](Self::terminals), each with where it is.
+    fn placed_terminals(&self) -> Vec<(&TerminalId, TerminalPlace)> {
         let mut terminals: Vec<_> = self
             .conversation_pane
             .iter()
-            .map(|pane| &pane.terminal)
+            .map(|pane| (&pane.terminal, TerminalPlace::Pane))
             .collect();
         for tab in &self.tabs {
             match &tab.kind {
-                TabKind::Terminal { root, .. } => {
-                    terminals.extend(root.panes().into_iter().map(|pane| &pane.pane));
+                TabKind::Terminal { root, .. } => terminals.extend(
+                    root.panes()
+                        .into_iter()
+                        .map(|pane| (&pane.pane, TerminalPlace::Pane)),
+                ),
+                TabKind::Takeover { terminal, .. } => {
+                    terminals.push((terminal, TerminalPlace::TakeoverTab));
                 }
-                TabKind::Takeover { terminal, .. } => terminals.push(terminal),
             }
         }
         terminals
     }
+}
+
+/// Where a layout shows a Terminal, for [`ThreadLayout::validate`]'s caller to check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TerminalPlace {
+    /// The conversation Pane, or a Pane of a terminal Tab.
+    Pane,
+    /// The Takeover Tab.
+    TakeoverTab,
 }
 
 impl Default for ThreadLayout {
@@ -251,8 +272,8 @@ pub enum TabKind {
         #[cfg_attr(feature = "json-schema", schemars(skip))]
         extra: Map<String, Value>,
     },
-    /// The Thread's Takeover: the Harness's own TUI. A layout has at most one, and it never
-    /// splits.
+    /// The Harness's own TUI, during a Takeover. A layout has at most one of these, and it
+    /// never splits.
     Takeover {
         /// The Terminal the TUI runs in.
         terminal: TerminalId,

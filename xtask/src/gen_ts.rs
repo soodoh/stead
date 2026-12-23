@@ -2,7 +2,7 @@
 //!
 //! `stead-protocol` owns the schema (ADR 0011, ADR 0014). With its `ts` feature, every wire
 //! type derives `ts_rs::TS` with serde compatibility, so the generated types follow the serde
-//! wire shape: internally tagged enums with a `type` field and snake_case names. The module
+//! wire shape, whose conventions `stead-protocol`'s crate docs give. The module
 //! declares [`ControlFrame`] and every type it reaches, so a new wire type is generated as
 //! soon as a control frame can carry it. It also declares [`ThreadLayout`], which no control
 //! frame carries yet. CI fails when the committed copy is stale.
