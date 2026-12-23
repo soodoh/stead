@@ -13,9 +13,6 @@ show = "left"   # not left
 [terminal] # of a newer stead
 panel = 'right'
 
-[keys]
-preset = "emacs"
-
 # Keys
 [keys.sidebar]
 'n' = 'new_thread'
@@ -27,6 +24,9 @@ output_lines = 8
 
 [harness.claude]
 icon = "C"
+
+[keys]
+preset = "emacs"
 
 [sidebar]
 hide_tagged = ["a", "b"]

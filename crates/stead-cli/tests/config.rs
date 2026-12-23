@@ -524,6 +524,126 @@ fn removing_a_setting_keeps_the_comments_above_it() {
     }
 }
 
+/// Dotted keys whose order says which comment they belong to.
+const INTERLEAVED: &str = "\
+diff.layout = 'split' # side by side
+# Usage
+usage.show = 'used'
+# White space
+diff.ignore_whitespace = true
+
+[harness]
+# icons
+claude.icon = 'C'
+pi.icon = 'P'
+# colors
+claude.color = 'red'
+pi.color = 'blue'
+
+[chips]
+files = { icon = 'F', color = 'red' }
+";
+
+#[test]
+fn an_edit_leaves_interleaved_dotted_keys_where_they_are() {
+    for (edit, before, after) in [
+        (
+            Edit::set(["usage", "show"], "left"),
+            "usage.show = 'used'\n",
+            "usage.show = \"left\"\n",
+        ),
+        (
+            Edit::set(["harness", "claude", "icon"], "c"),
+            "claude.icon = 'C'\n",
+            "claude.icon = \"c\"\n",
+        ),
+        (
+            Edit::set(["harness", "claude", "label"], "Claude"),
+            "claude.color = 'red'\n",
+            "claude.color = 'red'\nclaude.label = \"Claude\"\n",
+        ),
+        (
+            Edit::set(["harness", "agy", "icon"], "A"),
+            "pi.color = 'blue'\n",
+            "pi.color = 'blue'\n\u{0}",
+        ),
+        (
+            Edit::set(["confirm_destructive"], false),
+            "diff.ignore_whitespace = true\n",
+            "diff.ignore_whitespace = true\nconfirm_destructive = false\n",
+        ),
+        (
+            Edit::set(["chips", "plain"], true),
+            "color = 'red' }\n",
+            "color = 'red' }\nplain = true\n",
+        ),
+        (
+            Edit::set(["chips", "files", "color"], "blue"),
+            "color = 'red' }",
+            "color = \"blue\" }",
+        ),
+        (
+            Edit::remove(["chips", "files", "icon"]),
+            "{ icon = 'F', color",
+            "{ color",
+        ),
+        (
+            Edit::remove(["chips", "files", "color"]),
+            "'F', color = 'red' }",
+            "'F' }",
+        ),
+    ] {
+        assert_eq!(INTERLEAVED.matches(before).count(), 1, "{before}");
+        // A table that isn't there yet goes to the end.
+        let expected = match after.strip_suffix('\u{0}') {
+            Some(_) => format!("{INTERLEAVED}\n[harness.agy]\nicon = \"A\"\n"),
+            None => INTERLEAVED.replace(before, after),
+        };
+        assert_eq!(edited(INTERLEAVED, &[edit]), expected);
+    }
+}
+
+#[test]
+fn a_header_for_a_table_that_only_has_subtables_leaves_the_files_own_comment_on_top() {
+    let text = "# My settings.\n\n[keys.sidebar]\n'n' = 'new_thread'\n";
+    assert_eq!(
+        edited(text, &[Edit::set(["keys", "preset"], "emacs")]),
+        format!("{text}\n[keys]\npreset = \"emacs\"\n")
+    );
+}
+
+#[test]
+fn a_setting_that_was_removed_comes_back_below_its_comment() {
+    let edits = [
+        Edit::remove(["usage", "show"]),
+        Edit::set(["usage", "show"], "left"),
+    ];
+    assert_eq!(
+        edited(COMMENTED, &edits),
+        COMMENTED.replace("show = 'used'   # not left", "show = \"left\"")
+    );
+    // This comment is the next table's.
+    assert_eq!(
+        edited("[usage]\n# Diffs\n[diff]\n", &edits),
+        "[usage]\nshow = \"left\"\n# Diffs\n[diff]\n"
+    );
+}
+
+#[test]
+fn a_value_can_take_the_place_of_a_table() {
+    let show: Value = "{ show = 'left' }".parse().unwrap();
+    let edits = [
+        Edit::set(["usage"], show),
+        Edit::set(["diff", "layout"], "split"),
+    ];
+    for text in ["[usage]\nshow = 'used'\n", "usage.show = 'used'\n"] {
+        assert_eq!(
+            edited(text, &edits),
+            "usage = { show = 'left' }\n\n[diff]\nlayout = \"split\"\n"
+        );
+    }
+}
+
 #[test]
 fn an_edit_works_on_inline_and_dotted_tables() {
     assert_eq!(
@@ -544,16 +664,35 @@ fn an_edit_removes_from_an_inline_table() {
         ("usage = { show = 'used' } # here\n", "usage = { } # here\n"),
         (
             "[chips]\nfiles = {\n  # F\n  icon = 'F' # f\n}\n",
-            "[chips]\nfiles = {}\n",
+            "[chips]\nfiles = { # f\n}\n",
         ),
     ] {
         let edits = [
             Edit::remove(["usage", "show"]),
             Edit::remove(["chips", "files", "icon"]),
         ];
-        let text = edited(text, &edits);
-        assert_eq!(text.replace(['\n', ' '], ""), left.replace(['\n', ' '], ""));
+        assert_eq!(edited(text, &edits), left);
     }
+}
+
+#[test]
+fn an_edit_keeps_the_order_in_an_inline_table() {
+    let text = "harness = { pi.icon = 'P', claude.icon = 'C', pi.color = 'red', }\nchips = {}\n";
+    let edits = [
+        Edit::set(["harness", "claude", "color"], "blue"),
+        Edit::set(["harness", "agy", "icon"], "A"),
+        Edit::set(["chips", "files", "icon"], "F"),
+        Edit::remove(["harness", "pi"]),
+    ];
+    assert_eq!(
+        edited(text, &edits[..3]),
+        "harness = { pi.icon = 'P', claude.icon = 'C', claude.color = \"blue\", \
+         pi.color = 'red', agy.icon = \"A\", }\nchips = { files.icon = \"F\" }\n"
+    );
+    assert_eq!(
+        edited(text, &edits[3..]),
+        "harness = { claude.icon = 'C', }\nchips = {}\n"
+    );
 }
 
 #[test]
@@ -566,6 +705,12 @@ fn an_edit_keeps_line_endings_and_the_byte_order_mark() {
     assert_eq!(
         edited(text, &edits),
         "\u{feff}# Mine.\r\n\r\n[usage]\r\n# A\r\n\r\n[diff]\r\nlayout = \"split\"\r\n"
+    );
+    // Even where they differ.
+    let used = [Edit::set(["usage", "show"], "left")];
+    assert_eq!(
+        edited("# A\r\n# B\nusage.show = 'used'\r\n", &used),
+        "# A\r\n# B\nusage.show = \"left\"\r\n"
     );
 }
 

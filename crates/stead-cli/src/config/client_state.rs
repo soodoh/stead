@@ -33,7 +33,8 @@ pub struct ClientState {
     pub welcome_done: bool,
     /// A click on a notification whose View is still to be opened.
     pub pending_click: Option<PendingClick>,
-    /// What another version of `stead` keeps here.
+    /// The fields that only another version of `stead` knows, kept as they are. A field that this
+    /// one knows but can't read isn't among them.
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -158,7 +159,8 @@ impl ClientStateFile {
     }
 
     /// Changes what the file says now, which another `stead` may have written, and returns the
-    /// result. It writes only if `change` changed something.
+    /// result. It writes only if `change` changed something. What [`load`](Self::load) leaves out
+    /// is then gone from the file too.
     pub fn update(&self, change: impl FnOnce(&mut ClientState)) -> io::Result<ClientState> {
         let file = Exclusive::open(&self.path)?;
         let old = parse(file.read())?;
