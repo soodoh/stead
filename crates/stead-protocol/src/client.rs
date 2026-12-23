@@ -11,9 +11,10 @@
 //! It runs the client side of the [handshake](crate::handshake): it answers the server's
 //! `server_hello` with its `hello`, and the connection is open once `welcome` arrives.
 //!
-//! It tracks requests. [`request`](ClientSession::request) and
-//! [`subscribe_thread_log`](ClientSession::subscribe_thread_log) work whether or not a
-//! connection is open: what they send waits for the next one. Every request stays tracked
+//! It tracks requests. [`request`](ClientSession::request),
+//! [`subscribe_thread_log`](ClientSession::subscribe_thread_log) and
+//! [`subscribe_environment_index`](ClientSession::subscribe_environment_index) work whether or
+//! not a connection is open: what they send waits for the next one. Every request stays tracked
 //! until it is answered, so when a connection drops the session re-sends every unanswered
 //! request on the next connection, under that connection's own request ids. A mutating
 //! request keeps its `client_request_id`, so the server applies it once.
@@ -21,7 +22,8 @@
 //! It keeps each subscription's stream state. For a Thread log subscription that is the
 //! [items](crate::thread_log::Items) folded so far and the cursor committed with them: a
 //! snapshot's chunks are kept aside until its end frame, and each entry is folded in and its
-//! cursor committed together. On every new connection the session subscribes again from the
+//! cursor committed together. For an Environment index subscription it is the
+//! [records](crate::environment_index::IndexRecords), kept up to date the same way. On every new connection the session subscribes again from the
 //! last committed cursor, so the server resumes from there or sends a snapshot.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -29,12 +31,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use serde::Serialize;
 
 use crate::codec::Frame;
+use crate::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, RejectReason,
 };
 use crate::request::{Outcome, Request, RequestBody, RequestError, Response, ResponseBody};
 use crate::stream::{
-    Cursor, Stream, SubscriptionId, ThreadLogEntry, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
+    Cursor, EnvironmentIndexChange, EnvironmentIndexSnapshotChunk, EnvironmentIndexSnapshotEnd,
+    Stream, SubscriptionId, ThreadLogEntry, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
 };
 use crate::thread_log::{Entry, Item, Items, ThreadId, fold};
 use crate::{ControlFrame, Ulid, UuidV7};
@@ -162,6 +166,26 @@ pub enum ClientEvent {
         #[serde(skip)]
         entry: Box<Entry>,
     },
+    /// An Environment index subscription's records were replaced by a whole snapshot, whose
+    /// cursor is now committed.
+    EnvironmentIndexSnapshot {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The snapshot's cursor.
+        cursor: Cursor,
+        /// The snapshot's records, which the subscription now holds.
+        records: IndexRecords,
+    },
+    /// A change was applied to an Environment index subscription's records, and its cursor
+    /// committed.
+    EnvironmentIndexChange {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The change's cursor.
+        cursor: Cursor,
+        /// The change. The subscription's records may already hold later ones.
+        change: IndexChange,
+    },
 }
 
 /// Something the session's owner must do, in order.
@@ -198,15 +222,35 @@ struct TrackedRequest {
     body: RequestBody,
 }
 
-/// A Thread log subscription the app holds.
+/// A subscription the app holds.
 #[derive(Debug)]
-struct ThreadLogSubscription {
-    thread_id: ThreadId,
-    /// The cursor committed with `items`, which the subscription resumes from.
+struct Subscription {
+    /// The cursor committed with the stream's state, which the subscription resumes from.
     committed: Option<Cursor>,
-    items: Items,
-    /// The chunks of a snapshot whose end hasn't arrived yet.
-    snapshot: Option<Vec<Item>>,
+    stream: StreamState,
+}
+
+impl Subscription {
+    /// Whether the state already includes the event at `cursor`.
+    fn holds(&self, cursor: &Cursor) -> bool {
+        self.committed
+            .is_some_and(|committed| committed.epoch == cursor.epoch && committed.seq >= cursor.seq)
+    }
+}
+
+/// What a subscription holds of its stream. Each `snapshot` is the chunks of a snapshot whose
+/// end hasn't arrived yet.
+#[derive(Debug)]
+enum StreamState {
+    ThreadLog {
+        thread_id: ThreadId,
+        items: Items,
+        snapshot: Vec<Item>,
+    },
+    EnvironmentIndex {
+        records: IndexRecords,
+        snapshot: Vec<IndexRecord>,
+    },
 }
 
 /// What a request sent on the current connection was for.
@@ -225,7 +269,7 @@ pub struct ClientSession {
     outputs: VecDeque<Output>,
     next_request_id: u64,
     requests: BTreeMap<RequestId, TrackedRequest>,
-    subscriptions: BTreeMap<SubscriptionId, ThreadLogSubscription>,
+    subscriptions: BTreeMap<SubscriptionId, Subscription>,
     /// Subscription ids whose `unsubscribe` hasn't been answered, which aren't reused until
     /// it is, so a late frame for the old subscription can't land in a new one.
     closing: BTreeMap<SubscriptionId, usize>,
@@ -285,14 +329,17 @@ impl ClientSession {
             self.event(ClientEvent::Unsubscribed { subscription_id });
         }
         for subscription in self.subscriptions.values_mut() {
-            subscription.snapshot = None;
+            match &mut subscription.stream {
+                StreamState::ThreadLog { snapshot, .. } => snapshot.clear(),
+                StreamState::EnvironmentIndex { snapshot, .. } => snapshot.clear(),
+            }
         }
     }
 
     /// Handles one frame from the server.
     pub fn handle_frame(&mut self, frame: Frame) {
         let Frame::Control(frame) = frame else {
-            // No M1 stream carries binary frames.
+            // No stream carries binary frames yet.
             return;
         };
         match (self.state, frame) {
@@ -314,6 +361,15 @@ impl ClientSession {
             }
             (State::Open, ControlFrame::ThreadLogSnapshotEnd(end)) => self.handle_snapshot_end(end),
             (State::Open, ControlFrame::ThreadLogEntry(entry)) => self.handle_entry(*entry),
+            (State::Open, ControlFrame::EnvironmentIndexSnapshotChunk(chunk)) => {
+                self.handle_index_snapshot_chunk(chunk);
+            }
+            (State::Open, ControlFrame::EnvironmentIndexSnapshotEnd(end)) => {
+                self.handle_index_snapshot_end(end);
+            }
+            (State::Open, ControlFrame::EnvironmentIndexChange(change)) => {
+                self.handle_index_change(change);
+            }
             // The server is closing the connection, and the transport will drop.
             (_, ControlFrame::ProtocolError { .. }) => {}
             // Anything else breaks the protocol, or belongs to a subscription the app has
@@ -327,8 +383,8 @@ impl ClientSession {
     ///
     /// A mutating request needs a `client_request_id`, which it keeps when it is re-sent:
     /// the caller draws a fresh UUIDv7 for each request. Without one the server refuses it.
-    /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log), not
-    /// through here.
+    /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log) and
+    /// [`subscribe_environment_index`](Self::subscribe_environment_index), not through here.
     pub fn request(&mut self, body: RequestBody, client_request_id: Option<UuidV7>) -> RequestId {
         let request_id = RequestId(self.next_request_id);
         self.next_request_id += 1;
@@ -351,22 +407,27 @@ impl ClientSession {
         thread_id: ThreadId,
         cursor: Option<Cursor>,
     ) -> SubscriptionId {
-        let subscription_id = (1..)
-            .find(|id| !self.subscriptions.contains_key(id) && !self.closing.contains_key(id))
-            .expect("fewer than 2^32 subscriptions are open");
-        self.subscriptions.insert(
-            subscription_id,
-            ThreadLogSubscription {
+        self.subscribe(Subscription {
+            committed: cursor,
+            stream: StreamState::ThreadLog {
                 thread_id,
-                committed: cursor,
                 items: Items::new(),
-                snapshot: None,
+                snapshot: Vec::new(),
             },
-        );
-        if self.state == State::Open {
-            self.send_subscribe(subscription_id);
-        }
-        subscription_id
+        })
+    }
+
+    /// Subscribes to the Environment index under the lowest subscription id that is free, now
+    /// if the connection is open or else once it is. It always starts with a snapshot, so its
+    /// records are the whole index from then on.
+    pub fn subscribe_environment_index(&mut self) -> SubscriptionId {
+        self.subscribe(Subscription {
+            committed: None,
+            stream: StreamState::EnvironmentIndex {
+                records: IndexRecords::new(),
+                snapshot: Vec::new(),
+            },
+        })
     }
 
     /// Ends a subscription. The session forgets it at once and delivers nothing more for
@@ -388,7 +449,26 @@ impl ClientSession {
     /// snapshot or entry when the subscription started without one.
     pub fn thread_log(&self, subscription_id: SubscriptionId) -> Option<(Option<Cursor>, &Items)> {
         let subscription = self.subscriptions.get(&subscription_id)?;
-        Some((subscription.committed, &subscription.items))
+        match &subscription.stream {
+            StreamState::ThreadLog { items, .. } => Some((subscription.committed, items)),
+            StreamState::EnvironmentIndex { .. } => None,
+        }
+    }
+
+    /// The records an Environment index subscription holds, and the cursor committed with
+    /// them, or `None` when no such subscription is open. The cursor is `None`, and there are
+    /// no records, until the first snapshot.
+    pub fn environment_index(
+        &self,
+        subscription_id: SubscriptionId,
+    ) -> Option<(Option<Cursor>, &IndexRecords)> {
+        let subscription = self.subscriptions.get(&subscription_id)?;
+        match &subscription.stream {
+            StreamState::EnvironmentIndex { records, .. } => {
+                Some((subscription.committed, records))
+            }
+            StreamState::ThreadLog { .. } => None,
+        }
     }
 
     /// Whether the handshake has succeeded and the connection hasn't dropped since.
@@ -404,6 +484,17 @@ impl ClientSession {
     /// The next thing the owner must do, or `None` until the session is fed more input.
     pub fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
+    }
+
+    fn subscribe(&mut self, subscription: Subscription) -> SubscriptionId {
+        let subscription_id = (1..)
+            .find(|id| !self.subscriptions.contains_key(id) && !self.closing.contains_key(id))
+            .expect("fewer than 2^32 subscriptions are open");
+        self.subscriptions.insert(subscription_id, subscription);
+        if self.state == State::Open {
+            self.send_subscribe(subscription_id);
+        }
+        subscription_id
     }
 
     /// The handshake succeeded: subscriptions resume, then unanswered requests are re-sent.
@@ -470,26 +561,28 @@ impl ClientSession {
     }
 
     fn handle_snapshot_chunk(&mut self, chunk: ThreadLogSnapshotChunk) {
-        if let Some(subscription) = self.subscriptions.get_mut(&chunk.subscription_id) {
-            subscription
-                .snapshot
-                .get_or_insert_with(Vec::new)
-                .extend(chunk.items);
+        if let Some(Subscription {
+            stream: StreamState::ThreadLog { snapshot, .. },
+            ..
+        }) = self.subscriptions.get_mut(&chunk.subscription_id)
+        {
+            snapshot.extend(chunk.items);
         }
     }
 
     fn handle_snapshot_end(&mut self, end: ThreadLogSnapshotEnd) {
-        let Some(subscription) = self.subscriptions.get_mut(&end.subscription_id) else {
+        let Some(Subscription {
+            committed,
+            stream: StreamState::ThreadLog {
+                items, snapshot, ..
+            },
+        }) = self.subscriptions.get_mut(&end.subscription_id)
+        else {
             return;
         };
-        let items: Items = subscription
-            .snapshot
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        subscription.items = items.clone();
-        subscription.committed = Some(end.cursor);
+        *items = std::mem::take(snapshot).into_iter().collect();
+        *committed = Some(end.cursor);
+        let items = items.clone();
         self.event(ClientEvent::ThreadLogSnapshot {
             subscription_id: end.subscription_id,
             cursor: end.cursor,
@@ -502,12 +595,13 @@ impl ClientSession {
             return;
         };
         // An entry the subscription already holds changes nothing.
-        if subscription.committed.is_some_and(|committed| {
-            committed.epoch == entry.cursor.epoch && committed.seq >= entry.cursor.seq
-        }) {
+        if subscription.holds(&entry.cursor) {
             return;
         }
-        subscription.items = fold(std::mem::take(&mut subscription.items), &entry.entry);
+        let StreamState::ThreadLog { items, .. } = &mut subscription.stream else {
+            return;
+        };
+        *items = fold(std::mem::take(items), &entry.entry);
         subscription.committed = Some(entry.cursor);
         self.event(ClientEvent::ThreadLogEntry {
             subscription_id: entry.subscription_id,
@@ -516,14 +610,72 @@ impl ClientSession {
         });
     }
 
+    fn handle_index_snapshot_chunk(&mut self, chunk: EnvironmentIndexSnapshotChunk) {
+        if let Some(Subscription {
+            stream: StreamState::EnvironmentIndex { snapshot, .. },
+            ..
+        }) = self.subscriptions.get_mut(&chunk.subscription_id)
+        {
+            snapshot.extend(chunk.records);
+        }
+    }
+
+    fn handle_index_snapshot_end(&mut self, end: EnvironmentIndexSnapshotEnd) {
+        let Some(Subscription {
+            committed,
+            stream: StreamState::EnvironmentIndex { records, snapshot },
+        }) = self.subscriptions.get_mut(&end.subscription_id)
+        else {
+            return;
+        };
+        *records = std::mem::take(snapshot).into_iter().collect();
+        *committed = Some(end.cursor);
+        let records = records.clone();
+        self.event(ClientEvent::EnvironmentIndexSnapshot {
+            subscription_id: end.subscription_id,
+            cursor: end.cursor,
+            records,
+        });
+    }
+
+    fn handle_index_change(&mut self, change: EnvironmentIndexChange) {
+        let EnvironmentIndexChange {
+            subscription_id,
+            cursor,
+            change,
+        } = change;
+        let Some(subscription) = self.subscriptions.get_mut(&subscription_id) else {
+            return;
+        };
+        // A change the subscription already holds changes nothing.
+        if subscription.holds(&cursor) {
+            return;
+        }
+        let StreamState::EnvironmentIndex { records, .. } = &mut subscription.stream else {
+            return;
+        };
+        records.apply(change.clone());
+        subscription.committed = Some(cursor);
+        self.event(ClientEvent::EnvironmentIndexChange {
+            subscription_id,
+            cursor,
+            change,
+        });
+    }
+
     fn send_subscribe(&mut self, subscription_id: SubscriptionId) {
         let subscription = &self.subscriptions[&subscription_id];
+        let cursor = subscription.committed;
+        let stream = match &subscription.stream {
+            StreamState::ThreadLog { thread_id, .. } => Stream::ThreadLog {
+                thread_id: thread_id.clone(),
+                cursor,
+            },
+            StreamState::EnvironmentIndex { .. } => Stream::EnvironmentIndex { cursor },
+        };
         let body = RequestBody::Subscribe {
             subscription_id,
-            stream: Stream::ThreadLog {
-                thread_id: subscription.thread_id.clone(),
-                cursor: subscription.committed,
-            },
+            stream,
         };
         self.send_wire(InFlight::Subscribe(subscription_id), None, body);
     }

@@ -16,7 +16,8 @@ use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, Listener, Output, Principal, RecordedResponse, RequestHandler, ServerConfig,
+    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
+    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
     ServerSession, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::Cursor;
@@ -103,6 +104,24 @@ impl ThreadLogSource for Steady {
     }
 
     fn thread_log_snapshot(&mut self, _: &ThreadId) -> Option<ThreadLogSnapshot> {
+        None
+    }
+}
+
+impl EnvironmentIndexSource for Steady {
+    fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
+        None
+    }
+
+    fn environment_index_changes_after(
+        &mut self,
+        _: &Cursor,
+        _: usize,
+    ) -> Option<Vec<RecordedIndexChange>> {
+        None
+    }
+
+    fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot> {
         None
     }
 }

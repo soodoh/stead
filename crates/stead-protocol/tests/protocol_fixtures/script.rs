@@ -17,6 +17,10 @@
 //!     logs are never pruned). Snapshots fold every entry, as a snapshot Steady kept would. A log may
 //!     also set `snapshot_seq`: its snapshots then fold only the entries up to that seq, as
 //!     a snapshot Steady cached earlier would, rather than every entry.
+//!   - `environment_index` (by default none, so Steady refuses to stream it) is the
+//!     Environment index: its `epoch` (a ULID), and the `changes` made to it so far, which are
+//!     numbered from seq 1 and recorded at `now`. The protocol defines no record kinds, so
+//!     scripts use made-up ones that start with `test_`.
 //!   - `outcomes` (by default none) are what Steady's request handler answers the requests of
 //!     Steady core's features with, in order: each a response's `result` or `error`.
 //!   - `client` configures the client that the client run plays: the `protocol_major` it
@@ -43,6 +47,14 @@
 //! - `replace_thread_log`: Steady's storage for the log of `thread_id` is replaced, as a
 //!   database restore would, with a new `epoch` and `entries` (and no `snapshot_seq`); then
 //!   Steady tells the session the log changed.
+//! - `change_environment_index`: Steady makes `changes` to the Environment index, which take
+//!   the next seqs and are recorded at the current time, then tells the session the index
+//!   changed. With no changes, it only tells the session, as a spurious wake-up would.
+//! - `prune_environment_index`: Steady drops its record of every change before the seq
+//!   `retained_from_seq`. The index's records stay as they are.
+//! - `replace_environment_index`: Steady's storage for the index is replaced, as a database
+//!   restore would, with a new `epoch` and `changes`; then Steady tells the session the index
+//!   changed.
 //! - `client_event`: the client state `event` the client emits at this point.
 //! - `action`: the client API `action` taken at this point, tagged by its `type`:
 //!   - `drop_transport`: the transport dies, and frames still in flight are lost. The
@@ -53,6 +65,7 @@
 //!     has one.
 //!   - `subscribe`: the app subscribes to the log of `thread_id`, from `cursor` if the
 //!     action has one.
+//!   - `subscribe_environment_index`: the app subscribes to the Environment index.
 //!   - `unsubscribe`: the app ends the subscription `subscription_id`.
 //!
 //! Run against the server session, `client` frames are inputs and `server` frames and
@@ -60,8 +73,9 @@
 //! client, it is the mirror image: `server` frames and closes are inputs, `client` frames
 //! and client state events are the expected outputs, and actions drive the client API.
 //! The server run skips `client_event` steps and the actions that only drive the client;
-//! the client run skips `append` and `replace_thread_log`, which only drive Steady, and
-//! `advance_clock`, since the client's clock only paces its reconnects.
+//! the client run skips `append`, `replace_thread_log` and the three `_environment_index`
+//! steps, which only drive Steady, and `advance_clock`, since the client's clock only paces
+//! its reconnects.
 #![allow(
     dead_code,
     reason = "the server run (stead-protocol) and the client run (stead-client) each read only their side's fields"
@@ -69,6 +83,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use stead_protocol::environment_index::IndexChange;
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::Outcome;
 use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
@@ -93,6 +108,8 @@ pub struct Setup {
     pub now: Timestamp,
     #[serde(default)]
     pub thread_logs: Vec<ThreadLogSetup>,
+    #[serde(default)]
+    pub environment_index: Option<EnvironmentIndexSetup>,
     #[serde(default)]
     pub outcomes: Vec<Outcome>,
     #[serde(default)]
@@ -124,6 +141,13 @@ pub struct ThreadLogSetup {
     #[serde(default)]
     pub snapshot_seq: Option<u64>,
     pub entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentIndexSetup {
+    pub epoch: Epoch,
+    pub changes: Vec<IndexChange>,
 }
 
 fn first_seq() -> u64 {
@@ -182,6 +206,16 @@ pub enum Step {
         epoch: Epoch,
         entries: Vec<Entry>,
     },
+    ChangeEnvironmentIndex {
+        changes: Vec<IndexChange>,
+    },
+    PruneEnvironmentIndex {
+        retained_from_seq: u64,
+    },
+    ReplaceEnvironmentIndex {
+        epoch: Epoch,
+        changes: Vec<IndexChange>,
+    },
     ClientEvent {
         event: Value,
     },
@@ -208,6 +242,7 @@ pub enum Action {
         #[serde(default)]
         cursor: Option<Cursor>,
     },
+    SubscribeEnvironmentIndex,
     Unsubscribe {
         subscription_id: SubscriptionId,
     },

@@ -62,7 +62,7 @@ fn every_fixture_passes_against_the_client() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The fixtures spec #92 requires for M1 all play against the client too.
+/// The fixtures spec #92 requires all play against the client too.
 #[test]
 fn the_client_run_skips_no_required_fixture() {
     let required: &[(&str, &[&str])] = &[
@@ -86,6 +86,17 @@ fn the_client_run_skips_no_required_fixture() {
                 "older_than_retention",
                 "reconnect_mid_message",
                 "no_duplicates",
+            ],
+        ),
+        (
+            "environment_index",
+            &[
+                "snapshot_then_changes",
+                "resume_after_reconnect",
+                "retention_expiry",
+                "pruned_changes",
+                "epoch_mismatch",
+                "cursor_ahead",
             ],
         ),
     ];

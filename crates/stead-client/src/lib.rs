@@ -8,9 +8,13 @@
 //! so Steady applies it once however many times it is sent.
 //!
 //! The app talks to it through a small interface: [`Client::request`],
-//! [`Client::subscribe_thread_log`] and [`Client::unsubscribe`] go out now or on the next
-//! connection, and everything that happens comes back as [`ClientEvent`]s on
-//! [`Client::events`].
+//! [`Client::subscribe_thread_log`], [`Client::subscribe_environment_index`] and
+//! [`Client::unsubscribe`] go out now or on the next connection, and everything that happens
+//! comes back as [`ClientEvent`]s on [`Client::events`].
+//!
+//! The client keeps what each subscription has received in memory, up to date with Steady:
+//! [`Client::thread_log`] reads a Thread log's items, and [`Client::environment_index`] the
+//! Environment index's records.
 //!
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
 //! [`local_socket_path`]. [`Client::with_dialer`] takes any other transport, such as the
@@ -31,6 +35,7 @@ use std::time::{Duration, Instant};
 use stead_protocol::UuidV7;
 use stead_protocol::client::{ClientSession, Output};
 use stead_protocol::codec::{Frame, ProtocolError, length_prefixed};
+use stead_protocol::environment_index::IndexRecords;
 use stead_protocol::request::RequestBody;
 use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::thread_log::{Items, ThreadId};
@@ -226,6 +231,15 @@ impl Client {
         self.with_session(|session| session.subscribe_thread_log(thread_id, cursor))
     }
 
+    /// Subscribes to the Environment index, starting with a snapshot. The subscription
+    /// survives reconnects as a Thread log's does, and [`environment_index`] reads what it
+    /// holds.
+    ///
+    /// [`environment_index`]: Self::environment_index
+    pub fn subscribe_environment_index(&self) -> SubscriptionId {
+        self.with_session(ClientSession::subscribe_environment_index)
+    }
+
     /// Ends a subscription.
     pub fn unsubscribe(&self, subscription_id: SubscriptionId) {
         self.with_session(|session| session.unsubscribe(subscription_id));
@@ -237,6 +251,18 @@ impl Client {
         let session = lock(&self.shared.session);
         let (cursor, items) = session.thread_log(subscription_id)?;
         Some((cursor, items.clone()))
+    }
+
+    /// A copy of the records an Environment index subscription holds and the cursor committed
+    /// with them, or `None` when no such subscription is open. There are no records, and no
+    /// cursor, until the first snapshot. The records stay while the client reconnects.
+    pub fn environment_index(
+        &self,
+        subscription_id: SubscriptionId,
+    ) -> Option<(Option<Cursor>, IndexRecords)> {
+        let session = lock(&self.shared.session);
+        let (cursor, records) = session.environment_index(subscription_id)?;
+        Some((cursor, records.clone()))
     }
 
     /// The client's one stream of state events, in the order they happened.

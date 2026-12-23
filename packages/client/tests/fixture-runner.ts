@@ -45,6 +45,7 @@ export type FixtureAction =
 			client_request_id?: UuidV7;
 	  }
 	| { type: "subscribe"; thread_id: ThreadId; cursor?: Cursor }
+	| { type: "subscribe_environment_index" }
 	| { type: "unsubscribe"; subscription_id: SubscriptionId };
 
 export type FixtureStep =
@@ -58,6 +59,9 @@ export type FixtureStep =
 			epoch: string;
 			entries: unknown[];
 	  }
+	| { step: "change_environment_index"; changes: unknown[] }
+	| { step: "prune_environment_index"; retained_from_seq: number }
+	| { step: "replace_environment_index"; epoch: string; changes: unknown[] }
 	| { step: "client_event"; event: unknown }
 	| { step: "action"; action: FixtureAction };
 
@@ -72,6 +76,9 @@ const KNOWN_STEPS = new Set([
 	"server_closes",
 	"append",
 	"replace_thread_log",
+	"change_environment_index",
+	"prune_environment_index",
+	"replace_environment_index",
 	"client_event",
 	"action",
 ]);
@@ -81,6 +88,7 @@ const KNOWN_ACTIONS = new Set([
 	"advance_clock",
 	"request",
 	"subscribe",
+	"subscribe_environment_index",
 	"unsubscribe",
 ]);
 
@@ -278,6 +286,9 @@ export function playScriptAgainstClient(
 							);
 							break;
 						}
+						case "subscribe_environment_index": {
+							return `line ${line}: the client can't subscribe to the Environment index yet`;
+						}
 						case "unsubscribe": {
 							client.unsubscribe(step.action.subscription_id);
 							break;
@@ -286,7 +297,10 @@ export function playScriptAgainstClient(
 					break;
 				}
 				case "append":
-				case "replace_thread_log": {
+				case "replace_thread_log":
+				case "change_environment_index":
+				case "prune_environment_index":
+				case "replace_environment_index": {
 					// Server-side setup/mutation steps are ignored in client mode.
 					break;
 				}

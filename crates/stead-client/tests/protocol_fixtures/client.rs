@@ -106,10 +106,18 @@ pub fn run(script: &Script) -> Result<(), String> {
                 client.subscribe_thread_log(thread_id.clone(), *cursor);
             }
             Step::Action {
+                action: Action::SubscribeEnvironmentIndex,
+            } => {
+                client.subscribe_environment_index();
+            }
+            Step::Action {
                 action: Action::Unsubscribe { subscription_id },
             } => client.unsubscribe(*subscription_id),
             Step::Append { .. }
             | Step::ReplaceThreadLog { .. }
+            | Step::ChangeEnvironmentIndex { .. }
+            | Step::PruneEnvironmentIndex { .. }
+            | Step::ReplaceEnvironmentIndex { .. }
             | Step::Action {
                 action: Action::AdvanceClock { .. },
             } => {}

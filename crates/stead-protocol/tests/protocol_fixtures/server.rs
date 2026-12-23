@@ -1,19 +1,21 @@
 //! Plays a script against the server session, with in-memory storage traits and hooks.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use serde_json::Value;
 use stead_protocol::codec::Frame;
+use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::handshake::Build;
 use stead_protocol::request::{DEDUPE_WINDOW, Outcome, RequestBody, ResponseBody};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, Listener, Output, Principal, RecordedResponse, RequestHandler, ServerConfig,
+    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
+    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
     ServerSession, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
-use stead_protocol::stream::Cursor;
+use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
 use stead_protocol::{ControlFrame, Timestamp};
 
@@ -31,7 +33,54 @@ struct Storage {
     count: u64,
     dedupe: HashMap<DedupeKey, RecordedResponse>,
     thread_logs: HashMap<ThreadId, ThreadLogSetup>,
+    environment_index: Option<EnvironmentIndex>,
     outcomes: VecDeque<Outcome>,
+}
+
+struct EnvironmentIndex {
+    epoch: Epoch,
+    records: IndexRecords,
+    head: u64,
+    /// The changes not pruned yet.
+    changes: Vec<RecordedIndexChange>,
+}
+
+impl EnvironmentIndex {
+    fn new(epoch: Epoch, changes: &[IndexChange], now: Timestamp) -> Self {
+        let mut index = Self {
+            epoch,
+            records: IndexRecords::new(),
+            head: 0,
+            changes: Vec::new(),
+        };
+        index.change(changes, now);
+        index
+    }
+
+    fn change(&mut self, changes: &[IndexChange], now: Timestamp) {
+        for change in changes {
+            self.head += 1;
+            self.records.apply(change.clone());
+            self.changes.push(RecordedIndexChange {
+                seq: self.head,
+                recorded_at: now,
+                change: change.clone(),
+            });
+        }
+    }
+
+    fn cursor(&self) -> Cursor {
+        Cursor {
+            epoch: self.epoch,
+            seq: self.head,
+        }
+    }
+
+    fn retained_from_seq(&self) -> u64 {
+        self.changes
+            .first()
+            .map_or(self.head + 1, |change| change.seq)
+    }
 }
 
 impl ThreadLogSetup {
@@ -80,6 +129,39 @@ impl ThreadLogSource for InMemorySteady {
         let entries = log.entries.iter().filter(|entry| entry.seq <= cursor.seq);
         let items = entries.fold(Items::new(), fold);
         Some(ThreadLogSnapshot { cursor, items })
+    }
+}
+
+impl EnvironmentIndexSource for InMemorySteady {
+    fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
+        let storage = self.storage.borrow();
+        let index = storage.environment_index.as_ref()?;
+        Some(EnvironmentIndexHead {
+            cursor: index.cursor(),
+            retained_from_seq: index.retained_from_seq(),
+        })
+    }
+
+    fn environment_index_changes_after(
+        &mut self,
+        cursor: &Cursor,
+        limit: usize,
+    ) -> Option<Vec<RecordedIndexChange>> {
+        let storage = self.storage.borrow();
+        let index = storage.environment_index.as_ref().filter(|index| {
+            index.epoch == cursor.epoch && cursor.seq + 1 >= index.retained_from_seq()
+        })?;
+        let after = index.changes.iter().filter(|it| it.seq > cursor.seq);
+        Some(after.take(limit).cloned().collect())
+    }
+
+    fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot> {
+        let storage = self.storage.borrow();
+        let index = storage.environment_index.as_ref()?;
+        Some(EnvironmentIndexSnapshot {
+            cursor: index.cursor(),
+            records: index.records.clone(),
+        })
     }
 }
 
@@ -175,6 +257,15 @@ fn change_thread_log(
     Ok(())
 }
 
+/// The stored Environment index, for a step that changes it.
+fn stored_index(
+    storage: &RefCell<Storage>,
+    line: usize,
+) -> Result<RefMut<'_, EnvironmentIndex>, String> {
+    RefMut::filter_map(storage.borrow_mut(), |it| it.environment_index.as_mut())
+        .map_err(|_| format!("line {line}: there is no Environment index"))
+}
+
 /// Plays `script` against a fresh server session, or says where it diverged.
 pub fn run(script: &Script) -> Result<(), String> {
     let setup = &script.setup.server;
@@ -197,6 +288,11 @@ pub fn run(script: &Script) -> Result<(), String> {
             .iter()
             .map(|log| (log.thread_id.clone(), log.clone()))
             .collect(),
+        environment_index: script
+            .setup
+            .environment_index
+            .as_ref()
+            .map(|index| EnvironmentIndex::new(index.epoch, &index.changes, script.setup.now)),
         outcomes: script.setup.outcomes.iter().cloned().collect(),
         ..Storage::default()
     }));
@@ -246,6 +342,22 @@ pub fn run(script: &Script) -> Result<(), String> {
                 })?;
                 continue;
             }
+            Step::ChangeEnvironmentIndex { changes } => {
+                stored_index(&storage, line)?.change(changes, now);
+                session.environment_index_changed();
+                continue;
+            }
+            Step::PruneEnvironmentIndex { retained_from_seq } => {
+                stored_index(&storage, line)?
+                    .changes
+                    .retain(|change| change.seq >= *retained_from_seq);
+                continue;
+            }
+            Step::ReplaceEnvironmentIndex { epoch, changes } => {
+                *stored_index(&storage, line)? = EnvironmentIndex::new(*epoch, changes, now);
+                session.environment_index_changed();
+                continue;
+            }
             Step::Action {
                 action: Action::DropTransport,
             } => {
@@ -263,7 +375,10 @@ pub fn run(script: &Script) -> Result<(), String> {
             Step::ClientEvent { .. }
             | Step::Action {
                 action:
-                    Action::Request { .. } | Action::Subscribe { .. } | Action::Unsubscribe { .. },
+                    Action::Request { .. }
+                    | Action::Subscribe { .. }
+                    | Action::SubscribeEnvironmentIndex
+                    | Action::Unsubscribe { .. },
             } => continue,
         };
         match session.poll_output().map(observe) {

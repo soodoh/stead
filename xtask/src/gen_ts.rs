@@ -172,7 +172,7 @@ mod tests {
     fn fields_the_wire_omits_when_empty_are_optional() {
         assert_eq!(
             declaration("Stream"),
-            r#"export type Stream = { "type": "thread_log", thread_id: ThreadId, cursor?: Cursor | null, } | { "type": "unsupported" };"#
+            r#"export type Stream = { "type": "thread_log", thread_id: ThreadId, cursor?: Cursor | null, } | { "type": "environment_index", cursor?: Cursor | null, } | { "type": "unsupported" };"#
         );
     }
 

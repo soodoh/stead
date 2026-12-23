@@ -28,10 +28,27 @@
 //! [folds](crate::thread_log::fold) each entry into its items and commits the entry's
 //! cursor with them. A snapshot can arrive at any point, not only first, for example when
 //! Steady's database is restored and the epoch changes.
+//!
+//! # The Environment index stream
+//!
+//! A [`Stream::EnvironmentIndex`] subscription delivers the
+//! [Environment index](crate::environment_index) the same way:
+//!
+//! - when it resumes, an [`EnvironmentIndexChange`] for each change after the cursor, up to
+//!   the head;
+//! - when it can't, a snapshot: zero or more [`EnvironmentIndexSnapshotChunk`]s, whose
+//!   records together are the whole index at the snapshot's cursor, then one
+//!   [`EnvironmentIndexSnapshotEnd`] carrying that cursor;
+//! - then an [`EnvironmentIndexChange`] for each live change.
+//!
+//! One seq covers every record, whatever its kind. Unlike a Thread log, the index doesn't
+//! keep its changes for good: a client that missed one at least
+//! [`INDEX_RETENTION`](crate::environment_index::INDEX_RETENTION) old gets a snapshot.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Ulid;
+use crate::environment_index::{IndexChange, IndexRecord};
 use crate::thread_log::{Entry, Item, ThreadId};
 
 /// The id the client picks for a subscription, unique among its subscriptions on this
@@ -60,8 +77,7 @@ pub struct Cursor {
 
 /// What a client subscribes to.
 ///
-/// Later work adds the Environment index and Terminals, so matches outside this crate need
-/// a wildcard arm.
+/// Later work adds Terminals, so matches outside this crate need a wildcard arm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -71,6 +87,12 @@ pub enum Stream {
     ThreadLog {
         /// The Thread.
         thread_id: ThreadId,
+        /// Where the client stopped, or `None` for a snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<Cursor>,
+    },
+    /// The Environment index.
+    EnvironmentIndex {
         /// Where the client stopped, or `None` for a snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<Cursor>,
@@ -112,4 +134,37 @@ pub struct ThreadLogEntry {
     pub cursor: Cursor,
     /// The entry.
     pub entry: Entry,
+}
+
+/// One chunk of an Environment index snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnvironmentIndexSnapshotChunk {
+    /// The subscription it belongs to.
+    pub subscription_id: SubscriptionId,
+    /// The next records.
+    pub records: Vec<IndexRecord>,
+}
+
+/// The end of an Environment index snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnvironmentIndexSnapshotEnd {
+    /// The subscription it belongs to.
+    pub subscription_id: SubscriptionId,
+    /// The cursor of the last change the snapshot's records include.
+    pub cursor: Cursor,
+}
+
+/// One change to the Environment index, delivered when a subscription resumes or as it
+/// happens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnvironmentIndexChange {
+    /// The subscription it belongs to.
+    pub subscription_id: SubscriptionId,
+    /// The change's cursor: the index's epoch and the change's seq.
+    pub cursor: Cursor,
+    /// The change.
+    pub change: IndexChange,
 }

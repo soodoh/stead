@@ -145,6 +145,43 @@ fn a_response_can_be_made_from_the_seeded_index_records() {
 }
 
 #[test]
+fn seeded_index_records_arrive_as_a_snapshot_then_live_changes() {
+    let steady = FakeSteady::new();
+    steady.seed_index_record("thread", "t1", json!({ "title": "First" }));
+    let client = steady.client();
+    assert_eq!(next_event(&client), connected());
+    let subscription_id = client.subscribe_environment_index();
+    assert_eq!(
+        next_event(&client),
+        ClientEvent::Subscribed { subscription_id }
+    );
+    let ClientEvent::EnvironmentIndexSnapshot { records, .. } = next_event(&client) else {
+        panic!("the subscription starts with a snapshot");
+    };
+    assert_eq!(
+        records.get("thread", "t1"),
+        Some(&json!({ "title": "First" }))
+    );
+
+    steady.seed_index_record("thread", "t2", json!({ "title": "Second" }));
+    assert!(matches!(
+        next_event(&client),
+        ClientEvent::EnvironmentIndexChange { .. }
+    ));
+    steady.disconnect_clients();
+    steady.delete_index_record("thread", "t1");
+    while !matches!(
+        next_event(&client),
+        ClientEvent::EnvironmentIndexChange { .. }
+    ) {}
+
+    let (cursor, records) = client.environment_index(subscription_id).unwrap();
+    assert_eq!(cursor.unwrap().seq, 3);
+    let threads: Vec<_> = records.of_kind("thread").collect();
+    assert_eq!(threads, [("t2", &json!({ "title": "Second" }))]);
+}
+
+#[test]
 fn a_repeated_mutating_request_gets_its_first_response_again() {
     let steady = FakeSteady::new();
     let first = Outcome::Result(ResponseBody::TestIncremented { count: 1 });
