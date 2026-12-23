@@ -10,3 +10,10 @@ rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/soodoh/stead"
 
+# Full debug info for every dependency makes each worktree's `target/` large enough to fill the
+# disk. Line tables keep file and line numbers in backtraces, but a debugger shows no local
+# variables: set CARGO_PROFILE_DEV_DEBUG=full for a build that needs them. The test profile
+# inherits this.
+[profile.dev]
+debug = "line-tables-only"
+

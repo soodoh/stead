@@ -7,7 +7,8 @@
 //!   holder over its socket, and their framing. It is versioned apart from the spool.
 //! - [`pipe`] runs the detached pipe holder process that owns a headless child's stdio pipes.
 //! - [`client`] is the public holder client for spawning, reconnecting to, reading from,
-//!   acknowledging, writing input to, and signaling a pipe holder.
+//!   acknowledging, writing input to, and signaling a pipe holder, and the link shims'
+//!   client, whose frames the holder relays to Steady.
 //!
 //! This crate depends on no other workspace crate, and in particular not on `stead-harness`:
 //! the holder client takes its own spawn spec (spec #95). `cargo xtask check-deps` enforces
