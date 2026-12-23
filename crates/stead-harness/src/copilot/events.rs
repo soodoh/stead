@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::history::Record;
-use super::{timestamp, tools};
+use super::tools;
 use crate::command::{Attachment, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
     ToolCallStatus, ToolKind, TurnOutcome,
 };
 use crate::reader::SessionEvent;
+use crate::time::Timestamp;
 
 /// The events of the records, each with the index of the record it came from.
 ///
@@ -37,8 +38,8 @@ struct Mapper {
     /// Whether the current call of the model is the Turn's last: it asked for no tool, or
     /// completed the task.
     answered: bool,
-    /// The message that started the run of the agent's last reply.
-    run: Option<String>,
+    /// The id of the message that the agent's last reply answers.
+    originating_message: Option<String>,
     /// What stop hooks told the agent to go on with, until Copilot passes it on.
     stop_reasons: Vec<String>,
     /// The scope each tool call was made in.
@@ -60,8 +61,13 @@ impl Mapper {
             "user.message" => self.user_message(record, scope),
             "assistant.message" => self.assistant_message(record, scope),
             "assistant.turn_end" => {
-                if scope.is_none() && self.answered && !self.is_sent_back(later) {
-                    self.finish_turn(record, TurnOutcome::Completed);
+                if scope.is_none() && self.answered {
+                    if self.is_sent_back(later) {
+                        // The next call of the model may fail before it says anything.
+                        self.answered = false;
+                    } else {
+                        self.finish_turn(record, TurnOutcome::Completed);
+                    }
                 }
             }
             // The hook of a stop that ended the Turn blocked it in vain.
@@ -136,7 +142,10 @@ impl Mapper {
     fn emit(&mut self, record: &Record, scope: Option<SubagentScope>, kind: EventKind) {
         let mut event = Event::new(kind).with_anchor(Anchor::copilot_event_id(record.id.clone()));
         event.scope = scope;
-        let timestamp = record.timestamp.as_deref().and_then(timestamp);
+        let timestamp = record
+            .timestamp
+            .as_deref()
+            .and_then(Timestamp::from_rfc3339);
         self.events
             .push((self.index, SessionEvent { timestamp, event }));
     }
@@ -195,7 +204,7 @@ impl Mapper {
             self.answered = record.data["toolRequests"]
                 .as_array()
                 .is_none_or(Vec::is_empty);
-            self.run = record.text("originatingMessageId").map(str::to_owned);
+            self.originating_message = record.text("originatingMessageId").map(str::to_owned);
         }
         if let Some(delta) = record.text("reasoningText") {
             let reasoning_id = ReasoningId::new(id);
@@ -259,8 +268,10 @@ impl Mapper {
                     return false;
                 }
                 "assistant.message" => {
-                    let run = record.text("originatingMessageId");
-                    return !reasons.is_empty() && run.is_some() && run == self.run.as_deref();
+                    let originating_message = record.text("originatingMessageId");
+                    return !reasons.is_empty()
+                        && originating_message.is_some()
+                        && originating_message == self.originating_message.as_deref();
                 }
                 "tool.execution_start"
                 | "tool.user_requested"

@@ -508,15 +508,17 @@ fn queued(number: u32, text: &str) -> String {
     )
 }
 
-/// One call of the model, which answers in the run that the message `run` started, and the
-/// `agentStop` hook that ran as it stopped.
-fn stop(first: u32, text: &str, run: &str, hook_output: &str) -> String {
+/// One call of the model, which answers the message `originating_message`, and the `agentStop`
+/// hook that ran as it stopped.
+fn stop(first: u32, text: &str, originating_message: &str, hook_output: &str) -> String {
     [
         line(
             first,
             "assistant.message",
             "",
-            &format!(r#"{{"content":"{text}","toolRequests":[],"originatingMessageId":"{run}"}}"#),
+            &format!(
+                r#"{{"content":"{text}","toolRequests":[],"originatingMessageId":"{originating_message}"}}"#
+            ),
         ),
         turn_end(first + 1),
         line(first + 2, "hook.start", "", r#"{"hookType":"agentStop"}"#),
@@ -564,6 +566,37 @@ fn a_stop_hook_that_sends_the_agent_back_keeps_the_turn_open() {
             "turn_finished Interrupted",
         ]
     );
+}
+
+#[test]
+fn an_agent_sent_back_to_work_whose_next_model_call_fails_failed_the_turn() {
+    let sent_back = [
+        [stop(10, "one", "u1", BLOCKED), queued(20, "keep going")].concat(),
+        [reply(10, "one"), turn_end(11), nudge(20)].concat(),
+    ];
+    for sent_back in sent_back {
+        let home = TempHome::new();
+        let log = [
+            prompt(1, "a"),
+            sent_back.clone(),
+            // A call that fails ends without a message, before the error.
+            line(30, "assistant.turn_start", "", "{}"),
+            turn_end(31),
+            line(32, "session.error", "", r#"{"message":"400 mock failure"}"#),
+            line(33, "session.shutdown", "", "{}"),
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        assert_eq!(
+            sketch_of(&home),
+            [
+                "turn_started",
+                "user \"a\"",
+                "assistant \"one\"",
+                "turn_finished Failed { error: \"400 mock failure\" }",
+            ],
+            "{sent_back}"
+        );
+    }
 }
 
 #[test]

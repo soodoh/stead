@@ -15,8 +15,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -144,7 +142,7 @@ fn describe(session_id: NativeSessionId, dir: &Path) -> DiscoveredSession {
     if let Some(start) = start {
         session.created_at = session
             .created_at
-            .or_else(|| start.text("startTime").and_then(timestamp));
+            .or_else(|| start.text("startTime").and_then(Timestamp::from_rfc3339));
         // A helper a session starts to carry on after it, such as `rem-agent`, names it.
         session.parent = start
             .text("detachedFromSpawningParentSessionId")
@@ -159,7 +157,12 @@ fn describe(session_id: NativeSessionId, dir: &Path) -> DiscoveredSession {
     // Copilot doesn't keep `updated_at` up to date.
     let last = records
         .iter()
-        .filter_map(|record| record.timestamp.as_deref().and_then(timestamp))
+        .filter_map(|record| {
+            record
+                .timestamp
+                .as_deref()
+                .and_then(Timestamp::from_rfc3339)
+        })
         .max();
     session.updated_at = session.updated_at.max(last);
     session.fork = fork_origin(&records);
@@ -244,20 +247,10 @@ impl Workspace {
             // Older versions wrote the title as `summary`.
             title: text("name").or_else(|| text("summary")).map(str::to_owned),
             cwd: text("cwd").map(PathBuf::from),
-            created_at: text("created_at").and_then(timestamp),
-            updated_at: text("updated_at").and_then(timestamp),
+            created_at: text("created_at").and_then(Timestamp::from_rfc3339),
+            updated_at: text("updated_at").and_then(Timestamp::from_rfc3339),
         }
     }
-}
-
-/// The time Copilot wrote, such as `2026-12-23T07:43:33.302Z`.
-fn timestamp(text: &str) -> Option<Timestamp> {
-    let nanos = OffsetDateTime::parse(text, &Rfc3339)
-        .ok()?
-        .unix_timestamp_nanos();
-    i64::try_from(nanos / 1_000_000)
-        .ok()
-        .map(Timestamp::from_unix_millis)
 }
 
 /// Whether a running Copilot holds the session, which it says with `inuse.<pid>.lock`. One
