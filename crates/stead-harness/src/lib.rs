@@ -17,11 +17,13 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol, and the [`ClaudeReader`] of its Harness sessions.
+//! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
 
 pub mod adapter;
+pub mod agy;
 pub mod capabilities;
 pub mod claude;
 pub mod command;
@@ -31,6 +33,7 @@ mod id;
 pub mod launch;
 pub mod reader;
 pub mod request;
+mod sqlite;
 pub mod time;
 pub mod version_notice;
 
@@ -38,6 +41,7 @@ pub use adapter::{
     Adapter, AdapterOutput, ClockTick, ExitRequest, OutputStream, STATE_BLOB_ENVELOPE_VERSION,
     StateBlob, StateError, WriteBytes,
 };
+pub use agy::AgyReader;
 pub use capabilities::{
     AccessLevel, Capabilities, Capability, HarnessVersion, InvalidVersionRangeError,
     NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
