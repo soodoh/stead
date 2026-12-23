@@ -161,7 +161,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "item_too_large" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
 
 /**
  * Why a Handoff was needed.
@@ -450,7 +450,8 @@ text: string, } | { "type": "unknown",
 name: string, 
 /**
  * The JSON this build couldn't decode: the item's `type` field and kind-specific
- * fields, or the whole patch. The item's common fields stay on the [`Item`].
+ * fields, or the whole patch. The item's common fields stay on the [`Item`]. When it
+ * was too large to send, a text that says so.
  */
 raw: JsonValue, });
 
@@ -561,7 +562,7 @@ rewind_id: RewindId, } | { "type": "unknown",
  */
 name: string, 
 /**
- * The patch's JSON as received.
+ * The patch's JSON as received. When it was too large to send, a text that says so.
  */
 raw: JsonValue, };
 
@@ -918,7 +919,7 @@ name: string | null,
 /**
  * Its Pane, or the split that holds its Panes.
  */
-root: LayoutNode, });
+root: LayoutNode, } | { kind: string, [key: string]: JsonValue, });
 
 /**
  * A Tab's id, unique within its Thread's layout. Whoever adds the Tab picks it.

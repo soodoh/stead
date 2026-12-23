@@ -113,8 +113,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Biome, docs, changesets, cargo fmt and clippy, xtask check-deps and
-      # gen-ts --check, and the TypeScript typecheck. See mise.toml.
+      # Biome, docs, changesets, cargo fmt, clippy and doc (rustdoc warnings denied), xtask
+      # check-deps and gen-ts --check, and the TypeScript typecheck. See mise.toml.
       - name: Run lint checks
         run: mise run check:lint
 
