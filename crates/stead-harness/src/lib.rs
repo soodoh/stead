@@ -17,6 +17,7 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
+//! - [`codex`]: The [`CodexReader`] of Codex's rollout files, for Migration.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -24,6 +25,7 @@
 pub mod adapter;
 pub mod capabilities;
 pub mod claude;
+pub mod codex;
 pub mod command;
 pub mod driver;
 pub mod event;
@@ -43,6 +45,7 @@ pub use capabilities::{
     NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
 };
 pub use claude::ClaudeAdapter;
+pub use codex::CodexReader;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{

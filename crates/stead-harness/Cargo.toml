@@ -8,11 +8,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Codex compresses the session files it hasn't touched for a while.
+ruzstd = "0.9.1"
 serde = { version = "1.0.230", features = ["derive"] }
 # Saved adapter state has to read back exactly, floats included.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+# The times Harnesses write in their session files.
+time = { version = "0.3.55", default-features = false, features = ["parsing", "std"] }
 tokio = { version = "1.55.0", default-features = false, features = ["io-util"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v5"] }
 
 [dev-dependencies]
+tempfile = "3.27.0"
 tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "rt"] }

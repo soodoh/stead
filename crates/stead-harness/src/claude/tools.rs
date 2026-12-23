@@ -45,8 +45,9 @@ pub(super) fn title(name: &str, input: &Value) -> String {
         .to_owned()
 }
 
-/// The text of a `tool_result`'s content, which is a string or an array of blocks.
-pub(super) fn output_text(content: &Value) -> String {
+/// The text of a `tool_result`'s content, which is a string or an array of blocks. Codex's
+/// tool outputs have the same shape.
+pub(crate) fn output_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => {

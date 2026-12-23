@@ -13,7 +13,7 @@
 
 mod launch;
 mod lines;
-mod tools;
+pub(crate) mod tools;
 mod wire;
 
 use std::collections::{BTreeMap, VecDeque};

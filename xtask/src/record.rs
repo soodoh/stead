@@ -1,6 +1,7 @@
-//! `cargo xtask record-harness <harness> <scenario>`: drives a real Harness through its
-//! adapter and commits the scrubbed transcript under
-//! `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! `cargo xtask record-harness <harness> <scenario>`: drives a real Harness and commits what
+//! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! `record_codex` covers Codex, whose session files are recorded. The rest of this module
+//! drives Claude through its adapter.
 //!
 //! The adapter writes everything that goes to the Harness, so a replay of the transcript must
 //! write the same bytes. The format is described in
@@ -22,6 +23,7 @@ use stead_harness::event::{EventKind, NativeSessionId, TurnOutcome};
 use stead_harness::launch::HeadlessLaunchRequest;
 use uuid::Uuid;
 
+use crate::record_codex;
 use crate::scrub::{self, Literal};
 
 struct Scenario {
@@ -123,11 +125,15 @@ const CLAUDE_ARGS: &[&str] = &[
 ];
 
 /// How long Claude may stay silent before the recording is abandoned.
-const SILENCE_LIMIT: Duration = Duration::from_secs(180);
+pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
-    if harness != "claude" {
-        return Err(format!("unknown harness {harness:?}; known: claude"));
+    match harness {
+        "claude" => {}
+        "codex" => return record_codex::run(root, scenario),
+        _ => {
+            return Err(format!("unknown harness {harness:?}; known: claude, codex"));
+        }
     }
     let known = || SCENARIOS.iter().map(|known| known.name);
     let scenario = SCENARIOS
@@ -154,14 +160,11 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&scratch);
     // The default one is under the home directory, which is replaced anyway.
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-    // A variable that isn't UTF-8 can't appear on the wire, which is JSON.
-    let environment = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
     let literals = literals(
         &work,
         std::env::home_dir().as_deref(),
         config.as_deref(),
-        environment,
+        environment(),
     );
     let transcript = scrub::transcript(&recorded?, &literals)?;
 
@@ -173,7 +176,18 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(&path, transcript).map_err(io)?;
     println!("Wrote {}", path.display());
-    pin_events(root, &format!("{version}/{}", scenario.name))
+    pin_events(
+        root,
+        "claude_replay",
+        "recorded_events_and_wire_bytes_match",
+        &format!("{version}/{}", scenario.name),
+    )
+}
+
+/// The environment variables that could appear on the wire, which is JSON: the UTF-8 ones.
+pub(crate) fn environment() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 }
 
 /// The version `claude --version` reports, such as `2.1.348`.
@@ -426,7 +440,7 @@ fn forget_sessions(work: &Path) {
 
 /// What this machine would put on the wire: the working directory, the user's home and
 /// configuration directories, and the secrets in `environment`.
-fn literals(
+pub(crate) fn literals(
     work: &Path,
     home: Option<&Path>,
     config: Option<&Path>,
@@ -469,19 +483,18 @@ fn literals(
     literals
 }
 
-/// Writes the Harness events of the new transcript beside it, through the replay test.
-fn pin_events(root: &Path, transcript: &str) -> Result<(), String> {
+/// Writes the Harness events of the new recording beside it, through `name`, the test in
+/// `tests/<test>.rs` that pins them.
+pub(crate) fn pin_events(
+    root: &Path,
+    test: &str,
+    name: &str,
+    transcript: &str,
+) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
-        .args([
-            "test",
-            "--locked",
-            "-p",
-            "stead-harness",
-            "--test",
-            "claude_replay",
-        ])
-        .args(["--", "--exact", "recorded_events_and_wire_bytes_match"])
+        .args(["test", "--locked", "-p", "stead-harness", "--test", test])
+        .args(["--", "--exact", name])
         .env("UPDATE_HARNESS_EVENTS", transcript)
         .current_dir(root)
         .status()

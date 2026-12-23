@@ -157,12 +157,13 @@ fn native_session_synthesis_defaults_to_unsupported_and_roundtrips() {
 }
 
 #[test]
-fn all_four_anchor_kinds_serialize_as_kind_and_value() {
+fn all_anchor_kinds_serialize_as_kind_and_value() {
     let cases = [
         (Anchor::claude_uuid("u-1"), "claude_uuid", "u-1"),
         (Anchor::pi_entry_id("e-2"), "pi_entry_id", "e-2"),
         (Anchor::agy_step_index("42"), "agy_step_index", "42"),
         (Anchor::acp_message_id("m-9"), "acp_message_id", "m-9"),
+        (Anchor::codex_ordinal("7"), "codex_ordinal", "7"),
     ];
     for (anchor, kind, value) in cases {
         assert_json_roundtrip(&anchor, json!({ "kind": kind, "value": value }));
