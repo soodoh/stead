@@ -180,6 +180,13 @@ impl ThreadLogSource for Core {
             items: entries.iter().fold(Items::new(), fold),
         })
     }
+
+    fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items> {
+        let storage = self.lock();
+        let entries = storage.thread_logs.get(thread_id)?;
+        let sent = entries.iter().filter(|entry| entry.seq <= cursor.seq);
+        (cursor.epoch == epoch()).then(|| sent.fold(Items::new(), fold))
+    }
 }
 
 fn epoch() -> Epoch {
