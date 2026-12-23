@@ -340,6 +340,7 @@ describe("Client", () => {
 			cursor: undefined,
 			items: [],
 			hasSnapshotBase: false,
+			isTailWindow: false,
 		});
 		expect(getSnapshot()).toBe(afterSub);
 
@@ -413,6 +414,7 @@ describe("Client", () => {
 				},
 			],
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 
 		// Drop transport: cache retains items while disconnected, then resumes from committed cursor.

@@ -383,6 +383,7 @@ describe("ClientSession (sans-IO core)", () => {
 			cursor: undefined,
 			items: [],
 			hasSnapshotBase: false,
+			isTailWindow: false,
 		});
 
 		session.start();
@@ -540,6 +541,7 @@ describe("ClientSession (sans-IO core)", () => {
 				},
 			],
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 
 		// Partial snapshot chunk arrives, then connection drops before snapshot_end.

@@ -76,6 +76,8 @@ export interface ThreadLogState {
 	 * `false` before the first snapshot, including when resuming from a caller-supplied cursor.
 	 */
 	readonly hasSnapshotBase: boolean;
+	/** Whether the subscription is to a tail window, so older items may be missing. */
+	readonly isTailWindow: boolean;
 }
 
 /**
@@ -565,6 +567,7 @@ export class ClientSession {
 					: undefined,
 			items: subscription.items,
 			hasSnapshotBase: subscription.hasSnapshotBase,
+			isTailWindow: subscription.tail !== undefined,
 		};
 	}
 
@@ -890,6 +893,9 @@ export class ClientSession {
 		}
 		for (const subscription of this.subscriptions.values()) {
 			subscription.snapshot = undefined;
+			if (subscription.page !== undefined) {
+				subscription.page.wireId = undefined;
+			}
 		}
 	}
 
