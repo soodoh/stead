@@ -34,6 +34,7 @@ pub mod launch;
 mod lines;
 pub mod reader;
 pub mod request;
+mod text;
 pub mod time;
 pub mod version_notice;
 

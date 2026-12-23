@@ -351,7 +351,7 @@ fn resume_with(agent: &Value) -> (AcpAdapter, Value) {
 fn a_session_is_resumed_in_the_way_the_agent_offers() {
     let (_, v2) = resume_with(&v2_agent());
     assert_eq!(v2["method"], "session/resume");
-    // Without `replayFrom`: Steady has the history already.
+    // Without `replayFrom`: the Thread log has the conversation already.
     let params = json!({"sessionId": "sess-1", "cwd": "/work"});
     assert_eq!(v2["params"], params);
 
@@ -626,7 +626,7 @@ fn a_v1_turn_ends_as_its_answer_says() {
     );
     assert_eq!(
         outcome(|prompt| result(prompt, &json!({"stopReason": "max_tokens"}))),
-        [turn_finished(failed("The agent reached its token limit"))]
+        [turn_finished(failed("The Harness reached its token limit"))]
     );
     assert_eq!(
         outcome(|prompt| error(prompt, -32603, "overloaded")),
@@ -714,7 +714,7 @@ fn a_message_for_a_session_that_never_opened_fails_with_the_reason() {
         };
         feed(&mut adapter, &[error(initialize, -32000, "sign in first")]);
     }
-    let error = "The agent can't be driven: sign in first";
+    let error = "The Harness can't be driven: sign in first";
     let failed_turn = |command_id| {
         [
             turn_started(),
@@ -797,12 +797,43 @@ fn a_v2_prompt_can_be_answered_after_its_turn_is_over() {
 }
 
 #[test]
+fn a_v2_turn_waits_for_the_answer_to_the_prompt_that_started_it() {
+    let mut adapter = ready(&v2_agent());
+    let first = prompt(&mut adapter, "cmd-1", "hello");
+    feed(&mut adapter, &[state("running"), idle("end_turn")]);
+    assert_eq!(events(&mut adapter), [turn_started()]);
+    feed(
+        &mut adapter,
+        &[
+            result(&first, &json!({"messageId": "user-1"})),
+            chunk_of("user-1", "user_message_chunk", "hello"),
+        ],
+    );
+    let expected = [
+        anchored("user-1", vec![user_message(Some("cmd-1"), "hello")]),
+        vec![turn_finished(TurnOutcome::Completed)],
+    ];
+    assert_eq!(events(&mut adapter), expected.concat());
+
+    // A prompt sent during a Turn doesn't hold up its end. The agent may not have seen it yet.
+    feed(&mut adapter, &[state("running")]);
+    prompt_during(&mut adapter);
+    feed(&mut adapter, &[idle("end_turn")]);
+    assert_eq!(
+        events(&mut adapter),
+        [turn_finished(TurnOutcome::Completed)]
+    );
+}
+
+#[test]
 fn a_v2_user_message_nobody_here_sent_is_reported_without_a_command() {
     let mut adapter = ready(&v2_agent());
     feed(
         &mut adapter,
         &[
             chunk_of("user-9", "user_message_chunk", "from "),
+            // Not about any message, so this one can still go on.
+            update(&json!({"sessionUpdate": "usage_update", "size": 200_000})),
             chunk_of("user-9", "user_message_chunk", "elsewhere"),
             state("running"),
             idle("cancelled"),
@@ -873,11 +904,11 @@ fn a_v2_turn_ends_as_its_stop_reason_says() {
     assert_eq!(outcome(idle("cancelled")), TurnOutcome::Interrupted);
     assert_eq!(
         outcome(idle("refusal")),
-        failed("The agent refused to continue")
+        failed("The Harness refused to continue")
     );
     assert_eq!(
         outcome(idle("_budget")),
-        failed("The agent stopped: _budget")
+        failed("The Harness stopped: _budget")
     );
     let error = json!({
         "sessionUpdate": "state_update", "state": "idle", "stopReason": "error",
@@ -899,7 +930,7 @@ fn a_snapshot_while_resuming_is_reported_after_the_session() {
 }
 
 #[test]
-fn the_history_v1_replays_while_loading_is_left_out() {
+fn the_conversation_v1_replays_while_loading_is_left_out() {
     let (mut adapter, load) = resume_with(&v1_agent());
     feed(
         &mut adapter,
@@ -951,7 +982,9 @@ fn the_end_of_the_output_settles_everything_that_is_open() {
             }),
             Event::new(EventKind::AssistantMessageFinished { message_id }),
             call_finished("call-1", ToolCallStatus::Failed, None),
-            turn_finished(failed("The agent's output ended before the Turn finished")),
+            turn_finished(failed(
+                "The Harness's output ended before the Turn finished"
+            )),
         ]
     );
 }
@@ -1009,14 +1042,14 @@ fn text_content(text: &str) -> Value {
 }
 
 #[test]
-fn a_v1_tool_call_is_reported_once_its_input_is_known_and_its_output_as_it_grows() {
+fn a_v1_tool_call_is_reported_once_it_runs_and_its_output_as_it_grows() {
     let (mut adapter, _) = working_v1();
     // The input is still streaming.
     feed(
         &mut adapter,
         &[update(&json!({
             "sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Terminal",
-            "kind": "execute", "status": "pending", "rawInput": {},
+            "kind": "execute", "status": "pending", "rawInput": {"command": "car"},
         }))],
     );
     assert_eq!(events(&mut adapter), []);
@@ -1205,6 +1238,99 @@ fn a_v2_terminals_output_belongs_to_the_call_that_shows_it() {
             call_finished("call-1", ToolCallStatus::Completed, Some(json!([terminal]))),
         ]
     );
+}
+
+#[test]
+fn calls_go_on_after_a_turn_whose_end_does_not_say_what_is_in_the_background() {
+    let mut adapter = working_v2();
+    let call = |status: &str| {
+        update(&json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "title": "Watch",
+            "status": status,
+        }))
+    };
+    feed(&mut adapter, &[call("in_progress"), idle("end_turn")]);
+    assert_eq!(
+        events(&mut adapter)[1..],
+        [turn_finished(TurnOutcome::Completed)]
+    );
+    feed(&mut adapter, &[call("completed")]);
+    assert_eq!(
+        events(&mut adapter),
+        [call_finished("call-1", ToolCallStatus::Completed, None)]
+    );
+}
+
+#[test]
+fn a_call_goes_on_while_its_terminal_is_in_the_background() {
+    let mut adapter = working_v2();
+    let terminal = json!({"type": "terminal", "terminalId": "term-1"});
+    let idle_with = |background: Value| {
+        update(&json!({
+            "sessionUpdate": "state_update", "state": "idle", "background": background,
+        }))
+    };
+    feed(
+        &mut adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "title": "Serve",
+                "status": "in_progress", "content": [terminal],
+            })),
+            idle_with(json!([terminal])),
+            update(&json!({
+                "sessionUpdate": "terminal_output_chunk", "terminalId": "term-1", "data": "b2s=",
+            })),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter)[1..],
+        [
+            turn_finished(TurnOutcome::Completed),
+            output("call-1", "ok"),
+        ]
+    );
+    // The terminal is gone, and nobody said how the call went.
+    feed(&mut adapter, &[idle_with(json!([]))]);
+    assert_eq!(
+        events(&mut adapter),
+        [call_finished(
+            "call-1",
+            ToolCallStatus::Failed,
+            Some(json!([terminal]))
+        )]
+    );
+}
+
+#[test]
+fn updates_that_come_after_their_turn_repeat_nothing_and_leave_nothing_open() {
+    let mut adapter = working_v2();
+    let whole = |text: &str| {
+        update(&json!({
+            "sessionUpdate": "agent_message", "messageId": "agent-1",
+            "content": [{"type": "text", "text": text}],
+        }))
+    };
+    let call = json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "title": "Read",
+        "status": "completed",
+    });
+    feed(
+        &mut adapter,
+        &[whole("Hi"), update(&call), idle("end_turn")],
+    );
+    events(&mut adapter);
+
+    feed(&mut adapter, &[whole("Hi there")]);
+    assert_eq!(
+        events(&mut adapter),
+        anchored("agent-1", message("agent-1#2", &[" there"]))
+    );
+    feed(
+        &mut adapter,
+        &[state("running"), whole("Hi there"), update(&call)],
+    );
+    assert_eq!(events(&mut adapter), [turn_started()]);
 }
 
 #[test]

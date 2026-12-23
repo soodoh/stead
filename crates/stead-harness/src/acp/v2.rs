@@ -10,11 +10,12 @@ use serde_json::Value;
 
 use super::usage::TokenUsage;
 use super::wire::{
-    self, Agent, Change, Opened, Outgoing, Patch, PromptAnswer, PromptContent, Reopen,
-    SessionUpdate, Setup, TextKind, ToolCallKind, ToolCallPatch, ToolCallProgress, Update,
+    self, Agent, Background, Change, Opened, Outgoing, Patch, PromptAnswer, PromptContent, Reopen,
+    SessionUpdate, Setup, ToolCallKind, ToolCallPatch, ToolCallProgress, Update,
 };
 use crate::command::{CommandId, ContentBlock};
-use crate::event::{NativeSessionId, NoticeLevel, TurnOutcome};
+use crate::event::{NativeSessionId, NoticeLevel, ToolCallId, TurnOutcome};
+use crate::text::BlockKind;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
@@ -36,7 +37,7 @@ pub(super) fn agent(answer: &Value) -> serde_json::Result<Option<Agent>> {
         version: Some(answer.info.version),
         // Every agent with sessions has to support it.
         reopens: Some(Reopen::Resume),
-        prompts: PromptContent {
+        takes: PromptContent {
             image: prompts.image.is_some(),
             audio: prompts.audio.is_some(),
             embedded_context: prompts.embedded_context.is_some(),
@@ -112,13 +113,14 @@ pub(super) fn prompt_answer(answer: &Value) -> serde_json::Result<PromptAnswer> 
 pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate> {
     let notification = acp::UpdateSessionNotification::deserialize(params)?;
     Ok(SessionUpdate {
-        session_id: notification.session_id.to_string(),
-        update: update(notification.update, &params["update"])?,
+        session_id: NativeSessionId::new(notification.session_id.to_string()),
+        update: update(notification.update, params)?,
     })
 }
 
-/// `raw` is the same update as it was on the wire.
-fn update(update: acp::SessionUpdate, raw: &Value) -> serde_json::Result<Update> {
+/// `params` hold the same update as it was on the wire.
+fn update(update: acp::SessionUpdate, params: &Value) -> serde_json::Result<Update> {
+    let raw = &params["update"];
     Ok(match update {
         acp::SessionUpdate::UserMessageChunk(chunk) => {
             let block = wire::reported_block(serde_json::to_value(chunk.content)?);
@@ -136,13 +138,13 @@ fn update(update: acp::SessionUpdate, raw: &Value) -> serde_json::Result<Update>
                 change: Change::Replace(blocks.into_iter().map(wire::reported_block).collect()),
             }
         }
-        acp::SessionUpdate::AgentMessageChunk(chunk) => text_chunk(TextKind::Message, chunk)?,
-        acp::SessionUpdate::AgentThoughtChunk(chunk) => text_chunk(TextKind::Reasoning, chunk)?,
+        acp::SessionUpdate::AgentMessageChunk(chunk) => text_chunk(BlockKind::Text, chunk)?,
+        acp::SessionUpdate::AgentThoughtChunk(chunk) => text_chunk(BlockKind::Thinking, chunk)?,
         acp::SessionUpdate::AgentMessage(message) => {
-            whole_text(TextKind::Message, &message.message_id, message.content)?
+            whole_text(BlockKind::Text, &message.message_id, message.content)?
         }
         acp::SessionUpdate::AgentThought(thought) => {
-            whole_text(TextKind::Reasoning, &thought.message_id, thought.content)?
+            whole_text(BlockKind::Thinking, &thought.message_id, thought.content)?
         }
         acp::SessionUpdate::ToolCallUpdate(call) => {
             let content = match call.content {
@@ -151,7 +153,7 @@ fn update(update: acp::SessionUpdate, raw: &Value) -> serde_json::Result<Update>
                 MaybeUndefined::Value(content) => Some(wire::tool_contents(content)?),
             };
             Update::ToolCall(ToolCallPatch {
-                id: call.tool_call_id.to_string(),
+                id: ToolCallId::new(call.tool_call_id.to_string()),
                 name: call.name.take(),
                 title: call.title.take(),
                 kind: call.kind.take().map(ToolCallKind::read).transpose()?,
@@ -162,9 +164,14 @@ fn update(update: acp::SessionUpdate, raw: &Value) -> serde_json::Result<Update>
             })
         }
         acp::SessionUpdate::ToolCallContentChunk(chunk) => Update::ToolCall(ToolCallPatch {
-            id: chunk.tool_call_id.to_string(),
+            id: ToolCallId::new(chunk.tool_call_id.to_string()),
+            name: None,
+            title: None,
+            kind: None,
+            input: None,
+            output: None,
+            status: None,
             content: Some(Change::Append(wire::tool_contents(vec![chunk.content])?)),
-            ..ToolCallPatch::default()
         }),
         acp::SessionUpdate::TerminalUpdate(terminal) => {
             let output = match terminal.output {
@@ -208,13 +215,23 @@ fn update(update: acp::SessionUpdate, raw: &Value) -> serde_json::Result<Update>
                 .map_or(Update::Unknown(other.session_update), Update::TokenUsage),
             _ => Update::Unknown(other.session_update),
         },
-        // Plans, commands, titles, compaction, child sessions and messages between sessions
-        // have no Harness event yet.
-        _ => Update::Ignored,
+        // Steady never asks for a replay.
+        acp::SessionUpdate::ReplayComplete(_)
+        // Not supported yet.
+        | acp::SessionUpdate::PlanUpdate(_)
+        | acp::SessionUpdate::PlanRemoved(_)
+        | acp::SessionUpdate::AvailableCommandsUpdate(_)
+        | acp::SessionUpdate::SessionInfoUpdate(_)
+        | acp::SessionUpdate::CompactionUpdate(_)
+        | acp::SessionUpdate::CompactionSummaryChunk(_)
+        | acp::SessionUpdate::SubagentUpdate(_)
+        | acp::SessionUpdate::SessionMessage(_)
+        | acp::SessionUpdate::SessionMessageChunk(_) => Update::Ignored,
+        _ => Update::Unknown(wire::update_name(params)),
     })
 }
 
-fn text_chunk(kind: TextKind, chunk: acp::ContentChunk) -> serde_json::Result<Update> {
+fn text_chunk(kind: BlockKind, chunk: acp::ContentChunk) -> serde_json::Result<Update> {
     let (text, rest) = wire::split_text(vec![serde_json::to_value(chunk.content)?]);
     Ok(Update::Text {
         kind,
@@ -225,7 +242,7 @@ fn text_chunk(kind: TextKind, chunk: acp::ContentChunk) -> serde_json::Result<Up
 }
 
 fn whole_text(
-    kind: TextKind,
+    kind: BlockKind,
     message_id: &acp::MessageId,
     content: MaybeUndefined<Vec<acp::ContentBlock>>,
 ) -> serde_json::Result<Update> {
@@ -278,21 +295,31 @@ fn state_update(state: acp::StateUpdate, raw: &Value) -> Update {
         acp::StateUpdate::Idle(idle) => Update::Idle {
             outcome: outcome(idle.stop_reason),
             usage: TokenUsage::read(raw),
-            background: idle
-                .background
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|work| match work {
-                    acp::BackgroundWork::ToolCall(call) => Some(call.tool_call_id.to_string()),
-                    _ => None,
-                })
-                .collect(),
+            background: idle.background.map(background),
         },
         // The agent lost sight of its work, which says nothing about how that goes.
         acp::StateUpdate::Unknown(_) => Update::Ignored,
         acp::StateUpdate::Other(other) => Update::Unknown(format!("state_update/{}", other.state)),
         _ => Update::Unknown("state_update".to_owned()),
     }
+}
+
+fn background(work: Vec<acp::BackgroundWork>) -> Background {
+    let mut background = Background::default();
+    for work in work {
+        match work {
+            acp::BackgroundWork::ToolCall(call) => {
+                let id = ToolCallId::new(call.tool_call_id.to_string());
+                background.calls.push(id);
+            }
+            acp::BackgroundWork::Terminal(terminal) => {
+                background.terminals.push(terminal.terminal_id.to_string());
+            }
+            // Child sessions, and work of a kind that has nothing to do with a tool call.
+            _ => {}
+        }
+    }
+    background
 }
 
 fn outcome(reason: Option<acp::StopReason>) -> TurnOutcome {
@@ -305,7 +332,7 @@ fn outcome(reason: Option<acp::StopReason>) -> TurnOutcome {
         Some(acp::StopReason::Refusal) => wire::stopped("refusal"),
         Some(acp::StopReason::Error(reason)) => TurnOutcome::Failed {
             error: reason.error.map_or_else(
-                || "The agent stopped with an error".to_owned(),
+                || "The Harness stopped with an error".to_owned(),
                 |error| wire::error_text(&error),
             ),
         },

@@ -31,4 +31,4 @@
 {"anchor":{"kind":"acp_message_id","value":"agent-2"},"type":"assistant_message_started","message_id":"agent-2"}
 {"anchor":{"kind":"acp_message_id","value":"agent-2"},"type":"assistant_text_delta","message_id":"agent-2","delta":"Going"}
 {"anchor":{"kind":"acp_message_id","value":"agent-2"},"type":"assistant_message_finished","message_id":"agent-2"}
-{"type":"turn_finished","outcome":{"type":"failed","error":"The agent's output ended before the Turn finished"}}
+{"type":"turn_finished","outcome":{"type":"failed","error":"The Harness's output ended before the Turn finished"}}

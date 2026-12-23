@@ -1,44 +1,52 @@
 //! Turns updates that patch messages and tool calls in place into Harness events, which only
 //! ever add to them.
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::wire::{Change, TextKind, ToolCallKind, ToolCallPatch, ToolCallProgress, ToolContent};
-use crate::event::{Anchor, Event, EventKind, MessageId, ReasoningId, ToolCallId, ToolCallStatus};
+use super::wire::{Background, Change, ToolCallKind, ToolCallPatch, ToolCallProgress, ToolContent};
+use crate::event::{Anchor, Event, EventKind, ToolCallId, ToolCallStatus};
+use crate::text::BlockKind;
 
 /// How much output of a terminal is kept while no tool call has claimed the terminal.
 const UNCLAIMED_OUTPUT: usize = 64 * 1024;
 
+/// How many messages and finished tool calls are remembered, for updates that come after their
+/// Turn. The state is saved again and again, so it can't keep them all.
+const REMEMBERED: usize = 256;
+
 /// What the agent has reported so far, as far as later updates can refer to it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Transcript {
-    messages: Vec<Message>,
+    /// The latest messages that have ids.
+    messages: VecDeque<Message>,
     /// The part of a message that is being streamed. Only the last thing the agent reported
     /// can be one.
     open: Option<OpenText>,
     /// How many messages had no id, which numbers the next one.
     unnamed: u64,
     calls: Vec<Call>,
-    /// Calls that are over, whose updates come too late.
-    finished_calls: Vec<String>,
+    /// The latest calls that are over, whose updates come too late.
+    finished_calls: VecDeque<ToolCallId>,
     terminals: Vec<Terminal>,
 }
 
 /// An assistant message or visible reasoning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Message {
-    kind: TextKind,
+    kind: BlockKind,
     id: String,
     /// How many items it takes up in the events. It gets another one when it goes on after
     /// something else, or changes in a way that isn't an addition.
     parts: u32,
-    text: Seen,
+    text: SeenText,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OpenText {
-    kind: TextKind,
+    kind: BlockKind,
     /// The message's id, or `None` when the agent gave none.
     message_id: Option<String>,
     /// The id of the message's current part in the events.
@@ -49,15 +57,15 @@ struct OpenText {
 /// A tool call without a result yet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Call {
-    id: String,
+    id: ToolCallId,
     name: Option<String>,
     title: Option<String>,
     kind: ToolCallKind,
     input: Option<Value>,
     /// Whether its `tool_call_started` event went out, which can't be amended. It waits until
-    /// the agent has said what the call is.
+    /// the call runs: before that the agent may still be writing the input.
     started: bool,
-    output: Seen,
+    output: SeenText,
     /// What it produced that isn't text.
     items: Vec<Value>,
     raw_output: Option<Value>,
@@ -68,8 +76,8 @@ struct Call {
 struct Terminal {
     id: String,
     /// The call that shows it, once that is known.
-    call_id: Option<String>,
-    output: Seen,
+    call_id: Option<ToolCallId>,
+    output: SeenText,
     /// The start of a character that the last chunk cut in half.
     partial: Vec<u8>,
     /// Output from before the call was known.
@@ -78,12 +86,12 @@ struct Terminal {
 
 /// A text that is known without being kept: its length and FNV-1a hash.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-struct Seen {
+struct SeenText {
     len: usize,
     hash: u64,
 }
 
-impl Default for Seen {
+impl Default for SeenText {
     fn default() -> Self {
         Self {
             len: 0,
@@ -92,7 +100,7 @@ impl Default for Seen {
     }
 }
 
-impl Seen {
+impl SeenText {
     fn push(&mut self, text: &str) {
         self.len += text.len();
         for byte in text.bytes() {
@@ -129,60 +137,17 @@ impl Seen {
     }
 }
 
-impl TextKind {
-    fn started(self, id: &str) -> EventKind {
-        match self {
-            Self::Message => EventKind::AssistantMessageStarted {
-                message_id: MessageId::new(id),
-            },
-            Self::Reasoning => EventKind::ReasoningStarted {
-                reasoning_id: ReasoningId::new(id),
-            },
-        }
-    }
-
-    fn delta(self, id: &str, delta: String) -> EventKind {
-        match self {
-            Self::Message => EventKind::AssistantTextDelta {
-                message_id: MessageId::new(id),
-                delta,
-            },
-            Self::Reasoning => EventKind::ReasoningDelta {
-                reasoning_id: ReasoningId::new(id),
-                delta,
-            },
-        }
-    }
-
-    fn finished(self, id: &str) -> EventKind {
-        match self {
-            Self::Message => EventKind::AssistantMessageFinished {
-                message_id: MessageId::new(id),
-            },
-            Self::Reasoning => EventKind::ReasoningFinished {
-                reasoning_id: ReasoningId::new(id),
-            },
-        }
-    }
-}
-
 impl Transcript {
-    /// Forgets what the last Turn is done with.
-    pub(super) fn start_turn(&mut self, events: &mut Vec<Event>) {
-        self.close_text(events);
-        self.messages.clear();
-        self.finished_calls.clear();
-    }
-
-    /// Finishes what is still open once the agent has stopped working, except for the calls
-    /// that go on in the `background`.
-    pub(super) fn end_turn(&mut self, background: &[String], events: &mut Vec<Event>) {
-        self.close_text(events);
-        while let Some(index) = self
-            .calls
-            .iter()
-            .position(|call| !background.contains(&call.id))
-        {
+    /// Fails the calls that will get no result any more: those that don't go on in the
+    /// `background`.
+    pub(super) fn abandon_calls(&mut self, background: &Background, events: &mut Vec<Event>) {
+        while let Some(index) = self.calls.iter().position(|call| {
+            let shows_live_terminal = self.terminals.iter().any(|terminal| {
+                terminal.call_id.as_ref() == Some(&call.id)
+                    && background.terminals.contains(&terminal.id)
+            });
+            !shows_live_terminal && !background.calls.contains(&call.id)
+        }) {
             self.finish_call(index, ToolCallStatus::Failed, events);
         }
     }
@@ -191,7 +156,7 @@ impl Transcript {
     /// else comes. `is_anchor` says whether its id names it in the Harness session.
     pub(super) fn text(
         &mut self,
-        kind: TextKind,
+        kind: BlockKind,
         message_id: Option<String>,
         change: Change<String>,
         is_anchor: bool,
@@ -207,12 +172,15 @@ impl Transcript {
                 .iter()
                 .position(|message| message.kind == kind && message.id == *id);
             let index = known.unwrap_or_else(|| {
-                self.messages.push(Message {
-                    kind,
-                    id: id.clone(),
-                    parts: 0,
-                    text: Seen::default(),
-                });
+                remember(
+                    &mut self.messages,
+                    Message {
+                        kind,
+                        id: id.clone(),
+                        parts: 0,
+                        text: SeenText::default(),
+                    },
+                );
                 self.messages.len() - 1
             });
             let message = &mut self.messages[index];
@@ -299,7 +267,7 @@ impl Transcript {
                 kind: ToolCallKind::default(),
                 input: None,
                 started: false,
-                output: Seen::default(),
+                output: SeenText::default(),
                 items: Vec::new(),
                 raw_output: None,
             });
@@ -341,16 +309,10 @@ impl Transcript {
         let is_running = patch
             .status
             .is_some_and(|status| status != ToolCallProgress::Pending);
-        // An agent that streams the input starts with an empty one.
-        let has_input = match &call.input {
-            None | Some(Value::Null) => false,
-            Some(Value::Object(fields)) => !fields.is_empty(),
-            Some(_) => true,
-        };
-        if is_running || has_input || !delta.is_empty() || !call.items.is_empty() {
+        if is_running {
             self.start_call(index, events);
         }
-        self.output(index, delta, events);
+        self.push_output(index, delta, events);
         for terminal in terminals {
             self.claim_terminal(&terminal, index, events);
         }
@@ -375,7 +337,7 @@ impl Transcript {
         let tool_name = call.name.as_ref().unwrap_or(&call.kind.name);
         let title = call.title.as_ref().filter(|title| !title.is_empty());
         events.push(Event::new(EventKind::ToolCallStarted {
-            call_id: ToolCallId::new(&call.id),
+            call_id: call.id.clone(),
             tool_name: tool_name.clone(),
             tool_kind: call.kind.kind,
             input: call.input.clone().unwrap_or_default(),
@@ -383,9 +345,11 @@ impl Transcript {
         }));
     }
 
-    fn output(&mut self, index: usize, delta: String, events: &mut Vec<Event>) {
+    /// Adds to the output of a call, which has to be running then.
+    fn push_output(&mut self, index: usize, delta: String, events: &mut Vec<Event>) {
         if !delta.is_empty() {
-            let call_id = ToolCallId::new(&self.calls[index].id);
+            self.start_call(index, events);
+            let call_id = self.calls[index].id.clone();
             events.push(Event::new(EventKind::ToolOutputDelta { call_id, delta }));
         }
     }
@@ -401,11 +365,11 @@ impl Transcript {
             Some(Value::Array(call.items))
         };
         events.push(Event::new(EventKind::ToolCallFinished {
-            call_id: ToolCallId::new(&call.id),
+            call_id: call.id.clone(),
             status,
             result,
         }));
-        self.finished_calls.push(call.id);
+        remember(&mut self.finished_calls, call.id);
     }
 
     /// Takes a terminal's output, which can come before the call that shows it, and go on
@@ -423,7 +387,7 @@ impl Transcript {
         match terminal.call_id.clone() {
             Some(call_id) => {
                 if let Some(index) = self.calls.iter().position(|call| call.id == call_id) {
-                    self.output(index, delta, events);
+                    self.push_output(index, delta, events);
                 }
             }
             None => terminal.keep(&delta),
@@ -437,7 +401,7 @@ impl Transcript {
         if terminal.call_id.is_none() {
             terminal.call_id = Some(call_id);
             let unclaimed = std::mem::take(&mut terminal.unclaimed);
-            self.output(index, unclaimed, events);
+            self.push_output(index, unclaimed, events);
         }
     }
 
@@ -447,7 +411,7 @@ impl Transcript {
             self.terminals.push(Terminal {
                 id: id.to_owned(),
                 call_id: None,
-                output: Seen::default(),
+                output: SeenText::default(),
                 partial: Vec::new(),
                 unclaimed: String::new(),
             });
@@ -455,6 +419,14 @@ impl Transcript {
         });
         &mut self.terminals[index]
     }
+}
+
+/// Adds something to the latest ones, in place of the oldest if there are too many.
+fn remember<T>(latest: &mut VecDeque<T>, new: T) {
+    if latest.len() == REMEMBERED {
+        latest.pop_front();
+    }
+    latest.push_back(new);
 }
 
 impl Terminal {

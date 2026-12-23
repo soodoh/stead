@@ -10,10 +10,11 @@ use serde_json::Value;
 use super::usage::TokenUsage;
 use super::wire::{
     self, Agent, Change, Opened, Outgoing, PromptAnswer, PromptContent, Reopen, SessionUpdate,
-    Setup, TextKind, ToolCallKind, ToolCallPatch, ToolCallProgress, Update,
+    Setup, ToolCallKind, ToolCallPatch, ToolCallProgress, Update,
 };
 use crate::command::ContentBlock;
-use crate::event::{NativeSessionId, TurnOutcome};
+use crate::event::{NativeSessionId, ToolCallId, TurnOutcome};
+use crate::text::BlockKind;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
@@ -41,7 +42,7 @@ pub(super) fn agent(answer: &Value) -> serde_json::Result<Agent> {
         name,
         version,
         reopens,
-        prompts: PromptContent {
+        takes: PromptContent {
             image: prompts.image,
             audio: prompts.audio,
             embedded_context: prompts.embedded_context,
@@ -135,10 +136,10 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
                 change: Change::Append(vec![block]),
             }
         }
-        acp::SessionUpdate::AgentMessageChunk(chunk) => text_chunk(TextKind::Message, chunk)?,
-        acp::SessionUpdate::AgentThoughtChunk(chunk) => text_chunk(TextKind::Reasoning, chunk)?,
+        acp::SessionUpdate::AgentMessageChunk(chunk) => text_chunk(BlockKind::Text, chunk)?,
+        acp::SessionUpdate::AgentThoughtChunk(chunk) => text_chunk(BlockKind::Thinking, chunk)?,
         acp::SessionUpdate::ToolCall(call) => Update::ToolCall(ToolCallPatch {
-            id: call.tool_call_id.to_string(),
+            id: ToolCallId::new(call.tool_call_id.to_string()),
             name: call.name,
             title: Some(call.title),
             kind: Some(ToolCallKind::read(call.kind)?),
@@ -151,7 +152,7 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
             let fields = call.fields;
             let content = fields.content.map(wire::tool_contents).transpose()?;
             Update::ToolCall(ToolCallPatch {
-                id: call.tool_call_id.to_string(),
+                id: ToolCallId::new(call.tool_call_id.to_string()),
                 name: fields.name,
                 title: fields.title,
                 kind: fields.kind.map(ToolCallKind::read).transpose()?,
@@ -171,17 +172,29 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
                 .cost
                 .map(|cost| wire::cost(cost.amount, &cost.currency)),
         },
-        // Plans, modes, commands, titles and child sessions have no Harness event yet. The
-        // rest is for clients that advertise more than Stead does.
-        _ => Update::Ignored,
+        // Not supported yet.
+        acp::SessionUpdate::Plan(_)
+        | acp::SessionUpdate::PlanUpdate(_)
+        | acp::SessionUpdate::PlanRemoved(_)
+        | acp::SessionUpdate::AvailableCommandsUpdate(_)
+        | acp::SessionUpdate::CurrentModeUpdate(_)
+        | acp::SessionUpdate::SessionInfoUpdate(_)
+        | acp::SessionUpdate::SubagentUpdate(_)
+        | acp::SessionUpdate::SessionMessage(_)
+        | acp::SessionUpdate::SessionMessageChunk(_)
+        // Only for clients that ask for it, which Stead doesn't.
+        | acp::SessionUpdate::Notice(_)
+        | acp::SessionUpdate::CompactionUpdate(_)
+        | acp::SessionUpdate::CompactionSummaryChunk(_) => Update::Ignored,
+        _ => Update::Unknown(wire::update_name(params)),
     };
     Ok(SessionUpdate {
-        session_id: notification.session_id.to_string(),
+        session_id: NativeSessionId::new(notification.session_id.to_string()),
         update,
     })
 }
 
-fn text_chunk(kind: TextKind, chunk: acp::ContentChunk) -> serde_json::Result<Update> {
+fn text_chunk(kind: BlockKind, chunk: acp::ContentChunk) -> serde_json::Result<Update> {
     let (text, rest) = wire::split_text(vec![serde_json::to_value(chunk.content)?]);
     Ok(Update::Text {
         kind,

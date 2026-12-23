@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use super::usage::TokenUsage;
 use super::{v1, v2};
 use crate::command::{Attachment, CommandId, ContentBlock};
-use crate::event::{Cost, NativeSessionId, NoticeLevel, ToolKind, TurnOutcome};
+use crate::event::{Cost, NativeSessionId, NoticeLevel, ToolCallId, ToolKind, TurnOutcome};
+use crate::text::BlockKind;
 
 /// The version of ACP a process is driven with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +46,7 @@ pub(super) struct Agent {
     pub(super) version: Option<String>,
     /// How it opens an existing session, if it can.
     pub(super) reopens: Option<Reopen>,
-    pub(super) prompts: PromptContent,
+    pub(super) takes: PromptContent,
 }
 
 /// How an agent opens an existing session.
@@ -94,7 +95,7 @@ pub(super) enum PromptAnswer {
 
 /// One `session/update`.
 pub(super) struct SessionUpdate {
-    pub(super) session_id: String,
+    pub(super) session_id: NativeSessionId,
     pub(super) update: Update,
 }
 
@@ -106,7 +107,7 @@ pub(super) enum Update {
     },
     /// An assistant message or visible reasoning, or a part of either.
     Text {
-        kind: TextKind,
+        kind: BlockKind,
         message_id: Option<String>,
         change: Change<String>,
         /// Content that isn't text.
@@ -123,8 +124,8 @@ pub(super) enum Update {
     Idle {
         outcome: TurnOutcome,
         usage: Option<TokenUsage>,
-        /// Tool calls that go on without it.
-        background: Vec<String>,
+        /// What goes on without it, or `None` when it doesn't say.
+        background: Option<Background>,
     },
     Usage {
         used: Patch<u64>,
@@ -138,17 +139,17 @@ pub(super) enum Update {
         level: NoticeLevel,
         text: String,
     },
-    /// Known, with no Harness event yet.
+    /// Known, but this adapter has no Harness event for it.
     Ignored,
     /// Known only by its name.
     Unknown(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum TextKind {
-    Message,
-    Reasoning,
+/// Work that goes on while the agent is idle.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct Background {
+    pub(super) calls: Vec<ToolCallId>,
+    pub(super) terminals: Vec<String>,
 }
 
 /// How an update changes a value that can grow.
@@ -161,9 +162,8 @@ pub(super) enum Change<T> {
 pub(super) type Patch<T> = Option<Option<T>>;
 
 /// What an update says about a tool call. The first one for an id creates the call.
-#[derive(Default)]
 pub(super) struct ToolCallPatch {
-    pub(super) id: String,
+    pub(super) id: ToolCallId,
     pub(super) name: Option<String>,
     pub(super) title: Option<String>,
     pub(super) kind: Option<ToolCallKind>,
@@ -328,14 +328,20 @@ pub(super) fn prompt_blocks<B: DeserializeOwned>(
             other => return Err(format!("{other:?} isn't a kind of ACP content")),
         };
         if let Some(refused) = refused {
-            return Err(format!("the agent doesn't take {refused}"));
+            return Err(format!("the Harness doesn't take {refused}"));
         }
         B::deserialize(block).map_err(|err| format!("an attachment isn't ACP content: {err}"))
     };
     content.iter().map(block).collect()
 }
 
-/// Reads one block of a message.
+/// The type of the session update in a notification's `params`.
+pub(super) fn update_name(params: &Value) -> String {
+    let name = params["update"]["sessionUpdate"].as_str();
+    name.unwrap_or_default().to_owned()
+}
+
+/// The text of a message's block, if it is a text block.
 fn text_of(block: &Value) -> Option<&str> {
     (block["type"] == "text").then(|| block["text"].as_str())?
 }
@@ -412,10 +418,10 @@ pub(super) fn decode_base64(data: &str) -> serde_json::Result<Vec<u8>> {
 /// How a Turn ended that the agent stopped short, for a reason it names.
 pub(super) fn stopped(reason: &str) -> TurnOutcome {
     let error = match reason {
-        "max_tokens" => "The agent reached its token limit".to_owned(),
-        "max_turn_requests" => "The agent reached its limit of model requests".to_owned(),
-        "refusal" => "The agent refused to continue".to_owned(),
-        other => format!("The agent stopped: {other}"),
+        "max_tokens" => "The Harness reached its token limit".to_owned(),
+        "max_turn_requests" => "The Harness reached its limit of model requests".to_owned(),
+        "refusal" => "The Harness refused to continue".to_owned(),
+        other => format!("The Harness stopped: {other}"),
     };
     TurnOutcome::Failed { error }
 }

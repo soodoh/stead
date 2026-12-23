@@ -1,5 +1,5 @@
 //! The generic Agent Client Protocol adapter (ADR 0005), for every Harness without a native
-//! one.
+//! one. ACP calls the Harness the agent, and so does this module.
 //!
 //! It offers ACP v2 and falls back to v1. The messages are the official crate's schema types,
 //! but the JSON-RPC connection is the adapter's own, so that its unanswered requests are saved
@@ -14,12 +14,13 @@
 //! # Anchors
 //!
 //! An `acp_message_id` anchor is the id of a message in v2, where it stays the same when the
-//! session is resumed. v1 has no such ids.
+//! session is resumed. The ids in v1 are optional and don't promise that.
 //!
 //! # Tool calls
 //!
 //! ACP changes a tool call as it goes along, but a Harness event can't be amended. So a call is
-//! reported once its input is known or it runs, and its output as what each change adds.
+//! reported once it runs, because the agent may still be writing the input of a pending one,
+//! and its output as what each change adds.
 
 mod rpc;
 mod transcript;
@@ -44,7 +45,7 @@ use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchS
 use rpc::{Connection, Incoming};
 use transcript::Transcript;
 use usage::{Meter, TokenUsage};
-use wire::{Agent, Change, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Update};
+use wire::{Agent, Background, Change, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Update};
 
 /// Drives one process of an agent that speaks ACP over stdio.
 ///
@@ -63,8 +64,8 @@ pub struct AcpAdapter {
     waiting: VecDeque<Command>,
     /// Updates from before the session was open.
     early: Vec<Value>,
-    /// Messages the agent hasn't taken yet, in the order they were sent.
-    prompts: Vec<Prompt>,
+    /// Messages the agent has been sent but not taken yet, in order.
+    in_flight: Vec<Prompt>,
     /// The ids of user messages that have been reported.
     reported: BTreeSet<String>,
     /// User messages the agent reported while it still had prompts to answer, which will tell
@@ -112,6 +113,8 @@ enum Request {
 struct Prompt {
     command_id: CommandId,
     content: Vec<ContentBlock>,
+    /// Whether it was sent between Turns, so that the next one is most likely its own.
+    starts_turn: bool,
 }
 
 /// A user message the agent reported.
@@ -125,7 +128,19 @@ struct UserMessage {
 struct Ending {
     outcome: TurnOutcome,
     usage: Option<TokenUsage>,
-    background: Vec<String>,
+    /// What goes on after the Turn, or `None` when the agent doesn't say.
+    background: Option<Background>,
+}
+
+impl Ending {
+    /// The end of a Turn that leaves nothing behind.
+    fn complete(outcome: TurnOutcome, usage: Option<TokenUsage>) -> Self {
+        Self {
+            outcome,
+            usage,
+            background: Some(Background::default()),
+        }
+    }
 }
 
 impl AcpAdapter {
@@ -164,7 +179,7 @@ impl AcpAdapter {
             protocol: Protocol::V2,
             waiting: VecDeque::new(),
             early: Vec::new(),
-            prompts: Vec::new(),
+            in_flight: Vec::new(),
             reported: BTreeSet::new(),
             unmatched: Vec::new(),
             turn_active: false,
@@ -256,7 +271,7 @@ impl AcpAdapter {
                         self.agent = agent;
                         self.open_session();
                     }
-                    // An older agent may not even understand the offer.
+                    // An older agent may answer an offer it doesn't understand with anything.
                     Err(_) if self.protocol == Protocol::V2 => {
                         self.protocol = Protocol::V1;
                         self.request(Protocol::V1.initialize(), Request::Initialize);
@@ -323,8 +338,8 @@ impl AcpAdapter {
         if self.agent.reopens.is_none() {
             live.remove(Capability::Resume);
         }
-        let prompts = self.agent.prompts;
-        if !(prompts.image || prompts.audio || prompts.embedded_context) {
+        let takes = self.agent.takes;
+        if !(takes.image || takes.audio || takes.embedded_context) {
             live.remove(Capability::NativeAttachments);
         }
         live
@@ -332,7 +347,7 @@ impl AcpAdapter {
 
     /// Gives the process up, because `error` keeps it from having a session.
     fn fail(&mut self, error: String) {
-        let name = self.agent.name.as_deref().unwrap_or("The agent");
+        let name = self.agent.name.as_deref().unwrap_or("The Harness");
         let error = format!("{name} {error}");
         self.notice(NoticeLevel::Error, error.clone());
         self.phase = Phase::Failed {
@@ -350,17 +365,18 @@ impl AcpAdapter {
         let Some(session_id) = &self.session_id else {
             return;
         };
-        let allowed = self.agent.prompts;
+        let allowed = self.agent.takes;
         let prompt = Prompt {
             command_id: command_id.clone(),
             content,
+            starts_turn: !self.turn_active,
         };
         let message = self
             .protocol
             .prompt(session_id, &command_id, &prompt.content, allowed);
         match message {
             Ok(message) => {
-                self.prompts.push(prompt);
+                self.in_flight.push(prompt);
                 let request = Request::Prompt {
                     command_id: command_id.clone(),
                 };
@@ -386,11 +402,7 @@ impl AcpAdapter {
         }
         self.report_prompt(prompt, None);
         if !joins_turn {
-            self.finish_turn(Ending {
-                outcome,
-                usage: None,
-                background: Vec::new(),
-            });
+            self.finish_turn(Ending::complete(outcome, None));
         } else if let TurnOutcome::Failed { error } = outcome {
             self.notice(NoticeLevel::Error, error);
         }
@@ -416,10 +428,10 @@ impl AcpAdapter {
     ) {
         // In v1 the Turn's first activity may have reported it already.
         let unreported = self
-            .prompts
+            .in_flight
             .iter()
             .position(|prompt| prompt.command_id == *command_id)
-            .map(|index| self.prompts.remove(index));
+            .map(|index| self.in_flight.remove(index));
         let answer = match result {
             Ok(answer) => self
                 .protocol
@@ -427,7 +439,7 @@ impl AcpAdapter {
                 .unwrap_or_else(|error| {
                     self.unrecognized(None, raw);
                     PromptAnswer::Refused(TurnOutcome::Failed {
-                        error: format!("The agent's answer makes no sense: {error}"),
+                        error: format!("The Harness's answer makes no sense: {error}"),
                     })
                 }),
             Err(error) => PromptAnswer::Refused(self.refusal(&error)),
@@ -452,7 +464,7 @@ impl AcpAdapter {
                 }
             }
         }
-        self.report_unmatched(None);
+        self.report_unmatched();
         if self.unmatched.is_empty()
             && let Some(ending) = self.ending.take()
         {
@@ -473,11 +485,7 @@ impl AcpAdapter {
         if let Some(prompt) = unreported {
             self.report_prompt(prompt, None);
         }
-        self.finish_turn(Ending {
-            outcome,
-            usage,
-            background: Vec::new(),
-        });
+        self.finish_turn(Ending::complete(outcome, usage));
     }
 
     /// How a prompt ended that the agent answered with an error. Agents can fail to tell an
@@ -492,14 +500,15 @@ impl AcpAdapter {
     }
 
     fn start_turn(&mut self) {
-        self.transcribe(Transcript::start_turn);
+        self.transcribe(Transcript::close_text);
         self.meter.start_turn();
         self.turn_active = true;
         self.emit(Event::new(EventKind::TurnStarted));
     }
 
     fn finish_turn(&mut self, ending: Ending) {
-        self.transcribe(|transcript, events| transcript.end_turn(&ending.background, events));
+        self.transcribe(Transcript::close_text);
+        self.abandon_calls(ending.background.as_ref());
         if let Some(usage) = self.meter.finish_turn(ending.usage) {
             self.emit(Event::new(usage));
         }
@@ -508,6 +517,14 @@ impl AcpAdapter {
         self.emit(Event::new(EventKind::TurnFinished {
             outcome: ending.outcome,
         }));
+    }
+
+    /// Fails the calls that don't go on in the `background`. When the agent doesn't say what
+    /// does, any of them may.
+    fn abandon_calls(&mut self, background: Option<&Background>) {
+        if let Some(background) = background {
+            self.transcribe(|transcript, events| transcript.abandon_calls(background, events));
+        }
     }
 
     fn handle_session_update(&mut self, params: Value) {
@@ -522,12 +539,12 @@ impl AcpAdapter {
         let update = match self.protocol.session_update(&params) {
             Ok(update) => update,
             Err(_) => {
-                let wire_type = params["update"]["sessionUpdate"].as_str();
-                return self.unrecognized(wire_type.map(update_type), params);
+                let wire_type = update_type(&wire::update_name(&params));
+                return self.unrecognized(Some(wire_type), params);
             }
         };
-        // Child sessions have no Harness event yet, and must not be taken for the parent.
-        if self.session_id.as_ref().map(NativeSessionId::as_str) != Some(&update.session_id) {
+        // Child sessions aren't supported yet, and must not be taken for the parent.
+        if self.session_id.as_ref() != Some(&update.session_id) {
             return;
         }
         self.handle_update(update.update, params);
@@ -535,19 +552,23 @@ impl AcpAdapter {
 
     /// `params` are those of the notification, to report what isn't recognized.
     fn handle_update(&mut self, update: Update, params: Value) {
-        if let Update::UserMessage { message_id, change } = update {
-            // A v1 agent that repeats the prompt adds nothing: the prompt is reported with the
-            // first thing the agent does about it.
-            if self.protocol == Protocol::V2
-                && let Some(id) = message_id
-            {
-                self.report_unmatched(Some(&id));
-                self.take_user_message(id, change);
-            }
-            return;
+        // A user message can still grow while the agent reports something about the session, but
+        // it is whole once the agent works on it.
+        if let Update::Text { .. } | Update::ToolCall(_) | Update::Working | Update::Idle { .. } =
+            update
+        {
+            self.report_unmatched();
         }
-        self.report_unmatched(None);
         match update {
+            Update::UserMessage { message_id, change } => {
+                // A v1 agent that repeats the prompt adds nothing: the prompt is reported with
+                // the first thing the agent does about it.
+                if self.protocol == Protocol::V2
+                    && let Some(id) = message_id
+                {
+                    self.take_user_message(id, change);
+                }
+            }
             Update::Text {
                 kind,
                 message_id,
@@ -556,14 +577,19 @@ impl AcpAdapter {
             } => {
                 self.start_prompted_turn();
                 let is_anchor = self.protocol == Protocol::V2;
+                // Nothing else would finish a whole message that comes between Turns.
+                let is_done = matches!(change, Change::Replace(_)) && !self.turn_active;
                 self.transcribe(|transcript, events| {
                     transcript.text(kind, message_id, change, is_anchor, events);
+                    if is_done {
+                        transcript.close_text(events);
+                    }
                 });
                 for block in rest {
-                    let update = params["update"]["sessionUpdate"].as_str();
+                    let update = wire::update_name(&params);
                     let block_type = block["type"].as_str().unwrap_or_default();
-                    let wire_type = format!("{}/{block_type}", update.unwrap_or_default());
-                    self.unrecognized(Some(update_type(&wire_type)), block);
+                    let wire_type = update_type(&format!("{update}/{block_type}"));
+                    self.unrecognized(Some(wire_type), block);
                 }
             }
             Update::ToolCall(patch) => {
@@ -592,11 +618,15 @@ impl AcpAdapter {
                     usage,
                     background,
                 };
-                // The agent can repeat its state, or tell it when the session is resumed.
                 if !self.turn_active || self.ending.is_some() {
-                    return;
+                    // The agent repeats its state when it is resumed, or when what goes on in
+                    // the background changes.
+                    return self.abandon_calls(ending.background.as_ref());
                 }
-                if self.unmatched.is_empty() {
+                // The answer to a prompt can come after the Turn that the prompt started.
+                if self.unmatched.is_empty()
+                    && !self.in_flight.iter().any(|prompt| prompt.starts_turn)
+                {
                     self.finish_turn(ending);
                 } else {
                     self.ending = Some(ending);
@@ -623,15 +653,15 @@ impl AcpAdapter {
             Update::Model(model) => self.meter.model = Some(model),
             Update::Notice { level, text } => self.notice(level, text),
             Update::Unknown(wire_type) => self.unrecognized(Some(update_type(&wire_type)), params),
-            Update::UserMessage { .. } | Update::Ignored => {}
+            Update::Ignored => {}
         }
     }
 
     /// Starts the v1 Turn of the oldest prompt, now that the agent does something about it.
     fn start_prompted_turn(&mut self) {
-        if self.protocol == Protocol::V1 && !self.turn_active && !self.prompts.is_empty() {
+        if self.protocol == Protocol::V1 && !self.turn_active && !self.in_flight.is_empty() {
             self.start_turn();
-            let prompt = self.prompts.remove(0);
+            let prompt = self.in_flight.remove(0);
             self.report_prompt(prompt, None);
         }
     }
@@ -657,17 +687,13 @@ impl AcpAdapter {
         }
     }
 
-    /// Reports the user messages that turned out not to be ours, except for the one `growing`
-    /// with the update at hand.
-    fn report_unmatched(&mut self, growing: Option<&str>) {
-        if !self.prompts.is_empty() {
+    /// Reports the user messages that turned out not to be ours, now that no prompt is in
+    /// flight whose answer could still claim them.
+    fn report_unmatched(&mut self) {
+        if !self.in_flight.is_empty() {
             return;
         }
         for message in std::mem::take(&mut self.unmatched) {
-            if Some(message.id.as_str()) == growing {
-                self.unmatched.push(message);
-                continue;
-            }
             self.emit(Event {
                 scope: None,
                 anchor: Some(Anchor::acp_message_id(&message.id)),
@@ -759,6 +785,7 @@ impl Adapter for AcpAdapter {
                     let prompt = Prompt {
                         command_id: command.id,
                         content,
+                        starts_turn: true,
                     };
                     self.settle_unsent(prompt, TurnOutcome::Failed { error });
                 }
@@ -767,15 +794,29 @@ impl Adapter for AcpAdapter {
                 (Phase::Ready, Some(session_id)) => {
                     let cancel = self.protocol.cancel(session_id);
                     let bytes = rpc::notification(cancel.method, &cancel.params);
-                    self.interrupted = self.turn_active || !self.prompts.is_empty();
+                    self.interrupted = self.turn_active || !self.in_flight.is_empty();
                     self.outputs
                         .push_back(AdapterOutput::write_for_command(command.id, bytes));
                 }
                 (Phase::Failed { .. }, _) => {}
                 _ => self.waiting.push_back(command),
             },
-            _ => {
-                let name = self.agent.name.as_deref().unwrap_or("this agent");
+            CommandBody::Steer { .. }
+            | CommandBody::AnswerApproval { .. }
+            | CommandBody::AnswerQuestion { .. }
+            | CommandBody::DismissQuestion { .. }
+            | CommandBody::SetAccessLevel { .. }
+            | CommandBody::SetPlanMode { .. }
+            | CommandBody::SetModel { .. }
+            | CommandBody::SetEffort { .. }
+            | CommandBody::Compact { .. }
+            | CommandBody::Rename { .. }
+            | CommandBody::FreshSession
+            | CommandBody::StopSubagent { .. }
+            | CommandBody::BackgroundSubagent { .. }
+            | CommandBody::SteerSubagent { .. }
+            | CommandBody::RewindTo { .. } => {
+                let name = self.agent.name.as_deref().unwrap_or("this Harness");
                 let text = format!("Stead can't do that with {name} yet.");
                 self.notice(NoticeLevel::Warning, text);
             }
@@ -793,19 +834,18 @@ impl Adapter for AcpAdapter {
         if let Some(message) = self.connection.finish() {
             self.handle_message(message);
         }
-        self.report_unmatched(None);
+        // With prompts in flight, Steady knows better what became of them.
+        self.report_unmatched();
         if self.turn_active {
-            let ending = self.ending.take().unwrap_or_else(|| Ending {
-                outcome: TurnOutcome::Failed {
-                    error: "The agent's output ended before the Turn finished".to_owned(),
-                },
-                usage: None,
-                background: Vec::new(),
+            let ending = self.ending.take().unwrap_or_else(|| {
+                let error = "The Harness's output ended before the Turn finished".to_owned();
+                Ending::complete(TurnOutcome::Failed { error }, None)
             });
             self.finish_turn(ending);
         }
+        self.transcribe(Transcript::close_text);
         // What went on in the background is over too.
-        self.transcribe(|transcript, events| transcript.end_turn(&[], events));
+        self.abandon_calls(Some(&Background::default()));
     }
 
     fn poll_output(&mut self) -> Option<AdapterOutput> {

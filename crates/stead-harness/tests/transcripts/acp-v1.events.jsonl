@@ -36,4 +36,4 @@
 {"type":"assistant_message_started","message_id":"message-1"}
 {"type":"assistant_text_delta","message_id":"message-1","delta":"Now I"}
 {"type":"assistant_message_finished","message_id":"message-1"}
-{"type":"turn_finished","outcome":{"type":"failed","error":"The agent's output ended before the Turn finished"}}
+{"type":"turn_finished","outcome":{"type":"failed","error":"The Harness's output ended before the Turn finished"}}
