@@ -62,6 +62,8 @@ run = [
 
 [tasks."check:test-musl"]
 description = "Rust tests on x86_64 musl, on Linux x86_64 only (CI's Test (x86_64 musl) job)"
+# Not beside the other test tasks: two full suites at once overload a shared machine and time out.
+wait_for = ["check:test", "check:stress"]
 env = { INSTA_UPDATE = "no" }
 # The musl binaries only run on x86_64 Linux, so other machines skip this.
 run = """
