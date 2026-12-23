@@ -1,8 +1,10 @@
 //! Launching a Thread's Harness in a holder.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
-use stead_harness::launch::HeadlessSession;
+use stead_harness::launch::{HeadlessSession, StateFile};
 use stead_harness::{Adapter, ClaudeAdapter, LaunchError, LaunchSpec, NativeSessionId};
 use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -55,11 +57,18 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         adapter: ClaudeAdapter::new(native_id.clone()),
         cursor: 0,
     };
-    let request = (context.launch_profile)(PathBuf::from(cwd), session);
+    let request = (context.launch_profile)(PathBuf::from(cwd), session)
+        .with_state_dir(context.paths.state.clone());
     let spawn = process
         .adapter
         .headless_launch_spec(&request)
-        .and_then(spawn_spec);
+        .map_err(Error::from)
+        .and_then(|mut launch| {
+            for file in std::mem::take(&mut launch.state_files) {
+                stage(&context.paths.state, &file)?;
+            }
+            Ok(spawn_spec(launch)?)
+        });
 
     // What the adapter opens with is in the outbox before the holder exists, so whichever
     // Steady connects to the holder sends it.
@@ -90,7 +99,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         }
     })?;
 
-    let spawned = spawn.map_err(Error::from).and_then(|spawn| {
+    let spawned = spawn.and_then(|spawn| {
         let steady = &context.steady_binary;
         let request = HolderSpawnRequest::new(steady, holder_id.clone(), paths, spawn);
         Ok(spawn_detached(&request)?)
@@ -109,6 +118,23 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
     }
 }
 
+/// Writes a file of Stead's own into Steady's state directory. A Harness that runs already may be
+/// reading the one that is there, so it is replaced as a whole, and only when it has changed.
+fn stage(state_dir: &Path, file: &StateFile) -> io::Result<()> {
+    let path = state_dir.join(&file.relative_path);
+    if fs::read(&path).is_ok_and(|current| current == file.contents.as_bytes()) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // Several Threads can launch at once.
+    let mut unfinished = path.clone().into_os_string();
+    unfinished.push(format!(".{}", random::uuid()?));
+    fs::write(&unfinished, &file.contents)?;
+    fs::rename(&unfinished, &path)
+}
+
 /// The holder's form of an adapter's launch spec.
 fn spawn_spec(launch: LaunchSpec) -> Result<SpawnSpec, LaunchError> {
     let LaunchSpec {
@@ -117,6 +143,8 @@ fn spawn_spec(launch: LaunchSpec) -> Result<SpawnSpec, LaunchError> {
         env,
         cwd,
         home_files,
+        // Written already.
+        state_files: _,
     } = launch;
     if !home_files.is_empty() {
         // No adapter asks for any yet, and leaving them out would start a Harness that is
@@ -149,6 +177,30 @@ mod tests {
                 .args(["-p", "--verbose"])
                 .env("CLAUDE_CONFIG_DIR", "/home/claude"))
         );
+    }
+
+    #[test]
+    fn a_state_file_is_written_once_and_replaced_when_it_changes() {
+        let state = std::env::temp_dir().join(format!("stead-stage-{}", random::uuid().unwrap()));
+        let mut file = StateFile {
+            relative_path: "pi/stead.ts".into(),
+            contents: "one".to_owned(),
+        };
+        let path = state.join("pi/stead.ts");
+        let read = || fs::read_to_string(&path).unwrap();
+
+        stage(&state, &file).unwrap();
+        assert_eq!(read(), "one");
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        stage(&state, &file).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
+        file.contents = "two".to_owned();
+        stage(&state, &file).unwrap();
+        assert_eq!(read(), "two");
+        let files = fs::read_dir(state.join("pi")).unwrap();
+        assert_eq!(files.count(), 1, "it left something behind");
+
+        fs::remove_dir_all(&state).unwrap();
     }
 
     #[test]
