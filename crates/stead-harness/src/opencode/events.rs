@@ -40,6 +40,15 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
     }
 }
 
+/// When the last prompt among `messages` was sent.
+pub(super) fn last_prompt(messages: &[Message]) -> Option<i64> {
+    messages
+        .iter()
+        .filter(|message| matches!(message.body, Body::User(_)))
+        .map(|message| message.created)
+        .max()
+}
+
 /// Whether a message is a prompt or a step of the answer to one.
 fn is_in_turn(body: &Body) -> bool {
     matches!(body, Body::User(_) | Body::Assistant(_))
@@ -78,8 +87,13 @@ fn outcome_of(step: Option<&Assistant>) -> TurnOutcome {
 }
 
 /// The records a read of a session holds, in the order their messages were made: its own, and
-/// those of its Subagents that tell that one started or finished.
-pub(super) fn records(own: &SessionMessages<'_>, subagents: &[SessionMessages<'_>]) -> Vec<Record> {
+/// its Subagents', which only tell that one started or finished. `prompted` is when the last
+/// prompt in the session or one above it was sent.
+pub(super) fn records(
+    own: &SessionMessages<'_>,
+    subagents: &[SessionMessages<'_>],
+    prompted: Option<i64>,
+) -> Vec<Record> {
     let session = own.session;
     let scope = session
         .parent_id
@@ -101,6 +115,7 @@ pub(super) fn records(own: &SessionMessages<'_>, subagents: &[SessionMessages<'_
             source,
             telling: Telling::Subagent {
                 parent: scope.clone(),
+                prompted,
             },
             scope: Some(subagent.clone()),
             children: Vec::new(),
@@ -116,8 +131,7 @@ pub(super) fn records(own: &SessionMessages<'_>, subagents: &[SessionMessages<'_
                 )
             });
         }
-        // The rest of its messages belong to its own read.
-        records.retain(|record| !record.events.is_empty());
+        // Records left without events stay, so that reading on from them still works.
         told.push(records);
     }
 
@@ -138,7 +152,11 @@ enum Telling {
     /// A read of the session itself.
     Read,
     /// A read of the session that started it, whose events have the scope `parent`.
-    Subagent { parent: Option<SubagentScope> },
+    Subagent {
+        parent: Option<SubagentScope>,
+        /// When the last prompt above it was sent.
+        prompted: Option<i64>,
+    },
 }
 
 struct Teller<'a> {
@@ -190,7 +208,7 @@ impl Teller<'_> {
                 events: Vec::new(),
             };
             if std::mem::take(&mut self.unstarted)
-                && let Telling::Subagent { parent } = &self.telling
+                && let Telling::Subagent { parent, .. } = &self.telling
             {
                 let session = self.source.session;
                 let kind = EventKind::SubagentStarted {
@@ -279,8 +297,8 @@ impl Teller<'_> {
                 ended = Some(outcome_of(last_step));
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the
-            // user spoke next. Where the messages end, only an answer ends it: opencode may still
-            // be working on anything else.
+            // user spoke next. Where the messages end, only an answer ends it, or for a Subagent
+            // a later prompt above it: opencode may still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let ends = match messages[index + 1..].iter().find_map(turn_part) {
                     Some(Body::User(_)) => {
@@ -290,7 +308,8 @@ impl Teller<'_> {
                     Some(_) => false,
                     None => {
                         !self.source.being_written
-                            && matches!(&message.body, Body::Assistant(step) if is_answer(step))
+                            && (matches!(&message.body, Body::Assistant(step) if is_answer(step))
+                                || self.is_prompted_past())
                     }
                 };
                 if ends {
@@ -322,10 +341,19 @@ impl Teller<'_> {
                     .any(|message| matches!(message.body, Body::Assistant(_))))
     }
 
+    /// Whether it is a Subagent, and a prompt above it came after its last message.
+    fn is_prompted_past(&self) -> bool {
+        let Telling::Subagent { prompted, .. } = &self.telling else {
+            return false;
+        };
+        let last = self.source.messages.last();
+        last.is_some_and(|last| prompted.is_some_and(|prompted| prompted > last.created))
+    }
+
     /// Ends the Turn, or tells the parent's read that the Subagent finished.
     fn end(&self, told: &mut Told, outcome: TurnOutcome, result: Option<String>) {
         let parent = match &self.telling {
-            Telling::Subagent { parent } => parent,
+            Telling::Subagent { parent, .. } => parent,
             // A Subagent's session has no Turn to end.
             Telling::Read if self.scope.is_some() => return,
             Telling::Read => return told.push(EventKind::TurnFinished { outcome }),

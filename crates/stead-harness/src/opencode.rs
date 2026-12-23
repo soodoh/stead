@@ -11,8 +11,11 @@
 //! - A session's Subagents are sessions of their own. Reading one gives its conversation, with
 //!   its session id as the scope. Reading the session that started it tells only that it started
 //!   and finished, in the same scope. The finish has the anchor of the Subagent's message that
-//!   ended it. It is left out while the Subagent's session can't be read, and, as a Turn stays
-//!   open, when nothing says that the Subagent's last step ended.
+//!   ended it. As a Turn stays open, a Subagent whose last step didn't end isn't told as
+//!   finished, until a prompt in a session above it comes after its last message while it isn't
+//!   being written: it is then told as stopped.
+//! - While a Subagent's session can't be read, its finish is left out, and so is its start
+//!   unless a tool call names it. A Subagent without messages is told only by such a call too.
 //! - A revert that opencode has staged but not carried out takes back the Subagents started from
 //!   its message on: they are neither told nor listed.
 //! - A fork holds copies of the original's messages under new ids. Reading it with the anchor
@@ -96,6 +99,7 @@ fn read(
 
     let fork = fork_point(database, &sessions, root)?;
     let own = database.messages(root)?;
+    let prompted = last_prompt(database, &sessions, root, &own)?;
     let own = SessionMessages {
         session: root,
         being_written: is_being_written(root, &own, now),
@@ -121,7 +125,7 @@ fn read(
             copied_through: None,
         });
     }
-    let mut records = events::records(&own, &subagents);
+    let mut records = events::records(&own, &subagents, prompted);
 
     if let Some(anchor) = after {
         let lost = || ReaderError::AnchorNotFound(anchor.clone());
@@ -164,6 +168,30 @@ fn reverted_from(database: &Database, session: &Session) -> Result<Option<i64>, 
         Some(message) => database.created(session, message),
         None => Ok(None),
     }
+}
+
+/// When the last prompt was sent in `session`, whose messages are `own`, or in one above it.
+fn last_prompt(
+    database: &Database,
+    sessions: &[Session],
+    session: &Session,
+    own: &[Message],
+) -> Result<Option<i64>, ReaderError> {
+    let mut latest = events::last_prompt(own);
+    let mut seen = BTreeSet::from([session.id.as_str()]);
+    let mut above = session.parent_id.as_deref();
+    while let Some(id) = above.filter(|id| seen.insert(*id))
+        && let Some(parent) = sessions.iter().find(|found| found.id == id)
+    {
+        match database.messages(parent) {
+            Ok(messages) => latest = latest.max(events::last_prompt(&messages)),
+            // It is flagged itself, and the sessions under it still read.
+            Err(ReaderError::Flagged(_)) => {}
+            Err(error) => return Err(error),
+        }
+        above = parent.parent_id.as_deref();
+    }
+    Ok(latest)
 }
 
 fn is_taken_back(child: &Session, reverted_from: Option<i64>) -> bool {
@@ -231,7 +259,7 @@ fn fork_point(
         being_written: false,
         copied_through: None,
     };
-    let told = events::records(&original, &[]);
+    let told = events::records(&original, &[], None);
     // opencode leaves what is still running out of a fork, even at its boundary. A copy keeps
     // its message's place.
     let copied = database.seqs_through(&session.id, copied_seq)?;

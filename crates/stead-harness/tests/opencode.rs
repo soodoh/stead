@@ -935,6 +935,122 @@ fn a_1x_turn_that_opencode_died_in_ends_at_the_next_prompt() {
     check_home(&home.reader());
 }
 
+/// How the read of `session` says that Subagents ended, with the scope and anchor of each.
+fn finished(home: &Home, session: &NativeSessionId) -> Vec<(Event, SubagentOutcome)> {
+    home.read(session)
+        .into_iter()
+        .filter_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::SubagentFinished { outcome, .. } => Some((event.clone(), outcome.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_1x_subagent_whose_process_died_stops_at_the_next_prompt() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    // opencode was killed while the `task` call ran, so neither session's last step ended.
+    home.execute(
+        "DELETE FROM part WHERE message_id = 'msg_0006'; \
+         DELETE FROM message WHERE id = 'msg_0006'; \
+         UPDATE message SET data = json_remove(data, '$.finish', '$.time.completed') \
+         WHERE id IN ('msg_0003', 'msg_0005'); \
+         UPDATE part SET data = \
+         json_set(json_remove(data, '$.state.output'), '$.state.status', 'running') \
+         WHERE message_id = 'msg_0005' AND json_extract(data, '$.type') = 'tool'; \
+         UPDATE session SET time_updated = 0; UPDATE message SET time_updated = 0; \
+         UPDATE part SET time_updated = 0",
+    );
+    // Nothing says yet that the Subagent is over.
+    assert_eq!(finished(&home, &main), []);
+    let before = home.read(&main).len();
+
+    let time = now();
+    say_in_1x(&home, &main, "next", time, &json!({"role": "user"}));
+    let answer = json!({"role": "assistant", "finish": "stop", "time": {"completed": time}});
+    say_in_1x(&home, &main, "answer", time + 1, &answer);
+
+    let [(event, outcome)] = &finished(&home, &main)[..] else {
+        panic!("{:?}", shape(&home.read(&main)));
+    };
+    assert_eq!(outcome, &SubagentOutcome::Stopped);
+    assert_eq!(event.scope, None);
+    assert_eq!(event.anchor, Some(Anchor::opencode_message_id("msg_0003")));
+    // It comes after the end of the Turn it ran in, and before what the user did next.
+    assert_eq!(
+        shape(&home.read(&main)[before..])[..4],
+        [
+            "turn_finished",
+            "subagent_finished",
+            "turn_started",
+            "user_message"
+        ]
+    );
+    assert!(
+        shape(&home.read(&child))
+            .iter()
+            .all(|kind| kind.starts_with('>'))
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_subagent_stays_open_past_a_prompt_while_it_is_being_written() {
+    let home = Home::recorded(V2);
+    let (main, child) = home.main_and_child();
+    add_subagent(&home, "ses_nested", &child);
+    // Neither Subagent's last step ended, and the user has prompted the main session since.
+    let now = now();
+    home.execute(&format!(
+        "DELETE FROM session_message WHERE type = 'idle' \
+         AND session_id IN ('{child}', 'ses_nested'); \
+         UPDATE session_message SET data = json_remove(data, '$.finish', '$.time.completed') \
+         WHERE (session_id = '{child}' AND seq = 15) OR id = 'msg_ses_nested_said'; \
+         UPDATE session_v2 SET time_busy = {now}, time_idle = NULL, time_updated = {now} \
+         WHERE id IN ('{child}', 'ses_nested'); \
+         INSERT INTO session_message VALUES \
+         ('msg_new', '{main}', 'user', 90, {now}, {now}, '{{\"text\":\"and again\"}}')"
+    ));
+
+    // They run in the background.
+    let of_child = finished(&home, &main);
+    assert_eq!(of_child, []);
+    assert_eq!(finished(&home, &child), []);
+
+    home.execute(
+        "UPDATE session_v2 SET time_busy = 1, time_updated = 0 WHERE time_idle IS NULL; \
+         UPDATE session_message SET time_updated = 0 WHERE id != 'msg_new'; \
+         UPDATE session_part SET time_updated = 0",
+    );
+
+    for session in [&main, &child] {
+        let ended: Vec<SubagentOutcome> = finished(&home, session)
+            .into_iter()
+            .map(|(_, outcome)| outcome)
+            .collect();
+        assert_eq!(ended, [SubagentOutcome::Stopped], "{session}");
+    }
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_parent_read_goes_on_from_a_finish_that_has_since_moved() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let [(event, _)] = &finished(&home, &main)[..] else {
+        panic!("no finish");
+    };
+    let anchor = event.anchor.clone().unwrap();
+    // The Subagent goes on by itself, as after a compaction, and finishes at its new answer.
+    let answer = json!({"role": "assistant", "finish": "stop"});
+    say_in_1x(&home, &child, "more", now(), &answer);
+
+    let rest = home.reader().read(&main, Some(&anchor)).unwrap();
+    assert_eq!(shape(&rest).last().unwrap(), "subagent_finished");
+    check_home(&home.reader());
+}
+
 #[test]
 fn a_1x_prompt_sent_while_a_step_ran_stays_in_its_turn() {
     let home = Home::recorded(V1);
