@@ -7,8 +7,8 @@ use stead_harness::reader::{FlagReason, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
-    Home, SESSION, assistant, command_output, millis, outline, prompt, sidechain, text,
-    tool_result, tool_use,
+    Home, SESSION, assistant, command_output, meta, millis, outline, prompt, queued, sidechain,
+    text, tool_result, tool_use,
 };
 
 fn two_turns(home: &Home) {
@@ -501,4 +501,140 @@ fn a_subagents_record_inside_the_sessions_transcript_is_not_the_users() {
         outline(&home.read(None)),
         ["turn_started @u1", "user Real @u1"]
     );
+}
+
+#[test]
+fn a_message_sent_while_claude_works_keeps_the_uuid_it_was_sent_with() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Work"),
+            tool_use("a1", 1, "toolu_1", "Bash", json!({"command": "ls"})),
+            queued("q1", "sent-1", 2, "Also this"),
+            tool_result("r1", 3, "toolu_1", "ok"),
+        ],
+    );
+    assert_eq!(outline(&home.read(None))[3], "user Also this @sent-1");
+    assert_eq!(
+        outline(&home.read(Some("sent-1"))),
+        ["output ok @r1", "done toolu_1 Completed @r1"]
+    );
+}
+
+#[test]
+fn a_reply_that_claude_goes_on_with_by_itself_does_not_end_the_turn() {
+    for (stop, note) in [
+        ("max_tokens", "Output token limit hit. Resume directly"),
+        (
+            "max_tokens",
+            "Your response was cut off because it exceeded the output token limit.",
+        ),
+        (
+            "end_turn",
+            "Your response above was cut off mid-stream. Resume directly",
+        ),
+        (
+            "end_turn",
+            "[Your previous response had no visible output. Please continue.]",
+        ),
+        ("end_turn", "Stop hook feedback:\nRun the tests"),
+    ] {
+        let home = Home::new();
+        let block = json!({"type": "text", "text": "First half"});
+        home.session(
+            SESSION,
+            &[
+                prompt("u1", 0, "Write"),
+                assistant("a1", 1, "msg_1", stop, block),
+                meta("m1", 2, note),
+                text("a2", 3, "msg_2", "Second half"),
+            ],
+        );
+        assert_eq!(
+            outline(&home.read(None)),
+            [
+                "turn_started @u1",
+                "user Write @u1",
+                "text First half @a1",
+                "text Second half @a2",
+                "turn_finished completed @a2",
+            ],
+            "{note}"
+        );
+    }
+}
+
+#[test]
+fn a_reminder_after_a_reply_leaves_its_turn_ended() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Hi"),
+            text("a1", 1, "msg_1", "Hello"),
+            meta("m1", 2, "<system-reminder>be brief</system-reminder>"),
+            text("a2", 3, "msg_2", "One more thing"),
+        ],
+    );
+    assert_eq!(outline(&home.read(None))[3], "turn_finished completed @a1");
+}
+
+#[test]
+fn a_turn_ends_before_what_a_background_subagent_does_after_it() {
+    let home = Home::new();
+    let mut launched = tool_result("r1", 2, "toolu_bg", "Launched");
+    launched["toolUseResult"] = json!({"status": "async_launched", "isAsync": true});
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Go"),
+            tool_use("a1", 1, "toolu_bg", "Agent", json!({"description": "Bg"})),
+            launched,
+            text("a2", 3, "msg_2", "Started."),
+        ],
+    );
+    home.subagent(
+        None,
+        "abc",
+        &json!({"toolUseId": "toolu_bg"}),
+        &[sidechain("abc", text("s1", 10, "msg_s", "Working"))],
+    );
+    let events = home.read(None);
+    let lines = outline(&events);
+    assert_eq!(
+        lines[lines.len() - 3..],
+        [
+            "text Started. @a2",
+            "turn_finished completed @a2",
+            "[toolu_bg] text Working @s1",
+        ]
+    );
+    let last = events.last().unwrap().event.anchor.clone().unwrap();
+    assert_eq!(home.read(Some(&last.value)), []);
+}
+
+#[test]
+fn an_unknown_block_beside_a_tool_result_is_unrecognized() {
+    let home = Home::new();
+    let mut result = tool_result("r1", 2, "toolu_1", "ok");
+    let blocks = result["message"]["content"].as_array_mut().unwrap();
+    blocks.push(json!({"type": "text", "text": "A note"}));
+    blocks.push(json!({"type": "hologram"}));
+    home.session(
+        SESSION,
+        &[
+            tool_use("a1", 1, "toolu_1", "Bash", json!({"command": "ls"})),
+            result,
+        ],
+    );
+    let unrecognized: Vec<String> = home
+        .read(Some("a1"))
+        .into_iter()
+        .filter_map(|event| match event.event.kind {
+            EventKind::Unrecognized { wire_type, .. } => wire_type,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unrecognized, ["user/hologram"]);
 }

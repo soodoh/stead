@@ -18,15 +18,17 @@
 //! # Anchors
 //!
 //! A `claude_uuid` anchor names a record of the session or of one of its Subagents. Records are
-//! found by uuid and never by byte offset, because Claude truncates transcripts in place. The
-//! records of all the files are read in one order, by the times Claude gave them, and an anchor
-//! splits that order.
+//! found by uuid and never by byte offset, because Claude truncates transcripts in place. A
+//! message sent while Claude was working is named by the uuid it was sent with, as on the live
+//! wire, rather than by its record's. The records of all the files are read in one order, by the
+//! times Claude gave them, and an anchor splits that order.
 //!
 //! # Events
 //!
 //! Claude's transcript has no record that ends a Turn, so a Turn ends when Claude answers
-//! without asking for a tool, the user interrupts it, or an API error stops it. A Turn that was
-//! cut off fails at the next prompt, and the last one stays open.
+//! without asking for a tool, the user interrupts it, or an API error stops it. An answer that
+//! Claude goes on with by itself, as after the output token limit, doesn't end it. A Turn that
+//! was cut off fails at the next prompt, and the last one stays open.
 
 mod events;
 mod store;
@@ -229,7 +231,7 @@ impl SessionReader for ClaudeReader {
                     .then(|| {
                         sources
                             .iter()
-                            .position(|source| source.record.uuid == anchor.value)
+                            .position(|source| source.record.anchor() == anchor.value)
                     })
                     .flatten();
                 found.ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))? + 1
@@ -239,6 +241,8 @@ impl SessionReader for ClaudeReader {
         Ok(events::map(sources, start, own.is_none()))
     }
 
+    /// A directory under `projects/` that can't be listed fails discovery as a whole, so that no
+    /// session is left out unnoticed.
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {
         let live = store::live_sessions(&self.home);
         Ok(store::sessions(&self.home)?

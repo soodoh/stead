@@ -4,7 +4,7 @@ use serde_json::json;
 use stead_harness::event::{Anchor, NativeSessionId};
 use stead_harness::reader::{GrowthCheck, ReaderError};
 
-use crate::home::{Home, SESSION, prompt, sidechain, text, tool_use};
+use crate::home::{Home, SESSION, prompt, queued, sidechain, text, tool_use};
 
 /// Asks the growth check, and holds it to what `read` returns.
 fn grown(home: &Home, after: &str) -> Result<bool, ReaderError> {
@@ -180,4 +180,21 @@ fn an_empty_anchor_is_not_in_the_session() {
         grown(&home, ""),
         Err(ReaderError::AnchorNotFound(_))
     ));
+}
+
+#[test]
+fn the_uuid_a_queued_message_was_sent_with_is_an_anchor() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Work"),
+            queued("q1", "sent-1", 1, "Also this"),
+        ],
+    );
+    assert!(!grown(&home, "sent-1").unwrap());
+    assert!(grown(&home, "u1").unwrap());
+    let path = home.transcript(SESSION);
+    home.append(&path, &format!("{}\n", text("a1", 2, "msg_1", "Done")));
+    assert!(grown(&home, "sent-1").unwrap());
 }

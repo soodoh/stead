@@ -102,6 +102,8 @@ fn a_fork_records_the_session_and_item_it_was_forked_from() {
             at: Some(Anchor::claude_uuid("a1")),
         })
     );
+    // It started with what it added, not when the session it copied did.
+    assert_eq!(fork.created_at, Some(Timestamp(millis(5))));
     // Reading the Fork from its fork point gives only what it added.
     let added = home
         .reader()

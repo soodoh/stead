@@ -17,6 +17,16 @@ use crate::time::Timestamp;
 use super::store::Agent;
 use super::transcript::{self, Record};
 
+/// How Claude Code's own records that make Claude go on with a reply begin. The reply before one
+/// didn't end the Turn.
+const CONTINUATIONS: &[&str] = &[
+    "Stop hook feedback",
+    "Output token limit hit",
+    "Your response was cut off",
+    "Your response above was cut off mid-stream",
+    "[Your previous response",
+];
+
 /// A record with where it comes from.
 pub(super) struct Source<'a> {
     pub(super) record: Record,
@@ -62,7 +72,10 @@ pub(super) fn map(sources: Vec<Source<'_>>, start: usize, has_turns: bool) -> Ve
     {
         mapper.finish_turn(&reply.at, TurnOutcome::Completed);
     }
-    mapper.events
+    // A Turn's end is only known later, and belongs with the record it is anchored to. The sort
+    // is stable, so each record's events keep their order.
+    mapper.events.sort_by_key(|(position, _)| *position);
+    mapper.events.into_iter().map(|(_, event)| event).collect()
 }
 
 /// The record that events are anchored to.
@@ -77,7 +90,7 @@ impl At {
     fn new(position: usize, record: &Record) -> Self {
         Self {
             position,
-            uuid: record.uuid.clone(),
+            uuid: record.anchor().to_owned(),
             timestamp: record.timestamp,
         }
     }
@@ -99,7 +112,8 @@ struct Turn {
 struct Mapper {
     has_turns: bool,
     start: usize,
-    events: Vec<SessionEvent>,
+    /// Each with the position of the record it is anchored to.
+    events: Vec<(usize, SessionEvent)>,
     turn: Option<Turn>,
     reply: Option<Reply>,
     /// Tool calls without a result yet, with the scope that made each.
@@ -117,14 +131,15 @@ impl Mapper {
         if at.position < self.start {
             return;
         }
-        self.events.push(SessionEvent {
+        let event = SessionEvent {
             timestamp: at.timestamp,
             event: Event {
                 scope: scope.cloned(),
                 anchor: Some(Anchor::claude_uuid(at.uuid.as_str())),
                 kind,
             },
-        });
+        };
+        self.events.push((at.position, event));
     }
 
     fn map(&mut self, at: At, source: &Source<'_>) {
@@ -144,7 +159,7 @@ impl Mapper {
             Some("user") => self.user(&at, scope, in_turns, value),
             Some("assistant") => self.assistant(&at, scope, in_turns, value),
             Some("attachment") if transcript::holds_items(value) => {
-                self.queued(&at, scope, in_turns, &value["attachment"]);
+                self.queued(&at, scope, in_turns, value);
             }
             Some("system") if in_turns && transcript::holds_items(value) => {
                 let content = value["content"].as_str().unwrap_or_default();
@@ -243,8 +258,7 @@ impl Mapper {
         }
         let text = text_of(content);
         if transcript::is_added_by_claude(value) {
-            // A Stop hook made Claude go on, so the reply before it didn't end the Turn.
-            if in_turns && text.starts_with("Stop hook feedback") {
+            if in_turns && CONTINUATIONS.iter().any(|start| text.starts_with(start)) {
                 self.reply = None;
             }
             return;
@@ -299,22 +313,13 @@ impl Mapper {
     }
 
     /// A message or notification that arrived while Claude was working.
-    fn queued(
-        &mut self,
-        at: &At,
-        scope: Option<&SubagentScope>,
-        in_turns: bool,
-        attachment: &Value,
-    ) {
+    fn queued(&mut self, at: &At, scope: Option<&SubagentScope>, in_turns: bool, value: &Value) {
+        let attachment = &value["attachment"];
         let prompt = &attachment["prompt"];
         if attachment["commandMode"] == "task-notification" {
             return self.notification(at, scope, &text_of(prompt));
         }
-        let origin = attachment["origin"]["kind"].as_str();
-        if !in_turns
-            || attachment["isMeta"] == true
-            || origin.is_some_and(|origin| origin != "human")
-        {
+        if !in_turns || !transcript::is_queued_prompt(value) {
             return;
         }
         self.settle(at);
@@ -380,14 +385,7 @@ impl Mapper {
                     self.start_call(at, scope, ToolCallId::new(id), name, input);
                 }
                 Ok(wire::AssistantBlock::RedactedThinking) => {}
-                Err(_) => {
-                    let block = wire::wire_type(raw).unwrap_or_default();
-                    let kind = EventKind::Unrecognized {
-                        wire_type: Some(format!("assistant/{block}")),
-                        raw: raw.clone(),
-                    };
-                    self.emit(at, scope, kind);
-                }
+                Err(_) => self.unrecognized_block(at, scope, "assistant", raw),
             }
         }
         if !in_turns {
@@ -406,6 +404,22 @@ impl Mapper {
             at: at.clone(),
             complete: answered,
         });
+    }
+
+    /// Reports a content block of a `message_type` message that the reader doesn't know.
+    fn unrecognized_block(
+        &mut self,
+        at: &At,
+        scope: Option<&SubagentScope>,
+        message_type: &str,
+        raw: &Value,
+    ) {
+        let block = wire::wire_type(raw).unwrap_or_default();
+        let kind = EventKind::Unrecognized {
+            wire_type: Some(format!("{message_type}/{block}")),
+            raw: raw.clone(),
+        };
+        self.emit(at, scope, kind);
     }
 
     /// A whole block of text or reasoning.
@@ -466,13 +480,19 @@ impl Mapper {
     ) {
         let blocks = content.as_array().map_or(&[][..], Vec::as_slice);
         for raw in blocks {
-            let Ok(wire::UserBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-            }) = wire::UserBlock::deserialize(raw)
-            else {
-                continue;
+            let (tool_use_id, content, is_error) = match wire::UserBlock::deserialize(raw) {
+                Ok(wire::UserBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                }) => (tool_use_id, content, is_error),
+                Ok(wire::UserBlock::Document | wire::UserBlock::Image | wire::UserBlock::Text) => {
+                    continue;
+                }
+                Err(_) => {
+                    self.unrecognized_block(at, scope, "user", raw);
+                    continue;
+                }
             };
             let call_id = ToolCallId::new(tool_use_id);
             let status = if is_error {

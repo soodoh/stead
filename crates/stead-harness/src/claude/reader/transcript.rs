@@ -26,6 +26,31 @@ pub(super) struct Record {
     pub(super) value: Value,
 }
 
+impl Record {
+    /// The uuid that the record's events are anchored to.
+    pub(super) fn anchor(&self) -> &str {
+        anchor(&self.value).unwrap_or(&self.uuid)
+    }
+}
+
+/// The uuid an anchor names the record by. A message sent while Claude was working is stored
+/// under a new uuid, but its echo on the live wire has the one it was sent with.
+fn anchor(value: &Value) -> Option<&str> {
+    let sent = is_queued_prompt(value)
+        .then(|| value["attachment"]["source_uuid"].as_str())
+        .flatten();
+    sent.or_else(|| value["uuid"].as_str())
+}
+
+/// Whether the record is a message the user sent while Claude was working.
+pub(super) fn is_queued_prompt(value: &Value) -> bool {
+    let attachment = &value["attachment"];
+    attachment["type"] == "queued_command"
+        && attachment["commandMode"] != "task-notification"
+        && attachment["isMeta"] != true
+        && matches!(attachment["origin"]["kind"].as_str(), None | Some("human"))
+}
+
 /// Whether a Subagent's record at `order` comes before the session's own `record`. At the same
 /// time, the call that starts a Subagent comes first and the result that ends it last.
 pub(super) fn precedes(order: i64, record: &Record) -> bool {
@@ -124,6 +149,8 @@ pub(super) struct Summary {
 pub(super) fn summary(path: &Path) -> io::Result<Summary> {
     let mut summary = Summary::default();
     let (mut any_line, mut any_record) = (false, false);
+    // When the first record that no Fork copied was written.
+    let mut own_since: Option<Timestamp> = None;
     lines(path, |line| {
         any_line |= !line.trim_ascii().is_empty();
         let Some(value) = parse(line) else {
@@ -144,6 +171,9 @@ pub(super) fn summary(path: &Path) -> io::Result<Summary> {
         if let Some(at) = timestamp(&value) {
             summary.created_at = Some(summary.created_at.map_or(at, |first| first.min(at)));
             summary.updated_at = summary.updated_at.max(Some(at));
+            if value.get("forkedFrom").is_none() {
+                own_since = Some(own_since.map_or(at, |first| first.min(at)));
+            }
         }
         if let Some(origin) = value.get("forkedFrom")
             && let Some(session) = origin.get("sessionId").and_then(Value::as_str)
@@ -160,6 +190,8 @@ pub(super) fn summary(path: &Path) -> io::Result<Summary> {
             }
         }
     })?;
+    // The records a Fork copied keep their times, from before it started.
+    summary.created_at = own_since.or(summary.created_at);
     summary.undecodable = any_line && !any_record;
     Ok(summary)
 }
@@ -198,8 +230,8 @@ pub(super) fn holds_items(value: &Value) -> bool {
     }
 }
 
-/// When the record with `uuid` was written, looking from the end of the file. The outer value
-/// is `None` when the file holds no such record.
+/// When the record that `uuid` anchors was written, looking from the end of the file. The outer
+/// value is `None` when the file holds no such record.
 pub(super) fn find(path: &Path, uuid: &str) -> io::Result<Option<Option<Timestamp>>> {
     for line in Backwards::open(path)? {
         let line = line?;
@@ -211,7 +243,8 @@ pub(super) fn find(path: &Path, uuid: &str) -> io::Result<Option<Option<Timestam
             continue;
         }
         if let Some(value) = parse(&line)
-            && self::uuid(&value).as_deref() == Some(uuid)
+            && self::uuid(&value).is_some()
+            && self::anchor(&value) == Some(uuid)
         {
             return Ok(Some(timestamp(&value)));
         }
@@ -224,20 +257,21 @@ pub(super) fn find(path: &Path, uuid: &str) -> io::Result<Option<Option<Timestam
 const SKEW_MILLIS: i64 = 10 * 60 * 1000;
 
 /// Whether the end of the file may hold something after the anchor. In the anchor's own file,
-/// that is what follows `anchor`. In another file, it is what is not older than `since`.
-pub(super) fn may_have_grown(path: &Path, anchor: Option<&str>, since: i64) -> io::Result<bool> {
-    let (mut items, mut newer) = (false, anchor.is_some());
+/// that is what follows the record `after` anchors. In another file, it is what is not older
+/// than `since`.
+pub(super) fn may_have_grown(path: &Path, after: Option<&str>, since: i64) -> io::Result<bool> {
+    let (mut items, mut newer) = (false, after.is_some());
     for line in Backwards::open(path)? {
         let Some(value) = parse(&line?) else {
             continue;
         };
-        let Some(uuid) = self::uuid(&value) else {
+        if self::uuid(&value).is_none() {
             continue;
-        };
-        if anchor == Some(uuid.as_str()) {
+        }
+        if after.is_some() && self::anchor(&value) == after {
             break;
         }
-        if anchor.is_none()
+        if after.is_none()
             && let Some(at) = timestamp(&value)
         {
             if at.unix_millis() < since.saturating_sub(SKEW_MILLIS) {

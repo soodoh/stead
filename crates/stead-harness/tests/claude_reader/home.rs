@@ -154,6 +154,25 @@ pub fn command_output(uuid: &str, second: u32, output: &str) -> Value {
     record
 }
 
+/// A message sent while Claude was working, which was sent with the uuid `sent`.
+pub fn queued(uuid: &str, sent: &str, second: u32, text: &str) -> Value {
+    let mut record = record("attachment", uuid, second);
+    record["attachment"] = json!({
+        "type": "queued_command",
+        "commandMode": "prompt",
+        "source_uuid": sent,
+        "prompt": text,
+    });
+    record
+}
+
+/// What Claude Code tells Claude itself.
+pub fn meta(uuid: &str, second: u32, text: &str) -> Value {
+    let mut record = prompt(uuid, second, text);
+    record["isMeta"] = json!(true);
+    record
+}
+
 /// Marks `record` as one of a Subagent's.
 pub fn sidechain(agent: &str, mut record: Value) -> Value {
     record["isSidechain"] = json!(true);
