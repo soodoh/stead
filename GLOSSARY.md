@@ -49,8 +49,12 @@ A conversation with an agent that **Steady** runs through a **Harness profile**.
 _Avoid_: session (that is the **Harness session**), chat
 
 **Turn**:
-One round of a **Thread**'s agent working, from the message that starts it until the **Harness** stops and waits for the user.
+One round of a **Thread**'s agent working, until the **Harness** stops and waits for the user. A message starts it, or the Harness itself, such as when **Background work** ends.
 _Avoid_: exchange, request, round
+
+**Background work**:
+Work a **Harness** keeps running for a **Thread** after the **Turn** that started it has moved on or ended, such as a command or a **Subagent**. It ends with the Harness's process at the latest, and its end may start a new Turn.
+_Avoid_: background task
 
 **Thread log**:
 **Steady**'s own complete record of everything that happened in a **Thread**, across every **Harness session** it used. It is what Stead shows and searches.
@@ -95,7 +99,7 @@ Keeping an active **Thread** at the top of its list until it is unpinned. A pinn
 _Avoid_: favourite, star
 
 **Archive**:
-Marking a **Thread** as done, by hand or automatically once it goes quiet or its work ends. An archived **Thread** leaves the active list and keeps no **Terminals**, but stays searchable, and a new message makes it active again.
+Marking a **Thread** as done, by hand or automatically once it goes quiet or its work ends. An archived **Thread** leaves the active list and keeps no **Terminals** or **Background work**, but stays searchable, and a new message makes it active again.
 _Avoid_: settle, close, complete, hide, delete (deleting removes the **Thread** for good)
 
 **Draft**:

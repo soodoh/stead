@@ -6,7 +6,7 @@
 //! - [`event`]: Normalized Harness events, Subagent scopes, and Harness-native anchors.
 //! - [`command`]: Steady-assigned commands and content blocks.
 //! - [`request`]: Approval requests and questions, and their answers.
-//! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, Takeover
+//! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, sign-in
 //!   TUIs, one-shot text generation and probes.
 //! - [`capabilities`]: Static and live-narrowed capabilities, access levels, tested version
 //!   ranges, and the native session synthesis declaration seam.
@@ -62,8 +62,8 @@ pub use event::{
 };
 pub use launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport, StateFile,
-    TakeoverLaunchRequest, UsageWindow,
+    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    SignInLaunchRequest, StateFile, UsageWindow,
 };
 pub use opencode::OpencodeReader;
 pub use pi::PiAdapter;

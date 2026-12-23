@@ -237,8 +237,6 @@ fn every_m2_kind() -> Vec<ItemKind> {
             to_profile: ProfileSlug::new("pi"),
             switch: ProfileSwitch::Handoff,
         },
-        ItemKind::TakeoverStarted,
-        ItemKind::TakeoverEnded,
         ItemKind::ExternalCatchUp,
         ItemKind::ThreadLink {
             thread_id: ThreadId::new("child"),
@@ -788,14 +786,7 @@ fn status() -> impl Strategy<Value = ItemStatus> {
 }
 
 fn origin() -> impl Strategy<Value = Origin> {
-    prop::sample::select(
-        &[
-            Origin::Live,
-            Origin::DuringTakeover,
-            Origin::External,
-            Origin::Migrated,
-        ][..],
-    )
+    prop::sample::select(&[Origin::Live, Origin::External, Origin::Migrated][..])
 }
 
 fn resolution() -> impl Strategy<Value = Resolution> {
