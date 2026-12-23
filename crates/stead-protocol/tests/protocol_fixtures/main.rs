@@ -80,6 +80,7 @@ fn the_required_fixtures_exist() {
                 "no_duplicates",
             ],
         ),
+        ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {
         for name in *names {

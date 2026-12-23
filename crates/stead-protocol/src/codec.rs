@@ -22,6 +22,10 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 /// The u32 stream id that starts every binary stream frame.
 const STREAM_ID_LEN: usize = 4;
 
+/// The most bytes one binary stream frame carries in either framing: what [`MAX_FRAME_LEN`]
+/// leaves after the length-prefixed framing's kind byte and the stream id.
+pub const MAX_STREAM_BYTES: usize = MAX_FRAME_LEN - 1 - STREAM_ID_LEN;
+
 /// One protocol frame, whichever framing carried it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -34,6 +38,19 @@ pub enum Frame {
         /// The stream's bytes, passed through untouched.
         bytes: Vec<u8>,
     },
+}
+
+impl Frame {
+    /// The binary stream frames that carry `bytes`, with at most `max` bytes in each, and
+    /// never more than [`MAX_STREAM_BYTES`]. No bytes need no frame.
+    pub(crate) fn stream(stream_id: u32, bytes: &[u8], max: usize) -> impl Iterator<Item = Self> {
+        bytes
+            .chunks(max.clamp(1, MAX_STREAM_BYTES))
+            .map(move |bytes| Self::Stream {
+                stream_id,
+                bytes: bytes.to_vec(),
+            })
+    }
 }
 
 /// A frame broke the protocol. The connection can't continue, and it closes with
