@@ -32,11 +32,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
+use crate::blocks::BlockKind;
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
-    Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
-    SwitchCause, ToolCallId, ToolCallStatus, TurnOutcome,
+    Anchor, Cost, Event, EventKind, NativeSessionId, NoticeLevel, SwitchCause, ToolCallId,
+    ToolCallStatus, TurnOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
@@ -77,9 +78,15 @@ pub struct PiAdapter {
     exclusive: Option<Exclusive>,
     /// Commands that wait for their turn.
     deferred: VecDeque<Command>,
-    /// Interrupts that came before pi had started on the prompt they are meant for.
-    early_interrupts: Vec<CommandId>,
-    turn: Option<Turn>,
+    /// The running Turn, as how its last assistant message ended.
+    turn: Option<LastStop>,
+    /// What was used since the last Turn ended. pi can compact the context for a prompt before it
+    /// starts on it.
+    usage: UsageTotal,
+    /// Whether the running Turn is being interrupted.
+    interrupting: bool,
+    /// Whether the next Turn is to be interrupted as soon as pi has started it.
+    interrupt_due: bool,
     message: Option<StreamingMessage>,
     held: Option<HeldMessage>,
     /// The entry of the last assistant message.
@@ -96,7 +103,7 @@ enum Request {
     Abort,
     ClearQueues,
     Compact,
-    NewSession,
+    FreshSession,
     Rename,
     Rewind,
     State,
@@ -109,7 +116,7 @@ impl Request {
             Self::Abort => "interrupt the Turn",
             Self::ClearQueues => "return the messages it hasn't taken",
             Self::Compact => "compact the context",
-            Self::NewSession => "start a new session",
+            Self::FreshSession => "start a new session",
             Self::Rename => "rename the session",
             Self::Rewind => "rewind the session",
             Self::State => "report its state",
@@ -158,35 +165,51 @@ struct QueuedMessage {
 }
 
 impl Queue {
-    /// Brings the copy up to date and returns the messages that left the queue.
+    /// Brings the copy up to date and returns the messages that left the queue. pi either adds one
+    /// at the end, takes out the first with a certain text, or clears the queue.
     fn update(&mut self, texts: Vec<String>) -> Vec<QueuedMessage> {
-        let mut left = Vec::new();
-        let mut kept = std::mem::take(&mut self.0).into_iter();
-        for text in texts {
-            let message = loop {
-                match kept.next() {
-                    Some(message) if message.text == text => break message,
-                    Some(message) => left.push(message),
-                    None => {
-                        break QueuedMessage {
-                            text,
-                            command_id: None,
-                        };
-                    }
-                }
-            };
-            self.0.push(message);
+        if texts.len() >= self.0.len() {
+            let added = texts.into_iter().skip(self.0.len());
+            self.0.extend(added.map(|text| QueuedMessage {
+                text,
+                command_id: None,
+            }));
+            return Vec::new();
         }
-        left.extend(kept);
+        // From the end, so that the first of several with the same text is the one that left.
+        let mut texts = texts.into_iter().rev().peekable();
+        let mut left = Vec::new();
+        for message in std::mem::take(&mut self.0).into_iter().rev() {
+            if texts.next_if_eq(&message.text).is_some() {
+                self.0.push(message);
+            } else {
+                left.push(message);
+            }
+        }
+        self.0.reverse();
+        left.reverse();
         left
+    }
+
+    fn has_prompts(&self) -> bool {
+        self.0.iter().any(|message| message.command_id.is_some())
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Turn {
-    interrupting: bool,
-    /// How the last assistant message ended.
-    last_stop: LastStop,
+#[serde(rename_all = "snake_case")]
+enum LastStop {
+    /// The Turn has no assistant message yet.
+    #[default]
+    NoAnswer,
+    Normal,
+    Aborted,
+    Error(String),
+}
+
+/// What the models of a Turn used.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UsageTotal {
     /// The model of the last assistant message.
     model: Option<String>,
     input_tokens: u64,
@@ -196,18 +219,8 @@ struct Turn {
     cost_nanos: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LastStop {
-    #[default]
-    NoAnswer,
-    Normal,
-    Aborted,
-    Error(String),
-}
-
-impl Turn {
-    fn add_usage(&mut self, usage: Option<Value>) {
+impl UsageTotal {
+    fn add(&mut self, usage: Option<Value>) {
         let Some(usage) = usage.and_then(|usage| wire::Usage::deserialize(usage).ok()) else {
             return;
         };
@@ -218,8 +231,8 @@ impl Turn {
         self.cost_nanos += Cost::from_amount(usage.cost.total, "USD").map_or(0, |cost| cost.nanos);
     }
 
-    /// What the Turn used, if a model answered in it.
-    fn usage(&self) -> Option<EventKind> {
+    /// The event that reports it, if a model answered.
+    fn event(self) -> Option<EventKind> {
         let tokens = [
             self.input_tokens,
             self.cache_read_tokens,
@@ -234,7 +247,7 @@ impl Turn {
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
             output_tokens: self.output_tokens,
-            model: self.model.clone()?,
+            model: self.model?,
             // pi says 0 for a model it has no prices for.
             cost: (self.cost_nanos > 0).then(|| Cost {
                 nanos: self.cost_nanos,
@@ -250,50 +263,6 @@ struct StreamingMessage {
     timestamp: i64,
     /// The blocks whose `*_started` event went out, by their index in the message.
     blocks: BTreeMap<usize, BlockKind>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum BlockKind {
-    Text,
-    Thinking,
-}
-
-impl BlockKind {
-    fn started(self, id: &str) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantMessageStarted {
-                message_id: MessageId::new(id),
-            },
-            Self::Thinking => EventKind::ReasoningStarted {
-                reasoning_id: ReasoningId::new(id),
-            },
-        }
-    }
-
-    fn delta(self, id: &str, delta: String) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantTextDelta {
-                message_id: MessageId::new(id),
-                delta,
-            },
-            Self::Thinking => EventKind::ReasoningDelta {
-                reasoning_id: ReasoningId::new(id),
-                delta,
-            },
-        }
-    }
-
-    fn finished(self, id: &str) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantMessageFinished {
-                message_id: MessageId::new(id),
-            },
-            Self::Thinking => EventKind::ReasoningFinished {
-                reasoning_id: ReasoningId::new(id),
-            },
-        }
-    }
 }
 
 /// pi's messages have no id of their own, so a block is named by when its message started and
@@ -347,8 +316,10 @@ impl PiAdapter {
             next_messages: VecDeque::new(),
             exclusive: cuts_fork.then_some(Exclusive::CutFork { error: None }),
             deferred: VecDeque::new(),
-            early_interrupts: Vec::new(),
             turn: None,
+            usage: UsageTotal::default(),
+            interrupting: false,
+            interrupt_due: false,
             message: None,
             held: None,
             calls_anchor: None,
@@ -482,16 +453,13 @@ impl PiAdapter {
                 result,
                 error_message,
             } => {
-                if let Some(turn) = &mut self.turn {
-                    turn.add_usage(
-                        result.and_then(|mut result| Some(result.get_mut("usage")?.take())),
-                    );
-                }
-                // One that was asked for is answered with the same error.
-                if let Some(error) = error_message
-                    && reason != "manual"
-                {
-                    self.notice(NoticeLevel::Warning, error);
+                // One that was asked for belongs to no Turn, and is answered with the same error.
+                if reason != "manual" {
+                    let usage = result.and_then(|mut result| Some(result.get_mut("usage")?.take()));
+                    self.usage.add(usage);
+                    if let Some(error) = error_message {
+                        self.notice(NoticeLevel::Warning, error);
+                    }
                 }
             }
             WireEvent::ExtensionError {
@@ -528,9 +496,8 @@ impl PiAdapter {
         {
             self.prompts[at].answered = true;
             self.handle_prompt_response(at, result);
-            for command_id in std::mem::take(&mut self.early_interrupts) {
-                self.interrupt(command_id);
-            }
+            self.interrupt_due &= self.is_turn_due();
+            self.reclaim_queued();
         } else if let Some(request) = self.requests.remove(&id) {
             self.handle_request_response(request, result);
         } else {
@@ -539,8 +506,8 @@ impl PiAdapter {
         self.send_deferred();
     }
 
-    /// Handles what pi did with the prompt at this index: it started a run with it, queued it, had
-    /// an extension handle it, or refused it.
+    /// Handles what pi did with the prompt at this index: it started on it, queued it, had an
+    /// extension handle it, or refused it.
     fn handle_prompt_response(&mut self, at: usize, result: Result<Value, String>) {
         let disposition = result
             .as_ref()
@@ -550,6 +517,10 @@ impl PiAdapter {
             Some("started") => {
                 let command_id = self.prompts[at].command_id.clone();
                 self.next_messages.push_back(Some(command_id));
+                if std::mem::take(&mut self.interrupt_due) {
+                    self.interrupting = true;
+                    self.request_own(Request::Abort, |id| json!({"id": id, "type": "abort"}));
+                }
                 return;
             }
             Some("queued") => {
@@ -568,7 +539,7 @@ impl PiAdapter {
             }
             _ => {}
         }
-        // No run takes this message, so it gets a Turn of its own.
+        // It never gets to the model, so it gets a Turn of its own.
         let prompt = self.prompts.remove(at);
         self.release_held(None);
         let in_turn = self.turn.is_some();
@@ -609,7 +580,7 @@ impl PiAdapter {
                 }
             }
             Request::Compact => self.exclusive = None,
-            Request::NewSession => {
+            Request::FreshSession => {
                 self.exclusive = None;
                 if result.is_ok_and(|data| data["cancelled"] == true) {
                     error = Some("an extension cancelled it".to_owned());
@@ -617,7 +588,11 @@ impl PiAdapter {
             }
             Request::ClearQueues => {
                 self.exclusive = None;
-                self.resend_queued();
+                let count = |queue: &str| match &result {
+                    Ok(data) => data[queue].as_array().map_or(0, Vec::len),
+                    Err(_) => 0,
+                };
+                self.resend_last(count("steering") + count("followUp"));
             }
             Request::Rewind => match self.exclusive.take() {
                 Some(Exclusive::Rewind { error: failed }) => error = error.or(failed),
@@ -693,24 +668,17 @@ impl PiAdapter {
 
     fn handle_report(&mut self, report: wire::Report) {
         match report {
-            wire::Report::Session {
-                id,
-                version,
-                reason,
-            } => {
+            wire::Report::Session { id, version } => {
                 self.harness_version = Some(version);
                 let to = NativeSessionId::new(id);
                 let from = self.session_id.replace(to.clone());
                 let Some(from) = from.filter(|from| *from != to) else {
                     return;
                 };
-                // An extension's command can move pi to another session too, which is no
-                // different from the user doing it in pi's TUI.
-                let is_new = reason.as_deref() == Some("new");
-                let cause = if is_new || self.exclusive == Some(Exclusive::FreshSession) {
+                let cause = if self.exclusive == Some(Exclusive::FreshSession) {
                     SwitchCause::FreshSession
                 } else {
-                    SwitchCause::Takeover
+                    SwitchCause::Harness
                 };
                 self.calls_anchor = None;
                 self.emit(None, EventKind::SessionSwitched { from, to, cause });
@@ -782,7 +750,7 @@ impl PiAdapter {
 
     fn open_dialog(&mut self, id: String, dialog: Dialog) {
         // An aborted tool may go on to its next question, and pi can't stop before it is answered.
-        if self.turn.as_ref().is_some_and(|turn| turn.interrupting) {
+        if self.interrupting || self.interrupt_due {
             return self.write_own(&wire::cancel_dialog(&id));
         }
         self.emit(None, dialog.question(&id));
@@ -826,7 +794,7 @@ impl PiAdapter {
     /// Starts a Turn unless one is running.
     fn ensure_turn(&mut self) {
         if self.turn.is_none() {
-            self.turn = Some(Turn::default());
+            self.turn = Some(LastStop::NoAnswer);
             self.emit(None, EventKind::TurnStarted);
         }
     }
@@ -836,7 +804,7 @@ impl PiAdapter {
         self.release_held(None);
         self.ensure_turn();
         self.close_message();
-        // The run ended before it got to these.
+        // pi settled before it got to these.
         for command_id in std::mem::take(&mut self.next_messages)
             .into_iter()
             .flatten()
@@ -850,8 +818,7 @@ impl PiAdapter {
             };
             self.emit(None, message);
         }
-        let last_stop = self.turn.as_ref().map(|turn| turn.last_stop.clone());
-        let outcome = match last_stop {
+        let outcome = match self.turn.clone() {
             _ if aborted => TurnOutcome::Interrupted,
             Some(LastStop::Aborted) => TurnOutcome::Interrupted,
             Some(LastStop::Error(error)) => TurnOutcome::Failed { error },
@@ -861,55 +828,58 @@ impl PiAdapter {
             },
         };
         self.end_turn(outcome);
-        let queued = self.steering.0.iter().chain(&self.follow_up.0);
-        if queued.into_iter().any(|queued| queued.command_id.is_some()) {
-            // pi would only take these with the next prompt.
+        self.reclaim_queued();
+        self.send_deferred();
+    }
+
+    /// Takes back the messages that pi left in its queues when it stopped. It would only take them
+    /// with the next prompt.
+    fn reclaim_queued(&mut self) {
+        let is_starting =
+            !self.next_messages.is_empty() || self.prompts.iter().any(|prompt| !prompt.answered);
+        if self.turn.is_some() || is_starting || self.exclusive.is_some() {
+            return;
+        }
+        if self.steering.has_prompts() || self.follow_up.has_prompts() {
             self.exclusive = Some(Exclusive::ClearQueues);
             self.request_own(
                 Request::ClearQueues,
                 |id| json!({"id": id, "type": "clear_queue"}),
             );
         }
-        self.send_deferred();
     }
 
     fn end_turn(&mut self, outcome: TurnOutcome) {
         self.fail_open_calls();
-        let Some(turn) = self.turn.take() else {
+        self.interrupting = false;
+        if self.turn.take().is_none() {
             return;
-        };
-        if let Some(usage) = turn.usage() {
+        }
+        if let Some(usage) = std::mem::take(&mut self.usage).event() {
             self.emit(None, usage);
         }
         self.emit(None, EventKind::TurnFinished { outcome });
     }
 
     fn update_queues(&mut self, steering: Vec<String>, follow_up: Vec<String>) {
-        // The answer to `clear_queue` comes right after, and then they are sent again.
-        if self.exclusive == Some(Exclusive::ClearQueues) {
-            return;
-        }
         let mut left = self.steering.update(steering);
         left.extend(self.follow_up.update(follow_up));
-        // pi announces a message leaves a queue right before it adds it to the session.
+        // pi says that a message left a queue right before it adds it to the session, or right
+        // before it answers `clear_queue`.
         self.next_messages
             .extend(left.into_iter().map(|message| message.command_id));
     }
 
-    /// Sends the messages again that pi gave back.
-    fn resend_queued(&mut self) {
-        let steering = std::mem::take(&mut self.steering).0;
-        let follow_up = std::mem::take(&mut self.follow_up).0;
-        for command_id in steering
-            .into_iter()
-            .chain(follow_up)
-            .filter_map(|message| message.command_id)
-        {
+    /// Sends the last `count` messages that left a queue again, because pi gave them back.
+    fn resend_last(&mut self, count: usize) {
+        let at = self.next_messages.len().saturating_sub(count);
+        for command_id in self.next_messages.split_off(at).into_iter().flatten() {
             let prompt = self
                 .prompts
-                .iter()
+                .iter_mut()
                 .find(|prompt| prompt.command_id == command_id);
             if let Some(prompt) = prompt {
+                prompt.answered = false;
                 let record = wire::prompt(command_id.as_str(), &prompt.content, prompt.steer);
                 // The command's own write is done, and a holder writes each only once.
                 self.write_own(&record);
@@ -954,11 +924,7 @@ impl PiAdapter {
                 });
             }
             wire::Message::Assistant(message) => self.finish_assistant_message(message),
-            wire::Message::ToolResult { usage } => {
-                if let Some(turn) = &mut self.turn {
-                    turn.add_usage(usage);
-                }
-            }
+            wire::Message::ToolResult { usage } => self.usage.add(usage),
             wire::Message::BashExecution
             | wire::Message::BranchSummary
             | wire::Message::CompactionSummary
@@ -969,19 +935,17 @@ impl PiAdapter {
 
     fn finish_assistant_message(&mut self, message: wire::AssistantMessage) {
         self.ensure_turn();
-        if let Some(turn) = &mut self.turn {
-            turn.add_usage(message.usage);
-            turn.model = Some(format!("{}/{}", message.provider, message.model));
-            turn.last_stop = match message.stop_reason {
-                Some(StopReason::Aborted) => LastStop::Aborted,
-                Some(StopReason::Error) => LastStop::Error(
-                    message
-                        .error_message
-                        .unwrap_or_else(|| "the model failed".to_owned()),
-                ),
-                Some(StopReason::Other) | None => LastStop::Normal,
-            };
-        }
+        self.usage.add(message.usage);
+        self.usage.model = Some(format!("{}/{}", message.provider, message.model));
+        self.turn = Some(match message.stop_reason {
+            Some(StopReason::Aborted) => LastStop::Aborted,
+            Some(StopReason::Error) => LastStop::Error(
+                message
+                    .error_message
+                    .unwrap_or_else(|| "the model failed".to_owned()),
+            ),
+            Some(StopReason::Other) | None => LastStop::Normal,
+        });
         self.calls_anchor = None;
         let mut blocks = self
             .message
@@ -1151,7 +1115,7 @@ impl PiAdapter {
             CommandBody::FreshSession => {
                 let record = json!({"id": id, "type": "new_session"});
                 self.exclusive = Some(Exclusive::FreshSession);
-                self.request(id, Request::NewSession, &record);
+                self.request(id, Request::FreshSession, &record);
             }
             CommandBody::Rename { title } => {
                 let record = json!({"id": id, "type": "set_session_name", "name": title});
@@ -1162,7 +1126,8 @@ impl PiAdapter {
                 self.exclusive = Some(Exclusive::Rewind { error: None });
                 self.request(id, Request::Rewind, &record);
             }
-            _ => self.notice(NoticeLevel::Warning, "Stead can't do that with pi."),
+            // `handle_command` defers nothing else.
+            _ => {}
         }
     }
 
@@ -1189,10 +1154,24 @@ impl PiAdapter {
         self.write(id, &record);
     }
 
+    /// Whether a prompt that pi hasn't started on may still start a Turn.
+    fn is_turn_due(&self) -> bool {
+        let starts_turn = |command: &Command| {
+            matches!(
+                command.body,
+                CommandBody::Prompt { .. } | CommandBody::Steer { .. }
+            )
+        };
+        self.turn.is_none()
+            && (self.prompts.iter().any(|prompt| !prompt.answered)
+                || self.deferred.iter().any(starts_turn))
+    }
+
+    /// Aborts whatever pi is doing. A Turn that is still to come is aborted again once pi has
+    /// started it, because pi forgets an abort that comes before.
     fn interrupt(&mut self, id: CommandId) {
-        if let Some(turn) = &mut self.turn {
-            turn.interrupting = true;
-        }
+        self.interrupting = self.turn.is_some() || !self.next_messages.is_empty();
+        self.interrupt_due = self.is_turn_due();
         // pi can't stop while a tool waits for an answer, so they are closed with it.
         let mut bytes = Vec::new();
         for open in std::mem::take(&mut self.dialogs) {
@@ -1281,14 +1260,6 @@ impl Adapter for PiAdapter {
 
     fn handle_command(&mut self, command: Command) {
         match command.body {
-            // pi would have nothing to abort yet, and run the prompt after that.
-            CommandBody::Interrupt
-                if self.turn.is_none()
-                    && self.dialogs.is_empty()
-                    && self.prompts.iter().any(|prompt| !prompt.answered) =>
-            {
-                self.early_interrupts.push(command.id);
-            }
             CommandBody::Interrupt => self.interrupt(command.id),
             CommandBody::AnswerQuestion {
                 request_id,
@@ -1301,9 +1272,24 @@ impl Adapter for PiAdapter {
             CommandBody::Steer { .. } if self.turn.is_some() && self.exclusive.is_none() => {
                 self.send(command);
             }
-            _ => {
+            CommandBody::Prompt { .. }
+            | CommandBody::Steer { .. }
+            | CommandBody::Compact { .. }
+            | CommandBody::Rename { .. }
+            | CommandBody::FreshSession
+            | CommandBody::RewindTo { .. } => {
                 self.deferred.push_back(command);
                 self.send_deferred();
+            }
+            CommandBody::AnswerApproval { .. }
+            | CommandBody::SetAccessLevel { .. }
+            | CommandBody::SetPlanMode { .. }
+            | CommandBody::SetModel { .. }
+            | CommandBody::SetEffort { .. }
+            | CommandBody::StopSubagent { .. }
+            | CommandBody::BackgroundSubagent { .. }
+            | CommandBody::SteerSubagent { .. } => {
+                self.notice(NoticeLevel::Warning, "Stead can't do that with pi.");
             }
         }
     }

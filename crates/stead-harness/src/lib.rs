@@ -23,6 +23,7 @@
 #![deny(missing_docs)]
 
 pub mod adapter;
+mod blocks;
 pub mod capabilities;
 pub mod claude;
 pub mod command;

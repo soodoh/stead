@@ -21,11 +21,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
+use crate::blocks::BlockKind;
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
 use crate::command::{Command, CommandBody, CommandId};
 use crate::event::{
-    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
-    ToolCallId, ToolCallStatus, TurnOutcome,
+    Anchor, Event, EventKind, NativeSessionId, NoticeLevel, SubagentScope, ToolCallId,
+    ToolCallStatus, TurnOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
@@ -92,50 +93,6 @@ struct StreamingBlock {
 struct OpenCall {
     scope: Option<SubagentScope>,
     call_id: ToolCallId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum BlockKind {
-    Text,
-    Thinking,
-}
-
-impl BlockKind {
-    fn started(self, id: &str) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantMessageStarted {
-                message_id: MessageId::new(id),
-            },
-            Self::Thinking => EventKind::ReasoningStarted {
-                reasoning_id: ReasoningId::new(id),
-            },
-        }
-    }
-
-    fn delta(self, id: &str, delta: String) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantTextDelta {
-                message_id: MessageId::new(id),
-                delta,
-            },
-            Self::Thinking => EventKind::ReasoningDelta {
-                reasoning_id: ReasoningId::new(id),
-                delta,
-            },
-        }
-    }
-
-    fn finished(self, id: &str) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantMessageFinished {
-                message_id: MessageId::new(id),
-            },
-            Self::Thinking => EventKind::ReasoningFinished {
-                reasoning_id: ReasoningId::new(id),
-            },
-        }
-    }
 }
 
 impl ClaudeAdapter {

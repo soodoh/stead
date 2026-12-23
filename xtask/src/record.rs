@@ -4,7 +4,7 @@
 //!
 //! The adapter writes everything that goes to the Harness, so a replay of the transcript must
 //! write the same bytes. The format is described in
-//! `crates/stead-harness/tests/claude_replay.rs`.
+//! `crates/stead-harness/tests/replay/mod.rs`.
 //!
 //! Recording spends real tokens, on a cheap model, with the user's own login.
 

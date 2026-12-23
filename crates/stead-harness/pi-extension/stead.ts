@@ -21,7 +21,7 @@ import {
 
 /** What one RPC status line says. */
 type Report =
-	| { type: "session"; id: string; version: string; reason?: string }
+	| { type: "session"; id: string; version: string }
 	| { type: "entry"; id: string; role: string; timestamp: number };
 
 /** The status key and custom entry type that are Stead's. */
@@ -52,12 +52,7 @@ export default function stead(pi: ExtensionAPI): void {
 			known.add(entry.id);
 		}
 		if (ctx.mode === "rpc") {
-			report(ctx, {
-				type: "session",
-				id,
-				version: VERSION,
-				reason: event.reason,
-			});
+			report(ctx, { type: "session", id, version: VERSION });
 		} else if (ctx.mode === "tui" && from !== undefined && from !== id) {
 			await reportSwitch(ctx, { from, to: id, reason: event.reason });
 		}
@@ -159,8 +154,17 @@ function lastToKeep(session: SessionManager, target: string): string {
 		throw new Error(`this session has no entry ${target}`);
 	}
 	let last = target;
+	let at = target;
 	for (const { id, parentId, message } of session.getEntries()) {
-		if (parentId === last && message?.role === "toolResult") {
+		if (parentId !== at) {
+			continue;
+		}
+		if (message && message.role !== "toolResult") {
+			break;
+		}
+		// An extension can add entries of its own between the results.
+		at = id;
+		if (message) {
 			last = id;
 		}
 	}

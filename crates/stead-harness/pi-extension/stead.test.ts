@@ -134,7 +134,7 @@ test("RPC mode reports the session and then each new entry once", async () => {
 	session.add("user");
 	const pi = start(session, "rpc", "startup");
 	expect(await pi.emit("session_start")).toEqual([
-		{ type: "session", id: "s1", version: "1.10.0", reason: "startup" },
+		{ type: "session", id: "s1", version: "1.10.0" },
 	]);
 	expect(await pi.emit("message_start")).toEqual([]);
 	session.add("assistant");
@@ -180,6 +180,17 @@ test("a rewind keeps the target as the last entry, also once pi resumes", async 
 	// What a rewind left can come back.
 	await pi.rewind("e5");
 	expect(session.resumed()).toEqual(["e1", "e2", "e3", "e4", "e5"]);
+});
+
+test("a rewind keeps results that another extension's entries come between", async () => {
+	const session = new Session("s1");
+	session.add("assistant");
+	session.add("", { type: "custom", message: undefined });
+	session.add("toolResult");
+	session.add("", { type: "custom", message: undefined });
+	session.add("assistant");
+	await start(session, "rpc", "startup").rewind("e1");
+	expect(session.resumed()).toEqual(["e1", "e3"]);
 });
 
 test("a rewind to the end keeps the whole conversation", async () => {

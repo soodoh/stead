@@ -73,7 +73,7 @@ pub(super) enum WireEvent {
     ExtensionUiRequest {
         id: String,
     },
-    // A low-level run or model response inside a Turn. `agent_end` can be followed by more.
+    // The end of the agent's loop or a model response inside a Turn. More can follow either.
     AgentEnd,
     TurnStart,
     TurnEnd,
@@ -252,11 +252,7 @@ pub(super) enum Dialog {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Report {
     /// pi started in a session or moved to it.
-    Session {
-        id: String,
-        version: String,
-        reason: Option<String>,
-    },
+    Session { id: String, version: String },
     /// The message with this role and timestamp became an entry of the session.
     Entry {
         id: String,

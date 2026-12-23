@@ -207,8 +207,8 @@ fn report(report: &Value) -> Value {
     })
 }
 
-fn session_report(id: &str, version: &str, reason: &str) -> Value {
-    report(&json!({"type": "session", "id": id, "version": version, "reason": reason}))
+fn session_report(id: &str, version: &str) -> Value {
+    report(&json!({"type": "session", "id": id, "version": version}))
 }
 
 fn entry(id: &str, role: &str, timestamp: i64) -> Value {
@@ -353,10 +353,7 @@ fn started() -> PiAdapter {
     let mut adapter = PiAdapter::new(new_session());
     feed(
         &mut adapter,
-        &[
-            session_report(SESSION, "1.10.0", "startup"),
-            state(&json!({})),
-        ],
+        &[session_report(SESSION, "1.10.0"), state(&json!({}))],
     );
     let _ = adapter.drain_outputs();
     adapter
@@ -434,7 +431,7 @@ fn start(version: &str, data: &Value) -> Vec<Event> {
     );
     feed(
         &mut adapter,
-        &[session_report(SESSION, version, "startup"), state(data)],
+        &[session_report(SESSION, version), state(data)],
     );
     events(&mut adapter)
 }
@@ -716,6 +713,30 @@ fn a_turn_adds_up_what_its_responses_tools_and_compactions_used() {
 }
 
 #[test]
+fn a_compaction_before_the_prompt_counts_for_its_turn_and_one_asked_for_does_not() {
+    let used = json!({"usage": {"input": 7}});
+    let compacted =
+        |reason: &str| json!({"type": "compaction_end", "reason": reason, "result": used});
+    let mut adapter = started();
+    feed(&mut adapter, &[compacted("manual")]);
+    send(&mut adapter, "cmd-1", prompt("go"));
+    let lines = [
+        compacted("threshold"),
+        disposition("cmd-1", "started"),
+        agent_start(),
+        assistant_end(2, "stop", json!([])),
+        settled(false),
+    ];
+    feed(&mut adapter, &lines);
+    let events = events(&mut adapter);
+    let input_tokens = events.iter().find_map(|event| match event.kind {
+        EventKind::TurnUsage { input_tokens, .. } => Some(input_tokens),
+        _ => None,
+    });
+    assert_eq!(input_tokens, Some(17));
+}
+
+#[test]
 fn a_turn_ends_the_way_its_last_response_did() {
     for (stop_reason, expected) in [
         ("stop", finished(TurnOutcome::Completed)),
@@ -734,7 +755,7 @@ fn a_turn_ends_the_way_its_last_response_did() {
 }
 
 #[test]
-fn a_message_that_no_run_takes_gets_a_turn_of_its_own() {
+fn a_message_the_model_never_gets_has_a_turn_of_its_own() {
     // An extension handled it.
     let mut adapter = started();
     send(&mut adapter, "cmd-1", prompt("/hello"));
@@ -751,7 +772,7 @@ fn a_message_that_no_run_takes_gets_a_turn_of_its_own() {
     feed(&mut adapter, &[refusal("cmd-1", "no API key")]);
     assert_eq!(events(&mut adapter), turn(failed("no API key")));
 
-    // The run failed before it got to the message.
+    // pi stopped before it got to the message.
     let mut adapter = started();
     send(&mut adapter, "cmd-1", prompt("/hello"));
     feed(
@@ -899,20 +920,153 @@ fn an_interrupt_ends_the_turn_and_a_message_pi_had_not_taken_starts_the_next() {
     );
 }
 
+/// The records written since the last drain, without their command ids.
+fn records(adapter: &mut PiAdapter) -> Vec<Value> {
+    drain(adapter)
+        .1
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect()
+}
+
+fn abort(id: &str) -> Value {
+    json!({"id": id, "type": "abort"})
+}
+
 #[test]
-fn an_interrupt_waits_until_pi_has_started_on_the_prompt() {
+fn an_interrupt_that_comes_before_the_turn_is_repeated_once_pi_has_started_it() {
     let mut adapter = started();
     send(&mut adapter, "cmd-1", prompt("go"));
-    assert!(send(&mut adapter, "stop", CommandBody::Interrupt).is_empty());
-    feed(&mut adapter, &[disposition("cmd-1", "started")]);
-    let (_, records) = drain(&mut adapter);
+    // It stops a dialog or compaction that comes first, but not the prompt.
     assert_eq!(
-        records,
-        [(
-            Some("stop".to_owned()),
-            json!({"id": "stop", "type": "abort"})
-        )]
+        send(&mut adapter, "stop", CommandBody::Interrupt),
+        [abort("stop")]
     );
+    let name = dialog("d1", "input", &json!({"title": "Name?"}));
+    feed(&mut adapter, &[name, disposition("cmd-1", "started")]);
+    let cancelled = json!({"type": "extension_ui_response", "id": "d1", "cancelled": true});
+    assert_eq!(records(&mut adapter), [cancelled, abort("stead-2")]);
+
+    // It is over with that Turn.
+    let lines = [agent_start(), settled(true)];
+    feed(&mut adapter, &lines);
+    send_ignoring_events(&mut adapter, "cmd-2", prompt("next"));
+    feed(&mut adapter, &[disposition("cmd-2", "started")]);
+    assert!(records(&mut adapter).is_empty());
+}
+
+fn send_ignoring_events(adapter: &mut PiAdapter, id: &str, body: CommandBody) {
+    adapter.handle_command(Command::new(CommandId::new(id), body));
+    let _ = adapter.drain_outputs();
+}
+
+#[test]
+fn an_interrupt_also_stops_the_prompt_that_waits_for_a_compaction() {
+    let mut adapter = started();
+    let compact = CommandBody::Compact { instructions: None };
+    send(&mut adapter, "compact", compact);
+    assert!(send(&mut adapter, "cmd-1", prompt("go")).is_empty());
+    send(&mut adapter, "stop", CommandBody::Interrupt);
+    feed(&mut adapter, &[refusal("compact", "cancelled")]);
+    assert_eq!(
+        records(&mut adapter),
+        [prompt_record("cmd-1", "go", "followUp")]
+    );
+    feed(&mut adapter, &[disposition("cmd-1", "started")]);
+    assert_eq!(records(&mut adapter), [abort("stead-2")]);
+}
+
+#[test]
+fn an_interrupt_with_nothing_to_stop_leaves_the_next_prompt_alone() {
+    let mut adapter = started();
+    send(&mut adapter, "stop", CommandBody::Interrupt);
+    send(&mut adapter, "cmd-1", prompt("go"));
+    feed(&mut adapter, &[disposition("cmd-1", "started")]);
+    assert!(records(&mut adapter).is_empty());
+}
+
+#[test]
+fn a_message_the_next_prompt_took_along_is_not_sent_again() {
+    let mut adapter = in_turn();
+    send(&mut adapter, "steer", steer("wait"));
+    send(&mut adapter, "stop", CommandBody::Interrupt);
+    // pi gets this one after it has settled, but before the adapter asks for the queue back.
+    send(&mut adapter, "cmd-2", prompt("next"));
+    let lines = [
+        queues(&["wait"], &[]),
+        disposition("steer", "queued"),
+        assistant_end(2, "aborted", json!([])),
+        settled(true),
+        disposition("cmd-2", "started"),
+    ];
+    feed(&mut adapter, &lines);
+    // It takes the message with it, so there is nothing left to give back.
+    let lines = [
+        agent_start(),
+        user_end("next", 3),
+        queues(&[], &[]),
+        user_end("wait", 4),
+        response("stead-2", json!({"steering": [], "followUp": []})),
+        assistant_end(5, "stop", json!([])),
+        settled(false),
+    ];
+    feed(&mut adapter, &lines);
+    let (events, _) = drain(&mut adapter);
+    let echoed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::UserMessage { command_id, .. } => command_id.as_ref(),
+            _ => None,
+        })
+        .map(CommandId::as_str)
+        .collect();
+    assert_eq!(echoed, ["cmd-2", "steer"]);
+    assert!(adapter.drain_outputs().is_empty());
+}
+
+#[test]
+fn messages_with_the_same_text_are_told_apart() {
+    let mut adapter = in_turn();
+    send(&mut adapter, "first", steer("x"));
+    send(&mut adapter, "second", steer("x"));
+    let lines = [
+        queues(&["x"], &[]),
+        disposition("first", "queued"),
+        queues(&["x", "x"], &[]),
+        disposition("second", "queued"),
+    ];
+    feed(&mut adapter, &lines);
+    for (timestamp, (command_id, left)) in (5..).zip([("first", &["x"][..]), ("second", &[])]) {
+        let named = entry("e", "user", timestamp);
+        feed(
+            &mut adapter,
+            &[queues(left, &[]), user_end("x", timestamp), named],
+        );
+        assert_eq!(events(&mut adapter), [at("e", echo(Some(command_id), "x"))]);
+    }
+}
+
+#[test]
+fn a_message_queued_behind_a_prompt_that_fails_is_sent_again() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    send(&mut adapter, "cmd-2", prompt("and this"));
+    let lines = [
+        queues(&[], &["and this"]),
+        disposition("cmd-2", "queued"),
+        refusal("cmd-1", "compaction failed"),
+    ];
+    feed(&mut adapter, &lines);
+    let (_, written) = drain(&mut adapter);
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].1["type"], "clear_queue");
+    let cleared = json!({"steering": [], "followUp": ["and this"]});
+    feed(
+        &mut adapter,
+        &[queues(&[], &[]), response("stead-2", cleared)],
+    );
+    let again = prompt_record("cmd-2", "and this", "followUp");
+    assert_eq!(records(&mut adapter), [again]);
 }
 
 // --- Sessions -----------------------------------------------------------------------------
@@ -958,7 +1112,7 @@ fn a_fresh_session_switches_to_pis_new_one() {
     // pi would still give it to the old session.
     assert!(send(&mut adapter, "cmd-1", prompt("hi")).is_empty());
     let lines = [
-        session_report("new-id", "1.10.0", "new"),
+        session_report("new-id", "1.10.0"),
         response("fresh", json!({"cancelled": false})),
     ];
     feed(&mut adapter, &lines);
@@ -977,9 +1131,9 @@ fn a_fresh_session_switches_to_pis_new_one() {
     assert_eq!(records.len(), 1);
 
     // An extension's command can switch too.
-    feed(&mut adapter, &[session_report("third", "1.10.0", "resume")]);
+    feed(&mut adapter, &[session_report("third", "1.10.0")]);
     let (events, _) = drain(&mut adapter);
-    assert_eq!(events, [switched("new-id", "third", SwitchCause::Takeover)]);
+    assert_eq!(events, [switched("new-id", "third", SwitchCause::Harness)]);
 }
 
 #[test]
@@ -1066,10 +1220,7 @@ fn a_fork_at_an_item_is_cut_there_before_anything_else() {
     let mut adapter = forked(Some("e5"));
     let _ = adapter.drain_outputs();
     assert!(send(&mut adapter, "cmd-1", prompt("hi")).is_empty());
-    let start = [
-        session_report(SESSION, "1.10.0", "startup"),
-        state(&json!({})),
-    ];
+    let start = [session_report(SESSION, "1.10.0"), state(&json!({}))];
     feed(&mut adapter, &start);
     let (events, records) = drain(&mut adapter);
     let switched = event(EventKind::SessionSwitched {
