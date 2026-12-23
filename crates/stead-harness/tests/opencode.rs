@@ -7,6 +7,8 @@
 //! deliberate change to them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/session` and
 //! review the diff.
 
+mod session_checks;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,8 @@ use stead_harness::opencode::OpencodeReader;
 use stead_harness::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
 };
+
+use crate::session_checks::{check_home, check_session};
 
 const V1: &str = "1.19.6";
 const V2: &str = "2.6.7";
@@ -199,7 +203,14 @@ fn outcomes(events: &[SessionEvent]) -> Vec<TurnOutcome> {
 }
 
 #[test]
-fn a_full_read_tells_the_conversation_with_its_subagent() {
+fn every_session_passes_the_checks_of_every_reader() {
+    for version in [V1, V2] {
+        check_home(&Home::recorded(version).reader());
+    }
+}
+
+#[test]
+fn a_full_read_tells_only_that_the_subagent_started_and_finished() {
     let home = Home::recorded(V2);
     let (main, child) = home.main_and_child();
     let events = home.read(&main);
@@ -224,18 +235,6 @@ fn a_full_read_tells_the_conversation_with_its_subagent() {
             "assistant_message_started",
             "assistant_text_delta",
             "assistant_message_finished",
-            ">user_message",
-            ">assistant_message_started",
-            ">assistant_text_delta",
-            ">assistant_message_finished",
-            ">tool_call_started",
-            ">tool_call_finished",
-            ">reasoning_started",
-            ">reasoning_delta",
-            ">reasoning_finished",
-            ">assistant_message_started",
-            ">assistant_text_delta",
-            ">assistant_message_finished",
             "turn_finished",
             "subagent_finished",
             // The Subagent's report wakes the session for a second Turn.
@@ -273,7 +272,6 @@ fn a_full_read_tells_the_conversation_with_its_subagent() {
                 ..
             } => {
                 assert_eq!(subagent, &scope);
-                assert_eq!(event.scope, None);
                 assert!(call_id.is_some());
                 assert_eq!(agent_type.as_deref(), Some("general"));
             }
@@ -286,9 +284,80 @@ fn a_full_read_tells_the_conversation_with_its_subagent() {
                 assert_eq!(outcome, &SubagentOutcome::Completed);
                 assert!(result.as_deref().unwrap().contains("49"));
             }
-            _ => assert!(event.scope.is_none() || event.scope.as_ref() == Some(&scope)),
+            _ => {}
         }
     }
+}
+
+#[test]
+fn a_subagents_session_reads_as_its_conversation_in_its_scope() {
+    let home = Home::recorded(V2);
+    let (_, child) = home.main_and_child();
+    let events = home.read(&child);
+
+    assert_eq!(
+        shape(&events),
+        [
+            ">user_message",
+            ">assistant_message_started",
+            ">assistant_text_delta",
+            ">assistant_message_finished",
+            ">tool_call_started",
+            ">tool_call_finished",
+            ">reasoning_started",
+            ">reasoning_delta",
+            ">reasoning_finished",
+            ">assistant_message_started",
+            ">assistant_text_delta",
+            ">assistant_message_finished",
+        ]
+    );
+    let scope = Some(SubagentScope::new(child.as_str()));
+    assert!(events.iter().all(|event| event.event.scope == scope));
+}
+
+/// Adds a Subagent of `parent` to a 2.x database: a session with a prompt, an answer and the end.
+fn add_subagent(home: &Home, id: &str, parent: &NativeSessionId) {
+    let time = 1_798_012_508_000_i64;
+    home.execute(&format!(
+        "CREATE TEMP TABLE added AS SELECT * FROM session_v2 WHERE id = '{parent}'; \
+         UPDATE added SET id = '{id}', parent_id = '{parent}', time_created = {time}; \
+         INSERT INTO session_v2 SELECT * FROM added; \
+         INSERT INTO session_message VALUES \
+         ('msg_{id}_asked', '{id}', 'user', 1, {time}, {time}, '{{\"text\":\"look\"}}'), \
+         ('msg_{id}_said', '{id}', 'assistant', 2, {time} + 1, {time} + 1, \
+         '{{\"finish\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"found\"}}]}}'), \
+         ('msg_{id}_idle', '{id}', 'idle', 3, {time} + 2, {time} + 2, \
+         '{{\"outcome\":\"succeeded\"}}')"
+    ));
+}
+
+#[test]
+fn a_nested_subagent_is_told_by_the_session_that_started_it() {
+    let home = Home::recorded(V2);
+    let (main, child) = home.main_and_child();
+    let before = shape(&home.read(&main));
+    add_subagent(&home, "ses_nested", &child);
+
+    check_home(&home.reader());
+
+    assert_eq!(shape(&home.read(&main)), before);
+    let scope = Some(SubagentScope::new(child.as_str()));
+    let nested = SubagentScope::new("ses_nested");
+    let told: Vec<Event> = home
+        .read(&child)
+        .into_iter()
+        .map(|event| event.event)
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                EventKind::SubagentStarted { subagent, .. }
+                | EventKind::SubagentFinished { subagent, .. } if *subagent == nested
+            )
+        })
+        .collect();
+    assert_eq!(told.len(), 2);
+    assert!(told.iter().all(|event| event.scope == scope));
 }
 
 #[test]
@@ -331,8 +400,6 @@ fn a_tool_call_carries_its_input_and_result() {
         result,
         Some(json!("Read file notes.txt, lines 1-3\n1: 12\n2: 7\n3: 30"))
     );
-    // Read on its own, the Subagent's session is an ordinary one.
-    assert!(events.iter().all(|event| event.event.scope.is_none()));
 }
 
 #[test]
@@ -355,42 +422,18 @@ fn a_1x_database_reads_the_same_conversation() {
     );
     assert_eq!(shape.last().unwrap(), "turn_finished");
     assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
-    for expected in [
-        "subagent_started",
-        ">tool_call_finished",
-        "subagent_finished",
-    ] {
+    for expected in ["subagent_started", "subagent_finished"] {
         assert!(shape.iter().any(|kind| kind == expected), "{expected}");
     }
     assert!(prompts(&events)[0].contains("Start a general subagent"));
     assert!(texts(&events).last().unwrap().contains("49"));
-    let scope = SubagentScope::new(child.as_str());
-    assert!(
-        events
-            .iter()
-            .any(|event| event.event.scope == Some(scope.clone()))
-    );
-}
+    assert!(events.iter().all(|event| event.event.scope.is_none()));
 
-#[test]
-fn reading_from_an_anchor_returns_only_what_follows_its_record() {
-    for version in [V1, V2] {
-        let home = Home::recorded(version);
-        let (main, _) = home.main_and_child();
-        let all = home.read(&main);
-
-        // Every anchor, including those of the Subagent's records.
-        for (index, event) in all.iter().enumerate() {
-            let anchor = event.event.anchor.clone().unwrap();
-            let last = all
-                .iter()
-                .rposition(|other| other.event.anchor.as_ref() == Some(&anchor))
-                .unwrap();
-            assert!(last >= index);
-            let rest = home.reader().read(&main, Some(&anchor)).unwrap();
-            assert_eq!(rest, all[last + 1..], "{version}: {anchor:?}");
-        }
-    }
+    let scope = Some(SubagentScope::new(child.as_str()));
+    let own = home.read(&child);
+    assert!(prompts(&own)[0].contains("notes.txt"));
+    assert!(own.iter().all(|event| event.event.scope == scope));
+    assert_eq!(outcomes(&own), []);
 }
 
 #[test]
@@ -535,7 +578,7 @@ fn a_turn_left_running_long_ago_is_not_being_written() {
 }
 
 #[test]
-fn an_unanswered_prompt_leaves_the_turn_open_only_while_it_is_being_written() {
+fn an_unanswered_prompt_leaves_the_turn_open_however_long_ago_it_was_sent() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let insert = |time: i64| {
@@ -559,23 +602,46 @@ fn an_unanswered_prompt_leaves_the_turn_open_only_while_it_is_being_written() {
     assert_eq!(shape(&events).last().unwrap(), "user_message");
     assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
 
-    // Long after, nothing is going to answer it.
+    // Long after, the prompt is still the last thing in the session.
     insert(1_798_100_000_000);
     home.execute(
         "UPDATE session SET time_updated = 0; UPDATE message SET time_updated = 0; \
          UPDATE part SET time_updated = 0",
     );
     assert!(home.discover().iter().all(|session| !session.being_written));
-    assert_eq!(
-        outcomes(&home.read(&main)),
-        [TurnOutcome::Completed, TurnOutcome::Interrupted]
-    );
+    let later = home.read(&main);
+    assert_eq!(shape(&later), shape(&events));
+    assert_eq!(outcomes(&later), [TurnOutcome::Completed]);
+    check_session(&home.reader(), &main);
+}
+
+#[test]
+fn an_unfinished_step_at_the_end_leaves_a_turn_and_a_subagent_open() {
+    let home = Home::recorded(V2);
+    let (main, child) = home.main_and_child();
+    // Both died in their last step, long ago, before writing the end.
+    home.execute(&format!(
+        "DELETE FROM session_message WHERE type = 'idle' AND (session_id = '{child}' OR seq = 41); \
+         UPDATE session_message SET data = json_remove(data, '$.finish', '$.time.completed') \
+         WHERE (session_id = '{main}' AND seq = 33) OR (session_id = '{child}' AND seq = 15); \
+         UPDATE session_v2 SET time_busy = 1, time_idle = NULL, time_updated = 0; \
+         UPDATE session_message SET time_updated = 0; UPDATE session_part SET time_updated = 0"
+    ));
+
+    check_home(&home.reader());
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+    let shape = shape(&events);
+    assert!(shape.contains(&"subagent_started".to_owned()));
+    assert!(!shape.contains(&"subagent_finished".to_owned()));
 }
 
 #[test]
 fn a_staged_revert_takes_its_subagents_with_it() {
     let home = Home::recorded(V2);
-    let (main, _) = home.main_and_child();
+    let (main, child) = home.main_and_child();
+    add_subagent(&home, "ses_nested", &child);
     let prompt = home.read(&main)[0].event.anchor.clone().unwrap();
     home.execute(&format!(
         "UPDATE session_v2 SET revert = '{{\"messageID\":\"{}\"}}' WHERE id = '{main}'",
@@ -583,6 +649,13 @@ fn a_staged_revert_takes_its_subagents_with_it() {
     ));
 
     assert_eq!(home.read(&main), []);
+    // What was taken back isn't listed either, down to the Subagents' own.
+    assert!(
+        home.discover()
+            .iter()
+            .all(|session| session.parent.is_none())
+    );
+    check_home(&home.reader());
 }
 
 #[test]
@@ -772,7 +845,6 @@ fn a_shell_command_2x_imported_from_1x_reads_outside_any_turn() {
             "tool_call_finished",
             "turn_started",
             "user_message",
-            "turn_finished",
         ]
     );
     assert_tells_the_command(&events);
@@ -948,6 +1020,7 @@ fn sessions_2x_has_not_brought_over_yet_are_read_from_1x() {
     for session in sessions {
         assert!(!home.read(&session.session_id).is_empty());
     }
+    check_home(&home.reader());
 
     // Once it has, what is only in 1.x's tables was deleted since.
     home.execute("UPDATE kv SET value = '{\"phase\":\"completed\"}'");
@@ -991,13 +1064,16 @@ fn a_message_that_is_not_json_flags_only_its_session() {
         .filter(|session| matches!(session.flagged, Some(FlagReason::Undecodable { .. })))
         .map(|session| session.session_id)
         .collect();
-    // The parent's conversation includes the Subagent's, so it can't be read either.
-    assert_eq!(flagged.len(), 2);
-    assert!(flagged.contains(&main) && flagged.contains(&child));
+    assert_eq!(flagged, std::slice::from_ref(&child));
     assert!(matches!(
         home.reader().read(&child, None),
         Err(ReaderError::Flagged(FlagReason::Undecodable { .. }))
     ));
+    // The parent still tells that it started it, but not how it ended.
+    let shape = shape(&home.read(&main));
+    assert!(shape.contains(&"subagent_started".to_owned()));
+    assert!(!shape.contains(&"subagent_finished".to_owned()));
+    check_home(&home.reader());
 }
 
 #[test]
@@ -1010,7 +1086,7 @@ fn a_column_of_the_wrong_type_flags_only_its_session() {
 
     let sessions = home.discover();
     assert_eq!(sessions.len(), 3);
-    assert_eq!(sessions.iter().filter(|s| s.flagged.is_some()).count(), 2);
+    assert_eq!(sessions.iter().filter(|s| s.flagged.is_some()).count(), 1);
 }
 
 #[test]
