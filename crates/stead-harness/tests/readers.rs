@@ -16,53 +16,55 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use stead_harness::NativeSessionId;
 use stead_harness::reader::{GrowthCheck, SessionReader};
 use syn::visit::{self, Visit};
 
 use crate::session_checks::{check_growth, check_home};
 
 /// One entry per reader, which runs the checks on its pinned sessions. Add a new reader here,
-/// with [`home_and_growth`] when it is a `GrowthCheck` and [`home`] when it isn't.
+/// with [`check_reader_and_growth`] when it is a `GrowthCheck` and [`check_reader`] when it
+/// isn't.
 const READERS: &[fn() -> Checked] = &[agy, opencode, pi];
 
 fn agy() -> Checked {
-    home_and_growth(&agy_home::Home::pinned().reader())
+    check_reader_and_growth(&agy_home::Home::pinned().reader())
 }
 
 fn opencode() -> Checked {
     use opencode_home::{Home, V1, V2};
-    home(&Home::recorded(V1).reader());
-    home(&Home::recorded(V2).reader())
+    check_reader(&Home::recorded(V1).reader());
+    check_reader(&Home::recorded(V2).reader())
 }
 
 fn pi() -> Checked {
-    home_and_growth(&pi_home::Home::pinned().reader())
+    check_reader_and_growth(&pi_home::Home::pinned().reader())
 }
 
 /// Which reader an entry of [`READERS`] checked, and how.
 struct Checked {
-    reader: &'static str,
+    reader: String,
     growth: bool,
 }
 
 /// Runs `check_home`.
-fn home<R: SessionReader>(reader: &R) -> Checked {
+fn check_reader<R: SessionReader>(reader: &R) -> Checked {
+    // The name without its modules and type parameters.
+    let name = type_name::<R>().split('<').next().unwrap();
+    let name = name.rsplit("::").next().unwrap().to_owned();
+    assert!(!readable(reader).is_empty(), "{name}: no pinned session");
     check_home(reader);
-    let name = type_name::<R>();
     Checked {
-        reader: name.rsplit("::").next().unwrap(),
+        reader: name,
         growth: false,
     }
 }
 
 /// Runs `check_home`, and `check_growth` on every readable session.
-fn home_and_growth<R: GrowthCheck>(reader: &R) -> Checked {
-    let checked = home(reader);
-    let mut sessions = reader.discover().unwrap();
-    sessions.retain(|session| session.flagged.is_none());
-    assert!(!sessions.is_empty(), "{}: no session", checked.reader);
-    for session in sessions {
-        check_growth(reader, &session.session_id);
+fn check_reader_and_growth<R: GrowthCheck>(reader: &R) -> Checked {
+    let checked = check_reader(reader);
+    for session in readable(reader) {
+        check_growth(reader, &session);
     }
     Checked {
         growth: true,
@@ -70,40 +72,46 @@ fn home_and_growth<R: GrowthCheck>(reader: &R) -> Checked {
     }
 }
 
+fn readable(reader: &dyn SessionReader) -> Vec<NativeSessionId> {
+    let sessions = reader.discover().unwrap().into_iter();
+    sessions
+        .filter(|session| session.flagged.is_none())
+        .map(|session| session.session_id)
+        .collect()
+}
+
 #[test]
 fn every_reader_runs_through_the_checks_of_every_reader() {
-    let mut listed = BTreeSet::new();
-    let mut with_growth = BTreeSet::new();
+    let mut listed = Impls::default();
     for check in READERS {
         let checked = check();
-        listed.insert(checked.reader.to_owned());
         if checked.growth {
-            with_growth.insert(checked.reader.to_owned());
+            listed.growth.insert(checked.reader.clone());
         }
+        listed.readers.insert(checked.reader);
     }
 
-    let mut impls = Impls::default();
-    impls.scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
-    for name in &impls.readers {
+    let mut found = Impls::default();
+    found.scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    for name in &found.readers {
         assert!(
-            listed.contains(name),
+            listed.readers.contains(name),
             "{name} implements SessionReader: add it to READERS in tests/readers.rs"
         );
     }
-    for name in &impls.growth {
+    for name in &found.growth {
         assert!(
-            with_growth.contains(name),
-            "{name} implements GrowthCheck: check it with home_and_growth in READERS in \
+            listed.growth.contains(name),
+            "{name} implements GrowthCheck: check it with check_reader_and_growth in READERS in \
              tests/readers.rs"
         );
     }
     // A scan that finds too little must not pass for one with nothing to complain about.
-    assert_eq!(impls.readers, listed);
-    assert_eq!(impls.growth, with_growth);
+    assert_eq!(found, listed);
 }
 
-/// The types that `src` implements the reader traits for.
-#[derive(Default)]
+/// The names of the types that implement each reader trait.
+#[derive(Debug, Default, PartialEq)]
 struct Impls {
     readers: BTreeSet<String>,
     growth: BTreeSet<String>,
@@ -131,16 +139,23 @@ impl<'ast> Visit<'ast> for Impls {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         if let Some((_, implemented, _)) = &node.trait_ {
             let implemented = &implemented.segments.last().unwrap().ident;
-            let set = match TRAITS.iter().position(|name| implemented == name) {
-                Some(0) => Some(&mut self.readers),
-                Some(_) => Some(&mut self.growth),
-                None => None,
+            let set = if implemented == "SessionReader" {
+                Some(&mut self.readers)
+            } else if implemented == "GrowthCheck" {
+                Some(&mut self.growth)
+            } else {
+                None
             };
             if let Some(set) = set {
                 let syn::Type::Path(of) = &*node.self_ty else {
                     panic!("{implemented} is implemented for a type without a name");
                 };
-                set.insert(of.path.segments.last().unwrap().ident.to_string());
+                let name = of.path.segments.last().unwrap().ident.to_string();
+                // `READERS` tells readers apart by their names alone.
+                assert!(
+                    set.insert(name.clone()),
+                    "{implemented} is implemented for two types named {name}: rename one"
+                );
             }
         }
         visit::visit_item_impl(self, node);
