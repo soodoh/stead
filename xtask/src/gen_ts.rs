@@ -2,15 +2,17 @@
 //!
 //! `stead-protocol` owns the schema (ADR 0011, ADR 0014). With its `ts` feature, every wire
 //! type derives `ts_rs::TS` with serde compatibility, so the generated types follow the serde
-//! wire shape: internally tagged enums with a `type` field and snake_case names. The module
+//! wire shape, whose conventions `stead-protocol`'s crate docs give. The module
 //! declares [`ControlFrame`] and every type it reaches, so a new wire type is generated as
-//! soon as a control frame can carry it. CI fails when the committed copy is stale.
+//! soon as a control frame can carry it. It also declares [`ThreadLayout`], which no control
+//! frame carries yet. CI fails when the committed copy is stale.
 
 use std::any::TypeId;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use stead_protocol::ControlFrame;
+use stead_protocol::layout::ThreadLayout;
 use ts_rs::{Config, TS, TypeVisitor};
 
 /// The generated module, relative to the workspace root.
@@ -30,6 +32,7 @@ pub fn render() -> String {
         by_name: BTreeMap::new(),
     };
     declarations.visit::<ControlFrame>();
+    declarations.visit::<ThreadLayout>();
     let mut module = HEADER.to_owned();
     for declaration in declarations.by_name.values() {
         module.push('\n');
@@ -178,8 +181,37 @@ mod tests {
 
     #[test]
     fn values_the_wire_carries_as_strings_are_strings() {
-        for name in ["Timestamp", "Ulid", "UuidV7", "Nonce", "ThreadId"] {
+        for name in [
+            "Timestamp",
+            "Ulid",
+            "UuidV7",
+            "Nonce",
+            "ThreadId",
+            "TerminalId",
+            "TabId",
+        ] {
             assert_eq!(declaration(name), format!("export type {name} = string;"));
+        }
+    }
+
+    #[test]
+    fn a_layout_is_version_1_with_tabs_told_by_kind_and_nodes_told_by_their_fields() {
+        for (name, expected) in [
+            (
+                "ThreadLayout",
+                "{ version: LayoutVersion, revision: number, conversation_pane: ConversationPane | null, tabs: Array<Tab>, }",
+            ),
+            ("LayoutVersion", "1"),
+            (
+                "Tab",
+                r#"{ id: TabId, } & ({ "kind": "terminal", name: string | null, root: LayoutNode, } | { "kind": "takeover", terminal: TerminalId, })"#,
+            ),
+            ("LayoutNode", "PaneNode | SplitNode"),
+        ] {
+            assert_eq!(
+                declaration(name),
+                format!("export type {name} = {expected};")
+            );
         }
     }
 
