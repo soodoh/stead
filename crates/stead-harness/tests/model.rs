@@ -1,19 +1,31 @@
-//! Public-seam tests for the M1 event, command, launch spec, and capability models.
+//! Public-seam tests for the event, command, launch spec, capability, and Migration discovery
+//! models.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use stead_harness::capabilities::{
-    Capabilities, Capability, HarnessVersion, InvalidVersionRangeError, NativeSessionSynthesis,
-    TestedVersionRange, VersionCheck,
+    AccessLevel, Capabilities, Capability, HarnessVersion, InvalidVersionRangeError,
+    NativeSessionSynthesis, TestedVersionRange, VersionCheck,
 };
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, AnchorKind, Event, EventKind, MessageId, NativeSessionId, ReasoningId, SubagentScope,
-    ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+    Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
+    NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
 };
-use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchSpec};
+use stead_harness::launch::{
+    HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchProfile, LaunchSpec,
+    OneShotLaunchRequest, ProbeKind, ProbeLaunchRequest, ProbeReport, TakeoverLaunchRequest,
+    UsageWindow,
+};
+use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionEvent};
+use stead_harness::request::{
+    ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer, QuestionId,
+    QuestionOption, RequestId,
+};
+use stead_harness::time::Timestamp;
 
 fn assert_json_roundtrip<T>(value: &T, expected_json: Value)
 where
@@ -51,8 +63,21 @@ fn capabilities_narrowing_intersects_static_and_live_without_widening() {
 
 #[test]
 fn capabilities_serialize_as_sorted_snake_case_list() {
-    let caps = Capabilities::from_iter([Capability::Interrupt, Capability::Streaming]);
-    assert_json_roundtrip(&caps, json!(["streaming", "interrupt"]));
+    let caps = Capabilities::from_iter([
+        Capability::Rewind,
+        Capability::AutoAcceptEditsAccess,
+        Capability::Interrupt,
+        Capability::Streaming,
+    ]);
+    assert_json_roundtrip(
+        &caps,
+        json!([
+            "streaming",
+            "interrupt",
+            "auto_accept_edits_access",
+            "rewind"
+        ]),
+    );
 }
 
 #[test]
@@ -432,4 +457,681 @@ fn launch_spec_and_headless_requests_are_plain_data_and_roundtrip() {
             "session": { "type": "resume", "session_id": "sess-old" }
         }),
     );
+}
+
+#[test]
+fn approval_and_question_events_carry_a_request_id_and_what_can_be_answered() {
+    assert_json_roundtrip(
+        &Event::new(EventKind::ApprovalRequested {
+            request_id: RequestId::new("req-1"),
+            call_id: Some(ToolCallId::new("toolu_1")),
+            title: "Run cargo test".to_owned(),
+            reason: Some("needs the network".to_owned()),
+            input: json!({ "command": "cargo test" }),
+            options: vec![
+                ApprovalOption {
+                    id: OptionId::new("allow"),
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow".to_owned(),
+                },
+                ApprovalOption {
+                    id: OptionId::new("always"),
+                    kind: ApprovalOptionKind::AllowAlways,
+                    label: "Always allow cargo test".to_owned(),
+                },
+                ApprovalOption {
+                    id: OptionId::new("deny"),
+                    kind: ApprovalOptionKind::DenyOnce,
+                    label: "Deny".to_owned(),
+                },
+                ApprovalOption {
+                    id: OptionId::new("never"),
+                    kind: ApprovalOptionKind::DenyAlways,
+                    label: "Never allow".to_owned(),
+                },
+            ],
+        })
+        .with_scope(SubagentScope::new("toolu_parent")),
+        json!({
+            "scope": "toolu_parent",
+            "type": "approval_requested",
+            "request_id": "req-1",
+            "call_id": "toolu_1",
+            "title": "Run cargo test",
+            "reason": "needs the network",
+            "input": { "command": "cargo test" },
+            "options": [
+                { "id": "allow", "kind": "allow_once", "label": "Allow" },
+                { "id": "always", "kind": "allow_always", "label": "Always allow cargo test" },
+                { "id": "deny", "kind": "deny_once", "label": "Deny" },
+                { "id": "never", "kind": "deny_always", "label": "Never allow" }
+            ]
+        }),
+    );
+
+    assert_json_roundtrip(
+        &Event::new(EventKind::QuestionAsked {
+            request_id: RequestId::new("req-2"),
+            call_id: None,
+            questions: vec![Question {
+                id: QuestionId::new("q-1"),
+                header: Some("Database".to_owned()),
+                text: "Which database?".to_owned(),
+                options: vec![QuestionOption {
+                    id: OptionId::new("sqlite"),
+                    label: "SQLite".to_owned(),
+                    description: Some("One file".to_owned()),
+                }],
+                multi_select: true,
+                free_text: true,
+            }],
+        }),
+        json!({
+            "type": "question_asked",
+            "request_id": "req-2",
+            "questions": [{
+                "id": "q-1",
+                "header": "Database",
+                "text": "Which database?",
+                "options": [{ "id": "sqlite", "label": "SQLite", "description": "One file" }],
+                "multi_select": true,
+                "free_text": true
+            }]
+        }),
+    );
+
+    assert_json_roundtrip(
+        &Event::new(EventKind::RequestWithdrawn {
+            request_id: RequestId::new("req-2"),
+        }),
+        json!({ "type": "request_withdrawn", "request_id": "req-2" }),
+    );
+}
+
+#[test]
+fn plan_todo_and_title_events_carry_the_whole_new_value() {
+    assert_json_roundtrip(
+        &Event::new(EventKind::PlanUpdated {
+            plan: PlanContent::Markdown {
+                text: "1. Do it".to_owned(),
+            },
+        }),
+        json!({ "type": "plan_updated", "plan": { "type": "markdown", "text": "1. Do it" } }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::PlanUpdated {
+            plan: PlanContent::Steps {
+                steps: vec![TodoItem::new("Read", TodoStatus::Completed)],
+            },
+        }),
+        json!({
+            "type": "plan_updated",
+            "plan": { "type": "steps", "steps": [{ "text": "Read", "status": "completed" }] }
+        }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::TodoUpdated {
+            items: vec![
+                TodoItem::new("Write", TodoStatus::InProgress),
+                TodoItem::new("Test", TodoStatus::Pending),
+            ],
+        }),
+        json!({
+            "type": "todo_updated",
+            "items": [
+                { "text": "Write", "status": "in_progress" },
+                { "text": "Test", "status": "pending" }
+            ]
+        }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::TitleChanged {
+            title: "Fix the build".to_owned(),
+        }),
+        json!({ "type": "title_changed", "title": "Fix the build" }),
+    );
+}
+
+#[test]
+fn usage_events_carry_tokens_reset_time_and_cost() {
+    assert_json_roundtrip(
+        &Event::new(EventKind::ContextUsage {
+            used_tokens: 53_000,
+            window_tokens: Some(200_000),
+        }),
+        json!({ "type": "context_usage", "used_tokens": 53_000, "window_tokens": 200_000 }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::UsageLimit {
+            limit: Some("five_hour".to_owned()),
+            resets_at: Some(Timestamp::from_unix_millis(1_797_000_000_000)),
+        }),
+        json!({
+            "type": "usage_limit",
+            "limit": "five_hour",
+            "resets_at": 1_797_000_000_000_i64
+        }),
+    );
+    // The usage and cost of a recorded Claude 2.1.348 Turn.
+    assert_json_roundtrip(
+        &Event::new(EventKind::TurnUsage {
+            input_tokens: 4,
+            cache_read_tokens: 2831,
+            cache_write_tokens: 462,
+            output_tokens: 995,
+            model: "claude-haiku-5-5".to_owned(),
+            cost: Cost::from_amount(0.000_583_96, "USD"),
+        }),
+        json!({
+            "type": "turn_usage",
+            "input_tokens": 4,
+            "cache_read_tokens": 2831,
+            "cache_write_tokens": 462,
+            "output_tokens": 995,
+            "model": "claude-haiku-5-5",
+            "cost": { "nanos": 583_960, "currency": "USD" }
+        }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::TurnUsage {
+            input_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 2,
+            model: "local".to_owned(),
+            cost: None,
+        }),
+        json!({
+            "type": "turn_usage",
+            "input_tokens": 1,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 2,
+            "model": "local"
+        }),
+    );
+}
+
+#[test]
+fn a_cost_is_only_built_from_an_amount_that_can_be_one() {
+    let cost = Cost::from_amount(0.045, "EUR").expect("a valid amount");
+    assert_eq!((cost.nanos, cost.currency.as_str()), (45_000_000, "EUR"));
+    assert_eq!(
+        Cost::from_amount(0.0, "USD").map(|cost| cost.nanos),
+        Some(0)
+    );
+    for amount in [-0.01, f64::NAN, f64::INFINITY, 1e30] {
+        assert_eq!(Cost::from_amount(amount, "USD"), None, "{amount}");
+    }
+}
+
+#[test]
+fn subagent_events_name_the_subagent_apart_from_the_scope_that_started_it() {
+    assert_json_roundtrip(
+        &Event::new(EventKind::SubagentStarted {
+            subagent: SubagentScope::new("toolu_child"),
+            call_id: Some(ToolCallId::new("toolu_child")),
+            description: "Review the diff".to_owned(),
+            agent_type: Some("reviewer".to_owned()),
+            prompt: Some("Review it".to_owned()),
+        })
+        .with_scope(SubagentScope::new("toolu_parent")),
+        json!({
+            "scope": "toolu_parent",
+            "type": "subagent_started",
+            "subagent": "toolu_child",
+            "call_id": "toolu_child",
+            "description": "Review the diff",
+            "agent_type": "reviewer",
+            "prompt": "Review it"
+        }),
+    );
+    for (outcome, expected) in [
+        (SubagentOutcome::Completed, json!({ "type": "completed" })),
+        (
+            SubagentOutcome::Failed {
+                error: "no quota".to_owned(),
+            },
+            json!({ "type": "failed", "error": "no quota" }),
+        ),
+        (SubagentOutcome::Stopped, json!({ "type": "stopped" })),
+    ] {
+        assert_json_roundtrip(
+            &Event::new(EventKind::SubagentFinished {
+                subagent: SubagentScope::new("toolu_child"),
+                outcome,
+                result: Some("LGTM".to_owned()),
+            }),
+            json!({
+                "type": "subagent_finished",
+                "subagent": "toolu_child",
+                "outcome": expected,
+                "result": "LGTM"
+            }),
+        );
+    }
+}
+
+#[test]
+fn session_mode_model_command_and_notice_events_roundtrip() {
+    for (cause, expected) in [
+        (SwitchCause::FreshSession, "fresh_session"),
+        (SwitchCause::Takeover, "takeover"),
+        (SwitchCause::Fork, "fork"),
+    ] {
+        assert_json_roundtrip(
+            &Event::new(EventKind::SessionSwitched {
+                from: NativeSessionId::new("sess-1"),
+                to: NativeSessionId::new("sess-2"),
+                cause,
+            }),
+            json!({
+                "type": "session_switched",
+                "from": "sess-1",
+                "to": "sess-2",
+                "cause": expected
+            }),
+        );
+    }
+    assert_json_roundtrip(
+        &Event::new(EventKind::ModeChanged {
+            access_level: Some(AccessLevel::AutoAcceptEdits),
+            plan_mode: true,
+        }),
+        json!({
+            "type": "mode_changed",
+            "access_level": "auto_accept_edits",
+            "plan_mode": true
+        }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::ModelChanged {
+            model: "claude-opus-5-5".to_owned(),
+            effort: Some("high".to_owned()),
+        }),
+        json!({ "type": "model_changed", "model": "claude-opus-5-5", "effort": "high" }),
+    );
+    assert_json_roundtrip(
+        &Event::new(EventKind::CommandsChanged {
+            commands: vec![
+                HarnessCommand {
+                    name: "compact".to_owned(),
+                    kind: HarnessCommandKind::Command,
+                    description: Some("Compact the conversation".to_owned()),
+                    argument_hint: Some("[instructions]".to_owned()),
+                },
+                HarnessCommand {
+                    name: "tdd".to_owned(),
+                    kind: HarnessCommandKind::Skill,
+                    description: None,
+                    argument_hint: None,
+                },
+            ],
+        }),
+        json!({
+            "type": "commands_changed",
+            "commands": [
+                {
+                    "name": "compact",
+                    "kind": "command",
+                    "description": "Compact the conversation",
+                    "argument_hint": "[instructions]"
+                },
+                { "name": "tdd", "kind": "skill" }
+            ]
+        }),
+    );
+    for (level, expected) in [
+        (NoticeLevel::Info, "info"),
+        (NoticeLevel::Warning, "warning"),
+        (NoticeLevel::Error, "error"),
+    ] {
+        assert_json_roundtrip(
+            &Event::new(EventKind::Notice {
+                level,
+                text: "careful".to_owned(),
+            }),
+            json!({ "type": "notice", "level": expected, "text": "careful" }),
+        );
+    }
+}
+
+#[test]
+fn m2_commands_roundtrip_with_their_command_id() {
+    let request_id = RequestId::new("req-1");
+    let subagent = SubagentScope::new("toolu_child");
+    let cases = [
+        (
+            CommandBody::Steer {
+                content: vec![ContentBlock::text("also the docs")],
+            },
+            json!({ "type": "steer", "content": [{ "type": "text", "text": "also the docs" }] }),
+        ),
+        (
+            CommandBody::AnswerApproval {
+                request_id: request_id.clone(),
+                option_id: OptionId::new("deny"),
+                message: Some("use bun".to_owned()),
+            },
+            json!({
+                "type": "answer_approval",
+                "request_id": "req-1",
+                "option_id": "deny",
+                "message": "use bun"
+            }),
+        ),
+        (
+            CommandBody::AnswerQuestion {
+                request_id: request_id.clone(),
+                answers: vec![
+                    QuestionAnswer {
+                        question_id: QuestionId::new("q-1"),
+                        selected: vec![OptionId::new("sqlite")],
+                        text: None,
+                    },
+                    QuestionAnswer {
+                        question_id: QuestionId::new("q-2"),
+                        selected: Vec::new(),
+                        text: Some("neither".to_owned()),
+                    },
+                ],
+            },
+            json!({
+                "type": "answer_question",
+                "request_id": "req-1",
+                "answers": [
+                    { "question_id": "q-1", "selected": ["sqlite"] },
+                    { "question_id": "q-2", "text": "neither" }
+                ]
+            }),
+        ),
+        (
+            CommandBody::DismissQuestion { request_id },
+            json!({ "type": "dismiss_question", "request_id": "req-1" }),
+        ),
+        (
+            CommandBody::SetPlanMode { enabled: true },
+            json!({ "type": "set_plan_mode", "enabled": true }),
+        ),
+        (
+            CommandBody::SetModel {
+                model: "opus".to_owned(),
+            },
+            json!({ "type": "set_model", "model": "opus" }),
+        ),
+        (
+            CommandBody::SetEffort {
+                effort: "high".to_owned(),
+            },
+            json!({ "type": "set_effort", "effort": "high" }),
+        ),
+        (
+            CommandBody::Compact {
+                instructions: Some("keep the plan".to_owned()),
+            },
+            json!({ "type": "compact", "instructions": "keep the plan" }),
+        ),
+        (
+            CommandBody::Compact { instructions: None },
+            json!({ "type": "compact" }),
+        ),
+        (
+            CommandBody::Rename {
+                title: "Docs".to_owned(),
+            },
+            json!({ "type": "rename", "title": "Docs" }),
+        ),
+        (
+            CommandBody::FreshSession,
+            json!({ "type": "fresh_session" }),
+        ),
+        (
+            CommandBody::StopSubagent {
+                subagent: subagent.clone(),
+            },
+            json!({ "type": "stop_subagent", "subagent": "toolu_child" }),
+        ),
+        (
+            CommandBody::BackgroundSubagent {
+                subagent: subagent.clone(),
+            },
+            json!({ "type": "background_subagent", "subagent": "toolu_child" }),
+        ),
+        (
+            CommandBody::SteerSubagent {
+                subagent,
+                content: vec![ContentBlock::text("stop there")],
+            },
+            json!({
+                "type": "steer_subagent",
+                "subagent": "toolu_child",
+                "content": [{ "type": "text", "text": "stop there" }]
+            }),
+        ),
+        (
+            CommandBody::RewindTo {
+                anchor: Anchor::claude_uuid("u-1"),
+            },
+            json!({ "type": "rewind_to", "anchor": { "kind": "claude_uuid", "value": "u-1" } }),
+        ),
+    ];
+    for (body, mut expected) in cases {
+        expected["id"] = json!("cmd-1");
+        assert_json_roundtrip(&Command::new(CommandId::new("cmd-1"), body), expected);
+    }
+}
+
+#[test]
+fn set_access_level_takes_each_of_the_four_portable_levels() {
+    for (level, expected) in [
+        (AccessLevel::Supervised, "supervised"),
+        (AccessLevel::AutoAcceptEdits, "auto_accept_edits"),
+        (AccessLevel::Auto, "auto"),
+        (AccessLevel::FullAccess, "full_access"),
+    ] {
+        assert_json_roundtrip(
+            &Command::new(
+                CommandId::new("cmd-1"),
+                CommandBody::SetAccessLevel { level },
+            ),
+            json!({ "id": "cmd-1", "type": "set_access_level", "level": expected }),
+        );
+    }
+}
+
+#[test]
+fn a_fork_launch_names_the_parent_session_and_the_anchor() {
+    let parent = NativeSessionId::new("sess-old");
+    let at_anchor =
+        HeadlessLaunchRequest::fork("/repo", parent.clone(), Some(Anchor::claude_uuid("uuid-9")))
+            .with_session_id(NativeSessionId::new("sess-new"));
+    assert_json_roundtrip(
+        &at_anchor,
+        json!({
+            "cwd": "/repo",
+            "session": {
+                "type": "fork",
+                "parent_session_id": "sess-old",
+                "at": { "kind": "claude_uuid", "value": "uuid-9" },
+                "session_id": "sess-new"
+            }
+        }),
+    );
+    assert_json_roundtrip(
+        &HeadlessLaunchRequest::fork("/repo", parent, None),
+        json!({ "cwd": "/repo", "session": { "type": "fork", "parent_session_id": "sess-old" } }),
+    );
+}
+
+#[test]
+fn takeover_one_shot_and_probe_requests_carry_the_profile() {
+    let profile = LaunchProfile {
+        binary: Some(PathBuf::from("/opt/claude")),
+        extra_args: vec!["--verbose".to_owned()],
+        env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+        home_dir: Some(PathBuf::from("/homes/work")),
+    };
+    assert_json_roundtrip(
+        &TakeoverLaunchRequest {
+            cwd: PathBuf::from("/repo"),
+            session_id: Some(NativeSessionId::new("sess-1")),
+            profile: profile.clone(),
+        },
+        json!({
+            "cwd": "/repo",
+            "session_id": "sess-1",
+            "binary": "/opt/claude",
+            "extra_args": ["--verbose"],
+            "env": { "A": "1" },
+            "home_dir": "/homes/work"
+        }),
+    );
+    // A sign-in Terminal has no session.
+    assert_json_roundtrip(
+        &TakeoverLaunchRequest {
+            cwd: PathBuf::from("/repo"),
+            session_id: None,
+            profile: LaunchProfile::default(),
+        },
+        json!({ "cwd": "/repo" }),
+    );
+    assert_json_roundtrip(
+        &OneShotLaunchRequest {
+            cwd: PathBuf::from("/tmp"),
+            model: "haiku".to_owned(),
+            prompt: "Write a title".to_owned(),
+            profile: LaunchProfile::default(),
+        },
+        json!({ "cwd": "/tmp", "model": "haiku", "prompt": "Write a title" }),
+    );
+    for (probe, expected) in [(ProbeKind::Version, "version"), (ProbeKind::Usage, "usage")] {
+        assert_json_roundtrip(
+            &ProbeLaunchRequest {
+                cwd: PathBuf::from("/tmp"),
+                probe,
+                profile: profile.clone(),
+            },
+            json!({
+                "cwd": "/tmp",
+                "probe": expected,
+                "binary": "/opt/claude",
+                "extra_args": ["--verbose"],
+                "env": { "A": "1" },
+                "home_dir": "/homes/work"
+            }),
+        );
+    }
+}
+
+#[test]
+fn probe_reports_roundtrip() {
+    assert_json_roundtrip(
+        &ProbeReport::Version {
+            version: "1.10.0".to_owned(),
+        },
+        json!({ "type": "version", "version": "1.10.0" }),
+    );
+    assert_json_roundtrip(
+        &ProbeReport::Usage {
+            windows: vec![UsageWindow {
+                name: "Weekly".to_owned(),
+                used_percent: 40,
+                resets_at: Some(Timestamp::from_unix_millis(5)),
+            }],
+        },
+        json!({
+            "type": "usage",
+            "windows": [{ "name": "Weekly", "used_percent": 40, "resets_at": 5 }]
+        }),
+    );
+}
+
+#[test]
+fn a_version_is_found_in_what_a_harness_prints() {
+    for (output, expected) in [
+        ("2.1.348 (Claude Code)\n", Some("2.1.348")),
+        ("pi v1.10.0\n", Some("1.10.0")),
+        ("agy/1.5.31 linux-x64", Some("1.5.31")),
+        ("Version: 0.9.0-beta.2.\n", Some("0.9.0-beta.2")),
+        ("requires glibc 2.39\ncodex-cli 0.80.1", Some("0.80.1")),
+        ("command not found", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            HarnessVersion::find_in(output).map(|version| version.to_string()),
+            expected.map(str::to_owned),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn session_reader_records_roundtrip() {
+    assert_json_roundtrip(
+        &SessionEvent {
+            timestamp: Some(Timestamp::from_unix_millis(1_700_000_000_123)),
+            event: Event::new(EventKind::TurnStarted).with_anchor(Anchor::pi_entry_id("e-1")),
+        },
+        json!({
+            "timestamp": 1_700_000_000_123_i64,
+            "event": {
+                "anchor": { "kind": "pi_entry_id", "value": "e-1" },
+                "type": "turn_started"
+            }
+        }),
+    );
+
+    let bare = DiscoveredSession::new(NativeSessionId::new("sess-1"));
+    assert_json_roundtrip(
+        &bare,
+        json!({ "session_id": "sess-1", "being_written": false }),
+    );
+    assert_json_roundtrip(
+        &DiscoveredSession {
+            cwd: Some(PathBuf::from("/repo")),
+            title: Some("Fix the build".to_owned()),
+            created_at: Some(Timestamp::from_unix_millis(1)),
+            updated_at: Some(Timestamp::from_unix_millis(2)),
+            parent: Some(ParentLink {
+                session_id: NativeSessionId::new("sess-0"),
+                subagent: Some(SubagentScope::new("toolu_child")),
+            }),
+            fork: Some(ForkOrigin {
+                session_id: NativeSessionId::new("sess-00"),
+                at: Some(Anchor::pi_entry_id("e-9")),
+            }),
+            being_written: true,
+            ..bare.clone()
+        },
+        json!({
+            "session_id": "sess-1",
+            "cwd": "/repo",
+            "title": "Fix the build",
+            "created_at": 1,
+            "updated_at": 2,
+            "parent": { "session_id": "sess-0", "subagent": "toolu_child" },
+            "fork": { "session_id": "sess-00", "at": { "kind": "pi_entry_id", "value": "e-9" } },
+            "being_written": true
+        }),
+    );
+    for (reason, expected) in [
+        (
+            FlagReason::MissingTranscript,
+            json!({ "type": "missing_transcript" }),
+        ),
+        (
+            FlagReason::Undecodable {
+                detail: "not JSON".to_owned(),
+            },
+            json!({ "type": "undecodable", "detail": "not JSON" }),
+        ),
+    ] {
+        assert_json_roundtrip(
+            &DiscoveredSession {
+                flagged: Some(reason),
+                ..bare.clone()
+            },
+            json!({ "session_id": "sess-1", "being_written": false, "flagged": expected }),
+        );
+    }
 }
