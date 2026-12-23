@@ -100,7 +100,7 @@ actions! {
         Open "open" "Open or choose",
         Fold "fold" "Fold or unfold the group",
         Close "close" "Close",
-        CloseThread "close_thread" "Archive or delete the Thread",
+        ArchiveOrDeleteThread "archive_or_delete_thread" "Archive or delete the Thread",
         Find "find" "Find in the Thread",
         CopyItem "copy_item" "Copy the item",
         CopyThreadId "copy_thread_id" "Copy the Thread id",

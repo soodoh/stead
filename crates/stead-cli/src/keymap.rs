@@ -61,6 +61,16 @@ impl Context {
             Self::Composer(ComposerMode::Insert | ComposerMode::Emacs)
         )
     }
+
+    /// Whether binding a plain key here would always keep it from being typed.
+    fn needs_plain_keys(self) -> bool {
+        self.is_writing() || matches!(self, Self::Global | Self::Terminal)
+    }
+
+    /// Whether plain keys may be text. A popup may have a field to type in.
+    fn may_take_text(self) -> bool {
+        self.is_writing() || matches!(self, Self::Popup | Self::Terminal)
+    }
 }
 
 impl fmt::Display for Context {
@@ -231,7 +241,14 @@ impl Keymap {
             )
         });
 
-        let mut seen: Vec<(Context, Vec<Key>, String, &String)> = Vec::new();
+        /// A binding the file has had already, and where.
+        struct Seen<'a> {
+            context: Context,
+            keys: Vec<Key>,
+            place: String,
+            written: &'a str,
+        }
+        let mut seen: Vec<Seen<'_>> = Vec::new();
         for (context, place, written, target) in tables.chain(commands) {
             let refused = |problem| KeysError::Key {
                 place: place.clone(),
@@ -239,16 +256,23 @@ impl Keymap {
                 problem,
             };
             let keys = self.sequence(context, written).map_err(refused)?;
-            if let Some((_, _, place, other)) =
-                seen.iter().find(|it| it.0 == context && it.1 == keys)
+            if let Some(other) = seen
+                .iter()
+                .find(|it| it.context == context && it.keys == keys)
             {
-                return Err(refused(format!("{place} `{other}` binds the same key")));
+                let Seen { place, written, .. } = other;
+                return Err(refused(format!("{place} `{written}` binds the same key")));
             }
             if matches!(&target, Some(Target::Command(it)) if it.command.trim().is_empty()) {
                 return Err(refused("its command is empty".to_owned()));
             }
             self.bind(context, keys.clone(), target);
-            seen.push((context, keys, place, written));
+            seen.push(Seen {
+                context,
+                keys,
+                place,
+                written,
+            });
         }
 
         // Only now, since a later line may free a key that an earlier one needs.
@@ -284,10 +308,10 @@ impl Keymap {
         let Some(first) = keys.first() else {
             return Err("it names no key".to_owned());
         };
-        let has_text =
-            context.is_writing() || matches!(context, Context::Global | Context::Terminal);
         match first.typed() {
-            Some(typed) if has_text => Err(format!("`{typed}` could no longer be typed")),
+            Some(typed) if context.needs_plain_keys() => {
+                Err(format!("`{typed}` could no longer be typed"))
+            }
             _ => Ok(keys),
         }
     }
@@ -341,6 +365,19 @@ impl Keymap {
         }
 
         let is_sequence = keys.len() > 1;
+        let last = &keys[keys.len() - 1..];
+        // A region's half-typed sequence can't keep a key from the global layer. A Terminal's can,
+        // since its program gets both keys (#130).
+        if is_sequence
+            && !after_prefix
+            && focus != Context::Terminal
+            && self
+                .bindings
+                .iter()
+                .any(|it| it.context == Context::Global && it.keys.starts_with(last))
+        {
+            return self.resolve(pending, focus, event);
+        }
         // Passed on to the composer, the end of a mistyped sequence would be written there.
         if is_sequence && (after_prefix || focus.is_writing()) {
             return Resolution::Unbound;
@@ -369,8 +406,7 @@ impl Keymap {
 
     fn option_hint(&self, focus: Context, key: Key) -> Option<OptionHint> {
         let typed = key.typed()?;
-        let has_text = focus.is_writing() || matches!(focus, Context::Popup | Context::Terminal);
-        if has_text && option::is_ordinary(typed) {
+        if focus.may_take_text() && option::is_ordinary(typed) {
             return None;
         }
         option::composed_from(typed).find_map(|plain| {

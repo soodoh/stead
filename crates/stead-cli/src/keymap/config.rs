@@ -94,7 +94,7 @@ pub enum RunIn {
     Popup,
     /// In a new Tab.
     Tab,
-    /// In a split of the current Tab.
+    /// In a new Pane of the current Tab.
     Split,
 }
 

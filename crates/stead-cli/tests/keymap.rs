@@ -334,6 +334,25 @@ fn a_sequence_that_comes_to_nothing_reaches_only_those_it_cannot_harm() {
 }
 
 #[test]
+fn the_global_layer_acts_even_after_a_half_typed_sequence() {
+    let vim = vim();
+    for (focus, keys, action) in [
+        (Context::Conversation, "g A-J", Action::NextThread),
+        (Context::Conversation, "g F1", Action::Help),
+        // Not the conversation's own `f`.
+        (Context::Conversation, "g C-Space f", Action::QuickSelect),
+    ] {
+        let resolution = resolve(&vim, focus, keys);
+        assert_eq!(resolution, Resolution::Action(action), "{keys}");
+    }
+    let composer = resolve(&emacs(), EMACS, "C-x C-z l");
+    assert_eq!(composer, Resolution::Action(Action::LastThread));
+    // A Terminal's program gets both keys, whatever the second is (#130).
+    let terminal = resolve(&vim, Context::Terminal, "C-\\ A-J");
+    assert_eq!(terminal, passed("C-\\ A-J"));
+}
+
+#[test]
 fn a_pending_sequence_says_whether_it_began_with_the_prefix_and_can_be_given_up() {
     let mut pending = Pending::default();
     assert!(!pending.after_prefix());
@@ -373,6 +392,28 @@ fn enhanced_key_reports_mean_the_same_keys() {
     assert_eq!(first, Resolution::Pending);
     let second = vim.resolve(&mut pending, Context::Terminal, press("C-n"));
     assert_eq!(second, Resolution::Action(Action::LeaveTerminal));
+}
+
+#[test]
+fn keys_with_other_modifiers_are_other_keys() {
+    let vim = vim();
+    let shift = KeyModifiers::SHIFT;
+    for (focus, code, modifiers) in [
+        (Context::Conversation, 'r', KeyModifiers::SUPER),
+        (Context::Sidebar, 'd', KeyModifiers::SUPER | shift),
+        (Context::Conversation, 'y', KeyModifiers::HYPER),
+        (Context::Conversation, 'y', KeyModifiers::META),
+        // With enhanced keys, A-! on a US keyboard. Nothing tells which character it is.
+        (Context::Conversation, '1', KeyModifiers::ALT | shift),
+    ] {
+        let event = KeyEvent::new(KeyCode::Char(code), modifiers);
+        let resolution = vim.resolve(&mut Pending::default(), focus, event);
+        let expected = Resolution::PassThrough {
+            keys: vec![event],
+            option_hint: None,
+        };
+        assert_eq!(resolution, expected);
+    }
 }
 
 #[test]

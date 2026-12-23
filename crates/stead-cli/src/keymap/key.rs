@@ -38,9 +38,7 @@ pub(super) struct Key {
 }
 
 impl Key {
-    fn new(code: KeyCode, modifiers: KeyModifiers) -> Self {
-        let mut modifiers =
-            modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+    fn new(code: KeyCode, mut modifiers: KeyModifiers) -> Self {
         let code = match code {
             KeyCode::BackTab => {
                 modifiers |= KeyModifiers::SHIFT;
@@ -55,16 +53,17 @@ impl Key {
                     _ => '_',
                 })
             }
-            // Shift is part of the character. A terminal with enhanced keys still reports A-J as
-            // `j` with Alt and Shift.
-            KeyCode::Char(typed) => {
-                let shifted = modifiers.contains(KeyModifiers::SHIFT);
-                modifiers.remove(KeyModifiers::SHIFT);
+            KeyCode::Char(typed) if modifiers.contains(KeyModifiers::SHIFT) => {
                 let mut upper = typed.to_uppercase();
-                match (shifted, upper.next(), upper.next()) {
-                    (true, Some(upper), None) => KeyCode::Char(upper),
-                    _ => KeyCode::Char(typed),
+                let upper = upper.next().filter(|_| upper.next().is_none());
+                let letter = upper.filter(|it| *it != typed || typed.is_uppercase());
+                // Shift is part of a letter. A terminal with enhanced keys still reports A-J as `j`
+                // with Alt and Shift. It reports A-! as `1` with both, and only the keyboard layout
+                // tells that this is `!`, so Shift stays there to keep it from being A-1.
+                if letter.is_some() || modifiers == KeyModifiers::SHIFT {
+                    modifiers.remove(KeyModifiers::SHIFT);
                 }
+                KeyCode::Char(letter.unwrap_or(typed))
             }
             code => code,
         };
@@ -76,7 +75,7 @@ impl Key {
         Self::new(KeyCode::Char(character), KeyModifiers::ALT)
     }
 
-    /// The character it types, if it is one without Control or Alt.
+    /// The character it types, if no modifier makes a chord of it.
     pub(super) fn typed(self) -> Option<char> {
         match self.code {
             KeyCode::Char(typed) if self.modifiers.is_empty() => Some(typed),

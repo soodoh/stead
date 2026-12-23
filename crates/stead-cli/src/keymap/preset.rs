@@ -97,50 +97,43 @@ const EMACS_GLOBAL: &[(&str, Action)] = &[
     ("prefix O", Action::ThreadOptions),
 ];
 
+/// Contexts that share a binding.
+type Contexts = &'static [Context];
+
+const LISTS: Contexts = &[Context::Sidebar, Context::Conversation, Context::Page];
+const FOLDING_LISTS: Contexts = &[Context::Sidebar, Context::Page];
+const LISTS_AND_POPUPS: Contexts = &[
+    Context::Sidebar,
+    Context::Conversation,
+    Context::Page,
+    Context::Popup,
+];
+const COMPOSER: Contexts = &[INSERT, NORMAL, EMACS];
+const WRITING: Contexts = &[INSERT, EMACS];
+const THREAD: Contexts = &[Context::Conversation, INSERT, NORMAL, EMACS];
+const VIM_REGIONS: Contexts = &[
+    Context::Sidebar,
+    Context::Conversation,
+    INSERT,
+    NORMAL,
+    Context::Page,
+];
+const EMACS_REGIONS: Contexts = &[
+    Context::Sidebar,
+    Context::Conversation,
+    EMACS,
+    Context::Page,
+];
+
 /// The regions' bindings that both presets have. The composer's editing keys are its own.
-const REGIONS: &[(&[Context], &str, Action)] = &[
-    (
-        &[Context::Sidebar, Context::Conversation, Context::Page],
-        "j",
-        Action::SelectNext,
-    ),
-    (
-        &[Context::Sidebar, Context::Conversation, Context::Page],
-        "k",
-        Action::SelectPrevious,
-    ),
-    (
-        &[
-            Context::Sidebar,
-            Context::Conversation,
-            Context::Page,
-            Context::Popup,
-        ],
-        "Down",
-        Action::SelectNext,
-    ),
-    (
-        &[
-            Context::Sidebar,
-            Context::Conversation,
-            Context::Page,
-            Context::Popup,
-        ],
-        "Up",
-        Action::SelectPrevious,
-    ),
-    (
-        &[
-            Context::Sidebar,
-            Context::Conversation,
-            Context::Page,
-            Context::Popup,
-        ],
-        "Enter",
-        Action::Open,
-    ),
-    (&[Context::Sidebar, Context::Page], "z", Action::Fold),
-    (&[Context::Sidebar], "D", Action::CloseThread),
+const REGIONAL: &[(Contexts, &str, Action)] = &[
+    (LISTS, "j", Action::SelectNext),
+    (LISTS, "k", Action::SelectPrevious),
+    (LISTS_AND_POPUPS, "Down", Action::SelectNext),
+    (LISTS_AND_POPUPS, "Up", Action::SelectPrevious),
+    (LISTS_AND_POPUPS, "Enter", Action::Open),
+    (FOLDING_LISTS, "z", Action::Fold),
+    (&[Context::Sidebar], "D", Action::ArchiveOrDeleteThread),
     (&[Context::Popup], "Esc", Action::Close),
     (&[Context::Conversation], "g g", Action::SelectFirst),
     (&[Context::Conversation], "G", Action::SelectLast),
@@ -149,59 +142,24 @@ const REGIONS: &[(&[Context], &str, Action)] = &[
     (&[Context::Conversation], "Y", Action::CopyThreadId),
     (&[Context::Conversation], "f", Action::ForkThread),
     (&[Context::Conversation], "r", Action::RewindThread),
-    (&[INSERT, NORMAL, EMACS], "Enter", Action::Send),
-    (&[INSERT, EMACS], "C-j", Action::Newline),
-    (&[INSERT, EMACS], "S-Enter", Action::Newline),
-    (
-        &[Context::Conversation, INSERT, NORMAL, EMACS],
-        "C-o",
-        Action::ThreadOptions,
-    ),
-    (
-        &[Context::Conversation, INSERT, NORMAL, EMACS],
-        "S-Tab",
-        Action::CycleMode,
-    ),
-    (&[INSERT, NORMAL, EMACS], "C-d", Action::QuitIfEmpty),
+    (COMPOSER, "Enter", Action::Send),
+    (WRITING, "C-j", Action::Newline),
+    (WRITING, "S-Enter", Action::Newline),
+    (THREAD, "C-o", Action::ThreadOptions),
+    (THREAD, "S-Tab", Action::CycleMode),
+    (COMPOSER, "C-d", Action::QuitIfEmpty),
     (&[INSERT], "Esc", Action::NormalMode),
     (&[NORMAL], "Esc", Action::FocusConversation),
     (&[Context::Terminal], "C-\\ C-n", Action::LeaveTerminal),
 ];
 
-const VIM_REGIONS: &[(&[Context], &str, Action)] = &[(
-    &[
-        Context::Sidebar,
-        Context::Conversation,
-        INSERT,
-        NORMAL,
-        Context::Page,
-    ],
-    "C-c",
-    Action::Cancel,
-)];
+const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[(VIM_REGIONS, "C-c", Action::Cancel)];
 
-/// In emacs `C-c` starts sequences, so it can't cancel as well.
-const EMACS_REGIONS: &[(&[Context], &str, Action)] = &[
-    (
-        &[
-            Context::Sidebar,
-            Context::Conversation,
-            EMACS,
-            Context::Page,
-        ],
-        "C-x o",
-        Action::NextRegion,
-    ),
-    (
-        &[
-            Context::Sidebar,
-            Context::Conversation,
-            EMACS,
-            Context::Page,
-        ],
-        "C-x C-c",
-        Action::Quit,
-    ),
+/// In emacs `C-c` starts sequences (#52), so it can't cancel as well. `C-c C-s` is the prototype's
+/// key to stop a Turn (#37).
+const EMACS_REGIONAL: &[(Contexts, &str, Action)] = &[
+    (EMACS_REGIONS, "C-x o", Action::NextRegion),
+    (EMACS_REGIONS, "C-x C-c", Action::Quit),
     (&[Context::Conversation, EMACS], "C-c C-s", Action::StopTurn),
 ];
 
@@ -215,37 +173,34 @@ pub(super) fn prefix(preset: Preset) -> &'static str {
 
 /// The preset's bindings. A later one replaces an earlier one for the same keys.
 pub(super) fn bindings(preset: Preset) -> Vec<(Context, String, Action)> {
-    let mut bindings = Vec::new();
-    let mut global = |keys: &str, action| bindings.push((Context::Global, keys.to_owned(), action));
-    let mut all = |table: &[(&str, Action)]| {
-        for (keys, action) in table {
-            global(keys, *action);
-        }
+    let (alt_chords, own_global, own_regional) = match preset {
+        Preset::Vim => (ALT_CHORDS, &[][..], VIM_REGIONAL),
+        Preset::Emacs => (&[][..], EMACS_GLOBAL, EMACS_REGIONAL),
     };
-    if preset == Preset::Vim {
-        all(ALT_CHORDS);
-    }
-    all(GLOBAL);
+    let mut global: Vec<(String, Action)> = Vec::new();
+    global.extend(alt_chords.iter().chain(GLOBAL).map(owned));
     for number in 1..=9 {
         if preset == Preset::Vim {
-            global(&format!("A-{number}"), Action::OpenThread(number));
+            global.push((format!("A-{number}"), Action::OpenThread(number)));
         }
-        global(&format!("prefix ' {number}"), Action::OpenThread(number));
-        global(&format!("prefix {number}"), Action::ShowTab(number));
+        global.push((format!("prefix ' {number}"), Action::OpenThread(number)));
+        global.push((format!("prefix {number}"), Action::ShowTab(number)));
     }
-    let own_regions = match preset {
-        Preset::Vim => VIM_REGIONS,
-        Preset::Emacs => {
-            for (keys, action) in EMACS_GLOBAL {
-                global(keys, *action);
-            }
-            EMACS_REGIONS
-        }
-    };
-    for (contexts, keys, action) in REGIONS.iter().chain(own_regions) {
-        for context in *contexts {
-            bindings.push((*context, (*keys).to_owned(), *action));
-        }
-    }
-    bindings
+    global.extend(own_global.iter().map(owned));
+
+    let regional = REGIONAL.iter().chain(own_regional);
+    let regional = regional.flat_map(|(contexts, keys, action)| {
+        contexts
+            .iter()
+            .map(|context| (*context, (*keys).to_owned(), *action))
+    });
+    global
+        .into_iter()
+        .map(|(keys, action)| (Context::Global, keys, action))
+        .chain(regional)
+        .collect()
+}
+
+fn owned((keys, action): &(&str, Action)) -> (String, Action) {
+    ((*keys).to_owned(), *action)
 }
