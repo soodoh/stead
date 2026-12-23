@@ -3,7 +3,7 @@
 This page places every feature of T3 Code v0.1.16 for Stead as one of the following:
 
 - **v1**: needed before the owner can switch off their T3 Code container;
-- **later**, with a phase;
+- **later**, with a phase, or **unscheduled**: wanted, but in no phase yet;
 - **never**.
 
 Each placement has a one-line reason. The feature list comes from [T3 server feature and settings inventory][15]. The placements come from the closed tickets on [Map: Stead][14], and every row links to its source. [Roadmap gaps][82] placed the features no earlier ticket had decided, and ordered the later phases.
@@ -51,7 +51,7 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Drawing Mermaid and maths in messages | unscheduled | They show as their source. Drawing them needs a renderer on top of inline images | [TUI parity][447] |
 | Interrupt and Stop (Stop also stops the Threads a Thread launched) | v1 | It's basic control | [Agent loop][28] |
 | Queue and steer, with edit, cancel and reorder | v1 | The owner steers often. Steady holds the queue, so it survives restarts | [Agent loop][28] |
-| Pending messages above the composer: queued, sent but unread, and read, with edit and cancel of an unread steer where the harness can withdraw it | v1 | Claude and pi can withdraw a steer. agy can't, and never says it read one | [Harness support][442], [Composer prototype][444] |
+| Pending messages above the composer: queued, or sent but unread, with edit and cancel of an unread steer where the harness can withdraw it. Once read, a message moves into the conversation | v1 | Claude and pi can withdraw a steer. agy can't, and never says it read one | [Harness support][442], [Composer prototype][444] |
 | Steer by interrupting and restarting | never | Capabilities are never emulated. Harnesses that can't steer get queue plus "interrupt and send" | [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
 | Structured questions, with the composer as the "Other" answer | v1 | The owner answers them, and steering into an open question failed an agy turn. pi has no question tool, so the Stead pi extension adds one | [Agent loop][28], [Agent questions](https://github.com/soodoh/stead/issues/430) |
 | Async questions, which the agent asks while it keeps working | L2, with native Codex | No v1 adapter has them. The Thread log reserves a flag for them | [Agent questions](https://github.com/soodoh/stead/issues/430) |
@@ -81,7 +81,7 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Images that tools return, stored with the Thread and shown as one line that opens in the system viewer | v1 | An image not stored in v1 couldn't be shown later | [Images][446] |
 | Images drawn inline, with Kitty graphics and Unicode placeholders | L1 | Until then, and in terminals without them, an image is one line | [Terminal images][441], [Images][446] |
 | Pasting an image into a `stead` that runs over SSH (OSC 5522) | unscheduled | herdr blocks it and crossterm can't parse it. Copying the file over and pasting its path works | [Terminal images][441], [Images][446] |
-| Titles from a text-generation profile, refined once. With no Claude profile, the Thread's own harness writes them | v1 | The same mechanism writes commit, PR and branch text | [Pages][52], [TUI parity][447] |
+| Titles from a text-generation profile, refined once. With no Claude profile, the Thread's own harness writes them where it can. Otherwise the title is the truncated first message | v1 | The same mechanism writes commit, PR and branch text | [Pages][52], [TUI parity][447] |
 | Text generation calling a model API directly | L1 | Harness one-shots cover v1 | [Agent loop][28] |
 | Usage-limit banner, Resume now and Resume at reset (per Thread) | v1 | The owner hits limits and switches profile | [Agent loop][28] |
 | Global auto-resume after usage limits; a fallback model when usage runs out | L1 | Per-Thread resume covers v1 | [Agent loop][28], [Settings][35] |
