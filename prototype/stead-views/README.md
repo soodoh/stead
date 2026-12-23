@@ -12,29 +12,47 @@ bun run prototype:conversation --bench      # redraw cost of each motion setting
 
 The bottom bar is the switcher; click it or use the F-keys. The line above it shows what's written to the terminal, in kB/s.
 
-| Key    | Switches                                                                                                |
-| ------ | ------------------------------------------------------------------------------------------------------- |
-| F6     | scene: a whole Turn (with a steer), Markdown, Subagents, finished                                       |
-| F10    | pause, play, or replay once it's over                                                                   |
-| F2     | work: A folded lines, B one line and a live panel above the composer, C a full list until the Turn ends |
-| F3     | Subagents: cards, rows, side by side                                                                    |
-| F8     | activity filter: show all, hide successful, hide all tools, Zen                                         |
-| F4     | motion: full, reduced, off                                                                              |
-| F9     | how fast the model writes: normal, slow, bursts (restarts the scene)                                    |
-| F5, F7 | vim or emacs; size: full, 120×40, 80×24, 60×20                                                          |
+| Key    | Switches                                                                               |
+| ------ | -------------------------------------------------------------------------------------- |
+| F6     | scene: a whole Turn (with a steer), Markdown, Subagents, finished                      |
+| F10    | pause, play, or replay once it's over                                                  |
+| F2     | preset: default, panel, full, zen                                                      |
+| F3     | Subagents: rows, cards, hide                                                           |
+| F8     | every setting (also `Space a`)                                                         |
+| F4     | motion: full, reduced, off                                                             |
+| F9     | how the model's text arrives, not a setting: normal, slow, bursts (restarts the scene) |
+| F5, F7 | vim or emacs; size: full, 120×40, 80×24, 60×20                                         |
 
 In the conversation (`Esc Esc` from the composer, or a click):
 
 | Key                                           | Does                                                                            |
 | --------------------------------------------- | ------------------------------------------------------------------------------- |
 | `j` `k`                                       | move between messages, lines of work, calls and cards                           |
-| `Enter`, `o`, click                           | open or fold a line of work; open a Subagent's own conversation (`h` goes back) |
-| `h` `l`                                       | between side-by-side cards                                                      |
+| `Enter`, click                                | open or fold a line of work; open a Subagent's own conversation (`h` goes back) |
+| `o`                                           | peek at a Subagent in place; elsewhere the same as `Enter`                      |
+| `O`                                           | open every finished Turn, or fold them all                                      |
+| `/`, `n`                                      | find, newest first, opening whatever hides the match; the next older match      |
 | `z`                                           | fold what the cursor is in                                                      |
 | `C-u` `C-d` `gg` `G`, wheel                   | scroll; `G` follows the newest again                                            |
 | `+` `-`                                       | more or fewer lines of live output                                              |
 | `[` `]`                                       | 5 seconds back or on in the script                                              |
 | `C-Space g`, or a click on the "running" line | list the running Subagents and background shells                                |
+
+The settings are meant for `ui.toml`. The prototype only keeps them in memory. A preset isn't a key: choosing one sets the first six.
+
+```toml
+[conversation]
+thinking = "collapse"   # collapse | show | hide
+tools = "group"         # group | list | failed | hide
+output = "inline"       # inline | panel | hide
+subagents = "rows"      # rows | cards | hide
+messages = "show"       # show | hide
+finished = "fold"       # fold | keep_messages | open
+output_lines = 5
+motion = "full"         # full | reduced | off
+```
+
+Commit `d673dfa` has the first round, with the A, B and C layouts, side-by-side cards and the activity filter.
 
 While you're scrolled back, nothing that was on screen folds until you return to the bottom. The composer works as in its own round: a message sent now is read at the script's next step, and one sent after the Turn starts a short new Turn.
 
