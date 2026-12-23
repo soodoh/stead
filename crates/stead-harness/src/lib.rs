@@ -17,6 +17,7 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
+//! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -29,6 +30,7 @@ pub mod driver;
 pub mod event;
 mod id;
 pub mod launch;
+pub mod opencode;
 pub mod reader;
 pub mod request;
 pub mod time;
@@ -55,6 +57,7 @@ pub use launch::{
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
     TakeoverLaunchRequest, UsageWindow,
 };
+pub use opencode::OpencodeReader;
 pub use reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,
     SessionReader,

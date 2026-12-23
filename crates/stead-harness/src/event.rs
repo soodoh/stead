@@ -55,6 +55,8 @@ pub enum AnchorKind {
     AgyStepIndex,
     /// An ACP v2 message identifier.
     AcpMessageId,
+    /// An opencode message identifier, as in its database.
+    OpencodeMessageId,
 }
 
 /// A Harness-native pointer to an item in a Harness session, serialized as `{kind, value}`.
@@ -93,6 +95,11 @@ impl Anchor {
     /// Creates a [`AnchorKind::AcpMessageId`] anchor.
     pub fn acp_message_id(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::AcpMessageId, value)
+    }
+
+    /// Creates a [`AnchorKind::OpencodeMessageId`] anchor.
+    pub fn opencode_message_id(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::OpencodeMessageId, value)
     }
 }
 

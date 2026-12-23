@@ -1,0 +1,737 @@
+//! opencode's database, in either layout, as the sessions and messages the reader works on.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::command::{Attachment, ContentBlock};
+use crate::event::TurnOutcome;
+use crate::reader::{FlagReason, ReaderError};
+
+/// How long a read waits for a lock opencode holds.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// 1.x, from 1.2 on.
+    V1,
+    /// 2.x.
+    V2,
+}
+
+pub(super) struct Database {
+    connection: Connection,
+    layout: Layout,
+    path: PathBuf,
+}
+
+/// One session's own row.
+pub(super) struct Session {
+    pub(super) id: String,
+    pub(super) parent_id: Option<String>,
+    pub(super) title: Option<String>,
+    pub(super) directory: Option<String>,
+    pub(super) created: i64,
+    pub(super) updated: i64,
+    pub(super) fork: Option<Fork>,
+    /// The first message of a revert that opencode has staged but not yet carried out.
+    revert: Option<String>,
+    /// When the running or last Turn started, and when the last one ended (2.x).
+    pub(super) running_since: Option<i64>,
+    pub(super) idle_since: Option<i64>,
+    /// Whether only its messages can say that a Turn is unfinished (1.x).
+    pub(super) has_no_markers: bool,
+}
+
+/// The fork a 2.x session records.
+pub(super) struct Fork {
+    pub(super) session_id: String,
+    pub(super) message_id: String,
+    /// Whether the fork ends before that message rather than with it.
+    pub(super) before: bool,
+}
+
+pub(super) struct Message {
+    pub(super) id: String,
+    /// Its place in its session.
+    pub(super) seq: i64,
+    pub(super) created: i64,
+    pub(super) updated: i64,
+    pub(super) body: Body,
+}
+
+pub(super) enum Body {
+    /// Something the user sent.
+    User(Vec<ContentBlock>),
+    /// One step of the model's answer.
+    Assistant(Assistant),
+    /// A command the user ran in the shell.
+    Shell(Shell),
+    ModelSwitched {
+        model: String,
+        effort: Option<String>,
+    },
+    /// The end of a Turn (2.x).
+    Idle(TurnOutcome),
+    /// Known, with no event.
+    Quiet,
+    Unknown {
+        wire_type: Option<String>,
+        raw: Value,
+    },
+}
+
+pub(super) struct Assistant {
+    pub(super) parts: Vec<Part>,
+    /// Why the step ended, such as `stop` or `tool-calls`.
+    pub(super) finish: Option<String>,
+    pub(super) error: Option<Failure>,
+}
+
+pub(super) struct Failure {
+    /// Whether it was interrupted rather than failed.
+    pub(super) aborted: bool,
+    pub(super) message: String,
+}
+
+pub(super) enum Part {
+    Text(String),
+    Reasoning(String),
+    Tool(Tool),
+    Unknown {
+        wire_type: Option<String>,
+        raw: Value,
+    },
+}
+
+pub(super) struct Tool {
+    pub(super) call_id: String,
+    pub(super) name: String,
+    pub(super) input: Value,
+    pub(super) state: ToolState,
+    /// The Subagent session the call started or continued.
+    pub(super) child: Option<String>,
+}
+
+pub(super) enum ToolState {
+    Completed(String),
+    Failed(String),
+    /// It has no result yet.
+    Open,
+}
+
+pub(super) struct Shell {
+    pub(super) id: String,
+    pub(super) command: String,
+    pub(super) output: Option<String>,
+    /// Whether it succeeded, or `None` while it runs.
+    pub(super) succeeded: Option<bool>,
+}
+
+/// Runs `query` on the database in `home`, or returns `None` if there is none.
+pub(super) fn with_database<T>(
+    home: &Path,
+    query: impl Fn(&Database) -> Result<T, ReaderError>,
+) -> Result<Option<Result<T, ReaderError>>, ReaderError> {
+    let path = home.join("opencode.db");
+    if !path
+        .try_exists()
+        .map_err(|source| io_error(&path, source))?
+    {
+        return Ok(None);
+    }
+    let log = home.join("opencode.db-wal");
+    let logged = || fs::metadata(&log).is_ok_and(|log| log.len() > 0);
+    let changed = || -> Option<SystemTime> { fs::metadata(&path).ok()?.modified().ok() };
+    if let (false, Some(uri)) = (logged(), immutable_uri(&path)) {
+        let before = changed();
+        let flags = OpenFlags::SQLITE_OPEN_URI;
+        let result = Database::open(&path, &uri, flags).and_then(|database| query(&database));
+        // An immutable read sees no lock, so it only counts if nothing wrote meanwhile.
+        if !logged() && changed() == before {
+            return Ok(Some(result));
+        }
+    }
+    let database = Database::open(&path, &path, OpenFlags::empty())?;
+    Ok(Some(query(&database)))
+}
+
+/// The URI that opens `path` as a file nobody changes. `None` for a path that isn't UTF-8.
+fn immutable_uri(path: &Path) -> Option<PathBuf> {
+    let mut uri = String::from("file:");
+    for byte in path.to_str()?.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    Some(uri.into())
+}
+
+fn io_error(path: &Path, source: io::Error) -> ReaderError {
+    ReaderError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn undecodable(detail: impl Into<String>) -> ReaderError {
+    ReaderError::Flagged(FlagReason::Undecodable {
+        detail: detail.into(),
+    })
+}
+
+impl Database {
+    fn open(path: &Path, name: &Path, flags: OpenFlags) -> Result<Self, ReaderError> {
+        let failed = |error| io_error(path, io::Error::other(error));
+        let connection =
+            Connection::open_with_flags(name, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(failed)?;
+        connection.busy_timeout(BUSY_TIMEOUT).map_err(failed)?;
+        // One transaction, so that every query sees the same moment.
+        connection.execute_batch("BEGIN").map_err(failed)?;
+        let tables: Vec<String> = rows(
+            &connection,
+            path,
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+            [],
+            |row| row.get(0),
+        )?;
+        let has = |name: &str| tables.iter().any(|table| table == name);
+        // An upgrade to 2.x keeps the 1.x tables, which it no longer writes.
+        let layout = if has("session_v2") {
+            Layout::V2
+        } else if has("session") && has("message") && has("part") {
+            Layout::V1
+        } else {
+            return Err(undecodable("it holds no opencode session tables"));
+        };
+        Ok(Self {
+            connection,
+            layout,
+            path: path.to_owned(),
+        })
+    }
+
+    fn rows<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        decode: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, ReaderError> {
+        rows(&self.connection, &self.path, sql, params, decode)
+    }
+
+    /// Every session, oldest first.
+    pub(super) fn sessions(&self) -> Result<Vec<Session>, ReaderError> {
+        let v2 = self.layout == Layout::V2;
+        let sql = match self.layout {
+            Layout::V1 => {
+                "SELECT id, parent_id, title, directory, time_created, time_updated, revert, \
+                 NULL, NULL, NULL, NULL FROM session ORDER BY time_created, id"
+            }
+            Layout::V2 => {
+                "SELECT id, parent_id, title, directory, time_created, time_updated, revert, \
+                 fork_session_id, fork_boundary, time_busy, time_idle \
+                 FROM session_v2 ORDER BY time_created, id"
+            }
+        };
+        self.rows(sql, [], |row| {
+            let title: Option<String> = row.get(2)?;
+            let directory: String = row.get(3)?;
+            let revert: Option<String> = row.get(6)?;
+            let fork_session: Option<String> = row.get(7)?;
+            let boundary: Option<String> = row.get(8)?;
+            let fork = fork_session
+                .zip(boundary.and_then(|json| serde_json::from_str::<Boundary>(&json).ok()))
+                .map(|(session_id, boundary)| Fork {
+                    session_id,
+                    before: boundary.kind == "before",
+                    message_id: boundary.message_id,
+                });
+            Ok(Session {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                title: title.filter(|title| !is_placeholder(title)),
+                directory: Some(directory).filter(|directory| !directory.is_empty()),
+                created: row.get(4)?,
+                updated: row.get(5)?,
+                fork,
+                revert: revert
+                    .and_then(|json| serde_json::from_str::<Revert>(&json).ok())
+                    .map(|revert| revert.message_id),
+                running_since: row.get(9)?,
+                idle_since: row.get(10)?,
+                has_no_markers: !v2,
+            })
+        })
+    }
+
+    /// A session's own messages, in order, up to the one a staged revert starts at.
+    pub(super) fn messages(&self, session: &Session) -> Result<Vec<Message>, ReaderError> {
+        let v2 = self.layout == Layout::V2;
+        let (messages, parts) = match self.layout {
+            Layout::V1 => (
+                "SELECT id, 0, time_created, time_updated, data, NULL FROM message \
+                 WHERE session_id = ?1 ORDER BY time_created, id",
+                "SELECT message_id, time_updated, data FROM part \
+                 WHERE session_id = ?1 ORDER BY message_id, id",
+            ),
+            Layout::V2 => (
+                "SELECT id, seq, time_created, time_updated, data, type FROM session_message \
+                 WHERE session_id = ?1 ORDER BY seq",
+                "SELECT message_id, time_updated, data FROM session_part \
+                 WHERE session_id = ?1 ORDER BY message_id, ordinal",
+            ),
+        };
+
+        let mut parts_of: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
+        for (message, updated, data) in self.rows(parts, params![session.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })? {
+            let (latest, parts) = parts_of.entry(message).or_default();
+            *latest = (*latest).max(updated);
+            parts.push(data);
+        }
+
+        let rows = self.rows(messages, params![session.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut messages = Vec::new();
+        for (index, (id, seq, created, updated, data, kind)) in (0..).zip(rows) {
+            if session.revert.as_deref() == Some(id.as_str()) {
+                break;
+            }
+            let (parts_updated, parts) = parts_of.remove(&id).unwrap_or_default();
+            let json = |text: &str| {
+                serde_json::from_str::<Value>(text)
+                    .map_err(|error| undecodable(format!("message {id} isn't JSON: {error}")))
+            };
+            let data = json(&data)?;
+            let parts = parts
+                .iter()
+                .map(|part| json(part))
+                .collect::<Result<Vec<_>, _>>()?;
+            let body = if v2 {
+                v2_body(kind.unwrap_or_default(), data, parts)
+            } else {
+                v1_body(data, parts)
+            };
+            messages.push(Message {
+                seq: if v2 { seq } else { index },
+                id,
+                created,
+                updated: updated.max(parts_updated),
+                body,
+            });
+        }
+        Ok(messages)
+    }
+
+    /// The place of a message in its 2.x session, if the session still has it.
+    pub(super) fn seq(&self, session: &str, message: &str) -> Result<Option<i64>, ReaderError> {
+        self.connection
+            .query_row(
+                "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+                params![session, message],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| io_error(&self.path, io::Error::other(error)))
+    }
+
+    /// The last message of a 2.x session up to `seq` that reads as at least one event.
+    pub(super) fn last_told_message(
+        &self,
+        session: &str,
+        seq: i64,
+    ) -> Result<Option<String>, ReaderError> {
+        self.connection
+            .query_row(
+                "SELECT id FROM session_message WHERE session_id = ?1 AND seq <= ?2 \
+                 AND type IN ('user', 'assistant', 'shell', 'model-switched', 'idle') \
+                 ORDER BY seq DESC LIMIT 1",
+                params![session, seq],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| io_error(&self.path, io::Error::other(error)))
+    }
+}
+
+fn rows<T>(
+    connection: &Connection,
+    path: &Path,
+    sql: &str,
+    params: impl rusqlite::Params,
+    decode: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, ReaderError> {
+    let failed = |error| io_error(path, io::Error::other(error));
+    let mut statement = connection.prepare(sql).map_err(failed)?;
+    let rows = statement
+        .query_map(params, |row| decode(row))
+        .map_err(failed)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(failed)
+}
+
+/// Whether a title is the one 1.x gives a session before it has a real one.
+fn is_placeholder(title: &str) -> bool {
+    title.is_empty()
+        || ["New session - ", "Child session - "].iter().any(|prefix| {
+            title
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(|first: char| first.is_ascii_digit()))
+        })
+}
+
+#[derive(Deserialize)]
+struct Boundary {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "messageID")]
+    message_id: String,
+}
+
+#[derive(Deserialize)]
+struct Revert {
+    #[serde(rename = "messageID")]
+    message_id: String,
+}
+
+/// `data` as `T`, or the body that reports it as unknown.
+fn decode<T: DeserializeOwned>(kind: &str, data: &Value) -> Result<T, Body> {
+    T::deserialize(data).map_err(|_| Body::Unknown {
+        wire_type: Some(kind.to_owned()),
+        raw: data.clone(),
+    })
+}
+
+fn wire_type(value: &Value) -> Option<String> {
+    value["type"].as_str().map(str::to_owned)
+}
+
+/// The blocks of a user message: its text, and its files as opencode keeps them.
+fn content(text: String, files: Vec<Value>) -> Body {
+    let mut content = Vec::new();
+    if !text.is_empty() {
+        content.push(ContentBlock::text(text));
+    }
+    for file in files {
+        let attachment = match file["mime"].as_str().map(str::to_owned) {
+            Some(mime) => Attachment::native_with_media_type(mime, file),
+            None => Attachment::native(file),
+        };
+        content.push(ContentBlock::attachment(attachment));
+    }
+    if content.is_empty() {
+        Body::Quiet
+    } else {
+        Body::User(content)
+    }
+}
+
+/// The Subagent session a call of the `subagent` tool (1.x's `task`) names in its metadata.
+fn child(name: &str, metadata: &Value) -> Option<String> {
+    if !["subagent", "task"].contains(&name) {
+        return None;
+    }
+    let id = metadata["sessionID"]
+        .as_str()
+        .or_else(|| metadata["sessionId"].as_str());
+    id.map(str::to_owned)
+}
+
+fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
+    #[derive(Deserialize)]
+    struct User {
+        text: String,
+        #[serde(default)]
+        files: Vec<Value>,
+    }
+    #[derive(Deserialize)]
+    struct Step {
+        /// Where the parts were before 2.4 gave them a table.
+        #[serde(default)]
+        content: Vec<Value>,
+        finish: Option<String>,
+        error: Option<Error>,
+    }
+    #[derive(Deserialize)]
+    struct Error {
+        #[serde(rename = "type")]
+        kind: String,
+        message: String,
+    }
+    #[derive(Deserialize)]
+    struct ModelSwitched {
+        model: Model,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+        #[serde(rename = "providerID")]
+        provider_id: String,
+        variant: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Command {
+        #[serde(rename = "shellID")]
+        shell_id: String,
+        command: String,
+        status: String,
+        exit: Option<i64>,
+        output: Option<Output>,
+    }
+    #[derive(Deserialize)]
+    struct Output {
+        output: String,
+    }
+    #[derive(Deserialize)]
+    struct Idle {
+        outcome: String,
+        error: Option<Error>,
+    }
+
+    let body = || -> Result<Body, Body> {
+        Ok(match kind.as_str() {
+            "user" => {
+                let user: User = decode(&kind, &data)?;
+                content(user.text, user.files)
+            }
+            "assistant" => {
+                let step: Step = decode(&kind, &data)?;
+                Body::Assistant(Assistant {
+                    parts: parts.into_iter().chain(step.content).map(v2_part).collect(),
+                    finish: step.finish,
+                    error: step.error.map(|error| Failure {
+                        aborted: error.kind == "aborted",
+                        message: error.message,
+                    }),
+                })
+            }
+            "shell" => {
+                let command: Command = decode(&kind, &data)?;
+                Body::Shell(Shell {
+                    succeeded: (command.status != "running")
+                        .then(|| command.status == "exited" && command.exit == Some(0)),
+                    id: command.shell_id,
+                    command: command.command,
+                    output: command.output.map(|output| output.output),
+                })
+            }
+            "model-switched" => {
+                let ModelSwitched { model } = decode(&kind, &data)?;
+                Body::ModelSwitched {
+                    model: format!("{}/{}", model.provider_id, model.id),
+                    effort: model.variant.filter(|variant| variant != "default"),
+                }
+            }
+            "idle" => {
+                let idle: Idle = decode(&kind, &data)?;
+                Body::Idle(match idle.outcome.as_str() {
+                    "succeeded" => TurnOutcome::Completed,
+                    "interrupted" => TurnOutcome::Interrupted,
+                    _ => TurnOutcome::Failed {
+                        error: idle.error.map(|error| error.message).unwrap_or_default(),
+                    },
+                })
+            }
+            // Written by opencode itself, or about its own settings.
+            "agent-switched" | "compaction" | "location-switched" | "skill" | "synthetic"
+            | "system" => Body::Quiet,
+            _ => Body::Unknown {
+                wire_type: Some(kind.clone()),
+                raw: data.clone(),
+            },
+        })
+    };
+    body().unwrap_or_else(|unknown| unknown)
+}
+
+fn v2_part(part: Value) -> Part {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Wire {
+        Text {
+            text: String,
+        },
+        Reasoning {
+            text: String,
+        },
+        Tool {
+            id: String,
+            name: String,
+            state: State,
+        },
+    }
+    #[derive(Deserialize)]
+    struct State {
+        status: String,
+        /// Text while the call's input is still streaming.
+        #[serde(default)]
+        input: Value,
+        #[serde(default)]
+        content: Vec<Value>,
+        #[serde(default)]
+        metadata: Value,
+        error: Option<Error>,
+    }
+    #[derive(Deserialize)]
+    struct Error {
+        message: String,
+    }
+
+    match Wire::deserialize(&part) {
+        Ok(Wire::Text { text }) => Part::Text(text),
+        Ok(Wire::Reasoning { text }) => Part::Reasoning(text),
+        Ok(Wire::Tool { id, name, state }) => Part::Tool(Tool {
+            child: child(&name, &state.metadata),
+            call_id: id,
+            name,
+            state: match state.status.as_str() {
+                "completed" => {
+                    let texts: Vec<&str> = state
+                        .content
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .collect();
+                    ToolState::Completed(texts.join("\n"))
+                }
+                "error" => {
+                    ToolState::Failed(state.error.map(|error| error.message).unwrap_or_default())
+                }
+                _ => ToolState::Open,
+            },
+            input: state.input,
+        }),
+        Err(_) => Part::Unknown {
+            wire_type: wire_type(&part),
+            raw: part,
+        },
+    }
+}
+
+fn v1_body(data: Value, parts: Vec<Value>) -> Body {
+    #[derive(Deserialize)]
+    struct Step {
+        finish: Option<String>,
+        error: Option<Error>,
+        /// Set on the summary a compaction wrote.
+        #[serde(default)]
+        summary: bool,
+    }
+    #[derive(Deserialize)]
+    struct Error {
+        name: String,
+        #[serde(default)]
+        data: Value,
+    }
+
+    match data["role"].as_str() {
+        Some("user") => {
+            let mut texts = Vec::new();
+            let mut files = Vec::new();
+            for part in &parts {
+                // opencode adds text of its own to a prompt, such as the files it names.
+                let added = part["synthetic"] == true || part["ignored"] == true;
+                match part["type"].as_str() {
+                    Some("text") if !added => texts.extend(part["text"].as_str()),
+                    Some("file") => files.push(part.clone()),
+                    _ => {}
+                }
+            }
+            content(texts.join("\n"), files)
+        }
+        Some("assistant") => match decode::<Step>("assistant", &data) {
+            Ok(Step { summary: true, .. }) => Body::Quiet,
+            Ok(step) => Body::Assistant(Assistant {
+                parts: parts.into_iter().filter_map(v1_part).collect(),
+                finish: step.finish,
+                error: step.error.map(|error| Failure {
+                    aborted: error.name == "MessageAbortedError",
+                    message: error.data["message"]
+                        .as_str()
+                        .map_or(error.name, str::to_owned),
+                }),
+            }),
+            Err(unknown) => unknown,
+        },
+        role => Body::Unknown {
+            wire_type: role.map(str::to_owned),
+            raw: data,
+        },
+    }
+}
+
+fn v1_part(part: Value) -> Option<Part> {
+    #[derive(Deserialize)]
+    struct Call {
+        tool: String,
+        #[serde(rename = "callID")]
+        call_id: String,
+        state: State,
+    }
+    #[derive(Deserialize)]
+    struct State {
+        status: String,
+        #[serde(default)]
+        input: Value,
+        output: Option<String>,
+        error: Option<String>,
+        #[serde(default)]
+        metadata: Value,
+    }
+
+    let unknown = |part: Value| Part::Unknown {
+        wire_type: wire_type(&part),
+        raw: part,
+    };
+    Some(match part["type"].as_str() {
+        Some("text") => Part::Text(part["text"].as_str()?.to_owned()),
+        Some("reasoning") => Part::Reasoning(part["text"].as_str()?.to_owned()),
+        Some("tool") => match Call::deserialize(&part) {
+            Ok(Call {
+                tool,
+                call_id,
+                state,
+            }) => Part::Tool(Tool {
+                child: child(&tool, &state.metadata),
+                name: tool,
+                call_id,
+                state: match state.status.as_str() {
+                    "completed" => ToolState::Completed(state.output.unwrap_or_default()),
+                    "error" => ToolState::Failed(state.error.unwrap_or_default()),
+                    _ => ToolState::Open,
+                },
+                input: state.input,
+            }),
+            Err(_) => unknown(part),
+        },
+        // Known, with no event.
+        Some(
+            "agent" | "compaction" | "file" | "patch" | "retry" | "snapshot" | "step-finish"
+            | "step-start" | "subtask",
+        ) => return None,
+        _ => unknown(part),
+    })
+}
