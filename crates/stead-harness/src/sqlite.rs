@@ -7,10 +7,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, ffi};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 
 /// Runs `query` on the database at `path`. It sees everything committed to the database, also
 /// what is still in its write-ahead log.
@@ -28,21 +28,27 @@ pub(crate) fn read<T>(
     path: &Path,
     query: impl Fn(&Connection) -> rusqlite::Result<T>,
 ) -> io::Result<T> {
-    /// A program that opens the database sets the two files up, and the last one to close it
-    /// deletes them. A read that falls right into that fails, and works a moment later.
-    const ATTEMPTS: usize = 5;
+    /// Far longer than a program takes to open or close a database.
+    const PATIENCE: Duration = Duration::from_secs(2);
     const PAUSE: Duration = Duration::from_millis(5);
 
-    let attempt = || query(&open(path)?);
-    let mut result = attempt();
-    for _ in 1..ATTEMPTS {
-        if result.is_ok() {
-            break;
+    let start = Instant::now();
+    loop {
+        match open(path).and_then(|database| query(&database)) {
+            Err(err) if is_transient(&err) && start.elapsed() < PATIENCE => thread::sleep(PAUSE),
+            result => return result.map_err(io::Error::other),
         }
-        thread::sleep(PAUSE);
-        result = attempt();
     }
-    result.map_err(io::Error::other)
+}
+
+/// Whether another program can have caused the error by using the database at the same moment.
+/// The first one to open it sets the `-wal` and `-shm` files up, and the last one to close it
+/// writes the log back and deletes them.
+fn is_transient(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly | ErrorCode::DatabaseCorrupt)
+    )
 }
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
