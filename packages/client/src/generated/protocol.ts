@@ -497,7 +497,7 @@ to_profile: ProfileSlug,
 /**
  * How its context came along.
  */
-switch: ProfileSwitch, } | { "type": "takeover_started" } | { "type": "takeover_ended" } | { "type": "external_catch_up" } | { "type": "fork_origin", 
+switch: ProfileSwitch, } | { "type": "external_catch_up" } | { "type": "fork_origin", 
 /**
  * The Thread it was forked from.
  */
@@ -572,7 +572,7 @@ export type NoticeLevel = "info" | "warning" | "error";
 /**
  * How an item reached the Thread log.
  */
-export type Origin = "live" | "during_takeover" | "external" | "migrated";
+export type Origin = "live" | "external" | "migrated";
 
 /**
  * A Pane, showing one Terminal.
@@ -972,11 +972,7 @@ name: string | null,
 /**
  * Its Pane, or the split that holds its Panes.
  */
-root: LayoutNode, } | { "kind": "takeover", 
-/**
- * The Terminal the TUI runs in.
- */
-terminal: TerminalId, });
+root: LayoutNode, });
 
 /**
  * A Tab's id, unique within its Thread's layout. Whoever adds the Tab picks it.

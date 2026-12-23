@@ -35,7 +35,7 @@ use std::time::Duration;
 use crate::event::{Anchor, AnchorKind, NativeSessionId, SubagentScope};
 use crate::reader::{
     DiscoveredSession, FlagReason, GrowthCheck, ParentLink, ReaderError, SessionEvent,
-    SessionReader,
+    SessionReader, changed_within,
 };
 use crate::sqlite;
 
@@ -266,11 +266,4 @@ fn first_workspace(uris: &str) -> Option<PathBuf> {
         };
     }
     Some(PathBuf::from(String::from_utf8(bytes).ok()?))
-}
-
-/// Whether the file at `path` changed less than `within` ago.
-fn changed_within(path: &Path, within: Duration) -> bool {
-    let modified = fs::metadata(path).and_then(|file| file.modified());
-    // A time in the future is a clock that was set back, and counts as just now.
-    modified.is_ok_and(|modified| modified.elapsed().unwrap_or_default() < within)
 }

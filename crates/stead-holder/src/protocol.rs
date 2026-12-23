@@ -94,7 +94,7 @@ const LEN_PREFIX_LEN: usize = 4;
 pub enum Role {
     /// Steady. A holder keeps one Steady connection, and a newer one replaces it.
     Steady,
-    /// A link shim, such as `steady hook`, whose frames the holder relays (M2).
+    /// A link shim, such as `steady mcp`, whose frames the holder relays (M2).
     LinkShim,
     /// A role this build doesn't know, which a holder rejects.
     Unknown(u8),

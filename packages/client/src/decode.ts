@@ -36,12 +36,7 @@ export const ITEM_COMMON_KEYS = new Set([
 	"resolution",
 ]);
 
-const ORIGINS = new Set<Origin>([
-	"live",
-	"during_takeover",
-	"external",
-	"migrated",
-]);
+const ORIGINS = new Set<Origin>(["live", "external", "migrated"]);
 
 const TOOL_KINDS = new Set<ToolKind>([
 	"command",
@@ -544,8 +539,6 @@ export function decodeItem(value: unknown): Item | undefined {
 					}
 				: undefined;
 		case "fresh_session":
-		case "takeover_started":
-		case "takeover_ended":
 		case "external_catch_up":
 			return { ...common, type: value.type };
 		case "fork_origin":
