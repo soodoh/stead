@@ -26,6 +26,14 @@ const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
 	"environment_index/resume_after_reconnect.jsonl": ENVIRONMENT_INDEX,
 	"environment_index/retention_expiry.jsonl": ENVIRONMENT_INDEX,
 	"environment_index/snapshot_then_changes.jsonl": ENVIRONMENT_INDEX,
+	"terminals/attach.jsonl": "Terminal streams are #338",
+	"terminals/detach.jsonl": "Terminal streams are #338",
+	"terminals/input.jsonl": "Terminal streams are #338",
+	"terminals/latest_input_sets_the_size.jsonl": "Terminal streams are #338",
+	"terminals/reconnect.jsonl": "Terminal streams are #338",
+	"terminals/reconnect_mid_snapshot.jsonl": "Terminal streams are #338",
+	"terminals/resize.jsonl": "Terminal streams are #338",
+	"terminals/unknown_terminal.jsonl": "Terminal streams are #338",
 };
 
 function scriptsUnder(dir: string): string[] {

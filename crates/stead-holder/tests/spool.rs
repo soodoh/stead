@@ -92,6 +92,33 @@ fn the_v1_file_layout_is_frozen() {
 }
 
 #[test]
+fn a_link_frame_record_has_a_fixed_layout() {
+    let dir = TempDir::new("golden-link");
+    let path = dir.path().join("h.spool");
+    let mut spool = Spool::create(&path).unwrap();
+    let frame = Record::LinkFrame {
+        link: 7,
+        bytes: b"hi".to_vec(),
+    };
+    spool.append(&frame).unwrap();
+    drop(spool);
+
+    #[rustfmt::skip]
+    let expected: &[u8] = &[
+        // Seq 1: a link frame. Length 23, CRC-32, kind 5, seq, link id 7, frame.
+        0, 0, 0, 23,
+        0xb9, 0x09, 0xb5, 0xc3,
+        5,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 7,
+        b'h', b'i',
+    ];
+    assert_eq!(std::fs::read(&path).unwrap()[20..], *expected);
+    let mut spool = Spool::open(&path).unwrap();
+    assert_eq!(spool.read_from(0, usize::MAX).unwrap()[0].record, frame);
+}
+
+#[test]
 fn a_reopened_spool_keeps_its_records_and_seqs() {
     let dir = TempDir::new("reopen");
     let path = dir.path().join("h.spool");
@@ -150,17 +177,17 @@ fn records_of_unknown_kinds_drain_unchanged() {
     let dir = TempDir::new("unknown-kind");
     let path = dir.path().join("h.spool");
     let mut spool = Spool::create(&path).unwrap();
-    let link = Record::Unknown {
-        kind: 5,
-        payload: b"{\"hook\":\"session_start\"}".to_vec(),
+    let later = Record::Unknown {
+        kind: 200,
+        payload: b"a newer holder's record".to_vec(),
     };
-    spool.append(&link).unwrap();
+    spool.append(&later).unwrap();
     spool.append(&stdout(b"after")).unwrap();
     drop(spool);
 
     let mut spool = Spool::open(&path).unwrap();
     let read = spool.read_from(0, usize::MAX).unwrap();
-    assert_eq!(read[0].record, link);
+    assert_eq!(read[0].record, later);
     assert_eq!(read[1].record, stdout(b"after"));
 }
 
@@ -377,7 +404,7 @@ fn an_unknown_record_with_a_known_kind_is_refused() {
     let dir = TempDir::new("known-kind");
     let path = dir.path().join("h.spool");
     let mut spool = Spool::create(&path).unwrap();
-    for kind in 1..=4 {
+    for kind in 1..=5 {
         let record = Record::Unknown {
             kind,
             payload: Vec::new(),

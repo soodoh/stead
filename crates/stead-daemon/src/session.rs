@@ -14,9 +14,11 @@ use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, EnvironmentIndexHead,
     EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal, RecordedIndexChange,
-    RecordedResponse, RequestHandler, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
+    RecordedResponse, RequestHandler, TerminalSnapshot, TerminalSource, TerminalViewId,
+    ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::Cursor;
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, thread_log};
@@ -208,6 +210,27 @@ impl SteadyCore {
             seq,
         }
     }
+}
+
+/// Steady has no Terminals yet (#193), so it refuses every attach, and no View is ever attached.
+impl TerminalSource for SteadyCore {
+    fn attach_terminal(
+        &mut self,
+        _: TerminalViewId,
+        _: &TerminalId,
+        _: TerminalSize,
+    ) -> Result<TerminalSnapshot, RequestError> {
+        Err(RequestError {
+            code: ErrorCode::UnknownTerminal,
+            message: "there is no such Terminal".to_owned(),
+        })
+    }
+
+    fn resize_terminal_view(&mut self, _: TerminalViewId, _: &TerminalId, _: TerminalSize) {}
+
+    fn terminal_input(&mut self, _: TerminalViewId, _: &TerminalId, _: Vec<u8>) {}
+
+    fn detach_terminal(&mut self, _: TerminalViewId, _: &TerminalId) {}
 }
 
 impl ThreadLogSource for SteadyCore {

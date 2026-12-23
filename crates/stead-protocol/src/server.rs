@@ -17,8 +17,11 @@
 //! - It answers a mutating request whose [`DedupeKey`] the [`DedupeStore`] has a response
 //!   for, recorded within [`DEDUPE_WINDOW`], with that response, and doesn't apply it.
 //! - It answers `subscribe` and `unsubscribe` itself, and delivers each subscription's
-//!   [stream](crate::stream), reading through the stream kind's cursor source: the
-//!   [`ThreadLogSource`] or the [`EnvironmentIndexSource`].
+//!   [stream](crate::stream), reading through the stream kind's cursor source, the
+//!   [`ThreadLogSource`] or the [`EnvironmentIndexSource`], or, for a Terminal, through the
+//!   [`TerminalSource`].
+//! - It answers `terminal_resize` itself, and passes it and the client's input on to the
+//!   [`TerminalSource`].
 //! - It hands every other request to the [`RequestHandler`].
 //!
 //! When a Thread's log changes, Steady core calls
@@ -27,13 +30,18 @@
 //! subscriber gets every entry exactly once, however its resume and the live entries
 //! interleave. The Environment index works the same way, through
 //! [`environment_index_changed`](ServerSession::environment_index_changed).
+//!
+//! A Terminal's bytes come from Steady core instead. While a View is attached, Steady core
+//! passes the session the Terminal's live output with
+//! [`terminal_output`](ServerSession::terminal_output), and calls
+//! [`terminal_resync`](ServerSession::terminal_resync) when the Terminal's size changes.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::codec::Frame;
+use crate::codec::{Frame, MAX_STREAM_BYTES};
 use crate::environment_index::{INDEX_RETENTION, IndexChange, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
@@ -43,8 +51,10 @@ use crate::request::{
 };
 use crate::stream::{
     Cursor, EnvironmentIndexChange, EnvironmentIndexSnapshotChunk, EnvironmentIndexSnapshotEnd,
-    Stream, SubscriptionId, ThreadLogEntry, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
+    Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
+    ThreadLogSnapshotEnd,
 };
+use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::{Entry, Items, ThreadId};
 use crate::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
 
@@ -66,7 +76,8 @@ pub struct ServerConfig {
     /// The listener the client connected through.
     pub listener: Listener,
     /// How many bytes of items or records, as JSON, a snapshot chunk holds at most, unless one
-    /// is larger on its own. [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] suits Steady; fixtures use less
+    /// is larger on its own, and how many bytes of a Terminal's snapshot a binary frame holds
+    /// at most. [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] suits Steady; fixtures use less
     /// to show chunking.
     pub snapshot_chunk_bytes: usize,
 }
@@ -263,6 +274,66 @@ pub trait EnvironmentIndexSource {
     fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot>;
 }
 
+/// One View of a Terminal, attached through one session. Two attaches never share an id, even
+/// under the same subscription id, so output meant for a View that has since detached can't
+/// reach the one that took its place.
+///
+/// It is unique within its session only: Steady core pairs it with the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TerminalViewId {
+    subscription_id: SubscriptionId,
+    /// How many attaches the session was asked for before this one.
+    attach: u64,
+}
+
+/// What a Terminal shows at one point in its output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalSnapshot {
+    /// The Terminal's size, which `bytes` were taken at.
+    pub size: TerminalSize,
+    /// The snapshot, as `stead-vt` encodes it.
+    pub bytes: Vec<u8>,
+}
+
+/// Steady core's Terminals, which the session attaches Views to.
+///
+/// Steady core decides each Terminal's size: that of the View with the latest attach, resize
+/// or input. When that changes the Terminal's size, it resizes the Terminal, takes a snapshot
+/// in the same step, and gives it to every attached View with
+/// [`ServerSession::terminal_resync`].
+///
+/// A session's Views last until they are detached or the session is dropped, and the session
+/// doesn't detach what is left when the connection ends. Steady core sees that end itself, for
+/// example in the `Drop` of its value here.
+pub trait TerminalSource {
+    /// Attaches `view`, which has this `size`, to the Terminal, and returns a fresh snapshot,
+    /// taken after any resize the attach causes. The error is what the client is told, such as
+    /// [`ErrorCode::UnknownTerminal`].
+    ///
+    /// From exactly where the snapshot was taken, Steady core passes the Terminal's output to
+    /// [`ServerSession::terminal_output`], once this call has returned.
+    fn attach_terminal(
+        &mut self,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    ) -> Result<TerminalSnapshot, RequestError>;
+
+    /// The attached `view` now has this `size`.
+    fn resize_terminal_view(
+        &mut self,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    );
+
+    /// Gives the Terminal input from the attached `view`.
+    fn terminal_input(&mut self, view: TerminalViewId, terminal_id: &TerminalId, bytes: Vec<u8>);
+
+    /// Detaches `view`. It never stops the Terminal.
+    fn detach_terminal(&mut self, view: TerminalViewId, terminal_id: &TerminalId);
+}
+
 /// Something Steady core must do for the session, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Output {
@@ -281,16 +352,30 @@ enum State {
     Closed,
 }
 
-/// What a subscription streams.
+/// An open subscription.
+#[derive(Debug)]
+enum Subscription {
+    Resumable(ResumableSubscription),
+    Terminal(TerminalSubscription),
+}
+
+/// A View attached to a Terminal.
+#[derive(Debug)]
+struct TerminalSubscription {
+    view: TerminalViewId,
+    terminal_id: TerminalId,
+}
+
+/// What a resumable subscription streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Source {
     ThreadLog(ThreadId),
     EnvironmentIndex,
 }
 
-/// An open subscription.
-#[derive(Debug)]
-struct Subscription {
+/// An open subscription to a stream that resumes from a cursor.
+#[derive(Clone, Debug)]
+struct ResumableSubscription {
     source: Source,
     /// The cursor of the last thing sent, a snapshot's end or an event, or `None` when the
     /// subscription needs a snapshot.
@@ -305,6 +390,8 @@ pub struct ServerSession<S> {
     state: State,
     outputs: VecDeque<Output>,
     subscriptions: BTreeMap<SubscriptionId, Subscription>,
+    /// How many Terminal attaches the client has asked for.
+    attaches: u64,
 }
 
 impl<S> ServerSession<S>
@@ -313,7 +400,8 @@ where
         + DedupeStore
         + RequestHandler
         + ThreadLogSource
-        + EnvironmentIndexSource,
+        + EnvironmentIndexSource
+        + TerminalSource,
 {
     /// Starts a session for a new connection. The server speaks first, so its
     /// `server_hello` is already waiting in [`poll_output`](Self::poll_output).
@@ -333,6 +421,7 @@ where
             state: State::AwaitingHello,
             outputs: VecDeque::new(),
             subscriptions: BTreeMap::new(),
+            attaches: 0,
         };
         session.send(ControlFrame::ServerHello(server_hello));
         session
@@ -351,6 +440,14 @@ where
             }
             (State::Open(principal), Frame::Control(ControlFrame::Request(request))) => {
                 self.answer_request(principal, request, now);
+            }
+            (State::Open(_), Frame::Stream { stream_id, bytes }) => {
+                // Without a Terminal under this id there is nothing to do: the client can send
+                // input before it hears that its attach was refused.
+                if let Some(terminal) = terminal(&self.subscriptions, stream_id) {
+                    self.steady
+                        .terminal_input(terminal.view, &terminal.terminal_id, bytes);
+                }
             }
             (State::Open(_), _) => {
                 self.close_with_protocol_error(
@@ -373,6 +470,34 @@ where
     /// calls it on every session after committing the change.
     pub fn environment_index_changed(&mut self) {
         self.source_changed(&Source::EnvironmentIndex);
+    }
+
+    /// Sends `view` the live output of its Terminal, which follows what the View was sent last.
+    /// It does nothing once the View has detached.
+    pub fn terminal_output(&mut self, view: TerminalViewId, bytes: &[u8]) {
+        if self.is_attached(view) {
+            self.send_stream(view.subscription_id, bytes, MAX_STREAM_BYTES);
+        }
+    }
+
+    /// Starts `view` over from `snapshot`, because its Terminal's size changed. The output
+    /// passed to [`terminal_output`](Self::terminal_output) from here on follows it. It does
+    /// nothing once the View has detached.
+    pub fn terminal_resync(&mut self, view: TerminalViewId, snapshot: &TerminalSnapshot) {
+        if !self.is_attached(view) {
+            return;
+        }
+        let subscription_id = view.subscription_id;
+        self.send(ControlFrame::TerminalResync(TerminalResync {
+            subscription_id,
+            size: snapshot.size,
+            snapshot_len: snapshot.bytes.len() as u64,
+        }));
+        self.send_stream(
+            subscription_id,
+            &snapshot.bytes,
+            self.config.snapshot_chunk_bytes,
+        );
     }
 
     /// The next thing Steady core must do, or `None` until the session is fed more input.
@@ -425,13 +550,33 @@ where
             } => return self.subscribe(id, subscription_id, stream, now),
             RequestBody::Unsubscribe { subscription_id } => {
                 match self.subscriptions.remove(&subscription_id) {
-                    Some(_) => Outcome::Result(ResponseBody::Unsubscribed),
+                    Some(subscription) => {
+                        if let Subscription::Terminal(terminal) = subscription {
+                            self.steady
+                                .detach_terminal(terminal.view, &terminal.terminal_id);
+                        }
+                        Outcome::Result(ResponseBody::Unsubscribed)
+                    }
                     None => request_error(
                         ErrorCode::UnknownSubscription,
                         "no subscription with this id is open",
                     ),
                 }
             }
+            RequestBody::TerminalResize {
+                subscription_id,
+                size,
+            } => match terminal(&self.subscriptions, subscription_id) {
+                Some(terminal) => {
+                    self.steady
+                        .resize_terminal_view(terminal.view, &terminal.terminal_id, size);
+                    Outcome::Result(ResponseBody::TerminalResized)
+                }
+                None => request_error(
+                    ErrorCode::UnknownSubscription,
+                    "no Terminal is attached under this id",
+                ),
+            },
             RequestBody::Unsupported => request_error(
                 ErrorCode::UnknownRequest,
                 "this build doesn't know the request type",
@@ -490,7 +635,7 @@ where
             Stream::ThreadLog { thread_id, cursor } => self
                 .steady
                 .thread_log_head(&thread_id)
-                .map(|head| Subscription {
+                .map(|head| ResumableSubscription {
                     source: Source::ThreadLog(thread_id),
                     sent: cursor
                         .filter(|cursor| can_resume(cursor, &head.cursor, head.retained_from_seq)),
@@ -499,7 +644,7 @@ where
             Stream::EnvironmentIndex { cursor } => self
                 .steady
                 .environment_index_head()
-                .map(|head| Subscription {
+                .map(|head| ResumableSubscription {
                     source: Source::EnvironmentIndex,
                     sent: cursor.filter(|cursor| {
                         can_resume(cursor, &head.cursor, head.retained_from_seq)
@@ -510,6 +655,9 @@ where
                     ErrorCode::UnknownStream,
                     "this Steady keeps no Environment index",
                 )),
+            Stream::Terminal { terminal_id, size } => {
+                return self.attach_terminal(id, subscription_id, terminal_id, size);
+            }
             Stream::Unsupported => Err((
                 ErrorCode::UnknownStream,
                 "this build doesn't know the stream type",
@@ -518,7 +666,8 @@ where
         match subscription {
             Ok(subscription) => {
                 self.respond(id, Outcome::Result(ResponseBody::Subscribed));
-                self.subscriptions.insert(subscription_id, subscription);
+                self.subscriptions
+                    .insert(subscription_id, Subscription::Resumable(subscription));
                 self.catch_up(subscription_id);
             }
             Err((code, message)) => self.respond(id, request_error(code, message)),
@@ -541,7 +690,9 @@ where
         let subscribers: Vec<SubscriptionId> = self
             .subscriptions
             .iter()
-            .filter(|(_, subscription)| &subscription.source == source)
+            .filter(|(_, subscription)| {
+                matches!(subscription, Subscription::Resumable(it) if &it.source == source)
+            })
             .map(|(&subscription_id, _)| subscription_id)
             .collect();
         for subscription_id in subscribers {
@@ -549,15 +700,57 @@ where
         }
     }
 
-    /// Sends a subscription every event after the last cursor it was sent, starting with a
-    /// snapshot when it has no cursor to resume from or that cursor can no longer resume.
+    /// Answers a `subscribe` request to a Terminal, then sends the snapshot.
+    fn attach_terminal(
+        &mut self,
+        id: u64,
+        subscription_id: SubscriptionId,
+        terminal_id: TerminalId,
+        size: TerminalSize,
+    ) {
+        let view = TerminalViewId {
+            subscription_id,
+            attach: self.attaches,
+        };
+        self.attaches += 1;
+        let snapshot = match self.steady.attach_terminal(view, &terminal_id, size) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return self.respond(id, Outcome::Error(error)),
+        };
+        self.subscriptions.insert(
+            subscription_id,
+            Subscription::Terminal(TerminalSubscription { view, terminal_id }),
+        );
+        self.respond(
+            id,
+            Outcome::Result(ResponseBody::TerminalAttached {
+                size: snapshot.size,
+                snapshot_len: snapshot.bytes.len() as u64,
+            }),
+        );
+        self.send_stream(
+            subscription_id,
+            &snapshot.bytes,
+            self.config.snapshot_chunk_bytes,
+        );
+    }
+
+    fn is_attached(&self, view: TerminalViewId) -> bool {
+        terminal(&self.subscriptions, view.subscription_id)
+            .is_some_and(|terminal| terminal.view == view)
+    }
+
+    /// Sends a resumable subscription every event after the last cursor it was sent, starting
+    /// with a snapshot when it has no cursor to resume from or that cursor can no longer resume.
     ///
     /// It sends at most one snapshot per call, so a cursor source whose snapshots and events
     /// disagree about the epoch can't keep it looping; the next call tries again.
     fn catch_up(&mut self, subscription_id: SubscriptionId) {
-        let Some(mut subscription) = self.subscriptions.remove(&subscription_id) else {
+        let Some(Subscription::Resumable(subscription)) = self.subscriptions.get(&subscription_id)
+        else {
             return;
         };
+        let mut subscription = subscription.clone();
         let source = &subscription.source;
         let mut snapshot_sent = false;
         loop {
@@ -569,6 +762,7 @@ where
                 subscription.sent = self.send_snapshot(subscription_id, source);
                 if subscription.sent.is_none() {
                     // Steady no longer has what it streams, so there is nothing to deliver.
+                    self.subscriptions.remove(&subscription_id);
                     return;
                 }
                 continue;
@@ -584,7 +778,8 @@ where
                 None => subscription.sent = None,
             }
         }
-        self.subscriptions.insert(subscription_id, subscription);
+        self.subscriptions
+            .insert(subscription_id, Subscription::Resumable(subscription));
     }
 
     /// Sends up to [`EVENTS_PER_READ`] of the events after `sent`, and returns the cursor of
@@ -693,6 +888,12 @@ where
         self.outputs.push_back(Output::Send(Frame::Control(frame)));
     }
 
+    /// Sends `bytes` in binary frames of at most `max` bytes each.
+    fn send_stream(&mut self, stream_id: SubscriptionId, bytes: &[u8], max: usize) {
+        self.outputs
+            .extend(Frame::stream(stream_id, bytes, max).map(Output::Send));
+    }
+
     fn reject(&mut self, reason: RejectReason) {
         self.send(ControlFrame::Rejected { reason });
         self.close();
@@ -709,6 +910,17 @@ where
         self.state = State::Closed;
         self.subscriptions.clear();
         self.outputs.push_back(Output::Close);
+    }
+}
+
+/// The Terminal attached under `subscription_id`, if one is.
+fn terminal(
+    subscriptions: &BTreeMap<SubscriptionId, Subscription>,
+    subscription_id: SubscriptionId,
+) -> Option<&TerminalSubscription> {
+    match subscriptions.get(&subscription_id)? {
+        Subscription::Terminal(terminal) => Some(terminal),
+        Subscription::Resumable(_) => None,
     }
 }
 

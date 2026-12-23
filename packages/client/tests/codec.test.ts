@@ -6,6 +6,7 @@ import {
 	type Frame,
 	MAX_FRAME_LEN,
 } from "../src/codec.ts";
+import type { ControlFrame } from "../src/generated/protocol.ts";
 
 // Spelled out independently of MAX_FRAME_LEN so the test pins the spec's 16 MiB cap.
 const MIB_16 = 16 * 1024 * 1024;
@@ -105,6 +106,19 @@ describe("wire codec", () => {
 		}
 	});
 
+	test("decodes a terminal_resync with the Terminal's size and snapshot length", () => {
+		const frame: ControlFrame = {
+			type: "terminal_resync",
+			subscription_id: 9,
+			size: { columns: 80, rows: 24 },
+			snapshot_len: 2048,
+		};
+		expect(decodeFrame(JSON.stringify(frame))).toEqual({
+			kind: "control",
+			frame,
+		});
+	});
+
 	test("rejects malformed or unknown JSON control frames", () => {
 		for (const input of [
 			"not json",
@@ -120,6 +134,9 @@ describe("wire codec", () => {
 			'{"type":"response","id":1,"result":{"type":"pong"},"error":{"code":"unknown_request","message":"both"}}',
 			'{"type":"response","id":1,"error":{"code":"unknown_request"}}',
 			'{"type":"protocol_error"}',
+			'{"type":"terminal_resync","subscription_id":1,"size":{"columns":80,"rows":24}}',
+			'{"type":"terminal_resync","subscription_id":1,"size":{"columns":0,"rows":24},"snapshot_len":0}',
+			'{"type":"terminal_resync","subscription_id":1,"size":{"columns":80,"rows":65536},"snapshot_len":0}',
 		]) {
 			try {
 				decodeFrame(input);

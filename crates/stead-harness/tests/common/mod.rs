@@ -99,7 +99,11 @@ impl Adapter for TestLineAdapter {
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         let mut spec = LaunchSpec::new(
-            request.binary.clone().unwrap_or_else(|| "test-line".into()),
+            request
+                .profile
+                .binary
+                .clone()
+                .unwrap_or_else(|| "test-line".into()),
             request.cwd.clone(),
         );
         match &request.session {
@@ -111,8 +115,11 @@ impl Adapter for TestLineAdapter {
             HeadlessSession::Resume { session_id } => {
                 spec.args.push(format!("--resume={session_id}"));
             }
+            HeadlessSession::Fork { .. } => {
+                return Err(LaunchError::Unsupported("Fork".to_owned()));
+            }
         }
-        spec.env = request.env.clone();
+        spec.env = request.profile.env.clone();
         Ok(spec)
     }
 

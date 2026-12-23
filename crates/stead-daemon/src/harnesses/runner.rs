@@ -377,8 +377,10 @@ impl Runner {
         loop {
             match next {
                 Ok(Wake::Message(HolderMessage::Record(record))) => {
-                    if let Record::Output { bytes: output, .. } = &record.record {
-                        bytes += output.len();
+                    if let Record::Output { bytes: payload, .. }
+                    | Record::LinkFrame { bytes: payload, .. } = &record.record
+                    {
+                        bytes += payload.len();
                     }
                     arrived.exited = matches!(record.record, Record::Exit { .. });
                     if record.seq > cursor {
@@ -523,6 +525,10 @@ impl Process {
                         .finish_output(stead_harness::OutputStream::Stdout);
                     self.adapter
                         .finish_output(stead_harness::OutputStream::Stderr);
+                }
+                // No launch gives a Harness a link shim yet.
+                Record::LinkFrame { link, .. } => {
+                    tracing::warn!(holder_id = %self.holder_id, link, "left out a link frame");
                 }
                 Record::Unknown { kind, .. } => {
                     tracing::warn!(kind, "a spool record of an unknown kind");

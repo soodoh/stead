@@ -3,10 +3,10 @@
 //!
 //! There is one subscription mechanism. The client sends a
 //! [`subscribe`](crate::request::RequestBody::Subscribe) request with a [`SubscriptionId`]
-//! it picks and the [`Stream`] it wants, and the server answers `subscribed`. Every frame
-//! the subscription then delivers carries that id, and a binary stream frame reuses it as
-//! its stream id. An [`unsubscribe`](crate::request::RequestBody::Unsubscribe) request ends
-//! it.
+//! it picks and the [`Stream`] it wants, and the server answers `subscribed`, or
+//! `terminal_attached` for a Terminal. Every frame the subscription then delivers carries
+//! that id, and a binary stream frame reuses it as its stream id. An
+//! [`unsubscribe`](crate::request::RequestBody::Unsubscribe) request ends it.
 //!
 //! A stream that can resume does so from a [`Cursor`]. The server resumes with the events
 //! after the cursor, then live events. It sends a snapshot instead when the client sends no
@@ -44,11 +44,43 @@
 //! One seq covers every record, whatever its kind. Unlike a Thread log, the index doesn't
 //! keep its changes for good: a client that missed one at least
 //! [`INDEX_RETENTION`](crate::environment_index::INDEX_RETENTION) old gets a snapshot.
+//!
+//! # The Terminal stream
+//!
+//! A [`Stream::Terminal`] subscription attaches a View to a Terminal. It has no cursor:
+//! every attach takes a fresh snapshot. The server answers
+//! [`terminal_attached`](crate::request::ResponseBody::TerminalAttached) with the Terminal's
+//! size and the snapshot's length, then delivers, in order:
+//!
+//! - the snapshot, in binary frames that together hold exactly that many bytes, and nothing
+//!   else;
+//! - then the Terminal's live output, in binary frames, from exactly where the snapshot was
+//!   taken.
+//!
+//! A snapshot is opaque to the protocol: `stead-vt` writes it, and a client's `stead-vt`
+//! mirror of the Terminal's size reads it.
+//!
+//! The client sends the Terminal input in binary frames under the same stream id. The server
+//! ignores one for a stream id with no Terminal attached, since the client can send it before
+//! it hears that an attach was refused.
+//!
+//! The View with the latest input, attach or resize sets the Terminal's size, so an attach
+//! carries the View's size, and a
+//! [`terminal_resize`](crate::request::RequestBody::TerminalResize) request changes it.
+//! Whenever the Terminal's own size changes, every attached View gets a [`TerminalResync`]
+//! with the new size, followed by a snapshot taken after the resize, then live output from
+//! there. The client replaces its mirror with one built from it, so it applies the resize at
+//! the same point in the output as the Terminal did. A resync can arrive at any point after
+//! the answer, and replaces whatever came before it.
+//!
+//! Unsubscribing detaches the View, as does losing the connection. Neither stops the
+//! Terminal.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Ulid;
 use crate::environment_index::{IndexChange, IndexRecord};
+use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::{Entry, Item, ThreadId};
 
 /// The id the client picks for a subscription, unique among its subscriptions on this
@@ -77,7 +109,7 @@ pub struct Cursor {
 
 /// What a client subscribes to.
 ///
-/// Later work adds Terminals, so matches outside this crate need a wildcard arm.
+/// Later work may add more, so matches outside this crate need a wildcard arm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -96,6 +128,13 @@ pub enum Stream {
         /// Where the client stopped, or `None` for a snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<Cursor>,
+    },
+    /// A View of a Terminal. See [the Terminal stream](self#the-terminal-stream).
+    Terminal {
+        /// The Terminal.
+        terminal_id: TerminalId,
+        /// The View's size.
+        size: TerminalSize,
     },
     /// A stream of a kind this build doesn't know. It still decodes, so the server can
     /// answer it with [`ErrorCode::UnknownStream`](crate::request::ErrorCode::UnknownStream)
@@ -167,4 +206,17 @@ pub struct EnvironmentIndexChange {
     pub cursor: Cursor,
     /// The change.
     pub change: IndexChange,
+}
+
+/// A Terminal's size changed, so the View starts over from a fresh snapshot, whose bytes
+/// follow in binary frames.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct TerminalResync {
+    /// The subscription it belongs to.
+    pub subscription_id: SubscriptionId,
+    /// The Terminal's size, which the snapshot was taken at.
+    pub size: TerminalSize,
+    /// How many bytes of snapshot follow.
+    pub snapshot_len: u64,
 }

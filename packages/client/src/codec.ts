@@ -13,12 +13,15 @@ import type {
 	Cursor,
 	IndexRecord,
 	Item,
+	TerminalSize,
 } from "./generated/protocol.ts";
 
 /** The largest wire message either direction may carry: 16 MiB. */
 export const MAX_FRAME_LEN = 16 * 1024 * 1024;
 
 const STREAM_ID_LEN = 4;
+
+const MAX_U16 = 0xffff;
 
 /** One encoded WebSocket message: text for JSON control frames, binary for streams. */
 export type WireMessage = string | Uint8Array;
@@ -123,6 +126,16 @@ function isRequestError(value: unknown): boolean {
 		isRecord(value) &&
 		typeof value.code === "string" &&
 		typeof value.message === "string"
+	);
+}
+
+function isCellCount(value: unknown): value is number {
+	return isU32(value) && value >= 1 && value <= MAX_U16;
+}
+
+function isTerminalSize(value: unknown): value is TerminalSize {
+	return (
+		isRecord(value) && isCellCount(value.columns) && isCellCount(value.rows)
 	);
 }
 
@@ -253,6 +266,17 @@ const CONTROL_FRAME_DECODERS: Record<
 			change,
 		};
 	},
+	terminal_resync: (frame) =>
+		isU32(frame.subscription_id) &&
+		isTerminalSize(frame.size) &&
+		isNonNegativeSafeInt(frame.snapshot_len)
+			? {
+					type: "terminal_resync",
+					subscription_id: frame.subscription_id,
+					size: { columns: frame.size.columns, rows: frame.size.rows },
+					snapshot_len: frame.snapshot_len,
+				}
+			: undefined,
 	protocol_error: (frame) =>
 		typeof frame.reason === "string" ? (frame as ControlFrame) : undefined,
 };

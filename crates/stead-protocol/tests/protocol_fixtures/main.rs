@@ -91,6 +91,7 @@ fn the_required_fixtures_exist() {
                 "cursor_ahead",
             ],
         ),
+        ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {
         for name in *names {

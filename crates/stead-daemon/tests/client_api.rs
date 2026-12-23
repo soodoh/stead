@@ -19,6 +19,7 @@ use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Build, ClientKind, RejectReason, Upgrade};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 use stead_protocol::stream::{Cursor, SubscriptionId};
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{ItemKind, Items, ThreadId};
 use stead_protocol::{ControlFrame, UuidV7};
 
@@ -312,6 +313,19 @@ fn subscribing_to_a_thread_steady_lacks_fails() {
         panic!("the subscription fails");
     };
     assert_eq!(error.code, ErrorCode::UnknownThread);
+}
+
+#[test]
+fn attaching_to_a_terminal_steady_lacks_fails() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+    let terminal_id = TerminalId::new("01HF7YAT00NOSUCHTERM000000");
+    client.attach_terminal(terminal_id, TerminalSize::new(80, 24).unwrap());
+    let ClientEvent::SubscribeFailed { error, .. } = next_event(&client) else {
+        panic!("the attach fails");
+    };
+    assert_eq!(error.code, ErrorCode::UnknownTerminal);
 }
 
 #[test]

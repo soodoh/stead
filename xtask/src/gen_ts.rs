@@ -170,12 +170,20 @@ mod tests {
         assert!(!render().contains("bigint"));
     }
 
+    #[test]
+    fn a_terminals_size_is_two_numbers() {
+        assert_eq!(
+            declaration("TerminalSize"),
+            "export type TerminalSize = { columns: number, rows: number, };"
+        );
+    }
+
     /// The wire leaves out a field whose value is `None`, and the decoder also takes `null`.
     #[test]
     fn fields_the_wire_omits_when_empty_are_optional() {
         assert_eq!(
             declaration("Stream"),
-            r#"export type Stream = { "type": "thread_log", thread_id: ThreadId, cursor?: Cursor | null, } | { "type": "environment_index", cursor?: Cursor | null, } | { "type": "unsupported" };"#
+            r#"export type Stream = { "type": "thread_log", thread_id: ThreadId, cursor?: Cursor | null, } | { "type": "environment_index", cursor?: Cursor | null, } | { "type": "terminal", terminal_id: TerminalId, size: TerminalSize, } | { "type": "unsupported" };"#
         );
     }
 

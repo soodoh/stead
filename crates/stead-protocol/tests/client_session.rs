@@ -1,12 +1,15 @@
 //! The client session core, where the conformance fixtures can't reach: an owner that
 //! reconnects before draining every output, what the Environment index cache holds between
-//! events, and a server that repeats itself.
+//! events, a server that repeats itself, a resync in the middle of a Terminal's snapshot, an
+//! empty snapshot, and input too long for one frame.
 
 use serde_json::{Value, json};
 use stead_protocol::client::{ClientConfig, ClientEvent, ClientSession, Output};
-use stead_protocol::codec::Frame;
+use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind, PROTOCOL_MAJOR, ServerHello};
-use stead_protocol::request::RequestBody;
+use stead_protocol::request::{Outcome, RequestBody, Response, ResponseBody};
+use stead_protocol::stream::{SubscriptionId, TerminalResync};
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{ControlFrame, Nonce};
 
@@ -186,4 +189,93 @@ fn a_subscription_holds_only_the_stream_it_asked_for() {
 
     session.unsubscribe(index);
     assert_eq!(session.environment_index(index), None);
+}
+
+fn size(columns: u16, rows: u16) -> TerminalSize {
+    TerminalSize::new(columns, rows).unwrap()
+}
+
+/// An open session that has asked to attach a View to a Terminal, and that attach's answer,
+/// which promises a snapshot of `snapshot_len` bytes.
+fn attaching(snapshot_len: u64) -> (ClientSession, SubscriptionId, Frame) {
+    let mut session = open_session();
+    let terminal_id = TerminalId::new("01KCRT0000TERM000000000001");
+    let subscription_id = session.attach_terminal(terminal_id, size(80, 24));
+    drain(&mut session);
+    let answer = Frame::Control(ControlFrame::Response(Response {
+        id: 1,
+        outcome: Outcome::Result(ResponseBody::TerminalAttached {
+            size: size(80, 24),
+            snapshot_len,
+        }),
+    }));
+    (session, subscription_id, answer)
+}
+
+#[test]
+fn a_resync_replaces_an_attachs_snapshot_that_is_still_arriving() {
+    let (mut session, subscription_id, answer) = attaching(8);
+    let bytes = |bytes: &[u8]| Frame::Stream {
+        stream_id: subscription_id,
+        bytes: bytes.to_vec(),
+    };
+    session.handle_frame(answer);
+    session.handle_frame(bytes(b"half"));
+    session.handle_frame(Frame::Control(ControlFrame::TerminalResync(
+        TerminalResync {
+            subscription_id,
+            size: size(120, 40),
+            snapshot_len: 5,
+        },
+    )));
+    session.handle_frame(bytes(b"fresh"));
+    session.handle_frame(bytes(b"live"));
+    assert_eq!(
+        drain(&mut session),
+        [
+            Output::Event(ClientEvent::TerminalAttached {
+                subscription_id,
+                size: size(120, 40),
+                snapshot: b"fresh".to_vec(),
+            }),
+            Output::Event(ClientEvent::TerminalOutput {
+                subscription_id,
+                bytes: b"live".to_vec(),
+            }),
+        ]
+    );
+}
+
+#[test]
+fn a_terminal_with_an_empty_snapshot_is_attached_at_once() {
+    let (mut session, subscription_id, answer) = attaching(0);
+    session.handle_frame(answer);
+    assert_eq!(
+        drain(&mut session),
+        [Output::Event(ClientEvent::TerminalAttached {
+            subscription_id,
+            size: size(80, 24),
+            snapshot: Vec::new(),
+        })]
+    );
+}
+
+#[test]
+fn input_too_long_for_one_frame_is_split_into_frames_that_fit() {
+    let (mut session, subscription_id, _) = attaching(0);
+    let paste: Vec<u8> = (0..MAX_FRAME_LEN + 10).map(|i| (i % 251) as u8).collect();
+    session.terminal_input(subscription_id, &paste);
+    let mut sent = Vec::new();
+    for output in drain(&mut session) {
+        let Output::Send(frame) = output else {
+            panic!("expected only frames, not {output:?}");
+        };
+        length_prefixed::encode(&frame).expect("every frame fits");
+        let Frame::Stream { stream_id, bytes } = frame else {
+            panic!("expected only stream frames");
+        };
+        assert_eq!(stream_id, subscription_id);
+        sent.extend(bytes);
+    }
+    assert!(sent == paste, "the frames hold the input, in order");
 }

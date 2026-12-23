@@ -99,6 +99,7 @@ fn the_client_run_skips_no_required_fixture() {
                 "cursor_ahead",
             ],
         ),
+        ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {
         for name in *names {
