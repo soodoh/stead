@@ -40,6 +40,13 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::Signal {
             signal: Signal::Hangup,
         },
+        ClientMessage::LinkFrame {
+            bytes: b"{\"hook_event_name\":\"Stop\"}\x00\xff".to_vec(),
+        },
+        ClientMessage::LinkReply {
+            link: 3,
+            bytes: Vec::new(),
+        },
     ]
 }
 
@@ -86,10 +93,21 @@ fn holder_messages() -> Vec<HolderMessage> {
                 payload: b"later".to_vec(),
             },
         ),
+        record(
+            6,
+            Record::LinkFrame {
+                link: 3,
+                bytes: b"frame".to_vec(),
+            },
+        ),
         HolderMessage::CursorOutOfRange {
             cursor: 1,
             acknowledged: 3,
             last: 9,
+        },
+        HolderMessage::LinkQueued,
+        HolderMessage::LinkFrame {
+            bytes: b"reply".to_vec(),
         },
     ]
 }

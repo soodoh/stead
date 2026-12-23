@@ -35,6 +35,8 @@
 //! | 2 | `Acknowledge` | seq (u64) |
 //! | 3 | `WriteInput` | command id length (u32), command id (UTF-8), input bytes (the rest) |
 //! | 4 | `Signal` | signal (u8: `1` interrupt, `2` terminate, `3` kill, `4` hangup) |
+//! | 5 | `LinkFrame` | the frame (the rest) |
+//! | 6 | `LinkReply` | link id (u64), the frame (the rest) |
 //!
 //! From the holder ([`HolderMessage`]):
 //!
@@ -44,13 +46,37 @@
 //! | 1 | `Rejected` | protocol version (u32), reason (UTF-8, the rest) |
 //! | 2 | `Record` | seq (u64), the spool record's kind (u8), its payload (the rest) |
 //! | 3 | `CursorOutOfRange` | cursor (u64), acknowledged seq (u64), last seq (u64) |
+//! | 4 | `LinkQueued` | empty |
+//! | 5 | `LinkFrame` | the frame (the rest) |
 //!
 //! A `Record` carries a spool record with the spool's own kinds and payloads.
+//!
+//! # Roles
+//!
+//! Steady sends `ReadFrom`, `Acknowledge`, `WriteInput`, `Signal` and `LinkReply`. A link
+//! shim sends only `LinkFrame`. The holder closes a connection that sends anything else.
+//! Any number of link shims may be connected beside Steady.
+//!
+//! # Link relay
+//!
+//! A link frame is opaque: the holder never looks into it. The holder spools each frame a
+//! shim sends, under the id of the shim's connection, and only then answers `LinkQueued`,
+//! one for each frame and in order. Steady reads the frame as a `Record` like any other, so
+//! one sent while Steady is away waits in the spool. Steady answers with a `LinkReply`,
+//! which the holder passes to that shim as a `LinkFrame`. A reply to a shim that has
+//! disconnected is dropped, as replies are never spooled.
+//!
+//! The holder closes a link shim's connection, without `LinkQueued`, when it can't queue a
+//! frame: one over [`MAX_LINK_FRAME_LEN`](crate::spool::MAX_LINK_FRAME_LEN) bytes, or one
+//! that arrives after the child's exit is spooled.
+//!
+//! Steady sends `LinkReply` only for a link that a record named, so it never reaches a
+//! holder that predates the relay.
 
 use std::fmt;
 use std::marker::PhantomData;
 
-use crate::spool::{CommandId, Record, Seq, SpooledRecord};
+use crate::spool::{CommandId, LinkId, Record, Seq, SpooledRecord};
 
 /// The holder protocol version this build speaks.
 pub const PROTOCOL_VERSION: u32 = 0;
@@ -118,6 +144,18 @@ pub enum ClientMessage {
         /// The signal to send.
         signal: Signal,
     },
+    /// A link shim's frame for Steady.
+    LinkFrame {
+        /// The frame.
+        bytes: Vec<u8>,
+    },
+    /// Steady's frame for one link shim.
+    LinkReply {
+        /// The link a [`Record::LinkFrame`] named.
+        link: LinkId,
+        /// The frame.
+        bytes: Vec<u8>,
+    },
 }
 
 /// A message from a holder.
@@ -145,6 +183,13 @@ pub enum HolderMessage {
         acknowledged: Seq,
         /// The spool's last seq: the latest cursor it can read from.
         last: Seq,
+    },
+    /// The holder spooled a link shim's [`ClientMessage::LinkFrame`].
+    LinkQueued,
+    /// Steady's frame, passed on to a link shim.
+    LinkFrame {
+        /// The frame.
+        bytes: Vec<u8>,
     },
 }
 
@@ -212,11 +257,15 @@ const READ_FROM: u8 = 1;
 const ACKNOWLEDGE: u8 = 2;
 const WRITE_INPUT: u8 = 3;
 const SIGNAL: u8 = 4;
+const LINK_FRAME: u8 = 5;
+const LINK_REPLY: u8 = 6;
 
 const WELCOME: u8 = 0;
 const REJECTED: u8 = 1;
 const RECORD: u8 = 2;
 const CURSOR_OUT_OF_RANGE: u8 = 3;
+const LINK_QUEUED: u8 = 4;
+const RELAYED_FRAME: u8 = 5;
 
 impl HolderMessage {
     /// The wire tag byte for this message variant.
@@ -226,6 +275,8 @@ impl HolderMessage {
             Self::Rejected { .. } => REJECTED,
             Self::Record(_) => RECORD,
             Self::CursorOutOfRange { .. } => CURSOR_OUT_OF_RANGE,
+            Self::LinkQueued => LINK_QUEUED,
+            Self::LinkFrame { .. } => RELAYED_FRAME,
         }
     }
 }
@@ -301,6 +352,15 @@ impl sealed::Wire for ClientMessage {
                 out.push(SIGNAL);
                 out.push(signal.to_byte());
             }
+            Self::LinkFrame { bytes } => {
+                out.push(LINK_FRAME);
+                out.extend_from_slice(bytes);
+            }
+            Self::LinkReply { link, bytes } => {
+                out.push(LINK_REPLY);
+                out.extend_from_slice(&link.to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
         }
     }
 
@@ -334,6 +394,13 @@ impl sealed::Wire for ClientMessage {
                     .ok_or_else(|| body.malformed(format!("signal {signal} is unknown")))?;
                 Self::Signal { signal }
             }
+            LINK_FRAME => Self::LinkFrame {
+                bytes: body.rest().to_vec(),
+            },
+            LINK_REPLY => Self::LinkReply {
+                link: body.u64()?,
+                bytes: body.rest().to_vec(),
+            },
             tag => return Err(ProtocolError::UnknownMessage { tag }),
         };
         body.finish()?;
@@ -372,6 +439,11 @@ impl sealed::Wire for HolderMessage {
                 out.extend_from_slice(&acknowledged.to_be_bytes());
                 out.extend_from_slice(&last.to_be_bytes());
             }
+            Self::LinkQueued => out.push(LINK_QUEUED),
+            Self::LinkFrame { bytes } => {
+                out.push(RELAYED_FRAME);
+                out.extend_from_slice(bytes);
+            }
         }
     }
 
@@ -403,6 +475,10 @@ impl sealed::Wire for HolderMessage {
                 cursor: body.u64()?,
                 acknowledged: body.u64()?,
                 last: body.u64()?,
+            },
+            LINK_QUEUED => Self::LinkQueued,
+            RELAYED_FRAME => Self::LinkFrame {
+                bytes: body.rest().to_vec(),
             },
             tag => return Err(ProtocolError::UnknownMessage { tag }),
         };

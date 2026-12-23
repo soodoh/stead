@@ -1,8 +1,9 @@
 //! The pipe holder runtime: owns one headless child process's stdio pipes, drains output
 //! into a durable [`Spool`], delivers each input command at most once, retains exit status
-//! until acknowledged, and serves holder protocol v0 on its Unix socket (ADR 0007).
+//! until acknowledged, relays link frames between the child's link shims and Steady, and
+//! serves holder protocol v0 on its Unix socket (ADR 0007).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -13,18 +14,20 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::paths::{HolderId, HolderPaths, effective_uid};
+use crate::paths::{HolderId, HolderPaths, SOCKET_ENV, effective_uid};
 use crate::protocol::{
     self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, Role, Signal,
 };
-use crate::spool::{CommandId, ExitStatus, OutputStream, Record, Seq, Spool, SpoolError};
+use crate::spool::{
+    CommandId, ExitStatus, LinkId, MAX_LINK_FRAME_LEN, OutputStream, Record, Seq, Spool, SpoolError,
+};
 
 /// Size of the read buffer for draining child stdout and stderr pipes.
 const PIPE_READ_BUF_LEN: usize = 64 * 1024;
@@ -32,6 +35,8 @@ const PIPE_READ_BUF_LEN: usize = 64 * 1024;
 const STREAM_BATCH_RECORDS: usize = 64;
 /// How long an incoming connection has to send its initial `Hello` frame.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many messages may wait for a link shim to read them before the holder drops it.
+const LINK_QUEUE_LEN: usize = 64;
 
 /// Plain-data specification of the child process a pipe holder runs.
 ///
@@ -45,7 +50,7 @@ pub struct SpawnSpec {
     #[serde(default)]
     pub args: Vec<String>,
     /// Environment variables to set on the child process, layered on top of the inherited
-    /// environment.
+    /// environment. The holder sets [`SOCKET_ENV`] over them.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Working directory for the child process.
@@ -290,7 +295,7 @@ fn start_holder_resources(config: &HoldConfig) -> Result<(UnixListener, Spool, C
             return Err(err.into());
         }
     };
-    let child = match spawn_child(&config.spawn) {
+    let child = match spawn_child(&config.spawn, &config.paths.socket) {
         Ok(child) => child,
         Err(err) => {
             drop(listener);
@@ -322,10 +327,11 @@ fn bind_holder_socket(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-fn spawn_child(spec: &SpawnSpec) -> io::Result<Child> {
+fn spawn_child(spec: &SpawnSpec, socket: &Path) -> io::Result<Child> {
     let mut cmd = Command::new(&spec.binary);
     cmd.args(&spec.args)
         .envs(&spec.env)
+        .env(SOCKET_ENV, socket)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -362,7 +368,17 @@ struct HolderState {
     exit_seq: Option<Seq>,
     active_gen: u64,
     active_conn: Option<ActiveConn>,
+    /// The id of the newest link shim connection.
+    last_link: LinkId,
+    links: HashMap<LinkId, Link>,
     shutting_down: bool,
+}
+
+/// A connected link shim.
+struct Link {
+    /// What its writer thread sends it.
+    outbound: SyncSender<HolderMessage>,
+    stream: UnixStream,
 }
 
 struct ActiveConn {
@@ -422,6 +438,8 @@ fn serve_pipe_holder(
             exit_seq: None,
             active_gen: 0,
             active_conn: None,
+            last_link: 0,
+            links: HashMap::new(),
             shutting_down: false,
         }),
         cv: Condvar::new(),
@@ -697,7 +715,7 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
         }
     };
 
-    match hello {
+    let role = match hello {
         ClientMessage::Hello {
             protocol_version,
             role,
@@ -716,18 +734,7 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
                 return;
             }
             match role {
-                Role::Steady => {}
-                Role::LinkShim => {
-                    let _ = write_holder_message(
-                        &mut stream,
-                        &HolderMessage::Rejected {
-                            protocol_version: PROTOCOL_VERSION,
-                            reason: "link shim role is not supported in this holder".to_owned(),
-                        },
-                    );
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return;
-                }
+                Role::Steady | Role::LinkShim => role,
                 Role::Unknown(byte) => {
                     let _ = write_holder_message(
                         &mut stream,
@@ -745,9 +752,23 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
-    }
+    };
 
     let _ = stream.set_read_timeout(None);
+    if role == Role::LinkShim {
+        serve_link(stream, decoder, &mut buf, &shared);
+    } else {
+        serve_steady(stream, decoder, &mut buf, shared);
+    }
+}
+
+/// Serves Steady's connection, which replaces the one before it.
+fn serve_steady(
+    mut stream: UnixStream,
+    mut decoder: Decoder<ClientMessage>,
+    buf: &mut [u8],
+    shared: Arc<Shared>,
+) {
     let Ok(mut writer_stream) = stream.try_clone() else {
         let _ = stream.shutdown(Shutdown::Both);
         return;
@@ -804,7 +825,7 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
 
     // Continue reading with the same decoder so messages pipelined behind Hello are preserved.
     loop {
-        let message = match read_next_client_message(&mut stream, &mut decoder, &mut buf) {
+        let message = match read_next_client_message(&mut stream, &mut decoder, buf) {
             Ok(Some(msg)) => msg,
             Ok(None) | Err(_) => {
                 close_connection_gen(&shared, generation, &stream);
@@ -915,13 +936,122 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
                 }
                 send_child_signal(&shared, signal);
             }
-            ClientMessage::Hello { .. } => {
-                // Unexpected second Hello on an established connection.
+            ClientMessage::LinkReply { link, bytes } => {
+                let mut state = shared.lock_state();
+                let is_active = !state.shutting_down
+                    && state
+                        .active_conn
+                        .as_ref()
+                        .is_some_and(|c| c.generation == generation);
+                if !is_active {
+                    return;
+                }
+                relay_reply(&mut state, link, bytes);
+            }
+            // A second Hello, or a link shim's frame.
+            ClientMessage::Hello { .. } | ClientMessage::LinkFrame { .. } => {
                 close_connection_gen(&shared, generation, &stream);
                 return;
             }
         }
     }
+}
+
+/// Serves one link shim: spools each frame it sends, and writes it what Steady replies.
+fn serve_link(
+    mut stream: UnixStream,
+    mut decoder: Decoder<ClientMessage>,
+    buf: &mut [u8],
+    shared: &Shared,
+) {
+    let (Ok(writer_stream), Ok(closer_stream)) = (stream.try_clone(), stream.try_clone()) else {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    };
+    let (outbound, queued) = mpsc::sync_channel(LINK_QUEUE_LEN);
+    // Queued before the link is listed, so Welcome is always first on the wire.
+    let _ = outbound.send(HolderMessage::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+    });
+    let link = {
+        let mut state = shared.lock_state();
+        if state.shutting_down {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        state.last_link += 1;
+        let link = state.last_link;
+        state.links.insert(
+            link,
+            Link {
+                outbound: outbound.clone(),
+                stream: closer_stream,
+            },
+        );
+        link
+    };
+    let writer = thread::Builder::new()
+        .name("holder-link-writer".to_owned())
+        .spawn(move || link_writer(writer_stream, &queued));
+
+    if writer.is_ok() {
+        while let Ok(Some(ClientMessage::LinkFrame { bytes })) =
+            read_next_client_message(&mut stream, &mut decoder, buf)
+        {
+            if !queue_link_frame(shared, link, bytes) {
+                break;
+            }
+            if outbound.send(HolderMessage::LinkQueued).is_err() {
+                break;
+            }
+        }
+    }
+    // The writer sends what is queued, then closes the connection.
+    shared.lock_state().links.remove(&link);
+}
+
+/// Spools a link shim's frame durably, or returns `false` if it can't be queued.
+fn queue_link_frame(shared: &Shared, link: LinkId, bytes: Vec<u8>) -> bool {
+    if bytes.len() > MAX_LINK_FRAME_LEN {
+        return false;
+    }
+    let mut state = shared.lock_state();
+    // Acknowledging the exit removes the spool, so a frame after it would be lost.
+    if state.shutting_down || state.exit_seq.is_some() {
+        return false;
+    }
+    let Some(spool) = state.spool.as_mut() else {
+        return false;
+    };
+    let queued = spool.append(&Record::LinkFrame { link, bytes }).is_ok() && spool.sync().is_ok();
+    shared.cv.notify_all();
+    queued
+}
+
+/// Passes Steady's frame to a link shim, if it is still connected. It never waits for the
+/// shim, so one that doesn't read can't stall Steady's connection: it is dropped instead.
+fn relay_reply(state: &mut HolderState, link: LinkId, bytes: Vec<u8>) {
+    let Some(shim) = state.links.get(&link) else {
+        return;
+    };
+    if shim
+        .outbound
+        .try_send(HolderMessage::LinkFrame { bytes })
+        .is_err()
+    {
+        let _ = shim.stream.shutdown(Shutdown::Both);
+        state.links.remove(&link);
+    }
+}
+
+/// Writes a link shim what is queued for it, until nothing more can be.
+fn link_writer(mut stream: UnixStream, queued: &mpsc::Receiver<HolderMessage>) {
+    for message in queued {
+        if write_holder_message(&mut stream, &message).is_err() {
+            break;
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 fn close_connection_gen(shared: &Shared, generation: u64, stream: &UnixStream) {

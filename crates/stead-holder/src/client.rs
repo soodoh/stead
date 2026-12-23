@@ -1,9 +1,16 @@
 //! Public client for spawning, reconnecting to, reading from, acknowledging, writing to,
-//! and signaling a pipe holder over holder protocol v0.
+//! and signaling a pipe holder over holder protocol v0, and for link shims to exchange
+//! frames with Steady through it.
+//!
+//! A link shim's frames reach [`HolderClient`] as [`Record::LinkFrame`] records, which
+//! Steady answers with [`HolderClient::reply_link`].
+//!
+//! [`Record::LinkFrame`]: crate::spool::Record::LinkFrame
 //!
 //! Takes [`SpawnSpec`] directly so callers do not couple `stead-holder` to `stead-harness`
 //! (ADR 0014).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -18,7 +25,7 @@ use crate::pipe::{HoldConfig, HoldStarted};
 use crate::protocol::{
     self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, ProtocolError, Role, Signal,
 };
-use crate::spool::{CommandId, Seq};
+use crate::spool::{CommandId, LinkId, MAX_LINK_FRAME_LEN, Seq};
 
 pub use crate::pipe::SpawnSpec;
 
@@ -27,6 +34,9 @@ const READ_BUF_LEN: usize = 64 * 1024;
 
 /// How long a holder may take to answer the client's `Hello`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a holder may take to queue a link shim's frame.
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Inputs to spawn a detached pipe holder via `steady hold`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +99,13 @@ pub enum ClientError {
     SpawnFailed(String),
     /// Waiting for a message exceeded the caller's timeout.
     TimedOut,
+    /// A link frame is longer than [`MAX_LINK_FRAME_LEN`].
+    LinkFrameTooLarge {
+        /// The frame's length in bytes.
+        len: usize,
+    },
+    /// The holder closed a link shim's connection without queuing its frame.
+    NotQueued,
 }
 
 impl fmt::Display for ClientError {
@@ -106,6 +123,13 @@ impl fmt::Display for ClientError {
             Self::UnexpectedEof => f.write_str("holder closed the connection during handshake"),
             Self::SpawnFailed(msg) => write!(f, "failed to spawn holder: {msg}"),
             Self::TimedOut => f.write_str("timed out waiting for holder message"),
+            Self::LinkFrameTooLarge { len } => write!(
+                f,
+                "link frame of {len} bytes is over the {MAX_LINK_FRAME_LEN}-byte limit"
+            ),
+            Self::NotQueued => {
+                f.write_str("the holder closed the connection without queuing the frame")
+            }
         }
     }
 }
@@ -229,42 +253,12 @@ impl HolderClient {
     /// It fails with [`ClientError::TimedOut`] when the holder doesn't answer, as a stopped
     /// one won't.
     pub fn connect(socket_path: impl AsRef<Path>) -> Result<Self, ClientError> {
-        let stream = UnixStream::connect(socket_path)?;
-        let writer_stream = stream.try_clone()?;
-        let writer = HolderWriter {
-            stream: Arc::new(Mutex::new(writer_stream)),
-        };
-        let mut reader = HolderReader {
-            stream,
-            decoder: Decoder::new(),
-            buf: vec![0u8; READ_BUF_LEN],
-            last_timeout: None,
-        };
-
-        writer.send(&ClientMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            role: Role::Steady,
-        })?;
-
-        match reader.next_message_timeout(HANDSHAKE_TIMEOUT)? {
-            Some(HolderMessage::Welcome { protocol_version }) => Ok(Self {
-                protocol_version,
-                reader,
-                writer,
-            }),
-            Some(HolderMessage::Rejected {
-                protocol_version,
-                reason,
-            }) => Err(ClientError::Rejected {
-                protocol_version,
-                reason,
-            }),
-            Some(other) => Err(ClientError::Protocol(ProtocolError::Malformed {
-                tag: other.tag(),
-                detail: format!("expected Welcome or Rejected after Hello, got {other:?}"),
-            })),
-            None => Err(ClientError::UnexpectedEof),
-        }
+        let (reader, writer, protocol_version) = handshake(socket_path.as_ref(), Role::Steady)?;
+        Ok(Self {
+            protocol_version,
+            reader,
+            writer,
+        })
     }
 
     /// The holder protocol version negotiated during the handshake.
@@ -291,6 +285,14 @@ impl HolderClient {
     /// Asks the holder to deliver `signal` to its child process.
     pub fn signal(&self, signal: Signal) -> Result<(), ClientError> {
         self.writer.signal(signal)
+    }
+
+    /// Sends a frame to the link shim that a [`Record::LinkFrame`] named `link`. The holder
+    /// drops it if the shim has disconnected.
+    ///
+    /// [`Record::LinkFrame`]: crate::spool::Record::LinkFrame
+    pub fn reply_link(&self, link: LinkId, bytes: &[u8]) -> Result<(), ClientError> {
+        self.writer.reply_link(link, bytes)
     }
 
     /// Blocks until the next message arrives from the holder, or returns `Ok(None)` when the
@@ -342,6 +344,17 @@ impl HolderWriter {
     /// Asks the holder to deliver `signal` to its child process.
     pub fn signal(&self, signal: Signal) -> Result<(), ClientError> {
         self.send(&ClientMessage::Signal { signal })
+    }
+
+    /// Sends a frame to the link shim that a [`Record::LinkFrame`] named `link`. The holder
+    /// drops it if the shim has disconnected.
+    ///
+    /// [`Record::LinkFrame`]: crate::spool::Record::LinkFrame
+    pub fn reply_link(&self, link: LinkId, bytes: &[u8]) -> Result<(), ClientError> {
+        self.send(&ClientMessage::LinkReply {
+            link,
+            bytes: bytes.to_vec(),
+        })
     }
 
     /// Shuts down both directions of the holder socket.
@@ -437,6 +450,111 @@ impl HolderReader {
         }
         Ok(())
     }
+}
+
+/// A link shim's connection to its holder, such as `steady hook`'s.
+///
+/// It works whether or not Steady is connected: the holder queues each frame until Steady
+/// reads it.
+pub struct LinkClient {
+    reader: HolderReader,
+    writer: HolderWriter,
+    /// Frames that arrived while [`send`](LinkClient::send) waited.
+    received: VecDeque<Vec<u8>>,
+}
+
+impl LinkClient {
+    /// Connects to the holder listening at `socket_path`, which a holder's child finds in
+    /// [`SOCKET_ENV`](crate::paths::SOCKET_ENV), and completes the handshake as
+    /// [`Role::LinkShim`].
+    pub fn connect(socket_path: impl AsRef<Path>) -> Result<Self, ClientError> {
+        let (reader, writer, _) = handshake(socket_path.as_ref(), Role::LinkShim)?;
+        Ok(Self {
+            reader,
+            writer,
+            received: VecDeque::new(),
+        })
+    }
+
+    /// Sends Steady a frame, and returns once the holder has queued it durably.
+    pub fn send(&mut self, frame: &[u8]) -> Result<(), ClientError> {
+        if frame.len() > MAX_LINK_FRAME_LEN {
+            return Err(ClientError::LinkFrameTooLarge { len: frame.len() });
+        }
+        self.writer.send(&ClientMessage::LinkFrame {
+            bytes: frame.to_vec(),
+        })?;
+        let deadline = Instant::now() + QUEUE_TIMEOUT;
+        loop {
+            match self.reader.read_until(Some(deadline))? {
+                Some(HolderMessage::LinkQueued) => return Ok(()),
+                Some(HolderMessage::LinkFrame { bytes }) => self.received.push_back(bytes),
+                Some(other) => return Err(unexpected(&other, "LinkQueued")),
+                None => return Err(ClientError::NotQueued),
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for Steady's next frame, or returns `Ok(None)` when the holder
+    /// closes the connection.
+    pub fn next_frame_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        if let Some(frame) = self.received.pop_front() {
+            return Ok(Some(frame));
+        }
+        match self.reader.next_message_timeout(timeout)? {
+            Some(HolderMessage::LinkFrame { bytes }) => Ok(Some(bytes)),
+            Some(other) => Err(unexpected(&other, "LinkFrame")),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Connects to a holder as `role` and completes the `Hello`/`Welcome` handshake. Returns the
+/// connection's halves and the holder's protocol version.
+fn handshake(
+    socket_path: &Path,
+    role: Role,
+) -> Result<(HolderReader, HolderWriter, u32), ClientError> {
+    let stream = UnixStream::connect(socket_path)?;
+    let writer_stream = stream.try_clone()?;
+    let writer = HolderWriter {
+        stream: Arc::new(Mutex::new(writer_stream)),
+    };
+    let mut reader = HolderReader {
+        stream,
+        decoder: Decoder::new(),
+        buf: vec![0u8; READ_BUF_LEN],
+        last_timeout: None,
+    };
+
+    writer.send(&ClientMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        role,
+    })?;
+
+    match reader.next_message_timeout(HANDSHAKE_TIMEOUT)? {
+        Some(HolderMessage::Welcome { protocol_version }) => Ok((reader, writer, protocol_version)),
+        Some(HolderMessage::Rejected {
+            protocol_version,
+            reason,
+        }) => Err(ClientError::Rejected {
+            protocol_version,
+            reason,
+        }),
+        Some(other) => Err(unexpected(&other, "Welcome or Rejected after Hello")),
+        None => Err(ClientError::UnexpectedEof),
+    }
+}
+
+/// The error for a message the holder shouldn't have sent here.
+fn unexpected(message: &HolderMessage, expected: &str) -> ClientError {
+    ClientError::Protocol(ProtocolError::Malformed {
+        tag: message.tag(),
+        detail: format!("expected {expected}, got {message:?}"),
+    })
 }
 
 #[cfg(test)]
