@@ -18,6 +18,7 @@
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol, and the [`ClaudeReader`] of its Harness sessions.
 //! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
+//! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -31,6 +32,7 @@ pub mod driver;
 pub mod event;
 mod id;
 pub mod launch;
+pub mod opencode;
 pub mod reader;
 pub mod request;
 mod sqlite;
@@ -59,6 +61,7 @@ pub use launch::{
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
     TakeoverLaunchRequest, UsageWindow,
 };
+pub use opencode::OpencodeReader;
 pub use reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,
     SessionReader,

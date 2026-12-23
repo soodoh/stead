@@ -1,15 +1,15 @@
-//! `cargo xtask record-harness <harness> <scenario>`: drives a real Harness through its
-//! adapter and commits the scrubbed transcript under
-//! `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what
+//! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! `opencode` is recorded from its database, in `record_opencode.rs`.
 //!
 //! The `session` scenario commits what the Harness stored instead, for the session reader,
 //! under `fixtures/<harness>-sessions/<version>/home/`.
 //!
-//! The adapter writes everything that goes to the Harness, so a replay of the transcript must
-//! write the same bytes. The format is described in
-//! `crates/stead-harness/tests/claude_replay.rs`.
+//! Claude is driven through its adapter. The adapter writes everything that goes to the
+//! Harness, so a replay of the transcript must write the same bytes. The format is
+//! described in `crates/stead-harness/tests/claude_replay.rs`.
 //!
-//! Recording spends real tokens, on a cheap model, with the user's own login.
+//! Recording Claude spends real tokens, on a cheap model, with the user's own login.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ use stead_harness::event::{EventKind, NativeSessionId, TurnOutcome};
 use stead_harness::launch::HeadlessLaunchRequest;
 use uuid::Uuid;
 
+use crate::record_opencode;
 use crate::scrub::{self, Literal};
 
 struct Scenario {
@@ -160,9 +161,16 @@ const CLAUDE_ARGS: &[&str] = &[
 const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
-    if harness != "claude" {
-        return Err(format!("unknown harness {harness:?}; known: claude"));
+    match harness {
+        "claude" => run_claude(root, scenario),
+        "opencode" => record_opencode::run(root, scenario),
+        _ => Err(format!(
+            "unknown harness {harness:?}; known: claude, opencode"
+        )),
     }
+}
+
+fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
     let known = || SCENARIOS.iter().map(|known| known.name);
     let scenario = SCENARIOS
         .iter()
@@ -213,9 +221,12 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(&path, transcript).map_err(io)?;
     println!("Wrote {}", path.display());
-    let replay = ["--test", "claude_replay", "--", "--exact"];
-    let test = "recorded_events_and_wire_bytes_match";
-    pin_events(root, &replay, test, &format!("{version}/{}", scenario.name))
+    pin_events(
+        root,
+        "claude_replay",
+        "recorded_events_and_wire_bytes_match",
+        &format!("{version}/{}", scenario.name),
+    )
 }
 
 /// Records that only describe the API requests and the account, which readers have no use for.
@@ -293,9 +304,8 @@ fn pin_session(root: &Path, version: &str, files: &[(String, String)]) -> Result
         std::fs::write(&path, contents).map_err(io)?;
         println!("Wrote {}", path.display());
     }
-    let reader = ["--test", "claude_reader", "--", "--exact"];
     let test = "recorded::the_recorded_session_reads_as_its_pinned_events";
-    pin_events(root, &reader, test, version)
+    pin_events(root, "claude_reader", test, version)
 }
 
 /// The version `claude --version` reports, such as `2.1.348`.
@@ -559,7 +569,7 @@ fn forget_sessions(work: &Path) {
 
 /// What this machine would put on the wire: the working directory, the user's home and
 /// configuration directories, and the secrets in `environment`.
-fn literals(
+pub fn literals(
     work: &Path,
     home: Option<&Path>,
     config: Option<&Path>,
@@ -602,21 +612,21 @@ fn literals(
     literals
 }
 
-/// Writes the Harness events of a new recording beside it, through the test that checks them.
-fn pin_events(root: &Path, target: &[&str], test: &str, recording: &str) -> Result<(), String> {
+/// Writes the Harness events of the new transcript beside it, through `name`, the test in
+/// `tests/<test>.rs` that pins them.
+pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
-        .args(["test", "--locked", "-p", "stead-harness"])
-        .args(target)
-        .arg(test)
-        .env("UPDATE_HARNESS_EVENTS", recording)
+        .args(["test", "--locked", "-p", "stead-harness", "--test", test])
+        .args(["--", "--exact", name])
+        .env("UPDATE_HARNESS_EVENTS", transcript)
         .current_dir(root)
         .status()
         .map_err(|err| format!("cargo test: {err}"))?;
     if !status.success() {
-        return Err(format!("the replay of {recording} failed"));
+        return Err(format!("the replay of {transcript} failed"));
     }
-    println!("Review the diff of the recording and its events before committing.");
+    println!("Review the diff of the transcript and its events before committing.");
     Ok(())
 }
 
