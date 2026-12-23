@@ -49,21 +49,21 @@ confirm_destructive = 'yes'
 
 [chips.files]
 color = 'bleu'
-=> line 2: `bleu` is not a color; write a name such as `blue`, a number up to 255, or `#rrggbb`
+=> line 2: `bleu` is not a color; write a name such as "blue", an index such as "208", or "#rrggbb"
 => TOML parse error at line 2, column 9
      |
    2 | color = 'bleu'
      |         ^^^^^^
-   `bleu` is not a color; write a name such as `blue`, a number up to 255, or `#rrggbb`
+   `bleu` is not a color; write a name such as "blue", an index such as "208", or "#rrggbb"
 
 [harness.claude]
 color = '#ééé'
-=> line 2: `#ééé` is not a color; write a name such as `blue`, a number up to 255, or `#rrggbb`
+=> line 2: `#ééé` is not a color; write a name such as "blue", an index such as "208", or "#rrggbb"
 => TOML parse error at line 2, column 9
      |
    2 | color = '#ééé'
      |         ^^^^^^^^^
-   `#ééé` is not a color; write a name such as `blue`, a number up to 255, or `#rrggbb`
+   `#ééé` is not a color; write a name such as "blue", an index such as "208", or "#rrggbb"
 
 [sidebar]
 groups = ['pinned']

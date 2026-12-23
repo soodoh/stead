@@ -63,13 +63,7 @@ impl FromStr for LoadedConfig {
     type Err = ConfigError;
 
     fn from_str(text: &str) -> Result<Self, ConfigError> {
-        let refused = |error: toml_edit::de::Error| {
-            let line = |at: usize| text[..at].matches('\n').count() + 1;
-            ConfigError::Toml {
-                line: error.span().map(|span| line(span.start)),
-                error,
-            }
-        };
+        let refused = |error| ConfigError::toml(text, error);
         let mut warnings = Vec::new();
         let config: Config =
             serde_ignored::deserialize(Deserializer::parse(text).map_err(refused)?, |path| {
@@ -118,6 +112,14 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
+    fn toml(text: &str, error: toml_edit::de::Error) -> Self {
+        let line = |at: usize| text[..at].matches('\n').count() + 1;
+        Self::Toml {
+            line: error.span().map(|span| line(span.start)),
+            error,
+        }
+    }
+
     /// The error on one line, for the bottom bar. [`Display`](fmt::Display) says more.
     pub fn summary(&self) -> String {
         let summary = match self {

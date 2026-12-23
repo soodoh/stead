@@ -1,8 +1,10 @@
 //! Changes single settings in the text of a `config.toml`, and leaves the rest of it alone.
 
-use toml_edit::{Decor, DocumentMut, Item, Table, TableLike, Value};
+use std::ops::Range;
 
-use super::{ConfigError, EditError, LoadedConfig};
+use toml_edit::{Document, DocumentMut, Item, Table, TableLike, Value};
+
+use super::{ConfigError, EditError};
 
 /// One change to a `config.toml`.
 #[derive(Clone, Debug)]
@@ -21,8 +23,8 @@ impl Edit {
         }
     }
 
-    /// Takes the setting at `path` out of the file, so that it has its default again. The
-    /// comments above it stay.
+    /// Takes the setting or table at `path` out of the file, so that it has its default again.
+    /// Comments on lines of their own stay, unless they are inside an inline table.
     pub fn remove(path: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             path: path.into_iter().map(Into::into).collect(),
@@ -33,68 +35,87 @@ impl Edit {
 
 /// `text` with `edits` made to it.
 pub(super) fn apply(text: &str, edits: &[Edit]) -> Result<String, EditError> {
-    let mut document: DocumentMut = match text.parse() {
-        Ok(document) => document,
-        Err(error) => {
-            // The same error, as a reload has it.
-            let error = match text.parse::<LoadedConfig>() {
-                Err(error) => error,
-                Ok(_) => ConfigError::Toml {
-                    line: None,
-                    error: error.into(),
-                },
-            };
-            return Err(EditError::Refused(error));
-        }
-    };
-    // A setting outside any table goes to the top of the file. The file may open with comments
-    // about itself, and without this they would end up below it.
-    let mut on_top = String::new();
-    if !document.iter().any(|(_, item)| item.is_value()) {
-        let (header, rest) = text.split_at(header_length(text));
-        if let Ok(rest) = rest.parse() {
-            document = rest;
-            on_top.push_str(header);
-            if !header.is_empty() && !header.ends_with('\n') {
-                on_top.push('\n');
-            }
-        }
+    if let Err(error) = Document::parse(text) {
+        return Err(EditError::Refused(ConfigError::toml(text, error.into())));
     }
+    // `toml_edit` drops the first of these and turns the second into `\n`.
+    let (mark, body) = match text.strip_prefix('\u{feff}') {
+        Some(body) => ("\u{feff}", body),
+        None => ("", text),
+    };
+    let mut new = body.replace("\r\n", "\n");
     for edit in edits {
         let Some((name, tables)) = edit.path.split_last() else {
             continue;
         };
-        match &edit.value {
-            Some(value) => {
-                let is_new = tables.first().is_some_and(|it| !document.contains_key(it));
-                let table = table_for(document.as_table_mut(), tables)?;
-                set(table, name, value.clone());
-                if is_new {
-                    keep_trailing_comments_above(&mut document, tables);
-                }
-            }
-            None => {
-                let mut item = Some(document.as_item_mut());
-                for name in tables {
-                    item = item.and_then(|item| item.as_table_like_mut()?.get_mut(name));
-                }
-                let Some(item) = item else {
-                    continue;
-                };
-                let Some(comments) = item.as_table_like_mut().and_then(|it| remove(it, name))
-                else {
-                    continue;
-                };
-                match item.as_table_mut() {
-                    Some(table) if !tables.is_empty() && !table.is_dotted() => {
-                        below(table.decor_mut(), &comments);
-                    }
-                    _ => on_top.push_str(&comments),
-                }
-            }
+        new = match &edit.value {
+            Some(value) => set(&new, tables, name, value)?,
+            None => remove(&new, &edit.path),
+        };
+    }
+    if body.contains("\r\n") {
+        new = new.replace('\n', "\r\n");
+    }
+    Ok(format!("{mark}{new}"))
+}
+
+fn parse(text: &str) -> Document<&str> {
+    Document::parse(text).expect("it was TOML before, and still is")
+}
+
+fn set(text: &str, tables: &[String], name: &str, value: &Value) -> Result<String, EditError> {
+    let mut document = parse(text).into_mut();
+    let addition = || {
+        let mut addition = DocumentMut::new();
+        let table = table_for(addition.as_table_mut(), tables).expect("it has no values yet");
+        table.insert(name, Item::Value(value.clone()));
+        addition.to_string()
+    };
+
+    // New lines go in as text, because `toml_edit` would put them above comments that belong to
+    // what was there before.
+    if tables.is_empty()
+        && !document
+            .iter()
+            .any(|(_, item)| is_in_the_table_itself(item))
+    {
+        let (header, rest) = text.split_at(header_length(text));
+        let above = if header.is_empty() || header.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let below = if rest.is_empty() { "" } else { "\n" };
+        return Ok(format!("{header}{above}{}{below}{rest}", addition()));
+    }
+    if needs_header(document.as_table(), tables) {
+        let above = match text {
+            "" => "",
+            text if text.ends_with('\n') => "\n",
+            _ => "\n\n",
+        };
+        return Ok(format!("{text}{above}{}", addition()));
+    }
+
+    let table = table_for(document.as_table_mut(), tables)?;
+    let mut value = value.clone();
+    match table.get_mut(name) {
+        Some(Item::Value(old)) => {
+            // The comment behind it is part of this.
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        }
+        Some(item) => *item = Item::Value(value),
+        None => {
+            table.insert(name, Item::Value(value));
         }
     }
-    Ok(on_top + &document.to_string())
+    Ok(document.to_string())
+}
+
+/// Whether `item` is on the lines below its table's header, rather than under a header of its own.
+fn is_in_the_table_itself(item: &Item) -> bool {
+    item.is_value() || item.as_table().is_some_and(Table::is_dotted)
 }
 
 /// How much of `text` is comments about the file as a whole: those at its top with an empty line
@@ -115,22 +136,18 @@ fn header_length(text: &str) -> usize {
     length
 }
 
-/// Moves the comments at the end of the file above the table at `path`, which was just added
-/// there. They belong with what was last before it.
-fn keep_trailing_comments_above(document: &mut DocumentMut, path: &[String]) {
-    let trailing = document.trailing().as_str().unwrap_or_default().to_owned();
-    if !trailing.contains('#') {
-        return;
-    }
-    let mut item = Some(document.as_item_mut());
+/// Whether the table at `path` is missing, and a `[header]` for it at the end of the file can add
+/// it. TOML allows none below a table that is inline or made by dotted keys.
+fn needs_header(root: &Table, path: &[String]) -> bool {
+    let mut table = root;
     for name in path {
-        item = item.and_then(|item| item.get_mut(name));
+        match table.get(name) {
+            None => return true,
+            Some(Item::Table(next)) if !next.is_dotted() => table = next,
+            Some(_) => return false,
+        }
     }
-    if let Some(table) = item.and_then(Item::as_table_mut) {
-        let end = if trailing.ends_with('\n') { "" } else { "\n" };
-        table.decor_mut().set_prefix(format!("{trailing}{end}\n"));
-        document.set_trailing("");
-    }
+    false
 }
 
 /// The table at `path`, made if it's missing.
@@ -150,62 +167,58 @@ fn table_for<'a>(root: &'a mut Table, path: &[String]) -> Result<&'a mut dyn Tab
     Ok(table)
 }
 
-fn set(table: &mut dyn TableLike, name: &str, mut value: Value) {
-    match table.get_mut(name) {
-        Some(Item::Value(old)) => {
-            // The comment behind it is part of this.
-            *value.decor_mut() = old.decor().clone();
-            *old = value;
-        }
-        Some(item) => *item = Item::Value(value),
-        None => {
-            table.insert(name, Item::Value(value));
-        }
+/// `text` without what is at `path`.
+fn remove(text: &str, path: &[String]) -> String {
+    let document = parse(text);
+    let mut item = document.as_item();
+    let mut is_inline = false;
+    for name in path {
+        is_inline |= item.is_inline_table();
+        let Some(next) = item.as_table_like().and_then(|table| table.get(name)) else {
+            return text.to_owned();
+        };
+        item = next;
     }
+    if is_inline {
+        let mut document = document.into_mut();
+        let (name, tables) = path.split_last().expect("it is in an inline table");
+        if let Ok(table) = table_for(document.as_table_mut(), tables) {
+            table.remove(name);
+        }
+        return document.to_string();
+    }
+
+    // Outside inline tables, a setting and a header each have their lines to themselves. Without
+    // those lines, everything around them is exactly as it was.
+    let mut spans = Vec::new();
+    collect_spans(item, &mut spans);
+    let mut rest = String::new();
+    let mut kept_from = 0;
+    spans.sort_by_key(|span| span.start);
+    for span in spans {
+        let start = text[..span.start].rfind('\n').map_or(0, |at| at + 1);
+        let end = text[span.end..].find('\n');
+        let end = end.map_or(text.len(), |at| span.end + at + 1);
+        rest.push_str(&text[kept_from..start]);
+        kept_from = end;
+    }
+    rest + &text[kept_from..]
 }
 
-/// Removes `name` from `table`, and leaves the comments above it where they were. If nothing in
-/// the table is left to carry them, it returns them.
-fn remove(table: &mut dyn TableLike, name: &str) -> Option<String> {
-    let comments = table
-        .key(name)
-        .and_then(|key| key.leaf_decor().prefix()?.as_str())
-        .filter(|comments| comments.contains('#'))
-        .map(str::to_owned);
-    let next = table
-        .iter()
-        .skip_while(|(other, _)| *other != name)
-        .skip(1)
-        .find(|(_, item)| item.is_value())
-        .map(|(other, _)| other.to_owned());
-    let was_value = table.remove(name).is_some_and(|item| item.is_value());
-    let comments = comments.filter(|_| was_value)?;
-
-    if let Some(mut key) = next.as_deref().and_then(|next| table.key_mut(next)) {
-        let own = prefix(key.leaf_decor());
-        key.leaf_decor_mut().set_prefix(comments + &own);
-        return None;
-    }
-    let last = table.iter().filter(|(_, item)| item.is_value()).last();
-    let last = last.map(|(other, _)| other.to_owned());
-    let last = last.and_then(|last| table.get_mut(&last)?.as_value_mut());
-    match last {
-        Some(value) => {
-            below(value.decor_mut(), &comments);
-            None
+/// Where the values and headers of `item` are.
+fn collect_spans(item: &Item, spans: &mut Vec<Range<usize>>) {
+    let mut of_table = |table: &Table| {
+        if !table.is_implicit() && !table.is_dotted() {
+            spans.extend(table.span());
         }
-        None => Some(comments),
+        for (_, item) in table {
+            collect_spans(item, spans);
+        }
+    };
+    match item {
+        Item::None => {}
+        Item::Value(value) => spans.extend(value.span()),
+        Item::Table(table) => of_table(table),
+        Item::ArrayOfTables(tables) => tables.iter().for_each(of_table),
     }
-}
-
-fn prefix(decor: &Decor) -> String {
-    let prefix = decor.prefix().and_then(|it| it.as_str());
-    prefix.unwrap_or_default().to_owned()
-}
-
-/// Puts `comments` on the lines below what `decor` belongs to.
-fn below(decor: &mut Decor, comments: &str) {
-    let suffix = decor.suffix().and_then(|it| it.as_str());
-    let suffix = suffix.unwrap_or_default().to_owned();
-    decor.set_suffix(format!("{suffix}\n{}", comments.trim_end()));
 }

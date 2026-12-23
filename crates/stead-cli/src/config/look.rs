@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::settings::choices;
 
-/// A color: one of the terminal's own by name, one of its 256 by number, or `#rrggbb`.
+/// A color: one of the terminal's own by name, one of its 256 by index, or `#rrggbb`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color(pub ratatui::style::Color);
 
@@ -26,8 +26,8 @@ impl<'de> Deserialize<'de> for Color {
         let name = String::deserialize(deserializer)?;
         name.parse().map(Self).map_err(|_| {
             D::Error::custom(format_args!(
-                "`{name}` is not a color; write a name such as `blue`, a number up to 255, or \
-                 `#rrggbb`"
+                "`{name}` is not a color; write a name such as \"blue\", an index such as \"208\", or \
+                 \"#rrggbb\""
             ))
         })
     }
@@ -41,8 +41,8 @@ impl JsonSchema for Color {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "string",
-            "description": "A color: a name such as `blue` or `lightred`, a number up to 255, or \
-                `#rrggbb`. A name is one of the terminal's own colors.",
+            "description": "A color: a name such as \"blue\" or \"lightred\", an index from \"0\" to \
+                \"255\", or \"#rrggbb\". A name is one of the terminal's own colors.",
         })
     }
 }

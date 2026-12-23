@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stead_protocol::thread_log::ThreadId;
@@ -14,8 +15,8 @@ use stead_protocol::{Timestamp, Ulid};
 use super::files::{self, Exclusive};
 
 /// What `stead` remembers on this Device.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+// Reading it is `parse`'s job, since a part that can't be read must not take the rest along.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ClientState {
     /// Whether each group of rows is folded, by a name that the View with the group gives it. A
     /// group that isn't here is as it comes.
@@ -150,17 +151,17 @@ impl ClientStateFile {
         &self.path
     }
 
-    /// What it says. A missing or damaged file says nothing, so everything is as on the first
-    /// run: a lost fold is no reason to keep the user out.
+    /// What it says. A missing or damaged file says nothing, and a part that this `stead` can't
+    /// read is left out: a lost fold is no reason to keep the user out.
     pub fn load(&self) -> io::Result<ClientState> {
-        files::read(&self.path).map(parse)
+        parse(files::read(&self.path))
     }
 
     /// Changes what the file says now, which another `stead` may have written, and returns the
     /// result. It writes only if `change` changed something.
     pub fn update(&self, change: impl FnOnce(&mut ClientState)) -> io::Result<ClientState> {
         let file = Exclusive::open(&self.path)?;
-        let old = parse(file.read()?);
+        let old = parse(file.read())?;
         let mut new = old.clone();
         change(&mut new);
         if new != old {
@@ -172,7 +173,35 @@ impl ClientStateFile {
     }
 }
 
-fn parse(text: Option<String>) -> ClientState {
-    text.and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+fn parse(read: io::Result<Option<String>>) -> io::Result<ClientState> {
+    let text = match read {
+        Ok(text) => text.unwrap_or_default(),
+        // It isn't even text.
+        Err(error) if error.kind() == ErrorKind::InvalidData => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut fields: BTreeMap<String, Value> = serde_json::from_str(&text).unwrap_or_default();
+    let views: BTreeMap<String, Value> = take(&mut fields, "last_views");
+    Ok(ClientState {
+        folds: take(&mut fields, "folds"),
+        last_project: take(&mut fields, "last_project"),
+        // Another version of `stead` may have Views that this one doesn't.
+        last_views: views
+            .into_iter()
+            .filter_map(|(project, view)| {
+                Some((project.parse().ok()?, serde_json::from_value(view).ok()?))
+            })
+            .collect(),
+        sidebar_hidden: take(&mut fields, "sidebar_hidden"),
+        hints_shown: take(&mut fields, "hints_shown"),
+        welcome_done: take(&mut fields, "welcome_done"),
+        pending_click: take(&mut fields, "pending_click"),
+        other: fields,
+    })
+}
+
+fn take<T: DeserializeOwned + Default>(fields: &mut BTreeMap<String, Value>, name: &str) -> T {
+    let value = fields.remove(name);
+    let value = value.and_then(|value| serde_json::from_value(value).ok());
+    value.unwrap_or_default()
 }

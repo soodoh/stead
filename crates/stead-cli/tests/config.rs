@@ -454,7 +454,7 @@ fn what_an_edit_adds_goes_below_the_comments_that_were_there() {
             &edits
         ),
         format!(
-            "# Mine.\n\nconfirm_destructive = false\n# Diffs\n[diff]\nlayout = 'split'\n\
+            "# Mine.\n\nconfirm_destructive = false\n\n# Diffs\n[diff]\nlayout = 'split'\n\
              # ignore_whitespace = true\n\n{added}"
         )
     );
@@ -495,6 +495,26 @@ fn removing_a_setting_keeps_the_comments_above_it() {
         "# one\n# two\ndiff.layout = 'split'\n"
     );
 
+    let harness =
+        "# top\n[harness]\n# why red\nclaude.color = 'red'\n# pi\n[harness.pi]\n# P\nicon = 'P'\n";
+    assert_eq!(
+        edited(harness, &[Edit::remove(["harness", "claude", "color"])]),
+        harness.replace("claude.color = 'red'\n", "")
+    );
+    assert_eq!(
+        edited(harness, &[Edit::remove(["harness", "pi"])]),
+        "# top\n[harness]\n# why red\nclaude.color = 'red'\n# pi\n# P\n"
+    );
+    assert_eq!(
+        edited(harness, &[Edit::remove(["harness"])]),
+        "# top\n# why red\n# pi\n# P\n"
+    );
+    let commands = "# git\n[[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'\n";
+    assert_eq!(
+        edited(commands, &[Edit::remove(["keys", "command"])]),
+        "# git\n"
+    );
+
     // Nothing to remove.
     for path in [&["usage", "other"][..], &["diff", "layout"], &["chips"]] {
         assert_eq!(
@@ -515,6 +535,37 @@ fn an_edit_works_on_inline_and_dotted_tables() {
             ]
         ),
         "usage = { show = \"left\" } # here\ndiff.layout = 'split'\ndiff.ignore_whitespace = true\n"
+    );
+}
+
+#[test]
+fn an_edit_removes_from_an_inline_table() {
+    for (text, left) in [
+        ("usage = { show = 'used' } # here\n", "usage = { } # here\n"),
+        (
+            "[chips]\nfiles = {\n  # F\n  icon = 'F' # f\n}\n",
+            "[chips]\nfiles = {}\n",
+        ),
+    ] {
+        let edits = [
+            Edit::remove(["usage", "show"]),
+            Edit::remove(["chips", "files", "icon"]),
+        ];
+        let text = edited(text, &edits);
+        assert_eq!(text.replace(['\n', ' '], ""), left.replace(['\n', ' '], ""));
+    }
+}
+
+#[test]
+fn an_edit_keeps_line_endings_and_the_byte_order_mark() {
+    let text = "\u{feff}# Mine.\r\n\r\n[usage]\r\n# A\r\nshow = 'used'\r\n";
+    let edits = [
+        Edit::remove(["usage", "show"]),
+        Edit::set(["diff", "layout"], "split"),
+    ];
+    assert_eq!(
+        edited(text, &edits),
+        "\u{feff}# Mine.\r\n\r\n[usage]\r\n# A\r\n\r\n[diff]\r\nlayout = \"split\"\r\n"
     );
 }
 
@@ -644,6 +695,14 @@ fn an_edit_goes_through_a_link_and_keeps_the_mode() {
     assert_eq!(mode & 0o777, 0o640);
     let left = fs::read_dir(&directory.0).unwrap().count();
     assert_eq!(left, 2, "no unfinished file stays behind");
+
+    // The link was there first.
+    fs::remove_file(&dotfile).unwrap();
+    file.reload();
+    file.edit(file.revision(), &[Edit::set(["usage", "show"], "used")])
+        .unwrap();
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(read(&dotfile), "[usage]\nshow = \"used\"\n");
 }
 
 fn client_state() -> ClientState {
@@ -688,7 +747,16 @@ fn the_client_state_keeps_what_another_stead_wrote() {
     let file = ClientStateFile::new(directory.join("client-state.json"));
     fs::write(
         file.path(),
-        r#"{ "panes": { "side": "right" }, "welcome_done": true }"#,
+        // This one doesn't know the first View, and keeps its folds another way.
+        r#"{
+            "panes": { "side": "right" },
+            "welcome_done": true,
+            "folds": ["archived"],
+            "last_views": {
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV/stead": { "kind": "terminal" },
+                "all": { "kind": "usage" }
+            }
+        }"#,
     )
     .unwrap();
     std::thread::scope(|scope| {
@@ -704,6 +772,11 @@ fn the_client_state_keeps_what_another_stead_wrote() {
     });
     let state = file.load().unwrap();
     assert!(state.welcome_done);
+    assert!(state.folds.is_empty());
+    assert_eq!(
+        state.last_views,
+        BTreeMap::from([(ProjectKey::All, View::Usage)])
+    );
     assert_eq!(state.hints_shown.len(), 8);
     assert_eq!(state.other["panes"], json!({ "side": "right" }));
 }
@@ -712,8 +785,10 @@ fn the_client_state_keeps_what_another_stead_wrote() {
 fn a_damaged_client_state_counts_as_none() {
     let directory = Directory::new();
     let file = ClientStateFile::new(directory.join("client-state.json"));
-    fs::write(file.path(), "{ \"welcome_done\": tr").unwrap();
-    assert_eq!(file.load().unwrap(), ClientState::default());
+    for damaged in [&b"{ \"welcome_done\": tr"[..], b"[]", b"\xff"] {
+        fs::write(file.path(), damaged).unwrap();
+        assert_eq!(file.load().unwrap(), ClientState::default());
+    }
     file.update(|state| state.sidebar_hidden = true).unwrap();
     assert!(file.load().unwrap().sidebar_hidden);
 }

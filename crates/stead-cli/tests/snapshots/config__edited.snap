@@ -5,6 +5,7 @@ expression: text
 # My settings.
 
 confirm_destructive = false
+
 [usage] # The Usage page
 # How much is gone.
 show = "left"   # not left

@@ -102,6 +102,10 @@ impl Exclusive {
                 let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
                     return Err(error);
                 };
+                // A link to a file that doesn't exist yet.
+                if let Ok(target) = fs::read_link(path) {
+                    return Self::open(&directory.join(target));
+                }
                 // The mode is Steady's, which shares these directories.
                 DirBuilder::new()
                     .recursive(true)
