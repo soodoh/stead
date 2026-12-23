@@ -17,7 +17,7 @@ use crate::time::Timestamp;
 /// What Gemini CLI writes as the model's reply when a response was cut short.
 const INTERRUPTED: &str = "[The previous response was interrupted before it completed.]";
 
-/// How the context that Gemini CLI adds to a user message starts.
+/// How what Gemini CLI itself writes as the user starts, whether part of a message or all of it.
 const INJECTED: &[&str] = &[
     "<session_context>",
     "<hook_context>",
@@ -26,6 +26,11 @@ const INJECTED: &[&str] = &[
     // Loop recovery. After a loop in a Turn's first response, what the user typed is the
     // message's `displayContent`, and the only copy of the prompt left.
     "System: Potential loop detected.",
+    // The model answered a tool's result with nothing.
+    "[System: You successfully executed a tool but returned an empty response.",
+    "User has manually exited Plan Mode.",
+    // `/directory add`.
+    "- **Workspace Directories:**",
 ];
 
 /// The events of the session that `file` logs as `chat`, with those of its Subagents inside
@@ -475,6 +480,10 @@ fn shown(message: &Value) -> &Value {
 /// Whether Gemini CLI wrote `message` to go on with the Turn of `prompt`, for example because
 /// an `AfterAgent` hook blocked its end. Such a message shows what the request before it did:
 /// the prompt, or the result of a tool call.
+///
+/// A prompt that the user sent twice in a row is taken for one too when it was expanded and the
+/// expansions open differently, such as a custom command that starts with a command's output:
+/// the log doesn't tell the two apart.
 fn continues(message: &Value, prompt: Option<&Value>) -> bool {
     if !responses(&message["displayContent"]).is_empty() {
         return true;

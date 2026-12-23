@@ -905,6 +905,72 @@ fn what_gemini_writes_itself_is_no_part_of_the_conversation() {
 }
 
 #[test]
+fn a_turn_that_gemini_nudged_after_an_empty_response_is_read_as_one() {
+    let home = Home::new();
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "go"),
+            calling("2", "c", "success"),
+            json!({ "id": "3", "type": "user", "content": [response("c", "output", "ok")] }),
+            gemini(
+                "4",
+                "[The previous response was interrupted before it completed.]",
+            ),
+            user(
+                "5",
+                "[System: You successfully executed a tool but returned an empty response. Please \
+                 analyze the tool output and explain your progress or final answer.]",
+            ),
+            gemini("6", "done"),
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(said(&events), ["user go", "gemini done"]);
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+}
+
+#[test]
+fn what_gemini_notes_between_turns_is_no_turn() {
+    let notes = [
+        // Leaving Plan Mode by hand.
+        "User has manually exited Plan Mode. Switching to Default mode (edits will require \
+         confirmation).",
+        // `/directory add`.
+        "- **Workspace Directories:**\n  - /work\n- **Directory Structure:**\n\nShowing up to 200 \
+         items",
+    ];
+    for note in notes {
+        let home = Home::new();
+        home.log(
+            "work/chats/session-a.jsonl",
+            &[
+                header("a"),
+                user("1", "go"),
+                gemini("2", "done"),
+                user("3", note),
+                user("4", "next"),
+                gemini("5", "ok"),
+            ],
+        );
+
+        let events = home.read("a");
+
+        assert_eq!(
+            said(&events),
+            ["user go", "gemini done", "user next", "gemini ok"]
+        );
+        assert_eq!(
+            outcomes(&events),
+            [TurnOutcome::Completed, TurnOutcome::Completed]
+        );
+    }
+}
+
+#[test]
 fn a_prompt_that_loop_recovery_took_over_is_read_once() {
     let home = Home::new();
     // A loop in a Turn's first response makes Gemini CLI remove the prompt, and its own
