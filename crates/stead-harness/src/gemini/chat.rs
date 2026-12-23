@@ -187,14 +187,11 @@ impl Chat {
             .unwrap_or_default();
         let kept = Rc::new(self.order.iter().cloned().collect::<HashSet<_>>());
         // The copies end the history, so their originals are looked up from its end.
-        let mut before = self.order.len();
+        let originals: Vec<Said> = self.messages().map(Said::of).collect();
+        let mut before = originals.len();
         for (index, (id, copy)) in replacement.into_iter().enumerate().rev() {
             let original = (index > answer)
-                .then(|| {
-                    self.order[..before]
-                        .iter()
-                        .rposition(|id| is_copy_of(&copy, &self.messages[id]))
-                })
+                .then(|| find_originals(&Said::of(&copy), &originals[..before]))
                 .flatten();
             let rewind = match original {
                 Some(at) => {
@@ -256,25 +253,72 @@ fn is_summary_answer(message: &Value) -> bool {
     message["type"] == "gemini" && events::text(&message["content"]) == SUMMARIZED
 }
 
-/// Whether `copy` is what Gemini CLI rebuilds from `original`. Tool calls and their results
-/// are told apart by the calls' ids, because compression can shorten a result.
-fn is_copy_of(copy: &Value, original: &Value) -> bool {
-    let calls = |message: &Value| -> Vec<Value> {
-        events::calls(message)
+/// What a message is compared by to find what Gemini CLI rebuilt it from.
+struct Said {
+    kind: String,
+    text: String,
+    /// The ids of the tool calls it makes or answers.
+    calls: Vec<Value>,
+}
+
+impl Said {
+    fn of(message: &Value) -> Self {
+        let calls = events::calls(message)
             .into_iter()
             .chain(events::responses(&message["content"]))
             .map(|mut call| call["id"].take())
-            .collect()
-    };
-    let ids = calls(copy);
-    copy["type"] == original["type"]
-        && ids == calls(original)
-        && (!ids.is_empty() || events::text(&copy["content"]) == events::text(&original["content"]))
+            .collect();
+        Self {
+            kind: message["type"].as_str().unwrap_or_default().to_owned(),
+            text: events::text(&message["content"]),
+            calls,
+        }
+    }
+
+    /// Whether Gemini CLI leaves it out of the history that it compresses: a notice or error
+    /// it showed, or a reply of nothing but thoughts.
+    fn is_left_out(&self) -> bool {
+        !matches!(self.kind.as_str(), "user" | "gemini")
+            || (self.text.is_empty() && self.calls.is_empty())
+    }
+}
+
+/// Finds the first of the messages that `copy` was rebuilt from, looking from the end.
+///
+/// Gemini CLI merges consecutive messages of one side into one copy, such as the editor
+/// context it adds and the prompt after it. Tool calls and their results are told apart by the
+/// calls' ids alone, because compression can shorten a result.
+fn find_originals(copy: &Said, originals: &[Said]) -> Option<usize> {
+    (0..originals.len()).rev().find_map(|last| {
+        if originals[last].kind != copy.kind {
+            return None;
+        }
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for (at, original) in originals[..=last].iter().enumerate().rev() {
+            if original.kind != copy.kind {
+                if original.is_left_out() {
+                    continue;
+                }
+                return None;
+            }
+            text.insert_str(0, &original.text);
+            calls.splice(0..0, original.calls.iter().cloned());
+            let by_text = copy.calls.is_empty();
+            if calls == copy.calls && (!by_text || text == copy.text) {
+                return Some(at);
+            }
+            if !copy.calls.ends_with(&calls) || (by_text && !copy.text.ends_with(&text)) {
+                return None;
+            }
+        }
+        None
+    })
 }
 
 /// Reads and replays a chat file.
 pub(super) fn load(path: &Path) -> Result<Chat, ReaderError> {
-    let bytes = fs::read(path).map_err(|source| io_error(path, source))?;
+    let bytes = fs::read(path).map_err(|source| ReaderError::io(path, source))?;
     // A write that was cut off can end inside a character, which costs only its line.
     let text = String::from_utf8_lossy(&bytes);
     let mut chat = Chat::default();
@@ -364,11 +408,11 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, ReaderError> {
         {
             return Ok(Vec::new());
         }
-        Err(err) => return Err(io_error(dir, err)),
+        Err(err) => return Err(ReaderError::io(dir, err)),
     };
     let mut paths = Vec::new();
     for entry in entries {
-        paths.push(entry.map_err(|err| io_error(dir, err))?.path());
+        paths.push(entry.map_err(|err| ReaderError::io(dir, err))?.path());
     }
     paths.sort();
     Ok(paths)
@@ -463,13 +507,6 @@ fn choose<'a>(copies: &[(&'a Project, &'a ChatFile)]) -> Option<Session<'a>> {
         copies: copies.iter().map(|&(_, file)| file).collect(),
         root,
     })
-}
-
-pub(super) fn io_error(path: &Path, source: io::Error) -> ReaderError {
-    ReaderError::Io {
-        path: path.to_owned(),
-        source,
-    }
 }
 
 /// The time Gemini CLI wrote, such as `2026-12-23T07:43:33.302Z`.

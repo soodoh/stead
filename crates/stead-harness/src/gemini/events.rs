@@ -41,6 +41,7 @@ pub(super) fn map(project: &Project, file: &ChatFile, chat: &Chat) -> Vec<Sessio
         visited: HashSet::from([file.id.clone()]),
         events: Vec::new(),
         turn: None,
+        prompt: None,
     };
     mapper.chat(chat, None);
     mapper.finish_turn();
@@ -92,6 +93,8 @@ struct Mapper<'a> {
     visited: HashSet<String>,
     events: Vec<SessionEvent>,
     turn: Option<Turn>,
+    /// The last message that the user sent.
+    prompt: Option<Value>,
 }
 
 impl Mapper<'_> {
@@ -151,10 +154,15 @@ impl Mapper<'_> {
             }
             return;
         }
+        if continues(message, self.prompt.as_ref()) {
+            self.turn_goes_on(source, TurnOutcome::Interrupted);
+            return;
+        }
         let content = user_content(message);
         if content.is_empty() {
             return;
         }
+        self.prompt = Some(message.clone());
         self.finish_turn();
         self.turn_goes_on(source, TurnOutcome::Interrupted);
         let echo = EventKind::UserMessage {
@@ -316,20 +324,23 @@ impl Mapper<'_> {
         if let Some(chat) = &chat {
             self.chat(chat, Some(&subagent));
         }
-        let reported = call["resultDisplay"]["result"]
+        let shown = &call["resultDisplay"];
+        let reported = shown["result"]
             .as_str()
             .or_else(|| result.and_then(Value::as_str))
             .map(str::to_owned);
         // Gemini CLI records a Subagent that died as a successful call, and says what
-        // happened in what it displays.
+        // happened in what it displays. One that ran out of time or turns even displays as
+        // completed, and only the reason tells.
         let failed = || SubagentOutcome::Failed {
             error: reported.clone().unwrap_or_default(),
         };
-        let outcome = match (call["resultDisplay"]["state"].as_str(), status) {
+        let outcome = match (shown["state"].as_str(), shown["terminateReason"].as_str()) {
+            (Some("cancelled"), _) | (_, Some("ABORTED")) => SubagentOutcome::Stopped,
             (Some("error"), _) => failed(),
-            (Some("cancelled"), _) => SubagentOutcome::Stopped,
+            (_, Some(reason)) if reason != "GOAL" => failed(),
             _ if call["status"] == "cancelled" => SubagentOutcome::Stopped,
-            (_, ToolCallStatus::Completed) => SubagentOutcome::Completed,
+            _ if status == ToolCallStatus::Completed => SubagentOutcome::Completed,
             _ => failed(),
         };
         let finished = EventKind::SubagentFinished {
@@ -452,14 +463,41 @@ pub(super) fn text(content: &Value) -> String {
         .collect()
 }
 
-/// What the user sent, or nothing for a message that Gemini CLI wrote itself.
-fn user_content(message: &Value) -> Vec<ContentBlock> {
-    // What the user typed, where the content holds what it was expanded to.
-    let content = match &message["displayContent"] {
+/// What Gemini CLI shows for a user message: what the user typed, where the content holds
+/// what it was expanded to.
+fn shown(message: &Value) -> &Value {
+    match &message["displayContent"] {
         Value::Null => &message["content"],
         shown => shown,
+    }
+}
+
+/// Whether Gemini CLI wrote `message` to go on with the Turn of `prompt`, for example because
+/// an `AfterAgent` hook blocked its end. Such a message shows what the request before it did:
+/// the prompt, or the result of a tool call.
+fn continues(message: &Value, prompt: Option<&Value>) -> bool {
+    if !responses(&message["displayContent"]).is_empty() {
+        return true;
+    }
+    let Some(prompt) = prompt else {
+        return false;
     };
-    parts(content)
+    let opening = |content: &Value| {
+        let parts = parts(content);
+        first_line(parts.iter().find_map(|part| part["text"].as_str()))
+    };
+    let own = opening(&message["content"]);
+    !message["displayContent"].is_null()
+        && text(shown(message)) == text(shown(prompt))
+        // A prompt that the user sent again opens with what they typed, or as it did before
+        // where that was expanded, such as a custom command.
+        && own != opening(shown(message))
+        && own != opening(&prompt["content"])
+}
+
+/// What the user sent, or nothing for a message that Gemini CLI wrote itself.
+fn user_content(message: &Value) -> Vec<ContentBlock> {
+    parts(shown(message))
         .into_iter()
         .filter_map(|part| {
             if let Some(text) = part["text"].as_str() {

@@ -6,7 +6,6 @@ use std::path::Path;
 use rusqlite::Row;
 
 use super::events::anchor;
-use super::transcript::io_error;
 use crate::event::NativeSessionId;
 use crate::reader::{ForkOrigin, ReaderError};
 use crate::sqlite;
@@ -45,7 +44,7 @@ pub(super) fn summaries(
         let rows = statement.query_map([conversation.map(NativeSessionId::as_str)], summary)?;
         rows.collect()
     });
-    summaries.map_err(|source| io_error(index, source))
+    summaries.map_err(|source| ReaderError::io(index, source))
 }
 
 fn summary(row: &Row<'_>) -> rusqlite::Result<(String, Summary)> {

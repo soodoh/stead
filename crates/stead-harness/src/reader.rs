@@ -31,7 +31,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -188,6 +188,15 @@ pub enum ReaderError {
         /// What went wrong.
         source: io::Error,
     },
+}
+
+impl ReaderError {
+    pub(crate) fn io(path: &Path, source: io::Error) -> Self {
+        Self::Io {
+            path: path.to_owned(),
+            source,
+        }
+    }
 }
 
 impl fmt::Display for ReaderError {

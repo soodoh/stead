@@ -928,6 +928,99 @@ fn a_prompt_that_loop_recovery_took_over_is_read_once() {
     assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
 }
 
+/// A user message whose content isn't what Gemini CLI shows for it.
+fn shown_as(id: &str, content: &str, shown: Value) -> Value {
+    let mut message = user(id, content);
+    message["displayContent"] = json!([shown]);
+    message
+}
+
+#[test]
+fn a_turn_that_a_hook_kept_going_is_read_as_one() {
+    let home = Home::new();
+    let typed = json!({ "text": "go" });
+    let result = response("c", "output", "ok");
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "go"),
+            gemini("2", "done"),
+            // An `AfterAgent` hook that blocks sends its reason, shown as the prompt.
+            shown_as("3", "tests still fail, keep going", typed.clone()),
+            gemini("4", "fixed"),
+            shown_as("5", "tests still fail, keep going", typed),
+            calling("6", "c", "success"),
+            json!({ "id": "7", "type": "user", "content": [result.clone()] }),
+            gemini("8", "fixed again"),
+            // After a tool call it is shown as the call's result.
+            shown_as("9", "one more", result),
+            gemini("10", "all done"),
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(
+        said(&events),
+        [
+            "user go",
+            "gemini done",
+            "gemini fixed",
+            "gemini fixed again",
+            "gemini all done"
+        ]
+    );
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+}
+
+#[test]
+fn a_prompt_that_the_user_sent_again_is_read_again() {
+    let command = json!({ "text": "/review" });
+    let file = json!({ "text": "look at @main.rs" });
+    let cases = [
+        // A custom command whose expansion holds what a shell command printed.
+        [
+            shown_as("1", "Review this diff:\n+a", command.clone()),
+            shown_as("3", "Review this diff:\n+b", command),
+        ],
+        // A path that Gemini CLI resolved.
+        [
+            shown_as("1", "look at @src/main.rs", file.clone()),
+            shown_as("3", "look at @src/main.rs", file.clone()),
+        ],
+        // A file that wasn't there the first time.
+        [
+            user("1", "look at @main.rs"),
+            shown_as("3", "look at @main.rs\n--- Content", file),
+        ],
+        [user("1", "go"), user("3", "go")],
+    ];
+    for [first, second] in cases {
+        let home = Home::new();
+        home.log(
+            "work/chats/session-a.jsonl",
+            &[
+                header("a"),
+                first,
+                gemini("2", "one"),
+                second,
+                gemini("4", "two"),
+            ],
+        );
+
+        let events = home.read("a");
+
+        let said = said(&events);
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(said[0], said[2]);
+        assert_eq!(
+            outcomes(&events),
+            [TurnOutcome::Completed, TurnOutcome::Completed]
+        );
+    }
+}
+
 #[test]
 fn a_write_cut_off_inside_a_character_costs_only_its_line() {
     let home = Home::new();
@@ -1077,6 +1170,50 @@ fn a_rewind_after_a_second_compression_goes_back_to_the_original() {
 }
 
 #[test]
+fn a_rewind_to_a_copy_of_merged_messages_goes_back_to_the_first_of_them() {
+    let context = "Here is a summary of changes in the user's editor context, in JSON format.";
+    let merged = json!({ "id": "3b", "type": "user", "content": [
+        { "text": context }, { "text": "second" },
+    ] });
+    let notice = json!({ "id": "n", "type": "info", "content": "Model set to pro" });
+    // What Gemini CLI doesn't send the model keeps no messages apart.
+    for between in [vec![], vec![notice, gemini("t", "")]] {
+        let home = Home::new();
+        let mut records = vec![
+            header("a"),
+            user("1", "first"),
+            gemini("2", "one"),
+            user("3", context),
+        ];
+        records.extend(between);
+        records.extend([user("4", "second"), gemini("5", "two")]);
+        records.extend(compression(
+            "s",
+            &[merged.clone(), rebuilt("5b", "gemini", "two")],
+            &["1", "2", "3", "n", "t", "4", "5"],
+        ));
+        let compressed = records.clone();
+        records.extend([json!({ "$rewindTo": "3b" }), user("6", "again")]);
+        home.log("work/chats/session-a.jsonl", &records);
+
+        assert_eq!(
+            said(&home.read("a")),
+            ["user first", "gemini one", "user again"]
+        );
+
+        // The copy after the merged one still stands for its own original.
+        let mut records = compressed;
+        records.extend([json!({ "$rewindTo": "5b" }), user("6", "again")]);
+        home.log("work/chats/session-a.jsonl", &records);
+
+        assert_eq!(
+            said(&home.read("a")),
+            ["user first", "gemini one", "user second", "user again"]
+        );
+    }
+}
+
+#[test]
 fn a_rewind_to_a_message_the_log_never_held_removes_everything() {
     let home = Home::new();
     let mut records = compressed();
@@ -1156,6 +1293,42 @@ fn a_subagent_that_failed_or_was_cancelled_is_not_reported_as_completed() {
         found,
         [
             r#"subagent_done {"type":"failed","error":"Subagent 'generalist' failed. Error: quota"}"#,
+            r#"subagent_done {"type":"stopped"}"#,
+        ]
+    );
+}
+
+#[test]
+fn a_subagent_that_stopped_early_is_not_reported_as_completed() {
+    let home = Home::new();
+    // Gemini CLI shows a Subagent that hit a limit as completed, with the reason beside it.
+    let call = |id: &str, agent: &str, reason: &str, result: &str| {
+        json!({ "id": id, "name": "invoke_agent", "status": "success", "agentId": agent,
+            "args": { "agent_name": "generalist", "prompt": "look" },
+            "resultDisplay": { "isSubagentProgress": true, "state": "completed",
+                "terminateReason": reason, "result": result } })
+    };
+    let mut reply = gemini("2", "");
+    reply["toolCalls"] = json!([
+        call("c1", "b", "TIMEOUT", "Agent timed out after 10 minutes."),
+        call("c2", "c", "GOAL", "found it"),
+        call("c3", "d", "ABORTED", ""),
+    ]);
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[header("a"), user("1", "go"), reply],
+    );
+
+    let found: Vec<String> = lines(&home.read("a"))
+        .into_iter()
+        .filter(|line| line.starts_with("subagent_done"))
+        .collect();
+
+    assert_eq!(
+        found,
+        [
+            r#"subagent_done {"type":"failed","error":"Agent timed out after 10 minutes."}"#,
+            r#"subagent_done {"type":"completed"}"#,
             r#"subagent_done {"type":"stopped"}"#,
         ]
     );

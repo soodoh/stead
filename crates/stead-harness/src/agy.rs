@@ -243,7 +243,7 @@ fn names(dir: &Path) -> Result<Vec<String>, ReaderError> {
     };
     match read() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        names => names.map_err(|source| transcript::io_error(dir, source)),
+        names => names.map_err(|source| ReaderError::io(dir, source)),
     }
 }
 
