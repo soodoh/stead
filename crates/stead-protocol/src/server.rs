@@ -213,7 +213,7 @@ pub struct EnvironmentIndexHead {
     /// The index's epoch and the seq of its last change, or 0 when there has been none.
     pub cursor: Cursor,
     /// The seq of the oldest change Steady still has, or one past the head when it has none.
-    /// A cursor older than this can't resume.
+    /// A client that missed an older change can't resume.
     pub retained_from_seq: u64,
 }
 
@@ -258,8 +258,8 @@ pub trait EnvironmentIndexSource {
         limit: usize,
     ) -> Option<Vec<RecordedIndexChange>>;
 
-    /// A snapshot of the index, or `None` when Steady keeps none. Like a Thread log's, it may
-    /// be behind the head.
+    /// A snapshot of the index, or `None` when Steady keeps none. It must include every change
+    /// that has been pruned, because the session catches up from its cursor.
     fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot>;
 }
 
@@ -503,7 +503,7 @@ where
                     source: Source::EnvironmentIndex,
                     sent: cursor.filter(|cursor| {
                         can_resume(cursor, &head.cursor, head.retained_from_seq)
-                            && self.missed_index_changes_are_retained(cursor, now)
+                            && self.missed_index_changes_are_recent(cursor, now)
                     }),
                 })
                 .ok_or((
@@ -527,7 +527,7 @@ where
 
     /// Whether every change to the Environment index after `cursor` is within
     /// [`INDEX_RETENTION`]. The first one is the oldest.
-    fn missed_index_changes_are_retained(&mut self, cursor: &Cursor, now: Timestamp) -> bool {
+    fn missed_index_changes_are_recent(&mut self, cursor: &Cursor, now: Timestamp) -> bool {
         self.steady
             .environment_index_changes_after(cursor, 1)
             .is_some_and(|missed| {
@@ -637,8 +637,8 @@ where
     /// when Steady no longer has the source.
     ///
     /// An item or record larger than the chunk budget goes in a chunk of its own. One whose
-    /// JSON alone is over [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) can't be sent; tail
-    /// windows (M2) are where a View that big gets paged.
+    /// JSON alone is over [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) can't be sent; for
+    /// items, tail windows (M2) are where a View that big gets paged.
     fn send_snapshot(
         &mut self,
         subscription_id: SubscriptionId,

@@ -21,10 +21,11 @@
 //!
 //! It keeps each subscription's stream state. For a Thread log subscription that is the
 //! [items](crate::thread_log::Items) folded so far and the cursor committed with them: a
-//! snapshot's chunks are kept aside until its end frame, and each entry is folded in and its
-//! cursor committed together. For an Environment index subscription it is the
-//! [records](crate::environment_index::IndexRecords), kept up to date the same way. On every new connection the session subscribes again from the
-//! last committed cursor, so the server resumes from there or sends a snapshot.
+//! snapshot's chunks are kept aside until its end frame, and each entry is folded in and
+//! its cursor committed together. For an Environment index subscription it is the
+//! [records](crate::environment_index::IndexRecords), kept up to date the same way. On
+//! every new connection the session subscribes again from the last committed cursor, so
+//! the server resumes from there or sends a snapshot.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 

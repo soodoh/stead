@@ -10,9 +10,9 @@
 {"step":"server","frame":{"type":"environment_index_snapshot_chunk","subscription_id":1,"records":[{"kind":"test_flag","key":"n1","value":true},{"kind":"test_note","key":"n1","value":{"text":"Buy milk"}},{"kind":"test_note","key":"n2","value":{"text":"Post the letter"}}]}}
 {"step":"server","frame":{"type":"environment_index_snapshot_end","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":3}}}
 {"step":"client_event","event":{"type":"environment_index_snapshot","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":3},"records":[{"kind":"test_flag","key":"n1","value":true},{"kind":"test_note","key":"n1","value":{"text":"Buy milk"}},{"kind":"test_note","key":"n2","value":{"text":"Post the letter"}}]}}
-{"step":"change_environment_index","changes":[{"type":"upsert","record":{"kind":"test_note","key":"n1","value":{"text":"Buy oat milk"}}}]}
-{"step":"server","frame":{"type":"environment_index_change","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":4},"change":{"type":"upsert","record":{"kind":"test_note","key":"n1","value":{"text":"Buy oat milk"}}}}}
-{"step":"client_event","event":{"type":"environment_index_change","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":4},"change":{"type":"upsert","record":{"kind":"test_note","key":"n1","value":{"text":"Buy oat milk"}}}}}
+{"step":"change_environment_index","changes":[{"type":"upsert","record":{"kind":"test_note","key":"n1","value":{"done":true}}}]}
+{"step":"server","frame":{"type":"environment_index_change","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":4},"change":{"type":"upsert","record":{"kind":"test_note","key":"n1","value":{"done":true}}}}}
+{"step":"client_event","event":{"type":"environment_index_change","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":4},"change":{"type":"upsert","record":{"kind":"test_note","key":"n1","value":{"done":true}}}}}
 {"step":"change_environment_index","changes":[{"type":"delete","kind":"test_note","key":"n2"},{"type":"upsert","record":{"kind":"test_flag","key":"n1","value":false}}]}
 {"step":"server","frame":{"type":"environment_index_change","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":5},"change":{"type":"delete","kind":"test_note","key":"n2"}}}
 {"step":"client_event","event":{"type":"environment_index_change","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":5},"change":{"type":"delete","kind":"test_note","key":"n2"}}}

@@ -412,7 +412,7 @@ impl FakeSteady {
 
     /// Upserts an Environment index record, and delivers the change to the index's
     /// subscribers.
-    pub fn seed_index_record(&self, kind: &str, key: &str, value: Value) {
+    pub fn upsert_index_record(&self, kind: &str, key: &str, value: Value) {
         self.change_index(IndexChange::Upsert {
             record: IndexRecord {
                 kind: kind.to_owned(),

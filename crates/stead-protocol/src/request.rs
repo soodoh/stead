@@ -229,7 +229,8 @@ pub enum ErrorCode {
     MissingClientRequestId,
     /// The request is of a kind this build doesn't know. It wasn't applied.
     UnknownRequest,
-    /// A `subscribe` asks for a stream of a kind this build doesn't know.
+    /// A `subscribe` asks for a stream of a kind this build doesn't know, or one that this
+    /// Steady doesn't serve.
     UnknownStream,
     /// The request names a Thread that Steady doesn't have.
     UnknownThread,

@@ -122,10 +122,10 @@ fn canned_responses_answer_in_order_and_anything_else_is_refused() {
 #[test]
 fn a_response_can_be_made_from_the_seeded_index_records() {
     let steady = FakeSteady::new();
-    steady.seed_index_record("thread", "t1", json!({ "title": "First" }));
-    steady.seed_index_record("thread", "t2", json!({ "title": "Second" }));
-    steady.seed_index_record("thread", "t2", json!({ "title": "Renamed" }));
-    steady.seed_index_record("project", "p1", json!({ "name": "stead" }));
+    steady.upsert_index_record("thread", "t1", json!({ "title": "First" }));
+    steady.upsert_index_record("thread", "t2", json!({ "title": "Second" }));
+    steady.upsert_index_record("thread", "t2", json!({ "title": "Renamed" }));
+    steady.upsert_index_record("project", "p1", json!({ "name": "stead" }));
     steady.respond_with(|body, index| {
         let RequestBody::TestIncrement = body else {
             return None;
@@ -147,7 +147,7 @@ fn a_response_can_be_made_from_the_seeded_index_records() {
 #[test]
 fn seeded_index_records_arrive_as_a_snapshot_then_live_changes() {
     let steady = FakeSteady::new();
-    steady.seed_index_record("thread", "t1", json!({ "title": "First" }));
+    steady.upsert_index_record("thread", "t1", json!({ "title": "First" }));
     let client = steady.client();
     assert_eq!(next_event(&client), connected());
     let subscription_id = client.subscribe_environment_index();
@@ -163,7 +163,7 @@ fn seeded_index_records_arrive_as_a_snapshot_then_live_changes() {
         Some(&json!({ "title": "First" }))
     );
 
-    steady.seed_index_record("thread", "t2", json!({ "title": "Second" }));
+    steady.upsert_index_record("thread", "t2", json!({ "title": "Second" }));
     assert!(matches!(
         next_event(&client),
         ClientEvent::EnvironmentIndexChange { .. }

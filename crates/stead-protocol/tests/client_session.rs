@@ -132,24 +132,32 @@ fn the_index_cache_follows_every_snapshot_and_change() {
         (Some(2), json!([note("a", "1"), note("b", "1")]))
     );
 
+    // An upsert replaces the whole value rather than merging into it.
+    let titled =
+        json!({ "kind": "test_note", "key": "a", "value": { "title": "A", "done": true } });
+    let untitled = json!({ "kind": "test_note", "key": "a", "value": { "done": false } });
     receive(
         &mut session,
-        change(3, json!({ "type": "upsert", "record": note("a", "2") })),
+        change(3, json!({ "type": "upsert", "record": titled })),
+    );
+    receive(
+        &mut session,
+        change(4, json!({ "type": "upsert", "record": untitled })),
     );
     receive(
         &mut session,
         change(
-            4,
+            5,
             json!({ "type": "delete", "kind": "test_note", "key": "b" }),
         ),
     );
-    assert_eq!(cache(&session), (Some(4), json!([note("a", "2")])));
+    assert_eq!(cache(&session), (Some(5), json!([untitled])));
 
     // The cache outlives the connection, and half a snapshot doesn't.
     receive(&mut session, chunk(json!([note("c", "1")])));
     session.disconnected();
     connect(&mut session);
-    assert_eq!(cache(&session), (Some(4), json!([note("a", "2")])));
+    assert_eq!(cache(&session), (Some(5), json!([untitled])));
     receive(&mut session, chunk(json!([note("d", "1")])));
     receive(&mut session, snapshot_end(9));
     assert_eq!(cache(&session), (Some(9), json!([note("d", "1")])));
