@@ -7,102 +7,30 @@
 //! deliberate change to them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/session` and
 //! review the diff.
 
+mod opencode_home;
 mod session_checks;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value, json};
 use stead_harness::ContentBlock;
 use stead_harness::event::{
     Anchor, Event, EventKind, NativeSessionId, SubagentOutcome, SubagentScope, ToolCallStatus,
     ToolKind, TurnOutcome,
 };
-use stead_harness::opencode::OpencodeReader;
 use stead_harness::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
 };
 
+use crate::opencode_home::{Home, V1, V2, fixture};
 use crate::session_checks::{check_home, check_session};
 
-const V1: &str = "1.19.6";
-const V2: &str = "2.6.7";
-
-/// A Harness home holding one database, removed when dropped.
-struct Home {
-    path: PathBuf,
-}
-
 impl Home {
-    fn empty() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "stead-opencode-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    /// The home as the recorded opencode left it.
-    fn recorded(version: &str) -> Self {
-        let home = Self::empty();
-        home.load(version);
-        home
-    }
-
-    /// Adds the tables and rows recorded for `version` to the database.
-    fn load(&self, version: &str) {
-        let mut database = self.database();
-        // One commit for the lot, rather than one for each row.
-        let database = database.transaction().unwrap();
-        for line in fs::read_to_string(fixture(version)).unwrap().lines() {
-            let record: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
-            let (kind, value) = record.into_iter().next().unwrap();
-            if kind == "schema" {
-                database.execute_batch(value.as_str().unwrap()).unwrap();
-                continue;
-            }
-            let row = value.as_object().unwrap();
-            let columns: Vec<String> = row.keys().map(|column| format!("`{column}`")).collect();
-            let values = row.values().map(|value| match value {
-                Value::Null => rusqlite::types::Value::Null,
-                Value::Number(number) => number.as_i64().map_or_else(
-                    || rusqlite::types::Value::Real(number.as_f64().unwrap()),
-                    rusqlite::types::Value::Integer,
-                ),
-                Value::String(text) => rusqlite::types::Value::Text(text.clone()),
-                json => rusqlite::types::Value::Text(json.to_string()),
-            });
-            let holes = vec!["?"; row.len()].join(",");
-            let insert = format!(
-                "INSERT INTO {kind} ({}) VALUES ({holes})",
-                columns.join(",")
-            );
-            database.execute(&insert, params_from_iter(values)).unwrap();
-        }
-        database.commit().unwrap();
-    }
-
-    fn database(&self) -> Connection {
-        let database = Connection::open(self.path.join("opencode.db")).unwrap();
-        // The rows of one table come before those of the tables they refer to.
-        database.pragma_update(None, "foreign_keys", false).unwrap();
-        database
-    }
-
     fn execute(&self, sql: &str) {
         self.database().execute_batch(sql).unwrap();
-    }
-
-    fn reader(&self) -> OpencodeReader {
-        OpencodeReader::new(&self.path)
     }
 
     fn discover(&self) -> Vec<DiscoveredSession> {
@@ -137,19 +65,6 @@ impl Home {
             })
             .collect()
     }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn fixture(version: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures/opencode")
-        .join(version)
-        .join("session.jsonl")
 }
 
 fn now() -> i64 {
@@ -200,13 +115,6 @@ fn outcomes(events: &[SessionEvent]) -> Vec<TurnOutcome> {
             _ => None,
         })
         .collect()
-}
-
-#[test]
-fn every_session_passes_the_checks_of_every_reader() {
-    for version in [V1, V2] {
-        check_home(&Home::recorded(version).reader());
-    }
 }
 
 #[test]
