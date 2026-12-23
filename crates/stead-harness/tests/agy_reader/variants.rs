@@ -1,0 +1,274 @@
+//! Records that the pinned conversations don't have.
+
+use serde_json::{Value, json};
+use stead_harness::reader::SessionReader;
+use stead_harness::{
+    EventKind, NativeSessionId, NoticeLevel, SubagentOutcome, SubagentScope, ToolCallStatus,
+    TurnOutcome,
+};
+
+use crate::home::Home;
+
+const ID: &str = "conversation";
+
+/// Reads a transcript with these records, numbered from 0. `null` is a step it skips.
+fn events(records: &[Value]) -> Vec<EventKind> {
+    let numbered = records.iter().enumerate().filter(|(_, it)| !it.is_null());
+    let records: Vec<Value> = numbered
+        .map(|(index, record)| {
+            let mut record = record.clone();
+            record["step_index"] = index.into();
+            record
+        })
+        .collect();
+    let home = Home::empty();
+    home.write_transcript(ID, &records);
+    let events = home.reader().read(&NativeSessionId::new(ID), None).unwrap();
+    events.into_iter().map(|event| event.event.kind).collect()
+}
+
+fn user() -> Value {
+    json!({"type": "USER_INPUT", "status": "DONE",
+           "content": "<USER_REQUEST>\nGo\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n</ADDITIONAL_METADATA>"})
+}
+
+fn answer(text: &str) -> Value {
+    json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": text})
+}
+
+fn call(name: &str, args: &Value) -> Value {
+    json!({"type": "PLANNER_RESPONSE", "status": "DONE",
+           "tool_calls": [{"name": name, "args": args}]})
+}
+
+fn result(text: &str) -> Value {
+    json!({"type": "GENERIC", "status": "DONE",
+           "content": format!("Created At: 2026-12-20T10:00:03-08:00\nCompleted At: 2026-12-20T10:00:04-08:00\n{text}")})
+}
+
+fn message(sender: &str, text: &str) -> Value {
+    json!({"type": "SYSTEM_MESSAGE", "status": "DONE", "content": format!(
+        "Not sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-20T18:00:00Z \
+         sender={sender} priority=MESSAGE_PRIORITY_HIGH content={text}\n</SYSTEM_MESSAGE>")})
+}
+
+fn start_subagent() -> [Value; 2] {
+    [
+        call(
+            "invoke_subagent",
+            &json!({"TypeName": "research", "Prompt": "Look."}),
+        ),
+        result("Created the following subagent:\n{\"conversationId\": \"child\"}\nIt will report."),
+    ]
+}
+
+/// Which Turns start and end, and how.
+fn turns(events: &[EventKind]) -> Vec<Option<TurnOutcome>> {
+    let boundary = |event: &EventKind| match event {
+        EventKind::TurnStarted => Some(None),
+        EventKind::TurnFinished { outcome } => Some(Some(outcome.clone())),
+        _ => None,
+    };
+    events.iter().filter_map(boundary).collect()
+}
+
+fn finished_calls(events: &[EventKind]) -> Vec<(ToolCallStatus, Option<Value>)> {
+    let finished = |event: &EventKind| match event {
+        EventKind::ToolCallFinished { status, result, .. } => Some((*status, result.clone())),
+        _ => None,
+    };
+    events.iter().filter_map(finished).collect()
+}
+
+#[test]
+fn a_result_whose_call_is_missing_is_kept_as_unrecognized() {
+    let events = events(&[user(), Value::Null, result("OK"), answer("Done.")]);
+    let unrecognized = events.iter().find_map(|event| match event {
+        EventKind::Unrecognized { wire_type, raw } => Some((wire_type.as_deref(), raw)),
+        _ => None,
+    });
+    let (wire_type, raw) = unrecognized.unwrap();
+    assert_eq!(wire_type, Some("GENERIC"));
+    assert_eq!(raw["step_index"], 2);
+    assert_eq!(finished_calls(&events), []);
+}
+
+#[test]
+fn an_unknown_record_is_kept_as_unrecognized() {
+    let record = json!({"type": "HOLOGRAM", "content": "?"});
+    let events = events(&[record]);
+    let [EventKind::Unrecognized { wire_type, raw }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(wire_type.as_deref(), Some("HOLOGRAM"));
+    assert_eq!(raw["content"], "?");
+}
+
+#[test]
+fn a_command_that_exits_with_an_error_failed() {
+    let mut exited = result("Command exited with code 101.");
+    exited["exit_code"] = 101.into();
+    let run = call("run_command", &json!({"CommandLine": "cargo test"}));
+    let events = events(&[user(), run, exited]);
+    let text = Value::from("Command exited with code 101.");
+    assert_eq!(
+        finished_calls(&events),
+        [(ToolCallStatus::Failed, Some(text))]
+    );
+}
+
+#[test]
+fn a_result_keeps_the_images_it_returned() {
+    let media = json!([{"mime_type": "image/png", "uri": "file:///tmp/step_2_media_0.png"}]);
+    let mut image = result("An image.");
+    image["media"] = media.clone();
+    let events = events(&[user(), call("read_file", &json!({"Path": "a.png"})), image]);
+    let expected = json!({"content": "An image.", "media": media});
+    assert_eq!(
+        finished_calls(&events),
+        [(ToolCallStatus::Completed, Some(expected))]
+    );
+}
+
+#[test]
+fn a_canceled_response_interrupts_the_turn_and_fails_its_calls() {
+    let mut canceled = call("run_command", &json!({"CommandLine": "ls"}));
+    canceled["status"] = "CANCELED".into();
+    let events = events(&[user(), canceled, user(), answer("Done.")]);
+    assert_eq!(finished_calls(&events), [(ToolCallStatus::Failed, None)]);
+    assert_eq!(
+        turns(&events),
+        [
+            None,
+            Some(TurnOutcome::Interrupted),
+            None,
+            Some(TurnOutcome::Completed)
+        ]
+    );
+}
+
+#[test]
+fn a_message_during_a_turn_belongs_to_it() {
+    let read = call("read_file", &json!({"Path": "a"}));
+    let events = events(&[user(), read, result("a"), user(), answer("Done.")]);
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
+
+/// Nobody has to write a message for this Turn: the end of a background task wakes agy.
+#[test]
+fn agy_going_on_after_its_answer_starts_another_turn() {
+    let events = events(&[
+        user(),
+        answer("The server is up."),
+        message("conversation/task-4", "Task id 4 finished."),
+        answer("The server stopped."),
+    ]);
+    assert_eq!(
+        turns(&events),
+        [
+            None,
+            Some(TurnOutcome::Completed),
+            None,
+            Some(TurnOutcome::Completed)
+        ]
+    );
+}
+
+#[test]
+fn stopped_subagents_no_longer_hold_up_the_turn() {
+    let [start, started] = start_subagent();
+    let kill = [
+        call("manage_subagents", &json!({"Action": "kill_all"})),
+        result("Successfully killed 1 subagent(s)."),
+    ];
+    let kill_one = [
+        call(
+            "manage_subagents",
+            &json!({"Action": "kill", "ConversationIds": ["child"]}),
+        ),
+        result("Successfully killed 1 subagent(s)."),
+    ];
+    let restart = [message(
+        "system",
+        "[Notice] All your subagents and background tasks have been stopped due to server restart.",
+    )];
+    for stop in [&kill[..], &kill_one[..], &restart[..]] {
+        let begin = [user(), start.clone(), started.clone(), answer("Waiting.")];
+        let events = events(&[&begin[..], stop, &[answer("Done.")]].concat());
+        let outcomes: Vec<&SubagentOutcome> = events
+            .iter()
+            .filter_map(|event| match event {
+                EventKind::SubagentFinished { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes, [&SubagentOutcome::Stopped]);
+        assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+    }
+}
+
+#[test]
+fn a_subagent_that_gets_another_task_holds_up_the_turn_again() {
+    let [start, started] = start_subagent();
+    let events = events(&[
+        user(),
+        start,
+        started,
+        message("child", "Which file?"),
+        call(
+            "send_message",
+            &json!({"Recipient": "child", "Message": "lib.rs"}),
+        ),
+        result("Message sent."),
+        answer("Waiting."),
+        message("child", "No problems."),
+        answer("Done."),
+    ]);
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
+
+/// Agy's index knows which conversations are Subagents. A conversation it doesn't list yet is
+/// one when another conversation gave it its first task.
+#[test]
+fn a_subagent_missing_from_the_index_still_has_its_scope() {
+    let home = Home::empty();
+    let mut task = message("parent", "Look.");
+    task["step_index"] = 0.into();
+    home.write_transcript(ID, &[task]);
+    let events = home.reader().read(&NativeSessionId::new(ID), None).unwrap();
+    let [event] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event.event.scope, Some(SubagentScope::new(ID)));
+}
+
+#[test]
+fn a_known_record_with_an_unknown_shape_is_kept_as_unrecognized() {
+    let mut drifted = answer("");
+    drifted["content"] = json!({"text": "Hello."});
+    let events = events(&[user(), drifted, answer("Done.")]);
+    let unrecognized: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, EventKind::Unrecognized { wire_type: Some(kind), .. } if kind == "PLANNER_RESPONSE"))
+        .collect();
+    assert_eq!(unrecognized.len(), 1);
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
+
+#[test]
+fn a_compaction_and_an_error_become_notices() {
+    let compaction = json!({"type": "CHECKPOINT", "content": "# Resuming from a compaction"});
+    let error = json!({"type": "ERROR_MESSAGE", "content": "Error: model output error"});
+    let events = events(&[compaction, error]);
+    let notice = |level, text: &str| EventKind::Notice {
+        level,
+        text: text.to_owned(),
+    };
+    assert_eq!(
+        events,
+        [
+            notice(NoticeLevel::Info, "Antigravity compacted the conversation."),
+            notice(NoticeLevel::Error, "Error: model output error"),
+        ]
+    );
+}
