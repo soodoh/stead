@@ -1,0 +1,333 @@
+//! Finding a Gemini home's chat files and replaying their records.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::event::NativeSessionId;
+use crate::reader::{FlagReason, ReaderError};
+use crate::time::Timestamp;
+
+/// One project's directory under `.gemini/tmp/`.
+pub(super) struct Project {
+    /// The path of the project, which directories named after a hash of it don't keep.
+    pub(super) root: Option<PathBuf>,
+    pub(super) files: Vec<ChatFile>,
+}
+
+/// One chat file, not yet read beyond its first record.
+pub(super) struct ChatFile {
+    pub(super) path: PathBuf,
+    /// The directory under `chats/` that holds it, for a Subagent's log.
+    pub(super) parent_dir: Option<String>,
+    /// The session id it records, or else its name.
+    pub(super) id: String,
+}
+
+/// A session as its log leaves it.
+#[derive(Default)]
+pub(super) struct Chat {
+    /// What the log says about the session, such as `sessionId` and `summary`.
+    pub(super) metadata: Map<String, Value>,
+    /// The messages that are still part of the conversation, in order.
+    order: Vec<String>,
+    messages: HashMap<String, Value>,
+}
+
+impl Chat {
+    pub(super) fn messages(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        self.order.iter().filter_map(|id| self.messages.get(id))
+    }
+
+    /// When something was last added to the session.
+    pub(super) fn updated_at(&self) -> Option<Timestamp> {
+        let noted = self.metadata.get("lastUpdated").and_then(timestamp);
+        self.messages()
+            .filter_map(|message| timestamp(&message["timestamp"]))
+            .max()
+            .max(noted)
+    }
+
+    /// Applies one record of the log, as Gemini CLI does when it loads one.
+    fn apply(&mut self, record: Value) {
+        let Value::Object(mut record) = record else {
+            return;
+        };
+        if let Some(id) = record.get("$rewindTo").and_then(Value::as_str) {
+            self.rewind_to(id);
+        } else if let Some(patch) = record.get("$patch") {
+            self.patch(patch);
+        } else if record.get("id").is_some_and(Value::is_string) {
+            self.upsert(Value::Object(record));
+        } else if let Some(Value::Object(mut update)) = record.remove("$set") {
+            // A checkpoint of the whole conversation, which older versions wrote.
+            if update.get("messages").is_some_and(Value::is_array) {
+                self.order.clear();
+                self.messages.clear();
+            }
+            self.merge(&mut update);
+        } else if record.contains_key("sessionId") {
+            self.merge(&mut record);
+        }
+    }
+
+    /// Removes the message `id` and all after it, or everything where there is no such one.
+    fn rewind_to(&mut self, id: &str) {
+        let from = self.order.iter().position(|known| known == id);
+        for removed in self.order.split_off(from.unwrap_or(0)) {
+            self.messages.remove(&removed);
+        }
+    }
+
+    /// Applies a `$patch`, which changes, removes or reorders messages.
+    fn patch(&mut self, patch: &Value) {
+        let list = |name: &str| patch[name].as_array().into_iter().flatten();
+        self.patch_message(patch);
+        for update in list("updates") {
+            self.patch_message(update);
+        }
+        for id in list("removeIds").filter_map(Value::as_str) {
+            if self.messages.remove(id).is_some() {
+                self.order.retain(|known| known != id);
+            }
+        }
+        // The messages it names move to the end, in the order it gives.
+        let moved: Vec<String> = list("orderIds")
+            .filter_map(Value::as_str)
+            .filter(|id| self.messages.contains_key(*id))
+            .map(str::to_owned)
+            .collect();
+        let named: HashSet<&str> = moved.iter().map(String::as_str).collect();
+        self.order.retain(|id| !named.contains(id.as_str()));
+        self.order.extend(moved);
+    }
+
+    /// Replaces a message's content, and the results of its tool calls.
+    fn patch_message(&mut self, patch: &Value) {
+        let Some(message) = patch["id"]
+            .as_str()
+            .and_then(|id| self.messages.get_mut(id))
+        else {
+            return;
+        };
+        if let Some(content) = patch.get("content") {
+            message["content"] = content.clone();
+        }
+        let Some(calls) = message.get_mut("toolCalls").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for changed in patch["toolCalls"].as_array().into_iter().flatten() {
+            if let Some(result) = changed.get("result")
+                && let Some(call) = calls.iter_mut().find(|call| call["id"] == changed["id"])
+            {
+                call["result"] = result.clone();
+            }
+        }
+    }
+
+    /// Takes the members of a metadata record, and the messages it may hold.
+    fn merge(&mut self, record: &mut Map<String, Value>) {
+        if let Some(Value::Array(messages)) = record.remove("messages") {
+            for message in messages {
+                self.upsert(message);
+            }
+        }
+        self.metadata.append(record);
+    }
+
+    /// Adds a message, or replaces the one with its id, which keeps its place.
+    fn upsert(&mut self, message: Value) {
+        let Some(id) = message["id"].as_str().map(str::to_owned) else {
+            return;
+        };
+        if self.messages.insert(id.clone(), message).is_none() {
+            self.order.push(id);
+        }
+    }
+}
+
+/// Reads and replays a chat file.
+pub(super) fn load(path: &Path) -> Result<Chat, ReaderError> {
+    let text = fs::read_to_string(path).map_err(|source| io_error(path, source))?;
+    let mut chat = Chat::default();
+    // A `.json` file is one record, which may span lines.
+    if let Ok(record) = serde_json::from_str(&text) {
+        chat.apply(record);
+    } else {
+        // A line that can't be read is skipped, as Gemini CLI does.
+        for line in text.lines() {
+            if let Ok(record) = serde_json::from_str(line) {
+                chat.apply(record);
+            }
+        }
+    }
+    if chat.metadata.get("sessionId").is_some_and(Value::is_string) {
+        Ok(chat)
+    } else {
+        Err(ReaderError::Flagged(FlagReason::Undecodable {
+            detail: "it names no session".to_owned(),
+        }))
+    }
+}
+
+/// The projects under `tmp`, each with its chat files, in path order.
+pub(super) fn projects(tmp: &Path) -> Result<Vec<Project>, ReaderError> {
+    let mut projects = Vec::new();
+    for dir in entries(tmp)? {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        for entry in entries(&dir.join("chats"))? {
+            if entry.is_dir() {
+                let parent = entry.file_name().and_then(|name| name.to_str());
+                for child in entries(&entry)? {
+                    files.extend(chat_file(child, parent.map(str::to_owned)));
+                }
+            } else {
+                files.extend(chat_file(entry, None));
+            }
+        }
+        let root = fs::read_to_string(dir.join(".project_root"))
+            .ok()
+            .map(|root| PathBuf::from(root.trim()))
+            .filter(|root| !root.as_os_str().is_empty());
+        projects.push(Project { root, files });
+    }
+    Ok(projects)
+}
+
+/// The paths in a directory, sorted, or none where there is no such directory.
+fn entries(dir: &Path) -> Result<Vec<PathBuf>, ReaderError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(io_error(dir, err)),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        paths.push(entry.map_err(|err| io_error(dir, err))?.path());
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn chat_file(path: PathBuf, parent_dir: Option<String>) -> Option<ChatFile> {
+    let extension = path.extension()?.to_str()?;
+    if !matches!(extension, "json" | "jsonl") {
+        return None;
+    }
+    let id = header_id(&path).or_else(|| Some(path.file_stem()?.to_str()?.to_owned()))?;
+    Some(ChatFile {
+        path,
+        parent_dir,
+        id,
+    })
+}
+
+/// The session id in a file's first record.
+fn header_id(path: &Path) -> Option<String> {
+    let mut first = String::new();
+    BufReader::new(fs::File::open(path).ok()?)
+        .read_line(&mut first)
+        .ok()?;
+    if let Ok(record) = serde_json::from_str::<Value>(&first) {
+        return record["sessionId"].as_str().map(str::to_owned);
+    }
+    // An older `.json` file can spread its one record over many lines.
+    let chat = load(path).ok()?;
+    chat.metadata["sessionId"].as_str().map(str::to_owned)
+}
+
+/// One session, with the copy of its log that is read.
+pub(super) struct Session<'a> {
+    pub(super) project: &'a Project,
+    pub(super) file: &'a ChatFile,
+    pub(super) chat: Result<Chat, ReaderError>,
+    /// Every file that logs it.
+    pub(super) copies: Vec<&'a ChatFile>,
+    /// The project's path, from whichever copy has one.
+    pub(super) root: Option<&'a Path>,
+}
+
+/// The sessions that the projects log, in the order of their ids, each read as it is reached.
+///
+/// Gemini CLI can leave several copies of a log: it copies a hashed project directory to its
+/// new name, and writes a `.jsonl` beside a `.json` that it resumes. The copy that was added
+/// to last is read.
+pub(super) fn sessions(projects: &[Project]) -> impl Iterator<Item = (&str, Session<'_>)> {
+    let mut copies: BTreeMap<&str, Vec<(&Project, &ChatFile)>> = BTreeMap::new();
+    for project in projects {
+        for file in &project.files {
+            copies.entry(&file.id).or_default().push((project, file));
+        }
+    }
+    copies
+        .into_iter()
+        .filter_map(|(id, copies)| Some((id, choose(&copies)?)))
+}
+
+/// The session `id`, without reading the other sessions.
+pub(super) fn find<'a>(
+    projects: &'a [Project],
+    session: &NativeSessionId,
+) -> Result<Session<'a>, ReaderError> {
+    let copies: Vec<(&Project, &ChatFile)> = projects
+        .iter()
+        .flat_map(|project| project.files.iter().map(move |file| (project, file)))
+        .filter(|(_, file)| file.id == session.as_str())
+        .collect();
+    choose(&copies).ok_or_else(|| ReaderError::SessionNotFound(session.clone()))
+}
+
+fn choose<'a>(copies: &[(&'a Project, &'a ChatFile)]) -> Option<Session<'a>> {
+    let (project, file, chat) = copies
+        .iter()
+        .map(|&(project, file)| (project, file, load(&file.path)))
+        .max_by_key(|(project, file, chat)| {
+            let updated = chat.as_ref().ok().and_then(Chat::updated_at);
+            let jsonl = file.path.extension().is_some_and(|it| it == "jsonl");
+            (chat.is_ok(), updated, jsonl, project.root.is_some())
+        })?;
+    let root = project.root.as_deref().or_else(|| {
+        copies
+            .iter()
+            .find_map(|(project, _)| project.root.as_deref())
+    });
+    Some(Session {
+        project,
+        file,
+        chat,
+        copies: copies.iter().map(|&(_, file)| file).collect(),
+        root,
+    })
+}
+
+pub(super) fn io_error(path: &Path, source: io::Error) -> ReaderError {
+    ReaderError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// The time Gemini CLI wrote, such as `2026-12-23T07:43:33.302Z`.
+pub(super) fn timestamp(value: &Value) -> Option<Timestamp> {
+    let nanos = OffsetDateTime::parse(value.as_str()?, &Rfc3339)
+        .ok()?
+        .unix_timestamp_nanos();
+    i64::try_from(nanos / 1_000_000)
+        .ok()
+        .map(Timestamp::from_unix_millis)
+}

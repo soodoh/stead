@@ -1,12 +1,16 @@
-//! `cargo xtask record-harness <harness> <scenario>`: drives a real Harness through its
-//! adapter and commits the scrubbed transcript under
-//! `crates/stead-harness/fixtures/<harness>/<version>/`.
+//! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what it
+//! produced, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
 //!
-//! The adapter writes everything that goes to the Harness, so a replay of the transcript must
-//! write the same bytes. The format is described in
-//! `crates/stead-harness/tests/claude_replay.rs`.
+//! - `claude` is driven through its adapter, and the transcript of the wire is kept. The
+//!   adapter writes everything that goes to the Harness, so a replay of the transcript must
+//!   write the same bytes. The format is described in
+//!   `crates/stead-harness/tests/claude_replay.rs`.
+//! - `gemini` has no adapter of its own, only a session reader, so the session files it leaves
+//!   are kept (see [`gemini`]).
 //!
-//! Recording spends real tokens, on a cheap model, with the user's own login.
+//! Recording spends real tokens, on a cheap model, with the user's own login or API key.
+
+mod gemini;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -126,9 +130,32 @@ const CLAUDE_ARGS: &[&str] = &[
 const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
-    if harness != "claude" {
-        return Err(format!("unknown harness {harness:?}; known: claude"));
+    match harness {
+        "claude" => claude(root, scenario),
+        "gemini" => gemini::run(root, scenario),
+        _ => Err(format!(
+            "unknown harness {harness:?}; known: claude, gemini"
+        )),
     }
+}
+
+/// A new directory for one recording, resolved because Harnesses report resolved paths, which
+/// differ where the temporary directory is a link.
+fn scratch_dir() -> Result<PathBuf, String> {
+    let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&scratch)
+        .and_then(|()| scratch.canonicalize())
+        .map_err(|err| format!("{}: {err}", scratch.display()))
+}
+
+/// This machine's environment. A variable that isn't UTF-8 can't appear in a recording, which
+/// is JSON.
+fn environment() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+}
+
+fn claude(root: &Path, scenario: &str) -> Result<(), String> {
     let known = || SCENARIOS.iter().map(|known| known.name);
     let scenario = SCENARIOS
         .iter()
@@ -137,31 +164,26 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
             let known: Vec<&str> = known().collect();
             format!("unknown scenario {scenario:?}; known: {}", known.join(", "))
         })?;
-    let version = claude_version()?;
+    let version = harness_version("claude")?;
 
-    let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
+    let scratch = scratch_dir()?;
     let work = scratch.join("work");
     let io = |err: std::io::Error| format!("{}: {err}", work.display());
     std::fs::create_dir_all(&work).map_err(io)?;
     for (name, contents) in scenario.files {
         std::fs::write(work.join(name), contents).map_err(io)?;
     }
-    // Claude reports the resolved path, which differs where the temporary directory is a link.
-    let work = work.canonicalize().map_err(io)?;
     let recorded = record(scenario, &work);
     forget_sessions(&work);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     // The default one is under the home directory, which is replaced anyway.
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-    // A variable that isn't UTF-8 can't appear on the wire, which is JSON.
-    let environment = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
     let literals = literals(
         &work,
         std::env::home_dir().as_deref(),
         config.as_deref(),
-        environment,
+        environment(),
     );
     let transcript = scrub::transcript(&recorded?, &literals)?;
 
@@ -173,22 +195,27 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(&path, transcript).map_err(io)?;
     println!("Wrote {}", path.display());
-    pin_events(root, &format!("{version}/{}", scenario.name))
+    pin_events(
+        root,
+        "claude_replay",
+        "recorded_events_and_wire_bytes_match",
+        &format!("{version}/{}", scenario.name),
+    )
 }
 
-/// The version `claude --version` reports, such as `2.1.348`.
-fn claude_version() -> Result<String, String> {
-    let output = Process::new("claude")
+/// The version `<binary> --version` reports, such as `2.1.348`.
+fn harness_version(binary: &str) -> Result<String, String> {
+    let output = Process::new(binary)
         .arg("--version")
         .output()
-        .map_err(|err| format!("claude --version: {err}"))?;
+        .map_err(|err| format!("{binary} --version: {err}"))?;
     let printed = String::from_utf8_lossy(&output.stdout);
     printed
         .split_whitespace()
         .next()
         .filter(|version| version.starts_with(|first: char| first.is_ascii_digit()))
         .map(str::to_owned)
-        .ok_or_else(|| format!("claude --version printed {printed:?}"))
+        .ok_or_else(|| format!("{binary} --version printed {printed:?}"))
 }
 
 /// Runs the scenario's processes and returns the unscrubbed transcript.
@@ -462,34 +489,29 @@ fn literals(
             .any(|word| ["APIKEY", "KEY", "PASSWORD", "SECRET", "TOKEN"].contains(&word));
         if secret && value.len() >= 8 {
             add(value, "<secret>", false);
-        } else if name == "ANTHROPIC_BASE_URL" && !value.is_empty() {
+        } else if ["ANTHROPIC_BASE_URL", "GOOGLE_GEMINI_BASE_URL"].contains(&name.as_str())
+            && !value.is_empty()
+        {
             add(value, "https://api.example.com", false);
         }
     }
     literals
 }
 
-/// Writes the Harness events of the new transcript beside it, through the replay test.
-fn pin_events(root: &Path, transcript: &str) -> Result<(), String> {
+/// Writes the Harness events of the new recording beside it, through the test that pins them.
+fn pin_events(root: &Path, test: &str, name: &str, recording: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
-        .args([
-            "test",
-            "--locked",
-            "-p",
-            "stead-harness",
-            "--test",
-            "claude_replay",
-        ])
-        .args(["--", "--exact", "recorded_events_and_wire_bytes_match"])
-        .env("UPDATE_HARNESS_EVENTS", transcript)
+        .args(["test", "--locked", "-p", "stead-harness", "--test", test])
+        .args(["--", "--exact", name])
+        .env("UPDATE_HARNESS_EVENTS", recording)
         .current_dir(root)
         .status()
         .map_err(|err| format!("cargo test: {err}"))?;
     if !status.success() {
-        return Err(format!("the replay of {transcript} failed"));
+        return Err(format!("reading back {recording} failed"));
     }
-    println!("Review the diff of the transcript and its events before committing.");
+    println!("Review the diff of the recording and its events before committing.");
     Ok(())
 }
 

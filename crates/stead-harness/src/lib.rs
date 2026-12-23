@@ -17,6 +17,7 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
+//! - [`gemini`]: The read-only [`GeminiReader`] of Gemini CLI's chat files, for Migration.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -27,6 +28,7 @@ pub mod claude;
 pub mod command;
 pub mod driver;
 pub mod event;
+pub mod gemini;
 mod id;
 pub mod launch;
 pub mod reader;
@@ -50,6 +52,7 @@ pub use event::{
     NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
     SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
 };
+pub use gemini::GeminiReader;
 pub use launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,

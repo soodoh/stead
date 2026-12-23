@@ -12,6 +12,10 @@
 //!   the account, clocks and thinking signatures) is blanked.
 //!
 //! A line that can't be read is an error, so nothing is written unscrubbed.
+//!
+//! A Harness's session files ([`session_files`]) go through the same rules as one transcript,
+//! so that an identifier gets the same placeholder in every file and in the files' names.
+//! They keep their clocks, which session readers report and which say nothing private.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -68,8 +72,64 @@ const SECRET_PREFIXES: &[&str] = &[
 
 /// Scrubs a transcript of one JSON record per line.
 pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
+    scrub(raw, literals, Clocks::Blanked)
+}
+
+/// Scrubs the files of one recorded session, each given by its relative path and contents, and
+/// returns them in path order. A `.jsonl` file holds one record per line, and any other file
+/// is one string.
+pub fn session_files(
+    files: &[(String, String)],
+    literals: &[Literal],
+) -> Result<Vec<(String, String)>, String> {
+    let mut sorted: Vec<&(String, String)> = files.iter().collect();
+    sorted.sort();
+    let json = |text: &str| Value::String(text.to_owned()).to_string();
+    let mut joined = String::new();
+    for (path, contents) in sorted {
+        joined.push_str(&format!("{{\"file\":{}}}\n", json(path)));
+        if path.ends_with(".jsonl") {
+            for line in contents.lines() {
+                joined.push_str(line);
+                joined.push('\n');
+            }
+        } else {
+            joined.push_str(&format!("{{\"text\":{}}}\n", json(contents)));
+        }
+    }
+
+    let mut scrubbed: Vec<(String, String)> = Vec::new();
+    for line in scrub(&joined, literals, Clocks::Kept)?.lines() {
+        let value: Value = serde_json::from_str(line).map_err(|err| err.to_string())?;
+        if let Some(path) = value["file"].as_str() {
+            scrubbed.push((path.to_owned(), String::new()));
+            continue;
+        }
+        let Some((path, contents)) = scrubbed.last_mut() else {
+            return Err("a record before the first file".to_owned());
+        };
+        if path.ends_with(".jsonl") {
+            contents.push_str(line);
+            contents.push('\n');
+        } else if let Some(text) = value["text"].as_str() {
+            contents.push_str(text);
+        }
+    }
+    scrubbed.sort();
+    Ok(scrubbed)
+}
+
+/// Whether the times in a recording are blanked.
+#[derive(Clone, Copy, PartialEq)]
+enum Clocks {
+    Blanked,
+    Kept,
+}
+
+fn scrub(raw: &str, literals: &[Literal], clocks: Clocks) -> Result<String, String> {
     let mut scrubber = Scrubber {
         literals,
+        clocks,
         kept_uuids: BTreeSet::new(),
         placeholders: BTreeMap::new(),
         counts: BTreeMap::new(),
@@ -104,6 +164,7 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
 
 struct Scrubber<'a> {
     literals: &'a [Literal],
+    clocks: Clocks,
     kept_uuids: BTreeSet<String>,
     /// Placeholders already given out, by the identifier they replace.
     placeholders: BTreeMap<String, String>,
@@ -205,7 +266,7 @@ impl Scrubber<'_> {
                 let mut written = Vec::new();
                 for (key, value) in members {
                     let new_key = serde_json::to_string(&self.redacted(&key))?;
-                    let new_value = match blanked(&object, path, &key, value.get()) {
+                    let new_value = match blanked(&object, path, &key, value.get(), self.clocks) {
                         Some(blank) => blank,
                         None => {
                             path.push(key);
@@ -356,7 +417,13 @@ fn replace(text: &str, range: Range<usize>, redactions: &[(Range<usize>, String)
 
 /// The blank for a member that only describes the recording, if it is one. `object` holds the
 /// member, and `path` leads to the object.
-fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<String> {
+fn blanked(
+    object: &Value,
+    path: &[String],
+    key: &str,
+    value: &str,
+    clocks: Clocks,
+) -> Option<String> {
     let kind = object["type"].as_str().unwrap_or_default();
     let is_number = value.starts_with(|first: char| first.is_ascii_digit());
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -373,8 +440,11 @@ fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<St
         // The account's usage limits.
         "rate_limit_info" if kind == "rate_limit_event" => "{}",
         "signature" if kind == "thinking" || kind == "signature_delta" => "\"signature\"",
+        "thoughtSignature" if value.starts_with('"') => "\"signature\"",
         "data" if kind == "redacted_thinking" => "\"redacted\"",
-        "timestamp" | "written_at" if value.starts_with('"') => "\"1970-01-01T00:00:00.000Z\"",
+        "timestamp" | "written_at" if clocks == Clocks::Blanked && value.starts_with('"') => {
+            "\"1970-01-01T00:00:00.000Z\""
+        }
         _ if (key.ends_with("_ms") || key.ends_with("Ms")) && is_number => "0",
         _ => return None,
     };
@@ -708,7 +778,64 @@ mod tests {
         name.ends_with(".jsonl") && !name.ends_with(".events.jsonl")
     }
 
-    /// Every committed transcript went through the scrubber, so scrubbing it again changes
+    /// The files under `dir`, by their path relative to `base`.
+    fn files_under(dir: &Path, base: &Path) -> Vec<(String, String)> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(files_under(&path, base));
+            } else {
+                let relative = path.strip_prefix(base).unwrap().to_str().unwrap();
+                files.push((relative.to_owned(), std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn session_files_share_placeholders_and_keep_their_clocks() {
+        let parent = "e5d18f9b-c993-4e60-91b3-803f7b0531cd";
+        let child = "d66eb57c-fc2b-49cc-bff7-ec9406965fe1";
+        let files = [
+            (
+                "chats/session-1.jsonl".to_owned(),
+                format!(
+                    r#"{{"sessionId":"{parent}","agentId":"{child}","timestamp":"2026-12-22T06:05:21.486Z"}}"#
+                ) + "\n",
+            ),
+            (
+                format!("chats/{parent}/{child}.jsonl"),
+                format!(r#"{{"sessionId":"{child}","thoughtSignature":"EqMBCkYICxgC"}}"#) + "\n",
+            ),
+            (".project_root".to_owned(), "/tmp/rec-1/work".to_owned()),
+        ];
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let first = "00000000-0000-4000-8000-000000000001";
+        let second = "00000000-0000-4000-8000-000000000002";
+
+        let scrubbed = super::session_files(&files, &literals).unwrap();
+
+        assert_eq!(
+            scrubbed,
+            [
+                (".project_root".to_owned(), "/work".to_owned()),
+                (
+                    format!("chats/{first}/{second}.jsonl"),
+                    format!(r#"{{"sessionId":"{second}","thoughtSignature":"signature"}}"#) + "\n",
+                ),
+                (
+                    "chats/session-1.jsonl".to_owned(),
+                    format!(
+                        r#"{{"sessionId":"{first}","agentId":"{second}","timestamp":"2026-12-22T06:05:21.486Z"}}"#
+                    ) + "\n",
+                ),
+            ]
+        );
+    }
+
+    /// Every committed recording went through the scrubber, so scrubbing it again changes
     /// nothing. This catches a hand-edited or unscrubbed fixture.
     #[test]
     fn committed_fixtures_are_scrubbed() {
@@ -717,7 +844,26 @@ mod tests {
             .unwrap()
             .join("crates/stead-harness/fixtures");
         let mut checked = 0;
-        let mut dirs = vec![root];
+        // Gemini CLI fixtures are sets of session files, checked a set at a time.
+        for version in std::fs::read_dir(root.join("gemini")).unwrap() {
+            for scenario in std::fs::read_dir(version.unwrap().path()).unwrap() {
+                let scenario = scenario.unwrap().path();
+                if !scenario.is_dir() {
+                    continue;
+                }
+                let files = files_under(&scenario, &scenario);
+                assert_eq!(
+                    super::session_files(&files, &[]).unwrap(),
+                    files,
+                    "{}",
+                    scenario.display()
+                );
+                checked += files.len();
+            }
+        }
+        assert!(checked >= 3, "found only {checked} session files");
+        checked = 0;
+        let mut dirs = vec![root.join("claude")];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();

@@ -55,6 +55,8 @@ pub enum AnchorKind {
     AgyStepIndex,
     /// An ACP v2 message identifier.
     AcpMessageId,
+    /// A Gemini CLI chat file message identifier.
+    GeminiMessageId,
 }
 
 /// A Harness-native pointer to an item in a Harness session, serialized as `{kind, value}`.
@@ -93,6 +95,11 @@ impl Anchor {
     /// Creates a [`AnchorKind::AcpMessageId`] anchor.
     pub fn acp_message_id(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::AcpMessageId, value)
+    }
+
+    /// Creates a [`AnchorKind::GeminiMessageId`] anchor.
+    pub fn gemini_message_id(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::GeminiMessageId, value)
     }
 }
 
