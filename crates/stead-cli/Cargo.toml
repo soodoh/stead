@@ -26,6 +26,6 @@ stead-fake-harness = { path = "../stead-fake-harness" }
 # `test_increment` is the only request a server session hands over until a feature spec adds one.
 stead-protocol = { path = "../stead-protocol", features = ["test-support"] }
 insta = "1.49.0"
-libc = "0.2.191"
+libc = "0.2.192"
 # Reads the screen of a real `stead` in a pseudo-terminal.
 vt100 = "0.18.1"
