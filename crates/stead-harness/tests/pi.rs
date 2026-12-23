@@ -766,6 +766,18 @@ fn a_message_the_model_never_gets_has_a_turn_of_its_own() {
     };
     assert_eq!(events(&mut adapter), turn(finished(TurnOutcome::Completed)));
 
+    // A later pi may do something else with it, which has to show.
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("/hello"));
+    feed(&mut adapter, &[disposition("cmd-1", "pondered")]);
+    let unrecognized = event(EventKind::Unrecognized {
+        wire_type: Some("response/prompt".to_owned()),
+        raw: json!({"disposition": "pondered"}),
+    });
+    let events_after = events(&mut adapter);
+    assert_eq!(events_after[0], unrecognized);
+    assert_eq!(events_after[1..], turn(finished(TurnOutcome::Completed)));
+
     // pi refused it.
     let mut adapter = started();
     send(&mut adapter, "cmd-1", prompt("/hello"));
@@ -858,6 +870,90 @@ fn messages_sent_into_a_turn_are_echoed_when_pi_takes_them() {
         let named = entry("e", "user", timestamp);
         feed(&mut adapter, &[queues, user_end(text, timestamp), named]);
         assert_eq!(events(&mut adapter), [at("e", echo(command_id, text))]);
+    }
+}
+
+/// pi works on prompts that arrive together at once, so it queues them all before it answers the
+/// first. The texts it queues are the prompts' own, or expanded ones.
+#[test]
+fn messages_queued_together_keep_their_own_command_ids() {
+    // What each prompt says, and the text pi queues for it.
+    type Prompts = [(&'static str, &'static str); 2];
+    let cases: [(&[&str], Prompts); 4] = [
+        (&[], [("a", "a"), ("b", "b")]),
+        (
+            &[],
+            [("/skill:a", "expanded a"), ("/skill:b", "expanded b")],
+        ),
+        (&[], [("/skill:a", "expanded a"), ("b", "b")]),
+        (
+            &["from an extension"],
+            [("/skill:a", "expanded a"), ("/skill:b", "expanded b")],
+        ),
+    ];
+    for (before, [(sent_a, a), (sent_b, b)]) in cases {
+        for steers in [false, true] {
+            let update = |texts: &[&str]| {
+                if steers {
+                    queues(texts, &[])
+                } else {
+                    queues(&[], texts)
+                }
+            };
+            let body = if steers { steer } else { prompt };
+            let mut adapter = in_turn();
+            feed(&mut adapter, &[update(before)]);
+            send(&mut adapter, "cmd-a", body(sent_a));
+            send(&mut adapter, "cmd-b", body(sent_b));
+            let lines = [
+                update(&[before, &[a]].concat()),
+                update(&[before, &[a, b]].concat()),
+                disposition("cmd-a", "queued"),
+                disposition("cmd-b", "queued"),
+            ];
+            feed(&mut adapter, &lines);
+            assert!(events(&mut adapter).is_empty());
+
+            // Interrupted, they are sent again in the order they were in.
+            let mut interrupted = restart(&adapter);
+            send(&mut interrupted, "stop", CommandBody::Interrupt);
+            let mut given_back = json!({"steering": [], "followUp": []});
+            let queue = if steers { "steering" } else { "followUp" };
+            given_back[queue] = json!([before, &[a, b]].concat());
+            let lines = [settled(true), update(&[]), response("stead-2", given_back)];
+            feed(&mut interrupted, &lines);
+            let behavior = if steers { "steer" } else { "followUp" };
+            assert_eq!(
+                records(&mut interrupted)[1..],
+                [
+                    prompt_record("cmd-a", sent_a, behavior),
+                    prompt_record("cmd-b", sent_b, behavior),
+                ]
+            );
+
+            // Otherwise pi takes them one by one.
+            for (at, text) in before.iter().enumerate() {
+                let left = [&before[at + 1..], &[a, b]].concat();
+                feed(&mut adapter, &[update(&left), user_end(text, 10)]);
+            }
+            let lines = [
+                update(&[b]),
+                user_end(a, 11),
+                entry("entry-a", "user", 11),
+                update(&[]),
+                user_end(b, 12),
+                entry("entry-b", "user", 12),
+            ];
+            feed(&mut adapter, &lines);
+            let echoes = events(&mut adapter);
+            assert_eq!(
+                echoes[before.len()..],
+                [
+                    at("entry-a", echo(Some("cmd-a"), a)),
+                    at("entry-b", echo(Some("cmd-b"), b)),
+                ]
+            );
+        }
     }
 }
 

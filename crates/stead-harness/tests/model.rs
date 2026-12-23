@@ -728,6 +728,7 @@ fn session_mode_model_command_and_notice_events_roundtrip() {
         (SwitchCause::FreshSession, "fresh_session"),
         (SwitchCause::Takeover, "takeover"),
         (SwitchCause::Fork, "fork"),
+        (SwitchCause::Harness, "harness"),
     ] {
         assert_json_roundtrip(
             &Event::new(EventKind::SessionSwitched {

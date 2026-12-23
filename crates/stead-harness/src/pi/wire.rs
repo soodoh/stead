@@ -298,31 +298,41 @@ pub(super) fn wire_type(record: &Value) -> Option<String> {
 /// A prompt, which starts a Turn if none is running. If one is, `steer` decides whether the
 /// message goes into it before the next model response or once the agent is done.
 pub(super) fn prompt(id: &str, content: &[ContentBlock], steer: bool) -> Value {
-    let mut texts = Vec::new();
-    let mut images = Vec::new();
-    for block in content {
-        match block {
-            ContentBlock::Text { text } => texts.push(text.clone()),
-            // What pi's own editor puts in a prompt for a file. The agent reads it.
-            ContentBlock::Attachment {
-                attachment: Attachment::Path { path, .. },
-            } => texts.push(format!("@\"{}\"", path.display())),
+    let images: Vec<Value> = content
+        .iter()
+        .filter_map(|block| match block {
             ContentBlock::Attachment {
                 attachment: Attachment::Native { block, .. },
-            } if is_image(block) => images.push(block.clone()),
-            ContentBlock::Attachment { .. } => {}
-        }
-    }
+            } if is_image(block) => Some(block.clone()),
+            _ => None,
+        })
+        .collect();
     let mut prompt = json!({
         "id": id,
         "type": "prompt",
-        "message": texts.join("\n"),
+        "message": prompt_text(content),
         "streamingBehavior": if steer { "steer" } else { "followUp" },
     });
     if !images.is_empty() {
         prompt["images"] = Value::Array(images);
     }
     prompt
+}
+
+/// The text of a prompt.
+pub(super) fn prompt_text(content: &[ContentBlock]) -> String {
+    let texts: Vec<String> = content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.clone()),
+            // What pi's own editor puts in a prompt for a file. The agent reads it.
+            ContentBlock::Attachment {
+                attachment: Attachment::Path { path, .. },
+            } => Some(format!("@\"{}\"", path.display())),
+            ContentBlock::Attachment { .. } => None,
+        })
+        .collect();
+    texts.join("\n")
 }
 
 /// Whether a native attachment is an image, the only kind pi takes.

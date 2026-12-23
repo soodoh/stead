@@ -191,6 +191,34 @@ impl Queue {
         left
     }
 
+    /// Finds the message that a prompt with this text was queued as, among those no prompt has
+    /// claimed. pi answers prompts in the order it queued them, but it can queue several before it
+    /// answers the first, and an extension's messages are never answered.
+    ///
+    /// `later` are the texts of the prompts for this queue that were sent after it and have no
+    /// answer yet.
+    fn find(&mut self, text: &str, later: &[String]) -> Option<&mut QueuedMessage> {
+        let unclaimed = |message: &QueuedMessage| message.command_id.is_none();
+        let is_queued = |text: &str| {
+            let mut messages = self.0.iter();
+            messages.any(|message| unclaimed(message) && message.text == text)
+        };
+        if is_queued(text) {
+            let mut messages = self.0.iter_mut();
+            return messages.find(|message| unclaimed(message) && message.text == text);
+        }
+        // pi expanded a skill or template in it. So it did for each later one that isn't there
+        // under its own text, and those come after it.
+        let expanded_later = later.iter().filter(|text| !is_queued(text)).count();
+        let mut candidates: Vec<&mut QueuedMessage> = self
+            .0
+            .iter_mut()
+            .filter(|message| unclaimed(message) && !later.contains(&message.text))
+            .collect();
+        let at = candidates.len().saturating_sub(expanded_later + 1);
+        (at < candidates.len()).then(|| candidates.swap_remove(at))
+    }
+
     fn has_prompts(&self) -> bool {
         self.0.iter().any(|message| message.command_id.is_some())
     }
@@ -525,19 +553,29 @@ impl PiAdapter {
             }
             Some("queued") => {
                 let prompt = &self.prompts[at];
+                let later: Vec<String> = self.prompts[at + 1..]
+                    .iter()
+                    .filter(|later| later.steer == prompt.steer && !later.answered)
+                    .map(|later| wire::prompt_text(&later.content))
+                    .collect();
                 let queue = if prompt.steer {
                     &mut self.steering
                 } else {
                     &mut self.follow_up
                 };
-                // pi announces the queue's new message right before.
-                let unclaimed = queue.0.iter_mut().rev().find(|m| m.command_id.is_none());
-                if let Some(message) = unclaimed {
+                let text = wire::prompt_text(&prompt.content);
+                if let Some(message) = queue.find(&text, &later) {
                     message.command_id = Some(prompt.command_id.clone());
                     return;
                 }
             }
-            _ => {}
+            Some("handled") => {}
+            _ => {
+                if let Ok(data) = &result {
+                    let wire_type = Some("response/prompt".to_owned());
+                    self.emit_unrecognized(wire_type, data.clone());
+                }
+            }
         }
         // It never gets to the model, so it gets a Turn of its own.
         let prompt = self.prompts.remove(at);
