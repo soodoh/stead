@@ -298,7 +298,8 @@ fn a_streaming_turn_renders_every_kind_of_item() {
         append_output("t1", "error[E0425]: cannot find value `x`\n"),
         set_status("t1", "failed"),
         tool("t2", "Read crates/stead-cli/src/lib.rs", "completed"),
-        create("u1", json!({ "type": "plan", "steps": ["one", "two"] })),
+        create("p1", json!({ "type": "todo_list", "todos": [] })),
+        create("u1", json!({ "type": "recipe", "steps": ["one", "two"] })),
     ]);
     let mut driver = open(&steady);
     log.stream(

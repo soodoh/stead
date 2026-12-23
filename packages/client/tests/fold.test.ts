@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { CodecError, decodeFrame, encodeFrame } from "../src/codec.ts";
-import { decodeItem } from "../src/decode.ts";
+import { decodeEntry, decodeItem } from "../src/decode.ts";
 import { fold, foldEntries, itemsFromSnapshot } from "../src/fold.ts";
 import type {
 	Attachment,
@@ -11,10 +11,11 @@ import type {
 	InterruptReason,
 	Item,
 	ItemStatus,
-	JsonValue,
 	Origin,
 	Patch,
 	Resolution,
+	Todo,
+	TodoStatus,
 	ToolKind,
 	TurnOutcome,
 } from "../src/generated/protocol.ts";
@@ -26,37 +27,27 @@ const GOLDEN_DIR = resolve(
 
 const TIMESTAMP = "2026-12-18T09:30:00.000Z";
 
+type CommonKey =
+	| "id"
+	| "turn_id"
+	| "scope"
+	| "session_index"
+	| "anchor"
+	| "origin"
+	| "rewound_by"
+	| "resolution";
+
+/** The kind-specific fields of each kind of item. */
+type ItemKind = Item extends infer I
+	? I extends Item
+		? Omit<I, CommonKey>
+		: never
+	: never;
+
 function makeItem(
 	id: string,
-	kind:
-		| { type: "turn_started" }
-		| { type: "turn_finished"; outcome: TurnOutcome }
-		| { type: "user_message"; text: string; attachments: Attachment[] }
-		| { type: "assistant_message"; text: string }
-		| { type: "reasoning"; text: string }
-		| {
-				type: "tool_call";
-				call_id: string;
-				tool_name: string;
-				tool_kind: ToolKind;
-				input: JsonValue;
-				title: string;
-				output: string;
-				status: ItemStatus;
-		  }
-		| { type: "unknown"; name: string; raw: JsonValue },
-	common?: Partial<
-		Pick<
-			Item,
-			| "turn_id"
-			| "scope"
-			| "session_index"
-			| "anchor"
-			| "origin"
-			| "rewound_by"
-			| "resolution"
-		>
-	>,
+	kind: ItemKind,
+	common?: Partial<Pick<Item, Exclude<CommonKey, "id">>>,
 ): Item {
 	return {
 		id,
@@ -68,8 +59,74 @@ function makeItem(
 		...(common?.rewound_by != null ? { rewound_by: common.rewound_by } : {}),
 		...(common?.resolution != null ? { resolution: common.resolution } : {}),
 		...kind,
-	};
+	} as Item;
 }
+
+/** Every kind added in M2, once. */
+const M2_KINDS: readonly ItemKind[] = [
+	{
+		type: "fork_origin",
+		parent_thread_id: "parent",
+		parent_item_id: "there",
+	},
+	{
+		type: "approval_request",
+		request_id: "req-1",
+		call_id: "toolu_1",
+		tool_name: "Bash",
+		tool_kind: "command",
+		input: { command: "cargo publish" },
+		title: "cargo publish",
+		can_always_allow: false,
+	},
+	{
+		type: "question",
+		request_id: "req-2",
+		prompts: [
+			{
+				header: "Database",
+				text: "Which database?",
+				choices: [
+					{ label: "SQLite", description: "In memory" },
+					{ label: "Postgres" },
+				],
+				multi_select: true,
+			},
+			{ text: "Which name?", choices: [], multi_select: false },
+		],
+	},
+	{ type: "plan", text: "1. Fix it" },
+	{ type: "todo_list", todos: [{ text: "Fix it", status: "pending" }] },
+	{ type: "turn_diff", start_ref: "refs/start", end_ref: "refs/end" },
+	{ type: "context_usage", used_tokens: 10, window_tokens: 100 },
+	{
+		type: "subagent_started",
+		subagent_id: "reviewer",
+		description: "Review the diff",
+		harness_ids: ["toolu_2", "task-1"],
+		status: "in_progress",
+	},
+	{
+		type: "handoff",
+		from_session_index: 0,
+		to_session_index: 1,
+		reason: "recovery",
+		digest_tokens: 900,
+	},
+	{ type: "rewind", rewind_id: "rewind-1", target_item_id: "say" },
+	{ type: "fresh_session" },
+	{
+		type: "profile_changed",
+		from_profile: "claude",
+		to_profile: "pi",
+		switch: "handoff",
+	},
+	{ type: "takeover_started" },
+	{ type: "takeover_ended" },
+	{ type: "external_catch_up" },
+	{ type: "thread_link", thread_id: "child", relation: "delegated" },
+	{ type: "notice", level: "info", text: "Harness 2.0 is untested" },
+];
 
 function assistant(text: string) {
 	return { type: "assistant_message" as const, text };
@@ -145,6 +202,69 @@ describe("fold (worked examples)", () => {
 		]);
 	});
 
+	test("every M2 kind folds into an item", () => {
+		const items = M2_KINDS.map((kind, at) => makeItem(`item-${at}`, kind));
+		expect(foldBodies(items.map(createBody))).toEqual(items);
+	});
+
+	test("a plan, a todo list, and context usage are rewritten in place", () => {
+		const items = foldBodies([
+			createBody(makeItem("plan", { type: "plan", text: "1. Guess" })),
+			createBody(makeItem("todo", { type: "todo_list", todos: [] })),
+			createBody(
+				makeItem("usage", {
+					type: "context_usage",
+					used_tokens: 10,
+					window_tokens: 200,
+				}),
+			),
+			patchBody("plan", { type: "set_plan", text: "1. Read the error" }),
+			patchBody("todo", {
+				type: "set_todos",
+				todos: [{ text: "Fix it", status: "in_progress" }],
+			}),
+			patchBody("usage", {
+				type: "set_context_usage",
+				used_tokens: 150,
+				window_tokens: 1000,
+			}),
+		]);
+
+		expect(items).toEqual([
+			makeItem("plan", { type: "plan", text: "1. Read the error" }),
+			makeItem("todo", {
+				type: "todo_list",
+				todos: [{ text: "Fix it", status: "in_progress" }],
+			}),
+			makeItem("usage", {
+				type: "context_usage",
+				used_tokens: 150,
+				window_tokens: 1000,
+			}),
+		]);
+	});
+
+	test("a Subagent's status changes on the item that started it", () => {
+		const started = (status: ItemStatus) =>
+			makeItem(
+				"start",
+				{
+					type: "subagent_started",
+					subagent_id: "reviewer",
+					description: "Review the diff",
+					harness_ids: ["toolu_1"],
+					status,
+				},
+				{ scope: "lead" },
+			);
+		const items = foldBodies([
+			createBody(started("in_progress")),
+			patchBody("start", { type: "set_status", status: "completed" }),
+		]);
+
+		expect(items).toEqual([started("completed")]);
+	});
+
 	test("anchor, turn, resolution, and rewind patch any item", () => {
 		const resolution: Resolution = {
 			answer: { decision: "allow_once" },
@@ -193,6 +313,13 @@ describe("fold (worked examples)", () => {
 			patchBody("call", { type: "append_text", text: "text" }),
 			patchBody("say", { type: "append_output", output: "output" }),
 			patchBody("say", { type: "set_status", status: "failed" }),
+			patchBody("say", { type: "set_plan", text: "plan" }),
+			patchBody("say", { type: "set_todos", todos: [] }),
+			patchBody("say", {
+				type: "set_context_usage",
+				used_tokens: 1,
+				window_tokens: 2,
+			}),
 		]);
 
 		expect(items).toEqual([
@@ -215,12 +342,12 @@ describe("fold (worked examples)", () => {
 	});
 
 	test("an unknown patch becomes an unknown item after the others", () => {
-		const planned = makeItem(
-			"plan",
+		const recipe = makeItem(
+			"recipe",
 			{
 				type: "unknown",
-				name: "plan",
-				raw: { type: "plan" },
+				name: "recipe",
+				raw: { type: "recipe" },
 			},
 			{
 				scope: "helper",
@@ -231,9 +358,9 @@ describe("fold (worked examples)", () => {
 		);
 
 		const items = foldBodies([
-			createBody(planned),
+			createBody(recipe),
 			createBody(makeItem("say", assistant("Hi"))),
-			patchBody("plan", {
+			patchBody("recipe", {
 				type: "unknown",
 				name: "check_step",
 				raw: { type: "check_step", step: 0 },
@@ -241,7 +368,7 @@ describe("fold (worked examples)", () => {
 		]);
 
 		const placeholder = makeItem(
-			"plan#3",
+			"recipe#3",
 			{
 				type: "unknown",
 				name: "check_step",
@@ -255,7 +382,7 @@ describe("fold (worked examples)", () => {
 		);
 
 		expect(items).toEqual([
-			planned,
+			recipe,
 			makeItem("say", assistant("Hi")),
 			placeholder,
 		]);
@@ -272,7 +399,7 @@ describe("fold (worked examples)", () => {
 					id: "future-item",
 					session_index: 1,
 					origin: "live",
-					type: "plan",
+					type: "recipe",
 					steps: ["Read", "Fix"],
 				},
 			},
@@ -300,8 +427,8 @@ describe("fold (worked examples)", () => {
 				session_index: 1,
 				origin: "live",
 				type: "unknown",
-				name: "plan",
-				raw: { type: "plan", steps: ["Read", "Fix"] },
+				name: "recipe",
+				raw: { type: "recipe", steps: ["Read", "Fix"] },
 			},
 			{
 				id: "future-item#2",
@@ -386,6 +513,76 @@ describe("fold (worked examples)", () => {
 });
 
 describe("Thread log wire decoding (golden compatibility)", () => {
+	test("decodes every golden entry of a known kind or patch to itself", () => {
+		const names = readdirSync(GOLDEN_DIR).filter((name) =>
+			/^(create|patch)_.*\.json$/.test(name),
+		);
+		const kinds = new Set<string>();
+		for (const name of names) {
+			const entry = JSON.parse(readFileSync(resolve(GOLDEN_DIR, name), "utf8"));
+			expect(decodeEntry(entry), name).toEqual(entry);
+			kinds.add(entry.body.item?.type ?? entry.body.patch.type);
+		}
+		for (const kind of M2_KINDS) {
+			expect(kinds).toContain(kind.type);
+		}
+	});
+
+	test("rejects an M2 kind when any of its fields is missing or malformed", () => {
+		const common = { id: "a", session_index: 0, origin: "live" };
+		// The fields a Harness may leave out, which `null` leaves out too.
+		const optional = new Set(["call_id", "from_session_index"]);
+		for (const kind of M2_KINDS) {
+			expect(decodeItem({ ...common, ...kind })).toBeDefined();
+			for (const field of Object.keys(kind)) {
+				if (field === "type" || optional.has(field)) {
+					continue;
+				}
+				const { [field]: _, ...rest } = kind as Record<string, unknown>;
+				const label = `${kind.type}.${field}`;
+				expect(decodeItem({ ...common, ...rest }), label).toBeUndefined();
+				// Any JSON at all is an input.
+				if (field !== "input") {
+					const malformed = { ...common, ...rest, [field]: { not: "it" } };
+					expect(decodeItem(malformed), label).toBeUndefined();
+				}
+			}
+		}
+	});
+
+	test("rejects malformed values nested in questions, todos, and M2 patches", () => {
+		const common = { id: "a", session_index: 0, origin: "live" };
+		const prompt = { text: "?", choices: [], multi_select: false };
+		const question = (value: unknown) =>
+			decodeItem({
+				...common,
+				type: "question",
+				request_id: "r",
+				prompts: [value],
+			});
+		expect(question(prompt)).toBeDefined();
+		expect(question({ ...prompt, header: 1 })).toBeUndefined();
+		expect(question({ ...prompt, choices: [{}] })).toBeUndefined();
+		expect(
+			question({ ...prompt, choices: [{ label: "a", description: 1 }] }),
+		).toBeUndefined();
+
+		const entry = (patch: unknown) =>
+			decodeEntry({
+				seq: 1,
+				timestamp: TIMESTAMP,
+				body: { type: "patch", item_id: "a", patch },
+			});
+		for (const patch of [
+			{ type: "set_plan" },
+			{ type: "set_todos", todos: [{ text: "a", status: "failed" }] },
+			{ type: "set_context_usage", used_tokens: -1, window_tokens: 1 },
+			{ type: "set_context_usage", used_tokens: 1 },
+		]) {
+			expect(entry(patch), JSON.stringify(patch)).toBeUndefined();
+		}
+	});
+
 	test("decodes unknown_item_kind golden entry into an unknown Item placeholder", () => {
 		const rawEntry = JSON.parse(
 			readFileSync(resolve(GOLDEN_DIR, "unknown_item_kind.json"), "utf8"),
@@ -590,6 +787,11 @@ const STATUSES: readonly ItemStatus[] = [
 	"completed",
 	"failed",
 ];
+const TODO_STATUSES: readonly TodoStatus[] = [
+	"pending",
+	"in_progress",
+	"completed",
+];
 const INTERRUPT_REASONS: readonly InterruptReason[] = [
 	"user",
 	"steady_restart",
@@ -604,6 +806,13 @@ function genResolution(rng: Rng): Resolution {
 	};
 }
 
+function genTodos(rng: Rng): Todo[] {
+	return Array.from({ length: rng.int(0, 3) }, () => ({
+		text: rng.text(),
+		status: rng.pick(TODO_STATUSES),
+	}));
+}
+
 function genItem(rng: Rng): Item {
 	const common = {
 		turn_id: rng.optional(() => rng.text()),
@@ -615,7 +824,7 @@ function genItem(rng: Rng): Item {
 		resolution: rng.optional(() => genResolution(rng)),
 	};
 	const id = rng.pick(POOL_IDS);
-	const kindChoice = rng.int(0, 7);
+	const kindChoice = rng.int(0, 12);
 	switch (kindChoice) {
 		case 0:
 			return makeItem(id, { type: "turn_started" }, common);
@@ -670,8 +879,25 @@ function genItem(rng: Rng): Item {
 				common,
 			);
 		}
+		case 6:
+		case 7:
+			return makeItem(id, rng.pick(M2_KINDS), common);
+		case 8:
+			return makeItem(id, { type: "plan", text: rng.text() }, common);
+		case 9:
+			return makeItem(id, { type: "todo_list", todos: genTodos(rng) }, common);
+		case 10:
+			return makeItem(
+				id,
+				{
+					type: "context_usage",
+					used_tokens: rng.nextU32(),
+					window_tokens: rng.nextU32(),
+				},
+				common,
+			);
 		default: {
-			const name = rng.pick(["plan", "notice"] as const);
+			const name = rng.pick(["recipe", "riddle"] as const);
 			const n = rng.int(-1000, 1000);
 			return makeItem(
 				id,
@@ -683,7 +909,7 @@ function genItem(rng: Rng): Item {
 }
 
 function genPatch(rng: Rng): Patch {
-	switch (rng.int(0, 8)) {
+	switch (rng.int(0, 11)) {
 		case 0:
 			return { type: "append_text", text: rng.text() };
 		case 1:
@@ -698,6 +924,16 @@ function genPatch(rng: Rng): Patch {
 			return { type: "mark_rewound", rewind_id: rng.text() };
 		case 6:
 			return { type: "set_turn", turn_id: rng.text() };
+		case 7:
+			return { type: "set_plan", text: rng.text() };
+		case 8:
+			return { type: "set_todos", todos: genTodos(rng) };
+		case 9:
+			return {
+				type: "set_context_usage",
+				used_tokens: rng.nextU32(),
+				window_tokens: rng.nextU32(),
+			};
 		default: {
 			const n = rng.int(-1000, 1000);
 			return {
@@ -822,7 +1058,7 @@ describe("__proto__ keys in JSON values", () => {
 
 		const unknown = decodeItem(
 			JSON.parse(
-				'{"id":"i1","session_index":0,"origin":"live","type":"plan","__proto__":{"a":1}}',
+				'{"id":"i1","session_index":0,"origin":"live","type":"recipe","__proto__":{"a":1}}',
 			),
 		);
 		expect(JSON.stringify(unknown)).toContain('"__proto__":{"a":1}');
@@ -830,7 +1066,7 @@ describe("__proto__ keys in JSON values", () => {
 
 	test("survive folding an item built directly with an unrecognized shape", () => {
 		const item = JSON.parse(
-			'{"id":"i1","session_index":0,"origin":"live","type":"plan","__proto__":{"a":1}}',
+			'{"id":"i1","session_index":0,"origin":"live","type":"recipe","__proto__":{"a":1}}',
 		) as Item;
 		expect(JSON.stringify(itemsFromSnapshot([item]))).toContain(
 			'"__proto__":{"a":1}',
