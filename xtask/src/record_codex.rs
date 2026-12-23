@@ -13,11 +13,12 @@
 //! `session_index.jsonl` and the rollouts under `sessions/YYYY/MM/DD/`.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command as Process, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 
 use serde_json::{Value, json};
+use stead_harness::codex::CodexReader;
 use uuid::Uuid;
 
 use crate::record::{SILENCE_LIMIT, environment, literals, pin_events};
@@ -176,7 +177,8 @@ fn record(
         std::fs::write(work.join(name), contents).map_err(io)?;
     }
     std::fs::write(home.join("config.toml"), config).map_err(io)?;
-    if let Some(auth) = users_auth().filter(|auth| auth.exists()) {
+    let users_auth = CodexReader::default_home().map(|home| home.join("auth.json"));
+    if let Some(auth) = users_auth.filter(|auth| auth.exists()) {
         // A link, so that a login Codex refreshes is not lost with the scratch directory.
         std::os::unix::fs::symlink(auth, home.join("auth.json")).map_err(io)?;
     }
@@ -195,24 +197,14 @@ fn record(
     scrub::codex_files(&files, &recording_literals(&work, &home, &user)?)
 }
 
-fn users_auth() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
-        .map(|home| home.join("auth.json"))
-}
-
 fn recording_literals(work: &Path, home: &Path, user: &Path) -> Result<Vec<Literal>, String> {
     let mut found = literals(work, Some(user), None, environment());
-    // The Codex home stands where Claude's configuration directory would.
-    for literal in literals(work, None, Some(home), []) {
-        if literal.placeholder.ends_with(".claude") || literal.placeholder.ends_with("-claude") {
-            let placeholder = literal.placeholder.replace("claude", "codex");
-            found.push(Literal {
-                placeholder,
-                ..literal
-            });
-        }
+    if let Some(home) = home.to_str() {
+        found.push(Literal {
+            private: home.to_owned(),
+            placeholder: "/home/user/.codex".to_owned(),
+            is_path: true,
+        });
     }
     for (name, value) in environment() {
         if name.ends_with("_BASE_URL") && !value.is_empty() {

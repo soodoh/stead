@@ -691,6 +691,152 @@ fn a_session_that_a_writer_has_locked_is_being_written() {
     assert_eq!(being_written(), !cfg!(target_os = "linux"));
 }
 
+/// The session `TWO` as a Subagent that `ONE` started.
+fn subagent_meta() -> (&'static str, Value) {
+    let (kind, mut meta) = meta(TWO);
+    meta["parent_thread_id"] = json!(ONE);
+    (kind, meta)
+}
+
+fn turn(id: &str) -> (&'static str, Value) {
+    event(json!({"type": "task_started", "turn_id": id}))
+}
+
+fn spawned(call_id: &str) -> [(&'static str, Value); 2] {
+    let output = json!({"agent_id": TWO}).to_string();
+    [
+        response(json!({
+            "type": "function_call", "call_id": call_id, "name": "spawn_agent",
+            "arguments": "{}",
+        })),
+        response(json!({"type": "function_call_output", "call_id": call_id, "output": output})),
+    ]
+}
+
+#[test]
+fn an_older_subagent_leaves_out_the_history_copied_from_its_parent() {
+    let home = tempfile::tempdir().unwrap();
+    let [call, output] = spawned("c1");
+    write_legacy(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        &[meta(ONE), turn("p1"), said("Ask a helper"), call, output],
+    );
+    write_legacy(
+        &rollout_path(home.path(), "10-00-04", TWO),
+        &[
+            subagent_meta(),
+            // What Codex copies of the parent, as context for the model.
+            meta(ONE),
+            turn("p1"),
+            said("Ask a helper"),
+            turn("s1"),
+            said("Help"),
+            replied("Helped"),
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(
+        outline(&read(&reader, TWO)),
+        ["turn", "user Help", "assistant Helped"]
+    );
+    let parent = read(&reader, ONE);
+    let started = parent.iter().find_map(|event| match &event.event.kind {
+        EventKind::SubagentStarted {
+            call_id, prompt, ..
+        } => Some((call_id.clone(), prompt.clone())),
+        _ => None,
+    });
+    let (call_id, prompt) = started.unwrap();
+    assert_eq!(call_id.unwrap().as_str(), "c1");
+    assert_eq!(prompt.as_deref(), Some("Help"));
+    let asked = outline(&parent)
+        .iter()
+        .filter(|line| line.ends_with("user Ask a helper"))
+        .count();
+    assert_eq!(asked, 1);
+}
+
+#[test]
+fn a_rolled_back_turn_takes_the_subagent_it_started_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    let [call, output] = spawned("c1");
+    write_legacy(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        &[
+            meta(ONE),
+            turn("p1"),
+            said("Ask a helper"),
+            call,
+            output,
+            event(json!({"type": "thread_rolled_back", "num_turns": 1})),
+        ],
+    );
+    write_legacy(
+        &rollout_path(home.path(), "10-00-04", TWO),
+        &[subagent_meta(), turn("s1"), said("Help")],
+    );
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(read(&reader, ONE), []);
+    // Its own session is still there, and still says who started it.
+    assert_eq!(outline(&read(&reader, TWO)), ["turn", "user Help"]);
+    assert!(reader.discover().unwrap()[1].parent.is_some());
+}
+
+#[test]
+fn a_revert_takes_the_subagent_of_a_discarded_turn_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    write_legacy(&rollout_path(home.path(), "10-00-00", ONE), &[meta(ONE)]);
+    write_legacy(
+        &rollout_path(home.path(), "11-00-00", &format!("{ONE}_{TWO}")),
+        &[meta(ONE)],
+    );
+    let helper = "01a00000-0000-7000-8000-000000000003";
+    let (kind, mut payload) = subagent_meta();
+    payload["id"] = json!(helper);
+    write_legacy(
+        &rollout_path(home.path(), "10-00-04", helper),
+        &[(kind, payload), turn("s1"), said("Help")],
+    );
+
+    assert_eq!(read(&CodexReader::new(home.path()), ONE), []);
+}
+
+#[test]
+fn a_failed_script_and_the_users_own_command_are_tool_calls() {
+    let home = tempfile::tempdir().unwrap();
+    let command = json!({
+        "type": "CommandExecution", "id": "u1", "source": "user_shell",
+        "command": ["/bin/bash", "-lc", "git status"], "status": "failed",
+        "aggregated_output": "not a git repository\n",
+    });
+    write_legacy(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        &[
+            meta(ONE),
+            response(json!({
+                "type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "throw 1",
+            })),
+            response(json!({
+                "type": "custom_tool_call_output", "call_id": "c1",
+                "output": [{"type": "input_text", "text": "Script failed\nOutput:\n"}],
+            })),
+            event(json!({"type": "item_completed", "item": command})),
+        ],
+    );
+
+    assert_eq!(
+        outline(&read(&CodexReader::new(home.path()), ONE)),
+        [
+            "call exec: exec",
+            "result Failed",
+            "call user_shell: /bin/bash -lc git status",
+            "result Failed",
+        ]
+    );
+}
+
 #[test]
 fn recorded_events_match() {
     let update = std::env::var("UPDATE_HARNESS_EVENTS").ok();

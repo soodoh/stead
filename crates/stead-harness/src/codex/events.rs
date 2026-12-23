@@ -6,39 +6,51 @@
 //! records, which every Codex writes. The other records feed the model or Codex itself.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use serde_json::{Value, json};
 
 use super::rollout::{Record, Rollout};
 use super::tools;
-use crate::claude::tools::output_text;
 use crate::command::{Attachment, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, MessageId, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
     ToolCallId, ToolCallStatus, TurnOutcome,
 };
 use crate::reader::SessionEvent;
+use crate::tool_output::output_text;
 
-/// The events of one session's records, without its Subagents.
-pub(super) fn map(records: &[Record]) -> Vec<SessionEvent> {
+/// One session's records as events, without its Subagents.
+pub(super) struct Mapped {
+    pub(super) events: Vec<SessionEvent>,
+    /// The ordinals of the records that a rollback dropped.
+    pub(super) rolled_back: Vec<Range<u64>>,
+}
+
+pub(super) fn map(records: &[Record]) -> Mapped {
     let mut mapper = Mapper {
         failed: records.iter().filter_map(failed_call).collect(),
         events: Vec::new(),
         turns: Vec::new(),
+        rolled_back: Vec::new(),
         in_turn: false,
     };
     for record in records {
         mapper.record(record);
     }
-    mapper.events
+    Mapped {
+        events: mapper.events,
+        rolled_back: mapper.rolled_back,
+    }
 }
 
 struct Mapper {
     /// The calls that a record says failed.
     failed: BTreeSet<String>,
     events: Vec<SessionEvent>,
-    /// Where in `events` each Turn starts, for a rollback.
-    turns: Vec<usize>,
+    /// Where in `events` each Turn starts, and the ordinal of the record that starts it.
+    turns: Vec<(usize, u64)>,
+    rolled_back: Vec<Range<u64>>,
     in_turn: bool,
 }
 
@@ -61,28 +73,26 @@ impl Mapper {
     }
 
     fn event(&mut self, record: &Record, event: &Value) {
+        match turn_boundary(event) {
+            Some(TurnBoundary::Start) => {
+                self.turns.push((self.events.len(), record.ordinal));
+                self.in_turn = true;
+                return self.emit(record, EventKind::TurnStarted);
+            }
+            Some(TurnBoundary::End(outcome)) => {
+                self.in_turn = false;
+                return self.emit(record, EventKind::TurnFinished { outcome });
+            }
+            None => {}
+        }
         let text = |key: &str| event[key].as_str().unwrap_or_default().to_owned();
         match event["type"].as_str().unwrap_or_default() {
-            "task_started" | "turn_started" => {
-                self.turns.push(self.events.len());
-                self.in_turn = true;
-                self.emit(record, EventKind::TurnStarted);
-            }
-            "task_complete" | "turn_complete" => {
-                let outcome = match event["error"]["message"].as_str() {
-                    Some(error) => TurnOutcome::Failed {
-                        error: error.to_owned(),
-                    },
-                    None => TurnOutcome::Completed,
-                };
-                self.finish_turn(record, outcome);
-            }
-            "turn_aborted" => self.finish_turn(record, TurnOutcome::Interrupted),
             "thread_rolled_back" => {
                 let dropped = event["num_turns"].as_u64().unwrap_or_default();
                 let dropped = usize::try_from(dropped).unwrap_or(usize::MAX);
                 let kept = self.turns.len().saturating_sub(dropped);
-                if let Some(&start) = self.turns.get(kept) {
+                if let Some(&(start, ordinal)) = self.turns.get(kept) {
+                    self.rolled_back.push(ordinal..record.ordinal);
                     self.events.truncate(start);
                     self.turns.truncate(kept);
                     self.in_turn = false;
@@ -112,11 +122,6 @@ impl Mapper {
         }
     }
 
-    fn finish_turn(&mut self, record: &Record, outcome: TurnOutcome) {
-        self.in_turn = false;
-        self.emit(record, EventKind::TurnFinished { outcome });
-    }
-
     fn item(&mut self, record: &Record, item: &Value) {
         let id = item["id"].as_str().unwrap_or_default();
         let joined = |key: &str| {
@@ -142,6 +147,14 @@ impl Mapper {
                 }
                 self.reasoning(record, id, &text);
             }
+            // The model's own commands are its tool calls. One the user ran with `!` is only
+            // here.
+            "CommandExecution" if item["source"] == "user_shell" => {
+                let input = json!({"command": item["command"]});
+                self.call(record, Some(id), "user_shell".to_owned(), input);
+                let output = item["aggregated_output"].as_str().unwrap_or_default();
+                self.result(record, id, Some(Value::String(output.to_owned())));
+            }
             "Plan" => {
                 if let Some(text) = item["text"].as_str() {
                     let plan = PlanContent::Markdown {
@@ -157,7 +170,7 @@ impl Mapper {
     fn user_message(&mut self, record: &Record, content: Vec<ContentBlock>) {
         // A rollout without Turn records still rolls back by the user's messages.
         if !self.in_turn {
-            self.turns.push(self.events.len());
+            self.turns.push((self.events.len(), record.ordinal));
         }
         let command_id = None;
         self.emit(
@@ -287,8 +300,7 @@ impl Mapper {
 
     fn result(&mut self, record: &Record, call_id: &str, result: Option<Value>) {
         let output = result.as_ref().and_then(Value::as_str);
-        let failed =
-            self.failed.contains(call_id) || output.is_some_and(tools::exited_with_an_error);
+        let failed = self.failed.contains(call_id) || output.is_some_and(tools::says_it_failed);
         let status = if failed {
             ToolCallStatus::Failed
         } else {
@@ -354,14 +366,14 @@ fn failed_call(record: &Record) -> Option<String> {
 /// A Subagent as its parent's events show it: that it started, its conversation in its scope
 /// and, once its last Turn is over, how it ended.
 pub(super) fn subagent(
-    parent: &[Record],
+    spawn: Option<Spawn>,
     child: &Rollout,
     conversation: Vec<SessionEvent>,
 ) -> Vec<SessionEvent> {
     let id = &child.meta.id;
     let scope = SubagentScope::new(id);
     let anchor = |ordinal: u64| Anchor::codex_ordinal(format!("{id}/{ordinal}"));
-    let (call_id, prompt) = spawn(parent, id);
+    let (call_id, prompt) = spawn.map_or((None, None), |spawn| (spawn.call_id, spawn.prompt));
     let first_message = || {
         conversation
             .iter()
@@ -424,13 +436,21 @@ pub(super) fn subagent(
     events
 }
 
-/// The call that started the Subagent `child`, and what it asked, where the parent says.
-fn spawn(parent: &[Record], child: &str) -> (Option<ToolCallId>, Option<String>) {
-    let mut call_id = None;
-    let mut prompt = None;
+/// The call that started a Subagent, as its parent's records tell it.
+pub(super) struct Spawn {
+    /// The ordinal of the first record that names the Subagent.
+    pub(super) ordinal: u64,
+    call_id: Option<ToolCallId>,
+    prompt: Option<String>,
+}
+
+/// Finds the call that started the Subagent `child`, where the parent says.
+pub(super) fn spawn(parent: &[Record], child: &str) -> Option<Spawn> {
+    let mut spawn: Option<Spawn> = None;
     for record in parent {
         let payload = &record.payload;
         let item = &payload["item"];
+        let mut prompt = None;
         let id = match payload["type"].as_str().unwrap_or_default() {
             "item_completed" if item["tool"] == "spawn_agent" => {
                 let receivers = item["receiver_thread_ids"].as_array();
@@ -452,11 +472,27 @@ fn spawn(parent: &[Record], child: &str) -> (Option<ToolCallId>, Option<String>)
             {
                 &payload["event_id"]
             }
+            // Older rollouts only name the Subagent in what `spawn_agent` returns.
+            "function_call_output" if spawned_agent(&payload["output"]) == Some(child.into()) => {
+                &payload["call_id"]
+            }
             _ => continue,
         };
-        call_id = id.as_str().map(ToolCallId::new);
+        let found = spawn.get_or_insert(Spawn {
+            ordinal: record.ordinal,
+            call_id: None,
+            prompt: None,
+        });
+        found.call_id = id.as_str().map(ToolCallId::new).or(found.call_id.take());
+        found.prompt = prompt.or(found.prompt.take());
     }
-    (call_id, prompt)
+    spawn
+}
+
+/// The id of the agent that a `spawn_agent` output says it started.
+fn spawned_agent(output: &Value) -> Option<String> {
+    let output: Value = serde_json::from_str(output.as_str()?).ok()?;
+    output["agent_id"].as_str().map(str::to_owned)
 }
 
 /// How a Subagent's last Turn ended and what it reported, or `None` while one is open.
@@ -464,23 +500,43 @@ fn ending(records: &[Record]) -> Option<(&Record, SubagentOutcome, Option<String
     let mut ending = None;
     for record in records.iter().filter(|record| record.kind == "event_msg") {
         let event = &record.payload;
-        let result = event["last_agent_message"].as_str().map(str::to_owned);
-        ending = match event["type"].as_str().unwrap_or_default() {
-            "task_started" | "turn_started" => None,
-            "task_complete" | "turn_complete" => {
-                let outcome = match event["error"]["message"].as_str() {
-                    Some(error) => SubagentOutcome::Failed {
-                        error: error.to_owned(),
-                    },
-                    None => SubagentOutcome::Completed,
+        ending = match turn_boundary(event) {
+            Some(TurnBoundary::Start) => None,
+            Some(TurnBoundary::End(outcome)) => {
+                let outcome = match outcome {
+                    TurnOutcome::Completed => SubagentOutcome::Completed,
+                    TurnOutcome::Failed { error } => SubagentOutcome::Failed { error },
+                    TurnOutcome::Interrupted => SubagentOutcome::Stopped,
                 };
+                let result = event["last_agent_message"].as_str().map(str::to_owned);
                 Some((record, outcome, result))
             }
-            "turn_aborted" => Some((record, SubagentOutcome::Stopped, None)),
-            _ => continue,
+            None => continue,
         };
     }
     ending
+}
+
+/// Where a Turn starts or ends.
+enum TurnBoundary {
+    Start,
+    End(TurnOutcome),
+}
+
+fn turn_boundary(event: &Value) -> Option<TurnBoundary> {
+    Some(match event["type"].as_str()? {
+        "task_started" | "turn_started" => TurnBoundary::Start,
+        "task_complete" | "turn_complete" => {
+            TurnBoundary::End(match event["error"]["message"].as_str() {
+                Some(error) => TurnOutcome::Failed {
+                    error: error.to_owned(),
+                },
+                None => TurnOutcome::Completed,
+            })
+        }
+        "turn_aborted" => TurnBoundary::End(TurnOutcome::Interrupted),
+        _ => return None,
+    })
 }
 
 /// Puts a Subagent's events among its parent's by their times. Each keeps its own order.

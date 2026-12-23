@@ -37,11 +37,11 @@ pub struct CodexReader {
     home: PathBuf,
     /// The parent each rollout names, so that a read doesn't open every file again to find
     /// its Subagents. An entry holds while the file's size and time do.
-    parents: Mutex<HashMap<PathBuf, Parent>>,
+    parents: Mutex<HashMap<PathBuf, CachedParent>>,
 }
 
 #[derive(Debug, Clone)]
-struct Parent {
+struct CachedParent {
     len: u64,
     modified: Option<SystemTime>,
     parent: Option<String>,
@@ -84,7 +84,7 @@ impl CodexReader {
                 _ => {
                     // A file that can't be read is nobody's Subagent; discovery flags it.
                     let parent = rollout::meta(&file.path).ok().and_then(|meta| meta.parent);
-                    let known = Parent {
+                    let known = CachedParent {
                         len,
                         modified,
                         parent: parent.clone(),
@@ -115,10 +115,24 @@ impl CodexReader {
         session: &Rollout,
         visited: &mut BTreeSet<String>,
     ) -> Vec<SessionEvent> {
-        let mut events = events::map(&session.records);
+        let mapped = events::map(&session.records);
+        let mut events = mapped.events;
         for child in children.get(&session.meta.id).into_iter().flatten() {
             // Guards against files that name each other as parents.
             if !visited.insert(child.clone()) {
+                continue;
+            }
+            // A Subagent goes with the Turn that started it. A revert leaves no record of
+            // that Turn, so a reverted session shows only the Subagents its records name.
+            let spawn = events::spawn(&session.records, child);
+            let discarded = match &spawn {
+                Some(spawn) => mapped
+                    .rolled_back
+                    .iter()
+                    .any(|turns| turns.contains(&spawn.ordinal)),
+                None => session.reverted,
+            };
+            if discarded {
                 continue;
             }
             // A Subagent that can't be read doesn't hide its parent; discovery flags it.
@@ -126,7 +140,7 @@ impl CodexReader {
                 continue;
             };
             let conversation = self.tree(index, children, &subagent, visited);
-            let stream = events::subagent(&session.records, &subagent, conversation);
+            let stream = events::subagent(spawn, &subagent, conversation);
             events = events::merge(events, stream);
         }
         events
@@ -182,6 +196,7 @@ fn fork_point(index: &Index, meta: &Meta, from: &str) -> Option<Anchor> {
     let last = match parent {
         // The last record that shows as an item.
         Some(Ok(parent)) => events::map(&parent.records)
+            .events
             .into_iter()
             .filter_map(|event| event.event.anchor)
             .rfind(|anchor| before(&anchor.value)),

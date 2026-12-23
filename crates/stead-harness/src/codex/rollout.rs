@@ -32,6 +32,8 @@ pub(super) struct Meta {
     pub(super) id: String,
     /// The first record's ordinal.
     pub(super) ordinal: u64,
+    /// Whether Codex numbers the records.
+    numbered: bool,
     pub(super) cwd: Option<PathBuf>,
     pub(super) created_at: Option<Timestamp>,
     /// The session that started this one as a Subagent.
@@ -53,6 +55,8 @@ pub(super) struct Meta {
 pub(super) struct Rollout {
     pub(super) meta: Meta,
     pub(super) records: Vec<Record>,
+    /// Whether the session was reverted, which dropped Turns from it.
+    pub(super) reverted: bool,
 }
 
 /// Reads what the first record of the rollout at `path` says.
@@ -63,7 +67,7 @@ pub(super) fn meta(path: &Path) -> Result<Meta, ReaderError> {
         .read_until(b'\n', &mut line)
         .map_err(|err| read_error(path, err))?;
     record(&line, 0)
-        .and_then(|first| describe(&first))
+        .and_then(|(first, numbered)| describe(&first, numbered))
         .ok_or_else(no_metadata)
 }
 
@@ -77,6 +81,9 @@ impl Index {
     /// Reads a rollout, preceded by as much of the rollouts it continues as it continues.
     pub(super) fn load(&self, file: &RolloutFile) -> Result<Rollout, ReaderError> {
         let (meta, mut records) = read_file(&file.path)?;
+        if meta.parent.is_some() && !meta.numbered {
+            self.drop_copied_history(&meta, &mut records);
+        }
         let mut seen = BTreeSet::from([file.rollout_id.clone()]);
         let mut base = meta.base.clone();
         while let Some((rollout_id, end)) = base {
@@ -96,7 +103,33 @@ impl Index {
             base = earlier.base;
         }
         records.retain(|record| record.ordinal >= meta.own_from);
-        Ok(Rollout { meta, records })
+        let reverted = file.rollout_id != file.session_id;
+        Ok(Rollout {
+            meta,
+            records,
+            reverted,
+        })
+    }
+
+    /// Drops what an older Codex copied into a Subagent's rollout from its parent's, as context
+    /// for the model: everything before the first Turn that isn't one of the parent's.
+    fn drop_copied_history(&self, meta: &Meta, records: &mut Vec<Record>) {
+        let parent = meta.parent.as_ref().and_then(|id| self.sessions.get(id));
+        let Some(Ok((_, parent))) = parent.map(|file| read_file(&file.path)) else {
+            return;
+        };
+        let parents: BTreeSet<&str> = parent.iter().filter_map(started_turn).collect();
+        if !records
+            .iter()
+            .filter_map(started_turn)
+            .any(|turn| parents.contains(turn))
+        {
+            return;
+        }
+        let own = records
+            .iter()
+            .position(|record| started_turn(record).is_some_and(|turn| !parents.contains(turn)));
+        records.drain(..own.unwrap_or(records.len()));
     }
 }
 
@@ -105,6 +138,7 @@ impl Index {
 fn read_file(path: &Path) -> Result<(Meta, Vec<Record>), ReaderError> {
     let mut lines = store::open(path).map_err(|err| read_error(path, err))?;
     let mut records = Vec::new();
+    let mut numbered = false;
     let mut line = Vec::new();
     for number in 0.. {
         line.clear();
@@ -114,13 +148,27 @@ fn read_file(path: &Path) -> Result<(Meta, Vec<Record>), ReaderError> {
         if read == 0 {
             break;
         }
-        records.extend(record(&line, number));
+        if let Some((record, has_ordinal)) = record(&line, number) {
+            numbered |= has_ordinal && records.is_empty();
+            records.push(record);
+        }
     }
-    let meta = records.first().and_then(describe).ok_or_else(no_metadata)?;
+    let meta = records
+        .first()
+        .and_then(|first| describe(first, numbered))
+        .ok_or_else(no_metadata)?;
     Ok((meta, records))
 }
 
-fn record(line: &[u8], number: u64) -> Option<Record> {
+/// The id of the Turn that `record` starts, if it starts one.
+fn started_turn(record: &Record) -> Option<&str> {
+    let event = &record.payload;
+    let starts = matches!(event["type"].as_str()?, "task_started" | "turn_started");
+    event["turn_id"].as_str().filter(|_| starts)
+}
+
+/// Reads one line, and whether Codex numbered it.
+fn record(line: &[u8], number: u64) -> Option<(Record, bool)> {
     #[derive(Deserialize)]
     struct Line {
         timestamp: Option<String>,
@@ -132,15 +180,17 @@ fn record(line: &[u8], number: u64) -> Option<Record> {
     }
 
     let line: Line = serde_json::from_slice(line).ok()?;
-    Some(Record {
+    let numbered = line.ordinal.is_some();
+    let record = Record {
         ordinal: line.ordinal.unwrap_or(number),
         timestamp: line.timestamp.as_deref().and_then(timestamp),
         kind: line.kind,
         payload: line.payload,
-    })
+    };
+    Some((record, numbered))
 }
 
-fn describe(first: &Record) -> Option<Meta> {
+fn describe(first: &Record, numbered: bool) -> Option<Meta> {
     if first.kind != "session_meta" {
         return None;
     }
@@ -164,6 +214,7 @@ fn describe(first: &Record) -> Option<Meta> {
     Some(Meta {
         id: text("id")?,
         ordinal: first.ordinal,
+        numbered,
         cwd: text("cwd").filter(|cwd| !cwd.is_empty()).map(PathBuf::from),
         created_at: meta["timestamp"].as_str().and_then(timestamp),
         parent: text("parent_thread_id")

@@ -13,7 +13,7 @@
 
 mod launch;
 mod lines;
-pub(crate) mod tools;
+mod tools;
 mod wire;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -29,6 +29,7 @@ use crate::event::{
     ToolCallId, ToolCallStatus, TurnOutcome,
 };
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
+use crate::tool_output::output_text;
 
 use lines::LineBuffer;
 
@@ -351,7 +352,7 @@ impl ClaudeAdapter {
     ) {
         self.open_calls.retain(|call| call.call_id != call_id);
         // Claude reports a tool's output only once the tool is done.
-        let delta = result.as_ref().map(tools::output_text).unwrap_or_default();
+        let delta = result.as_ref().map(output_text).unwrap_or_default();
         if !delta.is_empty() {
             let call_id = call_id.clone();
             self.emit(scope, anchor, EventKind::ToolOutputDelta { call_id, delta });

@@ -56,9 +56,12 @@ pub(super) fn title(name: &str, input: &Value) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
-/// Whether a command's output says it exited with an error. A recent Codex writes a header
-/// before the output, and an older one a JSON object with the exit code.
-pub(super) fn exited_with_an_error(output: &str) -> bool {
+/// Whether a call's output says it failed. A recent Codex writes a header before a command's
+/// output or a script's, and an older one a JSON object with the exit code.
+pub(super) fn says_it_failed(output: &str) -> bool {
+    if output.starts_with("Script failed\n") {
+        return true;
+    }
     if let Some((header, _)) = output.split_once("\nOutput:\n") {
         return header
             .lines()

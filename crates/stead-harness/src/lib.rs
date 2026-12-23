@@ -34,6 +34,7 @@ pub mod launch;
 pub mod reader;
 pub mod request;
 pub mod time;
+mod tool_output;
 pub mod version_notice;
 
 pub use adapter::{
