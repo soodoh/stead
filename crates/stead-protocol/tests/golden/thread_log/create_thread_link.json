@@ -1,0 +1,16 @@
+{
+	"seq": 35,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000035",
+			"session_index": 0,
+			"origin": "live",
+			"type": "thread_link",
+			"thread_id": "01KCRT0000THREAD0000000002",
+			"relation": "delegated"
+		}
+	}
+}
