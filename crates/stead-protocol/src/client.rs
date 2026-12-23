@@ -11,11 +11,12 @@
 //! It runs the client side of the [handshake](crate::handshake): it answers the server's
 //! `server_hello` with its `hello`, and the connection is open once `welcome` arrives.
 //!
-//! It tracks requests. [`request`](ClientSession::request) and
-//! [`subscribe_thread_log`](ClientSession::subscribe_thread_log) work whether or not a
-//! connection is open: what they send waits for the next one. Every request stays tracked
-//! until it is answered, so when a connection drops the session re-sends every unanswered
-//! request on the next connection, under that connection's own request ids. A mutating
+//! It tracks requests. [`request`](ClientSession::request),
+//! [`subscribe_thread_log`](ClientSession::subscribe_thread_log) and
+//! [`attach_terminal`](ClientSession::attach_terminal) work whether or not a connection is
+//! open: what they send waits for the next one. Every request stays tracked until it is
+//! answered, so when a connection drops the session re-sends every unanswered request on the
+//! next connection, under that connection's own request ids. A mutating
 //! request keeps its `client_request_id`, so the server applies it once.
 //!
 //! It keeps each subscription's stream state. For a Thread log subscription that is the
@@ -23,19 +24,27 @@
 //! snapshot's chunks are kept aside until its end frame, and each entry is folded in and its
 //! cursor committed together. On every new connection the session subscribes again from the
 //! last committed cursor, so the server resumes from there or sends a snapshot.
+//!
+//! A Terminal has no cursor. [`attach_terminal`](ClientSession::attach_terminal) attaches a
+//! View, and every new connection attaches it again, with the size it last had, for a fresh
+//! snapshot. The session keeps a snapshot's bytes aside until all have arrived, then hands
+//! them to the app, which keeps the mirror. [Input](ClientSession::terminal_input) is never
+//! re-sent: typing into a Terminal that isn't there does nothing.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
-use crate::codec::Frame;
+use crate::codec::{Frame, MAX_STREAM_BYTES};
 use crate::handshake::{
     Auth, Build, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, RejectReason,
 };
 use crate::request::{Outcome, Request, RequestBody, RequestError, Response, ResponseBody};
 use crate::stream::{
-    Cursor, Stream, SubscriptionId, ThreadLogEntry, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
+    Cursor, Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
+    ThreadLogSnapshotEnd,
 };
+use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::{Entry, Item, Items, ThreadId, fold};
 use crate::{ControlFrame, Ulid, UuidV7};
 
@@ -117,7 +126,7 @@ pub enum ClientEvent {
         #[serde(flatten)]
         outcome: Outcome,
     },
-    /// The server accepted a subscription, on this connection. Its stream follows.
+    /// The server accepted a Thread log subscription, on this connection. Its stream follows.
     Subscribed {
         /// The subscription.
         subscription_id: SubscriptionId,
@@ -162,6 +171,42 @@ pub enum ClientEvent {
         #[serde(skip)]
         entry: Box<Entry>,
     },
+    /// A View was attached to its Terminal, on this connection. The app builds a new mirror of
+    /// this size from the snapshot, in place of any it has.
+    TerminalAttached {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The Terminal's size, which isn't always the View's.
+        size: TerminalSize,
+        /// The whole snapshot, for `stead-vt`. It serializes as lowercase hex.
+        #[serde(serialize_with = "hex")]
+        snapshot: Vec<u8>,
+    },
+    /// An attached Terminal's size changed. The app replaces its mirror with a new one of this
+    /// size, built from the snapshot.
+    TerminalResync {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The Terminal's size, which isn't always the View's.
+        size: TerminalSize,
+        /// The whole snapshot, for `stead-vt`. It serializes as lowercase hex.
+        #[serde(serialize_with = "hex")]
+        snapshot: Vec<u8>,
+    },
+    /// An attached Terminal's live output, which the app feeds to its mirror.
+    TerminalOutput {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The output. It serializes as lowercase hex.
+        #[serde(serialize_with = "hex")]
+        bytes: Vec<u8>,
+    },
+}
+
+/// Serializes bytes as lowercase hex, since they need not be UTF-8.
+fn hex<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    serializer.serialize_str(&digits)
 }
 
 /// Something the session's owner must do, in order.
@@ -198,6 +243,49 @@ struct TrackedRequest {
     body: RequestBody,
 }
 
+/// A subscription the app holds.
+#[derive(Debug)]
+enum Subscription {
+    ThreadLog(ThreadLogSubscription),
+    Terminal(TerminalSubscription),
+}
+
+/// A View the app has attached to a Terminal.
+#[derive(Debug)]
+struct TerminalSubscription {
+    terminal_id: TerminalId,
+    /// The View's size, which each new connection attaches it with.
+    size: TerminalSize,
+    state: TerminalState,
+}
+
+/// Where a View of a Terminal is on the current connection.
+#[derive(Debug)]
+enum TerminalState {
+    /// The server hasn't attached it yet.
+    Detached,
+    /// A snapshot is arriving.
+    Snapshot(ArrivingSnapshot),
+    /// It has its snapshot, so what arrives is live output.
+    Live,
+}
+
+/// A Terminal's snapshot whose bytes haven't all arrived.
+#[derive(Debug)]
+struct ArrivingSnapshot {
+    cause: SnapshotCause,
+    size: TerminalSize,
+    len: u64,
+    bytes: Vec<u8>,
+}
+
+/// Why the server sent a Terminal's snapshot.
+#[derive(Clone, Copy, Debug)]
+enum SnapshotCause {
+    Attach,
+    Resync,
+}
+
 /// A Thread log subscription the app holds.
 #[derive(Debug)]
 struct ThreadLogSubscription {
@@ -215,6 +303,7 @@ enum InFlight {
     Request(RequestId),
     Subscribe(SubscriptionId),
     Unsubscribe(SubscriptionId),
+    TerminalResize,
 }
 
 /// The client session, which outlives every connection.
@@ -225,7 +314,7 @@ pub struct ClientSession {
     outputs: VecDeque<Output>,
     next_request_id: u64,
     requests: BTreeMap<RequestId, TrackedRequest>,
-    subscriptions: BTreeMap<SubscriptionId, ThreadLogSubscription>,
+    subscriptions: BTreeMap<SubscriptionId, Subscription>,
     /// Subscription ids whose `unsubscribe` hasn't been answered, which aren't reused until
     /// it is, so a late frame for the old subscription can't land in a new one.
     closing: BTreeMap<SubscriptionId, usize>,
@@ -264,8 +353,8 @@ impl ClientSession {
     }
 
     /// The transport dropped, or its owner closed it. Every request in flight on it stays
-    /// tracked and is re-sent on the next connection, and every subscription resumes from
-    /// its committed cursor.
+    /// tracked and is re-sent on the next connection, every Thread log subscription resumes
+    /// from its committed cursor, and every View of a Terminal is attached again.
     pub fn disconnected(&mut self) {
         match self.state {
             State::Disconnected | State::Rejected => return,
@@ -285,15 +374,23 @@ impl ClientSession {
             self.event(ClientEvent::Unsubscribed { subscription_id });
         }
         for subscription in self.subscriptions.values_mut() {
-            subscription.snapshot = None;
+            match subscription {
+                Subscription::ThreadLog(log) => log.snapshot = None,
+                Subscription::Terminal(terminal) => terminal.state = TerminalState::Detached,
+            }
         }
     }
 
     /// Handles one frame from the server.
     pub fn handle_frame(&mut self, frame: Frame) {
-        let Frame::Control(frame) = frame else {
-            // No M1 stream carries binary frames.
-            return;
+        let frame = match frame {
+            Frame::Control(frame) => frame,
+            Frame::Stream { stream_id, bytes } => {
+                if self.state == State::Open {
+                    self.handle_terminal_bytes(stream_id, bytes);
+                }
+                return;
+            }
         };
         match (self.state, frame) {
             (State::AwaitingServerHello, ControlFrame::ServerHello(server_hello)) => {
@@ -314,6 +411,9 @@ impl ClientSession {
             }
             (State::Open, ControlFrame::ThreadLogSnapshotEnd(end)) => self.handle_snapshot_end(end),
             (State::Open, ControlFrame::ThreadLogEntry(entry)) => self.handle_entry(*entry),
+            (State::Open, ControlFrame::TerminalResync(resync)) => {
+                self.handle_terminal_resync(resync);
+            }
             // The server is closing the connection, and the transport will drop.
             (_, ControlFrame::ProtocolError { .. }) => {}
             // Anything else breaks the protocol, or belongs to a subscription the app has
@@ -327,8 +427,9 @@ impl ClientSession {
     ///
     /// A mutating request needs a `client_request_id`, which it keeps when it is re-sent:
     /// the caller draws a fresh UUIDv7 for each request. Without one the server refuses it.
-    /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log), not
-    /// through here.
+    /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log) and
+    /// [`attach_terminal`](Self::attach_terminal), and a View's size through
+    /// [`resize_terminal`](Self::resize_terminal), not through here.
     pub fn request(&mut self, body: RequestBody, client_request_id: Option<UuidV7>) -> RequestId {
         let request_id = RequestId(self.next_request_id);
         self.next_request_id += 1;
@@ -351,25 +452,72 @@ impl ClientSession {
         thread_id: ThreadId,
         cursor: Option<Cursor>,
     ) -> SubscriptionId {
+        self.subscribe(Subscription::ThreadLog(ThreadLogSubscription {
+            thread_id,
+            committed: cursor,
+            items: Items::new(),
+            snapshot: None,
+        }))
+    }
+
+    /// Attaches a View of `size` to a Terminal, under the lowest subscription id that is free,
+    /// now if the connection is open or else once it is. The View stays attached across
+    /// connections until it is [detached](Self::unsubscribe): each one attaches it again and
+    /// reports [`ClientEvent::TerminalAttached`] with a fresh snapshot.
+    pub fn attach_terminal(
+        &mut self,
+        terminal_id: TerminalId,
+        size: TerminalSize,
+    ) -> SubscriptionId {
+        self.subscribe(Subscription::Terminal(TerminalSubscription {
+            terminal_id,
+            size,
+            state: TerminalState::Detached,
+        }))
+    }
+
+    fn subscribe(&mut self, subscription: Subscription) -> SubscriptionId {
         let subscription_id = (1..)
             .find(|id| !self.subscriptions.contains_key(id) && !self.closing.contains_key(id))
             .expect("fewer than 2^32 subscriptions are open");
-        self.subscriptions.insert(
-            subscription_id,
-            ThreadLogSubscription {
-                thread_id,
-                committed: cursor,
-                items: Items::new(),
-                snapshot: None,
-            },
-        );
+        self.subscriptions.insert(subscription_id, subscription);
         if self.state == State::Open {
             self.send_subscribe(subscription_id);
         }
         subscription_id
     }
 
-    /// Ends a subscription. The session forgets it at once and delivers nothing more for
+    /// Sends input to the Terminal attached as `subscription_id`. It is sent at most once:
+    /// without an open connection it is dropped, and what a dropped connection lost isn't sent
+    /// again, so keys pressed while Steady is away don't reach the program later. It does
+    /// nothing when no Terminal is attached under this id.
+    pub fn terminal_input(&mut self, subscription_id: SubscriptionId, bytes: &[u8]) {
+        if self.state == State::Open && self.terminal_mut(subscription_id).is_some() {
+            self.outputs
+                .extend(Frame::stream(subscription_id, bytes, MAX_STREAM_BYTES).map(Output::Send));
+        }
+    }
+
+    /// Changes the size of the View attached as `subscription_id`, now if the connection is
+    /// open or else when it is next attached. When that changes the Terminal's own size, the
+    /// server follows with a [`ClientEvent::TerminalResync`]. It does nothing when no Terminal
+    /// is attached under this id.
+    pub fn resize_terminal(&mut self, subscription_id: SubscriptionId, size: TerminalSize) {
+        let Some(terminal) = self.terminal_mut(subscription_id) else {
+            return;
+        };
+        terminal.size = size;
+        if self.state == State::Open {
+            let body = RequestBody::TerminalResize {
+                subscription_id,
+                size,
+            };
+            self.send_wire(InFlight::TerminalResize, None, body);
+        }
+    }
+
+    /// Ends a subscription. For a Terminal's, that detaches the View, and the Terminal keeps
+    /// running. The session forgets the subscription at once and delivers nothing more for
     /// it. If the connection is open, it asks the server to end it too, and reports the
     /// answer; otherwise there is nothing to end, and it reports
     /// [`ClientEvent::Unsubscribed`] straight away.
@@ -387,8 +535,10 @@ impl ClientSession {
     /// `None` when no such subscription is open. The cursor is `None` until the first
     /// snapshot or entry when the subscription started without one.
     pub fn thread_log(&self, subscription_id: SubscriptionId) -> Option<(Option<Cursor>, &Items)> {
-        let subscription = self.subscriptions.get(&subscription_id)?;
-        Some((subscription.committed, &subscription.items))
+        match self.subscriptions.get(&subscription_id)? {
+            Subscription::ThreadLog(log) => Some((log.committed, &log.items)),
+            Subscription::Terminal(_) => None,
+        }
     }
 
     /// Whether the handshake has succeeded and the connection hasn't dropped since.
@@ -421,6 +571,26 @@ impl ClientSession {
         self.requests = requests;
     }
 
+    fn thread_log_mut(
+        &mut self,
+        subscription_id: SubscriptionId,
+    ) -> Option<&mut ThreadLogSubscription> {
+        match self.subscriptions.get_mut(&subscription_id)? {
+            Subscription::ThreadLog(log) => Some(log),
+            Subscription::Terminal(_) => None,
+        }
+    }
+
+    fn terminal_mut(
+        &mut self,
+        subscription_id: SubscriptionId,
+    ) -> Option<&mut TerminalSubscription> {
+        match self.subscriptions.get_mut(&subscription_id)? {
+            Subscription::Terminal(terminal) => Some(terminal),
+            Subscription::ThreadLog(_) => None,
+        }
+    }
+
     fn handle_response(&mut self, response: Response) {
         let Some(in_flight) = self.in_flight.remove(&response.id) else {
             return;
@@ -435,9 +605,17 @@ impl ClientSession {
             }
             InFlight::Subscribe(subscription_id) => match response.outcome {
                 Outcome::Result(ResponseBody::Subscribed) => {
-                    if self.subscriptions.contains_key(&subscription_id) {
+                    if self.thread_log_mut(subscription_id).is_some() {
                         self.event(ClientEvent::Subscribed { subscription_id });
                     }
+                }
+                Outcome::Result(ResponseBody::TerminalAttached { size, snapshot_len }) => {
+                    self.start_terminal_snapshot(
+                        subscription_id,
+                        SnapshotCause::Attach,
+                        size,
+                        snapshot_len,
+                    );
                 }
                 Outcome::Error(error) => {
                     if self.subscriptions.remove(&subscription_id).is_some() {
@@ -466,11 +644,14 @@ impl ClientSession {
                     }
                 }
             }
+            // A resync says when the Terminal's size changes. The server refuses a resize only
+            // when the attach before it failed, which the app has already heard.
+            InFlight::TerminalResize => {}
         }
     }
 
     fn handle_snapshot_chunk(&mut self, chunk: ThreadLogSnapshotChunk) {
-        if let Some(subscription) = self.subscriptions.get_mut(&chunk.subscription_id) {
+        if let Some(subscription) = self.thread_log_mut(chunk.subscription_id) {
             subscription
                 .snapshot
                 .get_or_insert_with(Vec::new)
@@ -479,7 +660,7 @@ impl ClientSession {
     }
 
     fn handle_snapshot_end(&mut self, end: ThreadLogSnapshotEnd) {
-        let Some(subscription) = self.subscriptions.get_mut(&end.subscription_id) else {
+        let Some(subscription) = self.thread_log_mut(end.subscription_id) else {
             return;
         };
         let items: Items = subscription
@@ -498,7 +679,7 @@ impl ClientSession {
     }
 
     fn handle_entry(&mut self, entry: ThreadLogEntry) {
-        let Some(subscription) = self.subscriptions.get_mut(&entry.subscription_id) else {
+        let Some(subscription) = self.thread_log_mut(entry.subscription_id) else {
             return;
         };
         // An entry the subscription already holds changes nothing.
@@ -516,14 +697,105 @@ impl ClientSession {
         });
     }
 
+    fn handle_terminal_resync(&mut self, resync: TerminalResync) {
+        let Some(terminal) = self.terminal_mut(resync.subscription_id) else {
+            return;
+        };
+        let cause = match &terminal.state {
+            TerminalState::Detached => return,
+            // It replaces a snapshot the app hasn't seen, so what that one was for still stands.
+            TerminalState::Snapshot(replaced) => replaced.cause,
+            TerminalState::Live => SnapshotCause::Resync,
+        };
+        self.start_terminal_snapshot(
+            resync.subscription_id,
+            cause,
+            resync.size,
+            resync.snapshot_len,
+        );
+    }
+
+    /// The server says that a snapshot of `len` bytes follows for a Terminal, in place of
+    /// anything still arriving for it.
+    fn start_terminal_snapshot(
+        &mut self,
+        subscription_id: SubscriptionId,
+        cause: SnapshotCause,
+        size: TerminalSize,
+        len: u64,
+    ) {
+        if let Some(terminal) = self.terminal_mut(subscription_id) {
+            terminal.state = TerminalState::Snapshot(ArrivingSnapshot {
+                cause,
+                size,
+                len,
+                bytes: Vec::new(),
+            });
+            self.finish_terminal_snapshot(subscription_id);
+        }
+    }
+
+    /// Reports a Terminal's snapshot if all of it has arrived.
+    fn finish_terminal_snapshot(&mut self, subscription_id: SubscriptionId) {
+        let Some(terminal) = self.terminal_mut(subscription_id) else {
+            return;
+        };
+        let TerminalState::Snapshot(snapshot) = &mut terminal.state else {
+            return;
+        };
+        if (snapshot.bytes.len() as u64) < snapshot.len {
+            return;
+        }
+        let (cause, size) = (snapshot.cause, snapshot.size);
+        let snapshot = std::mem::take(&mut snapshot.bytes);
+        terminal.state = TerminalState::Live;
+        self.event(match cause {
+            SnapshotCause::Attach => ClientEvent::TerminalAttached {
+                subscription_id,
+                size,
+                snapshot,
+            },
+            SnapshotCause::Resync => ClientEvent::TerminalResync {
+                subscription_id,
+                size,
+                snapshot,
+            },
+        });
+    }
+
+    /// Handles a binary frame: some of a Terminal's snapshot, or its live output. The server
+    /// never puts both in one frame.
+    fn handle_terminal_bytes(&mut self, subscription_id: SubscriptionId, bytes: Vec<u8>) {
+        let Some(terminal) = self.terminal_mut(subscription_id) else {
+            return;
+        };
+        match &mut terminal.state {
+            TerminalState::Detached => {}
+            TerminalState::Snapshot(snapshot) => {
+                snapshot.bytes.extend_from_slice(&bytes);
+                self.finish_terminal_snapshot(subscription_id);
+            }
+            TerminalState::Live => self.event(ClientEvent::TerminalOutput {
+                subscription_id,
+                bytes,
+            }),
+        }
+    }
+
     fn send_subscribe(&mut self, subscription_id: SubscriptionId) {
-        let subscription = &self.subscriptions[&subscription_id];
+        let stream = match &self.subscriptions[&subscription_id] {
+            Subscription::ThreadLog(log) => Stream::ThreadLog {
+                thread_id: log.thread_id.clone(),
+                cursor: log.committed,
+            },
+            Subscription::Terminal(terminal) => Stream::Terminal {
+                terminal_id: terminal.terminal_id.clone(),
+                size: terminal.size,
+            },
+        };
         let body = RequestBody::Subscribe {
             subscription_id,
-            stream: Stream::ThreadLog {
-                thread_id: subscription.thread_id.clone(),
-                cursor: subscription.committed,
-            },
+            stream,
         };
         self.send_wire(InFlight::Subscribe(subscription_id), None, body);
     }

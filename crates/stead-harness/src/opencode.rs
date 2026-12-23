@@ -17,10 +17,8 @@
 //! - While 2.x is still bringing 1.x's sessions into its own tables, the rest are read from
 //!   1.x's.
 //!
-//! Nothing is written to the database, but unless it is opened as immutable, reading it holds
-//! SQLite's read lock. While no write-ahead log holds data, it is opened as
-//! immutable, so that SQLite creates no file beside it. Otherwise SQLite needs the `-shm` file
-//! that goes with the log, and creates it if a crash or a copy left the log without one.
+//! Reading leaves the home as it was: no file in it is created or changed, and opencode is
+//! never kept from writing. What is only in the database's write-ahead log is read too.
 
 mod database;
 mod events;

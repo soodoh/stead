@@ -8,8 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# The opencode session reader reads opencode's SQLite database. `bundled` compiles SQLite in,
-# so that no reader depends on the host's.
+# `bundled` compiles SQLite in, so reading a Harness's database never depends on the host's.
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # Saved adapter state has to read back exactly, floats included.

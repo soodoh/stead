@@ -22,7 +22,7 @@ string_id!(
 
 string_id!(
     /// A Harness's own identifier for a Subagent (such as Claude's parent tool-use id,
-    /// agy's `parent_conversation_id`, or an ACP child session id).
+    /// the native session id of agy's Subagent, or an ACP child session id).
     SubagentScope
 );
 

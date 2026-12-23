@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use rusqlite::{Connection, OpenFlags, Row, params};
+use rusqlite::{Connection, Row, params};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -14,12 +14,13 @@ use serde_json::Value;
 use crate::command::{Attachment, ContentBlock};
 use crate::event::TurnOutcome;
 use crate::reader::{FlagReason, ReaderError};
+use crate::sqlite;
 
 /// How long a read waits for a lock opencode holds.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) struct Database {
-    connection: Connection,
+pub(super) struct Database<'a> {
+    connection: &'a Connection,
     /// Whether it has 1.x's tables, which 2.x keeps and no longer writes.
     has_v1: bool,
     has_v2: bool,
@@ -133,7 +134,7 @@ pub(super) struct Shell {
 /// Runs `query` on the database in `home`, or returns `None` if there is none.
 pub(super) fn with_database<T>(
     home: &Path,
-    query: impl Fn(&Database) -> Result<T, ReaderError>,
+    query: impl Fn(&Database<'_>) -> Result<T, ReaderError>,
 ) -> Result<Option<Result<T, ReaderError>>, ReaderError> {
     let path = home.join("opencode.db");
     if !path
@@ -142,34 +143,33 @@ pub(super) fn with_database<T>(
     {
         return Ok(None);
     }
-    let log = home.join("opencode.db-wal");
-    let logged = || fs::metadata(&log).is_ok_and(|log| log.len() > 0);
+    let logged = || fs::metadata(sqlite::beside(&path, "-wal")).is_ok_and(|log| log.len() > 0);
     let changed = || -> Option<SystemTime> { fs::metadata(&path).ok()?.modified().ok() };
-    if let (false, Some(uri)) = (logged(), immutable_uri(&path)) {
-        let before = changed();
-        let flags = OpenFlags::SQLITE_OPEN_URI;
-        let result = Database::open(&path, &uri, flags).and_then(|database| query(&database));
-        // An immutable read sees no lock, so it only counts if nothing wrote meanwhile.
-        if !logged() && changed() == before {
-            return Ok(Some(result));
-        }
+    let read = || {
+        sqlite::read(&path, |connection| {
+            connection.busy_timeout(BUSY_TIMEOUT)?;
+            // One transaction, so that every query sees the same moment.
+            connection.execute_batch("BEGIN")?;
+            let tables = tables(connection)?;
+            Ok(Database::new(connection, &path, &tables).and_then(|database| query(&database)))
+        })
+        .map_err(|source| io_error(&path, source))
+    };
+    let (was_logged, before) = (logged(), changed());
+    let mut result = read();
+    // Without a log, the file is read as immutable, which sees no lock. So that read only counts
+    // if nothing wrote meanwhile.
+    if !was_logged && (logged() || changed() != before) {
+        result = read();
     }
-    let database = Database::open(&path, &path, OpenFlags::empty())?;
-    Ok(Some(query(&database)))
+    result.map(Some)
 }
 
-/// The URI that opens `path` as a file nobody changes. `None` for a path that isn't UTF-8.
-fn immutable_uri(path: &Path) -> Option<PathBuf> {
-    let mut uri = String::from("file:");
-    for byte in path.to_str()?.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    uri.push_str("?immutable=1");
-    Some(uri.into())
+fn tables(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement =
+        connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let rows = statement.query_map([], |row| row.get(0))?;
+    rows.collect()
 }
 
 fn io_error(path: &Path, source: io::Error) -> ReaderError {
@@ -185,22 +185,12 @@ fn undecodable(detail: impl Into<String>) -> ReaderError {
     })
 }
 
-impl Database {
-    fn open(path: &Path, name: &Path, flags: OpenFlags) -> Result<Self, ReaderError> {
-        let failed = |error| io_error(path, io::Error::other(error));
-        let connection =
-            Connection::open_with_flags(name, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(failed)?;
-        connection.busy_timeout(BUSY_TIMEOUT).map_err(failed)?;
-        // One transaction, so that every query sees the same moment.
-        connection.execute_batch("BEGIN").map_err(failed)?;
-        let tables: Vec<String> = rows(
-            &connection,
-            path,
-            "SELECT name FROM sqlite_master WHERE type = 'table'",
-            [],
-            |row| row.get(0),
-        )?;
+impl<'a> Database<'a> {
+    fn new(
+        connection: &'a Connection,
+        path: &Path,
+        tables: &[String],
+    ) -> Result<Self, ReaderError> {
         let has = |name: &str| tables.iter().any(|table| table == name);
         let has_v1 = has("session") && has("message") && has("part");
         let has_v2 = has("session_v2");
@@ -221,7 +211,7 @@ impl Database {
         params: impl rusqlite::Params,
         decode: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>, ReaderError> {
-        rows(&self.connection, &self.path, sql, params, decode)
+        rows(self.connection, &self.path, sql, params, decode)
     }
 
     /// Every session, oldest first.

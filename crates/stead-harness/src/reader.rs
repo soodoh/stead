@@ -1,9 +1,8 @@
 //! The contract of the session readers, which read Harness sessions from the Harness's own
 //! storage.
 //!
-//! A reader is created for one Harness home. It only ever reads: it never copies, changes or
-//! locks a Harness's files, except that the opencode reader may hold SQLite's read lock while it
-//! reads a database. Its calls block on file I/O.
+//! A reader is created for one Harness home. It only ever reads: it never copies or changes a
+//! Harness's files, and never keeps the Harness from writing to them. Its calls block on file I/O.
 //!
 //! - Every reader is a [`SessionReader`], which is all that Migration needs.
 //! - The Claude, pi and agy readers are also a [`GrowthCheck`], for finding what another program

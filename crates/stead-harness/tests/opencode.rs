@@ -958,6 +958,31 @@ fn reading_while_opencode_writes_sees_what_it_committed_and_writes_no_data() {
     }
 }
 
+#[test]
+fn reading_a_log_that_lost_its_shm_file_leaves_the_home_as_it_was() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let writer = home.database();
+    writer
+        .execute_batch(&format!(
+            "PRAGMA journal_mode = WAL; \
+             INSERT INTO session_message VALUES \
+             ('msg_new', '{main}', 'user', 99, 1798100000000, 1798100000000, \
+             '{{\"text\":\"still here\"}}')"
+        ))
+        .unwrap();
+    // What a crash or a copy leaves: the database and its log, with nobody holding them.
+    let left = Home::empty();
+    for file in ["opencode.db", "opencode.db-wal"] {
+        fs::copy(home.path.join(file), left.path.join(file)).unwrap();
+    }
+    let before = left.files();
+
+    assert_eq!(prompts(&left.read(&main)).last().unwrap(), &"still here");
+
+    assert_eq!(left.files(), before);
+}
+
 fn event_lines(home: &Home) -> String {
     let mut lines = String::new();
     let mut sessions = home.discover();

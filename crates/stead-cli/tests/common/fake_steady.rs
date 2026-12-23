@@ -25,9 +25,11 @@ use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestE
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
     DedupeStore, Listener, Output, Principal, RecordedResponse, RequestHandler, ServerConfig,
-    ServerSession, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
+    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
+    ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
 use stead_protocol::{ControlFrame, Nonce, Timestamp};
@@ -125,6 +127,27 @@ impl RequestHandler for Core {
         }
         outcome
     }
+}
+
+/// The fake Steady serves no Terminals yet (#255), so it refuses every attach.
+impl TerminalSource for Core {
+    fn attach_terminal(
+        &mut self,
+        _: TerminalViewId,
+        _: &TerminalId,
+        _: TerminalSize,
+    ) -> Result<TerminalSnapshot, RequestError> {
+        Err(RequestError {
+            code: ErrorCode::UnknownTerminal,
+            message: "the fake Steady has no Terminals".to_owned(),
+        })
+    }
+
+    fn resize_terminal_view(&mut self, _: TerminalViewId, _: &TerminalId, _: TerminalSize) {}
+
+    fn terminal_input(&mut self, _: TerminalViewId, _: &TerminalId, _: Vec<u8>) {}
+
+    fn detach_terminal(&mut self, _: TerminalViewId, _: &TerminalId) {}
 }
 
 impl ThreadLogSource for Core {
