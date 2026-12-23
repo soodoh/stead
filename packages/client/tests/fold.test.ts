@@ -121,8 +121,6 @@ const M2_KINDS: readonly ItemKind[] = [
 		to_profile: "pi",
 		switch: "handoff",
 	},
-	{ type: "takeover_started" },
-	{ type: "takeover_ended" },
 	{ type: "external_catch_up" },
 	{ type: "thread_link", thread_id: "child", relation: "delegated" },
 	{ type: "notice", level: "info", text: "Harness 2.0 is untested" },
@@ -767,12 +765,7 @@ class Rng {
 }
 
 const POOL_IDS = ["a", "b", "c", "d"] as const;
-const ORIGINS: readonly Origin[] = [
-	"live",
-	"during_takeover",
-	"external",
-	"migrated",
-];
+const ORIGINS: readonly Origin[] = ["live", "external", "migrated"];
 const TOOL_KINDS: readonly ToolKind[] = [
 	"command",
 	"edit",

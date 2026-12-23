@@ -8,7 +8,7 @@
 			"id": "01KCRT0000ITEM000000000004",
 			"scope": "01KCRT0000SUBA000000000001",
 			"session_index": 1,
-			"origin": "during_takeover",
+			"origin": "migrated",
 			"type": "reasoning",
 			"text": "The test expects"
 		}
