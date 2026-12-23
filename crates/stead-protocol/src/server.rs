@@ -743,7 +743,7 @@ where
                 self.send(ControlFrame::ThreadLogEntry(Box::new(ThreadLogEntry {
                     subscription_id,
                     cursor: last,
-                    entry: cut_entry(entry, MAX_SENT_LEN),
+                    entry: cut_entry(entry),
                 })));
             }
             if let Some(Subscription::ThreadLog(subscription)) =

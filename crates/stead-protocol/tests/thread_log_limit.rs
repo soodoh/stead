@@ -4,9 +4,10 @@ use serde_json::{Value, json};
 use stead_protocol::ControlFrame;
 use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::stream::ThreadLogSnapshotChunk;
-use stead_protocol::thread_log::limit::{MAX_ITEM_LEN, TextBudget, cut_item};
+use stead_protocol::thread_log::limit::{MAX_ITEM_LEN, TextBudget, cut_item, cut_new_item};
 use stead_protocol::thread_log::{Item, ItemKind};
 
+// Spelled out rather than taken from `limit::CUT_MARKER`, so the tests pin what users see.
 const MARKER: &str = "\n[Steady cut this short: it was too long to send]";
 
 fn item(kind: Value) -> Item {
@@ -103,8 +104,40 @@ fn an_item_of_too_many_short_strings_becomes_a_placeholder_in_its_place() {
 }
 
 #[test]
+fn an_input_of_too_many_short_strings_is_replaced_and_the_rest_of_its_tool_call_kept() {
+    let call = |input: Value| {
+        item(json!({
+            "type": "tool_call",
+            "call_id": "call-1",
+            "tool_name": "Edit",
+            "tool_kind": "edit",
+            "input": input,
+            "title": "Edit /a",
+            "output": "done",
+            "status": "completed",
+        }))
+    };
+    let shorter = cut(call(json!(vec!["a file"; 2000])), 10_000);
+    assert_eq!(shorter, call(json!(MARKER.trim_start())));
+}
+
+#[test]
+fn a_new_item_at_the_limit_is_unchanged_and_one_over_it_leaves_room_for_more() {
+    let besides_text = json_len(&message(""));
+    let at_the_limit = message(&"x".repeat(MAX_ITEM_LEN - besides_text));
+    let (item, mut budget) = cut_new_item(at_the_limit.clone());
+    assert!(item == at_the_limit);
+    assert_eq!(budget.take("x").unwrap(), MARKER);
+
+    let (item, mut budget) = cut_new_item(message(&"x".repeat(MAX_ITEM_LEN)));
+    assert!(text(&item).ends_with(MARKER));
+    let more = "x".repeat(1024 * 1024);
+    assert!(budget.take(&more).unwrap() == more);
+}
+
+#[test]
 fn streamed_text_is_appended_until_the_item_is_full_and_marked_once() {
-    let mut budget = TextBudget::after(MAX_ITEM_LEN - 10);
+    let mut budget = TextBudget::for_item_len(MAX_ITEM_LEN - 10);
     assert_eq!(budget.take("12345").unwrap(), "12345");
     assert_eq!(budget.take("").unwrap(), "");
     // Two characters that take two bytes each as JSON leave room for one byte.

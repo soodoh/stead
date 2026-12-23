@@ -450,7 +450,8 @@ text: string, } | { "type": "unknown",
 name: string, 
 /**
  * The JSON this build couldn't decode: the item's `type` field and kind-specific
- * fields, or the whole patch. The item's common fields stay on the [`Item`].
+ * fields, or the whole patch. The item's common fields stay on the [`Item`]. When it
+ * was too large to send, a text that says so.
  */
 raw: JsonValue, });
 
@@ -561,7 +562,7 @@ rewind_id: RewindId, } | { "type": "unknown",
  */
 name: string, 
 /**
- * The patch's JSON as received.
+ * The patch's JSON as received. When it was too large to send, a text that says so.
  */
 raw: JsonValue, };
 

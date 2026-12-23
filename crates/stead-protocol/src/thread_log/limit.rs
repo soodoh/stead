@@ -5,7 +5,7 @@
 //! and ends with [`CUT_MARKER`]. That happens in two places:
 //!
 //! - When Steady writes what a Harness did, it keeps each item to [`MAX_ITEM_LEN`]:
-//!   [`cut_item`] for what an item starts with, and [`TextBudget`] for what streams into it.
+//!   [`cut_new_item`] for what an item starts with, and [`TextBudget`] for what streams into it.
 //!   Every client then folds the same item.
 //! - When Steady sends an item or entry that is in the log without having been kept to that
 //!   limit, the [server session](crate::server) cuts what it sends. The log keeps the whole
@@ -51,13 +51,13 @@ pub struct TextBudget {
 impl Default for TextBudget {
     /// The budget of an item that takes up nothing yet.
     fn default() -> Self {
-        Self::after(0)
+        Self::for_item_len(0)
     }
 }
 
 impl TextBudget {
     /// The budget of an item that already takes `item_len` bytes as JSON.
-    pub fn after(item_len: usize) -> Self {
+    pub fn for_item_len(item_len: usize) -> Self {
         Self {
             left: Some(MAX_ITEM_LEN.saturating_sub(item_len)),
         }
@@ -77,40 +77,72 @@ impl TextBudget {
     }
 }
 
+/// Keeps a new item to [`MAX_ITEM_LEN`], and returns it with the budget for the text that
+/// streams into it.
+///
+/// An item over the limit is cut to half of it, so that a tool call whose input is too long
+/// still has room for its output.
+pub fn cut_new_item(mut item: Item) -> (Item, TextBudget) {
+    let mut len = json_len(&item);
+    if len > MAX_ITEM_LEN {
+        (item, len) = cut_item(item, MAX_ITEM_LEN / 2);
+    }
+    (item, TextBudget::for_item_len(len))
+}
+
 /// Cuts the longest texts of `item` short if it takes more than `max` bytes as JSON, and
-/// returns it with the bytes it takes then. If that can't make it fit, a placeholder that
-/// names its kind takes its content's place.
-pub fn cut_item(item: Item, max: usize) -> (Item, usize) {
+/// returns it with the bytes it takes then. If that can't make it fit, the marker takes the
+/// place of a tool's input, or else a placeholder that names the item's kind takes the place
+/// of all its content.
+pub fn cut_item(mut item: Item, max: usize) -> (Item, usize) {
     let len = json_len(&item);
     if len <= max {
         return (item, len);
     }
-    let item = cut_strings(&item, max).unwrap_or_else(|| placeholder(item));
+    if let Some(item) = cut_strings(&item, max) {
+        let len = json_len(&item);
+        return (item, len);
+    }
+    if let ItemKind::ToolCall { input, .. } | ItemKind::ApprovalRequest { input, .. } =
+        &mut item.kind
+        && *input != left_out()
+    {
+        *input = left_out();
+        return cut_item(item, max);
+    }
+    let item = placeholder(item);
     let len = json_len(&item);
     (item, len)
 }
 
-/// Does for `entry` what [`cut_item`] does for an item. It keeps the entry's seq, so the log
-/// has no gap.
-pub(crate) fn cut_entry(entry: Entry, max: usize) -> Entry {
-    if json_len(&entry) <= max {
+/// Cuts `entry` short if it takes more than [`MAX_SENT_LEN`] bytes as JSON. It keeps its seq,
+/// so the log has no gap.
+///
+/// A new item is cut as [`cut_item`] does. A patch that can't be cut to fit becomes an unknown
+/// one that names its type, so the item stays as it was and a placeholder joins the items.
+pub(crate) fn cut_entry(entry: Entry) -> Entry {
+    let len = json_len(&entry);
+    if len <= MAX_SENT_LEN {
         return entry;
     }
-    cut_strings(&entry, max).unwrap_or_else(|| Entry {
-        body: match entry.body {
-            EntryBody::Create { item } => EntryBody::Create {
-                item: placeholder(item),
-            },
-            EntryBody::Patch { item_id, patch } => EntryBody::Patch {
-                item_id,
-                patch: Patch::Unknown {
+    let body = match entry.body {
+        EntryBody::Create { item } => {
+            let besides_item = len - json_len(&item);
+            let (item, _) = cut_item(item, MAX_SENT_LEN - besides_item);
+            EntryBody::Create { item }
+        }
+        EntryBody::Patch { item_id, patch } => {
+            let besides_patch = len - json_len(&patch);
+            let patch = cut_strings(&patch, MAX_SENT_LEN - besides_patch).unwrap_or_else(|| {
+                Patch::Unknown {
                     name: type_name(&patch),
                     raw: left_out(),
-                },
-            },
-        },
-        ..entry
-    })
+                }
+            });
+            EntryBody::Patch { item_id, patch }
+        }
+    };
+    Entry { body, ..entry }
 }
 
 /// `item` with nothing left of its content but the name of its kind.

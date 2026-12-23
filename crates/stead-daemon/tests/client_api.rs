@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use common::{Home, Say, build, next_event, outcome, said, say, thread_id};
+use common::{Home, Say, build, create_thread, next_event, outcome, said, say, thread_id};
 use stead_client::{Client, ClientConfig, ClientEvent};
 use stead_daemon::database::thread_log::{self, NewEntry};
-use stead_daemon::database::{MIGRATIONS, WriteTx, threads};
+use stead_daemon::database::{MIGRATIONS, WriteTx};
 use stead_daemon::mapper::{MappingState, map_event};
 use stead_daemon::serve::{self, Options};
 use stead_daemon::session::Requests;
@@ -26,7 +26,6 @@ use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 use stead_protocol::server::Principal;
 use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::limit::CUT_MARKER;
 use stead_protocol::thread_log::{
     EntryBody, Item, ItemId, ItemKind, Items, Origin, Patch, ThreadId, Todo, TodoStatus,
@@ -488,14 +487,7 @@ impl Requests for WriteEntries {
         _: RequestBody,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
-        let thread = Thread {
-            id: thread_id(),
-            cwd: "/".to_owned(),
-            title: None,
-            state: ThreadState::Idle,
-            profile: "claude".to_owned(),
-        };
-        threads::create(tx, &thread)?;
+        create_thread(tx)?;
         let mut count = 0;
         for body in (self.0)() {
             let entry = NewEntry {

@@ -233,27 +233,42 @@ fn a_tool_call_too_long_to_send_is_cut_short_where_it_is_too_long() {
         vec![finished(None)],
     ]
     .concat();
-    for (what, events, cut_field) in [
-        ("streamed output", streamed, "/output"),
-        (
-            "a result",
-            vec![started(json!({})), finished(Some(json!(long)))],
-            "/output",
-        ),
-        (
-            "an input",
-            vec![started(json!({ "command": long })), finished(None)],
-            "/input/command",
-        ),
-    ] {
+    let result = vec![started(json!({})), finished(Some(json!(long)))];
+    for (what, events) in [("streamed output", streamed), ("a result", result)] {
         let item = json!(fold_tool_call(events));
         let len = item.to_string().len();
         assert!(len < MAX_FRAME_LEN, "{what}: {len} bytes");
         assert!(len > MAX_FRAME_LEN - 8 * 1024, "{what}: {len} bytes");
         assert_eq!(item["status"], "completed", "{what}");
-        let text = item.pointer(cut_field).unwrap().as_str().unwrap();
-        assert!(text.ends_with(CUT_MARKER), "{what} isn't marked as cut");
-        assert_eq!(text.matches(CUT_MARKER).count(), 1, "{what}");
+        let output = item["output"].as_str().unwrap();
+        assert!(output.ends_with(CUT_MARKER), "{what} isn't marked as cut");
+        assert_eq!(output.matches(CUT_MARKER).count(), 1, "{what}");
+    }
+
+    // An input that is too long leaves room for the output, whether or not cutting it is enough.
+    let short_strings = vec!["x".repeat(900); 20_000];
+    for (what, input, cut_field) in [
+        (
+            "a long string",
+            json!({ "command": long }),
+            "/input/command",
+        ),
+        (
+            "many short ones",
+            json!({ "files": short_strings }),
+            "/input",
+        ),
+    ] {
+        let events = vec![started(input), output("ok".to_owned()), finished(None)];
+        let item = json!(fold_tool_call(events));
+        assert!(item.to_string().len() < MAX_FRAME_LEN, "{what}");
+        let cut = item.pointer(cut_field).unwrap().as_str().unwrap();
+        assert!(
+            cut.ends_with(CUT_MARKER.trim_start()),
+            "{what} isn't marked as cut"
+        );
+        assert_eq!(item["output"], "ok", "{what}");
+        assert_eq!(item["status"], "completed", "{what}");
     }
 }
 

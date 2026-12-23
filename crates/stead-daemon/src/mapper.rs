@@ -20,7 +20,7 @@ use stead_harness::{
     NativeSessionId, ReasoningId, SubagentScope, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
 };
 use stead_protocol::Ulid;
-use stead_protocol::thread_log::limit::{MAX_ITEM_LEN, TextBudget, cut_item};
+use stead_protocol::thread_log::limit::{TextBudget, cut_new_item};
 use stead_protocol::thread_log::{
     self as log, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus,
     Origin, Patch, SubagentId, TurnId,
@@ -276,7 +276,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             EventKind::AssistantTextDelta { message_id, delta } => {
                 let open = self.state.messages.get_mut(message_id);
                 let patch = open.and_then(|open| open.append(delta));
-                self.push_some(patch);
+                self.push_if_any(patch);
             }
             EventKind::AssistantMessageFinished { message_id } => {
                 let open = self.state.messages.remove(message_id);
@@ -294,7 +294,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             } => {
                 let open = self.state.reasoning.get_mut(reasoning_id);
                 let patch = open.and_then(|open| open.append(delta));
-                self.push_some(patch);
+                self.push_if_any(patch);
             }
             EventKind::ReasoningFinished { reasoning_id } => {
                 let open = self.state.reasoning.remove(reasoning_id);
@@ -326,7 +326,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             EventKind::ToolOutputDelta { call_id, delta } => {
                 let open = self.state.tool_calls.get_mut(call_id);
                 let patch = open.and_then(|open| open.append(delta));
-                self.push_some(patch);
+                self.push_if_any(patch);
             }
             EventKind::ToolCallFinished {
                 call_id,
@@ -344,7 +344,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                             Value::String(text) => open.append(text),
                             other => open.append(&other.to_string()),
                         };
-                        self.push_some(patch);
+                        self.push_if_any(patch);
                     } else if let Some(result) = result
                         && *status != ToolCallStatus::Completed
                     {
@@ -491,9 +491,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             resolution: None,
             kind,
         };
-        let (item, len) = cut_item(item, MAX_ITEM_LEN);
+        let (item, budget) = cut_new_item(item);
         self.push(EntryBody::Create { item });
-        (item_id, TextBudget::after(len))
+        (item_id, budget)
     }
 
     fn patch(&mut self, item_id: ItemId, patch: Patch) {
@@ -539,7 +539,8 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
         self.patch(item_id, Patch::SetStatus { status });
     }
 
-    fn push_some(&mut self, body: Option<EntryBody>) {
+    /// Adds the entry for a change, if there is one.
+    fn push_if_any(&mut self, body: Option<EntryBody>) {
         if let Some(body) = body {
             self.push(body);
         }
