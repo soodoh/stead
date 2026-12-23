@@ -103,8 +103,12 @@ Text written in a **Thread**'s composer but not yet sent, kept per Thread. A new
 _Avoid_: unsent message, pending prompt
 
 **Needs you**:
-Everything waiting on the user's answer before work can go on: a workflow's question, a **Run** that ran out of retries, and a **Thread**'s approval request or question. Each item can be answered from any device.
+Everything waiting on the user's answer before work can go on: a workflow's question, a **Run** that ran out of retries, and a **Thread**'s approval request, question or **Secret request**. Each item can be answered from any device.
 _Avoid_: inbox (that is the **View** that shows it), notifications
+
+**Secret request**:
+A **Thread**'s request for a value that only the user has and that must stay out of the conversation, such as a password or token. Only the user can answer it, and the **Thread log** records that it was answered but never the value.
+_Avoid_: secret card, credential prompt
 
 ### Automation
 

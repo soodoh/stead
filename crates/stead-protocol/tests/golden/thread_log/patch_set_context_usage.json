@@ -1,0 +1,14 @@
+{
+	"seq": 39,
+	"timestamp": "2026-12-18T09:30:03.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "patch",
+		"item_id": "01KCRT0000ITEM000000000025",
+		"patch": {
+			"type": "set_context_usage",
+			"used_tokens": 51877,
+			"window_tokens": 200000
+		}
+	}
+}
