@@ -1,0 +1,36 @@
+{
+	"version": 1,
+	"revision": 7,
+	"conversation_pane": {
+		"terminal": "trm_01",
+		"visible": true,
+		"side": "right"
+	},
+	"tabs": [
+		{
+			"id": "tab_01",
+			"kind": "terminal",
+			"name": "servers",
+			"root": {
+				"split": "beside",
+				"children": [
+					{
+						"weight": 0.1,
+						"node": { "pane": "trm_02", "name": "api" },
+						"min_columns": 20
+					},
+					{ "weight": 449.97586460708476, "node": { "pane": "trm_03" } }
+				],
+				"synchronized": false
+			},
+			"colour": { "bold": true, "index": 4 }
+		},
+		{
+			"id": "tab_02",
+			"kind": "takeover",
+			"terminal": "trm_05",
+			"pinned": true
+		}
+	],
+	"preset": null
+}
