@@ -1,6 +1,7 @@
 //! `fold` turns Thread log entries into the items a View shows. Worked examples first, then
 //! the properties every client relies on: a snapshot plus the entries after it gives the
-//! same items as every entry one at a time, and every entry survives the wire unchanged.
+//! same items as every entry one at a time, a tail window agrees with the whole log, and every
+//! entry survives the wire unchanged.
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -903,6 +904,30 @@ proptest! {
         let resumed = log[split..].iter().fold(snapshot, fold);
 
         prop_assert_eq!(resumed, one_at_a_time);
+    }
+
+    /// Every item but one: an unknown patch to an item before the window adds no placeholder.
+    #[test]
+    fn a_tail_window_and_the_items_before_it_make_the_whole_log(
+        log in log(),
+        split in any::<prop::sample::Index>(),
+        tail in 1..4_usize,
+    ) {
+        let whole = log.iter().fold(Items::new(), fold);
+
+        let split = split.index(log.len() + 1);
+        let snapshot = log[..split].iter().fold(Items::new(), fold);
+        let before_the_tail = snapshot.len().saturating_sub(tail);
+        let window: Items = snapshot.into_iter().skip(before_the_tail).collect();
+        let window = log[split..].iter().fold(window, fold);
+
+        let oldest = window.as_slice().first().map(|item| &item.id);
+        let older = whole.as_slice().iter().take_while(|item| Some(&item.id) != oldest);
+        let joined: Items = older.cloned().chain(window.clone()).collect();
+
+        let missed = |item: &Item| item.id.as_str().contains('#') && joined.get(&item.id).is_none();
+        let expected: Items = whole.into_iter().filter(|item| !missed(item)).collect();
+        prop_assert_eq!(joined, expected);
     }
 
     #[test]

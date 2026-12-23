@@ -160,6 +160,16 @@ impl ThreadLogSource for InMemorySteady {
         let items = entries.fold(Items::new(), fold);
         Some(ThreadLogSnapshot { cursor, items })
     }
+
+    fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items> {
+        let storage = self.storage.borrow();
+        let log = storage
+            .thread_logs
+            .get(thread_id)
+            .filter(|log| log.epoch == cursor.epoch)?;
+        let entries = log.entries.iter().filter(|entry| entry.seq <= cursor.seq);
+        Some(entries.fold(Items::new(), fold))
+    }
 }
 
 impl TerminalSource for InMemorySteady {
@@ -440,6 +450,7 @@ pub fn run(script: &Script) -> Result<(), String> {
                 action:
                     Action::Request { .. }
                     | Action::Subscribe { .. }
+                    | Action::LoadOlder { .. }
                     | Action::Unsubscribe { .. }
                     | Action::AttachTerminal { .. }
                     | Action::TerminalInput { .. }

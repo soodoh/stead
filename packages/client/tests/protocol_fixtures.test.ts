@@ -11,6 +11,13 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
  * and every entry must name an existing fixture file.
  */
 const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
+	"tail/epoch_replaced_mid_page.jsonl": "Tail windows are #336",
+	"tail/page.jsonl": "Tail windows are #336",
+	"tail/page_refused.jsonl": "Tail windows are #336",
+	"tail/page_within_budget.jsonl": "Tail windows are #336",
+	"tail/patches_outside_the_window.jsonl": "Tail windows are #336",
+	"tail/reconnect_mid_page.jsonl": "Tail windows are #336",
+	"tail/snapshot.jsonl": "Tail windows are #336",
 	"terminals/attach.jsonl": "Terminal streams are #338",
 	"terminals/detach.jsonl": "Terminal streams are #338",
 	"terminals/input.jsonl": "Terminal streams are #338",
