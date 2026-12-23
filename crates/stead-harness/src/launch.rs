@@ -1,4 +1,5 @@
-//! Plain-data launch specifications for headless Harness sessions (ADR 0014).
+//! Plain-data launch specifications (ADR 0014) for headless sessions, native Forks, Takeover
+//! TUIs, one-shot text generation and probes.
 //!
 //! `stead-harness` never spawns processes. Adapters return a [`LaunchSpec`] describing the
 //! binary, arguments, environment, working directory, and any files to write into the
@@ -11,9 +12,27 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::NativeSessionId;
+use crate::event::{Anchor, NativeSessionId};
+use crate::time::Timestamp;
 
-/// Whether a headless launch starts a new Harness session or resumes an existing one.
+/// What a Harness profile sets for everything it launches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchProfile {
+    /// Optional binary path override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<PathBuf>,
+    /// Extra CLI arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+    /// Environment variables.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Profile home directory, when isolated from the user's default home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dir: Option<PathBuf>,
+}
+
+/// Whether a headless launch starts a new Harness session, resumes an existing one or forks one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HeadlessSession {
@@ -29,6 +48,17 @@ pub enum HeadlessSession {
         /// Native session id to resume.
         session_id: NativeSessionId,
     },
+    /// Fork an existing Harness session natively into a new one.
+    Fork {
+        /// Native session id of the session to fork.
+        parent_session_id: NativeSessionId,
+        /// The last item of the parent that the new session keeps, or `None` to keep them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Anchor>,
+        /// Optional caller-chosen id of the new session, for harnesses that accept one upfront.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<NativeSessionId>,
+    },
 }
 
 /// Inputs Steady provides when asking an adapter for a headless [`LaunchSpec`].
@@ -36,52 +66,56 @@ pub enum HeadlessSession {
 pub struct HeadlessLaunchRequest {
     /// Working directory for the Harness process.
     pub cwd: PathBuf,
-    /// Whether to start a new session or resume an existing one.
+    /// Whether to start a new session, resume an existing one or fork one.
     pub session: HeadlessSession,
-    /// Optional binary path override from the Harness profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binary: Option<PathBuf>,
-    /// Extra CLI arguments configured on the Harness profile.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_args: Vec<String>,
-    /// Environment variables configured on the Harness profile.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
-    /// Profile home directory, when isolated from the user's default home.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home_dir: Option<PathBuf>,
+    /// What the Harness profile sets.
+    #[serde(flatten)]
+    pub profile: LaunchProfile,
 }
 
 impl HeadlessLaunchRequest {
     /// Creates a request to start a new headless Harness session in `cwd`.
     pub fn new_session(cwd: impl Into<PathBuf>) -> Self {
-        Self {
-            cwd: cwd.into(),
-            session: HeadlessSession::New { session_id: None },
-            binary: None,
-            extra_args: Vec::new(),
-            env: BTreeMap::new(),
-            home_dir: None,
-        }
+        Self::for_session(cwd, HeadlessSession::New { session_id: None })
     }
 
     /// Creates a request to resume an existing headless Harness session in `cwd`.
     pub fn resume(cwd: impl Into<PathBuf>, session_id: NativeSessionId) -> Self {
+        Self::for_session(cwd, HeadlessSession::Resume { session_id })
+    }
+
+    /// Creates a request to fork a Harness session in `cwd`, keeping its items up to and
+    /// including the one `at` the anchor, or all of them.
+    pub fn fork(
+        cwd: impl Into<PathBuf>,
+        parent_session_id: NativeSessionId,
+        at: Option<Anchor>,
+    ) -> Self {
+        let session = HeadlessSession::Fork {
+            parent_session_id,
+            at,
+            session_id: None,
+        };
+        Self::for_session(cwd, session)
+    }
+
+    fn for_session(cwd: impl Into<PathBuf>, session: HeadlessSession) -> Self {
         Self {
             cwd: cwd.into(),
-            session: HeadlessSession::Resume { session_id },
-            binary: None,
-            extra_args: Vec::new(),
-            env: BTreeMap::new(),
-            home_dir: None,
+            session,
+            profile: LaunchProfile::default(),
         }
     }
 
-    /// Sets an upfront session id when starting a new session.
+    /// Sets an upfront session id when starting a new session or forking one.
     #[must_use]
     pub fn with_session_id(mut self, session_id: NativeSessionId) -> Self {
-        if let HeadlessSession::New { session_id: slot } = &mut self.session {
-            *slot = Some(session_id);
+        match &mut self.session {
+            HeadlessSession::New { session_id: slot }
+            | HeadlessSession::Fork {
+                session_id: slot, ..
+            } => *slot = Some(session_id),
+            HeadlessSession::Resume { .. } => {}
         }
         self
     }
@@ -89,16 +123,95 @@ impl HeadlessLaunchRequest {
     /// Overrides the Harness executable path or binary name.
     #[must_use]
     pub fn with_binary(mut self, binary: impl Into<PathBuf>) -> Self {
-        self.binary = Some(binary.into());
+        self.profile.binary = Some(binary.into());
         self
     }
 
     /// Sets the profile home directory.
     #[must_use]
     pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
-        self.home_dir = Some(home_dir.into());
+        self.profile.home_dir = Some(home_dir.into());
         self
     }
+}
+
+/// Inputs for a [`LaunchSpec`] that opens the Harness's own TUI in a Terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverLaunchRequest {
+    /// Working directory for the Harness process.
+    pub cwd: PathBuf,
+    /// The session to open for a Takeover, or `None` for a sign-in Terminal, which has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<NativeSessionId>,
+    /// What the Harness profile sets.
+    #[serde(flatten)]
+    pub profile: LaunchProfile,
+}
+
+/// Inputs for a [`LaunchSpec`] that generates one text, prints it and exits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneShotLaunchRequest {
+    /// Working directory for the Harness process.
+    pub cwd: PathBuf,
+    /// The Harness's name for the model to use.
+    pub model: String,
+    /// What to ask the model.
+    pub prompt: String,
+    /// What the Harness profile sets.
+    #[serde(flatten)]
+    pub profile: LaunchProfile,
+}
+
+/// Inputs for a [`LaunchSpec`] that asks the Harness about itself, prints the answer and exits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeLaunchRequest {
+    /// Working directory for the Harness process.
+    pub cwd: PathBuf,
+    /// What to ask.
+    pub probe: ProbeKind,
+    /// What the Harness profile sets.
+    #[serde(flatten)]
+    pub profile: LaunchProfile,
+}
+
+/// What a probe asks a Harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProbeKind {
+    /// Its version, as `pi --version` does.
+    Version,
+    /// How much of the account's quota is used, as `agy usage` does.
+    Usage,
+}
+
+/// What a probe found out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProbeReport {
+    /// The answer to [`ProbeKind::Version`].
+    Version {
+        /// The Harness version.
+        version: String,
+    },
+    /// The answer to [`ProbeKind::Usage`].
+    Usage {
+        /// Every quota the Harness reports.
+        windows: Vec<UsageWindow>,
+    },
+}
+
+/// One quota of an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    /// The Harness's name for the quota.
+    pub name: String,
+    /// How much of it is used, in percent.
+    pub used_percent: u8,
+    /// When it resets, if the Harness says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<Timestamp>,
 }
 
 /// A file an adapter asks Steady to write into the Harness profile's home directory before
@@ -191,3 +304,27 @@ impl fmt::Display for LaunchError {
 }
 
 impl std::error::Error for LaunchError {}
+
+/// Error returned when an adapter can't make sense of what a one-shot or probe printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutputError {
+    /// The adapter has no such launch, so it can't parse its output either.
+    Unsupported(String),
+    /// The output isn't in the expected format.
+    Malformed(String),
+    /// The Harness printed an error instead of an answer.
+    Failed(String),
+}
+
+impl fmt::Display for OutputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(what) => write!(f, "unsupported harness output: {what}"),
+            Self::Malformed(reason) => write!(f, "malformed harness output: {reason}"),
+            Self::Failed(error) => write!(f, "the harness reported an error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for OutputError {}
