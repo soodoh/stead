@@ -17,8 +17,8 @@ use stead_harness::event::{
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, ProbeKind, ProbeLaunchRequest, ProbeReport, StateFile,
-    TakeoverLaunchRequest, UsageWindow,
+    OneShotLaunchRequest, ProbeKind, ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
+    StateFile, UsageWindow,
 };
 use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionEvent};
 use stead_harness::request::{
@@ -731,7 +731,6 @@ fn subagent_events_name_the_subagent_apart_from_the_scope_that_started_it() {
 fn session_mode_model_command_and_notice_events_roundtrip() {
     for (cause, expected) in [
         (SwitchCause::FreshSession, "fresh_session"),
-        (SwitchCause::Takeover, "takeover"),
         (SwitchCause::Fork, "fork"),
         (SwitchCause::Harness, "harness"),
     ] {
@@ -980,7 +979,7 @@ fn a_fork_launch_names_the_parent_session_and_the_anchor() {
 }
 
 #[test]
-fn takeover_one_shot_and_probe_requests_carry_the_profile() {
+fn sign_in_one_shot_and_probe_requests_carry_the_profile() {
     let profile = LaunchProfile {
         binary: Some(PathBuf::from("/opt/claude")),
         extra_args: vec!["--verbose".to_owned()],
@@ -988,28 +987,21 @@ fn takeover_one_shot_and_probe_requests_carry_the_profile() {
         home_dir: Some(PathBuf::from("/homes/work")),
     };
     assert_json_roundtrip(
-        &TakeoverLaunchRequest {
+        &SignInLaunchRequest {
             cwd: PathBuf::from("/repo"),
-            session_id: Some(NativeSessionId::new("sess-1")),
-            state_dir: Some(PathBuf::from("/state")),
             profile: profile.clone(),
         },
         json!({
             "cwd": "/repo",
-            "session_id": "sess-1",
-            "state_dir": "/state",
             "binary": "/opt/claude",
             "extra_args": ["--verbose"],
             "env": { "A": "1" },
             "home_dir": "/homes/work"
         }),
     );
-    // A sign-in Terminal has no session.
     assert_json_roundtrip(
-        &TakeoverLaunchRequest {
+        &SignInLaunchRequest {
             cwd: PathBuf::from("/repo"),
-            session_id: None,
-            state_dir: None,
             profile: LaunchProfile::default(),
         },
         json!({ "cwd": "/repo" }),
