@@ -137,7 +137,8 @@ pub enum RequestBody {
 }
 
 impl RequestBody {
-    /// Whether this request changes anything, and so must carry a `client_request_id`.
+    /// Whether this request changes anything that outlives the connection's own subscriptions,
+    /// and so must carry a `client_request_id`.
     pub fn mutates(&self) -> bool {
         match self {
             Self::Ping

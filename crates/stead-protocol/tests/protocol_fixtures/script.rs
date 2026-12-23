@@ -20,9 +20,10 @@
 //!   - `terminals` (by default none) are the Terminals Steady has, each with its
 //!     `terminal_id`, its `size` (`columns` and `rows`), and the `screen` it starts with, as
 //!     bytes. Its program echoes its input, as a shell's line editor does, and prints what
-//!     `terminal_output` steps say. Its snapshot is every byte it has shown, starting with
-//!     `screen`: played into an empty mirror, they draw what the Terminal shows. Its size
-//!     follows the View with the latest attach, resize or input.
+//!     `terminal_output` steps say. Its snapshot is `CSI 8 ; rows ; columns t`, which sets a
+//!     terminal's size, then every byte it has shown, starting with `screen`: so it says at
+//!     which size and which point in the output it was taken. Its size follows the View with
+//!     the latest attach, resize or input.
 //!   - `outcomes` (by default none) are what Steady's request handler answers the requests of
 //!     Steady core's features with, in order: each a response's `result` or `error`.
 //!   - `client` configures the client that the client run plays: the `protocol_major` it
@@ -37,9 +38,10 @@
 //!   `server` may also set `snapshot_chunk_bytes`, the session's snapshot chunk budget; 1
 //!   puts each item in a chunk of its own.
 //!
-//!   Apart from the Thread logs and the Terminals, the in-memory storage starts empty. Its request handler
-//!   answers `test_increment` by adding one to a counter, and any other request with the next
-//!   of `outcomes`. It records the response to a mutating request for dedupe.
+//!   Apart from the Thread logs and the Terminals, the in-memory storage starts empty. Its
+//!   request handler answers `test_increment` by adding one to a counter, and any other
+//!   request with the next of `outcomes`. It records the response to a mutating request for
+//!   dedupe.
 //! - `server`: the server sends `frame`, a JSON control frame.
 //! - `client`: the client sends `frame`, a JSON control frame.
 //! - `server_stream`: the server sends a binary stream frame, with this `stream_id` and
@@ -53,7 +55,7 @@
 //!   database restore would, with a new `epoch` and `entries` (and no `snapshot_seq`); then
 //!   Steady tells the session the log changed.
 //! - `terminal_output`: the program in the Terminal `terminal_id` prints `bytes`.
-//! - `terminal_resize`: a View on another connection makes the Terminal `terminal_id` this
+//! - `other_view_resizes`: a View on another connection makes the Terminal `terminal_id` this
 //!   `size`, by having its latest input.
 //! - `client_event`: the client state `event` the client emits at this point.
 //! - `action`: the client API `action` taken at this point, tagged by its `type`:
@@ -81,7 +83,8 @@
 //! and client state events are the expected outputs, and actions drive the client API.
 //! The server run skips `client_event` steps and the actions that only drive the client;
 //! the client run skips `append`, `replace_thread_log`, `terminal_output` and
-//! `terminal_resize`, which only drive Steady, and `advance_clock`, since the client's clock only paces its reconnects.
+//! `other_view_resizes`, which only drive Steady, and `advance_clock`, since the
+//! client's clock only paces its reconnects.
 #![allow(
     dead_code,
     reason = "the server run (stead-protocol) and the client run (stead-client) each read only their side's fields"
@@ -250,7 +253,7 @@ pub enum Step {
         terminal_id: TerminalId,
         bytes: Hex,
     },
-    TerminalResize {
+    OtherViewResizes {
         terminal_id: TerminalId,
         size: TerminalSize,
     },

@@ -46,13 +46,14 @@ struct Storage {
 /// A Terminal whose program echoes its input.
 struct Terminal {
     size: TerminalSize,
-    /// Every byte it has shown, which is its snapshot.
+    /// Every byte it has shown.
     shown: Vec<u8>,
     /// The size of each View attached to it.
     views: BTreeMap<TerminalViewId, TerminalSize>,
 }
 
 /// What Steady core tells the session of one View's Terminal.
+#[derive(Clone)]
 enum TerminalEvent {
     Output(Vec<u8>),
     Resync(TerminalSnapshot),
@@ -70,7 +71,11 @@ impl Terminal {
     fn snapshot(&self) -> TerminalSnapshot {
         TerminalSnapshot {
             size: self.size,
-            bytes: self.shown.clone(),
+            bytes: [
+                format!("\x1b[8;{};{}t", self.size.rows, self.size.columns).as_bytes(),
+                &self.shown,
+            ]
+            .concat(),
         }
     }
 }
@@ -86,12 +91,8 @@ impl Storage {
     fn show(&mut self, terminal_id: &TerminalId, bytes: &[u8]) {
         let terminal = self.terminal(terminal_id);
         terminal.shown.extend_from_slice(bytes);
-        let views: Vec<TerminalViewId> = terminal.views.keys().copied().collect();
-        self.terminal_events.extend(
-            views
-                .into_iter()
-                .map(|view| (view, TerminalEvent::Output(bytes.to_vec()))),
-        );
+        let output = TerminalEvent::Output(bytes.to_vec());
+        self.tell_views(terminal_id, &output);
     }
 
     /// The Terminal takes `size`. If that changes it, every View starts over.
@@ -101,13 +102,14 @@ impl Storage {
             return;
         }
         terminal.size = size;
-        let snapshot = terminal.snapshot();
-        let views: Vec<TerminalViewId> = terminal.views.keys().copied().collect();
-        self.terminal_events.extend(
-            views
-                .into_iter()
-                .map(|view| (view, TerminalEvent::Resync(snapshot.clone()))),
-        );
+        let resync = TerminalEvent::Resync(terminal.snapshot());
+        self.tell_views(terminal_id, &resync);
+    }
+
+    fn tell_views(&mut self, terminal_id: &TerminalId, event: &TerminalEvent) {
+        let views = self.terminals[terminal_id].views.keys();
+        self.terminal_events
+            .extend(views.map(|&view| (view, event.clone())));
     }
 }
 
@@ -391,7 +393,7 @@ pub fn run(script: &Script) -> Result<(), String> {
                 deliver_terminal_events(&storage, &mut session);
                 continue;
             }
-            Step::TerminalResize { terminal_id, size } => {
+            Step::OtherViewResizes { terminal_id, size } => {
                 storage.borrow_mut().resize(terminal_id, *size);
                 deliver_terminal_events(&storage, &mut session);
                 continue;

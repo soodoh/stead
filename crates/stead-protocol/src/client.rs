@@ -182,8 +182,8 @@ pub enum ClientEvent {
         #[serde(serialize_with = "hex")]
         snapshot: Vec<u8>,
     },
-    /// An attached Terminal's size changed, or its View fell behind. The app replaces its
-    /// mirror with a new one of this size, built from the snapshot.
+    /// An attached Terminal's size changed. The app replaces its mirror with a new one of this
+    /// size, built from the snapshot.
     TerminalResync {
         /// The subscription.
         subscription_id: SubscriptionId,
@@ -698,17 +698,21 @@ impl ClientSession {
     }
 
     fn handle_terminal_resync(&mut self, resync: TerminalResync) {
-        let attached = self
-            .terminal_mut(resync.subscription_id)
-            .is_some_and(|terminal| !matches!(terminal.state, TerminalState::Detached));
-        if attached {
-            self.start_terminal_snapshot(
-                resync.subscription_id,
-                SnapshotCause::Resync,
-                resync.size,
-                resync.snapshot_len,
-            );
-        }
+        let Some(terminal) = self.terminal_mut(resync.subscription_id) else {
+            return;
+        };
+        let cause = match &terminal.state {
+            TerminalState::Detached => return,
+            // It replaces a snapshot the app hasn't seen, so what that one was for still stands.
+            TerminalState::Snapshot(replaced) => replaced.cause,
+            TerminalState::Live => SnapshotCause::Resync,
+        };
+        self.start_terminal_snapshot(
+            resync.subscription_id,
+            cause,
+            resync.size,
+            resync.snapshot_len,
+        );
     }
 
     /// The server says that a snapshot of `len` bytes follows for a Terminal, in place of

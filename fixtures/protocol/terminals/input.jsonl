@@ -5,9 +5,9 @@
 {"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
 {"step":"action","action":{"type":"attach_terminal","terminal_id":"01KCRT0000TERM000000000001","size":{"columns":80,"rows":24}}}
 {"step":"client","frame":{"type":"request","id":1,"body":{"type":"subscribe","subscription_id":1,"stream":{"type":"terminal","terminal_id":"01KCRT0000TERM000000000001","size":{"columns":80,"rows":24}}}}}
-{"step":"server","frame":{"type":"response","id":1,"result":{"type":"terminal_attached","size":{"columns":80,"rows":24},"snapshot_len":19}}}
-{"step":"server_stream","stream_id":1,"bytes":"1b5b33326d7e2f73746561641b5b306d202420"}
-{"step":"client_event","event":{"type":"terminal_attached","subscription_id":1,"size":{"columns":80,"rows":24},"snapshot":"1b5b33326d7e2f73746561641b5b306d202420"}}
+{"step":"server","frame":{"type":"response","id":1,"result":{"type":"terminal_attached","size":{"columns":80,"rows":24},"snapshot_len":29}}}
+{"step":"server_stream","stream_id":1,"bytes":"1b5b383b32343b3830741b5b33326d7e2f73746561641b5b306d202420"}
+{"step":"client_event","event":{"type":"terminal_attached","subscription_id":1,"size":{"columns":80,"rows":24},"snapshot":"1b5b383b32343b3830741b5b33326d7e2f73746561641b5b306d202420"}}
 {"step":"action","action":{"type":"terminal_input","subscription_id":1,"bytes":"6c730d"}}
 {"step":"client_stream","stream_id":1,"bytes":"6c730d"}
 {"step":"server_stream","stream_id":1,"bytes":"6c730d"}

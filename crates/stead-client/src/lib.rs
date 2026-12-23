@@ -10,8 +10,8 @@
 //! The app talks to it through a small interface: [`Client::request`],
 //! [`Client::subscribe_thread_log`], [`Client::attach_terminal`],
 //! [`Client::resize_terminal`] and [`Client::unsubscribe`] go out now or on the next
-//! connection, [`Client::terminal_input`] goes out now or never, and everything that happens comes back as [`ClientEvent`]s on
-//! [`Client::events`].
+//! connection, [`Client::terminal_input`] goes out now or never, and everything that happens
+//! comes back as [`ClientEvent`]s on [`Client::events`].
 //!
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
 //! [`local_socket_path`]. [`Client::with_dialer`] takes any other transport, such as the

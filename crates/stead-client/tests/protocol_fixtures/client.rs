@@ -127,7 +127,7 @@ pub fn run(script: &Script) -> Result<(), String> {
             Step::Append { .. }
             | Step::ReplaceThreadLog { .. }
             | Step::TerminalOutput { .. }
-            | Step::TerminalResize { .. }
+            | Step::OtherViewResizes { .. }
             | Step::Action {
                 action: Action::AdvanceClock { .. },
             } => {}

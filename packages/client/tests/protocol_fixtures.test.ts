@@ -13,7 +13,6 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
 const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
 	"terminals/attach.jsonl": "Terminal streams are #338",
 	"terminals/detach.jsonl": "Terminal streams are #338",
-	"terminals/empty_snapshot.jsonl": "Terminal streams are #338",
 	"terminals/input.jsonl": "Terminal streams are #338",
 	"terminals/latest_input_sets_the_size.jsonl": "Terminal streams are #338",
 	"terminals/reconnect.jsonl": "Terminal streams are #338",

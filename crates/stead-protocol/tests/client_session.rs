@@ -1,6 +1,6 @@
 //! The client session core, where the conformance fixtures can't reach: an owner that
 //! reconnects before draining every output, a resync in the middle of a Terminal's snapshot,
-//! and input too long for one frame.
+//! an empty snapshot, and input too long for one frame.
 
 use stead_protocol::client::{ClientConfig, ClientEvent, ClientSession, Output};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
@@ -85,7 +85,7 @@ fn attaching(snapshot_len: u64) -> (ClientSession, SubscriptionId, Frame) {
 }
 
 #[test]
-fn a_resync_replaces_a_snapshot_that_is_still_arriving() {
+fn a_resync_replaces_an_attachs_snapshot_that_is_still_arriving() {
     let (mut session, subscription_id, answer) = attaching(8);
     let bytes = |bytes: &[u8]| Frame::Stream {
         stream_id: subscription_id,
@@ -105,7 +105,7 @@ fn a_resync_replaces_a_snapshot_that_is_still_arriving() {
     assert_eq!(
         drain(&mut session),
         [
-            Output::Event(ClientEvent::TerminalResync {
+            Output::Event(ClientEvent::TerminalAttached {
                 subscription_id,
                 size: size(120, 40),
                 snapshot: b"fresh".to_vec(),
@@ -115,6 +115,20 @@ fn a_resync_replaces_a_snapshot_that_is_still_arriving() {
                 bytes: b"live".to_vec(),
             }),
         ]
+    );
+}
+
+#[test]
+fn a_terminal_with_an_empty_snapshot_is_attached_at_once() {
+    let (mut session, subscription_id, answer) = attaching(0);
+    session.handle_frame(answer);
+    assert_eq!(
+        drain(&mut session),
+        [Output::Event(ClientEvent::TerminalAttached {
+            subscription_id,
+            size: size(80, 24),
+            snapshot: Vec::new(),
+        })]
     );
 }
 

@@ -5,8 +5,8 @@
 //! [`subscribe`](crate::request::RequestBody::Subscribe) request with a [`SubscriptionId`]
 //! it picks and the [`Stream`] it wants, and the server answers `subscribed`, or
 //! `terminal_attached` for a Terminal. Every frame the subscription then delivers carries
-//! that id, and a binary stream frame reuses it as its stream id. An [`unsubscribe`](crate::request::RequestBody::Unsubscribe) request ends
-//! it.
+//! that id, and a binary stream frame reuses it as its stream id. An
+//! [`unsubscribe`](crate::request::RequestBody::Unsubscribe) request ends it.
 //!
 //! A stream that can resume does so from a [`Cursor`]. The server resumes with the events
 //! after the cursor, then live events. It sends a snapshot instead when the client sends no
@@ -152,8 +152,8 @@ pub struct ThreadLogEntry {
     pub entry: Entry,
 }
 
-/// A Terminal's size changed, or the View fell behind: the View starts over from a fresh
-/// snapshot, whose bytes follow in binary frames.
+/// A Terminal's size changed, so the View starts over from a fresh snapshot, whose bytes
+/// follow in binary frames.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TerminalResync {

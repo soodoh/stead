@@ -642,8 +642,8 @@ export type TabId = string;
 export type TerminalId = string;
 
 /**
- * A Terminal's size changed, or the View fell behind: the View starts over from a fresh
- * snapshot, whose bytes follow in binary frames.
+ * A Terminal's size changed, so the View starts over from a fresh snapshot, whose bytes
+ * follow in binary frames.
  */
 export type TerminalResync = { 
 /**

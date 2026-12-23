@@ -18,10 +18,11 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, ThreadId};
 use stead_protocol::{ControlFrame, Nonce, Timestamp};
 
-/// Steady core with one blank Terminal, which records the Views attached to it.
+/// Steady core with one blank Terminal, which records the attaches and detaches it is told of.
 #[derive(Clone, Default)]
 struct Steady {
     attached: Rc<RefCell<Vec<TerminalViewId>>>,
+    detached: Rc<RefCell<Vec<TerminalViewId>>>,
 }
 
 impl TerminalSource for Steady {
@@ -39,7 +40,9 @@ impl TerminalSource for Steady {
 
     fn terminal_input(&mut self, _: TerminalViewId, _: &TerminalId, _: Vec<u8>) {}
 
-    fn detach_terminal(&mut self, _: TerminalViewId, _: &TerminalId) {}
+    fn detach_terminal(&mut self, view: TerminalViewId, _: &TerminalId) {
+        self.detached.borrow_mut().push(view);
+    }
 }
 
 impl BuildMismatchPolicy for Steady {
@@ -169,6 +172,7 @@ fn what_was_meant_for_a_detached_view_never_reaches_the_one_that_reuses_its_id()
         &[first, second] => (first, second),
         views => panic!("expected two attaches, not {views:?}"),
     };
+    assert_eq!(*steady.detached.borrow(), [first]);
 
     session.terminal_output(first, b"stale");
     session.terminal_resync(first, &blank(TerminalSize::new(120, 40).unwrap()));

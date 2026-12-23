@@ -74,7 +74,7 @@ export type FixtureStep =
 			entries: unknown[];
 	  }
 	| { step: "terminal_output"; terminal_id: TerminalId; bytes: string }
-	| { step: "terminal_resize"; terminal_id: TerminalId; size: TerminalSize }
+	| { step: "other_view_resizes"; terminal_id: TerminalId; size: TerminalSize }
 	| { step: "client_event"; event: unknown }
 	| { step: "action"; action: FixtureAction };
 
@@ -92,7 +92,7 @@ const KNOWN_STEPS = new Set([
 	"append",
 	"replace_thread_log",
 	"terminal_output",
-	"terminal_resize",
+	"other_view_resizes",
 	"client_event",
 	"action",
 ]);
@@ -319,7 +319,7 @@ export function playScriptAgainstClient(
 				case "append":
 				case "replace_thread_log":
 				case "terminal_output":
-				case "terminal_resize": {
+				case "other_view_resizes": {
 					// Server-side setup/mutation steps are ignored in client mode.
 					break;
 				}
