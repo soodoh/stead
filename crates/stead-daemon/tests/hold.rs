@@ -1053,3 +1053,12 @@ fn a_link_shim_cannot_do_what_steady_does() {
     steady.acknowledge(exit_seq).unwrap();
     assert_eq!(steady.next_message_timeout(TIMEOUT).unwrap(), None);
 }
+
+#[test]
+fn a_link_shim_with_no_holder_to_reach_fails() {
+    let scratch = Scratch::new("nohold");
+    let error = LinkClient::connect(scratch.root.join("gone.sock"))
+        .err()
+        .expect("connect must fail");
+    assert!(matches!(error, ClientError::Io(_)), "{error}");
+}

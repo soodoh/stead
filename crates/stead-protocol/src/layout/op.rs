@@ -35,8 +35,8 @@ pub enum LayoutOp {
         /// The Terminal the new Pane shows.
         terminal: TerminalId,
     },
-    /// Removes a Terminal and what showed it: its Pane or the conversation Pane. A split left with one child gives way to that child, and a Tab left with no Pane
-    /// closes.
+    /// Removes a Terminal and the Pane that showed it. A split left with one child gives way
+    /// to that child, and a Tab left with no Pane closes.
     RemoveTerminal {
         /// The Terminal to remove.
         terminal: TerminalId,

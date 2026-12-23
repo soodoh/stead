@@ -1000,6 +1000,13 @@ fn sign_in_one_shot_and_probe_requests_carry_the_profile() {
         }),
     );
     assert_json_roundtrip(
+        &SignInLaunchRequest {
+            cwd: PathBuf::from("/repo"),
+            profile: LaunchProfile::default(),
+        },
+        json!({ "cwd": "/repo" }),
+    );
+    assert_json_roundtrip(
         &OneShotLaunchRequest {
             cwd: PathBuf::from("/tmp"),
             model: "haiku".to_owned(),
