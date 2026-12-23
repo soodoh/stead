@@ -9,7 +9,8 @@
 //! - **Paths, email addresses, secrets and AWS resource names** get placeholders, including
 //!   ones that Claude split across streamed fragments.
 //! - **What describes the recording machine** (command, skill, plugin and model catalogues,
-//!   the user's settings, the account, clocks and thinking signatures) is blanked.
+//!   the user's settings, the account, clocks, thinking signatures and encrypted reasoning) is
+//!   blanked.
 //!
 //! A line that can't be read is an error, so nothing is written unscrubbed.
 
@@ -377,6 +378,8 @@ fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<St
         "rate_limit_info" if kind == "rate_limit_event" => "{}",
         "signature" if kind == "thinking" || kind == "signature_delta" => "\"signature\"",
         "data" if kind == "redacted_thinking" => "\"redacted\"",
+        // What opencode keeps of a provider's encrypted reasoning.
+        "reasoningDetails" => "[]",
         "timestamp" | "written_at" if value.starts_with('"') => "\"1970-01-01T00:00:00.000Z\"",
         _ if (key.ends_with("_ms") || key.ends_with("Ms")) && is_number => "0",
         _ => return None,
@@ -545,6 +548,15 @@ mod tests {
         let line =
             r#"{"stdout":{"type":"result","zeta":1.50,"alpha":"a\/b é","list":[true,null]}}"#;
         assert_eq!(scrubbed(&[line], &[]), [line]);
+    }
+
+    #[test]
+    fn encrypted_reasoning_is_blanked() {
+        let line = r#"{"session_part":{"native":{"reasoningDetails":[{"data":"o2d2ZXJz"}]}}}"#;
+        assert_eq!(
+            scrubbed(&[line], &[]),
+            [r#"{"session_part":{"native":{"reasoningDetails":[]}}}"#]
+        );
     }
 
     #[test]
