@@ -919,7 +919,7 @@ name: string | null,
 /**
  * Its Pane, or the split that holds its Panes.
  */
-root: LayoutNode, });
+root: LayoutNode, } | { kind: string, [key: string]: JsonValue, });
 
 /**
  * A Tab's id, unique within its Thread's layout. Whoever adds the Tab picks it.
