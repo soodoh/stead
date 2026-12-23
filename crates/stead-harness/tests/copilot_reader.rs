@@ -4,6 +4,9 @@
 //!
 //! The recording is one session that used a Subagent and was resumed once, and a Fork of it.
 
+#[path = "session_checks/mod.rs"]
+mod session_checks;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -145,15 +148,8 @@ fn every_event_has_an_anchor_and_a_time() {
 }
 
 #[test]
-fn a_read_after_an_anchor_returns_only_what_came_later() {
-    let reader = CopilotReader::new(home());
-    let all = read(SESSION);
-    let (end, anchor) = first_turn_end(&all);
-    let rest = reader.read(&id(SESSION), Some(&anchor)).unwrap();
-    assert_eq!(rest, all[end + 1..]);
-
-    let last = all.last().unwrap().event.anchor.clone().unwrap();
-    assert_eq!(reader.read(&id(SESSION), Some(&last)).unwrap(), []);
+fn pinned_sessions_pass_the_checks_of_every_reader() {
+    session_checks::check_home(&CopilotReader::new(home()));
 }
 
 #[test]
@@ -285,7 +281,7 @@ fn turn_end(number: u32) -> String {
 }
 
 fn sketch_of(home: &TempHome) -> Vec<String> {
-    sketch(&home.reader().read(&id(SESSION), None).unwrap())
+    sketch(&session_checks::check_session(&home.reader(), &id(SESSION)))
 }
 
 #[test]
@@ -396,6 +392,8 @@ fn a_turn_that_autopilot_marks_done_is_completed() {
     );
 }
 
+/// Predates the shell-command rule in `stead_harness::reader` (#462), which says a shell command
+/// the user ran outside a Turn starts no Turn and leaves none open.
 #[test]
 fn a_command_the_user_runs_is_a_tool_call_in_a_turn_of_its_own() {
     let home = TempHome::new();

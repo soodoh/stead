@@ -6,6 +6,7 @@ use stead_harness::reader::{FlagReason, ReaderError, SessionEvent, SessionReader
 use stead_harness::{Anchor, EventKind, NativeSessionId, ToolCallStatus};
 
 use crate::home::{Home, fixtures};
+use crate::session_checks::{check_growth, check_home};
 
 pub const MAIN: &str = "00000000-0000-4000-8000-000000000001";
 pub const SUBAGENT: &str = "00000000-0000-4000-8000-000000000002";
@@ -38,26 +39,23 @@ fn pinned_conversations_give_the_pinned_events() {
     }
 }
 
-/// A catch-up may start after any step, also between a tool call and its result or after a step
-/// that the transcript skips.
 #[test]
-fn reading_from_an_anchor_gives_the_rest_of_the_whole_read() {
+fn pinned_conversations_pass_the_checks_of_every_reader() {
     let home = Home::pinned();
-    for (conversation, last_step) in [(MAIN, 15), (SUBAGENT, 5), (FORK, 11)] {
-        let whole = read(&home, conversation, None);
-        for after in 0..=last_step {
-            let is_later = |event: &&SessionEvent| {
-                let anchor = event.event.anchor.as_ref().unwrap();
-                anchor.value.parse::<u64>().unwrap() > after
-            };
-            let rest: Vec<SessionEvent> = whole.iter().filter(is_later).cloned().collect();
-            assert_eq!(
-                read(&home, conversation, Some(after)),
-                rest,
-                "{conversation} after step {after}"
-            );
-        }
+    let reader = home.reader();
+    check_home(&reader);
+    for conversation in [MAIN, SUBAGENT, FORK] {
+        check_growth(&reader, &NativeSessionId::new(conversation));
     }
+}
+
+/// Step 12 is missing, but Steady can know it from the wire.
+#[test]
+fn a_catch_up_can_start_after_a_step_the_transcript_skips() {
+    let home = Home::pinned();
+    let rest = read(&home, MAIN, Some(12));
+    assert!(!rest.is_empty());
+    assert_eq!(rest, read(&home, MAIN, Some(11)));
 }
 
 #[test]

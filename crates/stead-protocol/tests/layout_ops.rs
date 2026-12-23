@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use stead_protocol::layout::{
     LayoutOp, LayoutRefusal, LayoutViolation, MAX_SPLIT_DEPTH, MoveDirection, Reapplied,
-    SplitDirection, TabId, TabKind, TabPosition, TerminalId, TerminalPlace, ThreadLayout, Weight,
+    SplitDirection, TabId, TabPosition, TerminalId, ThreadLayout, Weight,
 };
 
 fn trm(id: &str) -> TerminalId {
@@ -43,10 +43,6 @@ fn terminal_tab(id: &str, root: Value) -> Value {
     json!({ "id": id, "kind": "terminal", "name": null, "root": root })
 }
 
-fn takeover_tab(id: &str, terminal: &str) -> Value {
-    json!({ "id": id, "kind": "takeover", "terminal": terminal })
-}
-
 /// A document at revision 12.
 fn layout<const N: usize>(conversation_pane: Value, tabs: [Value; N]) -> ThreadLayout {
     let document = json!({
@@ -64,7 +60,7 @@ fn tabs<const N: usize>(tabs: [Value; N]) -> ThreadLayout {
 }
 
 /// The spec's example: the conversation Pane holds `c`, Tab `one` holds `a` beside `b` above
-/// `d`, and Tab `two` is the Takeover Tab with `t`.
+/// `d`, and Tab `two` holds `t`.
 fn example() -> ThreadLayout {
     let one = beside([
         (1.0, pane("a")),
@@ -72,15 +68,15 @@ fn example() -> ThreadLayout {
     ]);
     layout(
         json!({ "terminal": "c", "visible": false }),
-        [terminal_tab("one", one), takeover_tab("two", "t")],
+        [terminal_tab("one", one), terminal_tab("two", pane("t"))],
     )
 }
 
 /// `op` turns the valid `before` into the valid `after`.
 #[track_caller]
 fn applies(before: &ThreadLayout, op: LayoutOp, after: ThreadLayout) {
-    assert_eq!(before.validate(|_, _| true), Ok(()));
-    assert_eq!(after.validate(|_, _| true), Ok(()));
+    assert_eq!(before.validate(|_| true), Ok(()));
+    assert_eq!(after.validate(|_| true), Ok(()));
     assert_eq!(op.apply(before), Ok(after), "{op:?}");
 }
 
@@ -92,48 +88,24 @@ fn refuses(before: &ThreadLayout, op: LayoutOp, refusal: LayoutRefusal) {
 // `validate`
 
 #[test]
-fn validate_accepts_the_example_and_asks_about_every_terminal_and_where_it_is() {
+fn validate_accepts_the_example_and_asks_about_every_terminal() {
     let mut asked = Vec::new();
-    let result = example().validate(|terminal, place| {
-        asked.push((terminal.to_string(), place));
+    let result = example().validate(|terminal| {
+        asked.push(terminal.to_string());
         true
     });
     assert_eq!(result, Ok(()));
-    let (pane, takeover) = (TerminalPlace::Pane, TerminalPlace::TakeoverTab);
-    assert_eq!(
-        asked,
-        [
-            ("c", pane),
-            ("a", pane),
-            ("b", pane),
-            ("d", pane),
-            ("t", takeover)
-        ]
-        .map(|(id, place)| (id.to_owned(), place))
-    );
+    assert_eq!(asked, ["c", "a", "b", "d", "t"]);
 }
 
 #[test]
 fn validate_rejects_a_terminal_that_the_caller_does_not_allow() {
     for id in ["c", "b", "t"] {
         assert_eq!(
-            example().validate(|terminal, _| *terminal != trm(id)),
+            example().validate(|terminal| *terminal != trm(id)),
             Err(LayoutViolation::TerminalNotAllowed(trm(id)))
         );
     }
-}
-
-#[test]
-fn validate_lets_the_caller_keep_the_takeover_terminal_in_its_own_tab() {
-    let allowed = |terminal: &TerminalId, place| {
-        (*terminal == trm("t")) == (place == TerminalPlace::TakeoverTab)
-    };
-    assert_eq!(example().validate(allowed), Ok(()));
-    let exchanged = tabs([terminal_tab("one", pane("t")), takeover_tab("two", "a")]);
-    assert_eq!(
-        exchanged.validate(allowed),
-        Err(LayoutViolation::TerminalNotAllowed(trm("t")))
-    );
 }
 
 #[test]
@@ -146,9 +118,12 @@ fn validate_rejects_a_terminal_that_appears_twice() {
             "one",
             beside([(1.0, pane("a")), (1.0, pane("a"))]),
         )]),
-        tabs([terminal_tab("one", pane("a")), takeover_tab("two", "a")]),
+        tabs([
+            terminal_tab("one", pane("a")),
+            terminal_tab("two", pane("a")),
+        ]),
     ] {
-        assert_eq!(document.validate(|_, _| true), twice);
+        assert_eq!(document.validate(|_| true), twice);
     }
 }
 
@@ -160,7 +135,7 @@ fn validate_rejects_a_split_with_fewer_than_two_children() {
         beside([(1.0, pane("a")), (1.0, below([(1.0, pane("b"))]))]),
     ] {
         assert_eq!(
-            tabs([terminal_tab("one", root)]).validate(|_, _| true),
+            tabs([terminal_tab("one", root)]).validate(|_| true),
             Err(LayoutViolation::TooFewChildren(tab("one")))
         );
     }
@@ -171,7 +146,7 @@ fn validate_rejects_a_weight_that_is_not_above_zero() {
     for weight in [0.0, -0.0, -1.0] {
         let root = beside([(1.0, pane("a")), (weight, pane("b"))]);
         assert_eq!(
-            tabs([terminal_tab("one", root)]).validate(|_, _| true),
+            tabs([terminal_tab("one", root)]).validate(|_| true),
             Err(LayoutViolation::WeightNotPositive(tab("one")))
         );
     }
@@ -180,17 +155,13 @@ fn validate_rejects_a_weight_that_is_not_above_zero() {
 }
 
 #[test]
-fn validate_rejects_a_second_takeover_tab_and_a_repeated_tab_id() {
-    assert_eq!(
-        tabs([takeover_tab("one", "a"), takeover_tab("two", "b")]).validate(|_, _| true),
-        Err(LayoutViolation::SecondTakeoverTab)
-    );
+fn validate_rejects_a_repeated_tab_id() {
     assert_eq!(
         tabs([
             terminal_tab("one", pane("a")),
             terminal_tab("one", pane("b"))
         ])
-        .validate(|_, _| true),
+        .validate(|_| true),
         Err(LayoutViolation::DuplicateTab(tab("one")))
     );
 }
@@ -210,13 +181,13 @@ fn nested(depth: usize) -> ThreadLayout {
 #[test]
 fn the_deepest_layout_still_decodes_inside_a_frame() {
     let deepest = nested(MAX_SPLIT_DEPTH);
-    assert_eq!(deepest.validate(|_, _| true), Ok(()));
+    assert_eq!(deepest.validate(|_| true), Ok(()));
     let json = serde_json::to_string(&deepest).unwrap();
     let wrapped = format!("{}{json}{}", "[".repeat(20), "]".repeat(20));
     assert!(serde_json::from_str::<Value>(&wrapped).is_ok());
 
     assert_eq!(
-        nested(MAX_SPLIT_DEPTH + 1).validate(|_, _| true),
+        nested(MAX_SPLIT_DEPTH + 1).validate(|_| true),
         Err(LayoutViolation::TooDeep(tab("one")))
     );
     for direction in [SplitDirection::Beside, SplitDirection::Below] {
@@ -224,7 +195,7 @@ fn the_deepest_layout_still_decodes_inside_a_frame() {
         // The innermost split runs `beside`, so splitting that way adds no level.
         match direction {
             SplitDirection::Beside => {
-                assert_eq!(op.apply(&deepest).unwrap().validate(|_, _| true), Ok(()));
+                assert_eq!(op.apply(&deepest).unwrap().validate(|_| true), Ok(()));
             }
             SplitDirection::Below => refuses(&deepest, op, LayoutRefusal::TooDeep(trm("p"))),
         }
@@ -360,10 +331,9 @@ fn a_share_too_small_to_halve_still_splits() {
 }
 
 #[test]
-fn the_conversation_and_takeover_panes_never_split() {
+fn the_conversation_pane_never_splits() {
     for (id, terminal, refusal) in [
         ("c", "new", LayoutRefusal::ConversationPaneNeverSplits),
-        ("t", "new", LayoutRefusal::TakeoverPaneIsFixed),
         ("gone", "new", LayoutRefusal::UnknownTerminal(trm("gone"))),
         ("a", "b", LayoutRefusal::TerminalInUse(trm("b"))),
     ] {
@@ -386,7 +356,7 @@ fn remove(terminal: &str) -> LayoutOp {
 #[test]
 fn removing_a_terminal_collapses_a_split_left_with_one_child() {
     let conversation = json!({ "terminal": "c", "visible": false });
-    let takeover = takeover_tab("two", "t");
+    let two = terminal_tab("two", pane("t"));
     // The inner split goes, and `d` takes its place.
     applies(
         &example(),
@@ -395,7 +365,7 @@ fn removing_a_terminal_collapses_a_split_left_with_one_child() {
             conversation.clone(),
             [
                 terminal_tab("one", beside([(1.0, pane("a")), (1.0, pane("d"))])),
-                takeover.clone(),
+                two.clone(),
             ],
         ),
     );
@@ -407,7 +377,7 @@ fn removing_a_terminal_collapses_a_split_left_with_one_child() {
             conversation,
             [
                 terminal_tab("one", below([(2.0, pane("b")), (1.0, pane("d"))])),
-                takeover,
+                two,
             ],
         ),
     );
@@ -448,7 +418,10 @@ fn a_collapsed_split_keeps_its_own_weight_and_a_larger_split_stays() {
 fn removing_the_last_terminal_of_a_tab_or_pane_removes_that_too() {
     let before = layout(
         json!({ "terminal": "c", "visible": true }),
-        [terminal_tab("one", pane("a")), takeover_tab("two", "t")],
+        [
+            terminal_tab("one", pane("a")),
+            terminal_tab("two", pane("t")),
+        ],
     );
     let after_a = without(&before, "a");
     let after_c = without(&after_a, "c");
@@ -457,10 +430,10 @@ fn removing_the_last_terminal_of_a_tab_or_pane_removes_that_too() {
         after_a,
         layout(
             json!({ "terminal": "c", "visible": true }),
-            [takeover_tab("two", "t")]
+            [terminal_tab("two", pane("t"))]
         )
     );
-    assert_eq!(after_c, tabs([takeover_tab("two", "t")]));
+    assert_eq!(after_c, tabs([terminal_tab("two", pane("t"))]));
     assert_eq!(after_t, tabs([]));
     refuses(
         &after_t,
@@ -544,11 +517,7 @@ fn swapping_with_the_conversation_pane_exchanges_the_terminals() {
 }
 
 #[test]
-fn the_takeover_pane_never_swaps_or_moves() {
-    let fixed = LayoutRefusal::TakeoverPaneIsFixed;
-    refuses(&example(), swap("t", "a"), fixed.clone());
-    refuses(&example(), swap("a", "t"), fixed.clone());
-    refuses(&example(), to_new_tab("t", "new"), fixed);
+fn a_pane_that_is_not_there_never_swaps_or_moves() {
     let gone = LayoutRefusal::UnknownTerminal(trm("gone"));
     refuses(&example(), swap("a", "gone"), gone.clone());
     refuses(&example(), to_new_tab("gone", "new"), gone);
@@ -611,7 +580,7 @@ fn a_tab_moves_one_place_and_stops_at_the_edges() {
     };
     let (left, right) = (MoveDirection::Left, MoveDirection::Right);
     let one = terminal_tab("one", pane("a"));
-    let two = takeover_tab("two", "t");
+    let two = terminal_tab("two", pane("t"));
     let three = terminal_tab("three", pane("b"));
     let before = tabs([one.clone(), two.clone(), three.clone()]);
     applies(
@@ -732,17 +701,12 @@ fn a_terminal_tab_takes_a_name_and_loses_it() {
     applies(&named, rename("one", None), plain);
     refuses(
         &example(),
-        rename("two", Some("tui")),
-        LayoutRefusal::NotTerminalTab(tab("two")),
-    );
-    refuses(
-        &example(),
         rename("gone", None),
         LayoutRefusal::UnknownTab(tab("gone")),
     );
 }
 
-// The conversation Pane and the Takeover Tab
+// The conversation Pane
 
 #[test]
 fn the_conversation_pane_opens_visible_then_hides_and_shows() {
@@ -769,40 +733,6 @@ fn the_conversation_pane_opens_visible_then_hides_and_shows() {
     );
 }
 
-#[test]
-fn the_takeover_tab_comes_last_and_there_is_only_one() {
-    let add = |id: &str, terminal: &str| LayoutOp::AddTakeoverTab {
-        tab: tab(id),
-        terminal: trm(terminal),
-    };
-    let remove = |id: &str| LayoutOp::RemoveTakeoverTab { tab: tab(id) };
-    let without = tabs([terminal_tab("one", pane("a"))]);
-    let with = tabs([terminal_tab("one", pane("a")), takeover_tab("two", "t")]);
-    applies(&without, add("two", "t"), with.clone());
-    applies(&with, remove("two"), without.clone());
-    refuses(&with, add("three", "new"), LayoutRefusal::TakeoverTabExists);
-    refuses(
-        &without,
-        add("one", "t"),
-        LayoutRefusal::TabInUse(tab("one")),
-    );
-    refuses(
-        &without,
-        add("two", "a"),
-        LayoutRefusal::TerminalInUse(trm("a")),
-    );
-    refuses(
-        &with,
-        remove("one"),
-        LayoutRefusal::NotTakeoverTab(tab("one")),
-    );
-    refuses(
-        &without,
-        remove("two"),
-        LayoutRefusal::UnknownTab(tab("two")),
-    );
-}
-
 // Re-applying after a conflict
 
 #[test]
@@ -823,7 +753,7 @@ fn an_operation_re_applies_on_top_of_the_edit_that_got_there_first() {
                     (1.0, below([(2.0, pane("b")), (1.0, pane("d"))])),
                 ]),
             ),
-            takeover_tab("two", "t"),
+            terminal_tab("two", pane("t")),
         ],
     );
     expected.revision = 13;
@@ -860,10 +790,6 @@ fn an_operation_is_dropped_when_its_pane_or_tab_is_gone() {
                 name: None,
             },
             tab_gone("one"),
-        ),
-        (
-            LayoutOp::RemoveTakeoverTab { tab: tab("two") },
-            tab_gone("two"),
         ),
         (
             LayoutOp::ShowConversationPane { visible: false },
@@ -935,9 +861,6 @@ fn any_op() -> impl Strategy<Value = LayoutOp> {
             .prop_map(|(tab, name)| LayoutOp::RenameTab { tab, name }),
         1 => any_terminal().prop_map(|terminal| LayoutOp::SetConversationPane { terminal }),
         1 => any::<bool>().prop_map(|visible| LayoutOp::ShowConversationPane { visible }),
-        1 => (any_tab(), any_terminal())
-            .prop_map(|(tab, terminal)| LayoutOp::AddTakeoverTab { tab, terminal }),
-        1 => any_tab().prop_map(|tab| LayoutOp::RemoveTakeoverTab { tab }),
     ]
 }
 
@@ -947,19 +870,11 @@ fn expected_terminals(before: &ThreadLayout, op: &LayoutOp) -> BTreeSet<Terminal
     match op {
         LayoutOp::OpenTab { terminal, .. }
         | LayoutOp::SplitPane { terminal, .. }
-        | LayoutOp::SetConversationPane { terminal }
-        | LayoutOp::AddTakeoverTab { terminal, .. } => {
+        | LayoutOp::SetConversationPane { terminal } => {
             terminals.insert(terminal.clone());
         }
         LayoutOp::RemoveTerminal { terminal } => {
             terminals.remove(terminal);
-        }
-        LayoutOp::RemoveTakeoverTab { .. } => {
-            terminals.retain(|held| {
-                !before.tabs.iter().any(|tab| {
-                    matches!(&tab.kind, TabKind::Takeover { terminal, .. } if terminal == held)
-                })
-            });
         }
         _ => {}
     }
@@ -976,7 +891,7 @@ proptest! {
         current.extra.insert("later".to_owned(), json!([1, 2]));
         for op in ops {
             let Ok(next) = op.apply(&current) else { continue };
-            prop_assert_eq!(next.validate(|_, _| true), Ok(()), "{:?} on {:?}", op, current);
+            prop_assert_eq!(next.validate(|_| true), Ok(()), "{:?} on {:?}", op, current);
             let terminals: BTreeSet<_> = next.terminals().into_iter().cloned().collect();
             prop_assert_eq!(terminals, expected_terminals(&current, &op));
             prop_assert_eq!(next.revision, 7);
