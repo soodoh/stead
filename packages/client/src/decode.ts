@@ -200,9 +200,8 @@ function decodeTurnOutcome(value: unknown): TurnOutcome | undefined {
 		case "failed":
 			return { type: "failed" };
 		case "interrupted":
-			return typeof value.reason === "string" &&
-				INTERRUPT_REASONS.has(value.reason as InterruptReason)
-				? { type: "interrupted", reason: value.reason as InterruptReason }
+			return isOneOf(INTERRUPT_REASONS, value.reason)
+				? { type: "interrupted", reason: value.reason }
 				: undefined;
 		default:
 			return undefined;
@@ -303,8 +302,7 @@ function decodeItemCommon(
 	if (
 		typeof raw.id !== "string" ||
 		!isU32(raw.session_index) ||
-		typeof raw.origin !== "string" ||
-		!ORIGINS.has(raw.origin as Origin)
+		!isOneOf(ORIGINS, raw.origin)
 	) {
 		return undefined;
 	}
@@ -327,7 +325,7 @@ function decodeItemCommon(
 	const common: ItemCommon = {
 		id: raw.id,
 		session_index: raw.session_index,
-		origin: raw.origin as Origin,
+		origin: raw.origin,
 	};
 	if (turnId.value !== undefined) {
 		common.turn_id = turnId.value;
@@ -402,14 +400,12 @@ export function decodeItem(value: unknown): Item | undefined {
 			if (
 				typeof value.call_id !== "string" ||
 				typeof value.tool_name !== "string" ||
-				typeof value.tool_kind !== "string" ||
-				!TOOL_KINDS.has(value.tool_kind as ToolKind) ||
+				!isOneOf(TOOL_KINDS, value.tool_kind) ||
 				!Object.hasOwn(value, "input") ||
 				!isJsonValue(value.input) ||
 				typeof value.title !== "string" ||
 				typeof value.output !== "string" ||
-				typeof value.status !== "string" ||
-				!ITEM_STATUSES.has(value.status as ItemStatus)
+				!isOneOf(ITEM_STATUSES, value.status)
 			) {
 				return undefined;
 			}
@@ -418,11 +414,11 @@ export function decodeItem(value: unknown): Item | undefined {
 				type: "tool_call",
 				call_id: value.call_id,
 				tool_name: value.tool_name,
-				tool_kind: value.tool_kind as ToolKind,
+				tool_kind: value.tool_kind,
 				input: cloneJson(value.input),
 				title: value.title,
 				output: value.output,
-				status: value.status as ItemStatus,
+				status: value.status,
 			};
 		}
 		case "approval_request": {
@@ -507,14 +503,17 @@ export function decodeItem(value: unknown): Item | undefined {
 			};
 		}
 		case "handoff":
-			return isU32(value.from_session_index) &&
+			return (value.from_session_index == null ||
+				isU32(value.from_session_index)) &&
 				isU32(value.to_session_index) &&
 				isOneOf(HANDOFF_REASONS, value.reason) &&
 				isNonNegativeSafeInt(value.digest_tokens)
 				? {
 						...common,
 						type: "handoff",
-						from_session_index: value.from_session_index,
+						...(value.from_session_index != null
+							? { from_session_index: value.from_session_index }
+							: {}),
 						to_session_index: value.to_session_index,
 						reason: value.reason,
 						digest_tokens: value.digest_tokens,
@@ -629,9 +628,8 @@ export function decodePatch(value: unknown): Patch | undefined {
 				? { type: "append_output", output: value.output }
 				: undefined;
 		case "set_status":
-			return typeof value.status === "string" &&
-				ITEM_STATUSES.has(value.status as ItemStatus)
-				? { type: "set_status", status: value.status as ItemStatus }
+			return isOneOf(ITEM_STATUSES, value.status)
+				? { type: "set_status", status: value.status }
 				: undefined;
 		case "set_plan":
 			return typeof value.text === "string"

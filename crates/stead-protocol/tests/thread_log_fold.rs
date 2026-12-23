@@ -221,7 +221,7 @@ fn every_m2_kind() -> Vec<ItemKind> {
         },
         subagent("reviewer", ItemStatus::InProgress),
         ItemKind::Handoff {
-            from_session_index: 0,
+            from_session_index: Some(0),
             to_session_index: 1,
             reason: HandoffReason::Recovery,
             digest_tokens: 900,

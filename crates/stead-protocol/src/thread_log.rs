@@ -356,7 +356,7 @@ pub enum ItemKind {
         /// The latest list, in the agent's order.
         todos: Vec<Todo>,
     },
-    /// What a Turn changed in the workspace: the difference between its two checkpoints.
+    /// What a Turn changed in the working tree: the difference between its two checkpoints.
     TurnDiff {
         /// The checkpoint from the start of the Turn.
         start_ref: CheckpointRef,
@@ -377,15 +377,18 @@ pub enum ItemKind {
         subagent_id: SubagentId,
         /// What it was started to do.
         description: String,
-        /// Every id the Harness knows it by.
+        /// The ids the Harness knows it by.
         harness_ids: Vec<HarnessSubagentId>,
         /// Where its work has got to.
         status: ItemStatus,
     },
     /// A Handoff started a Harness session from a digest of the Thread log.
     Handoff {
-        /// The [`Item::session_index`] of the Harness session the digest was made from.
-        from_session_index: u32,
+        /// The [`Item::session_index`] of the Harness session that couldn't continue, or
+        /// `None` when it is another Thread's: a Fork's belongs to the parent Thread, which
+        /// [`ItemKind::ForkOrigin`] names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_session_index: Option<u32>,
         /// The [`Item::session_index`] of the new Harness session.
         to_session_index: u32,
         /// Why the session couldn't continue natively.

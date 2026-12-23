@@ -531,17 +531,17 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 	test("rejects an M2 kind when any of its fields is missing or malformed", () => {
 		const common = { id: "a", session_index: 0, origin: "live" };
 		// The fields a Harness may leave out, which `null` leaves out too.
-		const optional = new Set(["call_id"]);
+		const optional = new Set(["call_id", "from_session_index"]);
 		for (const kind of M2_KINDS) {
 			expect(decodeItem({ ...common, ...kind })).toBeDefined();
 			for (const field of Object.keys(kind)) {
-				// An input is any JSON at all, but it has to be there.
 				if (field === "type" || optional.has(field)) {
 					continue;
 				}
 				const { [field]: _, ...rest } = kind as Record<string, unknown>;
 				const label = `${kind.type}.${field}`;
 				expect(decodeItem({ ...common, ...rest }), label).toBeUndefined();
+				// Any JSON at all is an input.
 				if (field !== "input") {
 					const malformed = { ...common, ...rest, [field]: { not: "it" } };
 					expect(decodeItem(malformed), label).toBeUndefined();

@@ -362,7 +362,7 @@ subagent_id: SubagentId,
  */
 description: string, 
 /**
- * Every id the Harness knows it by.
+ * The ids the Harness knows it by.
  */
 harness_ids: Array<HarnessSubagentId>, 
 /**
@@ -370,9 +370,11 @@ harness_ids: Array<HarnessSubagentId>,
  */
 status: ItemStatus, } | { "type": "handoff", 
 /**
- * The [`Item::session_index`] of the Harness session the digest was made from.
+ * The [`Item::session_index`] of the Harness session that couldn't continue, or
+ * `None` when it is another Thread's: a Fork's belongs to the parent Thread, which
+ * [`ItemKind::ForkOrigin`] names.
  */
-from_session_index: number, 
+from_session_index?: number | null, 
 /**
  * The [`Item::session_index`] of the new Harness session.
  */

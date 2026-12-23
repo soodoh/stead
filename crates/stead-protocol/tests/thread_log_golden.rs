@@ -398,9 +398,21 @@ fn handoff() {
         27,
         1,
         ItemKind::Handoff {
-            from_session_index: 0,
+            from_session_index: Some(0),
             to_session_index: 1,
             reason: HandoffReason::ProfileSwitch,
+            digest_tokens: 3_120,
+        },
+    );
+    // A Fork's Handoff comes from a Harness session of the parent Thread.
+    golden_kind_between_turns(
+        "create_handoff_fork",
+        41,
+        0,
+        ItemKind::Handoff {
+            from_session_index: None,
+            to_session_index: 0,
+            reason: HandoffReason::Fork,
             digest_tokens: 3_120,
         },
     );
@@ -485,7 +497,6 @@ fn every_other_value_has_its_wire_name() {
         }
     }
     named([
-        (HandoffReason::Fork, "fork"),
         (HandoffReason::Rewind, "rewind"),
         (HandoffReason::Recovery, "recovery"),
     ]);
