@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// The environment variable in which a holder gives its child the path of its socket, for
+/// link shims such as `steady hook` to connect to.
+pub const SOCKET_ENV: &str = "STEAD_HOLDER_SOCKET";
 /// The subdirectory inside Steady's runtime directory that holds holder sockets.
 pub const SOCKETS_SUBDIR: &str = "h";
 /// The subdirectory inside Steady's state directory that holds holder spools.
