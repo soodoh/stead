@@ -499,6 +499,44 @@ describe("Client", () => {
 		fresh.close();
 	});
 
+	test("caches only the tail window and prepends the older items it pages in", () => {
+		const { client, steady } = connectOpen();
+		const store = client.threadLogs.thread(THREAD_ID);
+		const subscriptionId = client.subscribeThreadLogTail(THREAD_ID, 1);
+		sendSnapshot(steady, subscriptionId, 5, "Hi");
+		expect(store.getSnapshot()?.items.map((item) => item.id)).toEqual(["m1"]);
+
+		let changes = 0;
+		store.subscribe(() => {
+			changes++;
+		});
+		client.loadOlder(subscriptionId, 10);
+		steady.sendJson({
+			type: "response",
+			id: 2,
+			result: {
+				type: "thread_log_page",
+				items: [
+					{
+						id: "t1",
+						session_index: 0,
+						origin: "live",
+						type: "turn_started",
+					},
+				],
+				has_older: false,
+			},
+		});
+
+		expect(changes).toBe(1);
+		expect(store.getSnapshot()?.items.map((item) => item.id)).toEqual([
+			"t1",
+			"m1",
+		]);
+		expect(store.getSnapshot()?.cursor).toEqual({ epoch: EPOCH, seq: 5 });
+		client.close();
+	});
+
 	test("a cursor-resumed second subscription does not replace a synced Thread log", () => {
 		const { client, steady } = connectOpen();
 		const store = client.threadLogs.thread(THREAD_ID);
