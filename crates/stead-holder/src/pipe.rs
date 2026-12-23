@@ -3,7 +3,7 @@
 //! until acknowledged, relays link frames between the child's link shims and Steady, and
 //! serves holder protocol v0 on its Unix socket (ADR 0007).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -14,7 +14,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -25,18 +24,13 @@ use crate::paths::{HolderId, HolderPaths, SOCKET_ENV, effective_uid};
 use crate::protocol::{
     self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, Role, Signal,
 };
-use crate::spool::{
-    CommandId, ExitStatus, LinkId, MAX_LINK_FRAME_LEN, OutputStream, Record, Seq, Spool, SpoolError,
-};
+use crate::spool::{ExitStatus, LinkId, OutputStream, Spool, SpoolError};
+use crate::state::{HolderState, Input, Received, SteadyConn, Step};
 
 /// Size of the read buffer for draining child stdout and stderr pipes.
 const PIPE_READ_BUF_LEN: usize = 64 * 1024;
-/// Maximum number of spool records fetched per lock acquisition when streaming to Steady.
-const STREAM_BATCH_RECORDS: usize = 64;
 /// How long an incoming connection has to send its initial `Hello` frame.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How many messages may wait for a link shim to read them before the holder drops it.
-const LINK_QUEUE_LEN: usize = 64;
 
 /// Plain-data specification of the child process a pipe holder runs.
 ///
@@ -349,60 +343,51 @@ fn spawn_child(spec: &SpawnSpec, socket: &Path) -> io::Result<Child> {
     cmd.spawn()
 }
 
-struct StdinCommand {
-    command_id: CommandId,
-    bytes: Vec<u8>,
-}
-
+/// What a holder's threads share.
 struct Shared {
-    state: Mutex<HolderState>,
-    cv: Condvar,
-    child_pid: Mutex<Option<i32>>,
-    stdin_tx: Mutex<Option<Sender<StdinCommand>>>,
+    /// Never held while writing to a socket or the child's stdin, so a slow peer can't stall
+    /// the others.
+    state: Mutex<HolderState<UnixStream>>,
+    /// Notified after every change to `state` that another thread may be waiting for.
+    changed: Condvar,
+    child_pid: i32,
     wakeup_tx: OwnedFd,
 }
 
-struct HolderState {
-    spool: Option<Spool>,
-    seen_commands: HashSet<CommandId>,
-    exit_seq: Option<Seq>,
-    active_gen: u64,
-    active_conn: Option<ActiveConn>,
-    /// The id of the newest link shim connection.
-    last_link: LinkId,
-    links: HashMap<LinkId, Link>,
-    shutting_down: bool,
-}
-
-impl HolderState {
-    /// Whether the connection of this generation is still Steady's.
-    fn is_active(&self, generation: u64) -> bool {
-        self.active_conn
-            .as_ref()
-            .is_some_and(|conn| conn.generation == generation)
-    }
-}
-
-/// A connected link shim.
-struct Link {
-    /// What its writer thread sends it.
-    outbound: SyncSender<HolderMessage>,
-    stream: UnixStream,
-}
-
-struct ActiveConn {
-    generation: u64,
-    stream: UnixStream,
-    pending_read_from: Option<Seq>,
-    streaming_cursor: Option<Seq>,
-    closed: bool,
-}
-
 impl Shared {
-    fn lock_state(&self) -> MutexGuard<'_, HolderState> {
+    fn lock_state(&self) -> MutexGuard<'_, HolderState<UnixStream>> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Makes one call on the state, and wakes every thread that waits for a change.
+    fn update<T>(&self, call: impl FnOnce(&mut HolderState<UnixStream>) -> T) -> T {
+        let mut state = self.lock_state();
+        let result = call(&mut state);
+        self.changed.notify_all();
+        result
+    }
+
+    /// Repeats a call on the state until it gives something other than [`Step::Wait`].
+    fn wait<T>(&self, mut call: impl FnMut(&mut HolderState<UnixStream>) -> Step<T>) -> Step<T> {
+        let mut state = self.lock_state();
+        loop {
+            match call(&mut state) {
+                Step::Wait => {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                step => {
+                    // The call changed the state too: taking a message from a link's queue
+                    // makes the room its reader may be waiting for.
+                    self.changed.notify_all();
+                    return step;
+                }
+            }
+        }
     }
 
     fn wake_accept_loop(&self) {
@@ -438,22 +423,10 @@ fn serve_pipe_holder(
         .take()
         .ok_or_else(|| io::Error::other("child stderr pipe missing"))?;
 
-    let (stdin_tx, stdin_rx) = mpsc::channel::<StdinCommand>();
-
     let shared = Arc::new(Shared {
-        state: Mutex::new(HolderState {
-            spool: Some(spool),
-            seen_commands: HashSet::new(),
-            exit_seq: None,
-            active_gen: 0,
-            active_conn: None,
-            last_link: 0,
-            links: HashMap::new(),
-            shutting_down: false,
-        }),
-        cv: Condvar::new(),
-        child_pid: Mutex::new(Some(child_pid)),
-        stdin_tx: Mutex::new(Some(stdin_tx)),
+        state: Mutex::new(HolderState::new(spool)),
+        changed: Condvar::new(),
+        child_pid,
         wakeup_tx,
     });
 
@@ -475,7 +448,7 @@ fn serve_pipe_holder(
         let shared = Arc::clone(&shared);
         thread::Builder::new()
             .name("holder-stdin".to_owned())
-            .spawn(move || run_stdin_writer(child_stdin, stdin_rx, &shared))?
+            .spawn(move || run_stdin_writer(child_stdin, &shared))?
     };
 
     let reaper_handle = {
@@ -483,14 +456,7 @@ fn serve_pipe_holder(
         thread::Builder::new()
             .name("holder-reaper".to_owned())
             .spawn(move || {
-                reap_and_record_exit(
-                    child,
-                    child_pid,
-                    stdout_handle,
-                    stderr_handle,
-                    stdin_handle,
-                    &shared,
-                );
+                reap_and_record_exit(child, stdout_handle, stderr_handle, stdin_handle, &shared);
             })?
     };
 
@@ -501,20 +467,13 @@ fn serve_pipe_holder(
     drop(listener);
     let _ = fs::remove_file(&paths.socket);
 
-    // Drop the spool (releasing its flock) and delete its file before closing the client
-    // socket, so a client waiting for EOF after acknowledging exit sees cleanup complete.
-    let active_conn = {
-        let mut state = shared.lock_state();
-        state.shutting_down = true;
-        let spool = state.spool.take();
-        drop(spool);
-        remove_spool_files(&paths.spool);
-        state.active_conn.take()
-    };
-    if let Some(conn) = active_conn {
-        let _ = conn.stream.shutdown(Shutdown::Both);
+    // Release the spool's lock and delete its files before closing Steady's connection, so a
+    // client waiting for EOF after acknowledging the exit sees cleanup complete.
+    let steady = shared.update(HolderState::end);
+    remove_spool_files(&paths.spool);
+    if let Some(steady) = steady {
+        let _ = steady.shutdown(Shutdown::Both);
     }
-    shared.cv.notify_all();
 
     let _ = reaper_handle.join();
     accept_result
@@ -528,9 +487,6 @@ fn accept_loop(
 ) -> Result<(), HoldError> {
     let listener_fd = listener.as_raw_fd();
     loop {
-        if shared.lock_state().shutting_down {
-            return Ok(());
-        }
         let mut fds = [
             libc::pollfd {
                 fd: listener_fd,
@@ -592,15 +548,7 @@ fn drain_pipe(mut pipe: impl Read, stream: OutputStream, shared: &Shared) {
         match pipe.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => {
-                let record = Record::Output {
-                    stream,
-                    bytes: buf[..n].to_vec(),
-                };
-                let mut state = shared.lock_state();
-                if let Some(spool) = state.spool.as_mut() {
-                    let _ = spool.append(&record);
-                }
-                shared.cv.notify_all();
+                shared.update(|state| state.output(stream, &buf[..n]));
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
@@ -608,73 +556,44 @@ fn drain_pipe(mut pipe: impl Read, stream: OutputStream, shared: &Shared) {
     }
 }
 
-fn run_stdin_writer(
-    mut child_stdin: impl Write,
-    rx: mpsc::Receiver<StdinCommand>,
-    shared: &Shared,
-) {
-    while let Ok(StdinCommand { command_id, bytes }) = rx.recv() {
-        if child_stdin
+fn run_stdin_writer(mut child_stdin: impl Write, shared: &Shared) {
+    loop {
+        let Input { command_id, bytes } = match shared.wait(HolderState::next_input) {
+            Step::Ready(input) => input,
+            Step::Wait => continue,
+            Step::Stop | Step::Close => return,
+        };
+        // Write outside the lock, since the child may be slow to read its stdin.
+        let written = child_stdin
             .write_all(&bytes)
-            .and_then(|()| child_stdin.flush())
-            .is_err()
-        {
+            .and_then(|()| child_stdin.flush());
+        if written.is_err() {
+            shared.update(HolderState::input_closed);
             return;
         }
-        let mut state = shared.lock_state();
-        if let Some(spool) = state.spool.as_mut()
-            && spool.append(&Record::InputWritten { command_id }).is_ok()
-        {
-            let _ = spool.sync();
-        }
-        shared.cv.notify_all();
+        shared.update(|state| state.input_written(command_id));
     }
 }
 
 fn reap_and_record_exit(
     mut child: Child,
-    child_pid: i32,
     stdout_handle: thread::JoinHandle<()>,
     stderr_handle: thread::JoinHandle<()>,
     stdin_handle: thread::JoinHandle<()>,
     shared: &Shared,
 ) {
-    // Wait without reaping first so we can clear `child_pid` before the OS can reuse it.
-    wait_unreaped(child_pid);
-    {
-        let mut pid = shared
-            .child_pid
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *pid = None;
-    }
+    // Wait without reaping first, so signals stop before the OS can reuse the pid.
+    wait_unreaped(shared.child_pid);
+    shared.update(HolderState::child_ended);
     let exit_status = match child.wait() {
         Ok(status) => convert_exit_status(status),
         Err(_) => ExitStatus::Code(-1),
     };
-    // Close the stdin channel so any in-flight write finishes and stdin_writer exits.
-    {
-        let mut tx = shared
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *tx = None;
-    }
-    // Drain all remaining stdout/stderr and in-flight input_written before appending Exit.
+    // Drain the remaining output and finish the queued input, so that the exit comes last.
     let _ = stdout_handle.join();
     let _ = stderr_handle.join();
     let _ = stdin_handle.join();
-
-    let mut state = shared.lock_state();
-    if let Some(spool) = state.spool.as_mut()
-        && let Ok(seq) = spool.append(&Record::Exit {
-            status: exit_status,
-        })
-    {
-        let _ = spool.sync();
-        state.exit_seq = Some(seq);
-    }
-    shared.cv.notify_all();
+    shared.update(|state| state.exited(exit_status));
 }
 
 fn wait_unreaped(child_pid: i32) {
@@ -765,7 +684,7 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
 
     let _ = stream.set_read_timeout(None);
     if role == Role::LinkShim {
-        serve_link(stream, decoder, &mut buf, &shared);
+        serve_link(stream, decoder, &mut buf, shared);
     } else {
         serve_steady(stream, decoder, &mut buf, shared);
     }
@@ -782,170 +701,101 @@ fn serve_steady(
         let _ = stream.shutdown(Shutdown::Both);
         return;
     };
-    let Ok(closer_stream) = stream.try_clone() else {
+    let Ok(handle) = stream.try_clone() else {
         let _ = stream.shutdown(Shutdown::Both);
         return;
     };
 
-    // Replace any previous active Steady connection cleanly.
-    let generation = {
-        let mut state = shared.lock_state();
-        if state.shutting_down {
-            let _ = stream.shutdown(Shutdown::Both);
-            return;
-        }
-        state.active_gen += 1;
-        let generation = state.active_gen;
-        if let Some(old) = state.active_conn.replace(ActiveConn {
-            generation,
-            stream: closer_stream,
-            pending_read_from: None,
-            streaming_cursor: None,
-            closed: false,
-        }) {
-            let _ = old.stream.shutdown(Shutdown::Both);
-        }
-        shared.cv.notify_all();
-        generation
-    };
-
-    // Send Welcome before starting the streaming writer so Welcome is always first on the wire.
-    if write_holder_message(
-        &mut writer_stream,
-        &HolderMessage::Welcome {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    )
-    .is_err()
-    {
-        close_connection_gen(&shared, generation, &stream);
+    // Close the connection this one replaces before sending Welcome.
+    let Some((conn, replaced)) = shared.update(|state| state.steady_connected(handle)) else {
+        let _ = stream.shutdown(Shutdown::Both);
         return;
+    };
+    if let Some(replaced) = replaced {
+        let _ = replaced.shutdown(Shutdown::Both);
     }
 
+    // Send Welcome before starting the writer, so it is always first on the wire.
+    if write_welcome(&mut writer_stream).is_err() {
+        close_steady(&shared, conn, &stream);
+        return;
+    }
     let writer_shared = Arc::clone(&shared);
     if thread::Builder::new()
         .name("holder-writer".to_owned())
-        .spawn(move || connection_writer(generation, writer_stream, writer_shared))
+        .spawn(move || connection_writer(conn, writer_stream, &writer_shared))
         .is_err()
     {
-        close_connection_gen(&shared, generation, &stream);
+        close_steady(&shared, conn, &stream);
         return;
     }
 
     // Continue reading with the same decoder so messages pipelined behind Hello are preserved.
     loop {
-        let message = match read_next_client_message(&mut stream, &mut decoder, buf) {
-            Ok(Some(msg)) => msg,
-            Ok(None) | Err(_) => {
-                close_connection_gen(&shared, generation, &stream);
+        let Ok(Some(message)) = read_next_client_message(&mut stream, &mut decoder, buf) else {
+            close_steady(&shared, conn, &stream);
+            return;
+        };
+        match receive_from_steady(&shared, conn, message) {
+            Received::Continue | Received::Signal(_) => {}
+            Received::CloseLink(shim) => {
+                let _ = shim.shutdown(Shutdown::Both);
+            }
+            Received::End => {
+                // The main thread closes the socket once it has deleted the spool.
+                shared.wake_accept_loop();
+                return;
+            }
+            Received::Stop => return,
+            Received::Close => {
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+        }
+    }
+}
+
+/// Applies one message from Steady, and delivers the signal it asks for, if any.
+///
+/// The signal is sent while the state is still locked. A newer connection can't replace this
+/// one in between, so a stale signal is never delivered. Nor can the child be reaped in
+/// between, because the reaper takes the lock for `child_ended` first, so the signal never
+/// reaches another process that reuses the child's pid.
+fn receive_from_steady(
+    shared: &Shared,
+    conn: SteadyConn,
+    message: ClientMessage,
+) -> Received<UnixStream> {
+    shared.update(|state| {
+        let received = state.steady_message(conn, message);
+        if let Received::Signal(signal) = received {
+            send_child_signal(shared.child_pid, signal);
+        }
+        received
+    })
+}
+
+/// Closes Steady's connection once it can't be read from or written to.
+fn close_steady(shared: &Shared, conn: SteadyConn, stream: &UnixStream) {
+    shared.update(|state| state.steady_closed(conn));
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Writes Steady what the state has for it, until nothing more can be.
+fn connection_writer(conn: SteadyConn, mut stream: UnixStream, shared: &Shared) {
+    loop {
+        let messages = match shared.wait(|state| state.next_for_steady(conn)) {
+            Step::Ready(messages) => messages,
+            Step::Wait => continue,
+            Step::Stop => return,
+            Step::Close => {
+                let _ = stream.shutdown(Shutdown::Both);
                 return;
             }
         };
-
-        match message {
-            ClientMessage::ReadFrom { cursor } => {
-                let mut state = shared.lock_state();
-                if state.shutting_down {
-                    return;
-                }
-                let Some(conn) = state.active_conn.as_mut() else {
-                    return;
-                };
-                if conn.generation != generation {
-                    return;
-                }
-                conn.pending_read_from = Some(cursor);
-                shared.cv.notify_all();
-            }
-            ClientMessage::Acknowledge { seq } => {
-                let mut trigger_shutdown = false;
-                let mut protocol_violation = false;
-                {
-                    let mut state = shared.lock_state();
-                    if state.shutting_down {
-                        return;
-                    }
-                    let is_active = state.is_active(generation);
-                    if !is_active {
-                        return;
-                    }
-                    let exit_seq = state.exit_seq;
-                    if let Some(spool) = state.spool.as_mut() {
-                        match spool.acknowledge(seq) {
-                            Ok(()) => {
-                                if let Some(exit) = exit_seq
-                                    && seq >= exit
-                                {
-                                    state.shutting_down = true;
-                                    shared.cv.notify_all();
-                                    trigger_shutdown = true;
-                                }
-                            }
-                            Err(_) => {
-                                protocol_violation = true;
-                            }
-                        }
-                    }
-                }
-                if trigger_shutdown {
-                    shared.wake_accept_loop();
-                    // Leave the socket open until main finishes deleting the spool and shuts it down.
-                    return;
-                }
-                if protocol_violation {
-                    close_connection_gen(&shared, generation, &stream);
-                    return;
-                }
-            }
-            ClientMessage::WriteInput { command_id, bytes } => {
-                // Reject command ids that cannot be recorded in the frozen v1 spool before
-                // writing anything to child stdin.
-                if command_id.as_str().len() > crate::spool::MAX_RECORD_PAYLOAD_LEN {
-                    close_connection_gen(&shared, generation, &stream);
-                    return;
-                }
-                let should_write = {
-                    let mut state = shared.lock_state();
-                    if state.shutting_down {
-                        return;
-                    }
-                    let is_active = state.is_active(generation);
-                    if !is_active {
-                        return;
-                    }
-                    state.seen_commands.insert(command_id.clone())
-                };
-                if should_write {
-                    let tx = shared
-                        .stdin_tx
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(tx) = tx.as_ref() {
-                        let _ = tx.send(StdinCommand { command_id, bytes });
-                    }
-                }
-            }
-            ClientMessage::Signal { signal } => {
-                let is_active = {
-                    let state = shared.lock_state();
-                    !state.shutting_down && state.is_active(generation)
-                };
-                if !is_active {
-                    return;
-                }
-                send_child_signal(&shared, signal);
-            }
-            ClientMessage::LinkReply { link, bytes } => {
-                let mut state = shared.lock_state();
-                let is_active = !state.shutting_down && state.is_active(generation);
-                if !is_active {
-                    return;
-                }
-                relay_reply(&mut state, link, bytes);
-            }
-            // A second Hello, or a link shim's frame.
-            ClientMessage::Hello { .. } | ClientMessage::LinkFrame { .. } => {
-                close_connection_gen(&shared, generation, &stream);
+        for message in &messages {
+            if write_holder_message(&mut stream, message).is_err() {
+                close_steady(shared, conn, &stream);
                 return;
             }
         }
@@ -957,255 +807,62 @@ fn serve_link(
     mut stream: UnixStream,
     mut decoder: Decoder<ClientMessage>,
     buf: &mut [u8],
-    shared: &Shared,
+    shared: Arc<Shared>,
 ) {
-    let (Ok(writer_stream), Ok(closer_stream)) = (stream.try_clone(), stream.try_clone()) else {
+    let (Ok(mut writer_stream), Ok(handle)) = (stream.try_clone(), stream.try_clone()) else {
         let _ = stream.shutdown(Shutdown::Both);
         return;
     };
-    let (outbound, queued) = mpsc::sync_channel(LINK_QUEUE_LEN);
-    // Queued before the link is listed, so Welcome is always first on the wire.
-    let _ = outbound.send(HolderMessage::Welcome {
-        protocol_version: PROTOCOL_VERSION,
-    });
-    let link = {
-        let mut state = shared.lock_state();
-        if state.shutting_down {
-            let _ = stream.shutdown(Shutdown::Both);
-            return;
-        }
-        state.last_link += 1;
-        let link = state.last_link;
-        state.links.insert(
-            link,
-            Link {
-                outbound: outbound.clone(),
-                stream: closer_stream,
-            },
-        );
-        link
+    let Some(link) = shared.update(|state| state.link_connected(handle)) else {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
     };
-    let writer = thread::Builder::new()
-        .name("holder-link-writer".to_owned())
-        .spawn(move || link_writer(writer_stream, &queued));
 
-    if writer.is_ok() {
-        while let Ok(Some(ClientMessage::LinkFrame { bytes })) =
-            read_next_client_message(&mut stream, &mut decoder, buf)
-        {
-            if !queue_link_frame(shared, link, bytes) {
-                break;
-            }
-            if outbound.send(HolderMessage::LinkQueued).is_err() {
-                break;
-            }
+    // Send Welcome before starting the writer, so it is always first on the wire.
+    if write_welcome(&mut writer_stream).is_err() {
+        close_link(&shared, link, &stream);
+        return;
+    }
+    let writer_shared = Arc::clone(&shared);
+    if thread::Builder::new()
+        .name("holder-link-writer".to_owned())
+        .spawn(move || link_writer(link, writer_stream, &writer_shared))
+        .is_err()
+    {
+        close_link(&shared, link, &stream);
+        return;
+    }
+
+    while let Ok(Some(message)) = read_next_client_message(&mut stream, &mut decoder, buf) {
+        match shared.wait(|state| state.link_message(link, &message)) {
+            Step::Ready(()) | Step::Wait => {}
+            Step::Stop | Step::Close => break,
         }
     }
     // The writer sends what is queued, then closes the connection.
-    shared.lock_state().links.remove(&link);
+    shared.update(|state| state.link_left(link));
 }
 
-/// Spools a link shim's frame durably, or returns `false` if it can't be queued.
-fn queue_link_frame(shared: &Shared, link: LinkId, bytes: Vec<u8>) -> bool {
-    if bytes.len() > MAX_LINK_FRAME_LEN {
-        return false;
-    }
-    let mut state = shared.lock_state();
-    // Acknowledging the exit removes the spool, so a frame after it would be lost.
-    if state.shutting_down || state.exit_seq.is_some() {
-        return false;
-    }
-    let Some(spool) = state.spool.as_mut() else {
-        return false;
-    };
-    let queued = spool.append(&Record::LinkFrame { link, bytes }).is_ok() && spool.sync().is_ok();
-    shared.cv.notify_all();
-    queued
-}
-
-/// Passes Steady's frame to a link shim, if it is still connected. It never waits for the
-/// shim, so one that doesn't read can't stall Steady's connection: it is dropped instead.
-fn relay_reply(state: &mut HolderState, link: LinkId, bytes: Vec<u8>) {
-    let Some(shim) = state.links.get(&link) else {
-        return;
-    };
-    if shim
-        .outbound
-        .try_send(HolderMessage::LinkReply { bytes })
-        .is_err()
-    {
-        let _ = shim.stream.shutdown(Shutdown::Both);
-        state.links.remove(&link);
-    }
+/// Closes a link shim's connection that can't be written to, and drops what is queued for it.
+fn close_link(shared: &Shared, link: LinkId, stream: &UnixStream) {
+    shared.update(|state| state.link_closed(link));
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// Writes a link shim what is queued for it, until nothing more can be.
-fn link_writer(mut stream: UnixStream, queued: &mpsc::Receiver<HolderMessage>) {
-    for message in queued {
-        if write_holder_message(&mut stream, &message).is_err() {
-            break;
-        }
-    }
-    let _ = stream.shutdown(Shutdown::Both);
-}
-
-fn close_connection_gen(shared: &Shared, generation: u64, stream: &UnixStream) {
-    let mut state = shared.lock_state();
-    if let Some(conn) = state.active_conn.as_mut()
-        && conn.generation == generation
-    {
-        conn.closed = true;
-        shared.cv.notify_all();
-    }
-    drop(state);
-    let _ = stream.shutdown(Shutdown::Both);
-}
-
-fn connection_writer(generation: u64, mut stream: UnixStream, shared: Arc<Shared>) {
-    enum Outbound {
-        CursorOutOfRange {
-            cursor: Seq,
-            acknowledged: Seq,
-            last: Seq,
-        },
-        Records(Vec<crate::spool::SpooledRecord>),
-        SpoolFailed,
-    }
-
+fn link_writer(link: LinkId, mut stream: UnixStream, shared: &Shared) {
     loop {
-        let outbound = {
-            let mut state = shared.lock_state();
-            loop {
-                if state.shutting_down {
-                    return;
-                }
-                let Some(conn) = state.active_conn.as_ref() else {
-                    return;
-                };
-                if conn.generation != generation || conn.closed {
-                    return;
-                }
-                let has_read_from = conn.pending_read_from.is_some();
-                let has_records = match (conn.streaming_cursor, state.spool.as_ref()) {
-                    (Some(cursor), Some(spool)) => {
-                        spool.last_seq() > cursor.max(spool.acknowledged())
-                    }
-                    _ => false,
-                };
-                if has_read_from || has_records {
-                    break;
-                }
-                state = shared
-                    .cv
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-
-            if state.shutting_down {
+        let message = match shared.wait(|state| state.next_for_link(link)) {
+            Step::Ready(message) => message,
+            Step::Wait => continue,
+            Step::Stop => return,
+            Step::Close => {
+                let _ = stream.shutdown(Shutdown::Both);
                 return;
             }
-            let pending = match state.active_conn.as_mut() {
-                Some(conn) if conn.generation == generation && !conn.closed => {
-                    conn.pending_read_from.take()
-                }
-                _ => return,
-            };
-
-            let next_cursor = if let Some(cursor) = pending {
-                let Some(spool) = state.spool.as_ref() else {
-                    return;
-                };
-                let ack = spool.acknowledged();
-                let last = spool.last_seq();
-                if cursor < ack || cursor > last {
-                    if let Some(conn) = state.active_conn.as_mut()
-                        && conn.generation == generation
-                    {
-                        conn.streaming_cursor = None;
-                    }
-                    Some(Err((cursor, ack, last)))
-                } else {
-                    if let Some(conn) = state.active_conn.as_mut()
-                        && conn.generation == generation
-                    {
-                        conn.streaming_cursor = Some(cursor);
-                    }
-                    Some(Ok(cursor))
-                }
-            } else {
-                match state.active_conn.as_ref() {
-                    Some(conn) if conn.generation == generation && !conn.closed => {
-                        conn.streaming_cursor.map(Ok)
-                    }
-                    _ => return,
-                }
-            };
-
-            match next_cursor {
-                None => continue,
-                Some(Err((cursor, acknowledged, last))) => Outbound::CursorOutOfRange {
-                    cursor,
-                    acknowledged,
-                    last,
-                },
-                Some(Ok(cursor)) => {
-                    let Some(spool) = state.spool.as_mut() else {
-                        return;
-                    };
-                    let read_cursor = cursor.max(spool.acknowledged());
-                    match spool.read_from(read_cursor, STREAM_BATCH_RECORDS) {
-                        Ok(batch) => {
-                            if let Some(last_rec) = batch.last()
-                                && let Some(conn) = state.active_conn.as_mut()
-                                && conn.generation == generation
-                            {
-                                conn.streaming_cursor = Some(last_rec.seq);
-                            }
-                            if batch.is_empty() {
-                                continue;
-                            }
-                            Outbound::Records(batch)
-                        }
-                        Err(_) => Outbound::SpoolFailed,
-                    }
-                }
-            }
         };
-
-        // Perform all socket writes outside the mutex so slow clients never stall spool appends.
-        let write_result = match outbound {
-            Outbound::SpoolFailed => {
-                close_connection_gen(&shared, generation, &stream);
-                return;
-            }
-            Outbound::CursorOutOfRange {
-                cursor,
-                acknowledged,
-                last,
-            } => write_holder_message(
-                &mut stream,
-                &HolderMessage::CursorOutOfRange {
-                    cursor,
-                    acknowledged,
-                    last,
-                },
-            ),
-            Outbound::Records(records) => {
-                let mut res = Ok(());
-                for record in records {
-                    if let Err(err) =
-                        write_holder_message(&mut stream, &HolderMessage::Record(record))
-                    {
-                        res = Err(err);
-                        break;
-                    }
-                }
-                res
-            }
-        };
-
-        if write_result.is_err() {
-            close_connection_gen(&shared, generation, &stream);
+        if write_holder_message(&mut stream, &message).is_err() {
+            close_link(shared, link, &stream);
             return;
         }
     }
@@ -1231,6 +888,15 @@ fn read_next_client_message(
     }
 }
 
+fn write_welcome(stream: &mut UnixStream) -> io::Result<()> {
+    write_holder_message(
+        stream,
+        &HolderMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+}
+
 fn write_holder_message(stream: &mut UnixStream, message: &HolderMessage) -> io::Result<()> {
     let frame =
         protocol::encode(message).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -1238,21 +904,15 @@ fn write_holder_message(stream: &mut UnixStream, message: &HolderMessage) -> io:
     stream.flush()
 }
 
-fn send_child_signal(shared: &Shared, signal: Signal) {
+/// Signals the child's process group. The child must not be reaped yet.
+fn send_child_signal(pid: i32, signal: Signal) {
     let os_sig = match signal {
         Signal::Interrupt => libc::SIGINT,
         Signal::Terminate => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,
         Signal::Hangup => libc::SIGHUP,
     };
-    let pid = shared
-        .child_pid
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(pid) = *pid else {
-        return;
-    };
-    // SAFETY: `pid` is guaranteed unreaped while locked in `shared.child_pid`.
+    // SAFETY: `kill` takes no pointers, and the caller guarantees `pid` is unreaped.
     unsafe {
         if libc::kill(-pid, os_sig) == -1
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)

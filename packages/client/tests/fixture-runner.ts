@@ -316,21 +316,25 @@ export function playScriptAgainstClient(
 							break;
 						}
 						case "subscribe": {
-							if (step.action.tail !== undefined) {
-								return `line ${line}: the client has no tail windows yet (#336)`;
+							const { thread_id, cursor, tail } = step.action;
+							if (tail === undefined) {
+								client.subscribeThreadLog(thread_id, cursor ?? null);
+								break;
 							}
-							client.subscribeThreadLog(
-								step.action.thread_id,
-								step.action.cursor ?? null,
-							);
+							if (cursor !== undefined) {
+								return `line ${line}: the client subscribes from a cursor or to a tail, not both`;
+							}
+							client.subscribeThreadLogTail(thread_id, tail);
 							break;
 						}
 						case "unsubscribe": {
 							client.unsubscribe(step.action.subscription_id);
 							break;
 						}
-						case "load_older":
-							return `line ${line}: the client has no tail windows yet (#336)`;
+						case "load_older": {
+							client.loadOlder(step.action.subscription_id, step.action.limit);
+							break;
+						}
 						case "attach_terminal":
 						case "terminal_input":
 						case "resize_terminal":

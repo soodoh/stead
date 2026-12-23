@@ -3,7 +3,7 @@
 This page places every feature of T3 Code v0.1.16 for Stead as one of the following:
 
 - **v1**: needed before the owner can switch off their T3 Code container;
-- **later**, with a phase;
+- **later**, with a phase, or **unscheduled**: wanted, but in no phase yet;
 - **never**.
 
 Each placement has a one-line reason. The feature list comes from [T3 server feature and settings inventory][15]. The placements come from the closed tickets on [Map: Stead][14], and every row links to its source. [Roadmap gaps][82] placed the features no earlier ticket had decided, and ordered the later phases.
@@ -46,9 +46,12 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Feature | Placement | Reason | Source |
 | --- | --- | --- | --- |
 | Streaming timeline: Markdown, activity log with live output, todo and plan cards, context meter | v1 | It's the core of daily driving, and all four adapters report a context window | [Agent loop][28] |
-| Activity filter: show all, hide successful, Zen | v1 | It keeps workflow-heavy Threads readable; it's a per-Device setting | [Agent loop][28], [Settings][35] |
+| Conversation settings: how thoughts, tool calls, command output, Subagents, messages and finished Turns show, with presets in the Settings View | v1 | One setting per kind of thing replaces T3's activity filter. They're per Device | [Conversation prototype][445] |
+| Motion: a spinner and timer, a shimmer on the live row, and text revealed at a steady pace; `full`, `reduced` or `off` | v1 | It shows that the agent is alive, and `off` suits slow connections | [Conversation prototype][445] |
+| Drawing Mermaid and maths in messages | unscheduled | They show as their source. Drawing them needs a renderer on top of inline images | [TUI parity][447] |
 | Interrupt and Stop (Stop also stops the Threads a Thread launched) | v1 | It's basic control | [Agent loop][28] |
 | Queue and steer, with edit, cancel and reorder | v1 | The owner steers often. Steady holds the queue, so it survives restarts | [Agent loop][28] |
+| Pending messages above the composer: queued, or sent but unread, with edit and cancel of an unread steer where the harness can withdraw it. Once read, a message moves into the conversation | v1 | Claude and pi can withdraw a steer. agy can't, and never says it read one | [Harness support][442], [Composer prototype][444] |
 | Steer by interrupting and restarting | never | Capabilities are never emulated. Harnesses that can't steer get queue plus "interrupt and send" | [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
 | Structured questions, with the composer as the "Other" answer | v1 | The owner answers them, and steering into an open question failed an agy turn. pi has no question tool, so the Stead pi extension adds one | [Agent loop][28], [Agent questions](https://github.com/soodoh/stead/issues/430) |
 | Async questions, which the agent asks while it keeps working | L2, with native Codex | No v1 adapter has them. The Thread log reserves a flag for them | [Agent questions](https://github.com/soodoh/stead/issues/430) |
@@ -61,6 +64,7 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Delegation across harnesses (`delegate_task`, `task_status`, `task_cancel`) | v1 | It becomes **Delegated threads** on Steady's MCP server | [Agent tools][36] |
 | Fork | v1 | It's cheap given the Thread log, and native where the harness can fork | [Thread model][25] |
 | Conversation Rewind (marks items, never deletes them) | v1 | The Thread log is the record. Rewind is native or a Handoff | [Thread model][25] |
+| "Edit from here": Rewind to before one of the owner's messages and put it back in the composer | v1 | It's Rewind plus filling the composer | [TUI parity][447] |
 | File Rewind from Steady's git-ref checkpoints | v1 | Harnesses restore files unreliably. The same refs build turn diffs | [ADR 0008](adr/0008-steady-checkpoints-files-in-hidden-git-refs.md) |
 | Thread search (FTS5 trigram over every Thread) | v1 | It has one index covering workflow, archived, migrated and Subagent content | [Thread model][25] |
 | Find in Thread, copy message or id, rename, delete, ↑ prompt recall, unread state | v1 | Basic navigation. The read watermark is shared across Devices | [Agent loop][28] |
@@ -69,21 +73,27 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | T3's hidden Archive state | never | Archive took Settle's role. Delete is permanent | [Pages][52] |
 | **Fresh session** (`/clear`) | v1 | The owner uses `/clear` | [Agent loop][28] |
 | `/goal` and `/compact` passed through | v1 | They're harness commands. pi's `/compact` maps to its RPC | [Agent loop][28] |
-| One `/` menu with a `$` skill alias | v1 | The owner uses `$skills` | [Agent loop][28] |
+| One `/` menu with a `$` skill alias, as a popover above the composer | v1 | The owner uses `$skills`. Stead's own commands are `/model`, `/clear` and `/fork`; its other actions are keys and Command Palette entries | [Agent loop][28], [Composer prototype][444] |
+| Chips for commands, skills, files and images, and Markdown styled while typing | v1 | The text stays plain, and what's sent is what was typed | [Composer prototype][444] |
 | Slash commands only the harness's own TUI can run, and opening a Thread's Harness session in that TUI | never | T3 has neither, and Stead's own UI should be good enough. The harness's CLI still runs in any Terminal, and Turns it adds to the Thread's current session are brought in | [TUI parity][443] |
 | Commands that configure only the harness's TUI (`/theme`, `/vim`, …) | never | They mean nothing in Stead | [Harness roster][24] |
-| `@` file paths, plus image and PDF attachments as native blocks | v1 | Attaching a file is basic. Unsupported types are sent as a path | [Agent loop][28] |
-| Titles from a text-generation profile, refined once | v1 | The same mechanism writes commit, PR and branch text | [Pages][52] |
+| `@` file paths, plus image and PDF attachments as native blocks, including clipboard image paste, pasted paths and "Attach file…" | v1 | Attaching a file is basic. Unsupported types are sent as a path. `@` on an image also attaches it | [Agent loop][28], [Images][446] |
+| Images that tools return, stored with the Thread and shown as one line that opens in the system viewer | v1 | An image not stored in v1 couldn't be shown later | [Images][446] |
+| Images drawn inline, with Kitty graphics and Unicode placeholders | L1 | Until then, and in terminals without them, an image is one line | [Terminal images][441], [Images][446] |
+| Pasting an image into a `stead` that runs over SSH (OSC 5522) | unscheduled | herdr blocks it and crossterm can't parse it. Copying the file over and pasting its path works | [Terminal images][441], [Images][446] |
+| Titles from a text-generation profile, refined once. With no Claude profile, the Thread's own harness writes them where it can. Otherwise the title is the truncated first message | v1 | The same mechanism writes commit, PR and branch text | [Pages][52], [TUI parity][447] |
 | Text generation calling a model API directly | L1 | Harness one-shots cover v1 | [Agent loop][28] |
 | Usage-limit banner, Resume now and Resume at reset (per Thread) | v1 | The owner hits limits and switches profile | [Agent loop][28] |
 | Global auto-resume after usage limits; a fallback model when usage runs out | L1 | Per-Thread resume covers v1 | [Agent loop][28], [Settings][35] |
 | Continue after interruption (a reboot or a holder crash) | v1 | T3 has it, and the owner expects Threads to resume | [Process model][27] |
-| Prompt stash, quote/cite, `@thread` mentions, auto-attaching large pastes, clipboard image paste | L1 | The owner has never used attachments or `@`-mentions, and the rest are rarely needed | [Agent loop][28] |
+| Prompt stash, quote/cite, `@` for Threads, Projects and models, auto-attaching large pastes | L1 | The owner has never used `@`-mentions, and the rest are rarely needed | [Agent loop][28], [TUI parity][440] |
 | Question attachments | L1 | They're rarely used | [Agent loop][28] |
 | Snooze, Thread groups, triage undo | L1 | They're unused today. Every triage action already has an inverse | [Agent loop][28] |
 | Multi-model fan-out; per-Thread MCP and skill overrides | L1 | They're unused | [Agent loop][28] |
-| Prompt suggestions, idle compaction, a `/goal` status display | L1 | Only Claude has native suggestions, and ACP's are unstable | [Agent loop][28] |
-| Side chats and merge-back (a Fork sharing the parent's worktree) | L1 | They're unused. Fork covers the need | [Agent loop][28] |
+| Suggested replies from Claude | v1 | Claude has them natively, at almost no cost | [Harness support][442] |
+| Suggested replies from pi and ACP agents | L1. pi's are off by default | pi has none, so Stead asks a copy of the session, which costs a full request unless the prompt cache is reused. That is measured first. ACP's are unstable, and agy has none | [Harness support][442], [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
+| Idle compaction, a `/goal` status display | L1 | They're rarely needed | [Agent loop][28] |
+| **Side chats** (`/side` and `/btw`: a Fork sharing the parent's worktree), on any harness | L1 | Fork covers the need until then. How one looks, and how its answer gets back to the parent, is decided in L1 | [TUI parity][440] |
 | Rich-text composer, image annotation | never | A terminal composer is plain text | [Agent loop][28] |
 | Prompt links (`app.t3.codes` URLs) | never | They need a hosted web app and URL-scheme registration | [Agent loop][28] |
 | Background compaction | never | It forks Claude's undocumented transcript | [Agent loop][28] |
@@ -162,7 +172,7 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Joining a pane into another tab, layout presets, synchronised panes, pane names and the number overlay, moving a tab to another Thread | L1 | They're polish | [Pages][52] |
 | Integration with herdr, tmux or zellij | never (out of scope) | Dropped by ADR 0004 | [Terminals][53] |
 | Terminal excerpt to the composer; running a code block in a Terminal | L1 | They're polish | [Projects placement][29] |
-| Sidebar, global key layer, vim-modal composer, Thread options popup, `ui.toml` statusline and harness icons, `keys.toml` remaps | v1 | The owner shaped them in the views prototype | [Views][37], [Pages][52] |
+| Sidebar, global key layer, vim-modal composer, Thread options popup, statusline, harness icons and key remaps in `config.toml` | v1 | The owner shaped them in the views prototype | [Views][37], [Pages][52] |
 | Pages for Workflows, PRs, Issues, Usage and Settings | v1 | The prototype decided them | [Pages][52] |
 | Themes: the terminal's 16 ANSI colours | v1 | Stead follows the terminal's theme | [Automation placement][30] |
 | An optional theme file | L1 | v1 needs none | [Automation placement][30] |
@@ -213,13 +223,13 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 
 | Feature | Placement | Reason | Source |
 | --- | --- | --- | --- |
-| `steady.toml` per Environment, with Project overrides and profiles; `client.toml` per Device | v1 | v1 means editing every setting from `stead` | [Settings][35] |
+| `steady.toml` per Environment, with Project overrides and profiles; `config.toml` per Device | v1 | v1 means editing every setting from `stead` | [Settings][35] |
 | A Settings View generated from the schema; `stead config`; all-or-nothing hot reload | v1 | The file is the only source of truth, whatever writes it (such as `mise dot apply`); Stead has no mise awareness | [Settings][35], [stead core][128] |
 | 34 of T3's server keys kept, mostly renamed | v1 | They're the ones Stead's design still needs | [Settings][35] |
 | Power and polling knobs, behaviour knobs, Electron and desktop keys, branch-naming modes | never | Their features are gone or fixed | [Settings][35] |
 | `usageLimitsShowUsed`, as the Device key `usage.show` (`"left"` or `"used"`; `%` toggles it) | v1 | #52 brought the choice back. Quota shows what's left by default | [Pages][52] |
-| T3's 93 per-Device client keys | v1 only as the short `client.toml` list | Everything else is a fixed default | [Views][37], [Pages][52] |
-| `keybindings.json` | v1 as `keys.toml` | Any binding can be remapped per context | [Views][37] |
+| T3's 93 per-Device client keys | v1 only as the short `config.toml` list | Everything else is a fixed default | [Views][37], [Pages][52] |
+| `keybindings.json` | v1 as `[keys]` in `config.toml` | Any binding can be remapped per context | [Views][37] |
 | Managed policy (117 dot-paths) | never | It's a single-owner tool | [Automation placement][30] |
 | Restart-only `T3CODE_*` variables | never | No Stead setting needs a restart | [Settings][35] |
 | T3's feature flags (`T3CODE_FEATURE_FLAGS`) | never | Stead has no runtime flag mechanism. Unfinished work stays off `main` or behind an ordinary setting | [Roadmap gaps][82] |
@@ -310,5 +320,12 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 [140]: https://github.com/soodoh/stead/issues/140
 [431]: https://github.com/soodoh/stead/issues/431
 [432]: https://github.com/soodoh/stead/issues/432
+[440]: https://github.com/soodoh/stead/issues/440
+[441]: https://github.com/soodoh/stead/issues/441
+[442]: https://github.com/soodoh/stead/issues/442
 [433]: https://github.com/soodoh/stead/issues/433
 [443]: https://github.com/soodoh/stead/issues/443
+[444]: https://github.com/soodoh/stead/issues/444
+[445]: https://github.com/soodoh/stead/issues/445
+[446]: https://github.com/soodoh/stead/issues/446
+[447]: https://github.com/soodoh/stead/issues/447
