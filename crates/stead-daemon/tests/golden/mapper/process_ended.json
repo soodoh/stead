@@ -35,7 +35,20 @@
 				"command_id": "command-1",
 				"content": []
 			}
-		}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "message-1",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "00000000000000000000000001"
+					}
+				}
+			}
+		]
 	},
 	{
 		"input": {
@@ -171,6 +184,17 @@
 			{
 				"turn_id": "00000000000000000000000006",
 				"body": {
+					"type": "patch",
+					"item_id": "message-2",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "00000000000000000000000006"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000006",
+				"body": {
 					"type": "create",
 					"item": {
 						"id": "00000000000000000000000008",
@@ -208,6 +232,17 @@
 						"session_index": 0,
 						"origin": "live",
 						"type": "turn_started"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000009",
+				"body": {
+					"type": "patch",
+					"item_id": "message-3",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "00000000000000000000000009"
 					}
 				}
 			},

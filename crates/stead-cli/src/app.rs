@@ -4,8 +4,8 @@
 //! returns the [`Effect`]s to carry out. [`App::view`] is the state to draw. Nothing here
 //! touches a socket or a terminal, so tests drive it directly.
 //!
-//! The Thread's state isn't sent live yet, so the app reads it off the Thread log, and asks
-//! Steady where the log doesn't say.
+//! The Thread's state isn't sent live yet, so the app reads it off the Thread log, which says
+//! when each Turn starts and ends and which one takes each message.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,9 +17,9 @@ use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::Thread;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, Item, ItemKind, Items, ThreadId, changed_item, fold,
+    Entry, Item, ItemKind, Items, Origin, ThreadId, changed_item, fold,
 };
 
 use crate::composer::Composer;
@@ -102,14 +102,6 @@ pub struct ViewState<'a> {
     pub(crate) ticks: usize,
 }
 
-/// A request Steady hasn't answered.
-#[derive(Debug)]
-struct Asked {
-    body: RequestBody,
-    /// How many items there were when it was sent.
-    items: usize,
-}
-
 /// The TUI's state.
 #[derive(Debug)]
 pub struct App {
@@ -121,11 +113,8 @@ pub struct App {
     /// Whether the Thread's log has arrived.
     loaded: bool,
     items: Items,
-    /// How many of the items were there when Steady last said that no Turn was running or
-    /// due. The messages among them don't wait for a Turn.
-    settled: usize,
     /// The requests Steady hasn't answered.
-    unanswered: BTreeMap<RequestId, Asked>,
+    unanswered: BTreeMap<RequestId, RequestBody>,
     composer: Composer,
     scroll: usize,
     notice: Option<String>,
@@ -142,7 +131,6 @@ impl App {
             thread: None,
             loaded: false,
             items: Items::new(),
-            settled: 0,
             unanswered: BTreeMap::new(),
             composer: Composer::default(),
             scroll: 0,
@@ -181,8 +169,7 @@ impl App {
 
     /// Records the id that the request of an [`Effect::Request`] was sent under.
     pub fn requested(&mut self, id: RequestId, body: RequestBody) {
-        let items = self.items.len();
-        self.unanswered.insert(id, Asked { body, items });
+        self.unanswered.insert(id, body);
     }
 
     fn client_event(&mut self, event: ClientEvent) -> Vec<Effect> {
@@ -200,24 +187,17 @@ impl App {
                 request_id,
                 outcome,
             } => {
-                if let Some(asked) = self.unanswered.remove(&request_id) {
-                    return self.answered(asked, outcome);
+                if let Some(body) = self.unanswered.remove(&request_id) {
+                    return self.answered(body, outcome);
                 }
             }
             // The app only ever subscribes to its one Thread.
             ClientEvent::ThreadLogSnapshot { items, .. } => {
                 self.items = items;
                 self.loaded = true;
-                self.settled = 0;
                 self.clamp_scroll();
-                return self.check_waiting_messages();
             }
-            ClientEvent::ThreadLogEntry { entry, .. } => {
-                self.fold_entry(&entry);
-                if matches!(&entry.body, EntryBody::Create { item } if is_turn_end(item)) {
-                    return self.check_waiting_messages();
-                }
-            }
+            ClientEvent::ThreadLogEntry { entry, .. } => self.fold_entry(&entry),
             ClientEvent::SubscribeFailed { error, .. } => {
                 return vec![Effect::Exit(Exit::Failed(error.message))];
             }
@@ -226,18 +206,9 @@ impl App {
         Vec::new()
     }
 
-    /// Takes Steady's answer to a request.
-    fn answered(&mut self, asked: Asked, outcome: Outcome) -> Vec<Effect> {
-        match (asked.body, outcome) {
-            (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads }))
-                if let Some(open) = &self.thread =>
-            {
-                let now = threads.iter().find(|thread| thread.id == open.id);
-                if now.is_some_and(|thread| thread.state == ThreadState::Idle) {
-                    self.settled = asked.items;
-                }
-                Vec::new()
-            }
+    /// Takes Steady's answer to the request with this body.
+    fn answered(&mut self, body: RequestBody, outcome: Outcome) -> Vec<Effect> {
+        match (body, outcome) {
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
                 // Steady lists Threads oldest first.
                 let newest = threads
@@ -259,10 +230,9 @@ impl App {
                 Vec::new()
             }
             (RequestBody::ThreadInterrupt { .. }, Outcome::Error(error)) => {
-                // The Turn has ended meanwhile, which is what the user wanted.
-                if error.code == ErrorCode::ThreadNotWorking {
-                    self.settled = asked.items;
-                } else {
+                // A Turn that has ended meanwhile is what the user wanted, and the log says that
+                // it has.
+                if error.code != ErrorCode::ThreadNotWorking {
                     self.fail(error);
                 }
                 Vec::new()
@@ -283,17 +253,6 @@ impl App {
 
     fn fail(&mut self, error: RequestError) {
         self.notice = Some(error.message);
-    }
-
-    /// Asks Steady what the Thread is doing if messages seem to wait for a Turn with none
-    /// running. When the Harness died, Steady may have given up on them, and the log doesn't
-    /// say on which.
-    fn check_waiting_messages(&self) -> Vec<Effect> {
-        let items = self.items.as_slice();
-        if !is_turn_running(items) && is_message_waiting(items, self.settled) {
-            return vec![Effect::Request(RequestBody::ThreadList)];
-        }
-        Vec::new()
     }
 
     /// Folds an entry in. A conversation that is scrolled up stays where it is when something
@@ -382,17 +341,13 @@ impl App {
     }
 
     fn status(&self) -> ThreadStatus {
-        let interrupting =
-            |asked: &Asked| matches!(asked.body, RequestBody::ThreadInterrupt { .. });
+        let is_interrupt = |body: &RequestBody| matches!(body, RequestBody::ThreadInterrupt { .. });
         let items = self.items.as_slice();
         if !self.loaded {
             ThreadStatus::Opening
-        } else if self.unanswered.values().any(interrupting) {
+        } else if self.unanswered.values().any(is_interrupt) {
             ThreadStatus::Interrupting
-        } else if self.sending() > 0
-            || is_turn_running(items)
-            || is_message_waiting(items, self.settled)
-        {
+        } else if self.sending() > 0 || is_turn_running(items) || is_message_waiting(items) {
             ThreadStatus::Working
         } else {
             ThreadStatus::Idle
@@ -401,7 +356,7 @@ impl App {
 
     /// How many messages Steady hasn't answered yet.
     fn sending(&self) -> usize {
-        let is_send = |asked: &&Asked| matches!(asked.body, RequestBody::ThreadSend { .. });
+        let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { .. });
         self.unanswered.values().filter(is_send).count()
     }
 
@@ -429,26 +384,23 @@ impl App {
     }
 }
 
-fn is_turn_end(item: &Item) -> bool {
-    matches!(item.kind, ItemKind::TurnFinished { .. })
-}
-
-/// The Thread's own items, last first. A Subagent's say nothing about the Thread's Turn.
-fn own_items_reversed(items: &[Item]) -> impl Iterator<Item = &Item> {
-    items.iter().rev().filter(|item| item.scope.is_none())
-}
-
 fn is_turn_running(items: &[Item]) -> bool {
-    own_items_reversed(items)
-        .find(|item| item.kind == ItemKind::TurnStarted || is_turn_end(item))
-        .is_some_and(|item| item.kind == ItemKind::TurnStarted)
+    let is_end = |item: &Item| matches!(item.kind, ItemKind::TurnFinished { .. });
+    // A Subagent's items say nothing about the Thread's Turn.
+    let last_boundary = items
+        .iter()
+        .rev()
+        .find(|item| item.scope.is_none() && (item.kind == ItemKind::TurnStarted || is_end(item)));
+    last_boundary.is_some_and(|item| item.kind == ItemKind::TurnStarted)
 }
 
-/// Whether a message after the first `settled` items waits for the Harness to take it, which
-/// anchors the message.
-fn is_message_waiting(items: &[Item], settled: usize) -> bool {
-    // Messages are taken in order, so none before the last one taken still waits.
-    own_items_reversed(items.get(settled..).unwrap_or_default())
-        .find(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
-        .is_some_and(|item| item.anchor.is_none())
+/// Whether a message to the Thread itself has no Turn yet. Only a message Steady recorded as
+/// it was sent waits for one.
+fn is_message_waiting(items: &[Item]) -> bool {
+    items.iter().any(|item| {
+        matches!(item.kind, ItemKind::UserMessage { .. })
+            && item.turn_id.is_none()
+            && item.scope.is_none()
+            && item.origin == Origin::Live
+    })
 }

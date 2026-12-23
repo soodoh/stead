@@ -95,6 +95,7 @@ export function itemsFromSnapshot(rawItems: readonly Item[]): Item[] {
  * Ports `stead-protocol::thread_log::fold`:
  * - `create` adds an item after existing ones, or replaces the item with the same id in place.
  *   The item takes the entry's `turn_id` (omitted when absent).
+ * - `set_turn` replaces the item's `turn_id` with the patch's, whatever the item's kind.
  * - A `patch` whose `item_id` is not present is ignored.
  * - A `patch` that does not apply to the target item's kind is ignored.
  * - An unknown item kind or unknown patch folds without error into an `unknown` placeholder
@@ -153,6 +154,11 @@ export function fold(items: readonly Item[], entry: Entry): Item[] {
 		case "set_anchor": {
 			const next = [...items];
 			next[at] = { ...target, anchor: patch.anchor };
+			return next;
+		}
+		case "set_turn": {
+			const next = [...items];
+			next[at] = { ...target, turn_id: patch.turn_id };
 			return next;
 		}
 		case "resolve": {

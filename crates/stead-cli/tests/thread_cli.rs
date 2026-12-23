@@ -200,9 +200,10 @@ fn assistant(seq: u64, turn: &str, id: &str, text: &str) -> Entry {
     create(seq, Some(turn), id, kind)
 }
 
-fn echo(seq: u64, turn: &str, id: &str) -> Entry {
-    let anchor = json!({ "type": "set_anchor", "anchor": "uuid" });
-    patch(seq, Some(turn), id, anchor)
+/// The Turn takes the message `id`.
+fn set_turn(seq: u64, turn: &str, id: &str) -> Entry {
+    let set_turn = json!({ "type": "set_turn", "turn_id": turn });
+    patch(seq, Some(turn), id, set_turn)
 }
 
 fn append_text(seq: u64, turn: &str, id: &str, text: &str) -> Entry {
@@ -259,7 +260,7 @@ fn send_wait_reports_the_turn_that_takes_the_message_not_the_one_running() {
     world.append([
         message(1, "m1", "First"),
         started(2, "t1"),
-        echo(3, "t1", "m1"),
+        set_turn(3, "t1", "m1"),
     ]);
 
     let output = world.send_and_wait(
@@ -268,7 +269,7 @@ fn send_wait_reports_the_turn_that_takes_the_message_not_the_one_running() {
             message(4, "m2", "Go"),
             finished(5, "t1", completed()),
             started(6, "t2"),
-            echo(7, "t2", "m2"),
+            set_turn(7, "t2", "m2"),
             finished(8, "t2", failed()),
         ],
     );
@@ -291,14 +292,14 @@ fn send_wait_reports_the_running_turn_that_the_message_steers() {
     world.append([
         message(1, "m1", "First"),
         started(2, "t1"),
-        echo(3, "t1", "m1"),
+        set_turn(3, "t1", "m1"),
     ]);
 
     let output = world.send_and_wait(
         &[],
         [
             message(4, "m2", "Go"),
-            echo(5, "t1", "m2"),
+            set_turn(5, "t1", "m2"),
             finished(6, "t1", completed()),
         ],
     );
@@ -317,12 +318,45 @@ fn send_wait_exits_1_for_a_message_the_harness_never_took() {
         [
             message(1, "m2", "Go"),
             started(2, "t1"),
-            finished(3, "t1", failed()),
+            set_turn(3, "t1", "m2"),
+            finished(4, "t1", failed()),
         ],
     );
 
     assert_exit(&output, 1);
     assert_eq!(stdout(&output), "failed\n");
+}
+
+#[test]
+fn send_wait_reports_its_own_turn_after_steady_gives_up_on_an_earlier_message() {
+    let world = World::new("thread-send-after-gave-up");
+    world.append([message(1, "m1", "First")]);
+
+    // The Harness died holding the first message. The next process takes the second.
+    let lost = json!({ "type": "interrupted", "reason": "holder_lost" });
+    let output = world.send_and_wait(
+        &["--json"],
+        [
+            message(2, "m2", "Go"),
+            started(3, "t1"),
+            set_turn(4, "t1", "m1"),
+            finished(5, "t1", lost),
+            started(6, "t2"),
+            set_turn(7, "t2", "m2"),
+            finished(8, "t2", completed()),
+        ],
+    );
+
+    assert_exit(&output, 0);
+    assert_eq!(
+        json_of(&output),
+        json!({
+            "thread_id": THREAD,
+            "item_id": "m2",
+            "turn_id": "t2",
+            "outcome": { "type": "completed" },
+        })
+    );
 }
 
 #[test]

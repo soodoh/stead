@@ -295,6 +295,20 @@ fn set_anchor() {
 }
 
 #[test]
+fn set_turn() {
+    golden(
+        "patch_set_turn",
+        patch(
+            15,
+            "01KCRT0000ITEM000000000003",
+            Patch::SetTurn {
+                turn_id: TurnId::new("01KCRT0000TURN000000000001"),
+            },
+        ),
+    );
+}
+
+#[test]
 fn mark_rewound() {
     golden(
         "patch_mark_rewound",

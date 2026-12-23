@@ -106,6 +106,7 @@ fn placeholder_id(item_id: &ItemId, seq: u64) -> ItemId {
 ///
 /// - Creating an item adds it after every existing item, or replaces the item with the same
 ///   id in place. The item takes the entry's Turn id.
+/// - [`Patch::SetTurn`] replaces the item's Turn id with the patch's, whatever the item's kind.
 /// - A patch whose item isn't in `items` is ignored, so a client that holds only part of a
 ///   Thread log can fold every entry.
 /// - A patch that doesn't apply to its item's kind, such as appended text on a tool call,
@@ -152,6 +153,7 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
             *current = *status;
         }
         (Patch::SetAnchor { anchor }, _) => item.anchor = Some(anchor.clone()),
+        (Patch::SetTurn { turn_id }, _) => item.turn_id = Some(turn_id.clone()),
         (Patch::Resolve { resolution }, _) => item.resolution = Some(resolution.clone()),
         (Patch::MarkRewound { rewind_id }, _) => item.rewound_by = Some(rewind_id.clone()),
         (Patch::Unknown { name, raw }, _) => {

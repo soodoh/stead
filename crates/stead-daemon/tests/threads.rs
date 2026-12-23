@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{Home, next_event, outcome, wait_for};
-use serde_json::Value;
+use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::{Database, MIGRATIONS, WriteTx};
 use stead_daemon::serve::Options;
@@ -17,8 +17,9 @@ use stead_protocol::request::{
     ErrorCode, MAX_MESSAGE_LEN, MAX_TITLE_LEN, Outcome, RequestBody, ResponseBody,
 };
 use stead_protocol::server::Principal;
+use stead_protocol::stream::Cursor;
 use stead_protocol::thread::{Thread, ThreadState};
-use stead_protocol::thread_log::{Item, ItemId, ItemKind, Origin, ThreadId};
+use stead_protocol::thread_log::{Entry, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, UuidV7};
 
 /// How the tests' Steady runs, answering the requests a released one does. Its Harness takes
@@ -454,4 +455,147 @@ fn a_message_from_before_steady_ran_harnesses_is_sent_once_it_does() {
     let (client, _) = home.connect();
     send(&client, &thread_id, "New");
     assert_eq!(received(&home, 2), ["Old", "New"]);
+}
+
+/// The body of a Thread log entry that creates an item with these kind-specific fields.
+fn created(id: &str, mut item: Value) -> Value {
+    item["id"] = json!(id);
+    item["session_index"] = json!(0);
+    item["origin"] = json!("live");
+    json!({ "type": "create", "item": item })
+}
+
+fn user_message(id: &str) -> Value {
+    created(
+        id,
+        json!({ "type": "user_message", "text": id, "attachments": [] }),
+    )
+}
+
+fn turn_started(id: &str) -> Value {
+    created(id, json!({ "type": "turn_started" }))
+}
+
+fn turn_finished(id: &str) -> Value {
+    let outcome = json!({ "type": "failed" });
+    created(id, json!({ "type": "turn_finished", "outcome": outcome }))
+}
+
+fn anchored(id: &str) -> Value {
+    let patch = json!({ "type": "set_anchor", "anchor": id });
+    json!({ "type": "patch", "item_id": id, "patch": patch })
+}
+
+/// The entry at `seq`, recorded that many seconds into a minute.
+fn old_entry(seq: u64, turn_id: Option<&str>, body: &Value) -> Entry {
+    entry_recorded_at(seq, seq, turn_id, body)
+}
+
+fn entry_recorded_at(second: u64, seq: u64, turn_id: Option<&str>, body: &Value) -> Entry {
+    let timestamp = format!("2026-12-22T00:00:{second:02}.000Z");
+    let entry = json!({ "seq": seq, "timestamp": timestamp, "turn_id": turn_id, "body": body });
+    serde_json::from_value(entry).unwrap()
+}
+
+/// Every entry of a Thread's log, as a client that resumes from its start is sent them.
+fn entries(home: &Home, thread_id: &ThreadId) -> Vec<Entry> {
+    let (client, _) = home.connect();
+    client.subscribe_thread_log(thread_id.clone(), None);
+    let head = loop {
+        if let ClientEvent::ThreadLogSnapshot { cursor, .. } = next_event(&client) {
+            break cursor;
+        }
+    };
+    let (client, _) = home.connect();
+    let start = Cursor { seq: 0, ..head };
+    client.subscribe_thread_log(thread_id.clone(), Some(start));
+    let mut entries = Vec::new();
+    while entries.len() < usize::try_from(head.seq).unwrap() {
+        match next_event(&client) {
+            ClientEvent::ThreadLogEntry { entry, .. } => entries.push(*entry),
+            ClientEvent::Subscribed { .. } => {}
+            other => panic!("not an entry: {other:?}"),
+        }
+    }
+    entries
+}
+
+#[test]
+fn a_message_from_before_the_log_named_its_turn_gains_it() {
+    let home = Home::new();
+    let mut subagents = user_message("subagents");
+    subagents["item"]["scope"] = json!("helper");
+    let busy = [
+        (None, user_message("echoed")),
+        (Some("t1"), turn_started("t1-started")),
+        (Some("t1"), anchored("echoed")),
+        (None, user_message("steers")),
+        (None, user_message("queued")),
+        (Some("t1"), anchored("steers")),
+        (Some("t1"), user_message("not-steadys")),
+        (None, subagents),
+        (Some("t1"), turn_finished("t1-finished")),
+        // Echoed between Turns.
+        (None, anchored("queued")),
+        (Some("t2"), turn_started("t2-started")),
+        (None, user_message("given-up-on")),
+        (None, user_message("accepted")),
+        (Some("t2"), turn_finished("t2-finished")),
+        (Some("t3"), turn_started("t3-started")),
+        (Some("t3"), turn_finished("t3-finished")),
+        (None, user_message("without-a-turn")),
+    ];
+    let quiet = [
+        (None, user_message("other")),
+        (Some("t4"), turn_started("t4-started")),
+        (Some("t4"), turn_finished("t4-finished")),
+    ];
+    let [busy, quiet, empty] =
+        [("busy", &busy[..]), ("quiet", &quiet), ("empty", &[])].map(|(thread_id, log)| {
+            let log: Vec<Entry> = (1..)
+                .zip(log)
+                .map(|(seq, (turn_id, body))| old_entry(seq, *turn_id, body))
+                .collect();
+            (ThreadId::new(thread_id), log)
+        });
+
+    let mut old = String::new();
+    for (thread_id, log) in [&busy, &quiet, &empty] {
+        old += &format!(
+            r#"INSERT INTO threads (id, cwd, state, profile)
+               VALUES ('{thread_id}', '/', '"idle"', 'claude');"#
+        );
+        for entry in log {
+            let json = serde_json::to_string(entry).unwrap();
+            old += &format!(
+                "INSERT INTO thread_log VALUES ('{thread_id}', {}, '{json}');",
+                entry.seq
+            );
+        }
+    }
+    old += r#"INSERT INTO harness_sessions (thread_id, session_index, mapping_state) VALUES
+              ('busy', 0, '{"accepted":{"command":"accepted"}}'),
+              ('quiet', 0, '{}'),
+              ('empty', 0, '{"accepted":{}}');"#;
+    open_before(&home, 3)
+        .write(move |tx| tx.execute_batch(&old))
+        .unwrap();
+
+    let _steady = home.start(options(&home));
+    // An added entry has the timestamp of the message it is for.
+    let set_turn = |seq: u64, item_id: &str, second: u64, turn_id: &str| {
+        let patch = json!({ "type": "set_turn", "turn_id": turn_id });
+        let body = json!({ "type": "patch", "item_id": item_id, "patch": patch });
+        entry_recorded_at(second, seq, Some(turn_id), &body)
+    };
+    let added = [
+        set_turn(18, "echoed", 1, "t1"),
+        set_turn(19, "steers", 4, "t1"),
+        set_turn(20, "queued", 5, "t2"),
+        set_turn(21, "given-up-on", 12, "t3"),
+    ];
+    assert_eq!(entries(&home, &busy.0), [&busy.1[..], &added].concat());
+    let added = [set_turn(4, "other", 1, "t4")];
+    assert_eq!(entries(&home, &quiet.0), [&quiet.1[..], &added].concat());
+    assert_eq!(entries(&home, &empty.0), []);
 }

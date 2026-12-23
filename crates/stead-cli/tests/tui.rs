@@ -64,16 +64,18 @@ impl<'a> Log<'a> {
         log
     }
 
-    /// Appends an entry with this body for each of `bodies`.
+    /// Appends an entry with this body for each of `bodies`. All but the user's messages are
+    /// in the same Turn: a message is sent before its Turn is known.
     fn append(&mut self, bodies: impl IntoIterator<Item = Value>) {
         let entries: Vec<Entry> = bodies
             .into_iter()
             .map(|body| {
                 self.seq += 1;
+                let is_message = body["item"]["type"] == "user_message";
                 serde_json::from_value(json!({
                     "seq": self.seq,
                     "timestamp": "2026-12-22T10:00:00.000Z",
-                    "turn_id": TURN,
+                    "turn_id": (!is_message).then_some(TURN),
                     "body": body,
                 }))
                 .unwrap()
@@ -115,9 +117,9 @@ fn user(id: &str, text: &str) -> Value {
     create(id, kind)
 }
 
-/// The Harness has taken the message, or finished the item.
-fn anchor(id: &str) -> Value {
-    patch(id, json!({ "type": "set_anchor", "anchor": id }))
+/// The Turn takes the message.
+fn set_turn(id: &str) -> Value {
+    patch(id, json!({ "type": "set_turn", "turn_id": TURN }))
 }
 
 fn started() -> Value {
@@ -172,16 +174,7 @@ fn is_response(event: &ClientEvent) -> bool {
 
 /// The TUI with the Thread open, whose log so far is what was appended before.
 fn open(steady: &FakeSteady) -> AppDriver<SteadTui> {
-    open_in_state(steady, ThreadState::Idle)
-}
-
-/// Like [`open`], with what Steady says the Thread is doing when the TUI asks.
-fn open_in_state(steady: &FakeSteady, state: ThreadState) -> AppDriver<SteadTui> {
-    let title = Some("Fix the build");
-    answer(
-        steady,
-        vec![fake_steady::a_thread(THREAD, CWD, title, state)],
-    );
+    answer(steady, vec![a_thread(THREAD, CWD, Some("Fix the build"))]);
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
     driver.wait_for(is_snapshot);
     driver
@@ -249,7 +242,12 @@ fn it_opens_the_newest_thread_of_the_current_directory() {
         a_thread("below", "/work/stead/crates", None),
     ];
     answer(&steady, threads);
-    Log::new(&steady).append([user("hello", "Hello"), anchor("hello")]);
+    Log::new(&steady).append([
+        user("hello", "Hello"),
+        started(),
+        set_turn("hello"),
+        completed("f1"),
+    ]);
 
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
     assert_shows(&driver, "connecting · opening");
@@ -291,7 +289,7 @@ fn a_streaming_turn_renders_every_kind_of_item() {
     log.append([
         user("m1", "Why does the build fail?\nPlease fix it."),
         started(),
-        anchor("m1"),
+        set_turn("m1"),
         text("r1", "reasoning", "The user wants a green build. "),
         append_text("r1", "I should run it first.\nThen read the error it prints, and look for what changed."),
         text("a1", "assistant_message", "I'll run the build"),
@@ -320,12 +318,12 @@ fn turn_boundaries_say_how_the_turn_ended() {
     Log::new(&steady).append([
         user("m1", "One"),
         started(),
-        anchor("m1"),
+        set_turn("m1"),
         text("a1", "assistant_message", "Done."),
         completed("f1"),
         user("m2", "Two"),
         started(),
-        anchor("m2"),
+        set_turn("m2"),
         finished("f2", json!({ "type": "interrupted", "reason": "user" })),
         finished(
             "f3",
@@ -394,7 +392,7 @@ fn a_message_steady_refuses_goes_back_into_the_composer() {
 fn c_c_interrupts_a_turn_and_quits_when_none_runs() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
-    log.append([user("m1", "Go"), started(), anchor("m1")]);
+    log.append([user("m1", "Go"), started(), set_turn("m1")]);
     let mut driver = open(&steady);
     assert_shows(&driver, "working");
     assert_shows(&driver, "C-c interrupt");
@@ -418,50 +416,77 @@ fn a_message_waiting_for_its_turn_counts_as_working() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
     log.append([user("m1", "One")]);
-    let mut driver = open_in_state(&steady, ThreadState::Working);
-    assert_shows(&driver, "working");
-    driver.wait_for(is_response);
+    let mut driver = open(&steady);
     assert_shows(&driver, "working");
 
     // Sent while the first Turn runs, the second message waits for its own.
     log.stream(
         &mut driver,
-        [anchor("m1"), started(), user("m2", "Two"), completed("f1")],
+        [
+            started(),
+            set_turn("m1"),
+            user("m2", "Two"),
+            completed("f1"),
+        ],
     );
     assert_shows(&driver, "working");
 
-    // An interrupt that comes before any output leaves the third message waiting.
-    let by_user = json!({ "type": "interrupted", "reason": "user" });
-    let empty = create("s2", json!({ "type": "turn_started" }));
+    // A later message that is taken first leaves the second one waiting.
     log.stream(
         &mut driver,
         [
             user("m3", "Three"),
-            anchor("m2"),
-            empty,
-            finished("f2", by_user),
+            create("s2", json!({ "type": "turn_started" })),
+            set_turn("m3"),
+            completed("f2"),
         ],
     );
-    driver.wait_for(is_response);
     assert_shows(&driver, "working");
+
+    log.stream(
+        &mut driver,
+        [
+            create("s3", json!({ "type": "turn_started" })),
+            set_turn("m2"),
+            completed("f3"),
+        ],
+    );
+    assert_shows(&driver, "idle");
+    assert_eq!(asked(&steady), [RequestBody::ThreadList]);
+}
+
+#[test]
+fn a_message_that_says_nothing_about_the_threads_turn_leaves_it_idle() {
+    let steady = FakeSteady::new();
+    let mut subagents = user("m1", "One");
+    subagents["item"]["scope"] = json!("helper");
+    let mut migrated = user("m2", "Two");
+    migrated["item"]["origin"] = json!("migrated");
+    Log::new(&steady).append([subagents, migrated]);
+    assert_shows(&open(&steady), "connected · idle");
 }
 
 #[test]
 fn a_message_steady_gave_up_on_leaves_the_thread_idle() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
-    log.append([user("m1", "One"), started()]);
+    log.append([user("m1", "One")]);
     let mut driver = open(&steady);
-    driver.key(control('c'));
-    driver.wait_for(is_response);
-    // The Harness died. Only Steady knows that no Turn is due for the message.
-    log.stream(&mut driver, [finished("f1", json!({ "type": "failed" }))]);
     assert_shows(&driver, "working");
-    driver.wait_for(is_response);
+    // The Harness died without taking it.
+    log.stream(
+        &mut driver,
+        [
+            started(),
+            set_turn("m1"),
+            finished("f1", json!({ "type": "failed" })),
+        ],
+    );
     assert_shows(&driver, "idle");
     // A later message waits again.
     log.stream(&mut driver, [user("m2", "Two")]);
     assert_shows(&driver, "working");
+    assert_eq!(asked(&steady), [RequestBody::ThreadList]);
 }
 
 #[test]
@@ -487,17 +512,19 @@ fn a_change_above_a_scrolled_conversation_does_not_move_it() {
 #[test]
 fn a_turn_that_ends_before_the_interrupt_arrives_leaves_the_thread_idle() {
     let steady = FakeSteady::new();
-    Log::new(&steady).append([user("m1", "Go")]);
+    let mut log = Log::new(&steady);
+    log.append([user("m1", "Go"), started(), set_turn("m1")]);
     refuse(&steady, ErrorCode::ThreadNotWorking, "no Turn", |body| {
         matches!(body, RequestBody::ThreadInterrupt { .. })
     });
-    let mut driver = open_in_state(&steady, ThreadState::Working);
-    driver.wait_for(is_response);
+    let mut driver = open(&steady);
     driver.key(control('c'));
     driver.wait_for(is_response);
+    log.stream(&mut driver, [completed("f1")]);
     assert_shows(&driver, "connected · idle · Fix the build");
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
+    assert_eq!(asked(&steady), [RequestBody::ThreadList, interrupt()]);
 }
 
 #[test]
@@ -507,7 +534,7 @@ fn a_dropped_connection_shows_and_the_turn_goes_on_after_it() {
     log.append([
         user("m1", "Go"),
         started(),
-        anchor("m1"),
+        set_turn("m1"),
         text("a1", "assistant_message", "Half a "),
     ]);
     let mut driver = open(&steady);
@@ -578,7 +605,7 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
     log.append([
         user("m1", "Count"),
         started(),
-        anchor("m1"),
+        set_turn("m1"),
         text("a1", "assistant_message", &lines.join("\n")),
     ]);
     let mut driver = open(&steady);

@@ -1,0 +1,300 @@
+[
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "command-1",
+				"item_id": "message-1"
+			}
+		}
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "command-2",
+				"item_id": "message-2"
+			}
+		}
+	},
+	{
+		"input": {
+			"user_message_accepted": {
+				"command_id": "command-3",
+				"item_id": "message-3"
+			}
+		}
+	},
+	{
+		"input": {
+			"process_ended": {
+				"outcome": {
+					"type": "interrupted",
+					"reason": "holder_lost"
+				},
+				"kept": ["command-3"]
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "message-1",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "00000000000000000000000001"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "message-2",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "00000000000000000000000001"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "holder_lost"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"command_id": "command-3",
+				"content": [
+					{
+						"type": "text",
+						"text": "Kept."
+					}
+				],
+				"anchor": {
+					"kind": "claude_uuid",
+					"value": "uuid-kept"
+				}
+			}
+		},
+		"entries": [
+			{
+				"body": {
+					"type": "patch",
+					"item_id": "message-3",
+					"patch": {
+						"type": "set_anchor",
+						"anchor": "uuid-kept"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"process_ended": {
+				"outcome": {
+					"type": "failed"
+				},
+				"kept": []
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000004",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000004",
+				"body": {
+					"type": "patch",
+					"item_id": "message-3",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "00000000000000000000000004"
+					}
+				}
+			},
+			{
+				"turn_id": "00000000000000000000000004",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000006",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "failed"
+						}
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"content": [
+					{
+						"type": "text",
+						"text": "For a Subagent."
+					}
+				],
+				"scope": "toolu_task"
+			}
+		},
+		"entries": [
+			{
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000008",
+						"scope": "00000000000000000000000007",
+						"session_index": 0,
+						"origin": "live",
+						"type": "user_message",
+						"text": "For a Subagent.",
+						"attachments": []
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"process_ended": {
+				"outcome": {
+					"type": "failed"
+				},
+				"kept": []
+			}
+		}
+	},
+	{
+		"input": {
+			"event": {
+				"type": "user_message",
+				"content": [
+					{
+						"type": "text",
+						"text": "Steady never accepted this."
+					}
+				]
+			}
+		},
+		"entries": [
+			{
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000009",
+						"session_index": 0,
+						"origin": "live",
+						"type": "user_message",
+						"text": "Steady never accepted this.",
+						"attachments": []
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": "user_interrupted"
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_started"
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000A",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000B",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			},
+			{
+				"turn_id": "0000000000000000000000000A",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000009",
+					"patch": {
+						"type": "set_turn",
+						"turn_id": "0000000000000000000000000A"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "turn_finished",
+				"outcome": {
+					"type": "interrupted"
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "0000000000000000000000000A",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000C",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": {
+							"type": "interrupted",
+							"reason": "user"
+						}
+					}
+				}
+			}
+		]
+	}
+]
