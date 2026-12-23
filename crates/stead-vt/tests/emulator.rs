@@ -28,6 +28,11 @@ fn emulator(cols: u16, rows: u16, bytes: &[u8]) -> Emulator {
     emulator
 }
 
+/// A bare terminal of the given size, fed a snapshot of `emulator`.
+fn replay(emulator: &mut Emulator, cols: u16, rows: u16) -> Terminal<'static> {
+    terminal(cols, rows, &emulator.snapshot().unwrap())
+}
+
 /// The terminal's text, scrollback first, with blank lines at the end removed.
 fn text(terminal: &Terminal<'_>) -> String {
     let mut formatter = Formatter::new(terminal).unwrap();
@@ -38,7 +43,7 @@ fn text(terminal: &Terminal<'_>) -> String {
 fn replaying_a_snapshot_gives_the_same_screen_text_and_cursor() {
     let mut emulator = emulator(20, 5, b"$ ls\r\nCargo.toml  src\r\n$ ");
 
-    let replayed = terminal(20, 5, &emulator.snapshot().unwrap());
+    let replayed = replay(&mut emulator, 20, 5);
 
     assert_eq!(text(&replayed), "$ ls\nCargo.toml  src\n$");
     assert_eq!(replayed.cursor_x().unwrap(), 2);
@@ -71,8 +76,7 @@ fn cursor_shape(terminal: &Terminal<'_>) -> CursorStyle {
 /// itself, and returns the replayed terminal for closer checks.
 fn assert_replays(cols: u16, rows: u16, bytes: &[u8]) -> Terminal<'static> {
     let original = terminal(cols, rows, bytes);
-    let snapshot = emulator(cols, rows, bytes).snapshot().unwrap();
-    let replayed = terminal(cols, rows, &snapshot);
+    let replayed = replay(&mut emulator(cols, rows, bytes), cols, rows);
     assert_eq!(state(&replayed), state(&original));
     assert_eq!(
         replayed.scrollback_rows().unwrap(),
@@ -86,9 +90,8 @@ fn assert_replays(cols: u16, rows: u16, bytes: &[u8]) -> Terminal<'static> {
 fn a_snapshot_holds_the_scrollback_before_the_screen() {
     let mut emulator = emulator(20, 3, b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
 
-    let snapshot = emulator.snapshot().unwrap();
+    let replayed = replay(&mut emulator, 20, 3);
 
-    let replayed = terminal(20, 3, &snapshot);
     assert_eq!(text(&replayed), "one\ntwo\nthree\nfour\nfive");
     assert_eq!(replayed.scrollback_rows().unwrap(), 2);
 }
@@ -103,12 +106,31 @@ fn blank_rows_below_the_text_keep_the_scrollback_off_the_screen() {
 
 #[test]
 fn styles_colours_and_hyperlinks_survive() {
-    assert_replays(
+    let replayed = assert_replays(
         40,
         4,
         b"\x1b[1;3;4;38;5;196mpalette\x1b[0m \x1b[38;2;1;2;3;48;2;4;5;6mrgb\x1b[0m\r\n\
           \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\r\n\
           \x1b[44m\x1b[K\x1b[0m\r\n\x1b[7mpen stays on",
+    );
+    let cell = |x, y| {
+        replayed
+            .grid_ref(Point::Screen(Coordinate { x, y }))
+            .unwrap()
+    };
+    let palette = cell(0, 0).style().unwrap();
+    assert!(palette.bold && palette.italic);
+    assert_eq!(palette.fg_color, StyleColor::Palette(PaletteIndex(196)));
+    let rgb = cell(8, 0).style().unwrap();
+    assert_eq!(rgb.fg_color, StyleColor::Rgb(Rgb { r: 1, g: 2, b: 3 }));
+    assert_eq!(rgb.bg_color, StyleColor::Rgb(Rgb { r: 4, g: 5, b: 6 }));
+    let mut uri = [0; 64];
+    let length = cell(0, 1).hyperlink_uri(&mut uri).unwrap();
+    assert_eq!(&uri[..length], b"https://example.com");
+    let filled = cell(39, 2).cell().unwrap();
+    assert_eq!(
+        filled.content_tag().unwrap(),
+        CellContentTag::BgColorPalette
     );
 }
 
@@ -116,6 +138,47 @@ fn styles_colours_and_hyperlinks_survive() {
 fn wide_characters_and_grapheme_clusters_survive() {
     let replayed = assert_replays(5, 4, "\x1b[?2027hab漢字e\u{301}🧑\u{200d}🚀".as_bytes());
     assert_eq!(text(&replayed), "ab漢\n字e\u{301}🧑\u{200d}🚀");
+}
+
+#[test]
+fn emoji_keep_their_width_whichever_way_grapheme_clustering_was_set_when_they_arrived() {
+    // One emoji of two characters is two columns wide with clustering on, and four with it off.
+    let emoji = "🧑\u{200d}🚀|";
+    let heart = "\u{2764}\u{fe0f}|";
+    let (on, off) = ("\x1b[?2027h", "\x1b[?2027l");
+    for output in [
+        format!("{on}{emoji}{off}"),
+        format!("{emoji}{on}"),
+        format!("{on}{heart}{off}"),
+        format!("{heart}{on}"),
+        format!("{emoji}\r\n{on}{emoji}\r\n{off}{emoji}\r\n{on}{emoji}{heart}"),
+        // Wrapped lines, with the cursor waiting to wrap at the end.
+        format!("{on}abcdefgh{emoji}{emoji}{emoji}abcd{off}"),
+        format!("{on}abcdefg{emoji}abcdefgh🧑\u{200d}🚀{off}"),
+    ] {
+        let replayed = assert_replays(10, 3, output.as_bytes());
+        let original = terminal(10, 3, output.as_bytes());
+        let column = |terminal: &Terminal<'_>, x| {
+            let row = u32::try_from(terminal.total_rows().unwrap()).unwrap() - 1;
+            (0..=row)
+                .map(|y| {
+                    let cell = terminal
+                        .grid_ref(Point::Screen(Coordinate { x, y }))
+                        .unwrap()
+                        .cell()
+                        .unwrap();
+                    (cell.codepoint().unwrap(), cell.wide().unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        for x in 0..10 {
+            assert_eq!(
+                column(&replayed, x),
+                column(&original, x),
+                "column {x}: {output:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -129,12 +192,18 @@ fn soft_wrapped_lines_still_reflow_after_a_replay() {
 fn modes_margins_tab_stops_and_cursor_state_survive() {
     // Bracketed paste, application cursor keys, SGR mouse tracking, kitty keyboard flags, a
     // hidden cursor, tab stops, line drawing, a scrolling region and origin mode.
-    assert_replays(
+    let replayed = assert_replays(
         20,
         6,
         b"\x1b[?2004h\x1b[?1h\x1b[?1002h\x1b[?1006h\x1b[>5u\x1b[?25l\
           \x1b[3g\x1b[5G\x1bH\rtext\x1b(0\x1b[2;5r\x1b[?6h\x1b[2;3H",
     );
+    assert!(replayed.mode(Mode::BRACKETED_PASTE).unwrap());
+    assert!(replayed.mode(Mode::ORIGIN).unwrap());
+    assert!(replayed.is_mouse_tracking().unwrap());
+    assert_eq!(replayed.kitty_keyboard_flags().unwrap().bits(), 5);
+    // Row 2 of the region that starts at the screen's row 2.
+    assert_eq!(replayed.cursor_y().unwrap(), 2);
 }
 
 #[test]
@@ -145,7 +214,7 @@ fn a_pending_wrap_survives() {
 }
 
 #[test]
-fn colours_the_program_set_survive_and_the_defaults_stay_unset() {
+fn colours_the_program_set_survive() {
     let replayed = assert_replays(
         10,
         2,
@@ -157,7 +226,10 @@ fn colours_the_program_set_survive_and_the_defaults_stay_unset() {
     assert_eq!(replayed.fg_color().unwrap(), Some(rgb(4, 5, 6)));
     assert_eq!(replayed.bg_color().unwrap(), Some(rgb(7, 8, 9)));
     assert_eq!(replayed.cursor_color().unwrap(), Some(rgb(10, 11, 12)));
+}
 
+#[test]
+fn colours_the_program_left_alone_stay_unset() {
     // A client may draw with a palette of its own, so the snapshot must not pin the default one.
     let snapshot = emulator(10, 2, b"plain").snapshot().unwrap();
     assert!(!String::from_utf8(snapshot).unwrap().contains("\x1b]"));
@@ -205,7 +277,7 @@ fn a_soft_wrapped_line_whose_next_row_was_erased_keeps_every_cell_in_place() {
     ] {
         let output = format!("0123456789abcdef{erase}");
         let mut emulator = emulator(10, 4, output.as_bytes());
-        let replayed = terminal(10, 4, &emulator.snapshot().unwrap());
+        let replayed = replay(&mut emulator, 10, 4);
         assert_eq!(text(&replayed), expected);
         assert_eq!(replayed.scrollback_rows().unwrap(), 0);
         let original = terminal(10, 4, output.as_bytes());
@@ -223,7 +295,7 @@ fn a_wrapped_line_in_a_background_colour_doesnt_colour_the_blank_cells_after_it(
     output.splice(0..0, *b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[H\x1b[J");
     let mut emulator = emulator(10, 4, &output);
 
-    let replayed = terminal(10, 4, &emulator.snapshot().unwrap());
+    let replayed = replay(&mut emulator, 10, 4);
 
     assert_eq!(
         text(&replayed),
@@ -254,7 +326,7 @@ fn a_wide_character_that_wrapped_is_neither_repeated_nor_joined_to_other_text() 
         ("ab\r\n\t漢e", "ab\n\n漢e"),
     ] {
         let mut emulator = emulator(5, 3, output.as_bytes());
-        let replayed = terminal(5, 3, &emulator.snapshot().unwrap());
+        let replayed = replay(&mut emulator, 5, 3);
         assert_eq!(text(&replayed), expected);
     }
 }
@@ -264,7 +336,7 @@ fn blank_cells_of_a_short_line_dont_move_the_line_after_an_erased_wrap() {
     let output = b"short\r\n0123456789abc\x1b[2;1H\x1b[2K";
     let mut emulator = emulator(10, 4, output);
 
-    let replayed = terminal(10, 4, &emulator.snapshot().unwrap());
+    let replayed = replay(&mut emulator, 10, 4);
 
     assert_eq!(text(&replayed), "short\n\nabc");
 }
@@ -275,7 +347,7 @@ fn an_erased_wrap_in_the_scrollback_keeps_modes_margins_and_order() {
     let mut emulator = emulator(10, 3, output);
     let original = terminal(10, 3, output);
 
-    let replayed = terminal(10, 3, &emulator.snapshot().unwrap());
+    let replayed = replay(&mut emulator, 10, 3);
 
     assert_eq!(text(&replayed), "0123456789\n  c\none\ntwo\nthree");
     assert_eq!(replayed.scrollback_rows().unwrap(), 2);
@@ -294,7 +366,7 @@ fn a_snapshot_taken_inside_a_sequence_continues_it() {
         (b"a\xe6\xbc", b"\xa2b", "a\u{6f22}b"),
     ] {
         let mut emulator = emulator(10, 2, before);
-        let mut replayed = terminal(10, 2, &emulator.snapshot().unwrap());
+        let mut replayed = replay(&mut emulator, 10, 2);
         replayed.vt_write(after);
         assert_eq!(text(&replayed), expected);
 
@@ -311,7 +383,7 @@ fn a_snapshot_inside_a_huge_sequence_never_prints_the_rest_of_it() {
     before.resize(8 * 1024 * 1024, b'A');
     let mut emulator = emulator(10, 2, &before);
 
-    let mut replayed = terminal(10, 2, &emulator.snapshot().unwrap());
+    let mut replayed = replay(&mut emulator, 10, 2);
     replayed.vt_write(b"AAAA\x07!");
 
     assert_eq!(text(&replayed), "text!");
@@ -351,7 +423,7 @@ fn leaving_the_alternate_screen_with_another_mode_than_it_was_entered_with_is_un
         let output = format!("one\r\ntwo\r\nthree\r\nfour\x1b[{enter}heditor\x1b[{leave}l");
         let mut emulator = emulator(20, 3, output.as_bytes());
 
-        let replayed = terminal(20, 3, &emulator.snapshot().unwrap());
+        let replayed = replay(&mut emulator, 20, 3);
 
         assert_eq!(replayed.active_screen().unwrap(), Screen::Primary);
         assert_eq!(text(&replayed), "one\ntwo\nthree\nfour");
@@ -381,7 +453,7 @@ fn compress_while_idle(emulator: &mut Emulator) {
 fn scrollback_keeps_the_newest_ten_thousand_lines() {
     let mut emulator = emulator(80, 24, &log_lines(30_000));
 
-    let replayed = terminal(80, 24, &emulator.snapshot().unwrap());
+    let replayed = replay(&mut emulator, 80, 24);
 
     // The oldest lines go in blocks of a few hundred, so slightly fewer may be left.
     let kept = replayed.scrollback_rows().unwrap();
@@ -450,12 +522,12 @@ fn resizing_reflows_soft_wrapped_lines_and_moves_rows_into_the_scrollback() {
     let mut emulator = emulator(20, 4, b"first\r\na line of 20 columns\r\nlast");
 
     emulator.resize(10, 3).unwrap();
-    let narrow = terminal(10, 3, &emulator.snapshot().unwrap());
+    let narrow = replay(&mut emulator, 10, 3);
     assert_eq!(text(&narrow), "first\na line of\n20 columns\nlast");
     assert_eq!(narrow.scrollback_rows().unwrap(), 1);
 
     emulator.resize(20, 4).unwrap();
-    let wide = terminal(20, 4, &emulator.snapshot().unwrap());
+    let wide = replay(&mut emulator, 20, 4);
     assert_eq!(text(&wide), "first\na line of 20 columns\nlast");
     assert_eq!(wide.scrollback_rows().unwrap(), 0);
 }
@@ -465,12 +537,12 @@ fn resizing_on_the_alternate_screen_reflows_the_primary_screen_behind_it() {
     let mut emulator = emulator(20, 4, b"a line of 20 columns\x1b[?1049h\x1b[Heditor");
 
     emulator.resize(10, 4).unwrap();
-    let replayed = terminal(10, 4, &emulator.snapshot().unwrap());
+    let replayed = replay(&mut emulator, 10, 4);
     assert_eq!(replayed.active_screen().unwrap(), Screen::Alternate);
     assert_eq!(text(&replayed), "editor");
 
     emulator.feed(b"\x1b[?1049l");
-    let replayed = terminal(10, 4, &emulator.snapshot().unwrap());
+    let replayed = replay(&mut emulator, 10, 4);
     assert_eq!(text(&replayed), "a line of\n20 columns");
 }
 

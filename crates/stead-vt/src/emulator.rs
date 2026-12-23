@@ -4,11 +4,13 @@ use std::ops::RangeInclusive;
 
 use libghostty_vt::color::Rgb;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
+use libghostty_vt::grid_ref::GridRef;
 use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
 use libghostty_vt::style::StyleColor;
 use libghostty_vt::terminal::{CompressionMode, CompressionResult, CursorStyle};
+use libghostty_vt::unicode::codepoint_width;
 use libghostty_vt::{RenderState, Terminal};
 
 const MAX_SCROLLBACK_LINES: usize = 10_000;
@@ -43,6 +45,7 @@ impl From<libghostty_vt::Error> for Error {
 ///
 /// It keeps up to 10,000 lines of scrollback. The oldest lines are dropped a block at a time, so it
 /// can hold a few hundred fewer, or a few thousand fewer when the screen is very narrow.
+/// Below 5 columns it can also hold more, because a block then has more lines than that.
 ///
 /// Queries in the output, such as for the cursor's position, get no answer.
 ///
@@ -86,7 +89,8 @@ impl Emulator {
     /// While a program is on the alternate screen, the snapshot holds only that screen, so the
     /// primary screen and its scrollback are missing when the program leaves it. The cursor saved
     /// by `DECSC`, modes saved by `XTSAVE` and `OSC 133` prompt marks are always missing. A
-    /// soft-wrapped line that was partly erased since may not reflow after a replay.
+    /// soft-wrapped line that was partly erased since may not reflow after a replay, and joined emoji
+    /// may change width in a row where the program turned grapheme clustering on or off midway.
     ///
     /// Reading the scrollback decompresses it, so call [`Self::compress_step`] again once idle.
     pub fn snapshot(&mut self) -> Result<Vec<u8>, Error> {
@@ -119,8 +123,12 @@ impl Emulator {
     /// The scrollback, the screen, and the state libghostty-vt's formatter knows how to restore.
     fn format_screen(&mut self) -> Result<Vec<u8>, Error> {
         // The formatter restores modes before text, so some would change how the text replays.
-        // With autowrap off, every soft-wrapped line would be cut at the right margin.
-        let mut overrides = vec![(Mode::WRAPAROUND, true)];
+        let mut overrides = vec![
+            // With autowrap off, every soft-wrapped line would be cut at the right margin.
+            (Mode::WRAPAROUND, true),
+            // `format_rows` turns this on for the rows that need it.
+            (Mode::GRAPHEME_CLUSTER, false),
+        ];
         // Leaving the alternate screen through another mode than the one that entered it leaves the
         // first one set, which would replay the primary screen onto the alternate one.
         if self.terminal.active_screen()? == Screen::Primary {
@@ -134,27 +142,44 @@ impl Emulator {
         for (mode, value) in overrides {
             if self.terminal.mode(mode)? != value {
                 self.terminal.set_mode(mode, value)?;
-                overridden.push((mode, !value));
+                overridden.push(mode);
             }
         }
-        let formatted = self.format_rows_in_place();
-        for &(mode, value) in &overridden {
-            self.terminal.set_mode(mode, value)?;
+        let formatted = self.format_rows();
+        for &mode in &overridden {
+            let value = self.terminal.mode(mode)?;
+            self.terminal.set_mode(mode, !value)?;
         }
         let mut formatted = formatted?;
-        if overridden.contains(&(Mode::WRAPAROUND, false)) {
+        if overridden.contains(&Mode::WRAPAROUND) {
             formatted.extend_from_slice(b"\x1b[?7l");
+        }
+        if overridden.contains(&Mode::GRAPHEME_CLUSTER) {
+            formatted.extend_from_slice(set_clustering(true));
         }
         Ok(formatted)
     }
 
-    /// Formats every row, with all the state around them.
-    fn format_rows_in_place(&self) -> Result<Vec<u8>, Error> {
+    /// Formats every row, with all the state around them. Grapheme clustering is off afterwards.
+    fn format_rows(&self) -> Result<Vec<u8>, Error> {
         let total = u32::try_from(self.terminal.total_rows()?).unwrap_or(u32::MAX);
         let mut start = 0;
         let mut before = Vec::new();
-        for row in 0..total.saturating_sub(1) {
-            if self.must_cut_after(row)? {
+        let mut clustering = false;
+        for row in 0..total {
+            let clustered = self.is_clustered(row)?;
+            if clustered != clustering {
+                if start < row {
+                    before.extend_from_slice(&self.format(start..=row - 1, Extras::NONE)?);
+                    if !self.cell(0, row - 1)?.row()?.is_wrapped()? {
+                        before.extend_from_slice(b"\r\n");
+                    }
+                    start = row;
+                }
+                before.extend_from_slice(set_clustering(clustered));
+                clustering = clustered;
+            }
+            if row + 1 < total && self.must_cut_after(row)? {
                 before.extend_from_slice(&self.format(start..=row, Extras::NONE)?);
                 before.extend_from_slice(b"\r\n");
                 start = row + 1;
@@ -165,14 +190,59 @@ impl Emulator {
         // The formatter would write all 256 palette entries, not only those the program set.
         let extras = Extras::ALL.difference(Extras::PALETTE);
         let mut formatted = self.format(rest.clone(), extras)?;
-        if !before.is_empty() {
-            // `formatted` starts with the modes and tab stops, and the text follows them.
-            let text = self.format(rest.clone(), Extras::NONE)?.len();
-            let state_and_text = self.format(rest, Extras::MODES | Extras::TABSTOPS)?.len();
-            let state = state_and_text - text;
-            formatted.splice(state..state, before);
+        if before.is_empty() {
+            return Ok(formatted);
         }
+        // `formatted` is the modes and tab stops, then the text of `rest`, then all other state.
+        let text = self.format(rest.clone(), Extras::NONE)?.len();
+        let text_end = self.format(rest, Extras::MODES | Extras::TABSTOPS)?.len();
+        // Restoring a cursor that is about to wrap prints the character under it again.
+        let screen_top = total - u32::from(self.terminal.rows()?);
+        let cursor_row = screen_top + u32::from(self.terminal.cursor_y()?);
+        let clustered = self.is_clustered(cursor_row)?;
+        if clustered != clustering {
+            let mode = set_clustering(clustered);
+            formatted.splice(text_end..text_end, mode.iter().copied());
+        }
+        if clustered {
+            formatted.extend_from_slice(set_clustering(false));
+        }
+        let text_start = text_end - text;
+        formatted.splice(text_start..text_start, before);
         Ok(formatted)
+    }
+
+    /// Whether `row` has a character that only grapheme clustering (mode 2027) could have printed,
+    /// such as an emoji joined from several wide ones. A program can turn the mode on and off, so
+    /// the mode's current state doesn't tell.
+    fn is_clustered(&self, row: u32) -> Result<bool, Error> {
+        if !self.cell(0, row)?.row()?.has_grapheme_cluster()? {
+            return Ok(false);
+        }
+        let mut characters = Vec::new();
+        for x in 0..self.terminal.cols()? {
+            let cell = self.cell(x, row)?;
+            let length = match cell.graphemes(&mut characters) {
+                Err(libghostty_vt::Error::OutOfSpace { required }) => {
+                    characters.resize(required, '\0');
+                    cell.graphemes(&mut characters)?
+                }
+                length => length?,
+            };
+            // Without clustering, a cell holds one character, as wide as it is on its own, and any
+            // that take up no space.
+            if let [first, joined @ ..] = &characters[..length]
+                && !joined.is_empty()
+            {
+                let is_wide = cell.cell()?.wide()? == CellWide::Wide;
+                if is_wide != (codepoint_width(*first) == 2)
+                    || joined.iter().any(|&joined| codepoint_width(joined) > 0)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the line that continues from `row` onto the next one has to be cut there, because
@@ -180,21 +250,19 @@ impl Emulator {
     ///
     /// Programs that redraw part of a wrapped line leave such rows behind.
     fn must_cut_after(&self, row: u32) -> Result<bool, Error> {
-        let terminal = &self.terminal;
-        let cell = |x, y| terminal.grid_ref(Point::Screen(Coordinate { x, y }));
-        let next_first = cell(0, row + 1)?;
-        let wrapped = cell(0, row)?.row()?.is_wrapped()?;
+        let next_first = self.cell(0, row + 1)?;
+        let wrapped = self.cell(0, row)?.row()?.is_wrapped()?;
         if !wrapped && !next_first.row()?.is_wrap_continuation()? {
             return Ok(false);
         }
         // Only text that runs up to the right margin and on past it wraps. A wide character that
         // doesn't fit in the last column leaves a spacer there.
-        let last_column = terminal.cols()? - 1;
+        let last_column = self.terminal.cols()? - 1;
         let next = next_first.cell()?;
-        let mut last = cell(last_column, row)?.cell()?;
+        let mut last = self.cell(last_column, row)?.cell()?;
         let mut wraps = wrapped && next.has_text()?;
         if last_column > 0 && last.wide()? == CellWide::SpacerHead {
-            last = cell(last_column - 1, row)?.cell()?;
+            last = self.cell(last_column - 1, row)?.cell()?;
             wraps &= next.wide()? == CellWide::Wide;
         }
         wraps &= last.has_text()? || last.wide()? == CellWide::SpacerTail;
@@ -205,7 +273,7 @@ impl Emulator {
         // background colour. That mustn't show in cells that have none.
         if next_first.style()?.bg_color != StyleColor::None {
             for x in 1..=last_column {
-                let cell = cell(x, row + 1)?.cell()?;
+                let cell = self.cell(x, row + 1)?.cell()?;
                 if cell.content_tag()? == CellContentTag::Codepoint
                     && cell.wide()? == CellWide::Narrow
                     && !cell.has_text()?
@@ -219,21 +287,12 @@ impl Emulator {
 
     fn format(&self, rows: RangeInclusive<u32>, extras: Extras) -> Result<Vec<u8>, Error> {
         let terminal = &self.terminal;
-        let start = terminal.grid_ref(Point::Screen(Coordinate {
-            x: 0,
-            y: *rows.start(),
-        }))?;
+        let start = self.cell(0, *rows.start())?;
         let last_column = terminal.cols()? - 1;
-        let mut end = terminal.grid_ref(Point::Screen(Coordinate {
-            x: last_column,
-            y: *rows.end(),
-        }))?;
+        let mut end = self.cell(last_column, *rows.end())?;
         if last_column > 0 && end.cell()?.wide()? == CellWide::SpacerHead {
             // Ending there would include the wide character that wrapped onto the next row.
-            end = terminal.grid_ref(Point::Screen(Coordinate {
-                x: last_column - 1,
-                y: *rows.end(),
-            }))?;
+            end = self.cell(last_column - 1, *rows.end())?;
         }
         let mut formatter = Formatter::new(terminal)?;
         formatter
@@ -245,6 +304,11 @@ impl Emulator {
             .set_trim(false)?
             .set_extras(extras)?;
         Ok(formatter.format_alloc(None)?.to_vec())
+    }
+
+    /// The cell at `x` in the row `y`, counted from the oldest row of the scrollback.
+    fn cell(&self, x: u16, y: u32) -> Result<GridRef<'_>, Error> {
+        Ok(self.terminal.grid_ref(Point::Screen(Coordinate { x, y }))?)
     }
 
     /// The colours the program changed. Those it left alone keep the replaying emulator's default.
@@ -287,7 +351,7 @@ impl Emulator {
 
     fn push_cursor_shape(&self, snapshot: &mut Vec<u8>) -> Result<(), Error> {
         let mut render = RenderState::new()?;
-        let blinking = match render.update(&self.terminal)?.cursor_visual_style()? {
+        let blinking_shape = match render.update(&self.terminal)?.cursor_visual_style()? {
             CursorStyle::Underline => 3,
             CursorStyle::Bar => 5,
             // A block is what every emulator starts with.
@@ -295,7 +359,7 @@ impl Emulator {
         };
         // The same sequence sets blinking, so it has to repeat what the formatter restored.
         let steady = u8::from(!self.terminal.mode(Mode::CURSOR_BLINKING)?);
-        push(snapshot, format_args!("\x1b[{} q", blinking + steady));
+        push(snapshot, format_args!("\x1b[{} q", blinking_shape + steady));
         Ok(())
     }
 
@@ -314,6 +378,11 @@ impl Emulator {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// The sequence that turns grapheme clustering on or off.
+fn set_clustering(on: bool) -> &'static [u8] {
+    if on { b"\x1b[?2027h" } else { b"\x1b[?2027l" }
 }
 
 fn push_colour(snapshot: &mut Vec<u8>, target: fmt::Arguments<'_>, Rgb { r, g, b }: Rgb) {
