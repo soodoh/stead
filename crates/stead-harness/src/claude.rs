@@ -13,6 +13,7 @@
 
 mod launch;
 mod lines;
+mod reader;
 mod tools;
 mod wire;
 
@@ -31,6 +32,7 @@ use crate::event::{
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
 
 use lines::LineBuffer;
+pub use reader::ClaudeReader;
 
 /// Drives one Claude Code process.
 ///

@@ -1,0 +1,7 @@
+//! Seam 2 for the Claude session reader: session files in, events with anchors out.
+
+mod discover;
+mod growth;
+mod home;
+mod read;
+mod recorded;

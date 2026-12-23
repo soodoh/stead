@@ -16,7 +16,7 @@
 //! - [`adapter`]: The sans-IO [`Adapter`] state-machine contract and
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
-//!   protocol.
+//!   protocol, and the [`ClaudeReader`] of its Harness sessions.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -42,7 +42,7 @@ pub use capabilities::{
     AccessLevel, Capabilities, Capability, HarnessVersion, InvalidVersionRangeError,
     NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
 };
-pub use claude::ClaudeAdapter;
+pub use claude::{ClaudeAdapter, ClaudeReader};
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{

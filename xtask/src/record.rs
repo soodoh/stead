@@ -2,6 +2,9 @@
 //! adapter and commits the scrubbed transcript under
 //! `crates/stead-harness/fixtures/<harness>/<version>/`.
 //!
+//! The `session` scenario commits what the Harness stored instead, for the session reader,
+//! under `fixtures/<harness>-sessions/<version>/home/`.
+//!
 //! The adapter writes everything that goes to the Harness, so a replay of the transcript must
 //! write the same bytes. The format is described in
 //! `crates/stead-harness/tests/claude_replay.rs`.
@@ -14,7 +17,7 @@ use std::process::{Child, ChildStdin, Command as Process, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Command, CommandId};
@@ -30,7 +33,19 @@ struct Scenario {
     files: &'static [(&'static str, &'static str)],
     /// The Turns of each process. The first starts a session and the others resume it.
     processes: &'static [&'static [Turn]],
+    /// Flags for this scenario, after [`CLAUDE_ARGS`].
+    args: &'static [&'static str],
+    /// Whether the session's files are the recording, rather than the wire.
+    keeps_session: bool,
 }
+
+const SCENARIO: Scenario = Scenario {
+    name: "",
+    files: &[],
+    processes: &[],
+    args: &["--tools", "Read"],
+    keeps_session: false,
+};
 
 struct Turn {
     prompt: &'static str,
@@ -58,6 +73,7 @@ const SCENARIOS: &[Scenario] = &[
              subtracting and multiplying them, using each operation at most once, gets closest \
              to 100? Then answer in two sentences.",
         )]],
+        ..SCENARIO
     },
     // An interrupted Turn, and one more to show the session still works.
     Scenario {
@@ -70,6 +86,7 @@ const SCENARIOS: &[Scenario] = &[
             },
             turn("Reply with the single word: ok"),
         ]],
+        ..SCENARIO
     },
     // A second process that resumes the session and knows what the first was told.
     Scenario {
@@ -83,6 +100,7 @@ const SCENARIOS: &[Scenario] = &[
                 "Which word did I ask you to remember? Reply with that word only.",
             )],
         ],
+        ..SCENARIO
     },
     // A message sent while the agent works.
     Scenario {
@@ -92,12 +110,30 @@ const SCENARIOS: &[Scenario] = &[
             steer: Some("Also end your reply with the word: heron"),
             ..turn("Read notes.txt, then reply with the sum of its numbers.")
         }]],
+        ..SCENARIO
     },
     // A slash command that Claude Code answers itself, and then a prompt for the model.
     Scenario {
         name: "slash_command",
         files: &[],
         processes: &[&[turn("/context"), turn("Reply with the single word: ok")]],
+        ..SCENARIO
+    },
+    // A session with reasoning, tool calls, a Subagent and a resume, as Claude stores it.
+    Scenario {
+        name: "session",
+        files: &[("notes.txt", "12\n7\n30\n")],
+        processes: &[
+            &[turn(
+                "Use the Agent tool once to have a general-purpose subagent read notes.txt and \
+                 report the sum of its numbers. Run it in the foreground. Then reply with that \
+                 sum only.",
+            )],
+            &[turn("Reply with the single word: ok")],
+        ],
+        // Claude generates no title of its own in print mode.
+        args: &["--tools", "Read,Agent", "--name", "Sum of the notes"],
+        keeps_session: true,
     },
 ];
 
@@ -116,8 +152,6 @@ const CLAUDE_ARGS: &[&str] = &[
     // Safe mode still loads plugin directories that user settings name.
     "--settings",
     r#"{"env":{"CLAUDE_CODE_PLUGIN_DIRS":""}}"#,
-    "--tools",
-    "Read",
     "--system-prompt",
     "You are a concise assistant. Work only in the current directory.",
 ];
@@ -149,6 +183,7 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     // Claude reports the resolved path, which differs where the temporary directory is a link.
     let work = work.canonicalize().map_err(io)?;
     let recorded = record(scenario, &work);
+    let session = scenario.keeps_session.then(|| session_files(&work));
     forget_sessions(&work);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
@@ -163,7 +198,12 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
         config.as_deref(),
         environment,
     );
-    let transcript = scrub::transcript(&recorded?, &literals)?;
+    let recorded = recorded?;
+    if let Some(files) = session {
+        let files = scrub::session_files(&files?, &literals)?;
+        return pin_session(root, &version, &files);
+    }
+    let transcript = scrub::transcript(&recorded, &literals)?;
 
     let dir = root
         .join("crates/stead-harness/fixtures/claude")
@@ -173,7 +213,89 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(&path, transcript).map_err(io)?;
     println!("Wrote {}", path.display());
-    pin_events(root, &format!("{version}/{}", scenario.name))
+    let replay = ["--test", "claude_replay", "--", "--exact"];
+    let test = "recorded_events_and_wire_bytes_match";
+    pin_events(root, &replay, test, &format!("{version}/{}", scenario.name))
+}
+
+/// Records that only describe the API requests and the account, which readers have no use for.
+fn is_about_the_machine(record: &Value) -> bool {
+    record["type"]
+        .as_str()
+        .is_some_and(|kind| kind.starts_with("api-request") || kind == "session-owner")
+}
+
+/// The files Claude kept about the recording's session, by their path in its home. What they
+/// hold of the system prompt and the machine is left out.
+fn session_files(work: &Path) -> Result<Vec<(String, String)>, String> {
+    let config = claude_config_dir().ok_or("there is no Claude home")?;
+    let work = work.to_str().ok_or("the working directory is not UTF-8")?;
+    let project = config.join("projects").join(project_dir_name(work));
+    let mut files = Vec::new();
+    let mut dirs = vec![project];
+    while let Some(dir) = dirs.pop() {
+        let io = |err: std::io::Error| format!("{}: {err}", dir.display());
+        for entry in std::fs::read_dir(&dir).map_err(io)? {
+            let path = entry.map_err(io)?.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(&config).map_err(|err| err.to_string())?;
+            let relative = relative.to_str().ok_or("a file name is not UTF-8")?;
+            let mut contents = std::fs::read_to_string(&path).map_err(io)?;
+            if relative.ends_with(".jsonl") {
+                contents = without_the_machine(&contents)?;
+            }
+            files.push((relative.to_owned(), contents));
+        }
+    }
+    Ok(files)
+}
+
+/// Drops the records about the machine, and empties attachments, which hold the system prompt
+/// and descriptions of the environment.
+fn without_the_machine(transcript: &str) -> Result<String, String> {
+    let mut kept = String::new();
+    for line in transcript.lines() {
+        let mut record: Value = serde_json::from_str(line).map_err(|err| err.to_string())?;
+        if is_about_the_machine(&record) {
+            continue;
+        }
+        if record["type"] == "attachment" {
+            record["attachment"] = json!({"type": record["attachment"]["type"]});
+            if let Some(members) = record.as_object_mut() {
+                members.remove("rendered");
+            }
+            kept.push_str(&record.to_string());
+        } else {
+            kept.push_str(line);
+        }
+        kept.push('\n');
+    }
+    Ok(kept)
+}
+
+/// Writes the scrubbed session files, and the events the reader gives for them.
+fn pin_session(root: &Path, version: &str, files: &[(String, String)]) -> Result<(), String> {
+    let home = root
+        .join("crates/stead-harness/fixtures/claude-sessions")
+        .join(version)
+        .join("home");
+    // Every recording names its Subagents anew, so the old files would stay beside them.
+    if home.exists() {
+        std::fs::remove_dir_all(&home).map_err(|err| format!("{}: {err}", home.display()))?;
+    }
+    for (relative, contents) in files {
+        let path = home.join(relative);
+        let io = |err: std::io::Error| format!("{}: {err}", path.display());
+        std::fs::create_dir_all(path.parent().expect("under the home")).map_err(io)?;
+        std::fs::write(&path, contents).map_err(io)?;
+        println!("Wrote {}", path.display());
+    }
+    let reader = ["--test", "claude_reader", "--", "--exact"];
+    let test = "recorded::the_recorded_session_reads_as_its_pinned_events";
+    pin_events(root, &reader, test, version)
 }
 
 /// The version `claude --version` reports, such as `2.1.348`.
@@ -197,7 +319,13 @@ fn record(scenario: &Scenario, work: &Path) -> Result<String, String> {
     let mut transcript = String::new();
     let mut commands = 0;
     for (number, turns) in scenario.processes.iter().enumerate() {
-        let mut process = Recording::start(work, &session_id, number > 0, &mut transcript)?;
+        let mut process = Recording::start(
+            work,
+            &session_id,
+            number > 0,
+            scenario.args,
+            &mut transcript,
+        )?;
         for turn in *turns {
             process.turn(turn, &mut commands)?;
         }
@@ -220,6 +348,7 @@ impl<'a> Recording<'a> {
         work: &Path,
         session_id: &NativeSessionId,
         resume: bool,
+        args: &[&str],
         transcript: &'a mut String,
     ) -> Result<Self, String> {
         let adapter = ClaudeAdapter::new(session_id.clone());
@@ -228,7 +357,11 @@ impl<'a> Recording<'a> {
         } else {
             HeadlessLaunchRequest::new_session(work)
         };
-        request.profile.extra_args = CLAUDE_ARGS.iter().map(ToString::to_string).collect();
+        request.profile.extra_args = CLAUDE_ARGS
+            .iter()
+            .chain(args)
+            .map(ToString::to_string)
+            .collect();
         let spec = adapter
             .headless_launch_spec(&request)
             .map_err(|err| err.to_string())?;
@@ -469,27 +602,21 @@ fn literals(
     literals
 }
 
-/// Writes the Harness events of the new transcript beside it, through the replay test.
-fn pin_events(root: &Path, transcript: &str) -> Result<(), String> {
+/// Writes the Harness events of a new recording beside it, through the test that checks them.
+fn pin_events(root: &Path, target: &[&str], test: &str, recording: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
-        .args([
-            "test",
-            "--locked",
-            "-p",
-            "stead-harness",
-            "--test",
-            "claude_replay",
-        ])
-        .args(["--", "--exact", "recorded_events_and_wire_bytes_match"])
-        .env("UPDATE_HARNESS_EVENTS", transcript)
+        .args(["test", "--locked", "-p", "stead-harness"])
+        .args(target)
+        .arg(test)
+        .env("UPDATE_HARNESS_EVENTS", recording)
         .current_dir(root)
         .status()
         .map_err(|err| format!("cargo test: {err}"))?;
     if !status.success() {
-        return Err(format!("the replay of {transcript} failed"));
+        return Err(format!("the replay of {recording} failed"));
     }
-    println!("Review the diff of the transcript and its events before committing.");
+    println!("Review the diff of the recording and its events before committing.");
     Ok(())
 }
 

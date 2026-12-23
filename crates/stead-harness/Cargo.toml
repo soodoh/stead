@@ -11,8 +11,15 @@ repository.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 # Saved adapter state has to read back exactly, floats included.
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+# The times Harnesses write in their session files.
+time = { version = "0.3.55", default-features = false, features = ["parsing", "std"] }
 tokio = { version = "1.55.0", default-features = false, features = ["io-util"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v5"] }
 
+[target.'cfg(unix)'.dependencies]
+# Whether the process that holds a Harness session is alive.
+libc = "0.2.192"
+
 [dev-dependencies]
+tempfile = "3.27.0"
 tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "rt"] }

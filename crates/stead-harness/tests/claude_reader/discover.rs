@@ -1,0 +1,260 @@
+//! Migration discovery and attribution.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+use serde_json::{Value, json};
+use stead_harness::event::{Anchor, NativeSessionId, SubagentScope};
+use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionReader};
+use stead_harness::time::Timestamp;
+
+use crate::home::{Home, SESSION, age, millis, outline, prompt, sidechain, text};
+
+const FORK: &str = "33333333-3333-4333-8333-333333333333";
+
+fn discover(home: &Home) -> Vec<DiscoveredSession> {
+    let mut sessions = home.reader().discover().unwrap();
+    sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    sessions
+}
+
+fn title(record_type: &str, field: &str, title: &str) -> Value {
+    json!({"type": record_type, field: title, "sessionId": SESSION})
+}
+
+#[test]
+fn a_session_is_described_with_its_cwd_title_and_times() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Hi"),
+            title("ai-title", "aiTitle", "Greeting"),
+            text("a1", 7, "msg_1", "Hello"),
+        ],
+    );
+    let expected = DiscoveredSession {
+        cwd: Some(PathBuf::from("/work")),
+        title: Some("Greeting".to_owned()),
+        created_at: Some(Timestamp(millis(0))),
+        updated_at: Some(Timestamp(millis(7))),
+        ..DiscoveredSession::new(NativeSessionId::new(SESSION))
+    };
+    assert_eq!(discover(&home), [expected]);
+}
+
+#[test]
+fn the_users_title_wins_over_the_generated_one() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            title("custom-title", "customTitle", "First name"),
+            title("custom-title", "customTitle", "My name for it"),
+            title("ai-title", "aiTitle", "Generated"),
+        ],
+    );
+    assert_eq!(discover(&home)[0].title.as_deref(), Some("My name for it"));
+    // A rename that Claude kept beside the transcript.
+    let dir = home.project().join(SESSION);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("custom-title.json"),
+        r#"{"customTitle":"Renamed since","by":"user"}"#,
+    )
+    .unwrap();
+    assert_eq!(discover(&home)[0].title.as_deref(), Some("Renamed since"));
+}
+
+#[test]
+fn a_branch_records_the_session_and_item_it_was_forked_from() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[prompt("u1", 0, "Hi"), text("a1", 1, "msg_1", "Hello")],
+    );
+    let copied = |mut record: Value, uuid: &str| {
+        record["forkedFrom"] = json!({"sessionId": SESSION, "messageUuid": uuid});
+        record
+    };
+    home.session(
+        FORK,
+        &[
+            copied(prompt("u1", 0, "Hi"), "u1"),
+            copied(text("a1", 1, "msg_1", "Hello"), "a1"),
+            // Copied too, but it is no item of the conversation.
+            copied(
+                json!({"type": "attachment", "uuid": "x1", "attachment": {"type": "date"}}),
+                "x1",
+            ),
+            prompt("u2", 5, "Another way"),
+        ],
+    );
+    let fork = discover(&home)
+        .into_iter()
+        .find(|session| session.session_id.as_str() == FORK)
+        .unwrap();
+    assert_eq!(
+        fork.fork,
+        Some(ForkOrigin {
+            session_id: NativeSessionId::new(SESSION),
+            at: Some(Anchor::claude_uuid("a1")),
+        })
+    );
+    // Reading the Fork from its fork point gives only what it added.
+    let added = home
+        .reader()
+        .read(&fork.session_id, fork.fork.unwrap().at.as_ref())
+        .unwrap();
+    assert_eq!(
+        outline(&added),
+        ["turn_started @u2", "user Another way @u2"]
+    );
+}
+
+#[test]
+fn subagents_are_sessions_linked_to_the_one_that_started_them() {
+    let home = Home::new();
+    home.session(SESSION, &[prompt("u1", 0, "Go")]);
+    home.subagent(
+        None,
+        "abc",
+        &json!({"toolUseId": "toolu_1", "description": "Reviews it"}),
+        &[sidechain("abc", text("s1", 2, "msg_s", "Fine"))],
+    );
+    home.subagent(
+        None,
+        "def",
+        &json!({"toolUseId": "toolu_2", "parentAgentId": "abc"}),
+        &[sidechain("def", text("s2", 3, "msg_t", "Nested"))],
+    );
+    home.subagent(
+        Some("wf_1"),
+        "ghi",
+        &json!({"agentType": "workflow-subagent"}),
+        &[sidechain("ghi", text("s3", 4, "msg_u", "Step"))],
+    );
+    let sessions = discover(&home);
+    let id = |agent: &str| NativeSessionId::new(format!("{SESSION}/agent-{agent}"));
+    let link = |session: NativeSessionId, scope: &str| {
+        Some(ParentLink {
+            session_id: session,
+            subagent: Some(SubagentScope::new(scope)),
+        })
+    };
+    let root = NativeSessionId::new(SESSION);
+    let links: Vec<_> = sessions
+        .iter()
+        .map(|session| (session.session_id.clone(), session.parent.clone()))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (root.clone(), None),
+            (id("abc"), link(root.clone(), "toolu_1")),
+            (id("def"), link(id("abc"), "toolu_2")),
+            (id("ghi"), link(root, "agent-ghi")),
+        ]
+    );
+    assert_eq!(sessions[1].title.as_deref(), Some("Reviews it"));
+    assert_eq!(sessions[1].cwd, Some(PathBuf::from("/work")));
+    // A Subagent can be read on its own, with the ones it started, their scopes and no Turns.
+    let events = home.reader().read(&id("abc"), None).unwrap();
+    assert_eq!(
+        outline(&events),
+        ["[toolu_1] text Fine @s1", "[toolu_2] text Nested @s2"]
+    );
+}
+
+#[test]
+fn a_transcript_that_cannot_be_decoded_is_flagged_without_hiding_the_others() {
+    let home = Home::new();
+    home.session(SESSION, &[prompt("u1", 0, "Hi")]);
+    let broken = home.transcript(FORK);
+    fs::write(&broken, "not json\n{also not\n").unwrap();
+    age(&broken);
+    let sessions = discover(&home);
+    assert_eq!(sessions[0].flagged, None);
+    assert!(matches!(
+        sessions[1].flagged,
+        Some(FlagReason::Undecodable { .. })
+    ));
+}
+
+#[test]
+fn a_transcript_changed_just_now_is_being_written() {
+    let home = Home::new();
+    home.session(SESSION, &[prompt("u1", 0, "Hi")]);
+    assert!(!discover(&home)[0].being_written);
+    fs::File::options()
+        .write(true)
+        .open(home.transcript(SESSION))
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
+    assert!(discover(&home)[0].being_written);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_claude_that_is_busy_is_writing_its_session() {
+    let home = Home::new();
+    home.session(SESSION, &[prompt("u1", 0, "Hi")]);
+    let sessions = home.path().join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let pid = std::process::id();
+    let live = |status: &str, start: &Value| {
+        let entry = json!({"pid": pid, "sessionId": SESSION, "status": status, "procStart": start});
+        fs::write(sessions.join(format!("{pid}.json")), entry.to_string()).unwrap();
+        discover(&home)[0].being_written
+    };
+    assert!(live("busy", &Value::Null));
+    // Waiting for an approval is in the middle of a Turn.
+    assert!(live("waiting", &Value::Null));
+    assert!(!live("idle", &Value::Null));
+    if cfg!(target_os = "linux") {
+        // Another process took the pid of a Claude that is gone.
+        assert!(!live("busy", &json!("1")));
+    }
+    // A process that has ended.
+    let gone = json!({"pid": i32::MAX, "sessionId": SESSION, "status": "busy"});
+    fs::write(sessions.join(format!("{pid}.json")), gone.to_string()).unwrap();
+    assert!(!discover(&home)[0].being_written);
+}
+
+#[test]
+fn reading_and_discovering_change_nothing_in_the_home() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[prompt("u1", 0, "Hi"), text("a1", 1, "msg_1", "Hello")],
+    );
+    home.subagent(
+        None,
+        "abc",
+        &json!({"toolUseId": "toolu_1"}),
+        &[sidechain("abc", text("s1", 2, "msg_s", "Fine"))],
+    );
+    let before = snapshot(home.path().to_path_buf());
+    home.reader().discover().unwrap();
+    home.read(None);
+    home.read(Some("u1"));
+    assert_eq!(snapshot(home.path().to_path_buf()), before);
+}
+
+/// Every file under `dir`, with its contents and when it was changed.
+fn snapshot(dir: PathBuf) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(snapshot(path));
+        } else {
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            files.push((path.clone(), fs::read(&path).unwrap(), modified));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
