@@ -32,6 +32,9 @@ allow = [
 confidence-threshold = 0.93
 # The allow-list is policy, so entries no dependency uses yet are fine.
 unused-allowed-license = "allow"
+# Mozilla's root certificates, which are data. Only libghostty-vt's build script uses them, to
+# download libghostty-vt's source release, so they're in no binary we ship.
+exceptions = [{ crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] }]
 
 [bans]
 wildcards = "deny"
@@ -39,8 +42,11 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# crates.io only.
+# crates.io only, but for libghostty-vt, whose newest release there can't be built with our Zig
+# and lacks what stead-vt needs (see crates/stead-vt/Cargo.toml).
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = ["https://github.com/uzaaft/libghostty-rs"]
+# A git dependency must name one exact commit.
+required-git-spec = "rev"

@@ -6,3 +6,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+
+[dependencies]
+# ADR 0016: `vendored` builds libghostty-vt from source with the Zig that mise pins, and the build
+# checks the source release's SHA-256. Pinned to an upstream commit because the newest release on
+# crates.io (0.2.2) has no `vendored` feature, needs Zig 0.15 and lacks the line-based scrollback
+# limit and the VT continuation that snapshots need. Go back to crates.io, and drop the source
+# exception in deny.toml, once a release has them.
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", version = "0.2.1", default-features = false, features = [
+    "vendored",
+] }
