@@ -70,7 +70,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     use crate::comp::*;
     let p = app.pvars;
     let size = if SIZES[p.size].0 == 0 { "full".to_string() } else { format!("{}×{}", SIZES[p.size].0, SIZES[p.size].1) };
-    let sw: [(u8, String); 8] = [(6, SCENES[p.scene].into()), (9, HARNESSES[p.harness].name.into()), (8, "next event".into()), (2, format!("popover {}", POPS[p.pop])), (3, format!("pending {}", STRIPS[p.strip])), (4, format!("chips {}", CHIPS[p.chip])), (5, format!("{:?}", app.keys.preset).to_lowercase()), (7, size)];
+    use crate::conv::*;
+    let tl = &app.tl;
+    let play = if tl.sim.t >= tl.sim.end { "replay" } else if tl.paused { "play" } else { "pause" };
+    let sw: [(u8, String); 9] = [(6, crate::sim::SCENES[tl.scene].into()), (10, format!("{play} {}", dur(tl.sim.t))), (2, GROUPS[tl.group].into()), (3, format!("agents {}", CARDS[tl.cards])), (8, FILTERS[tl.filter].into()), (4, format!("motion {}", MOTION[tl.motion])), (9, format!("text {}", crate::sim::RATES[tl.rate])), (5, format!("{:?}", app.keys.preset).to_lowercase()), (7, size)];
     let mut l: Vec<Span> = vec![" PROTOTYPE ".bold().fg(Color::Black).bg(Color::Yellow)];
     let mut x = bar.x + 11;
     for (i, (n, t)) in sw.into_iter().enumerate() {
@@ -80,6 +83,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         x += w;
         l.push(s.fg(Color::Black).bg(if i % 2 == 0 { Color::Gray } else { Color::LightGreen }));
     }
+    let cost = format!("{:.1} kB/s · {:.0} fps ", tl.bytes, tl.fps);
+    let cw = (cost.chars().count() as u16).min(toast.width);
+    f.render_widget(Line::from(cost.fg(DIM)), Rect { x: toast.x + toast.width - cw, width: cw, ..toast });
     f.render_widget(Line::from(l), bar);
 }
 
@@ -667,18 +673,24 @@ fn thread(f: &mut Frame, body: Rect, app: &App, v: &View, id: usize, nar: bool) 
     let col = Rect { x: col.x + u16::from(!nar), width: col.width.saturating_sub(if nar { 0 } else { 2 }), ..col };
     let sl = app.ui.lines.len() as u16;
     let parts = crate::compui::measure(app, id, col, body.height + 3);
-    let [log, dock, comp, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(parts.dock_h), Constraint::Length(parts.comp_h), Constraint::Length(sl)]).areas(col);
+    let live_h = if id == 1 { crate::conv::dock_h(app, body.height) } else { 0 };
+    let [log, live, dock, comp, status] = Layout::vertical([Constraint::Fill(1), Constraint::Length(live_h), Constraint::Length(parts.dock_h), Constraint::Length(parts.comp_h), Constraint::Length(sl)]).areas(col);
     hit(app, log, Hit::Timeline);
 
-    let mut lines = timeline(app, id, log.width as usize, v.expanded);
-    lines.extend(crate::compui::tail(app, id, log.width as usize));
+    let mut lines = if id == 1 { vec![] } else { timeline(app, id, log.width as usize, v.expanded) };
+    if id != 1 {
+        lines.extend(crate::compui::tail(app, id, log.width as usize));
+    }
     if !lines.is_empty() {
         lines.push(Line::from(""));
     }
     if let Some(o) = t.origin.filter(|_| id != 1) {
         lines.insert(0, Line::from(format!("⇠ {o}").fg(Color::LightMagenta)).centered());
     }
-    if app.fresh.contains_key(&id) {
+    if id == 1 {
+        crate::conv::draw(f, log, app, v.focus == Focus::Timeline);
+        crate::conv::draw_dock(f, live, app, body.height);
+    } else if app.fresh.contains_key(&id) {
         // the empty state: where it runs, then pick and go. Each chip opens Thread options.
         let o = app.opts_for(id);
         let y = log.y + log.height / 3;
@@ -701,7 +713,7 @@ fn thread(f: &mut Frame, body: Rect, app: &App, v: &View, id: usize, nar: bool) 
         f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), log);
         crate::convcopy::overlay(f, app);
     }
-    if v.focus == Focus::Timeline && col.x > body.x {
+    if id != 1 && v.focus == Focus::Timeline && col.x > body.x {
         for y in log.y..log.y + log.height {
             f.render_widget(Span::raw("▎").fg(Color::LightBlue), Rect { x: col.x - 1, y, width: 1, height: 1 });
         }

@@ -135,7 +135,7 @@ fn draw_rows(cells: &[Cell], width: usize, look: usize, block: Option<usize>) ->
 }
 
 /// A sent message: a right-aligned bubble with its chips.
-fn bubble(cells: &[Cell], w: usize, look: usize, waiting: Option<Span<'static>>, sel: bool) -> Vec<Line<'static>> {
+pub fn bubble(cells: &[Cell], w: usize, look: usize, waiting: Option<Span<'static>>, sel: bool) -> Vec<Line<'static>> {
     let lines = draw_rows(cells, (w * 4 / 5).max(20).min(w) - 4, look, None);
     let bw = lines.iter().map(Line::width).max().unwrap_or(0);
     let bg = if sel { SEL } else { Color::Rgb(45, 45, 58) };

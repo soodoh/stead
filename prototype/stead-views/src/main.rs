@@ -9,13 +9,16 @@ mod comp;
 mod compkeys;
 mod compui;
 mod config;
+mod conv;
 mod convcopy;
 mod costs;
 mod data;
 mod keymap;
+mod md;
 mod newthread;
 mod pages;
 mod procicons;
+mod sim;
 mod tabs;
 mod term;
 mod termapp;
@@ -110,6 +113,9 @@ pub enum Hit {
     Pop(usize),
     Pend(usize),
     Proto(u8),
+    /// The running-work line above the composer (usize::MAX) or a row of its list.
+    Running(usize),
+    Newest,
     Send,
     Pane(usize, tabs::Leaf),
     Tab(usize),
@@ -272,6 +278,8 @@ pub struct App {
     /// The composer prototype (#444).
     pub pvars: comp::Variants,
     pub comps: HashMap<usize, comp::Comp>,
+    /// The conversation prototype (#445).
+    pub tl: conv::Tl,
 }
 
 impl App {
@@ -353,6 +361,7 @@ impl App {
             modal: RefCell::new(None),
             pvars: Default::default(),
             comps: HashMap::new(),
+            tl: Default::default(),
         }
     }
 
@@ -987,7 +996,7 @@ impl App {
     fn key(&mut self, raw: KeyEvent) {
         let k = keymap::norm(raw);
         if let KeyCode::F(n) = k.code {
-            if self.proto_key(n) {
+            if conv::proto(self, n) {
                 return;
             }
         }
@@ -1083,6 +1092,9 @@ impl App {
                 return;
             }
         }
+        if self.tid() == Some(1) && self.pending.is_empty() && self.v().picker.is_none() && self.v().options.is_none() && (conv::list_key(self, k) || self.v().focus == Focus::Timeline && self.comps.get(&1).is_none_or(|c| c.psel.is_none()) && conv::key(self, k)) {
+            return;
+        }
         if self.pending.is_empty() && self.v().picker.is_none() && self.v().options.is_none() && self.comp_key(k) {
             return;
         }
@@ -1134,6 +1146,8 @@ impl App {
         match (kind, hit) {
             // the wheel scrolls the conversation the way it scrolls a Terminal: up enters a
             // passive scroll mode, and scrolling back to the bottom leaves it
+            (MouseEventKind::ScrollDown, Some(Hit::Timeline | Hit::Newest)) if self.tid() == Some(1) && self.cc.borrow().is_none() => conv::scroll(self, -3),
+            (MouseEventKind::ScrollUp, Some(Hit::Timeline | Hit::Newest)) if self.tid() == Some(1) && self.cc.borrow().is_none() => conv::scroll(self, 3),
             (MouseEventKind::ScrollDown, Some(Hit::Timeline)) => {
                 self.scroll(-3);
                 if self.v().scroll == 0 && self.cc.borrow().as_ref().is_some_and(|c| c.passive) {
@@ -1154,6 +1168,12 @@ impl App {
                     self.sidebar_open(i);
                 }
                 Hit::Proto(n) => self.key(KeyEvent::from(KeyCode::F(n))),
+                Hit::Running(usize::MAX) => conv::toggle_list(self),
+                Hit::Running(i) => {
+                    self.tl.list = Some(i);
+                    conv::list_key(self, KeyEvent::from(KeyCode::Enter));
+                }
+                Hit::Newest => self.tl.hold.set(None),
                 Hit::Pop(i) => self.comp_click_item(i),
                 Hit::Pend(i) => self.comp_click_pending(i),
                 Hit::Composer => {
@@ -1405,6 +1425,11 @@ impl App {
             (Ctx::Global, "edit_pending_newer") => self.edit_pending(false),
             (Ctx::Global, "send_other") => self.send_other(),
             (Ctx::Global, "help") => self.vm().help = true,
+            (Ctx::Global, "running") => conv::toggle_list(self),
+            (Ctx::Leader, "subagents") if self.tid() == Some(1) => conv::toggle_list(self),
+            (Ctx::Leader, "activity") if self.tid() == Some(1) => {
+                conv::proto(self, 8);
+            }
             (Ctx::Global | Ctx::Leader, "palette") => self.vm().picker = Some(Picker { kind: PickerKind::Palette, query: String::new(), sel: 0 }),
             (Ctx::Global, "new_thread") => self.new_thread(),
             (Ctx::Global, "threads") => self.vm().picker = Some(Picker { kind: PickerKind::Palette, query: String::new(), sel: 0 }),
@@ -1503,6 +1528,11 @@ impl App {
                     1 => "⏵⏵ Accept edits on".into(),
                     _ => "⏸ Plan mode on".into(),
                 });
+            }
+            (Ctx::Global, "stop" | "ctrl_c") if self.tid() == Some(1) && self.tl.sim.live().is_some() && !(id == "ctrl_c" && self.v().focus == Focus::Composer && !self.v().normal && self.vim()) => {
+                self.tl.sim.stop();
+                conv::tick(self, 0.0);
+                self.toast = Some("Stopped the running Turn".into());
             }
             (Ctx::Global, "stop") => self.toast = Some("Stopped the running turn".into()),
             (Ctx::Global, "ctrl_c") => {
@@ -1977,6 +2007,17 @@ impl App {
     }
 }
 
+struct Counter<W>(W, std::rc::Rc<std::cell::Cell<usize>>);
+impl<W: std::io::Write> std::io::Write for Counter<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.1.set(self.1.get() + b.len());
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 struct Args {
     cwd: Option<String>,
     state: Option<String>,
@@ -2066,6 +2107,11 @@ fn snap(app: &mut App, script: &str, size: (u16, u16)) {
             }
             continue;
         }
+        if let Some(n) = tok.strip_prefix("~").and_then(|n| n.parse::<f64>().ok()) {
+            // `~12`: 12 seconds of the script
+            conv::skip(app, n * 1e3);
+            continue;
+        }
         if tok == "~" {
             std::thread::sleep(std::time::Duration::from_millis(700));
             app.reap();
@@ -2083,7 +2129,7 @@ fn main() -> std::io::Result<()> {
     let a = args();
     let mut app = App::new(a.preset, a.keys, a.ui);
     // snapshots stay pure unless given a state file; the real run persists by default
-    app.state_path = a.state.clone().or_else(|| if a.snap.is_none() { Some(std::env::var("XDG_STATE_HOME").map(|x| format!("{x}/stead-composer-prototype/state.toml")).unwrap_or_else(|_| format!("{}/.local/state/stead-composer-prototype/state.toml", std::env::var("HOME").unwrap_or_default()))) } else { None });
+    app.state_path = a.state.clone().or_else(|| if a.snap.is_none() { Some(std::env::var("XDG_STATE_HOME").map(|x| format!("{x}/stead-conversation-prototype/state.toml")).unwrap_or_else(|_| format!("{}/.local/state/stead-conversation-prototype/state.toml", std::env::var("HOME").unwrap_or_default()))) } else { None });
     app.load_state();
     let cwd = a.cwd.clone().unwrap_or_else(|| std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
     app.start_in(&cwd);
@@ -2098,12 +2144,24 @@ fn main() -> std::io::Result<()> {
         l.tabs.push(tabs::Tab::of(tabs::Leaf::Term(t)));
         app.layouts.insert(1, l);
     }
-    app.scene();
+    conv::load(&mut app);
+    if std::env::args().any(|a| a == "--bench") {
+        conv::bench(&mut app);
+        return Ok(());
+    }
     if let Some(s) = a.snap {
         snap(&mut app, &s, a.size);
         return Ok(());
     }
-    ratatui::run(|terminal| {
+    ratatui::run(|_| {
+        // count what's written, for the redraw cost in the bottom bar
+        let sent = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(Counter(std::io::BufWriter::new(std::io::stdout()), sent.clone())))?;
+        let mut last = std::time::Instant::now();
+        let mut drawn = last;
+        let mut dirty = true;
+        let (mut since, mut frames) = (last, 0);
+        let mut cursor = None;
         crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture, crossterm::event::EnableBracketedPaste)?;
         // reports C-Enter and S-Enter where the terminal can
         let kitty = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
@@ -2113,14 +2171,34 @@ fn main() -> std::io::Result<()> {
         while !app.quit {
             let w = terminal.size()?.width;
             app.narrow_hint = ui::focused_width(&app, w) < ui::NARROW;
-            terminal.draw(|f| ui::draw(f, &app))?;
+            let now = std::time::Instant::now();
+            conv::tick(&mut app, now.duration_since(last).as_secs_f64().min(0.25) * 1e3);
+            last = now;
+            // other Threads and real Terminals keep the old 16 ms loop
+            let every = if app.tid() == Some(1) && app.terms.borrow().is_empty() | (app.layout_of(1).active == 0 && !app.layout_of(1).panel_shown()) { conv::frame_ms(&app.tl) } else { 16.0 };
+            if dirty || now.duration_since(drawn).as_secs_f64() * 1e3 >= every {
+                terminal.draw(|f| ui::draw(f, &app))?;
+                drawn = now;
+                dirty = false;
+                frames += 1;
+            }
+            let el = now.duration_since(since).as_secs_f64();
+            if el >= 1.0 {
+                app.tl.bytes = sent.replace(0) as f64 / el / 1e3;
+                app.tl.fps = f64::from(frames) / el;
+                (since, frames) = (now, 0);
+            }
             use crossterm::cursor::SetCursorStyle as Cs;
-            crossterm::execute!(std::io::stdout(), if app.v().normal { Cs::SteadyBlock } else { Cs::SteadyBar })?;
+            if cursor != Some(app.v().normal) {
+                cursor = Some(app.v().normal);
+                crossterm::execute!(std::io::stdout(), if app.v().normal { Cs::SteadyBlock } else { Cs::SteadyBar })?;
+            }
             // terminals update on their own, so poll instead of blocking
-            if !event::poll(std::time::Duration::from_millis(16))? {
+            if !event::poll(std::time::Duration::from_millis(8))? {
                 app.reap();
                 continue;
             }
+            dirty = true;
             match event::read()? {
                 Event::Key(k) if k.is_press() || k.kind == crossterm::event::KeyEventKind::Repeat => app.key(k),
                 Event::Mouse(m) => {

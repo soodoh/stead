@@ -1,5 +1,43 @@
 # PROTOTYPE: stead's views and navigation
 
+## Conversation round ([#445](https://github.com/soodoh/stead/issues/445))
+
+Branch `prototype/stead-conversation`, on top of the composer round. The first Thread's conversation replays a scripted Turn in real time. The code is in `src/conv.rs` (drawing and keys), `src/sim.rs` (the script and its clock) and `src/md.rs` (streaming Markdown).
+
+```sh
+bun run prototype:conversation              # vim keys
+bun run prototype:conversation --emacs
+bun run prototype:conversation --bench      # redraw cost of each motion setting
+```
+
+The bottom bar is the switcher; click it or use the F-keys. The line above it shows what's written to the terminal, in kB/s.
+
+| Key    | Switches                                                                                                |
+| ------ | ------------------------------------------------------------------------------------------------------- |
+| F6     | scene: a whole Turn (with a steer), Markdown, Subagents, finished                                       |
+| F10    | pause, play, or replay once it's over                                                                   |
+| F2     | work: A folded lines, B one line and a live panel above the composer, C a full list until the Turn ends |
+| F3     | Subagents: cards, rows, side by side                                                                    |
+| F8     | activity filter: show all, hide successful, hide all tools, Zen                                         |
+| F4     | motion: full, reduced, off                                                                              |
+| F9     | how fast the model writes: normal, slow, bursts (restarts the scene)                                    |
+| F5, F7 | vim or emacs; size: full, 120×40, 80×24, 60×20                                                          |
+
+In the conversation (`Esc Esc` from the composer, or a click):
+
+| Key                                           | Does                                                                            |
+| --------------------------------------------- | ------------------------------------------------------------------------------- |
+| `j` `k`                                       | move between messages, lines of work, calls and cards                           |
+| `Enter`, `o`, click                           | open or fold a line of work; open a Subagent's own conversation (`h` goes back) |
+| `h` `l`                                       | between side-by-side cards                                                      |
+| `z`                                           | fold what the cursor is in                                                      |
+| `C-u` `C-d` `gg` `G`, wheel                   | scroll; `G` follows the newest again                                            |
+| `+` `-`                                       | more or fewer lines of live output                                              |
+| `[` `]`                                       | 5 seconds back or on in the script                                              |
+| `C-Space g`, or a click on the "running" line | list the running Subagents and background shells                                |
+
+While you're scrolled back, nothing that was on screen folds until you return to the bottom. The composer works as in its own round: a message sent now is read at the script's next step, and one sent after the Turn starts a short new Turn.
+
 ## Composer round ([#444](https://github.com/soodoh/stead/issues/444))
 
 Branch `prototype/stead-composer`. The composer in this app's Threads is replaced by a new one: a popover, chips, visible Markdown, pending messages and a suggested reply. The code is in `src/comp.rs` (text), `src/compkeys.rs` (keys) and `src/compui.rs` (drawing). `keys.toml` doesn't remap the composer's own keys here.

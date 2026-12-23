@@ -104,6 +104,7 @@ pub const DEFS: &[Def] = &[
     d!(Global, "edit_pending", "Edit the newest pending message (again: an older one)", ["A-Up", "C-Space u"], ["A-Up", "C-z u"]),
     d!(Global, "edit_pending_newer", "Edit a newer pending message, then back to the draft", ["A-Down", "C-Space U"], ["A-Down", "C-z U"]),
     d!(Global, "send_other", "Send the other way (queue or steer); empty: send the oldest queued now", ["A-Enter", "C-Enter", "C-Space q"], ["A-Enter", "C-Enter", "C-z q"]),
+    d!(Global, "running", "Agents and background shells running", ["C-Space g"], ["C-z g"]),
     d!(Global, "options", "Thread options", ["C-Space o"], ["C-z o"]),
     // panes and tabs, herdr-style. Left/right at the edge of a tab moves to the next tab
     // when client.toml has `terminal.edge = "tab"` (the default); `"wrap"` cycles inside it.

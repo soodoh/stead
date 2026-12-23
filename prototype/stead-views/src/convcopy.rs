@@ -111,6 +111,7 @@ pub fn overlay(f: &mut Frame, app: &App) {
 
 pub fn enter(app: &mut App, passive: bool) {
     let c = app.conv.borrow();
+    app.tl.hold.set(Some(c.top));
     let line = (c.top + c.rect.height as usize).saturating_sub(2).min(c.cells.len().saturating_sub(1));
     drop(c);
     *app.cc.borrow_mut() = Some(Cc { line, col: 0, anchor: None, linewise: false, passive, search: String::new(), editing: None, pending_g: false });
@@ -126,6 +127,7 @@ fn follow(app: &mut App) {
     let new_top = if line < top { line } else if line >= top + h.saturating_sub(1) { line + 2 - h.min(line + 2) } else { top };
     app.vm().scroll = total.saturating_sub(h).saturating_sub(new_top) as u16;
     app.conv.borrow_mut().top = new_top;
+    app.tl.hold.set(Some(new_top));
 }
 
 fn is_word(s: &str) -> bool {
@@ -245,6 +247,7 @@ pub fn key(app: &mut App, k: KeyEvent) -> bool {
             *cc_ref = None;
             drop(cc_ref);
             app.vm().scroll = 0;
+            app.tl.hold.set(None);
             return true;
         }
         _ => {}
@@ -291,6 +294,8 @@ pub fn drag_end(app: &mut App) {
             let text = selected_text(&app.conv.borrow(), a, b, false);
             crate::term::osc52(&text);
             app.toast = Some(format!("Copied {} chars (OSC 52)", text.chars().count()));
+        } else if app.v().obj == crate::Obj::Thread(1) {
+            crate::conv::click(app, a.0, a.1);
         }
     }
 }
