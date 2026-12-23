@@ -1,13 +1,14 @@
 //! Records that the pinned conversations don't have.
 
 use serde_json::{Value, json};
-use stead_harness::reader::SessionReader;
+use stead_harness::reader::SessionEvent;
 use stead_harness::{
     EventKind, NativeSessionId, NoticeLevel, SubagentOutcome, SubagentScope, ToolCallStatus,
     TurnOutcome,
 };
 
 use crate::home::Home;
+use crate::session_checks::{check_growth, check_session};
 
 const ID: &str = "conversation";
 
@@ -23,8 +24,18 @@ fn events(records: &[Value]) -> Vec<EventKind> {
         .collect();
     let home = Home::empty();
     home.write_transcript(ID, &records);
-    let events = home.reader().read(&NativeSessionId::new(ID), None).unwrap();
+    let events = checked_read(&home);
     events.into_iter().map(|event| event.event.kind).collect()
+}
+
+/// Reads the handwritten conversation, which has to pass the checks of every reader.
+///
+/// Agy is exempt from what the `reader` docs say about rewinds: no conversation here is a rewound
+/// one, because it isn't known what a rewind does to the transcript.
+fn checked_read(home: &Home) -> Vec<SessionEvent> {
+    let (reader, session) = (home.reader(), NativeSessionId::new(ID));
+    check_growth(&reader, &session);
+    check_session(&reader, &session)
 }
 
 fn user() -> Value {
@@ -50,6 +61,14 @@ fn message(sender: &str, text: &str) -> Value {
     json!({"type": "SYSTEM_MESSAGE", "status": "DONE", "content": format!(
         "Not sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-20T18:00:00Z \
          sender={sender} priority=MESSAGE_PRIORITY_HIGH content={text}\n</SYSTEM_MESSAGE>")})
+}
+
+/// What agy writes when it starts again, or when the user stopped everything.
+fn stopped(reason: &str) -> Value {
+    let text = format!(
+        "[Notice] All your subagents and background tasks have been stopped due to {reason}."
+    );
+    message("system", &text)
 }
 
 fn start_subagent() -> [Value; 2] {
@@ -147,11 +166,83 @@ fn a_canceled_response_interrupts_the_turn_and_fails_its_calls() {
     );
 }
 
+/// `check_growth` in [`events`] fails when the growth check counts the last step, which gives no
+/// event.
+#[test]
+fn an_empty_answer_is_no_growth() {
+    let read = call("read_file", &json!({"Path": "a"}));
+    let events = events(&[user(), read, result("a"), answer("")]);
+    assert!(matches!(
+        events.last(),
+        Some(EventKind::ToolCallFinished { .. })
+    ));
+}
+
 #[test]
 fn a_message_during_a_turn_belongs_to_it() {
     let read = call("read_file", &json!({"Path": "a"}));
     let events = events(&[user(), read, result("a"), user(), answer("Done.")]);
     assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
+
+/// The notice that everything was stopped comes right after the first prompt that the new process
+/// got, and is all that tells this prompt from one sent during the Turn.
+#[test]
+fn a_prompt_after_agy_was_killed_starts_its_own_turn() {
+    let read = call("read_file", &json!({"Path": "a"}));
+    let [start, started] = start_subagent();
+    let killed: [&[Value]; 4] = [
+        &[],
+        std::slice::from_ref(&read),
+        &[read.clone(), result("a")],
+        &[start, started, answer("Waiting.")],
+    ];
+    for work in killed {
+        for reasons in [
+            &["server restart"][..],
+            &["user force cancellation", "server restart"],
+        ] {
+            let notices: Vec<Value> = reasons.iter().map(|reason| stopped(reason)).collect();
+            let events =
+                events(&[&[user()], work, &[user()], &notices, &[answer("Done.")]].concat());
+            assert_eq!(
+                turns(&events),
+                [
+                    None,
+                    Some(TurnOutcome::Interrupted),
+                    None,
+                    Some(TurnOutcome::Completed)
+                ]
+            );
+            let second_turn = events
+                .iter()
+                .rposition(|event| *event == EventKind::TurnStarted)
+                .unwrap();
+            assert!(matches!(
+                events[second_turn + 1],
+                EventKind::UserMessage { .. }
+            ));
+            // What the killed process was doing ends with its Turn.
+            let ends = |event: &EventKind| {
+                matches!(
+                    event,
+                    EventKind::ToolCallFinished { .. } | EventKind::SubagentFinished { .. }
+                )
+            };
+            assert!(!events[second_turn..].iter().any(ends));
+        }
+    }
+}
+
+/// Only a Subagent gets its task from another conversation.
+#[test]
+fn a_message_from_an_unknown_conversation_is_not_the_users() {
+    let events = events(&[user(), answer("Done."), message("stranger", "Hello.")]);
+    let notice = EventKind::Notice {
+        level: NoticeLevel::Info,
+        text: "Hello.".to_owned(),
+    };
+    assert_eq!(events.last(), Some(&notice));
 }
 
 /// Nobody has to write a message for this Turn: the end of a background task wakes agy.
@@ -188,10 +279,7 @@ fn stopped_subagents_no_longer_hold_up_the_turn() {
         ),
         result("Successfully killed 1 subagent(s)."),
     ];
-    let restart = [message(
-        "system",
-        "[Notice] All your subagents and background tasks have been stopped due to server restart.",
-    )];
+    let restart = [stopped("server restart")];
     for stop in [&kill[..], &kill_one[..], &restart[..]] {
         let begin = [user(), start.clone(), started.clone(), answer("Waiting.")];
         let events = events(&[&begin[..], stop, &[answer("Done.")]].concat());
@@ -235,7 +323,7 @@ fn a_subagent_missing_from_the_index_still_has_its_scope() {
     let mut task = message("parent", "Look.");
     task["step_index"] = 0.into();
     home.write_transcript(ID, &[task]);
-    let events = home.reader().read(&NativeSessionId::new(ID), None).unwrap();
+    let events = checked_read(&home);
     let [event] = &events[..] else {
         panic!("{events:?}");
     };
