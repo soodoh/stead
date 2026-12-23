@@ -17,10 +17,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::capabilities::{Capabilities, NativeSessionSynthesis, TestedVersionRange};
+use crate::capabilities::{
+    Capabilities, HarnessVersion, NativeSessionSynthesis, TestedVersionRange,
+};
 use crate::command::{Command, CommandId};
 use crate::event::Event;
-use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
+use crate::launch::{
+    HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
+    ProbeLaunchRequest, ProbeReport, TakeoverLaunchRequest,
+};
 
 /// Current outer envelope version of [`StateBlob`].
 pub const STATE_BLOB_ENVELOPE_VERSION: u32 = 1;
@@ -336,16 +341,72 @@ pub trait Adapter: Sized {
         NativeSessionSynthesis::Unsupported
     }
 
-    /// Produces a plain-data [`LaunchSpec`] for a new or resumed headless Harness session.
+    /// Produces a plain-data [`LaunchSpec`] for a new, resumed or natively forked headless
+    /// Harness session.
     fn headless_launch_spec(
         &self,
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError>;
 
+    /// Produces the [`LaunchSpec`] of the Harness's own TUI, for a Takeover or a sign-in
+    /// Terminal.
+    fn takeover_launch_spec(
+        &self,
+        request: &TakeoverLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        let _ = request;
+        Err(LaunchError::Unsupported("Takeover".to_owned()))
+    }
+
+    /// Produces the [`LaunchSpec`] of a process that generates one text and exits.
+    fn one_shot_launch_spec(
+        &self,
+        request: &OneShotLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        let _ = request;
+        Err(LaunchError::Unsupported(
+            "one-shot text generation".to_owned(),
+        ))
+    }
+
+    /// Extracts the generated text from everything a
+    /// [one-shot](Self::one_shot_launch_spec) wrote to stdout.
+    fn parse_one_shot(&self, stdout: &[u8]) -> Result<String, OutputError> {
+        let _ = stdout;
+        Err(OutputError::Unsupported(
+            "one-shot text generation".to_owned(),
+        ))
+    }
+
+    /// Produces the [`LaunchSpec`] of a process that asks the Harness about itself and exits.
+    fn probe_launch_spec(&self, request: &ProbeLaunchRequest) -> Result<LaunchSpec, LaunchError> {
+        Err(LaunchError::Unsupported(format!(
+            "{:?} probe",
+            request.probe
+        )))
+    }
+
+    /// Extracts the answer from everything a [probe](Self::probe_launch_spec) wrote to stdout.
+    ///
+    /// By default the first semantic version in the output answers a version probe.
+    fn parse_probe(&self, probe: ProbeKind, stdout: &[u8]) -> Result<ProbeReport, OutputError> {
+        match probe {
+            ProbeKind::Version => HarnessVersion::find_in(&String::from_utf8_lossy(stdout))
+                .map(|version| ProbeReport::Version {
+                    version: version.to_string(),
+                })
+                .ok_or_else(|| OutputError::Malformed("it has no version".to_owned())),
+            ProbeKind::Usage => Err(OutputError::Unsupported("Usage probe".to_owned())),
+        }
+    }
+
     /// Feeds raw bytes read from the Harness process's stdout or stderr.
     fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]);
 
     /// Feeds a [`Command`] from Steady into the adapter.
+    ///
+    /// For a command it doesn't support, the adapter writes nothing and emits a
+    /// [`Notice`](crate::event::EventKind::Notice).
     fn handle_command(&mut self, command: Command);
 
     /// Advances the adapter's logical clock to `now`.

@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize, Serializer};
 
 /// A discrete capability a Harness adapter and live Harness session may support.
 ///
-/// Later milestones add further capabilities (such as steering, approvals, and native Fork),
-/// so matches outside this crate require a wildcard arm.
+/// A capability named after a [`CommandBody`](crate::command::CommandBody) means that the
+/// adapter carries that command out. More capabilities can be added, so matches outside this
+/// crate require a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -34,6 +35,80 @@ pub enum Capability {
     PathAttachments,
     /// Accepts harness-native inline content blocks (such as images or PDFs).
     NativeAttachments,
+    /// Takes a message into the running Turn.
+    Steer,
+    /// Asks for approvals and takes their answers.
+    Approvals,
+    /// Asks questions, takes their answers and lets them be dismissed.
+    Questions,
+    /// Can be set to [`AccessLevel::Supervised`].
+    SupervisedAccess,
+    /// Can be set to [`AccessLevel::AutoAcceptEdits`].
+    AutoAcceptEditsAccess,
+    /// Can be set to [`AccessLevel::Auto`].
+    AutoAccess,
+    /// Can be set to [`AccessLevel::FullAccess`].
+    FullAccess,
+    /// Has a plan mode that can be turned on and off.
+    PlanMode,
+    /// Switches the model during a session.
+    SetModel,
+    /// Changes the model's effort during a session.
+    SetEffort,
+    /// Compacts the context on demand.
+    Compact,
+    /// Takes a new title for the session.
+    Rename,
+    /// Starts a Fresh session.
+    FreshSession,
+    /// Stops a single Subagent.
+    StopSubagent,
+    /// Moves a Subagent to the background.
+    BackgroundSubagent,
+    /// Takes a message for a running Subagent.
+    SteerSubagent,
+    /// Rewinds a session natively.
+    Rewind,
+    /// Forks a session natively. A launch for an item it can't fork at returns
+    /// [`LaunchError::Unsupported`](crate::launch::LaunchError::Unsupported).
+    Fork,
+    /// Opens a session in the Harness's own TUI.
+    Takeover,
+}
+
+/// How much a Harness may do without asking. Each adapter maps these four portable levels to
+/// its Harness's own modes, and declares the ones it supports as capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessLevel {
+    /// Asks before it edits files or runs commands.
+    Supervised,
+    /// Edits files without asking, and asks before it runs commands.
+    AutoAcceptEdits,
+    /// Lets the Harness decide which actions need an approval.
+    Auto,
+    /// Never asks.
+    FullAccess,
+}
+
+impl AccessLevel {
+    /// Every level, from the most to the least supervised.
+    pub const ALL: [Self; 4] = [
+        Self::Supervised,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    /// The capability that a Harness needs to be set to this level.
+    pub const fn capability(self) -> Capability {
+        match self {
+            Self::Supervised => Capability::SupervisedAccess,
+            Self::AutoAcceptEdits => Capability::AutoAcceptEditsAccess,
+            Self::Auto => Capability::AutoAccess,
+            Self::FullAccess => Capability::FullAccess,
+        }
+    }
 }
 
 /// A canonical, ordered set of [`Capability`] flags.
@@ -223,6 +298,15 @@ impl HarnessVersion {
             patch,
             prerelease: prerelease.map(str::to_owned),
         })
+    }
+
+    /// Finds the first version in what a Harness prints, such as `2.1.348 (Claude Code)` or
+    /// `pi v1.10.0`.
+    pub fn find_in(output: &str) -> Option<Self> {
+        output
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')))
+            .map(|word| word.strip_prefix('v').unwrap_or(word).trim_end_matches('.'))
+            .find_map(|word| Self::parse(word).ok())
     }
 
     /// Major version number.
@@ -417,6 +501,24 @@ impl TestedVersionRange {
         match HarnessVersion::parse(reported) {
             Ok(version) => self.check(&version),
             Err(_) => VersionCheck::Unparseable,
+        }
+    }
+}
+
+/// Shows the tested versions, such as `2.1.0 to 2.1.50`, `2.0.0 or later` or `none`.
+impl fmt::Display for TestedVersionRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Untested => f.write_str("none"),
+            Self::Range { min, max: None } => write!(f, "{min} or later"),
+            Self::Range {
+                min,
+                max: Some(max),
+            } if min == max => write!(f, "{min}"),
+            Self::Range {
+                min,
+                max: Some(max),
+            } => write!(f, "{min} to {max}"),
         }
     }
 }

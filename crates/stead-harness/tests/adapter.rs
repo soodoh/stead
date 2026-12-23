@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use common::TestLineAdapter;
@@ -14,6 +15,10 @@ use stead_harness::adapter::{
 use stead_harness::capabilities::NativeSessionSynthesis;
 use stead_harness::command::{Command, CommandId};
 use stead_harness::event::{Event, EventKind, TurnOutcome};
+use stead_harness::launch::{
+    LaunchError, LaunchProfile, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest,
+    ProbeReport, TakeoverLaunchRequest,
+};
 
 #[test]
 fn state_blob_roundtrips_and_validates_envelope_adapter_and_version() {
@@ -201,4 +206,53 @@ fn adapter_handles_commands_ticks_and_eof() {
             outcome: TurnOutcome::Interrupted,
         }))]
     );
+}
+
+#[test]
+fn an_adapter_supports_no_takeover_one_shot_or_probe_unless_it_says_so() {
+    let adapter = TestLineAdapter::new();
+    let cwd = PathBuf::from("/repo");
+    let profile = LaunchProfile::default();
+    let takeover = adapter.takeover_launch_spec(&TakeoverLaunchRequest {
+        cwd: cwd.clone(),
+        session_id: None,
+        profile: profile.clone(),
+    });
+    let one_shot = adapter.one_shot_launch_spec(&OneShotLaunchRequest {
+        cwd: cwd.clone(),
+        model: "small".to_owned(),
+        prompt: "hi".to_owned(),
+        profile: profile.clone(),
+    });
+    let probe = adapter.probe_launch_spec(&ProbeLaunchRequest {
+        cwd,
+        probe: ProbeKind::Version,
+        profile,
+    });
+    for spec in [takeover, one_shot, probe] {
+        assert!(matches!(spec, Err(LaunchError::Unsupported(_))), "{spec:?}");
+    }
+    assert!(matches!(
+        adapter.parse_one_shot(b"hi"),
+        Err(OutputError::Unsupported(_))
+    ));
+    assert!(matches!(
+        adapter.parse_probe(ProbeKind::Usage, b"10%"),
+        Err(OutputError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn every_adapter_can_parse_a_version_probe() {
+    let adapter = TestLineAdapter::new();
+    assert_eq!(
+        adapter.parse_probe(ProbeKind::Version, b"test-line v1.4.2\n"),
+        Ok(ProbeReport::Version {
+            version: "1.4.2".to_owned()
+        })
+    );
+    assert!(matches!(
+        adapter.parse_probe(ProbeKind::Version, b"\xff no version"),
+        Err(OutputError::Malformed(_))
+    ));
 }

@@ -5,13 +5,14 @@ use std::process::ExitCode;
 use stead_daemon::paths::Paths;
 use stead_daemon::start::Started;
 use stead_daemon::upgrade::descriptors::Inherited;
-use stead_daemon::{build, hold, serve, start};
+use stead_daemon::{build, hold, hook, serve, start};
 
-const USAGE: &str = "usage: steady <serve | start | hold | --build | --version>
+const USAGE: &str = "usage: steady <serve | start | hold | hook | --build | --version>
 
   serve      run Steady in the foreground
   start      start a detached Steady, and wait until its socket accepts
   hold       start a detached holder process for one child
+  hook       hand a hook's payload, from stdin, to the holder that ran it
   --build    print this build's identity as JSON
   --version  print the version
 
@@ -34,6 +35,12 @@ fn main() -> ExitCode {
         }
         ["serve"] => run_serve(),
         ["start"] => run_start(),
+        ["hook"] => run_hook(),
+        // Not 2, which a Harness's hook takes to mean "block this".
+        ["hook", ..] => {
+            eprintln!("usage: steady hook");
+            ExitCode::FAILURE
+        }
         ["--help" | "-h"] => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -65,6 +72,16 @@ fn run_hold(args: &[String]) -> ExitCode {
         Err(error) => {
             eprintln!("steady hold: {error}");
             ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+fn run_hook() -> ExitCode {
+    match hook::run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("steady hook: {error}");
+            ExitCode::FAILURE
         }
     }
 }

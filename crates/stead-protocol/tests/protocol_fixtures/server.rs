@@ -1,23 +1,29 @@
 //! Plays a script against the server session, with in-memory storage traits and hooks.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 
 use serde_json::Value;
+use stead_protocol::Timestamp;
 use stead_protocol::codec::Frame;
 use stead_protocol::handshake::Build;
-use stead_protocol::request::{DEDUPE_WINDOW, Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{
+    DEDUPE_WINDOW, ErrorCode, Outcome, RequestBody, RequestError, ResponseBody,
+};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
     DedupeStore, Listener, Output, Principal, RecordedResponse, RequestHandler, ServerConfig,
-    ServerSession, ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
+    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
+    ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::Cursor;
+use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
-use stead_protocol::{ControlFrame, Timestamp};
 
-use crate::script::{Action, ListenerSetup, PolicyAnswer, Script, Step, ThreadLogSetup};
+use crate::script::{
+    Action, Hex, ListenerSetup, PolicyAnswer, Script, Step, TerminalSetup, ThreadLogSetup,
+};
 
 /// Steady core in memory: the hooks, answering as the script's setup says, and the
 /// storage, which outlives each connection.
@@ -32,6 +38,79 @@ struct Storage {
     dedupe: HashMap<DedupeKey, RecordedResponse>,
     thread_logs: HashMap<ThreadId, ThreadLogSetup>,
     outcomes: VecDeque<Outcome>,
+    terminals: HashMap<TerminalId, Terminal>,
+    /// What the Terminals have done that the session hasn't been told of, in order.
+    terminal_events: VecDeque<(TerminalViewId, TerminalEvent)>,
+}
+
+/// A Terminal whose program echoes its input.
+struct Terminal {
+    size: TerminalSize,
+    /// Every byte it has shown.
+    shown: Vec<u8>,
+    /// The size of each View attached to it.
+    views: BTreeMap<TerminalViewId, TerminalSize>,
+}
+
+/// What Steady core tells the session of one View's Terminal.
+#[derive(Clone)]
+enum TerminalEvent {
+    Output(Vec<u8>),
+    Resync(TerminalSnapshot),
+}
+
+impl Terminal {
+    fn new(setup: &TerminalSetup) -> Self {
+        Self {
+            size: setup.size,
+            shown: setup.screen.0.clone(),
+            views: BTreeMap::new(),
+        }
+    }
+
+    fn snapshot(&self) -> TerminalSnapshot {
+        TerminalSnapshot {
+            size: self.size,
+            bytes: [
+                format!("\x1b[8;{};{}t", self.size.rows, self.size.columns).as_bytes(),
+                &self.shown,
+            ]
+            .concat(),
+        }
+    }
+}
+
+impl Storage {
+    fn terminal(&mut self, terminal_id: &TerminalId) -> &mut Terminal {
+        self.terminals
+            .get_mut(terminal_id)
+            .unwrap_or_else(|| panic!("there is no Terminal {terminal_id}"))
+    }
+
+    /// The program in the Terminal shows `bytes`, which reach every View.
+    fn show(&mut self, terminal_id: &TerminalId, bytes: &[u8]) {
+        let terminal = self.terminal(terminal_id);
+        terminal.shown.extend_from_slice(bytes);
+        let output = TerminalEvent::Output(bytes.to_vec());
+        self.tell_views(terminal_id, &output);
+    }
+
+    /// The Terminal takes `size`. If that changes it, every View starts over.
+    fn resize(&mut self, terminal_id: &TerminalId, size: TerminalSize) {
+        let terminal = self.terminal(terminal_id);
+        if terminal.size == size {
+            return;
+        }
+        terminal.size = size;
+        let resync = TerminalEvent::Resync(terminal.snapshot());
+        self.tell_views(terminal_id, &resync);
+    }
+
+    fn tell_views(&mut self, terminal_id: &TerminalId, event: &TerminalEvent) {
+        let views = self.terminals[terminal_id].views.keys();
+        self.terminal_events
+            .extend(views.map(|&view| (view, event.clone())));
+    }
 }
 
 impl ThreadLogSetup {
@@ -80,6 +159,50 @@ impl ThreadLogSource for InMemorySteady {
         let entries = log.entries.iter().filter(|entry| entry.seq <= cursor.seq);
         let items = entries.fold(Items::new(), fold);
         Some(ThreadLogSnapshot { cursor, items })
+    }
+}
+
+impl TerminalSource for InMemorySteady {
+    fn attach_terminal(
+        &mut self,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    ) -> Result<TerminalSnapshot, RequestError> {
+        let mut storage = self.storage.borrow_mut();
+        if !storage.terminals.contains_key(terminal_id) {
+            return Err(RequestError {
+                code: ErrorCode::UnknownTerminal,
+                message: "there is no such Terminal".to_owned(),
+            });
+        }
+        storage.resize(terminal_id, size);
+        let terminal = storage.terminal(terminal_id);
+        terminal.views.insert(view, size);
+        Ok(terminal.snapshot())
+    }
+
+    fn resize_terminal_view(
+        &mut self,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    ) {
+        let mut storage = self.storage.borrow_mut();
+        storage.terminal(terminal_id).views.insert(view, size);
+        storage.resize(terminal_id, size);
+    }
+
+    fn terminal_input(&mut self, view: TerminalViewId, terminal_id: &TerminalId, bytes: Vec<u8>) {
+        let mut storage = self.storage.borrow_mut();
+        let size = storage.terminal(terminal_id).views[&view];
+        storage.resize(terminal_id, size);
+        storage.show(terminal_id, &bytes);
+    }
+
+    fn detach_terminal(&mut self, view: TerminalViewId, terminal_id: &TerminalId) {
+        let mut storage = self.storage.borrow_mut();
+        storage.terminal(terminal_id).views.remove(&view);
     }
 }
 
@@ -142,16 +265,31 @@ impl RequestHandler for InMemorySteady {
 #[derive(Debug, PartialEq)]
 enum Observed {
     Sent(Value),
+    SentStream(u32, Hex),
     Closed,
 }
 
 fn observe(output: Output) -> Observed {
     match output {
         Output::Send(Frame::Control(frame)) => Observed::Sent(serde_json::to_value(frame).unwrap()),
-        Output::Send(Frame::Stream { stream_id, .. }) => {
-            panic!("no script step expects a stream frame yet (stream {stream_id})")
+        Output::Send(Frame::Stream { stream_id, bytes }) => {
+            Observed::SentStream(stream_id, Hex(bytes))
         }
         Output::Close => Observed::Closed,
+    }
+}
+
+/// The frame a `client` or `client_stream` step sends.
+fn client_frame(step: &Step, line: usize) -> Result<Frame, String> {
+    match step {
+        Step::Client { frame } => serde_json::from_value(frame.clone())
+            .map(Frame::Control)
+            .map_err(|err| format!("line {line}: not a control frame: {err}")),
+        Step::ClientStream { stream_id, bytes } => Ok(Frame::Stream {
+            stream_id: *stream_id,
+            bytes: bytes.0.clone(),
+        }),
+        _ => Err(format!("line {line}: the client sends nothing here")),
     }
 }
 
@@ -173,6 +311,20 @@ fn change_thread_log(
     drop(stored);
     session.thread_log_changed(thread_id);
     Ok(())
+}
+
+/// Tells the session what its Views' Terminals have done, as Steady core would as it happens.
+fn deliver_terminal_events(
+    storage: &RefCell<Storage>,
+    session: &mut ServerSession<InMemorySteady>,
+) {
+    let events = std::mem::take(&mut storage.borrow_mut().terminal_events);
+    for (view, event) in events {
+        match event {
+            TerminalEvent::Output(bytes) => session.terminal_output(view, &bytes),
+            TerminalEvent::Resync(snapshot) => session.terminal_resync(view, &snapshot),
+        }
+    }
 }
 
 /// Plays `script` against a fresh server session, or says where it diverged.
@@ -198,6 +350,12 @@ pub fn run(script: &Script) -> Result<(), String> {
             .map(|log| (log.thread_id.clone(), log.clone()))
             .collect(),
         outcomes: script.setup.outcomes.iter().cloned().collect(),
+        terminals: script
+            .setup
+            .terminals
+            .iter()
+            .map(|terminal| (terminal.terminal_id.clone(), Terminal::new(terminal)))
+            .collect(),
         ..Storage::default()
     }));
     let connect = || {
@@ -215,17 +373,29 @@ pub fn run(script: &Script) -> Result<(), String> {
         let line = index + 2;
         let expected = match step {
             Step::Server { frame } => Observed::Sent(frame.clone()),
+            Step::ServerStream { stream_id, bytes } => {
+                Observed::SentStream(*stream_id, bytes.clone())
+            }
             Step::ServerCloses => Observed::Closed,
-            Step::Client { frame } => {
+            Step::Client { .. } | Step::ClientStream { .. } => {
                 if let Some(output) = session.poll_output() {
                     return Err(format!(
                         "line {line}: the server did {:?} before the client's frame",
                         observe(output)
                     ));
                 }
-                let frame: ControlFrame = serde_json::from_value(frame.clone())
-                    .map_err(|err| format!("line {line}: not a control frame: {err}"))?;
-                session.handle_frame(Frame::Control(frame), now);
+                session.handle_frame(client_frame(step, line)?, now);
+                deliver_terminal_events(&storage, &mut session);
+                continue;
+            }
+            Step::TerminalOutput { terminal_id, bytes } => {
+                storage.borrow_mut().show(terminal_id, &bytes.0);
+                deliver_terminal_events(&storage, &mut session);
+                continue;
+            }
+            Step::OtherViewResizes { terminal_id, size } => {
+                storage.borrow_mut().resize(terminal_id, *size);
+                deliver_terminal_events(&storage, &mut session);
                 continue;
             }
             Step::Append { thread_id, entries } => {
@@ -249,7 +419,11 @@ pub fn run(script: &Script) -> Result<(), String> {
             Step::Action {
                 action: Action::DropTransport,
             } => {
-                // Whatever the session still had to send is lost with the transport.
+                // Whatever the session still had to send is lost with the transport, and its
+                // Views are gone.
+                for terminal in storage.borrow_mut().terminals.values_mut() {
+                    terminal.views.clear();
+                }
                 session = connect();
                 continue;
             }
@@ -263,7 +437,12 @@ pub fn run(script: &Script) -> Result<(), String> {
             Step::ClientEvent { .. }
             | Step::Action {
                 action:
-                    Action::Request { .. } | Action::Subscribe { .. } | Action::Unsubscribe { .. },
+                    Action::Request { .. }
+                    | Action::Subscribe { .. }
+                    | Action::Unsubscribe { .. }
+                    | Action::AttachTerminal { .. }
+                    | Action::TerminalInput { .. }
+                    | Action::ResizeTerminal { .. },
             } => continue,
         };
         match session.poll_output().map(observe) {
