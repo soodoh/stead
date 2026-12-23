@@ -101,8 +101,8 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
 /// `session-state/`, which is scrubbed too, and its text.
 ///
 /// Unlike a Claude transcript, the session files keep their clocks, which the reader reports.
-/// The model provider's request ids and reasoning payloads are blanked, and the prompts Copilot wrote for the model are blanked: they describe the recording machine, and
-/// they are GitHub's text.
+/// The model provider's request ids and reasoning payloads are blanked. So are the prompts
+/// Copilot wrote for the model, which describe the recording machine and are GitHub's text.
 pub fn copilot_files(
     files: &[(String, String)],
     literals: &[Literal],

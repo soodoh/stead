@@ -3,6 +3,8 @@
 //! A Copilot home holds a directory per session, `session-state/<uuid>/`, with the append-only
 //! event log `events.jsonl` and `workspace.yaml`, which describes the session. Subagents run
 //! inside their parent's session, so their events are in its log. The files are only ever read.
+//!
+//! Changes of Copilot's mode, such as entering plan mode, are not read.
 
 mod events;
 mod history;

@@ -16,7 +16,9 @@ use crate::reader::SessionEvent;
 /// The events of the records, each with the index of the record it came from.
 ///
 /// Copilot's `assistant.turn_start` and `turn_end` frame one call of the model. A Turn goes
-/// from a message until the agent answers without asking for a tool, or is cut short.
+/// from a message until the agent stops to wait for the user: it answers without asking for a
+/// tool and autopilot doesn't nudge it on, or autopilot accepts that its task is done. It can
+/// also be cut short.
 pub(super) fn map(records: &[Record]) -> Vec<(usize, SessionEvent)> {
     let mut mapper = Mapper::default();
     for (index, record) in records.iter().enumerate() {
@@ -32,7 +34,8 @@ struct Mapper {
     /// The record being mapped.
     index: usize,
     turn_open: bool,
-    /// Whether the agent's latest message asked for no tool.
+    /// Whether the current call of the model is the Turn's last: it asked for no tool, or
+    /// completed the task.
     answered: bool,
     /// The scope each tool call was made in.
     calls: HashMap<String, Option<SubagentScope>>,
@@ -53,7 +56,7 @@ impl Mapper {
             "user.message" => self.user_message(record, scope),
             "assistant.message" => self.assistant_message(record, scope),
             "assistant.turn_end" => {
-                if scope.is_none() && self.answered {
+                if scope.is_none() && self.answered && !is_nudged_on(later) {
                     self.finish_turn(record, TurnOutcome::Completed);
                 }
             }
@@ -66,7 +69,9 @@ impl Mapper {
                 self.tool_started(record, scope);
             }
             // Autopilot ends the Turn with a tool call rather than a reply.
-            "session.task_complete" if scope.is_none() => self.answered = true,
+            "session.task_complete" if scope.is_none() && ends_task(&record.data) => {
+                self.answered = true;
+            }
             "tool.execution_complete" => self.tool_finished(record, scope),
             "subagent.started" => self.subagent_started(record),
             "subagent.completed" => {
@@ -146,11 +151,7 @@ impl Mapper {
     fn user_message(&mut self, record: &Record, scope: Option<SubagentScope>) {
         if scope.is_none() {
             // What Copilot puts in the user's place is not shown as their message.
-            let source = record.text("source").unwrap_or_default();
-            if source == "system"
-                || source.starts_with("skill-")
-                || record.data["isAutopilotContinuation"] == true
-            {
+            if !is_from_user(record) {
                 return;
             }
             // A message that found the agent idle ends a Turn that never said it ended.
@@ -350,10 +351,56 @@ fn carries_on(later: &[Record]) -> bool {
         .find_map(|record| match record.kind.as_str() {
             "assistant.message" | "tool.execution_start" => Some(true),
             "abort" | "session.shutdown" | "session.resume" => Some(false),
-            "user.message" if record.data["delivery"] == "idle" => Some(false),
+            "user.message" if is_from_user(record) && record.data["delivery"] == "idle" => {
+                Some(false)
+            }
             _ => None,
         })
         .unwrap_or(false)
+}
+
+/// Whether autopilot tells the agent to go on, having stopped without finishing its task,
+/// before anything else happens.
+fn is_nudged_on(later: &[Record]) -> bool {
+    later
+        .iter()
+        .filter(|record| record.agent_id.is_none())
+        .find_map(|record| match record.kind.as_str() {
+            "user.message" if record.data["isAutopilotContinuation"] == true => Some(true),
+            "user.message" if is_from_user(record) => Some(false),
+            "assistant.message"
+            | "tool.execution_start"
+            | "tool.user_requested"
+            | "abort"
+            | "session.shutdown"
+            | "session.resume" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// Whether a `session.task_complete` ends the work, rather than rejecting the completion so
+/// that the agent carries on. Older events have no `outcome`.
+fn ends_task(data: &Value) -> bool {
+    match data["outcome"].as_str() {
+        Some(outcome) => matches!(outcome, "completed" | "blocked"),
+        None => data["success"] != false,
+    }
+}
+
+/// Whether a top-level `user.message` is the user's own, by the rule Copilot's timeline
+/// shows messages by. The rest are prompts it puts in their place, such as a skill's text or
+/// one agent's message to another.
+fn is_from_user(record: &Record) -> bool {
+    if record.data["isAutopilotContinuation"] == true {
+        return false;
+    }
+    match record.text("source") {
+        None | Some("user" | "pr_auto" | "pr_auto_initial" | "pr_changed") => true,
+        Some(source) => ["command-", "schedule-", "autopilot-"]
+            .iter()
+            .any(|prefix| source.starts_with(prefix)),
+    }
 }
 
 /// A file or other thing the user attached.

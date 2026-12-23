@@ -429,12 +429,7 @@ fn an_error_the_agent_recovers_from_does_not_end_the_turn() {
     let log = [
         prompt(1, "a"),
         line(2, "session.error", "", r#"{"message":"rate limited"}"#),
-        line(
-            3,
-            "user.message",
-            "",
-            r#"{"content":"continue","isAutopilotContinuation":true}"#,
-        ),
+        nudge(3),
         reply(4, "done"),
         turn_end(5),
     ];
@@ -448,6 +443,154 @@ fn an_error_the_agent_recovers_from_does_not_end_the_turn() {
             "turn_finished Completed",
         ]
     );
+}
+
+/// A message from `source`, delivered to an idle agent.
+fn message_from(number: u32, text: &str, source: &str) -> String {
+    line(
+        number,
+        "user.message",
+        "",
+        &format!(r#"{{"content":"{text}","source":"{source}","delivery":"idle"}}"#),
+    )
+}
+
+/// What autopilot sends when the agent stops without saying its task is done.
+fn nudge(number: u32) -> String {
+    line(
+        number,
+        "user.message",
+        "",
+        r#"{"content":"not done yet","source":"autopilot","delivery":"idle","isAutopilotContinuation":true}"#,
+    )
+}
+
+#[test]
+fn an_autopilot_nudge_after_a_reply_keeps_the_turn_open() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        reply(2, "one"),
+        turn_end(3),
+        line(4, "session.usage_checkpoint", "", "{}"),
+        nudge(5),
+        reply(6, "two"),
+        turn_end(7),
+        line(8, "session.shutdown", "", "{}"),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "assistant \"one\"",
+            "assistant \"two\"",
+            "turn_finished Completed",
+        ]
+    );
+}
+
+/// The records of one `task_complete` call, numbered from `first`, ending its model call.
+fn task_complete(first: u32, verdict: &str) -> String {
+    let call = format!(r#""toolCallId":"c{first}""#);
+    [
+        line(
+            first,
+            "assistant.message",
+            "",
+            r#"{"content":"","toolRequests":[{"name":"task_complete"}]}"#,
+        ),
+        tool(
+            first + 1,
+            "tool.execution_start",
+            &format!(r#"{{{call},"toolName":"task_complete","arguments":{{}}}}"#),
+        ),
+        tool(
+            first + 2,
+            "tool.execution_complete",
+            &format!(r#"{{{call},"success":true}}"#),
+        ),
+        line(first + 3, "session.task_complete", "", verdict),
+        turn_end(first + 4),
+    ]
+    .concat()
+}
+
+#[test]
+fn a_rejected_completion_does_not_end_the_turn() {
+    for accepted in [
+        r#"{"success":true,"outcome":"completed"}"#,
+        r#"{"success":false,"outcome":"blocked"}"#,
+        r#"{"success":true}"#,
+    ] {
+        let home = TempHome::new();
+        let log = [
+            prompt(1, "a"),
+            task_complete(10, r#"{"success":false,"outcome":"continue"}"#),
+            // Before Copilot recorded an outcome.
+            task_complete(20, r#"{"success":false}"#),
+            task_complete(30, accepted),
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        let turns: Vec<String> = sketch_of(&home)
+            .into_iter()
+            .filter(|line| !line.starts_with("tool"))
+            .collect();
+        assert_eq!(
+            turns,
+            ["turn_started", "user \"a\"", "turn_finished Completed"],
+            "{accepted}"
+        );
+        let events = home.reader().read(&id(SESSION), None).unwrap();
+        let finished = events.last().unwrap().event.anchor.as_ref().unwrap();
+        assert_eq!(finished.value, "e34", "{accepted}");
+    }
+}
+
+#[test]
+fn only_the_messages_copilot_shows_are_the_users() {
+    for (source, shown) in [
+        ("user", true),
+        ("command-x", true),
+        ("schedule-x", true),
+        ("autopilot-objective", true),
+        ("pr_auto", true),
+        ("pr_auto_initial", true),
+        ("pr_changed", true),
+        ("agent-x", false),
+        ("system", false),
+        ("thinking-exhausted-continuation", false),
+    ] {
+        let home = TempHome::new();
+        let log = [
+            prompt(1, "a"),
+            message_from(2, "b", source),
+            reply(3, "done"),
+            turn_end(4),
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        let expected: &[&str] = if shown {
+            // A message that found the agent idle starts a Turn of its own.
+            &[
+                "turn_started",
+                "user \"a\"",
+                "turn_finished Interrupted",
+                "turn_started",
+                "user \"b\"",
+                "assistant \"done\"",
+                "turn_finished Completed",
+            ]
+        } else {
+            &[
+                "turn_started",
+                "user \"a\"",
+                "assistant \"done\"",
+                "turn_finished Completed",
+            ]
+        };
+        assert_eq!(sketch_of(&home), expected, "{source}");
+    }
 }
 
 #[test]

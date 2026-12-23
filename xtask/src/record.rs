@@ -124,7 +124,8 @@ const CLAUDE_ARGS: &[&str] = &[
     "You are a concise assistant. Work only in the current directory.",
 ];
 
-/// How long Claude may stay silent before the recording is abandoned.
+/// How long a recording waits before it is abandoned: for Claude's next line, and for each
+/// whole Copilot process or answer.
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
