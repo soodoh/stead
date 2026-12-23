@@ -429,12 +429,14 @@ fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
         })
     });
 
+    // Keep the gap between the first failed attempt (~500ms) and the second (~1_500ms) wide
+    // enough that a busy CI runner cannot stall past the second attempt before Steady #2 binds.
     let config = LocalConnectConfig::from_env()
         .with_client_config(ClientConfig::local(matching_build(), ClientKind::Stead))
         .with_socket_path(socket.clone())
         .with_reconnect_backoff(Backoff {
-            initial: Duration::from_millis(40),
-            max: Duration::from_millis(120),
+            initial: Duration::from_millis(500),
+            max: Duration::from_millis(2_000),
         })
         .with_launcher(launcher);
 
@@ -447,11 +449,11 @@ fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
         }
     );
 
-    // Drop Steady #1, let the first reconnect attempt fail (at ~40ms), then bring
-    // Steady #2 up manually before the second attempt (at ~40ms + 80ms = 120ms).
+    // Drop Steady #1, let the first reconnect attempt fail (at ~500ms), then bring
+    // Steady #2 up manually before the second attempt (at ~500ms + 1_000ms = 1_500ms).
     drop(first_steady);
     assert_eq!(next_event(&connections).event, ClientEvent::Disconnected);
-    thread::sleep(Duration::from_millis(65));
+    thread::sleep(Duration::from_millis(700));
     assert_eq!(
         launcher_calls.load(Ordering::SeqCst),
         0,
