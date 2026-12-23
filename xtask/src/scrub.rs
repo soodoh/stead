@@ -910,7 +910,8 @@ mod tests {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    // Codex's files are scrubbed together, which the test below checks.
+                    // Codex's files are scrubbed together, which
+                    // `committed_codex_fixtures_are_scrubbed` checks.
                     if !path.ends_with("fixtures/codex") {
                         dirs.push(path);
                     }

@@ -56,7 +56,8 @@ pub enum AnchorKind {
     /// An ACP v2 message identifier.
     AcpMessageId,
     /// The place of a record in a Codex rollout: its ordinal, or its line number where Codex
-    /// numbers no records. A Subagent's records have the Subagent's session id before it.
+    /// numbers no records. A revert's records have its rollout's id before it, and a
+    /// Subagent's records have the Subagent's session id before that.
     CodexOrdinal,
 }
 

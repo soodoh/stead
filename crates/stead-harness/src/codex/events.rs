@@ -56,7 +56,7 @@ struct Mapper {
 
 impl Mapper {
     fn emit(&mut self, record: &Record, kind: EventKind) {
-        let anchor = Anchor::codex_ordinal(record.ordinal.to_string());
+        let anchor = Anchor::codex_ordinal(record.place());
         self.events.push(SessionEvent {
             timestamp: record.timestamp,
             event: Event::new(kind).with_anchor(anchor),
@@ -110,11 +110,11 @@ impl Mapper {
                 self.user_message(record, content);
             }
             "agent_message" => {
-                let id = format!("codex-{}", record.ordinal);
+                let id = format!("codex-{}", record.place());
                 self.assistant(record, &id, &text("message"));
             }
             "agent_reasoning" | "agent_reasoning_raw_content" => {
-                let id = format!("codex-{}", record.ordinal);
+                let id = format!("codex-{}", record.place());
                 self.reasoning(record, &id, &text("text"));
             }
             "item_completed" => self.item(record, &event["item"]),
@@ -228,7 +228,7 @@ impl Mapper {
         let own_id = || {
             item["id"]
                 .as_str()
-                .map_or_else(|| format!("codex-{}", record.ordinal), str::to_owned)
+                .map_or_else(|| format!("codex-{}", record.place()), str::to_owned)
         };
         match item["type"].as_str().unwrap_or_default() {
             "function_call" => {
@@ -372,7 +372,7 @@ pub(super) fn subagent(
 ) -> Vec<SessionEvent> {
     let id = &child.meta.id;
     let scope = SubagentScope::new(id);
-    let anchor = |ordinal: u64| Anchor::codex_ordinal(format!("{id}/{ordinal}"));
+    let anchor = |place: &str| Anchor::codex_ordinal(format!("{id}/{place}"));
     let (call_id, prompt) = spawn.map_or((None, None), |spawn| (spawn.call_id, spawn.prompt));
     let first_message = || {
         conversation
@@ -398,7 +398,7 @@ pub(super) fn subagent(
     };
     let mut events = vec![SessionEvent {
         timestamp: child.meta.created_at,
-        event: Event::new(started).with_anchor(anchor(child.meta.ordinal)),
+        event: Event::new(started).with_anchor(anchor(&child.meta.started_at)),
     }];
     for mut event in conversation {
         // The Turns of a Subagent are not the Thread's.
@@ -430,7 +430,7 @@ pub(super) fn subagent(
         };
         events.push(SessionEvent {
             timestamp: record.timestamp,
-            event: Event::new(finished).with_anchor(anchor(record.ordinal)),
+            event: Event::new(finished).with_anchor(anchor(&record.place())),
         });
     }
     events
@@ -518,12 +518,12 @@ fn ending(records: &[Record]) -> Option<(&Record, SubagentOutcome, Option<String
 }
 
 /// Where a Turn starts or ends.
-enum TurnBoundary {
+pub(super) enum TurnBoundary {
     Start,
     End(TurnOutcome),
 }
 
-fn turn_boundary(event: &Value) -> Option<TurnBoundary> {
+pub(super) fn turn_boundary(event: &Value) -> Option<TurnBoundary> {
     Some(match event["type"].as_str()? {
         "task_started" | "turn_started" => TurnBoundary::Start,
         "task_complete" | "turn_complete" => {

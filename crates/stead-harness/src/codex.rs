@@ -12,7 +12,12 @@
 //! listed, but the history that a session in `sessions/` continues is read from there.
 //!
 //! An anchor names the record an event comes from: its ordinal, or in a session whose records
-//! Codex doesn't number, its line number. A Subagent's anchors are `<subagent id>/<ordinal>`.
+//! Codex doesn't number, its line number. A revert numbers the records of its new rollout
+//! from the cut, so their anchors are `<rollout id>:<ordinal>`, and an anchor of a discarded
+//! record is not found. A Subagent's anchors have `<subagent id>/` before them.
+//!
+//! An attached fork, such as a side chat, reads as only its own conversation. Reading it
+//! from its fork point returns all of that.
 
 mod events;
 mod rollout;
@@ -24,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use self::rollout::{Meta, Rollout};
+use self::rollout::Rollout;
 use self::store::{Index, RolloutFile};
 use crate::event::{Anchor, AnchorKind, NativeSessionId, SubagentScope};
 use crate::reader::{
@@ -83,7 +88,7 @@ impl CodexReader {
                 }
                 _ => {
                     // A file that can't be read is nobody's Subagent; discovery flags it.
-                    let parent = rollout::meta(&file.path).ok().and_then(|meta| meta.parent);
+                    let parent = rollout::meta(file).ok().and_then(|meta| meta.parent);
                     let known = CachedParent {
                         len,
                         modified,
@@ -150,7 +155,7 @@ impl CodexReader {
     fn describe(&self, index: &Index, file: &RolloutFile) -> DiscoveredSession {
         let mut session = DiscoveredSession::new(NativeSessionId::new(&file.session_id));
         session.being_written = store::is_being_written(&self.home, &file.session_id);
-        let meta = match rollout::meta(&file.path) {
+        let meta = match rollout::meta(file) {
             Ok(meta) => meta,
             Err(err) => {
                 session.flagged = Some(flag(err));
@@ -165,12 +170,17 @@ impl CodexReader {
         });
         session.fork = meta.forked_from.as_ref().map(|from| ForkOrigin {
             session_id: NativeSessionId::new(from),
-            at: fork_point(index, &meta, from),
+            at: None,
         });
-        match index.load(file) {
-            Ok(rollout) => {
-                let written = rollout.records.iter().filter_map(|record| record.timestamp);
-                session.updated_at = written.max();
+        match index.history(file) {
+            Ok((meta, records)) => {
+                // The fork's own history names the rollouts it kept, which its parent may
+                // have since left by a revert.
+                if let (Some(fork), Some(end)) = (&mut session.fork, meta.fork_end) {
+                    fork.at = rollout::fork_point(&records, end);
+                }
+                let own = records.iter().filter(|r| r.ordinal >= meta.own_from());
+                session.updated_at = own.filter_map(|record| record.timestamp).max();
             }
             Err(err) => session.flagged = Some(flag(err)),
         }
@@ -185,24 +195,6 @@ fn flag(err: ReaderError) -> FlagReason {
             detail: err.to_string(),
         },
     }
-}
-
-/// The last item of the session `from` that a fork of it kept, where the fork records how far
-/// that went.
-fn fork_point(index: &Index, meta: &Meta, from: &str) -> Option<Anchor> {
-    let end = meta.fork_end?;
-    let before = |ordinal: &str| ordinal.parse::<u64>().is_ok_and(|ordinal| ordinal < end);
-    let parent = index.sessions.get(from).map(|file| index.load(file));
-    let last = match parent {
-        // The last record that shows as an item.
-        Some(Ok(parent)) => events::map(&parent.records)
-            .events
-            .into_iter()
-            .filter_map(|event| event.event.anchor)
-            .rfind(|anchor| before(&anchor.value)),
-        _ => None,
-    };
-    last.or_else(|| Some(Anchor::codex_ordinal(end.checked_sub(1)?.to_string())))
 }
 
 impl SessionReader for CodexReader {
@@ -225,9 +217,13 @@ impl SessionReader for CodexReader {
             let last = events
                 .iter()
                 .rposition(|event| event.event.anchor.as_ref() == Some(anchor))
-                .filter(|_| anchor.kind == AnchorKind::CodexOrdinal)
-                .ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))?;
-            events.drain(..=last);
+                .filter(|_| anchor.kind == AnchorKind::CodexOrdinal);
+            match last {
+                Some(last) => drop(events.drain(..=last)),
+                // Everything an attached fork holds comes after its fork point.
+                None if rollout.hidden_fork_point.as_ref() == Some(anchor) => {}
+                None => return Err(ReaderError::AnchorNotFound(anchor.clone())),
+            }
         }
         Ok(events)
     }

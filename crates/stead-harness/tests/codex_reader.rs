@@ -326,6 +326,8 @@ fn a_home_without_sessions_has_none() {
 /// Session ids of the homes written here.
 const ONE: &str = "01a00000-0000-7000-8000-000000000001";
 const TWO: &str = "01a00000-0000-7000-8000-000000000002";
+/// The id of a rollout that a revert started.
+const REVERT: &str = "01a00000-0000-7000-8000-00000000000a";
 
 fn rollout_path(home: &Path, time: &str, ids: &str) -> PathBuf {
     let day = home.join("sessions/2026/12/01");
@@ -375,6 +377,58 @@ fn said(message: &str) -> (&'static str, Value) {
 
 fn replied(message: &str) -> (&'static str, Value) {
     event(json!({"type": "agent_message", "message": message}))
+}
+
+/// One record of a recent Codex, which numbers them.
+fn paginated(ordinal: u64, (kind, payload): (&str, Value)) -> String {
+    let timestamp = "2026-12-01T10:00:00.000Z";
+    json!({"timestamp": timestamp, "ordinal": ordinal, "type": kind, "payload": payload})
+        .to_string()
+        + "\n"
+}
+
+/// A user's message as a recent Codex records it.
+fn message(text: &str) -> (&'static str, Value) {
+    let item = json!({
+        "type": "UserMessage", "id": text, "content": [{"type": "text", "text": text}],
+    });
+    event(json!({"type": "item_completed", "item": item}))
+}
+
+/// The first record of a session that continues `rollout` up to the ordinal `end`, and was
+/// forked from `from` if it is a fork.
+fn continuing(session: &str, rollout: &str, end: u64, from: Option<&str>) -> (&'static str, Value) {
+    let base = json!({"thread_id": rollout, "end_ordinal_exclusive": end, "end_byte_offset": 0});
+    (
+        "session_meta",
+        json!({"id": session, "history_base": base, "forked_from_id": from}),
+    )
+}
+
+fn write_paginated(path: &Path, first: u64, records: &[(&'static str, Value)]) {
+    let text: String = (first..)
+        .zip(records)
+        .map(|(ordinal, record)| paginated(ordinal, record.clone()))
+        .collect();
+    fs::write(path, text).unwrap();
+}
+
+/// The anchor of the message `text` in `events`.
+fn anchor_of(events: &[SessionEvent], text: &str) -> Anchor {
+    events
+        .iter()
+        .find(|event| match &event.event.kind {
+            EventKind::UserMessage { content, .. } => content == &[ContentBlock::text(text)],
+            _ => false,
+        })
+        .and_then(|event| event.event.anchor.clone())
+        .unwrap()
+}
+
+fn fork_point(reader: &CodexReader, session: &str) -> Option<Anchor> {
+    let sessions = reader.discover().unwrap();
+    let found = sessions.into_iter().find(|s| s.session_id == id(session));
+    found.unwrap().fork.unwrap().at
 }
 
 fn file_bytes(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -599,39 +653,21 @@ fn rolled_back_turns_are_left_out() {
 #[test]
 fn a_reverted_session_reads_its_newest_rollout() {
     let home = tempfile::tempdir().unwrap();
-    let paginated = |ordinal: u64, kind: &str, payload: Value| {
-        let timestamp = "2026-12-01T10:00:00.000Z";
-        json!({"timestamp": timestamp, "ordinal": ordinal, "type": kind, "payload": payload})
-            .to_string()
-            + "\n"
-    };
-    let message = |ordinal: u64, text: &str| {
-        let item = json!({
-            "type": "UserMessage", "id": text, "content": [{"type": "text", "text": text}],
-        });
-        paginated(
-            ordinal,
-            "event_msg",
-            json!({"type": "item_completed", "item": item}),
-        )
-    };
     let original = rollout_path(home.path(), "10-00-00", ONE);
-    fs::write(
+    write_paginated(
         &original,
-        paginated(0, "session_meta", json!({"id": ONE}))
-            + &message(1, "kept")
-            + &message(2, "reverted"),
-    )
-    .unwrap();
-    let base = json!({"thread_id": ONE, "end_ordinal_exclusive": 2, "end_byte_offset": 0});
-    fs::write(
-        rollout_path(home.path(), "11-00-00", &format!("{ONE}_{TWO}")),
-        paginated(2, "session_meta", json!({"id": ONE, "history_base": base}))
-            + &message(3, "after")
-            // A line that Codex is still writing.
-            + r#"{"timestamp":"2026-12-01T1"#,
-    )
-    .unwrap();
+        0,
+        &[meta(ONE), message("kept"), message("reverted")],
+    );
+    let reverted = rollout_path(home.path(), "11-00-00", &format!("{ONE}_{REVERT}"));
+    write_paginated(
+        &reverted,
+        2,
+        &[continuing(ONE, ONE, 2, None), message("after")],
+    );
+    // A line that Codex is still writing.
+    let mut file = fs::File::options().append(true).open(reverted).unwrap();
+    file.write_all(br#"{"timestamp":"2026-12-01T1"#).unwrap();
     let reader = CodexReader::new(home.path());
 
     assert_eq!(outline(&read(&reader, ONE)), ["user kept", "user after"]);
@@ -656,6 +692,144 @@ fn a_reverted_session_reads_its_newest_rollout() {
         "{read:?}"
     );
     assert!(reader.discover().unwrap()[0].flagged.is_some());
+}
+
+#[test]
+fn an_anchor_that_a_revert_discarded_is_not_found_even_when_its_ordinal_is_reused() {
+    let home = tempfile::tempdir().unwrap();
+    write_paginated(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        0,
+        &[
+            meta(ONE),
+            message("kept"),
+            message("dropped"),
+            message("also dropped"),
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+    let before = read(&reader, ONE);
+    let (kept, discarded) = (
+        anchor_of(&before, "kept"),
+        anchor_of(&before, "also dropped"),
+    );
+
+    // The new rollout numbers its records from the cut, so "after" is record 3 again.
+    write_paginated(
+        &rollout_path(home.path(), "11-00-00", &format!("{ONE}_{REVERT}")),
+        2,
+        &[continuing(ONE, ONE, 2, None), message("after")],
+    );
+
+    let stale = reader.read(&id(ONE), Some(&discarded));
+    assert!(
+        matches!(stale, Err(ReaderError::AnchorNotFound(_))),
+        "{stale:?}"
+    );
+    let rest = reader.read(&id(ONE), Some(&kept)).unwrap();
+    assert_eq!(outline(&rest), ["user after"]);
+    let after = anchor_of(&rest, "after");
+    assert_eq!(reader.read(&id(ONE), Some(&after)).unwrap(), []);
+}
+
+#[test]
+fn a_forks_point_stays_when_its_parent_is_reverted() {
+    let home = tempfile::tempdir().unwrap();
+    write_paginated(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        0,
+        &[
+            meta(ONE),
+            message("shared"),
+            message("reverted"),
+            message("inherited"),
+        ],
+    );
+    write_paginated(
+        &rollout_path(home.path(), "10-30-00", TWO),
+        4,
+        &[continuing(TWO, ONE, 4, Some(ONE)), message("own")],
+    );
+    write_paginated(
+        &rollout_path(home.path(), "11-00-00", &format!("{ONE}_{REVERT}")),
+        1,
+        &[continuing(ONE, ONE, 1, None), message("new branch")],
+    );
+    let reader = CodexReader::new(home.path());
+
+    let at = fork_point(&reader, TWO).unwrap();
+
+    assert_eq!(at, anchor_of(&read(&reader, TWO), "inherited"));
+    let own = reader.read(&id(TWO), Some(&at)).unwrap();
+    assert_eq!(outline(&own), ["user own"]);
+}
+
+#[test]
+fn a_reverted_fork_that_records_no_cutoff_keeps_its_fork_point() {
+    let home = tempfile::tempdir().unwrap();
+    write_paginated(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        0,
+        &[
+            meta(ONE),
+            message("inherited"),
+            message("the parent's next"),
+            message("the parent's last"),
+        ],
+    );
+    write_paginated(
+        &rollout_path(home.path(), "10-30-00", TWO),
+        2,
+        &[
+            continuing(TWO, ONE, 2, Some(ONE)),
+            message("own kept"),
+            message("own dropped"),
+        ],
+    );
+    // Its base is in the fork's own conversation, not where the fork was made.
+    write_paginated(
+        &rollout_path(home.path(), "11-00-00", &format!("{TWO}_{REVERT}")),
+        4,
+        &[continuing(TWO, TWO, 4, Some(ONE)), message("own after")],
+    );
+    let reader = CodexReader::new(home.path());
+
+    let at = fork_point(&reader, TWO).unwrap();
+
+    assert_eq!(at, anchor_of(&read(&reader, TWO), "inherited"));
+    let own = reader.read(&id(TWO), Some(&at)).unwrap();
+    assert_eq!(outline(&own), ["user own kept", "user own after"]);
+}
+
+#[test]
+fn an_attached_fork_reads_only_its_own_turns() {
+    let home = tempfile::tempdir().unwrap();
+    write_paginated(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        0,
+        &[meta(ONE), turn("p1"), message("inherited")],
+    );
+    let (kind, mut side) = continuing(TWO, ONE, 3, Some(ONE));
+    side["attached_thread"] = json!(true);
+    write_paginated(
+        &rollout_path(home.path(), "10-30-00", TWO),
+        3,
+        &[
+            (kind, side),
+            // The parent's Turn, which the fork was made in the middle of.
+            event(json!({"type": "turn_aborted", "turn_id": "p1"})),
+            turn("s1"),
+            message("aside"),
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+
+    let own = read(&reader, TWO);
+
+    assert_eq!(outline(&own), ["turn", "user aside"]);
+    let at = fork_point(&reader, TWO).unwrap();
+    assert_eq!(at, anchor_of(&read(&reader, ONE), "inherited"));
+    assert_eq!(reader.read(&id(TWO), Some(&at)).unwrap(), own);
 }
 
 #[test]
@@ -763,6 +937,16 @@ fn an_older_subagent_leaves_out_the_history_copied_from_its_parent() {
         .filter(|line| line.ends_with("user Ask a helper"))
         .count();
     assert_eq!(asked, 1);
+
+    // Archiving the parent leaves the Subagent where it is.
+    let archived = home.path().join("archived_sessions");
+    fs::create_dir(&archived).unwrap();
+    let original = rollout_path(home.path(), "10-00-00", ONE);
+    fs::rename(&original, archived.join(original.file_name().unwrap())).unwrap();
+    assert_eq!(
+        outline(&read(&reader, TWO)),
+        ["turn", "user Help", "assistant Helped"]
+    );
 }
 
 #[test]
