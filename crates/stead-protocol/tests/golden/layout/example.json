@@ -1,0 +1,29 @@
+{
+	"version": 1,
+	"revision": 12,
+	"conversation_pane": { "terminal": "trm_01", "visible": false },
+	"tabs": [
+		{
+			"id": "tab_01",
+			"kind": "terminal",
+			"name": null,
+			"root": {
+				"split": "beside",
+				"children": [
+					{ "weight": 1.0, "node": { "pane": "trm_02" } },
+					{
+						"weight": 1.0,
+						"node": {
+							"split": "below",
+							"children": [
+								{ "weight": 2.0, "node": { "pane": "trm_03" } },
+								{ "weight": 1.0, "node": { "pane": "trm_04" } }
+							]
+						}
+					}
+				]
+			}
+		},
+		{ "id": "tab_02", "kind": "takeover", "terminal": "trm_05" }
+	]
+}

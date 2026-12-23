@@ -1,0 +1,198 @@
+{
+	"$defs": {
+		"ConversationPane": {
+			"description": "The conversation Tab's terminal Pane. It holds one Terminal and never splits.",
+			"properties": {
+				"terminal": {
+					"$ref": "#/$defs/TerminalId",
+					"description": "The Terminal it shows."
+				},
+				"visible": {
+					"description": "Whether it shows, on every Device. Hiding it keeps its Terminal running.",
+					"type": "boolean"
+				}
+			},
+			"required": ["terminal", "visible"],
+			"type": "object"
+		},
+		"LayoutNode": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/PaneNode",
+					"description": "A Pane."
+				},
+				{
+					"$ref": "#/$defs/SplitNode",
+					"description": "A split, which divides its area between its children."
+				}
+			],
+			"description": "A place in a terminal Tab: a Pane, told by its `pane` field, or a split, told by its\n`split` field."
+		},
+		"LayoutVersion": {
+			"const": 1,
+			"description": "The version of the layout document this build reads and writes: the number 1."
+		},
+		"PaneNode": {
+			"description": "A Pane, showing one Terminal.",
+			"not": {
+				"required": ["split"]
+			},
+			"properties": {
+				"pane": {
+					"$ref": "#/$defs/TerminalId",
+					"description": "The Terminal it shows."
+				}
+			},
+			"required": ["pane"],
+			"type": "object"
+		},
+		"SplitChild": {
+			"description": "One part of a split.",
+			"properties": {
+				"node": {
+					"$ref": "#/$defs/LayoutNode",
+					"description": "What it holds."
+				},
+				"weight": {
+					"$ref": "#/$defs/Weight",
+					"description": "Its share of the split's area, relative to the other children's weights. It is above\nzero."
+				}
+			},
+			"required": ["weight", "node"],
+			"type": "object"
+		},
+		"SplitDirection": {
+			"description": "Where a new or later part of a split goes.",
+			"oneOf": [
+				{
+					"const": "beside",
+					"description": "To the right.",
+					"type": "string"
+				},
+				{
+					"const": "below",
+					"description": "Underneath.",
+					"type": "string"
+				}
+			]
+		},
+		"SplitNode": {
+			"description": "A split: two or more children sharing its area.",
+			"not": {
+				"required": ["pane"]
+			},
+			"properties": {
+				"children": {
+					"description": "The children, in order. There are at least two.",
+					"items": {
+						"$ref": "#/$defs/SplitChild"
+					},
+					"minItems": 2,
+					"type": "array"
+				},
+				"split": {
+					"$ref": "#/$defs/SplitDirection",
+					"description": "Where each child goes from the one before it."
+				}
+			},
+			"required": ["split", "children"],
+			"type": "object"
+		},
+		"Tab": {
+			"description": "A Tab other than the conversation Tab.",
+			"oneOf": [
+				{
+					"description": "One or more Panes.",
+					"properties": {
+						"kind": {
+							"const": "terminal",
+							"type": "string"
+						},
+						"name": {
+							"description": "The name the user gave the Tab, or `null` to title it by its program.",
+							"type": ["string", "null"]
+						},
+						"root": {
+							"$ref": "#/$defs/LayoutNode",
+							"description": "Its Pane, or the split that holds its Panes."
+						}
+					},
+					"required": ["kind", "root"],
+					"type": "object"
+				},
+				{
+					"description": "The Thread's Takeover: the Harness's own TUI. A layout has at most one, and it never\nsplits.",
+					"properties": {
+						"kind": {
+							"const": "takeover",
+							"type": "string"
+						},
+						"terminal": {
+							"$ref": "#/$defs/TerminalId",
+							"description": "The Terminal the TUI runs in."
+						}
+					},
+					"required": ["kind", "terminal"],
+					"type": "object"
+				}
+			],
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/TabId",
+					"description": "The Tab's id."
+				}
+			},
+			"required": ["id"],
+			"type": "object"
+		},
+		"TabId": {
+			"description": "A Tab's id, unique within its Thread's layout. Whoever adds the Tab picks it.",
+			"type": "string"
+		},
+		"TerminalId": {
+			"description": "A Steady-assigned Terminal id.",
+			"type": "string"
+		},
+		"Weight": {
+			"description": "A [`SplitChild`]'s weight: a finite number. [`ThreadLayout::validate`] checks that it is\nabove zero.",
+			"exclusiveMinimum": 0,
+			"format": "double",
+			"type": "number"
+		}
+	},
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"description": "How a Thread arranges its Terminals in Tabs and Panes: the layout document, version 1.\n\nThe conversation Tab is always the first Tab, and isn't in `tabs`. An object may carry\nfields that aren't declared here; whoever edits the document keeps them.",
+	"properties": {
+		"conversation_pane": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/ConversationPane"
+				},
+				{
+					"type": "null"
+				}
+			],
+			"description": "The conversation Tab's terminal Pane, or `null` until a Terminal is first opened there."
+		},
+		"revision": {
+			"description": "Which stored document this is. Steady assigns it, and raises it with every change it\nstores; an operation leaves it alone. It stays below 2^53, so that it is exact as a\nTypeScript `number`.",
+			"format": "uint64",
+			"minimum": 0,
+			"type": "integer"
+		},
+		"tabs": {
+			"description": "The other Tabs, from left to right.",
+			"items": {
+				"$ref": "#/$defs/Tab"
+			},
+			"type": "array"
+		},
+		"version": {
+			"$ref": "#/$defs/LayoutVersion",
+			"description": "The document's version."
+		}
+	},
+	"required": ["version", "revision", "tabs"],
+	"title": "ThreadLayout",
+	"type": "object"
+}
