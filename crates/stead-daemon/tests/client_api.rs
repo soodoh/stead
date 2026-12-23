@@ -233,6 +233,48 @@ fn a_subscription_starts_with_a_snapshot_then_gets_live_entries() {
 }
 
 #[test]
+fn a_tail_window_opens_at_the_latest_items_and_loads_older_ones() {
+    let home = Home::new();
+    let _steady = home.start(home.options());
+    let (writer, _) = home.connect();
+    for _ in 0..6 {
+        say(&writer);
+    }
+
+    let (viewer, _) = home.connect();
+    let subscription_id = viewer.subscribe_thread_log_tail(thread_id(), 2);
+    let (snapshot, items) = next_snapshot(&viewer);
+    assert_eq!(snapshot.seq, 6);
+    assert_eq!(messages(&items), ["message 5", "message 6"]);
+
+    say(&writer);
+    let live = Cursor { seq: 7, ..snapshot };
+    assert_entry(next_event(&viewer), subscription_id, live);
+
+    let load_older = |limit| {
+        viewer.load_older(subscription_id, limit);
+        let ClientEvent::ThreadLogPage {
+            items, has_older, ..
+        } = next_event(&viewer)
+        else {
+            panic!("the page arrives");
+        };
+        (items, has_older)
+    };
+    let (page, has_older) = load_older(3);
+    assert_eq!(messages(&page), ["message 2", "message 3", "message 4"]);
+    assert!(has_older);
+    let (page, has_older) = load_older(3);
+    assert_eq!(messages(&page), ["message 1"]);
+    assert!(!has_older);
+
+    let (cursor, items) = viewer.thread_log(subscription_id).unwrap();
+    assert_eq!(cursor, Some(live));
+    let every_message: Vec<String> = (1..=7).map(|n| format!("message {n}")).collect();
+    assert_eq!(messages(&items), every_message);
+}
+
+#[test]
 fn a_subscription_resumes_after_steady_restarts_without_a_snapshot() {
     let home = Home::new();
     let steady = home.start(home.options());
@@ -301,6 +343,36 @@ fn an_entry_too_large_to_send_closes_the_connection_instead_of_leaving_a_gap() {
     say(&writer);
     assert_eq!(next_event(&viewer), ClientEvent::Disconnected);
     assert_eq!(viewer.thread_log(subscription_id).unwrap().0, Some(cursor));
+}
+
+#[test]
+fn an_item_too_large_to_page_back_to_is_refused_and_the_connection_stays() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(Say {
+            oversized: Some(2),
+            ..Say::default()
+        }),
+        ..home.options()
+    });
+    let (writer, _) = home.connect();
+    for _ in 0..3 {
+        say(&writer);
+    }
+    let (viewer, _) = home.connect();
+    let subscription_id = viewer.subscribe_thread_log_tail(thread_id(), 1);
+    let (_, items) = next_snapshot(&viewer);
+    assert_eq!(messages(&items), ["message 3"]);
+    viewer.load_older(subscription_id, 10);
+    let ClientEvent::ThreadLogPageFailed { error, .. } = next_event(&viewer) else {
+        panic!("the page is refused");
+    };
+    assert_eq!(error.code, ErrorCode::ItemTooLarge);
+    say(&writer);
+    assert!(matches!(
+        next_event(&viewer),
+        ClientEvent::ThreadLogEntry { .. }
+    ));
 }
 
 #[test]

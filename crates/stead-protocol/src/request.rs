@@ -19,7 +19,7 @@ use crate::UuidV7;
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::TerminalSize;
 use crate::thread::Thread;
-use crate::thread_log::{ItemId, ThreadId};
+use crate::thread_log::{Item, ItemId, ThreadId};
 
 /// How long the server remembers the response to a mutating request, for dedupe: 24 hours.
 /// A repeat at least this long after the first was answered is applied again.
@@ -73,6 +73,17 @@ pub enum RequestBody {
     Unsubscribe {
         /// The subscription to end.
         subscription_id: SubscriptionId,
+    },
+    /// Asks for the items just before one that a Thread log subscription holds, to load older
+    /// ones than its [tail window](crate::stream#tail-windows). The server answers
+    /// [`ResponseBody::ThreadLogPage`].
+    ThreadLogPage {
+        /// The subscription. The page is folded as far as what it has been sent.
+        subscription_id: SubscriptionId,
+        /// The item to page back from, usually the oldest the client holds.
+        before: ItemId,
+        /// The most items to return.
+        limit: u32,
     },
     /// Changes the size of a View attached to a Terminal, and makes it the View that sets the
     /// Terminal's size. The server answers [`ResponseBody::TerminalResized`]. If the
@@ -144,6 +155,7 @@ impl RequestBody {
             Self::Ping
             | Self::Subscribe { .. }
             | Self::Unsubscribe { .. }
+            | Self::ThreadLogPage { .. }
             | Self::TerminalResize { .. }
             | Self::ThreadList
             | Self::Unsupported => false,
@@ -203,6 +215,15 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::Unsubscribe`].
     Unsubscribed,
+    /// The answer to [`RequestBody::ThreadLogPage`].
+    ThreadLogPage {
+        /// The items just before the one asked about, in order. There may be fewer than the
+        /// limit even when there are older ones, so that the page fits in one frame, but there
+        /// is always at least one if there is any, unless the limit is 0.
+        items: Vec<Item>,
+        /// Whether the log has items before these.
+        has_older: bool,
+    },
     /// The answer to [`RequestBody::TerminalResize`].
     TerminalResized,
     /// The answer to [`RequestBody::ThreadCreate`].
@@ -263,9 +284,16 @@ pub enum ErrorCode {
     UnknownTerminal,
     /// A `subscribe` picks a subscription id that is already in use on this connection.
     SubscriptionIdInUse,
-    /// An `unsubscribe` names a subscription that isn't open on this connection, or a
-    /// `terminal_resize` one that isn't a Terminal's.
+    /// An `unsubscribe` names a subscription that isn't open on this connection, a
+    /// `terminal_resize` one that isn't a Terminal's, or a `thread_log_page` one that isn't a
+    /// Thread log's.
     UnknownSubscription,
+    /// A `thread_log_page` names an item that isn't in the Thread log, as far as the
+    /// subscription has been sent it.
+    UnknownItem,
+    /// The item just before the one a `thread_log_page` names is too large for a frame, so there
+    /// is no paging back past it.
+    ItemTooLarge,
     /// A `thread_create` has a `cwd` that isn't an absolute path to a directory.
     InvalidCwd,
     /// A `thread_create` has a title that is blank or longer than [`MAX_TITLE_LEN`].
