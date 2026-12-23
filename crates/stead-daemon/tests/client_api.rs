@@ -346,6 +346,36 @@ fn an_entry_too_large_to_send_closes_the_connection_instead_of_leaving_a_gap() {
 }
 
 #[test]
+fn an_item_too_large_to_page_back_to_is_refused_and_the_connection_stays() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(Say {
+            oversized: Some(2),
+            ..Say::default()
+        }),
+        ..home.options()
+    });
+    let (writer, _) = home.connect();
+    for _ in 0..3 {
+        say(&writer);
+    }
+    let (viewer, _) = home.connect();
+    let subscription_id = viewer.subscribe_thread_log_tail(thread_id(), 1);
+    let (_, items) = next_snapshot(&viewer);
+    assert_eq!(messages(&items), ["message 3"]);
+    viewer.load_older(subscription_id, 10);
+    let ClientEvent::ThreadLogPageFailed { error, .. } = next_event(&viewer) else {
+        panic!("the page is refused");
+    };
+    assert_eq!(error.code, ErrorCode::ItemTooLarge);
+    say(&writer);
+    assert!(matches!(
+        next_event(&viewer),
+        ClientEvent::ThreadLogEntry { .. }
+    ));
+}
+
+#[test]
 fn subscribing_to_a_thread_steady_lacks_fails() {
     let home = Home::new();
     let _steady = home.start(home.options());

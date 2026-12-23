@@ -20,7 +20,8 @@
 //! - when it resumes, a [`ThreadLogEntry`] for each entry after the cursor, up to the head;
 //! - when it can't, a snapshot: zero or more [`ThreadLogSnapshotChunk`]s, whose items
 //!   together are the [fold](crate::thread_log::fold) of the log up to the snapshot's
-//!   cursor, or the last of them for a [tail window](#tail-windows), then one [`ThreadLogSnapshotEnd`] carrying that cursor;
+//!   cursor, or the last of them for a [tail window](#tail-windows), then one
+//!   [`ThreadLogSnapshotEnd`] carrying that cursor;
 //! - then a [`ThreadLogEntry`] for each live entry.
 //!
 //! The client keeps a snapshot's chunks aside until its end frame, then replaces everything
@@ -39,7 +40,8 @@
 //! just before one the client holds, folded up to the last entry, or snapshot end, that the
 //! subscription was sent before the answer. So when the answer arrives, the page is exactly as
 //! far along as the items the client holds: it puts the page before them and carries on
-//! folding, and no patch is lost or applied twice. A page that was asked for before a snapshot
+//! folding, and no patch to an item is lost or applied twice. Only an unknown patch to an item
+//! that the client didn't hold when it arrived leaves it without the placeholder. A page that was asked for before a snapshot
 //! arrived and is answered after it may not join on to the new items, so the client drops it.
 //!
 //! # The Terminal stream
@@ -118,8 +120,9 @@ pub enum Stream {
         /// Where the client stopped, or `None` for a snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<Cursor>,
-        /// How many of the last items a snapshot holds, or `None` for all of them. It has no
-        /// effect on a subscription that resumes. See [tail windows](self#tail-windows).
+        /// How many of the last items each snapshot holds, or `None` for all of them. A
+        /// subscription that resumes gets every entry after its cursor all the same. See
+        /// [tail windows](self#tail-windows).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tail: Option<u32>,
     },

@@ -161,7 +161,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "item_too_large" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
 
 /**
  * Why a Handoff was needed.
@@ -884,8 +884,9 @@ thread_id: ThreadId,
  */
 cursor?: Cursor | null, 
 /**
- * How many of the last items a snapshot holds, or `None` for all of them. It has no
- * effect on a subscription that resumes. See [tail windows](self#tail-windows).
+ * How many of the last items each snapshot holds, or `None` for all of them. A
+ * subscription that resumes gets every entry after its cursor all the same. See
+ * [tail windows](self#tail-windows).
  */
 tail?: number | null, } | { "type": "terminal", 
 /**

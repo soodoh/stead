@@ -1,7 +1,7 @@
 //! `fold` turns Thread log entries into the items a View shows. Worked examples first, then
 //! the properties every client relies on: a snapshot plus the entries after it gives the
-//! same items as every entry one at a time, a tail window agrees with the whole log, and every
-//! entry survives the wire unchanged.
+//! same items as every entry one at a time, a tail window with the items before it gives the
+//! whole log's, and every entry survives the wire unchanged.
 
 use proptest::prelude::*;
 use serde_json::{Value, json};

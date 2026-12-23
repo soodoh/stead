@@ -1,7 +1,7 @@
 //! The client session core, where the conformance fixtures can't reach: an owner that
 //! reconnects before draining every output, a snapshot that overtakes a page of older items, a
-//! resync in the middle of a Terminal's snapshot, an empty snapshot, and input too long for one
-//! frame.
+//! load that asks for nothing, a resync in the middle of a Terminal's snapshot, an empty
+//! snapshot, and input too long for one frame.
 
 use stead_protocol::client::{ClientConfig, ClientEvent, ClientSession, Output};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};

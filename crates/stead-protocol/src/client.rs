@@ -320,6 +320,20 @@ struct ThreadLogSubscription {
     page: Option<PageLoad>,
 }
 
+impl ThreadLogSubscription {
+    /// A subscription that holds no items yet.
+    fn new(thread_id: ThreadId, cursor: Option<Cursor>, tail: Option<u32>) -> Self {
+        Self {
+            thread_id,
+            tail,
+            committed: cursor,
+            items: Items::new(),
+            snapshot: None,
+            page: None,
+        }
+    }
+}
+
 /// A load of the items before the oldest that a subscription holds.
 #[derive(Debug)]
 struct PageLoad {
@@ -491,28 +505,16 @@ impl ClientSession {
         thread_id: ThreadId,
         cursor: Option<Cursor>,
     ) -> SubscriptionId {
-        self.subscribe(Subscription::ThreadLog(ThreadLogSubscription {
-            thread_id,
-            tail: None,
-            committed: cursor,
-            items: Items::new(),
-            snapshot: None,
-            page: None,
-        }))
+        let log = ThreadLogSubscription::new(thread_id, cursor, None);
+        self.subscribe(Subscription::ThreadLog(log))
     }
 
     /// Like [`subscribe_thread_log`](Self::subscribe_thread_log) without a cursor, but for a
     /// [tail window](crate::stream#tail-windows): each snapshot holds only the last `tail`
     /// items, and [`load_older`](Self::load_older) gets the ones before them.
     pub fn subscribe_thread_log_tail(&mut self, thread_id: ThreadId, tail: u32) -> SubscriptionId {
-        self.subscribe(Subscription::ThreadLog(ThreadLogSubscription {
-            thread_id,
-            tail: Some(tail),
-            committed: None,
-            items: Items::new(),
-            snapshot: None,
-            page: None,
-        }))
+        let log = ThreadLogSubscription::new(thread_id, None, Some(tail));
+        self.subscribe(Subscription::ThreadLog(log))
     }
 
     /// Loads up to `limit` items from before the oldest that a Thread log subscription holds,
@@ -918,20 +920,23 @@ impl ClientSession {
 
     /// Asks for the page a subscription is loading, if it is loading one.
     fn send_page_load(&mut self, subscription_id: SubscriptionId) {
-        let id = self.next_wire_id;
         let Some(log) = self.thread_log_mut(subscription_id) else {
             return;
         };
-        let (Some(page), Some(oldest)) = (&mut log.page, log.items.as_slice().first()) else {
+        let (Some(page), Some(oldest)) = (&log.page, log.items.as_slice().first()) else {
             return;
         };
-        page.sent_as = Some(id);
         let body = RequestBody::ThreadLogPage {
             subscription_id,
             before: oldest.id.clone(),
             limit: page.limit,
         };
-        self.send_wire(InFlight::PageLoad(subscription_id), None, body);
+        let id = self.send_wire(InFlight::PageLoad(subscription_id), None, body);
+        if let Some(log) = self.thread_log_mut(subscription_id)
+            && let Some(page) = &mut log.page
+        {
+            page.sent_as = Some(id);
+        }
     }
 
     fn send_request(&mut self, request_id: RequestId, request: &TrackedRequest) {
@@ -942,12 +947,13 @@ impl ClientSession {
         );
     }
 
+    /// Sends a request on the current connection, and returns its wire id.
     fn send_wire(
         &mut self,
         in_flight: InFlight,
         client_request_id: Option<UuidV7>,
         body: RequestBody,
-    ) {
+    ) -> u64 {
         let id = self.next_wire_id;
         self.next_wire_id += 1;
         self.in_flight.insert(id, in_flight);
@@ -956,6 +962,7 @@ impl ClientSession {
             client_request_id,
             body,
         }));
+        id
     }
 
     fn send(&mut self, frame: ControlFrame) {

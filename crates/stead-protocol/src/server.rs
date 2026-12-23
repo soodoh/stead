@@ -37,7 +37,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::codec::{Frame, MAX_STREAM_BYTES};
+use crate::codec::{Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES};
 use crate::handshake::{
     Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
 };
@@ -57,6 +57,9 @@ pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// How many entries the session reads from a cursor source at a time.
 const ENTRIES_PER_READ: usize = 256;
+
+/// More bytes than a page's frame takes up besides its items: 1 KiB.
+const PAGE_FRAME_OVERHEAD: usize = 1024;
 
 /// What the server session needs to know about Steady and about the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,7 +216,7 @@ pub trait ThreadLogSource {
 
     /// The [fold](crate::thread_log::fold) of every entry of the log of `thread_id` up to
     /// exactly `cursor`, which the session has sent. `None` when the log's epoch is no longer
-    /// the cursor's, or Steady no longer has the Thread.
+    /// the cursor's. A Thread that Steady no longer has may give `None` or no items.
     fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items>;
 }
 
@@ -640,6 +643,13 @@ where
             if !page.is_empty() && page_bytes > self.config.snapshot_chunk_bytes {
                 break;
             }
+            // Sending it would close the connection, and the client would ask again on the next.
+            if page_bytes > MAX_FRAME_LEN - PAGE_FRAME_OVERHEAD {
+                return request_error(
+                    ErrorCode::ItemTooLarge,
+                    "the item before this one is too large to send",
+                );
+            }
             page.push(item.clone());
         }
         page.reverse();
@@ -758,8 +768,7 @@ where
     /// returns its cursor.
     ///
     /// An item larger than the chunk budget goes in a chunk of its own. One whose JSON
-    /// alone is over [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) can't be sent, here or in a
-    /// page.
+    /// alone is over [`MAX_FRAME_LEN`] can't be sent.
     fn send_snapshot(
         &mut self,
         subscription_id: SubscriptionId,
