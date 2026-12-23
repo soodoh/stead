@@ -80,9 +80,16 @@ pub(super) fn providers(location: &Location, problems: &mut Problems) -> io::Res
         };
         providers.harnesses.insert(id.clone(), harness);
         match home(location, &id, harness, &instance) {
-            Ok(home) => providers
-                .instances
-                .push(ProviderInstance { id, harness, home }),
+            Ok(home) if home.is_absolute() => {
+                providers
+                    .instances
+                    .push(ProviderInstance { id, harness, home })
+            }
+            // The Harness takes it from whatever directory it runs in.
+            Ok(_) => count(
+                problems,
+                "a provider instance's home is not an absolute path",
+            ),
             Err(Secret) => count(problems, "a provider instance's home is stored as a secret"),
         }
     }
@@ -134,8 +141,7 @@ fn home(
         Some(variable) if !variable.value.trim().is_empty() => {
             let value = variable.value.trim();
             Ok(Some(match name {
-                // pi expands `~` in its own variable.
-                "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "PI_CODING_AGENT_DIR" => expand(value),
+                "CLAUDE_CONFIG_DIR" | "CODEX_HOME" => expand(value),
                 _ => PathBuf::from(value),
             }))
         }
@@ -177,7 +183,14 @@ fn home(
             }
         }
         Harness::Agy => configured(None, "GEMINI_HOME", ".gemini"),
-        Harness::Pi => configured(None, "PI_CODING_AGENT_DIR", ".pi/agent"),
+        Harness::Pi => {
+            let path = configured(None, "PI_CODING_AGENT_DIR", ".pi/agent")?;
+            // pi expands `~` itself, so to the home its instance runs in.
+            match path.strip_prefix("~") {
+                Ok(rest) => Ok(user_home()?.join(rest)),
+                Err(_) => Ok(path),
+            }
+        }
         // A relative `XDG_DATA_HOME` counts for nothing.
         Harness::Opencode => match variable("XDG_DATA_HOME")?.filter(|data| data.is_absolute()) {
             Some(data) => Ok(data.join("opencode")),

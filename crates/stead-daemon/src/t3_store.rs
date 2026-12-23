@@ -133,8 +133,8 @@ pub struct ProviderInstance {
     pub id: String,
     /// The Harness it runs.
     pub harness: Harness,
-    /// The directory that Harness keeps its files in under this instance, which may not
-    /// exist.
+    /// The directory that Harness keeps its files in under this instance: an absolute path,
+    /// which may not exist.
     pub home: PathBuf,
 }
 
@@ -161,10 +161,10 @@ pub struct T3Thread {
     /// The parent thread's id, for a Subagent thread.
     pub subagent_of: Option<String>,
     /// The id of the thread it was forked from. Where in that thread the fork happened isn't
-    /// returned: T3 records it as the id of a Run or a provider turn, which only its Runs and
-    /// turns resolve, and the reader doesn't read those.
+    /// returned: T3 records it as the id of one of T3's Runs or of a provider turn, which only
+    /// T3's Runs and turns resolve, and the reader doesn't read those.
     pub forked_from: Option<String>,
-    /// For a thread a workflow started, whether that Run has ended.
+    /// For a thread a workflow started, whether that workflow's Run has ended.
     pub workflow_run_ended: Option<bool>,
 }
 

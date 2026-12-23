@@ -151,6 +151,17 @@
 				}
 			]
 		},
+		"pi-env-user": {
+			"driver": "pi",
+			"environment": [
+				{ "name": "HOME", "value": "/made-up/other-user", "sensitive": false },
+				{
+					"name": "PI_CODING_AGENT_DIR",
+					"value": "~/pi-env",
+					"sensitive": false
+				}
+			]
+		},
 		"opencode-tilde": {
 			"driver": "opencode",
 			"environment": [

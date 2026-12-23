@@ -402,6 +402,8 @@ fn each_provider_instance_has_its_harness_and_home() {
             ),
             instance("pi", Harness::Pi, user(".pi/agent")),
             instance("pi-env", Harness::Pi, user("pi-env")),
+            // pi expands `~` itself, to the home its instance runs in.
+            instance("pi-env-user", Harness::Pi, "/made-up/other-user/pi-env"),
         ]
     );
 }
@@ -484,13 +486,71 @@ fn settings_it_cannot_use_are_counted_and_the_threads_are_still_read() {
 }
 
 #[test]
+fn a_secret_user_home_hides_only_the_pi_home_under_it() {
+    let home = T3Home::new();
+    let _t3 = home.generate(TESTED_SCHEMA_VERSIONS[0]);
+    fs::write(
+        home.settings(),
+        r#"{"providerInstances": {
+            "pi-absolute": {"driver": "pi", "environment": [
+                {"name": "HOME", "value": "", "sensitive": true},
+                {"name": "PI_CODING_AGENT_DIR", "value": "/made-up/pi-env"}]},
+            "pi-tilde": {"driver": "pi", "environment": [
+                {"name": "HOME", "value": "", "sensitive": true},
+                {"name": "PI_CODING_AGENT_DIR", "value": "~/pi-env"}]}}}"#,
+    )
+    .unwrap();
+    let overlay = home.overlay();
+    let pi: Vec<_> = overlay
+        .instances
+        .into_iter()
+        .filter(|i| i.id.starts_with("pi-"))
+        .collect();
+    assert_eq!(
+        pi,
+        [instance("pi-absolute", Harness::Pi, "/made-up/pi-env")]
+    );
+    assert_eq!(
+        overlay
+            .problems
+            .get("a provider instance's home is stored as a secret"),
+        Some(&1)
+    );
+}
+
+#[test]
+fn an_instance_whose_home_is_not_absolute_is_counted_and_left_out() {
+    let home = T3Home::new();
+    let _t3 = home.generate(TESTED_SCHEMA_VERSIONS[0]);
+    fs::write(
+        home.settings(),
+        r#"{"providerInstances": {
+            "copilot-work": {"driver": "acpRegistry",
+                "config": {"agentId": "github-copilot-cli"},
+                "environment": [{"name": "COPILOT_HOME", "value": "~/copilot"}]},
+            "pi": {"driver": "pi",
+                "environment": [{"name": "PI_CODING_AGENT_DIR", "value": "pi-env"}]}}}"#,
+    )
+    .unwrap();
+    let overlay = home.overlay();
+    let ids: Vec<_> = overlay.instances.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["antigravity", "claudeAgent", "codex", "opencode"]);
+    assert_eq!(
+        overlay
+            .problems
+            .get("a provider instance's home is not an absolute path"),
+        Some(&2)
+    );
+}
+
+#[test]
 fn its_summary_is_counts_and_nothing_from_the_store() {
     let home = T3Home::new();
     let _t3 = home.generate(TESTED_SCHEMA_VERSIONS[0]);
     assert_eq!(
         home.read().summary(),
         "T3 store: read at schema version 164
-provider instances: 21 (Claude 5, Codex 6, agy 3, pi 2, opencode 3, Gemini CLI 1, Copilot 1)
+provider instances: 22 (Claude 5, Codex 6, agy 3, pi 3, opencode 3, Gemini CLI 1, Copilot 1)
 Projects: 2
 threads: 12
   pinned: 1
