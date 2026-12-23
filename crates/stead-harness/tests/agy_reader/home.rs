@@ -110,6 +110,13 @@ pub fn touch(path: &Path, age: Duration) {
     file.set_modified(SystemTime::now() - age).unwrap();
 }
 
+/// Opens a database as agy does, but without waiting for the disk.
+pub fn open(path: &Path) -> Connection {
+    let database = Connection::open(path).unwrap();
+    database.pragma_update(None, "synchronous", "off").unwrap();
+    database
+}
+
 /// Copies a pinned home, and builds the database that each `.sql` file describes.
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -119,7 +126,7 @@ fn copy(from: &Path, to: &Path) {
         if path.is_dir() {
             copy(&path, &target);
         } else if path.extension().is_some_and(|extension| extension == "sql") {
-            let database = Connection::open(target.with_extension("db")).unwrap();
+            let database = open(&target.with_extension("db"));
             database.pragma_update(None, "journal_mode", "wal").unwrap();
             database
                 .execute_batch(&fs::read_to_string(path).unwrap())

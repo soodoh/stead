@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::tools;
-use super::transcript::{Record, ToolCall};
+use super::transcript::{Record, RecordKind, ToolCall};
 use crate::command::ContentBlock;
 use crate::event::{
     Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
@@ -31,7 +31,7 @@ pub(super) struct Mapper<'a> {
     canceled: bool,
     /// Every Subagent this conversation started.
     subagents: BTreeSet<SubagentScope>,
-    /// The ones that haven't reported back.
+    /// The ones that work on something they haven't reported on.
     running: BTreeSet<SubagentScope>,
     usage: Usage,
     /// The anchor and time of the current record's events.
@@ -77,18 +77,18 @@ impl<'a> Mapper<'a> {
         self.anchor = Some(anchor(record.step_index));
         self.timestamp = happened_at(&record);
         self.fail_calls_without_result(&record);
-        match record.kind.as_str() {
-            "USER_INPUT" => self.user_message(user_request(&record.content)),
-            "PLANNER_RESPONSE" => self.planner_response(&record),
-            "GENERIC" => self.tool_result(record),
-            "SYSTEM_MESSAGE" => self.system_message(&record),
-            "CHECKPOINT" => {
+        match record.kind {
+            RecordKind::UserInput => self.user_message(user_request(&record.content)),
+            RecordKind::PlannerResponse => self.planner_response(&record),
+            RecordKind::Generic => self.tool_result(record),
+            RecordKind::SystemMessage => self.system_message(&record),
+            RecordKind::Checkpoint => {
                 self.add_usage(&record);
                 let text = "Antigravity compacted the conversation.";
                 self.notice(NoticeLevel::Info, text);
             }
-            "ERROR_MESSAGE" => self.notice(NoticeLevel::Error, &record.content),
-            _ => self.unrecognized(record),
+            RecordKind::ErrorMessage => self.notice(NoticeLevel::Error, &record.content),
+            RecordKind::Unknown => self.unrecognized(record),
         }
         std::mem::take(&mut self.events)
     }
@@ -194,11 +194,13 @@ impl<'a> Mapper<'a> {
         };
         self.emit(finished);
 
-        if succeeded && call.name == "invoke_subagent" {
-            self.start_subagent(call_id, &call.args, text);
-        }
-        if succeeded && call.name == "manage_subagents" && call.args["Action"] == "kill_all" {
-            self.stop_subagents();
+        if succeeded {
+            match call.name.as_str() {
+                "invoke_subagent" => self.start_subagent(call_id, &call.args, text),
+                "manage_subagents" => self.manage_subagents(&call.args),
+                "send_message" => self.resume_subagent(&call.args),
+                _ => {}
+            }
         }
         self.canceled |= record.status == "CANCELED";
         self.finish_canceled_turn();
@@ -207,7 +209,7 @@ impl<'a> Mapper<'a> {
     /// Fails the open calls whose results `record` shows to be missing: it is a later step, or
     /// it takes a result's place.
     fn fail_calls_without_result(&mut self, record: &Record) {
-        if record.kind == "GENERIC" {
+        if matches!(record.kind, RecordKind::Generic | RecordKind::Unknown) {
             while let Some(open) = self
                 .open_calls
                 .pop_front_if(|call| call.step < record.step_index)
@@ -281,8 +283,36 @@ impl<'a> Mapper<'a> {
         self.emit(started);
     }
 
-    fn stop_subagents(&mut self) {
-        for subagent in std::mem::take(&mut self.running) {
+    fn manage_subagents(&mut self, args: &Value) {
+        match args["Action"].as_str() {
+            Some("kill_all") => self.stop_subagents(|_| true),
+            Some("kill") => {
+                let killed = args["ConversationIds"].as_array();
+                let killed: Vec<&str> = killed
+                    .into_iter()
+                    .flatten()
+                    .flat_map(Value::as_str)
+                    .collect();
+                self.stop_subagents(|subagent| killed.contains(&subagent.as_str()));
+            }
+            _ => {}
+        }
+    }
+
+    /// A Subagent works again after a message from the conversation that started it.
+    fn resume_subagent(&mut self, args: &Value) {
+        let recipient = args["Recipient"].as_str().map(SubagentScope::new);
+        if let Some(recipient) = recipient.filter(|it| self.subagents.contains(it)) {
+            self.running.insert(recipient);
+        }
+    }
+
+    fn stop_subagents(&mut self, is_stopped: impl Fn(&SubagentScope) -> bool) {
+        for subagent in self
+            .running
+            .extract_if(.., |it| is_stopped(it))
+            .collect::<Vec<_>>()
+        {
             let finished = EventKind::SubagentFinished {
                 subagent,
                 outcome: SubagentOutcome::Stopped,
@@ -307,10 +337,10 @@ impl<'a> Mapper<'a> {
                 result: Some(text.to_owned()),
             };
             self.emit(finished);
-        } else if sender == "system" || sender.contains("/task-") {
+        } else if !is_conversation(sender) {
             // Agy says so when it restarts or when the user stops everything.
             if sender == "system" && text.contains("All your subagents") {
-                self.stop_subagents();
+                self.stop_subagents(|_| true);
             }
             self.notice(NoticeLevel::Info, text);
         } else {
@@ -326,7 +356,7 @@ impl<'a> Mapper<'a> {
 
     fn unrecognized(&mut self, mut record: Record) {
         let raw = record.raw.take();
-        let wire_type = Some(record.kind.clone());
+        let wire_type = raw["type"].as_str().map(str::to_owned);
         self.emit(EventKind::Unrecognized { wire_type, raw });
     }
 
@@ -392,8 +422,8 @@ pub(super) fn created_at(record: &Record) -> Option<Timestamp> {
 
 /// When a record's events happened, which for a tool result is when the tool was done.
 fn happened_at(record: &Record) -> Option<Timestamp> {
-    let completed_at = match record.kind.as_str() {
-        "GENERIC" => tool_output(&record.content).0,
+    let completed_at = match record.kind {
+        RecordKind::Generic => tool_output(&record.content).0,
         _ => None,
     };
     completed_at.or_else(|| created_at(record))
@@ -425,6 +455,20 @@ fn tool_output(content: &str) -> (Option<Timestamp>, &str) {
 fn line_after<'t>(text: &'t str, label: &str) -> Option<(&'t str, &'t str)> {
     let text = text.strip_prefix(label)?;
     Some(text.split_once('\n').unwrap_or((text, "")))
+}
+
+/// Whether another conversation gave this one its first task, which makes it a Subagent.
+pub(super) fn starts_as_subagent(records: &[Record]) -> bool {
+    let first = records
+        .first()
+        .filter(|record| record.kind == RecordKind::SystemMessage)
+        .and_then(|record| message(&record.content));
+    first.is_some_and(|(sender, _)| is_conversation(sender))
+}
+
+/// Whether a message's sender is a conversation rather than agy or a background task.
+fn is_conversation(sender: &str) -> bool {
+    sender != "system" && !sender.contains("/task-")
 }
 
 /// The sender and text of a `[Message]`, without what agy puts around it for the model.

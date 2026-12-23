@@ -22,7 +22,8 @@
 //!   [`SubagentFinished`](crate::event::EventKind::SubagentFinished), and the scope in them is
 //!   the Subagent's native session id. Reading that session gives its events, which carry that
 //!   scope and no Turns. Each conversation has its own step indexes, so each needs its own
-//!   anchor. A Subagent that is sent another message reports, and so finishes, again.
+//!   anchor. A Subagent finishes with every report, so one that is sent another message finishes
+//!   again.
 //! - **A Turn** ends when agy answers and no Subagent is running. It has no end when agy was
 //!   killed or is still working.
 
@@ -45,6 +46,7 @@ mod transcript;
 
 use events::Mapper;
 use store::Summary;
+use transcript::Record;
 
 /// How recently a conversation's files must have changed for it to count as being written.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(60);
@@ -104,12 +106,18 @@ impl AgyReader {
     }
 
     /// The scope of `session`'s events, if it is a Subagent's.
-    fn scope(&self, session: &NativeSessionId) -> Result<Option<SubagentScope>, ReaderError> {
+    fn scope(
+        &self,
+        session: &NativeSessionId,
+        records: &[Record],
+    ) -> Result<Option<SubagentScope>, ReaderError> {
         let summaries = store::summaries(&self.index(), Some(session))?;
-        let parent = summaries
-            .into_values()
-            .find_map(|summary| parent(session, &summary));
-        Ok(parent.and_then(|parent| parent.subagent))
+        let is_subagent = match summaries.into_values().next() {
+            Some(summary) => summary.parent.is_some(),
+            // The index can lag behind the conversation, or be lost.
+            None => events::starts_as_subagent(records),
+        };
+        Ok(is_subagent.then(|| SubagentScope::new(session.as_str())))
     }
 
     fn describe(&self, id: String, summary: Option<&Summary>) -> DiscoveredSession {
@@ -135,10 +143,13 @@ impl AgyReader {
 
         let mut within = WRITTEN_WITHIN;
         if let Some(summary) = summary {
-            session.title = Some(summary.title.clone()).filter(|title| !title.is_empty());
+            session.title.clone_from(&summary.title);
             session.cwd = first_workspace(&summary.workspace_uris);
             session.updated_at = session.updated_at.max(summary.last_modified);
-            session.parent = parent(&session.session_id, summary);
+            session.parent = summary.parent.clone().map(|parent| ParentLink {
+                session_id: parent,
+                subagent: Some(SubagentScope::new(session.session_id.as_str())),
+            });
             if summary.running {
                 within = RUNNING_WITHIN;
             }
@@ -167,7 +178,7 @@ impl SessionReader for AgyReader {
         {
             return Err(ReaderError::AnchorNotFound(anchor.clone()));
         }
-        let mut mapper = Mapper::new(session, self.scope(session)?);
+        let mut mapper = Mapper::new(session, self.scope(session, &records)?);
         let mut events = Vec::new();
         for record in records {
             let is_new = after.is_none_or(|(after, _)| record.step_index > after);
@@ -219,13 +230,6 @@ fn step(anchor: &Anchor) -> Result<u64, ReaderError> {
         _ => None,
     };
     step.ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))
-}
-
-fn parent(session: &NativeSessionId, summary: &Summary) -> Option<ParentLink> {
-    (!summary.parent.is_empty()).then(|| ParentLink {
-        session_id: NativeSessionId::new(summary.parent.clone()),
-        subagent: Some(SubagentScope::new(session.as_str())),
-    })
 }
 
 /// The names in a directory, or none when it doesn't exist.

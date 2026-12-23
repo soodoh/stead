@@ -20,7 +20,7 @@ pub fn read(home: &Home, conversation: &str, after: Option<u64>) -> Vec<SessionE
 }
 
 /// Compares a pinned conversation's events with `<conversation>.events.jsonl`. After a
-/// deliberate change to them, rewrite the files with `UPDATE_HARNESS_EVENTS=1` and review the
+/// deliberate change to them, rewrite the files with `UPDATE_AGY_EVENTS=1` and review the
 /// diff.
 #[test]
 fn pinned_conversations_give_the_pinned_events() {
@@ -31,7 +31,7 @@ fn pinned_conversations_give_the_pinned_events() {
             .map(|event| serde_json::to_string(event).unwrap() + "\n")
             .collect();
         let path = fixtures().join(format!("{conversation}.events.jsonl"));
-        if std::env::var_os("UPDATE_HARNESS_EVENTS").is_some() {
+        if std::env::var_os("UPDATE_AGY_EVENTS").is_some() {
             fs::write(&path, &events).unwrap();
         }
         assert_eq!(events, fs::read_to_string(&path).unwrap(), "{conversation}");

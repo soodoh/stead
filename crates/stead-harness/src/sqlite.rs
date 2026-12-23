@@ -1,49 +1,162 @@
-//! Opens a Harness's SQLite database without leaving a trace in the Harness's home.
+//! Reads a Harness's SQLite database without leaving a trace in the Harness's home.
 
-use std::ffi::OsString;
+use std::ffi::{CStr, OsString, c_char, c_int};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, ffi};
 
-/// Opens the database at `path` for reading, with everything committed to it, also what is
-/// still in its write-ahead log.
+/// Runs `query` on the database at `path`. It sees everything committed to the database, also
+/// what is still in its write-ahead log.
 ///
 /// SQLite's plain read-only mode isn't enough: on a WAL database it creates and updates the
-/// `-wal` and `-shm` files beside it. How to avoid that depends on which of them are there:
+/// `-wal` and `-shm` files beside it. So every file is opened through a [`Vfs`] that can't write,
+/// and the files that are there decide how to read:
 ///
-/// - **Both:** a program may have the database open, so the connection takes part in SQLite's
-///   shared read lock, which never holds up a writer. It maps the `-shm` file read-only.
-/// - **Only a log with something in it:** the program that wrote it is gone, because a running
+/// - **`-wal` and `-shm`:** a program may have the database open, so the connection takes part in
+///   SQLite's shared read lock, which never keeps a writer from writing.
+/// - **Only a `-wal` with something in it:** the program that wrote it is gone, because a running
 ///   one has the `-shm` file too. The connection indexes the log in memory, without locks.
 /// - **Otherwise** the database file holds everything, and it is read as an immutable file.
-pub(crate) fn open_read_only(path: &Path) -> io::Result<Connection> {
+pub(crate) fn read<T>(
+    path: &Path,
+    query: impl Fn(&Connection) -> rusqlite::Result<T>,
+) -> io::Result<T> {
+    /// A program that opens the database sets the two files up, and the last one to close it
+    /// deletes them. A read that falls right into that fails, and works a moment later.
+    const ATTEMPTS: usize = 5;
+    const PAUSE: Duration = Duration::from_millis(5);
+
+    let attempt = || query(&open(path)?);
+    let mut result = attempt();
+    for _ in 1..ATTEMPTS {
+        if result.is_ok() {
+            break;
+        }
+        thread::sleep(PAUSE);
+        result = attempt();
+    }
+    result.map_err(io::Error::other)
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection> {
     let log_len = fs::metadata(beside(path, "-wal")).map(|log| log.len());
     let is_shared = log_len.is_ok() && beside(path, "-shm").exists();
     let has_log = log_len.is_ok_and(|len| len > 0);
-    let options = match (is_shared, has_log) {
-        (true, _) => "readonly_shm=1",
-        (false, true) => "vfs=unix-none",
-        (false, false) => "immutable=1",
+    let (vfs, options) = match (is_shared, has_log) {
+        (true, _) => (Vfs::Locking, "?readonly_shm=1"),
+        (false, true) => (Vfs::Unlocked, ""),
+        (false, false) => (Vfs::Unlocked, "?immutable=1"),
     };
-    open(&format!("{}?{options}", uri(path)), !is_shared).map_err(io::Error::other)
-}
-
-fn open(uri: &str, exclusive: bool) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = Connection::open_with_flags(uri, flags)?;
-    // Closing the last connection must not try to write the log back into the database.
+    let uri = uri(path) + options;
+    let connection = Connection::open_with_flags_and_vfs(uri, flags, vfs.name()?)?;
+    // Closing the last connection must not try to write the log back and delete it.
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    if exclusive {
+    if !is_shared {
         // Keeps the log's index in memory instead of in a new `-shm` file.
         connection.pragma_update(None, "locking_mode", "exclusive")?;
     }
     Ok(connection)
+}
+
+/// SQLite's own file access on Unix, minus every way to create, change or delete a file.
+#[derive(Clone, Copy)]
+enum Vfs {
+    /// With SQLite's usual locks.
+    Locking,
+    /// Without locks.
+    Unlocked,
+}
+
+type OpenFile = unsafe extern "C" fn(
+    *mut ffi::sqlite3_vfs,
+    ffi::sqlite3_filename,
+    *mut ffi::sqlite3_file,
+    c_int,
+    *mut c_int,
+) -> c_int;
+
+/// How SQLite opens a file, which is the same function for all of its Unix VFSes.
+static OPEN_FILE: OnceLock<OpenFile> = OnceLock::new();
+
+impl Vfs {
+    /// Returns the name to open a database with, registering the VFS on first use.
+    fn name(self) -> rusqlite::Result<&'static CStr> {
+        static LOCKING: OnceLock<bool> = OnceLock::new();
+        static UNLOCKED: OnceLock<bool> = OnceLock::new();
+        let (registered, base, name) = match self {
+            Self::Locking => (&LOCKING, c"unix", c"stead-read-only"),
+            Self::Unlocked => (&UNLOCKED, c"unix-none", c"stead-read-only-unlocked"),
+        };
+        if *registered.get_or_init(|| register(base, name)) {
+            Ok(name)
+        } else {
+            Err(rusqlite::Error::InvalidParameterName(format!(
+                "SQLite has no {base:?} VFS"
+            )))
+        }
+    }
+}
+
+/// Registers a copy of SQLite's VFS `base` that only opens files for reading, as `name`.
+fn register(base: &CStr, name: &'static CStr) -> bool {
+    // SAFETY: SQLite returns null or a VFS that stays registered for the life of the process.
+    let Some(base) = (unsafe { ffi::sqlite3_vfs_find(base.as_ptr()).as_ref() }) else {
+        return false;
+    };
+    let Some(open) = base.xOpen else {
+        return false;
+    };
+    OPEN_FILE.get_or_init(|| open);
+    let vfs = Box::leak(Box::new(ffi::sqlite3_vfs {
+        pNext: std::ptr::null_mut(),
+        zName: name.as_ptr(),
+        xOpen: Some(open_for_reading),
+        xDelete: Some(refuse_to_delete),
+        ..*base
+    }));
+    // SAFETY: the VFS and its name are never freed. Everything else in it is SQLite's own, and
+    // only depends on `pAppData`, which is copied too.
+    unsafe { ffi::sqlite3_vfs_register(vfs, 0) == ffi::SQLITE_OK }
+}
+
+/// Opens a file as SQLite does, but never creates it and only for reading.
+unsafe extern "C" fn open_for_reading(
+    vfs: *mut ffi::sqlite3_vfs,
+    name: ffi::sqlite3_filename,
+    file: *mut ffi::sqlite3_file,
+    flags: c_int,
+    opened_flags: *mut c_int,
+) -> c_int {
+    let Some(open) = OPEN_FILE.get() else {
+        return ffi::SQLITE_CANTOPEN;
+    };
+    // A file without a name is a temporary one outside the Harness's home.
+    let flags = if name.is_null() {
+        flags
+    } else {
+        flags & !(ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE) | ffi::SQLITE_OPEN_READONLY
+    };
+    // SAFETY: the arguments are the ones SQLite calls its own function with.
+    unsafe { open(vfs, name, file, flags, opened_flags) }
+}
+
+/// SQLite would delete the log of an empty database, even one it opened for reading.
+unsafe extern "C" fn refuse_to_delete(
+    _: *mut ffi::sqlite3_vfs,
+    _: *const c_char,
+    _: c_int,
+) -> c_int {
+    ffi::SQLITE_IOERR_DELETE
 }
 
 /// The file SQLite keeps beside the database at `path`.

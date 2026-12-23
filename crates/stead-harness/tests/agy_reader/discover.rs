@@ -4,11 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::Connection;
 use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionReader};
 use stead_harness::{Anchor, NativeSessionId, SubagentScope, Timestamp};
 
-use crate::home::{Home, touch};
+use crate::home::{Home, open, touch};
 use crate::read::{FLAGGED, FORK, MAIN, SUBAGENT};
 
 fn find(home: &Home, conversation: &str) -> DiscoveredSession {
@@ -105,7 +104,7 @@ fn a_running_conversation_counts_as_being_written_for_longer() {
     let set_status = |status: &str| {
         let index = home.database("conversation_summaries");
         let sql = "UPDATE conversation_summaries SET status = ?1 WHERE conversation_id = ?2";
-        let index = Connection::open(index).unwrap();
+        let index = open(&index);
         index.execute(sql, [status, MAIN]).unwrap();
     };
     let age = |minutes: u64| {
@@ -129,7 +128,7 @@ fn other_references_in_a_conversation_are_not_forks() {
     let home = Home::pinned();
     let path = home.database(&format!("conversations/{FORK}"));
     // The same reference with the type for a compaction, and then one that is cut off.
-    let database = Connection::open(path).unwrap();
+    let database = open(&path);
     let mut reference: Vec<u8> = database
         .query_row("SELECT data FROM parent_references", [], |row| row.get(0))
         .unwrap();

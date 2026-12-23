@@ -11,11 +11,11 @@ use serde_json::Value;
 use crate::reader::{FlagReason, ReaderError};
 
 /// One step of a conversation.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct Record {
     pub step_index: u64,
     #[serde(rename = "type")]
-    pub kind: String,
+    pub kind: RecordKind,
     #[serde(default)]
     pub status: String,
     pub created_at: Option<String>,
@@ -41,6 +41,26 @@ pub(super) struct Record {
     pub raw: Value,
 }
 
+/// What a step is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum RecordKind {
+    UserInput,
+    /// What the model wrote and which tools it called.
+    PlannerResponse,
+    /// The result of a tool call.
+    Generic,
+    /// A message from another conversation, a background task or agy itself.
+    SystemMessage,
+    /// A compaction.
+    Checkpoint,
+    ErrorMessage,
+    /// A kind, or a shape of a known kind, that this reader doesn't know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 /// A tool call of a planner response. It has no id: its result is the step whose distance from
 /// the planner response is the call's position in the list.
 #[derive(Debug, Clone, Deserialize)]
@@ -53,7 +73,7 @@ pub(super) struct ToolCall {
 /// Reads every record of the transcript at `path`.
 ///
 /// Agy appends whole lines, so a last line without its newline is still being written and is
-/// left out.
+/// left out. Only a line without a step index makes the transcript undecodable.
 pub(super) fn records(path: &Path) -> Result<Vec<Record>, ReaderError> {
     let bytes = fs::read(path).map_err(|source| io_error(path, source))?;
     let mut records = Vec::new();
@@ -62,8 +82,15 @@ pub(super) fn records(path: &Path) -> Result<Vec<Record>, ReaderError> {
             break;
         };
         let raw: Value = decode(line, || format!("line {}", index + 1))?;
-        let mut record = Record::deserialize(&raw)
-            .map_err(|err| undecodable(&format!("line {}", index + 1), &err))?;
+        let mut record = match Record::deserialize(&raw) {
+            Ok(record) => record,
+            Err(err) => Record {
+                step_index: raw["step_index"]
+                    .as_u64()
+                    .ok_or_else(|| undecodable(&format!("line {}", index + 1), &err))?,
+                ..Record::default()
+            },
+        };
         record.raw = raw;
         records.push(record);
     }

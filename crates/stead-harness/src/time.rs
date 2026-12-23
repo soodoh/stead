@@ -64,7 +64,7 @@ impl Timestamp {
     }
 }
 
-/// Days from 1970-01-01 to a Gregorian date, or `None` when there is no such month or day.
+/// Days from 1970-01-01 to a Gregorian date, or `None` when the month or day is out of range.
 fn days_since_epoch(year: i64, month: i64, day: i64) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;

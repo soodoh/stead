@@ -1,13 +1,16 @@
 //! Reading leaves no trace in agy's home, whatever state its databases are in.
 
 use std::fs;
-use std::path::Path;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use stead_harness::reader::{GrowthCheck, SessionReader};
 use stead_harness::{Anchor, NativeSessionId};
 
-use crate::home::Home;
+use crate::home::{Home, open};
 use crate::read::{FLAGGED, FORK, MAIN, SUBAGENT};
 
 /// Runs every kind of read, checks that no file changed or appeared, and returns the title of
@@ -34,7 +37,7 @@ fn title_from_untouched_home(home: &Home) -> Option<String> {
 /// while agy runs: the new title is only in the write-ahead log.
 fn rename_in_log(home: &Home, title: &str) {
     let index = home.database("conversation_summaries");
-    let agy = Connection::open(&index).unwrap();
+    let agy = open(&index);
     agy.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
     let sql = "UPDATE conversation_summaries SET title = ?1 WHERE conversation_id = ?2";
     agy.execute(sql, [title, MAIN]).unwrap();
@@ -95,16 +98,73 @@ fn an_empty_log_is_left_alone() {
     );
 }
 
-/// The writer is in this process, where SQLite shares its state between connections, so this
-/// checks only that neither side stops the other.
+/// Another process that works with the index as agy does, until it is dropped. SQLite shares its
+/// state between the connections of one process, so a thread wouldn't do.
+struct Agy(Child);
+
+impl Agy {
+    /// Starts the process and waits until it wrote to the index.
+    fn start(home: &Home, mode: &str) -> Self {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "untouched::agy_process", "--ignored"])
+            .arg("--nocapture")
+            .env("AGY_INDEX", home.database("conversation_summaries"))
+            .env("AGY_MODE", mode)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(process.stdout.take().unwrap());
+        let agy = Self(process);
+        let is_ready = |line: String| line.ends_with("agy wrote");
+        assert!(output.lines().map(Result::unwrap).any(is_ready));
+        agy
+    }
+}
+
+impl Drop for Agy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
-fn a_database_can_be_read_while_agy_writes_to_it() {
+#[ignore = "the body of the process that `Agy` starts"]
+fn agy_process() {
+    let index = PathBuf::from(std::env::var_os("AGY_INDEX").unwrap());
+    let write = |agy: &Connection| {
+        let sql = "UPDATE conversation_summaries SET title = 'Renamed' WHERE conversation_id = ?1";
+        agy.execute(sql, [MAIN]).unwrap();
+    };
+    let agy = open(&index);
+    write(&agy);
+    println!("agy wrote");
+    // The test kills this process. If the test itself is killed, this one ends by itself.
+    let lifetime = Duration::from_secs(60);
+    if std::env::var("AGY_MODE").unwrap() == "stays open" {
+        return std::thread::sleep(lifetime);
+    }
+    drop(agy);
+    let start = Instant::now();
+    while start.elapsed() < lifetime {
+        write(&open(&index));
+    }
+}
+
+#[test]
+fn a_database_that_agy_has_open_is_read_with_its_log() {
     let home = Home::pinned();
-    let agy = Connection::open(home.database("conversation_summaries")).unwrap();
-    for title in ["First", "Second"] {
-        let sql = "UPDATE conversation_summaries SET title = ?1 WHERE conversation_id = ?2";
-        agy.execute(sql, [title, MAIN]).unwrap();
-        let sessions = home.reader().discover().unwrap();
-        assert_eq!(sessions[0].title.as_deref(), Some(title));
+    let _agy = Agy::start(&home, "stays open");
+    assert_eq!(title_from_untouched_home(&home).as_deref(), Some("Renamed"));
+}
+
+/// Between finding the log and opening it, agy may close the database and delete it.
+#[test]
+fn a_database_can_be_read_while_agy_keeps_opening_and_closing_it() {
+    let home = Home::pinned();
+    let _agy = Agy::start(&home, "opens and closes");
+    for _ in 0..200 {
+        let title = home.reader().discover().unwrap().remove(0).title;
+        assert_eq!(title.as_deref(), Some("Renamed"));
     }
 }

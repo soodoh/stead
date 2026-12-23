@@ -3,7 +3,8 @@
 use serde_json::{Value, json};
 use stead_harness::reader::SessionReader;
 use stead_harness::{
-    EventKind, NativeSessionId, NoticeLevel, SubagentOutcome, ToolCallStatus, TurnOutcome,
+    EventKind, NativeSessionId, NoticeLevel, SubagentOutcome, SubagentScope, ToolCallStatus,
+    TurnOutcome,
 };
 
 use crate::home::Home;
@@ -180,11 +181,18 @@ fn stopped_subagents_no_longer_hold_up_the_turn() {
         call("manage_subagents", &json!({"Action": "kill_all"})),
         result("Successfully killed 1 subagent(s)."),
     ];
+    let kill_one = [
+        call(
+            "manage_subagents",
+            &json!({"Action": "kill", "ConversationIds": ["child"]}),
+        ),
+        result("Successfully killed 1 subagent(s)."),
+    ];
     let restart = [message(
         "system",
         "[Notice] All your subagents and background tasks have been stopped due to server restart.",
     )];
-    for stop in [&kill[..], &restart[..]] {
+    for stop in [&kill[..], &kill_one[..], &restart[..]] {
         let begin = [user(), start.clone(), started.clone(), answer("Waiting.")];
         let events = events(&[&begin[..], stop, &[answer("Done.")]].concat());
         let outcomes: Vec<&SubagentOutcome> = events
@@ -197,6 +205,54 @@ fn stopped_subagents_no_longer_hold_up_the_turn() {
         assert_eq!(outcomes, [&SubagentOutcome::Stopped]);
         assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
     }
+}
+
+#[test]
+fn a_subagent_that_gets_another_task_holds_up_the_turn_again() {
+    let [start, started] = start_subagent();
+    let events = events(&[
+        user(),
+        start,
+        started,
+        message("child", "Which file?"),
+        call(
+            "send_message",
+            &json!({"Recipient": "child", "Message": "lib.rs"}),
+        ),
+        result("Message sent."),
+        answer("Waiting."),
+        message("child", "No problems."),
+        answer("Done."),
+    ]);
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
+}
+
+/// Agy's index knows which conversations are Subagents. A conversation it doesn't list yet is
+/// one when another conversation gave it its first task.
+#[test]
+fn a_subagent_missing_from_the_index_still_has_its_scope() {
+    let home = Home::empty();
+    let mut task = message("parent", "Look.");
+    task["step_index"] = 0.into();
+    home.write_transcript(ID, &[task]);
+    let events = home.reader().read(&NativeSessionId::new(ID), None).unwrap();
+    let [event] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(event.event.scope, Some(SubagentScope::new(ID)));
+}
+
+#[test]
+fn a_known_record_with_an_unknown_shape_is_kept_as_unrecognized() {
+    let mut drifted = answer("");
+    drifted["content"] = json!({"text": "Hello."});
+    let events = events(&[user(), drifted, answer("Done.")]);
+    let unrecognized: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, EventKind::Unrecognized { wire_type: Some(kind), .. } if kind == "PLANNER_RESPONSE"))
+        .collect();
+    assert_eq!(unrecognized.len(), 1);
+    assert_eq!(turns(&events), [None, Some(TurnOutcome::Completed)]);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{Connection, Row};
+use rusqlite::Row;
 
 use super::events::anchor;
 use super::transcript::io_error;
@@ -14,11 +14,11 @@ use crate::time::Timestamp;
 
 /// A conversation's row in `conversation_summaries.db`, which agy's own picker reads.
 pub(super) struct Summary {
-    pub title: String,
+    pub title: Option<String>,
     /// The workspace folders as a JSON list of `file:` URIs.
     pub workspace_uris: String,
-    /// The conversation that started this one as a Subagent, or an empty string.
-    pub parent: String,
+    /// The conversation that started this one as a Subagent.
+    pub parent: Option<NativeSessionId>,
     pub last_modified: Option<Timestamp>,
     /// Whether agy was working on it when it last updated the row. This stays set when agy is
     /// killed.
@@ -31,7 +31,10 @@ pub(super) fn summaries(
     index: &Path,
     conversation: Option<&NativeSessionId>,
 ) -> Result<BTreeMap<String, Summary>, ReaderError> {
-    let read = |database: &Connection| -> rusqlite::Result<_> {
+    if !index.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let summaries = sqlite::read(index, |database| {
         let mut statement = database.prepare(
             "SELECT conversation_id, title, workspace_uris, parent_conversation_id, \
                     last_modified_time, \
@@ -41,20 +44,20 @@ pub(super) fn summaries(
         )?;
         let rows = statement.query_map([conversation.map(NativeSessionId::as_str)], summary)?;
         rows.collect()
-    };
-    if !index.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let database = sqlite::open_read_only(index).map_err(|source| io_error(index, source))?;
-    read(&database).map_err(|err| io_error(index, std::io::Error::other(err)))
+    });
+    summaries.map_err(|source| io_error(index, source))
 }
 
 fn summary(row: &Row<'_>) -> rusqlite::Result<(String, Summary)> {
+    // Agy stores an empty string for what it doesn't know.
+    let text = |column| -> rusqlite::Result<Option<String>> {
+        Ok(Some(row.get(column)?).filter(|text: &String| !text.is_empty()))
+    };
     let last_modified: String = row.get(4)?;
     let summary = Summary {
-        title: row.get(1)?,
+        title: text(1)?,
         workspace_uris: row.get(2)?,
-        parent: row.get(3)?,
+        parent: text(3)?.map(NativeSessionId),
         // Year 1 stands for never.
         last_modified: Timestamp::from_rfc3339(&last_modified).filter(|time| time.0 > 0),
         running: row.get(5)?,
@@ -70,15 +73,14 @@ pub(super) fn fork_origin(database: &Path) -> Option<ForkOrigin> {
     if !database.exists() {
         return None;
     }
-    let database = sqlite::open_read_only(database).ok()?;
-    let mut statement = database
-        .prepare("SELECT data FROM parent_references ORDER BY idx DESC")
-        .ok()?;
-    let references = statement.query_map([], |row| row.get(0)).ok()?;
+    let references: Vec<Vec<u8>> = sqlite::read(database, |database| {
+        let mut statement =
+            database.prepare("SELECT data FROM parent_references ORDER BY idx DESC")?;
+        statement.query_map([], |row| row.get(0))?.collect()
+    })
+    .ok()?;
     // A Fork of a Fork can keep its parent's references before its own.
-    references
-        .filter_map(|data: rusqlite::Result<Vec<u8>>| fork_reference(&data.ok()?))
-        .next()
+    references.iter().find_map(|data| fork_reference(data))
 }
 
 /// Reads a fork from a `CortexTrajectoryReference`, the only protobuf message this reader
