@@ -193,7 +193,8 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | `submit_output`, issue and PR link tools, `thread_read`, delegation | v1 | They're the tools the owner's agents actually call, and they need to know the calling Thread | [ADR 0012](adr/0012-steadys-mcp-server-is-a-small-caller-bound-tool-set.md) |
 | The forge tools (issues, PRs, `ci_logs`, `ci_rerun`) | L2 | They arrive with the second forge | [Agent tools][36] |
 | A `tool_search` + `tool_call` proxy | L2, or sooner if the v1 size test trips | Every tool is listed directly until agy's ~10 KB limit is near | [Agent tools][36] |
-| `request_secret`, `background_wait`, `thread_list`/`thread_search`/`thread_send`, a PR-watch tool, waking the parent when a Delegated thread finishes | L1 | The `stead` CLI covers v1 | [Agent tools][36] |
+| `request_secret`: the owner answers a private card, and the agent gets the path of an owner-only file that lasts 24 hours | v1 | Without it, agents ask for passwords and tokens in chat | [Secret requests][432] |
+| `background_wait`, `thread_list`/`thread_search`/`thread_send`, a PR-watch tool, waking the parent when a Delegated thread finishes | L1 | The `stead` CLI covers v1 | [Agent tools][36] |
 | An HTTP MCP endpoint for outside agents (static bearer) | L5 | Outside agents use the `stead` CLI in v1 | [Agent tools][36] |
 | T3's control-plane tools (scheduled tasks, workflows, worktrees, environments, projects, MCP config, attachments, previews, devices, HTML, themes, feedback) and `send_to_user` | never | Agents operate Stead through the `stead` CLI | [Agent tools][36] |
 | The MCP Events extension | never | It was a patch on Effect, and nothing consumes Events | [MCP research][23], [Agent tools][36] |
@@ -216,6 +217,10 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Restart-only `T3CODE_*` variables | never | No Stead setting needs a restart | [Settings][35] |
 | T3's feature flags (`T3CODE_FEATURE_FLAGS`) | never | Stead has no runtime flag mechanism. Unfinished work stays off `main` or behind an ordinary setting | [Roadmap gaps][82] |
 | Secrets as `{env}` or `{secret}` references in a 0600 store | v1 | mise-seeded keys keep working | [Settings][35] |
+| Saving a Secret request's answer to the secret store, or answering from it | L1 | `stead secret set` and the Settings View cover v1 | [Secret requests][432] |
+| Detecting keys pasted into the composer and moving them into private files | L1 | In v1 the agent can request the key instead | [Secret requests][432] |
+| Masking a Secret request's value in the Thread log when a command prints it | L1 | Exact matching misses encoded and split values, and short ones match unrelated text | [Secret requests][432] |
+| Codex's secret questions: hidden input, and an answer the Thread log doesn't record | L2 | Only native Codex sends them | [Secret requests][432] |
 | `op://` references through the `op` CLI | L3 | The owner seeds secrets from env today | [Automation placement][30] |
 | Quota per billing provider from harness reports, `agy usage`, and an HTTP source | v1 | The owner switches harnesses on limits | [Automation placement][30] |
 | Cost and tokens page (filters, timeline, totals, by type, by model and day) | v1 | The prototype pulled it into v1 | [Pages][52] |
@@ -296,3 +301,4 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 [130]: https://github.com/soodoh/stead/issues/130
 [132]: https://github.com/soodoh/stead/issues/132
 [140]: https://github.com/soodoh/stead/issues/140
+[432]: https://github.com/soodoh/stead/issues/432
