@@ -243,6 +243,14 @@ fn a_fork_reads_what_it_inherited_and_then_its_own_turns() {
             "turn Completed"
         ]
     );
+
+    // Read from its fork point, it holds only what is its own.
+    let sessions = reader.discover().unwrap();
+    let forked = sessions
+        .iter()
+        .find(|session| session.session_id == id(FORK));
+    let at = forked.unwrap().fork.as_ref().unwrap().at.clone().unwrap();
+    assert_eq!(outline(&reader.read(&id(FORK), Some(&at)).unwrap()), own);
 }
 
 #[test]
