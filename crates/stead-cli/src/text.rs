@@ -2,7 +2,7 @@
 //! made safe for a terminal, and wrapping by display width.
 
 use serde_json::Value;
-use stead_protocol::thread_log::{InterruptReason, ItemStatus, TurnOutcome};
+use stead_protocol::thread_log::{InterruptReason, ItemKind, ItemStatus, TurnOutcome};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -30,6 +30,16 @@ pub(crate) fn wire_name(value: &impl serde::Serialize) -> String {
         Ok(Value::String(name)) => name,
         _ => "unknown".to_owned(),
     }
+}
+
+/// The name of an item's kind, in words.
+pub(crate) fn kind_name(kind: &ItemKind) -> String {
+    match serde_json::to_value(kind) {
+        Ok(Value::Object(fields)) => fields.get("type").map(wire_name),
+        _ => None,
+    }
+    .unwrap_or_else(|| "unknown".to_owned())
+    .replace('_', " ")
 }
 
 /// `text` without terminal escape sequences and control characters, newlines and tabs

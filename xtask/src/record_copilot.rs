@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::record::{SILENCE_LIMIT, environment, literals};
+use crate::record::{SILENCE_LIMIT, environment, literals, pin_events};
 use crate::scrub::{self, Literal};
 
 const FIXTURES: &str = "crates/stead-harness/fixtures/copilot";
@@ -41,7 +41,12 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     recorded?;
-    pin_events(root, &version)
+    pin_events(
+        root,
+        "copilot_reader",
+        "recorded_events_match",
+        &format!("copilot/{version}"),
+    )
 }
 
 /// The version `copilot --version` reports, such as `1.0.129`.
@@ -292,28 +297,4 @@ fn read_message(output: &mut impl BufRead) -> std::io::Result<Value> {
     let mut body = vec![0; length];
     output.read_exact(&mut body)?;
     serde_json::from_slice(&body).map_err(std::io::Error::other)
-}
-
-/// Writes the Harness events of the new sessions beside them, through the reader test.
-fn pin_events(root: &Path, version: &str) -> Result<(), String> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = Process::new(cargo)
-        .args([
-            "test",
-            "--locked",
-            "-p",
-            "stead-harness",
-            "--test",
-            "copilot_reader",
-        ])
-        .args(["--", "--exact", "recorded_events_match"])
-        .env("UPDATE_HARNESS_EVENTS", format!("copilot/{version}"))
-        .current_dir(root)
-        .status()
-        .map_err(|err| format!("cargo test: {err}"))?;
-    if !status.success() {
-        return Err(format!("reading the recording of {version} failed"));
-    }
-    println!("Review the diff of the sessions and their events before committing.");
-    Ok(())
 }

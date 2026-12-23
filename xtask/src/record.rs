@@ -1,13 +1,13 @@
-//! `cargo xtask record-harness <harness> <scenario>`: drives a real Harness and commits what
+//! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what
 //! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
-//! `record_copilot` covers Copilot, whose session files are recorded. The rest of this module
-//! drives Claude through its adapter.
+//! `copilot` is recorded from its session files, in `record_copilot.rs`, and `opencode`
+//! from its database, in `record_opencode.rs`.
 //!
-//! The adapter writes everything that goes to the Harness, so a replay of the transcript must
-//! write the same bytes. The format is described in
-//! `crates/stead-harness/tests/claude_replay.rs`.
+//! Claude is driven through its adapter. The adapter writes everything that goes to the
+//! Harness, so a replay of the transcript must write the same bytes. The format is
+//! described in `crates/stead-harness/tests/claude_replay.rs`.
 //!
-//! Recording spends real tokens, on a cheap model, with the user's own login.
+//! Recording Claude spends real tokens, on a cheap model, with the user's own login.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ use stead_harness::launch::HeadlessLaunchRequest;
 use uuid::Uuid;
 
 use crate::record_copilot;
+use crate::record_opencode;
 use crate::scrub::{self, Literal};
 
 struct Scenario {
@@ -130,14 +131,16 @@ pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     match harness {
-        "claude" => {}
-        "copilot" => return record_copilot::run(root, scenario),
-        _ => {
-            return Err(format!(
-                "unknown harness {harness:?}; known: claude, copilot"
-            ));
-        }
+        "claude" => run_claude(root, scenario),
+        "copilot" => record_copilot::run(root, scenario),
+        "opencode" => record_opencode::run(root, scenario),
+        _ => Err(format!(
+            "unknown harness {harness:?}; known: claude, copilot, opencode"
+        )),
     }
+}
+
+fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
     let known = || SCENARIOS.iter().map(|known| known.name);
     let scenario = SCENARIOS
         .iter()
@@ -179,7 +182,12 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(&path, transcript).map_err(io)?;
     println!("Wrote {}", path.display());
-    pin_events(root, &format!("{version}/{}", scenario.name))
+    pin_events(
+        root,
+        "claude_replay",
+        "recorded_events_and_wire_bytes_match",
+        &format!("{version}/{}", scenario.name),
+    )
 }
 
 /// The version `claude --version` reports, such as `2.1.348`.
@@ -438,7 +446,7 @@ pub(crate) fn environment() -> impl Iterator<Item = (String, String)> {
 
 /// What this machine would put on the wire: the working directory, the user's home and
 /// configuration directories, and the secrets in `environment`.
-pub(crate) fn literals(
+pub fn literals(
     work: &Path,
     home: Option<&Path>,
     config: Option<&Path>,
@@ -481,19 +489,13 @@ pub(crate) fn literals(
     literals
 }
 
-/// Writes the Harness events of the new transcript beside it, through the replay test.
-fn pin_events(root: &Path, transcript: &str) -> Result<(), String> {
+/// Writes the Harness events of the new transcript beside it, through `name`, the test in
+/// `tests/<test>.rs` that pins them.
+pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = Process::new(cargo)
-        .args([
-            "test",
-            "--locked",
-            "-p",
-            "stead-harness",
-            "--test",
-            "claude_replay",
-        ])
-        .args(["--", "--exact", "recorded_events_and_wire_bytes_match"])
+        .args(["test", "--locked", "-p", "stead-harness", "--test", test])
+        .args(["--", "--exact", name])
         .env("UPDATE_HARNESS_EVENTS", transcript)
         .current_dir(root)
         .status()
