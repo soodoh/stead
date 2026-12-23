@@ -354,6 +354,102 @@ fn a_message_sent_mid_turn_joins_it_and_copilots_own_are_left_out() {
     );
 }
 
+fn tool(number: u32, kind: &str, data: &str) -> String {
+    line(number, kind, "", data)
+}
+
+#[test]
+fn a_turn_that_autopilot_marks_done_is_completed() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        line(
+            2,
+            "assistant.message",
+            "",
+            r#"{"messageId":"m","content":"","toolRequests":[{"name":"task_complete"}]}"#,
+        ),
+        tool(
+            3,
+            "tool.execution_start",
+            r#"{"toolCallId":"c","toolName":"task_complete","arguments":{}}"#,
+        ),
+        tool(
+            4,
+            "tool.execution_complete",
+            r#"{"toolCallId":"c","success":true}"#,
+        ),
+        line(5, "session.task_complete", "", r#"{"success":true}"#),
+        turn_end(6),
+        line(7, "session.shutdown", "", "{}"),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "tool task_complete Other \"task_complete\"",
+            "tool_finished Completed",
+            "turn_finished Completed",
+        ]
+    );
+}
+
+#[test]
+fn a_command_the_user_runs_is_a_tool_call_in_a_turn_of_its_own() {
+    let home = TempHome::new();
+    let log = [
+        tool(
+            1,
+            "tool.user_requested",
+            r#"{"toolCallId":"c","toolName":"bash","arguments":{"command":"echo hi"}}"#,
+        ),
+        tool(
+            2,
+            "tool.execution_complete",
+            r#"{"toolCallId":"c","success":true,"isUserRequested":true,"result":{"content":"hi"}}"#,
+        ),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "tool bash Command \"echo hi\"",
+            "tool_finished Completed",
+            "turn_finished Completed",
+        ]
+    );
+}
+
+#[test]
+fn an_error_the_agent_recovers_from_does_not_end_the_turn() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        line(2, "session.error", "", r#"{"message":"rate limited"}"#),
+        line(
+            3,
+            "user.message",
+            "",
+            r#"{"content":"continue","isAutopilotContinuation":true}"#,
+        ),
+        reply(4, "done"),
+        turn_end(5),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "assistant \"done\"",
+            "turn_finished Completed",
+        ]
+    );
+}
+
 #[test]
 fn older_history_moved_to_a_numbered_file_is_read_before_the_newer() {
     let home = TempHome::new();
@@ -518,7 +614,8 @@ fn event_lines(version: &Path, session: &str) -> String {
 }
 
 /// `events/<session>.jsonl` beside `session-state/` pins the events. After a deliberate change
-/// to them, rewrite them with `UPDATE_HARNESS_EVENTS=copilot/<version>` and review the diff.
+/// to them, rewrite them with `UPDATE_HARNESS_EVENTS=copilot/<version>` and
+/// `--test copilot_reader`, and review the diff.
 #[test]
 fn recorded_events_match() {
     let fixtures = home().parent().unwrap().to_owned();

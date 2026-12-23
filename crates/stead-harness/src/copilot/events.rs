@@ -21,7 +21,7 @@ pub(super) fn map(records: &[Record]) -> Vec<(usize, SessionEvent)> {
     let mut mapper = Mapper::default();
     for (index, record) in records.iter().enumerate() {
         mapper.index = index;
-        mapper.record(record);
+        mapper.record(record, &records[index + 1..]);
     }
     mapper.events
 }
@@ -40,12 +40,14 @@ struct Mapper {
     prompts: HashMap<String, String>,
     /// The Subagent each tool call started.
     subagents: HashMap<String, SubagentScope>,
-    /// What each Subagent said last.
-    said: HashMap<SubagentScope, String>,
+    /// The last reply of each Subagent.
+    last_replies: HashMap<SubagentScope, String>,
+    /// The tool call of a command the user ran while the agent was idle.
+    user_call: Option<String>,
 }
 
 impl Mapper {
-    fn record(&mut self, record: &Record) {
+    fn record(&mut self, record: &Record, later: &[Record]) {
         let scope = self.scope(record);
         match record.kind.as_str() {
             "user.message" => self.user_message(record, scope),
@@ -56,6 +58,15 @@ impl Mapper {
                 }
             }
             "tool.execution_start" => self.tool_started(record, scope),
+            // A command the user runs has no `execution_start`.
+            "tool.user_requested" => {
+                if scope.is_none() && !self.turn_open {
+                    self.user_call = record.text("toolCallId").map(str::to_owned);
+                }
+                self.tool_started(record, scope);
+            }
+            // Autopilot ends the Turn with a tool call rather than a reply.
+            "session.task_complete" if scope.is_none() => self.answered = true,
             "tool.execution_complete" => self.tool_finished(record, scope),
             "subagent.started" => self.subagent_started(record),
             "subagent.completed" => {
@@ -71,7 +82,7 @@ impl Mapper {
                 self.subagent_finished(record, SubagentOutcome::Failed { error });
             }
             "abort" if scope.is_none() => self.finish_turn(record, TurnOutcome::Interrupted),
-            "session.error" if scope.is_none() => {
+            "session.error" if scope.is_none() && !carries_on(later) => {
                 let error = record.text("message").unwrap_or_default().to_owned();
                 self.finish_turn(record, TurnOutcome::Failed { error });
             }
@@ -191,7 +202,7 @@ impl Mapper {
             .filter(|text| !text.trim().is_empty())
         {
             if let Some(scope) = &scope {
-                self.said.insert(scope.clone(), delta.to_owned());
+                self.last_replies.insert(scope.clone(), delta.to_owned());
             }
             let message_id = MessageId::new(id);
             let kinds = [
@@ -217,7 +228,10 @@ impl Mapper {
         if scope.is_none() {
             self.start_turn(record);
         }
-        self.calls.insert(call.to_owned(), scope.clone());
+        // A command the user ran may be followed by its `execution_start` too.
+        if self.calls.insert(call.to_owned(), scope.clone()).is_some() {
+            return;
+        }
         let name = record.text("toolName").unwrap_or_default();
         let input = record.data["arguments"].clone();
         if let Some(prompt) = input["prompt"].as_str() {
@@ -265,6 +279,10 @@ impl Mapper {
             result: output.map(|text| json!(text)),
         };
         self.emit(record, scope, kind);
+        if self.user_call.as_deref() == Some(call) {
+            self.user_call = None;
+            self.finish_turn(record, TurnOutcome::Completed);
+        }
     }
 
     /// The Subagent that a `subagent.*` record is about.
@@ -315,12 +333,27 @@ impl Mapper {
             return;
         };
         let kind = EventKind::SubagentFinished {
-            result: self.said.get(&subagent).cloned(),
+            result: self.last_replies.get(&subagent).cloned(),
             subagent,
             outcome,
         };
         self.emit(record, self.starter(record), kind);
     }
+}
+
+/// Whether the agent goes on after an error, as it does after a rate limit that Copilot gets
+/// around by changing model, before anything else starts or ends its process.
+fn carries_on(later: &[Record]) -> bool {
+    later
+        .iter()
+        .filter(|record| record.agent_id.is_none())
+        .find_map(|record| match record.kind.as_str() {
+            "assistant.message" | "tool.execution_start" => Some(true),
+            "abort" | "session.shutdown" | "session.resume" => Some(false),
+            "user.message" if record.data["delivery"] == "idle" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// A file or other thing the user attached.

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::record::{SILENCE_LIMIT, literals};
+use crate::record::{SILENCE_LIMIT, environment, literals};
 use crate::scrub::{self, Literal};
 
 const FIXTURES: &str = "crates/stead-harness/fixtures/copilot";
@@ -65,7 +65,7 @@ struct Scratch {
     /// `COPILOT_HOME`, so that the recording stays out of the user's own sessions.
     home: PathBuf,
     /// `HOME` when the recording needs no login, to keep the user's own setup off the wire.
-    user: Option<PathBuf>,
+    user_home: Option<PathBuf>,
 }
 
 impl Scratch {
@@ -79,8 +79,8 @@ impl Scratch {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        if let Some(user) = &self.user {
-            command.env("HOME", user);
+        if let Some(user_home) = &self.user_home {
+            command.env("HOME", user_home);
         }
         command
     }
@@ -97,7 +97,7 @@ fn record(root: &Path, scratch: &Path, version: &str) -> Result<(), String> {
     let dirs = Scratch {
         work: scratch.join("work"),
         home: scratch.join("home"),
-        user: provider.as_ref().map(|_| scratch.join("user")),
+        user_home: provider.as_ref().map(|_| scratch.join("user")),
     };
     std::fs::write(dirs.work.join("notes.txt"), "12\n7\n30\n").map_err(io)?;
 
@@ -125,13 +125,11 @@ fn record(root: &Path, scratch: &Path, version: &str) -> Result<(), String> {
         return Err("the model used no sub-agent; record again".to_owned());
     }
 
-    let environment = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
     let mut private = literals(
         &dirs.work,
         std::env::home_dir().as_deref(),
         None,
-        environment,
+        environment(),
     );
     let mut add = |text: &str, placeholder: &str, is_path: bool| {
         private.push(Literal {

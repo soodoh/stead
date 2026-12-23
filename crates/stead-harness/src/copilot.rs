@@ -143,7 +143,7 @@ fn describe(session_id: NativeSessionId, dir: &Path) -> DiscoveredSession {
         session.created_at = session
             .created_at
             .or_else(|| start.text("startTime").and_then(timestamp));
-        // A headless run that carries on for another session names it.
+        // A helper a session starts to carry on after it, such as `rem-agent`, names it.
         session.parent = start
             .text("detachedFromSpawningParentSessionId")
             .map(|parent| ParentLink {

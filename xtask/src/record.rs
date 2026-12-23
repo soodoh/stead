@@ -162,14 +162,11 @@ pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&scratch);
     // The default one is under the home directory, which is replaced anyway.
     let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-    // A variable that isn't UTF-8 can't appear on the wire, which is JSON.
-    let environment = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
     let literals = literals(
         &work,
         std::env::home_dir().as_deref(),
         config.as_deref(),
-        environment,
+        environment(),
     );
     let transcript = scrub::transcript(&recorded?, &literals)?;
 
@@ -430,6 +427,12 @@ fn forget_sessions(work: &Path) {
         // The working directory's name is unique to this recording, and so is this one.
         let _ = std::fs::remove_dir_all(config.join("projects").join(project_dir_name(work)));
     }
+}
+
+/// The environment variables that could appear on the wire, which is JSON: the UTF-8 ones.
+pub(crate) fn environment() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 }
 
 /// What this machine would put on the wire: the working directory, the user's home and

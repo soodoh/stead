@@ -101,7 +101,7 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
 /// `session-state/`, which is scrubbed too, and its text.
 ///
 /// Unlike a Claude transcript, the session files keep their clocks, which the reader reports.
-/// The prompts Copilot wrote for the model are blanked: they describe the recording machine, and
+/// The model provider's request ids and reasoning payloads are blanked, and the prompts Copilot wrote for the model are blanked: they describe the recording machine, and
 /// they are GitHub's text.
 pub fn copilot_files(
     files: &[(String, String)],
@@ -147,6 +147,13 @@ fn copilot_blanked(kind: &str, path: &[String], key: &str, value: &str) -> Optio
         ("session.usage_checkpoint", "modelCacheState" | "promptCacheBreakState") if in_data => {
             "[]"
         }
+        // Ids that the model provider gave the account's requests.
+        (
+            _,
+            "apiCallId" | "clientRequestId" | "providerCallId" | "requestId" | "serviceRequestId"
+            | "usageId",
+        ) if value.starts_with('"') => "\"redacted\"",
+        (_, "reasoningBlocks" | "serverTools") if value.starts_with('{') => "{}",
         // The account's usage limits and the user's GitHub login.
         (_, "quotaSnapshots") => "{}",
         (_, "actorLogin") if value.starts_with('"') => "\"\"",
@@ -790,7 +797,7 @@ mod tests {
                     ),
                     r#"{"type":"system.message","data":{"content":"prompt","contentBlocks":[{"content":"x"}],"metadata":{"os":"x"}}}"#.to_owned(),
                     r#"{"type":"user.message","data":{"content":"hi","transformedContent":"<now>hi","actorLogin":"ann"}}"#.to_owned(),
-                    r#"{"type":"assistant.message","data":{"content":"prompt","reasoningOpaque":"abc"}}"#.to_owned(),
+                    r#"{"type":"assistant.message","data":{"content":"prompt","reasoningOpaque":"abc","apiCallId":"gen-1","serviceRequestId":"s","reasoningBlocks":{"blocks":["x"]}}}"#.to_owned(),
                 ]
                 .map(|line| line + "\n")
                 .concat(),
@@ -815,7 +822,7 @@ mod tests {
                         ),
                         r#"{"type":"system.message","data":{"content":"","contentBlocks":[],"metadata":{}}}"#.to_owned(),
                         r#"{"type":"user.message","data":{"content":"hi","transformedContent":"","actorLogin":""}}"#.to_owned(),
-                        r#"{"type":"assistant.message","data":{"content":"prompt","reasoningOpaque":"redacted"}}"#.to_owned(),
+                        r#"{"type":"assistant.message","data":{"content":"prompt","reasoningOpaque":"redacted","apiCallId":"redacted","serviceRequestId":"redacted","reasoningBlocks":{}}}"#.to_owned(),
                     ]
                     .map(|line| line + "\n")
                     .concat(),
