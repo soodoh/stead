@@ -55,6 +55,7 @@ fn a_subscribe_with_a_cursor_names_the_thread_and_where_the_client_stopped() {
                 stream: Stream::ThreadLog {
                     thread_id: ThreadId::new(THREAD),
                     cursor: Some(cursor(12)),
+                    tail: None,
                 },
             },
         }),
@@ -85,6 +86,7 @@ fn a_subscribe_without_a_cursor_leaves_it_out() {
                 stream: Stream::ThreadLog {
                     thread_id: ThreadId::new(THREAD),
                     cursor: None,
+                    tail: None,
                 },
             },
         }),
@@ -95,6 +97,93 @@ fn a_subscribe_without_a_cursor_leaves_it_out() {
                 "type": "subscribe",
                 "subscription_id": 9,
                 "stream": { "type": "thread_log", "thread_id": THREAD },
+            },
+        }),
+    );
+}
+
+#[test]
+fn a_subscribe_to_a_tail_window_says_how_many_items() {
+    assert_golden(
+        ControlFrame::Request(Request {
+            id: 4,
+            client_request_id: None,
+            body: RequestBody::Subscribe {
+                subscription_id: 9,
+                stream: Stream::ThreadLog {
+                    thread_id: ThreadId::new(THREAD),
+                    cursor: Some(cursor(12)),
+                    tail: Some(50),
+                },
+            },
+        }),
+        json!({
+            "type": "request",
+            "id": 4,
+            "body": {
+                "type": "subscribe",
+                "subscription_id": 9,
+                "stream": {
+                    "type": "thread_log",
+                    "thread_id": THREAD,
+                    "cursor": { "epoch": EPOCH, "seq": 12 },
+                    "tail": 50,
+                },
+            },
+        }),
+    );
+}
+
+#[test]
+fn a_page_request_names_the_item_to_page_back_from() {
+    let body = RequestBody::ThreadLogPage {
+        subscription_id: 9,
+        before: ItemId::new("01KCRT0000ITEM000000000004"),
+        limit: 50,
+    };
+    assert!(!body.mutates());
+    assert_golden(
+        ControlFrame::Request(Request {
+            id: 6,
+            client_request_id: None,
+            body,
+        }),
+        json!({
+            "type": "request",
+            "id": 6,
+            "body": {
+                "type": "thread_log_page",
+                "subscription_id": 9,
+                "before": "01KCRT0000ITEM000000000004",
+                "limit": 50,
+            },
+        }),
+    );
+}
+
+#[test]
+fn a_page_carries_folded_items_and_whether_there_are_older_ones() {
+    assert_golden(
+        ControlFrame::Response(Response {
+            id: 6,
+            outcome: stead_protocol::request::Outcome::Result(ResponseBody::ThreadLogPage {
+                items: vec![message("I'll run the tests.")],
+                has_older: true,
+            }),
+        }),
+        json!({
+            "type": "response",
+            "id": 6,
+            "result": {
+                "type": "thread_log_page",
+                "items": [{
+                    "id": "01KCRT0000ITEM000000000003",
+                    "session_index": 0,
+                    "origin": "live",
+                    "type": "assistant_message",
+                    "text": "I'll run the tests.",
+                }],
+                "has_older": true,
             },
         }),
     );
@@ -176,6 +265,8 @@ fn the_stream_error_codes() {
         (ErrorCode::UnknownThread, "unknown_thread"),
         (ErrorCode::SubscriptionIdInUse, "subscription_id_in_use"),
         (ErrorCode::UnknownSubscription, "unknown_subscription"),
+        (ErrorCode::UnknownItem, "unknown_item"),
+        (ErrorCode::ItemTooLarge, "item_too_large"),
     ];
     for (code, name) in codes {
         assert_eq!(serde_json::to_value(code).unwrap(), json!(name));

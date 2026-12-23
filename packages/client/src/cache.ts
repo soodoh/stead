@@ -44,19 +44,25 @@ function notifySet(listeners: Set<ExternalStoreListener> | undefined): void {
 	}
 }
 
+/** How much of its Thread log a subscription holds: more ranks higher. */
+function coverage(state: ThreadLogState): number {
+	if (!state.hasSnapshotBase) {
+		return 0;
+	}
+	return state.isTailWindow ? 1 : 2;
+}
+
 /**
  * Whether `candidate` should replace `current` as a Thread's representative. The choice
  * is sticky, so subscriptions catching up in turn cannot move the Thread backwards: only
- * a subscription with a snapshot base replaces one without.
+ * a subscription that holds more of the log replaces it. A snapshot base holds more than
+ * none, and the whole log more than a tail window.
  */
 function replacesRepresentative(
 	current: ThreadLogState | undefined,
 	candidate: ThreadLogState,
 ): boolean {
-	return (
-		current === undefined ||
-		(candidate.hasSnapshotBase && !current.hasSnapshotBase)
-	);
+	return current === undefined || coverage(candidate) > coverage(current);
 }
 
 /** Picks a representative subscription for `threadId` from `subscriptions`. */
@@ -146,9 +152,9 @@ export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
 
 	/**
 	 * Synchronizes one subscription's folded state into the cache.
-	 * No-ops when the subscription already holds the same `threadId`, `cursor`, `items`, and
-	 * `hasSnapshotBase`. The Thread's entry stays on its current subscription unless only the
-	 * new one has a snapshot base.
+	 * No-ops when the subscription already holds the same `threadId`, `cursor`, `items`,
+	 * `hasSnapshotBase` and `isTailWindow`. The Thread's entry stays on its current
+	 * subscription unless the new one holds more of the log.
 	 */
 	syncSubscription(state: ThreadLogState): void {
 		const prev = this.snapshot.subscriptions.get(state.subscriptionId);
@@ -157,7 +163,8 @@ export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
 			prev.threadId === state.threadId &&
 			cursorsEqual(prev.cursor, state.cursor) &&
 			prev.items === state.items &&
-			prev.hasSnapshotBase === state.hasSnapshotBase
+			prev.hasSnapshotBase === state.hasSnapshotBase &&
+			prev.isTailWindow === state.isTailWindow
 		) {
 			return;
 		}
@@ -171,6 +178,7 @@ export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
 					: undefined,
 			items: state.items,
 			hasSnapshotBase: state.hasSnapshotBase,
+			isTailWindow: state.isTailWindow,
 		};
 
 		const nextSubscriptions = new Map(this.snapshot.subscriptions);
