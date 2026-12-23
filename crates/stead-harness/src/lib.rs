@@ -19,6 +19,7 @@
 //!   protocol.
 //! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension.
 //! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
+//! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
@@ -34,6 +35,7 @@ pub mod event;
 mod id;
 mod jsonl;
 pub mod launch;
+pub mod opencode;
 pub mod pi;
 pub mod reader;
 pub mod request;
@@ -63,6 +65,7 @@ pub use launch::{
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport, StateFile,
     TakeoverLaunchRequest, UsageWindow,
 };
+pub use opencode::OpencodeReader;
 pub use pi::PiAdapter;
 pub use reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,

@@ -8,7 +8,7 @@
 			"id": "01KCRT0000ITEM000000000013",
 			"session_index": 0,
 			"origin": "live",
-			"type": "plan",
+			"type": "recipe",
 			"steps": ["Read the test", "Fix the bug"]
 		}
 	}

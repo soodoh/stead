@@ -508,6 +508,16 @@ fn show_prints_the_folded_items_as_text_or_as_a_json_array() {
     assert_eq!(items[3]["turn_id"], "t1");
 }
 
+#[test]
+fn show_names_an_item_it_does_not_show_yet() {
+    let world = World::new("thread-show-named");
+    world.append([create(1, None, "n1", json!({ "type": "takeover_started" }))]);
+
+    let output = world.stead(&["thread", "show", "--thread", THREAD]);
+    assert_exit(&output, 0);
+    assert_eq!(stdout(&output), "item: takeover started\n");
+}
+
 /// A running `show --follow`, and the standard output it has written so far.
 struct Following {
     child: Child,
