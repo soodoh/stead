@@ -72,6 +72,10 @@ _Avoid_: conversion, transfer
 Starting a new **Thread** from a chosen point in another **Thread**'s **Thread log**. The new Thread remembers where it came from.
 _Avoid_: branch, clone, copy
 
+**Side chat**:
+A **Fork** that shares its parent's **Worktree**, for asking something without adding to the parent's conversation.
+_Avoid_: aside, sub-thread
+
 **Rewind**:
 Taking a **Thread** back to an earlier point in its conversation. Everything after that point stays in the **Thread log**, marked as rewound, rather than being deleted.
 _Avoid_: undo, rollback, revert
@@ -105,6 +109,18 @@ _Avoid_: settle, close, complete, hide, delete (deleting removes the **Thread** 
 **Draft**:
 Text written in a **Thread**'s composer but not yet sent, kept per Thread. A new Thread with no message yet is an empty draft.
 _Avoid_: unsent message, pending prompt
+
+**Pending message**:
+A message sent while a **Turn** runs that the agent hasn't read yet, whether **Steady** still holds it or the **Harness** has it.
+_Avoid_: queued message (when the **Harness** already has it)
+
+**Attachment**:
+A file the user adds to a message, or an image a tool returns, that **Steady** keeps with the **Thread**.
+_Avoid_: upload
+
+**Suggested reply**:
+A next message that Stead offers in an empty composer. It is never sent unless the user accepts it.
+_Avoid_: prompt suggestion, autocomplete
 
 **Needs you**:
 Everything waiting on the user's answer before work can go on: a workflow's question, a **Run** that ran out of retries, and a **Thread**'s approval request, question or **Secret request**. Each item can be answered from any device.
