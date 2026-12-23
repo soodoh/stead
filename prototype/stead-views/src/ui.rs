@@ -73,7 +73,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     use crate::conv::*;
     let tl = &app.tl;
     let play = if tl.sim.t >= tl.sim.end { "replay" } else if tl.paused { "play" } else { "pause" };
-    let sw: [(u8, String); 9] = [(6, crate::sim::SCENES[tl.scene].into()), (10, format!("{play} {}", dur(tl.sim.t))), (2, GROUPS[tl.group].into()), (3, format!("agents {}", CARDS[tl.cards])), (8, FILTERS[tl.filter].into()), (4, format!("motion {}", MOTION[tl.motion])), (9, format!("text {}", crate::sim::RATES[tl.rate])), (5, format!("{:?}", app.keys.preset).to_lowercase()), (7, size)];
+    let sw: [(u8, String); 9] = [(6, crate::sim::SCENES[tl.scene].into()), (10, format!("{play} {}", dur(tl.sim.t))), (2, format!("preset {}", preset(tl).map_or("custom", |p| PRESETS[p].0))), (3, format!("agents {}", VALUES[SUBAGENTS][tl.set[SUBAGENTS]])), (8, "all settings".into()), (4, format!("motion {}", MOTION[tl.motion])), (9, format!("text {}", crate::sim::RATES[tl.rate])), (5, format!("{:?}", app.keys.preset).to_lowercase()), (7, size)];
     let mut l: Vec<Span> = vec![" PROTOTYPE ".bold().fg(Color::Black).bg(Color::Yellow)];
     let mut x = bar.x + 11;
     for (i, (n, t)) in sw.into_iter().enumerate() {
@@ -723,6 +723,9 @@ fn thread(f: &mut Frame, body: Rect, app: &App, v: &View, id: usize, nar: bool) 
     crate::compui::draw_composer(f, comp, app, v, id, &parts);
     statusline(f, status, app, id, nar);
     crate::compui::draw_popover(f, body, comp, app, v, id);
+    if id == 1 {
+        crate::conv::draw_menu(f, body, app);
+    }
 }
 
 fn timeline(app: &App, id: usize, w: usize, expanded: bool) -> Vec<Line<'static>> {

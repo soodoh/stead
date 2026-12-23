@@ -116,6 +116,7 @@ pub enum Hit {
     /// The running-work line above the composer (usize::MAX) or a row of its list.
     Running(usize),
     Newest,
+    ConvMenu(usize),
     Send,
     Pane(usize, tabs::Leaf),
     Tab(usize),
@@ -1092,7 +1093,7 @@ impl App {
                 return;
             }
         }
-        if self.tid() == Some(1) && self.pending.is_empty() && self.v().picker.is_none() && self.v().options.is_none() && (conv::list_key(self, k) || self.v().focus == Focus::Timeline && self.comps.get(&1).is_none_or(|c| c.psel.is_none()) && conv::key(self, k)) {
+        if self.tid() == Some(1) && self.pending.is_empty() && self.v().picker.is_none() && self.v().options.is_none() && (conv::over_key(self, k) || conv::list_key(self, k) || self.v().focus == Focus::Timeline && self.comps.get(&1).is_none_or(|c| c.psel.is_none()) && conv::key(self, k)) {
             return;
         }
         if self.pending.is_empty() && self.v().picker.is_none() && self.v().options.is_none() && self.comp_key(k) {
@@ -1174,6 +1175,7 @@ impl App {
                     conv::list_key(self, KeyEvent::from(KeyCode::Enter));
                 }
                 Hit::Newest => self.tl.hold.set(None),
+                Hit::ConvMenu(i) => conv::click_menu(self, i),
                 Hit::Pop(i) => self.comp_click_item(i),
                 Hit::Pend(i) => self.comp_click_pending(i),
                 Hit::Composer => {

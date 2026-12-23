@@ -1,6 +1,6 @@
-//! PROTOTYPE conversation (soodoh/stead#445): three ways to show an agent working, in the
-//! real Thread view, over a scripted Turn. F2 A folded lines, B one line and a live panel,
-//! C a full list until the Turn ends. Throwaway.
+//! PROTOTYPE conversation (soodoh/stead#445): an agent working, in the
+//! real Thread view, over a scripted Turn. One setting per kind of thing; the first round's
+//! A, B and C are combinations of them. Throwaway.
 
 use crate::comp::{Comp, SIZES};
 use crate::md;
@@ -21,10 +21,17 @@ const ACCENT: Color = Color::Cyan;
 type L = Line<'static>;
 type S = Span<'static>;
 
-pub const GROUPS: [&str; 3] = ["A folded", "B live panel", "C full list"];
-pub const CARDS: [&str; 3] = ["cards", "rows", "side by side"];
+pub const THINKING: usize = 0;
+pub const TOOLS: usize = 1;
+pub const OUTPUT: usize = 2;
+pub const SUBAGENTS: usize = 3;
+pub const MESSAGES: usize = 4;
+pub const FINISHED: usize = 5;
+pub const NAMES: [&str; 6] = ["thinking", "tools", "output", "subagents", "messages", "finished"];
+pub const VALUES: [&[&str]; 6] = [&["collapse", "show", "hide"], &["group", "list", "failed", "hide"], &["inline", "panel", "hide"], &["rows", "cards", "hide"], &["show", "hide"], &["fold", "keep_messages", "open"]];
+/// Only the menu knows these: choosing one writes the six keys.
+pub const PRESETS: [(&str, [usize; 6]); 4] = [("default", [0; 6]), ("panel", [0, 0, 1, 0, 0, 0]), ("full", [1, 1, 0, 0, 0, 2]), ("zen", [2, 3, 2, 2, 1, 0])];
 pub const MOTION: [&str; 3] = ["full", "reduced", "off"];
-pub const FILTERS: [&str; 4] = ["show all", "hide successful", "hide all tools", "Zen"];
 
 /// What a drawn line belongs to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -44,13 +51,15 @@ pub struct Row {
 pub struct Tl {
     pub sim: Sim,
     pub scene: usize,
-    pub group: usize,
-    pub cards: usize,
+    /// The six keys of [conversation], as indexes into VALUES.
+    pub set: [usize; 6],
     pub motion: usize,
-    pub filter: usize,
+    pub menu: Option<usize>,
+    pub find: Option<String>,
+    pub query: String,
+    pub at: usize,
     pub rate: usize,
     pub paused: bool,
-    /// Live output lines; 0 means by height.
     pub lines: usize,
     pub open: HashMap<Key, bool>,
     pub sel: Option<Key>,
@@ -67,8 +76,6 @@ pub struct Tl {
     pub pend_g: bool,
     pub busy: bool,
     pub was_working: bool,
-    /// Which card of a side-by-side row the cursor is on.
-    pub col: usize,
     pub bytes: f64,
     pub fps: f64,
 }
@@ -100,7 +107,7 @@ fn shimmer(s: &str, tl: &Tl) -> Vec<S> {
 fn spin(tl: &Tl) -> S {
     let g = match tl.motion {
         0 => ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(tl.sim.t / 90.0).max(0.0) as usize % 10],
-        1 => ["●", "○"][(tl.sim.t / 1e3).max(0.0) as usize % 2],
+        1 => ["⠋", "⠹", "⠴", "⠇"][(tl.sim.t / 500.0).max(0.0) as usize % 4],
         _ => "●",
     };
     g.fg(Color::Yellow)
@@ -202,6 +209,32 @@ impl<'a> R<'a> {
         e <= self.t && (e <= self.ft || s > self.ft)
     }
 
+    /// A thought: its own section. Live it shows its last lines, then folds to one.
+    fn think(&mut self, i: &It, ind: usize, w: usize, all: bool) {
+        let key = Key::It(i.id);
+        let k = Some(key);
+        let full = self.tl.set[THINKING] == 1 && !all;
+        let open = self.tl.open.get(&key).copied().unwrap_or(full);
+        let (txt, _) = self.tl.sim.text(i);
+        let over = self.over(i.s, i.e);
+        let time = dur(i.e.min(self.t) - i.s);
+        let mut v = vec![];
+        if i.e > self.t {
+            v.extend(shimmer("Thinking", self.tl));
+            v.push(format!(" · {time}").fg(DIM));
+        } else {
+            v.push(format!("Thought for {time}{}", if open { " ⌄" } else { " ›" }).fg(DIM));
+        }
+        self.push(ind, Line::from(v), k);
+        if open || !over {
+            let ls = md::plain(txt.trim_end(), Style::new().fg(DIM).italic(), w.saturating_sub(ind + 2));
+            let skip = if open { 0 } else { ls.len().saturating_sub(3) };
+            for l in ls.into_iter().skip(skip).filter(|l| l.width() > 0) {
+                self.push(ind + 2, l, k);
+            }
+        }
+    }
+
     fn call(&mut self, i: &It, ind: usize, w: usize, rail: &str) {
         let k = Some(Key::It(i.id));
         let live = i.e > self.t;
@@ -209,62 +242,38 @@ impl<'a> R<'a> {
         let w = w.saturating_sub(ind + rail.chars().count());
         let time = dur(i.e.min(self.t) - i.s);
         let rail_s = || S::from(rail.to_string()).fg(DIM);
-        match &i.k {
-            K::Think(_) => {
-                let (txt, _) = self.tl.sim.text(i);
-                let head = if live { "Thinking".to_string() } else { format!("Thought for {time}") };
-                let mut v = vec![rail_s()];
-                if live {
-                    v.extend(shimmer(&head, self.tl));
-                    // the sentence being thought, from its start, so it grows instead of sliding
-                    let cur = txt.trim_end();
-                    let from = cur.trim_end_matches('.').rfind(". ").map_or(0, |p| p + 2);
-                    v.push(format!("  {}", trunc(&cur[from..], w.saturating_sub(12))).fg(DIM).italic());
-                } else {
-                    v.push(head.fg(DIM));
-                }
-                self.push(ind, Line::from(v), k);
-                if open {
-                    for l in md::plain(&txt, Style::new().fg(DIM).italic(), w.saturating_sub(2)) {
-                        self.push(ind + 2, l, k);
-                    }
-                }
+        let K::Call { tool, arg: a, meta, out, ok } = &i.k else { return };
+        let bad = !ok && !live;
+        let v1 = verb(*tool, live);
+        let long = live || i.e - i.s >= 2000.0;
+        let right = match (long, live || meta.is_empty()) {
+            (true, true) => time,
+            (false, true) => String::new(),
+            (true, _) => format!("{meta} · {time}"),
+            _ => meta.to_string(),
+        };
+        let room = w.saturating_sub(v1.chars().count() + right.chars().count() + 3);
+        let a = arg(*tool, a, room);
+        let mut v = vec![rail_s()];
+        let used = 2 + v1.chars().count() + a.chars().count();
+        if live {
+            v.extend([spin(self.tl), " ".into()]);
+            v.extend(shimmer(&format!("{v1}{a}"), self.tl));
+        } else {
+            v.push(if bad { "✗ ".fg(Color::Red) } else { "  ".into() });
+            v.push(v1.fg(DIM));
+            v.push(if bad { a.fg(Color::Red) } else { a.fg(Color::Gray) });
+        }
+        v.push(" ".repeat(w.saturating_sub(used + right.chars().count())).into());
+        v.push(right.fg(if bad { Color::Red } else { DIM }));
+        self.push(ind, Line::from(v), k);
+        // live output is for commands only
+        if open || live && self.tl.set[OUTPUT] == 0 && *tool == Tool::Run {
+            let out: Vec<&str> = if live { self.sofar(i, out) } else { out.clone() };
+            let skip = out.len().saturating_sub(if open { 40 } else { self.lines });
+            for o in &out[skip..] {
+                self.push(ind, Line::from(vec![rail_s(), "  │ ".fg(DIM), outline(o, *tool, w.saturating_sub(4))]), k);
             }
-            K::Call { tool, arg: a, meta, out, ok } => {
-                let bad = !ok && !live;
-                let v1 = verb(*tool, live);
-                let right = match (live, meta.is_empty()) {
-                    (true, _) => time,
-                    (_, true) if i.e - i.s >= 2000.0 => time,
-                    (_, true) => String::new(),
-                    (_, false) if i.e - i.s >= 2000.0 => format!("{meta} · {time}"),
-                    (_, false) => meta.to_string(),
-                };
-                let room = w.saturating_sub(v1.chars().count() + right.chars().count() + 3);
-                let a = arg(*tool, a, room);
-                let mut v = vec![rail_s()];
-                let used = 2 + v1.chars().count() + a.chars().count();
-                v.push(if bad { "✗ ".fg(Color::Red) } else if live { spin(self.tl) } else { "  ".into() });
-                if live {
-                    v.push(" ".into());
-                    v.extend(shimmer(&format!("{v1}{a}"), self.tl));
-                } else {
-                    v.push(v1.fg(DIM));
-                    v.push(if bad { a.fg(Color::Red) } else { a.fg(Color::Gray) });
-                }
-                v.push(" ".repeat(w.saturating_sub(used + right.chars().count())).into());
-                v.push(right.fg(if bad { Color::Red } else { DIM }));
-                self.push(ind, Line::from(v), k);
-                let out: Vec<&str> = if live { self.sofar(i, out) } else { out.clone() };
-                if open || live && self.tl.group != 1 && matches!(tool, Tool::Run | Tool::Shell) {
-                    let max = if open { 40 } else { self.lines };
-                    let skip = out.len().saturating_sub(max);
-                    for o in &out[skip..] {
-                        self.push(ind, Line::from(vec![rail_s(), "  │ ".fg(DIM), outline(o, *tool, w.saturating_sub(4))]), k);
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -273,54 +282,47 @@ impl<'a> R<'a> {
         out[..(p * out.len() as f64) as usize].to_vec()
     }
 
-    /// Consecutive calls and thinking.
+    /// Consecutive calls.
     fn group(&mut self, g: &[&It], ind: usize, w: usize, last: bool, turn_over: bool, all: bool) {
-        let f = if all { 0 } else { self.tl.filter };
         let t = self.t;
-        if f >= 2 {
-            return;
+        let mode = if all && self.tl.set[TOOLS] > 1 { 0 } else { self.tl.set[TOOLS] };
+        let shell = |i: &It| matches!(i.k, K::Call { tool: Tool::Shell, .. });
+        match mode {
+            3 => return,
+            2 => {
+                for i in g.iter().filter(|i| i.e > t && !shell(i) || failed(i, t)) {
+                    self.call(i, ind, w, "");
+                }
+                return;
+            }
+            1 if all || !turn_over || self.tl.set[FINISHED] == 2 => {
+                for (x, i) in g.iter().enumerate() {
+                    self.call(i, ind, w, if g.len() == 1 { "" } else if x == 0 { "╭ " } else if x + 1 == g.len() && i.e <= t { "╰ " } else { "│ " });
+                }
+                return;
+            }
+            _ => {}
         }
         let k = Key::Group(g[0].id);
-        let running = g.iter().any(|i| i.e > self.t && !matches!(i.k, K::Call { tool: Tool::Shell, .. }));
-        let done = (!last || turn_over) && self.over(g[0].s, g.iter().map(|i| i.e).fold(0.0, f64::max).min(self.t));
-        if f == 1 {
-            for i in g.iter().filter(|i| i.e > t || failed(i, t)) {
-                self.call(i, ind, w, "");
-            }
-            return;
-        }
+        let done = (!last || turn_over) && self.over(g[0].s, g.iter().map(|i| i.e).fold(f64::MIN, f64::max).min(t));
         let open = self.is_open(k);
-        let bad = g.iter().filter(|i| failed(i, self.t)).count();
-        if self.tl.group == 2 && !turn_over {
-            let n = g.len();
-            for (x, i) in g.iter().enumerate() {
-                self.call(i, ind, w, if n == 1 { "  " } else if x == 0 { "╭ " } else if x + 1 == n && !running { "╰ " } else { "│ " });
-            }
-            return;
-        }
-        // A keeps showing the finished call for a moment, so its output doesn't blink away
-        let linger = |i: &&&It| i.e <= t && i.e + 700.0 > t && matches!(i.k, K::Call { tool: Tool::Run, .. });
-        let live: Vec<&It> = if done { vec![] } else { g.iter().filter(|i| i.e > self.t && !matches!(i.k, K::Call { tool: Tool::Shell, .. })).copied().collect() };
-        let past: Vec<&It> = g.iter().filter(|i| i.e <= self.t || matches!(i.k, K::Call { tool: Tool::Shell, .. })).copied().collect();
-        let mut head: Vec<S> = vec![];
+        let bad = g.iter().filter(|i| failed(i, t)).count();
+        let live: Vec<&It> = if done { vec![] } else { g.iter().filter(|i| i.e > t && !shell(i)).copied().collect() };
+        let past: Vec<&It> = g.iter().filter(|i| i.e <= t || shell(i)).copied().collect();
         let tail = if bad > 0 { format!(" · {bad} failed") } else { String::new() };
-        let arrow = if open { " ⌄" } else { " ›" };
-        if self.tl.group == 1 && !live.is_empty() {
-            let now = match &live[0].k {
-                K::Think(_) => if past.is_empty() { "Thinking" } else { "thinking" }.to_string(),
-                K::Call { tool, arg: a, .. } if past.is_empty() => format!("{}{a}", verb(*tool, true)),
-                K::Call { tool, arg: a, .. } => format!("{}{}", verb(*tool, true).to_lowercase(), a),
-                _ => String::new(),
-            };
-            let s = summary(&past, self.t);
-            let s = if s.is_empty() { now } else { format!("{s} · {now}") };
-            head.extend(shimmer(&trunc(&s, w.saturating_sub(ind + 3 + tail.chars().count())), self.tl));
+        let room = w.saturating_sub(ind + 3 + tail.chars().count());
+        let panel = self.tl.set[OUTPUT] == 1;
+        let mut head: Vec<S> = vec![];
+        if let (true, Some(K::Call { tool, arg: a, .. })) = (panel, live.first().map(|i| &i.k)) {
+            let v = verb(*tool, true);
+            let s = if past.is_empty() { format!("{v}{a}") } else { format!("{} · {}{a}", summary(&past, t), v.to_lowercase()) };
+            head.extend(shimmer(&trunc(&s, room), self.tl));
         } else if !past.is_empty() {
-            head.push(trunc(&summary(&past, self.t), w.saturating_sub(ind + 3 + tail.chars().count())).fg(DIM));
+            head.push(trunc(&summary(&past, t), room).fg(DIM));
         }
         if !head.is_empty() {
             head.push(tail.fg(Color::Red));
-            head.push(arrow.fg(DIM));
+            head.push(if open { " ⌄" } else { " ›" }.fg(DIM));
             self.push(ind, Line::from(head), Some(k));
         }
         if open {
@@ -329,23 +331,21 @@ impl<'a> R<'a> {
             }
             return;
         }
-        // failures stay visible while the Turn runs
+        // failures stay visible
         for i in past.iter().filter(|i| failed(i, t)) {
             self.call(i, ind, w, "");
         }
-        if self.tl.group == 0 {
-            if live.is_empty() && last && !turn_over {
-                if let Some(i) = g.last().filter(|i| linger(i)) {
-                    if let K::Call { out, .. } = &i.k {
-                        for o in &out[out.len().saturating_sub(self.lines)..] {
-                            self.push(ind, Line::from(vec!["  │ ".fg(DIM), outline(o, Tool::Run, w.saturating_sub(ind + 4)).fg(DIM)]), Some(k));
-                        }
-                    }
-                }
+        if panel {
+            return;
+        }
+        // the finished command's output stays a moment, so it doesn't blink away
+        if let Some(K::Call { tool: Tool::Run, out, .. }) = g.last().filter(|i| live.is_empty() && last && !turn_over && self.tl.set[OUTPUT] == 0 && i.e <= t && i.e + 700.0 > t).map(|i| &i.k) {
+            for o in &out[out.len().saturating_sub(self.lines)..] {
+                self.push(ind, Line::from(vec!["  │ ".fg(DIM), outline(o, Tool::Run, w.saturating_sub(ind + 4)).fg(DIM)]), Some(k));
             }
-            for i in live {
-                self.call(i, ind, w, "");
-            }
+        }
+        for i in live {
+            self.call(i, ind, w, "");
         }
     }
 
@@ -360,13 +360,7 @@ impl<'a> R<'a> {
         if i.e <= self.t {
             return if *stopped { "stopped".into() } else { result.to_string() };
         }
-        match self.kids(i.id).last().map(|x| &x.k) {
-            Some(K::Think(_)) => "Thinking".into(),
-            Some(K::Say(_)) => "Writing its reply".into(),
-            Some(K::Call { tool, arg, .. }) => format!("{}{arg}", verb(*tool, true)),
-            Some(K::Agent { name, .. }) => format!("Waiting for {name}"),
-            _ => "Starting".into(),
-        }
+        self.kids(i.id).last().map_or("Starting".into(), |x| doing(x))
     }
 
     fn mark(&self, i: &It) -> S {
@@ -377,15 +371,37 @@ impl<'a> R<'a> {
         }
     }
 
+    /// Name, activity or result, model and time. The activity shortens first, then the model goes.
     fn agent_row(&mut self, i: &It, ind: usize, w: usize, tree: &str) {
-        let K::Agent { name, .. } = &i.k else { return };
+        let K::Agent { name, model, .. } = &i.k else { return };
         let time = dur(i.e.min(self.t) - i.s);
-        let room = w.saturating_sub(ind + tree.chars().count() + 4 + time.chars().count());
-        let n = trunc(name, room.min(if w > 90 { 44 } else { room * 3 / 5 }));
+        let right = if w >= 56 { format!("{model} · {time:>3}") } else { time };
+        let room = w.saturating_sub(ind + tree.chars().count() + 3 + right.chars().count());
+        let n = trunc(name, room.min(if w > 90 { 44 } else { (room * 3 / 5).max(16) }));
         let act = trunc(&self.activity(i), room.saturating_sub(n.chars().count() + 2));
         let pad = room.saturating_sub(n.chars().count() + act.chars().count() + 2);
-        let l = Line::from(vec![S::from(tree.to_string()).fg(DIM), self.mark(i), " ".into(), n.into(), "  ".into(), act.fg(DIM), " ".repeat(pad + 1).into(), time.fg(DIM)]);
+        let l = Line::from(vec![S::from(tree.to_string()).fg(DIM), self.mark(i), " ".into(), n.into(), "  ".into(), act.fg(DIM), " ".repeat(pad + 1).into(), right.fg(DIM)]);
         self.push(ind, l, Some(Key::It(i.id)));
+    }
+
+    /// `o`: the last lines of what the agent has been doing.
+    fn peek(&mut self, i: &It, ind: usize, w: usize) {
+        if !self.is_open(Key::It(i.id)) {
+            return;
+        }
+        let mut ls: Vec<S> = vec![];
+        for x in self.kids(i.id) {
+            ls.push(trunc(&doing(x), w.saturating_sub(ind + 2)).fg(DIM));
+            if let K::Call { tool: Tool::Run, out, .. } = &x.k {
+                if x.e > self.t {
+                    ls.extend(self.sofar(x, out).iter().map(|o| outline(&format!("  {o}"), Tool::Run, w.saturating_sub(ind + 2))));
+                }
+            }
+        }
+        let skip = ls.len().saturating_sub(self.tl.lines);
+        for l in ls.into_iter().skip(skip) {
+            self.push(ind, Line::from(vec!["│ ".fg(DIM), l]), Some(Key::It(i.id)));
+        }
     }
 
     fn tree(&mut self, i: &It, ind: usize, w: usize, depth: usize) {
@@ -393,79 +409,45 @@ impl<'a> R<'a> {
         for (n, k) in kids.iter().enumerate() {
             let t = format!("{}{}", "  ".repeat(depth), if n + 1 == kids.len() { "└ " } else { "├ " });
             self.agent_row(k, ind, w, &t);
+            self.peek(k, ind + 2 * depth + 4, w);
             self.tree(k, ind, w, depth + 1);
         }
     }
 
     fn agents(&mut self, a: &[&It], ind: usize, w: usize, all: bool) {
-        let a: Vec<&It> = match if all { 0 } else { self.tl.filter } {
-            0 => a.to_vec(),
-            1 => a.iter().filter(|i| i.e > self.t).copied().collect(),
-            _ => return,
-        };
-        if self.tl.cards == 2 && w >= 44 && !a.is_empty() {
-            // equal boxes in columns
-            let cols = (w / 34).clamp(1, 3).min(a.len().max(2));
-            let cw = (w + 1) / cols - 1;
-            for chunk in a.chunks(cols) {
-                let mut ls: Vec<Vec<S>> = vec![vec![" ".repeat(ind).into()]; 5];
-                for (x, i) in chunk.iter().enumerate() {
-                    let K::Agent { name, model, .. } = &i.k else { continue };
-                    let on = self.tl.sel == Some(Key::It(chunk[0].id)) && self.tl.col.min(chunk.len() - 1) == x;
-                    let c = if on { ACCENT } else if i.e > self.t { Color::Yellow } else { DIM };
-                    let nested = self.kids(i.id).iter().filter(|x| matches!(x.k, K::Agent { .. })).count();
-                    let inner = cw - 4;
-                    let mut row = |y: usize, mut v: Vec<S>| {
-                        let used: usize = v.iter().map(Span::width).sum();
-                        let mut o = vec!["│ ".fg(c)];
-                        o.append(&mut v);
-                        o.push(" ".repeat(inner.saturating_sub(used)).into());
-                        o.push(" │".fg(c));
-                        o.push(" ".into());
-                        ls[y].extend(o);
-                    };
-                    row(1, vec![self.mark(i), " ".into(), trunc(name, inner - 2).bold()]);
-                    row(2, vec![trunc(&self.activity(i), inner).fg(DIM)]);
-                    let extra = if nested > 0 { format!(" · {nested} nested") } else { String::new() };
-                    row(3, vec![trunc(&format!("{} · {model}{extra}", dur(i.e.min(self.t) - i.s)), inner).fg(DIM)]);
-                    ls[0].extend([format!("╭{}╮ ", "─".repeat(cw - 2)).fg(c)]);
-                    ls[4].extend([format!("╰{}╯ ", "─".repeat(cw - 2)).fg(c)]);
-                }
-                for l in ls {
-                    self.push(0, Line::from(l), Some(Key::It(chunk[0].id)));
-                }
-            }
+        let mode = self.tl.set[SUBAGENTS];
+        if mode == 2 && !all {
             return;
         }
         for i in a {
             let K::Agent { name, model, .. } = &i.k else { continue };
-            let k = Some(Key::It(i.id));
-            let over = self.over(i.s, i.e);
-            if self.tl.cards == 0 && !over {
-                let cw = w - ind;
-                let live = i.e > self.t;
-                let c = if live { Color::Yellow } else { DIM };
-                let right = format!("{model} · {} ", dur(i.e.min(self.t) - i.s));
-                let n = trunc(name, cw.saturating_sub(right.chars().count() + 9));
-                let fill = cw.saturating_sub(n.chars().count() + right.chars().count() + 7);
-                self.push(ind, Line::from(vec!["╭ ".fg(c), self.mark(i), " ".into(), n.bold(), " ".into(), "─".repeat(fill).fg(c), " ".into(), right.fg(DIM), "╮".fg(c)]), k);
-                let from = self.out.len();
-                let act = trunc(&self.activity(i), cw - 5);
-                self.push(0, Line::from(vec!["  ".into(), act.fg(DIM)]), k);
-                self.tree(i, 2, cw - 2, 0);
-                for r in &mut self.out[from..] {
-                    let used = r.l.width();
-                    let mut v = vec![" ".repeat(ind).into(), "│".fg(c)];
-                    v.append(&mut r.l.spans);
-                    v.push(" ".repeat((cw - 2).saturating_sub(used)).into());
-                    v.push("│".fg(c));
-                    r.l = Line::from(v);
-                }
-                self.push(ind, Line::from(format!("╰{}╯", "─".repeat(cw - 2)).fg(c)), k);
-            } else {
+            if mode != 1 || self.over(i.s, i.e) {
                 self.agent_row(i, ind, w, "");
+                self.peek(i, ind + 2, w);
                 self.tree(i, ind, w, 1);
+                continue;
             }
+            let k = Some(Key::It(i.id));
+            let cw = w - ind;
+            let c = if i.e > self.t { Color::Yellow } else { DIM };
+            let right = format!("{model} · {} ", dur(i.e.min(self.t) - i.s));
+            let n = trunc(name, cw.saturating_sub(right.chars().count() + 9));
+            let fill = cw.saturating_sub(n.chars().count() + right.chars().count() + 7);
+            self.push(ind, Line::from(vec!["╭ ".fg(c), self.mark(i), " ".into(), n.bold(), " ".into(), "─".repeat(fill).fg(c), " ".into(), right.fg(DIM), "╮".fg(c)]), k);
+            let from = self.out.len();
+            let act = trunc(&self.activity(i), cw - 5);
+            self.push(0, Line::from(vec!["  ".into(), act.fg(DIM)]), k);
+            self.peek(i, 2, cw - 3);
+            self.tree(i, 2, cw - 3, 0);
+            for r in &mut self.out[from..] {
+                let used = r.l.width();
+                let mut v = vec![" ".repeat(ind).into(), "│".fg(c)];
+                v.append(&mut r.l.spans);
+                v.push(" ".repeat((cw - 2).saturating_sub(used)).into());
+                v.push("│".fg(c));
+                r.l = Line::from(v);
+            }
+            self.push(ind, Line::from(format!("╰{}╯", "─".repeat(cw - 2)).fg(c)), k);
         }
     }
 
@@ -476,46 +458,52 @@ impl<'a> R<'a> {
         }
     }
 
-    /// Text, groups and agents in order. `all` shows everything whatever the filter says.
+    /// Text, thoughts, calls and agents in order. `all`: opened by hand, so nothing is hidden.
     fn body(&mut self, items: &[&It], ind: usize, w: usize, turn_over: bool, all: bool) {
+        let class = |i: &It| match i.k {
+            K::Agent { .. } => 1,
+            K::Call { .. } => 2,
+            K::Think(_) => 3,
+            _ => 0,
+        };
+        // hidden thoughts don't split the calls around them
+        let items: Vec<&It> = items.iter().filter(|i| all || self.tl.set[THINKING] != 2 || class(i) != 3).copied().collect();
         let mut n = 0;
+        let mut stacked = false;
         while n < items.len() {
             let i = items[n];
-            let class = |i: &It| match i.k {
-                K::Agent { .. } => 1,
-                K::Call { .. } | K::Think(_) => 2,
-                _ => 0,
-            };
+            let c = class(i);
             let mut m = n + 1;
-            while m < items.len() && class(i) > 0 && class(items[m]) == class(i) {
+            while m < items.len() && (c == 1 || c == 2) && class(items[m]) == c {
                 m += 1;
             }
             let g = &items[n..m];
-            let quiet = !all && self.tl.filter > 0;
-            match &i.k {
-                K::Say(_) => {
-                    self.gap();
-                    self.text(i, ind, w);
-                    if !self.tl.sim.text(i).1 {
-                        return;
-                    }
-                }
-                K::Notice(s) => {
-                    self.gap();
-                    self.push(ind, Line::from(vec!["! ".fg(Color::Yellow).bold(), trunc(s, w - ind - 2).fg(Color::Yellow)]), Some(Key::It(i.id)));
-                }
-                _ => {
-                    if !quiet || g.iter().any(|x| x.e > self.t || failed(x, self.t)) {
-                        self.gap();
-                    }
-                    if class(i) == 1 { self.agents(g, ind, w, all) } else { self.group(g, ind, w, m == items.len(), turn_over, all) }
-                }
+            let before = self.out.len();
+            // thoughts and calls sit together; everything else gets a blank line
+            if !(stacked && c >= 2) {
+                self.gap();
+            }
+            let from = self.out.len();
+            match (&i.k, c) {
+                (K::Say(_), _) => self.text(i, ind, w),
+                (K::Notice(s), _) => self.push(ind, Line::from(vec!["! ".fg(Color::Yellow).bold(), trunc(s, w - ind - 2).fg(Color::Yellow)]), Some(Key::It(i.id))),
+                (_, 1) => self.agents(g, ind, w, all),
+                (_, 3) => self.think(i, ind, w, all),
+                _ => self.group(g, ind, w, m == items.len(), turn_over, all),
+            }
+            if self.out.len() == from {
+                self.out.truncate(before);
+            } else {
+                stacked = c >= 2;
+            }
+            if c == 0 && !self.tl.sim.text(i).1 {
+                return;
             }
             n = m;
         }
     }
 
-    fn segment(&mut self, seg: &[&It], w: usize, end: f64, turn: Option<&Turn>, look: usize) {
+    fn segment(&mut self, seg: &[&It], w: usize, end: f64, turn: &Turn, look: usize) {
         let mut seg = seg;
         if let Some(K::User(c)) = seg.first().map(|i| &i.k) {
             self.gap();
@@ -527,28 +515,19 @@ impl<'a> R<'a> {
         if seg.is_empty() {
             return;
         }
-        let turn_over = turn.is_none_or(|x| self.over(x.s, x.e));
+        let turn_over = self.over(turn.s, turn.e);
         // a reply finished before a steer counts as that stretch's reply
-        let part = end < turn.map_or(f64::MAX, |x| x.e);
-        let reply = seg.last().filter(|i| matches!(i.k, K::Say(_))).copied();
-        if self.tl.filter == 3 && !turn_over {
-            for i in seg.iter().filter(|i| matches!(i.k, K::Notice(_))) {
-                self.body(&[*i], 0, w, false, false);
-            }
-            if let Some(r) = reply.filter(|_| part) {
-                self.body(&[r], 0, w, true, false);
-            }
-            return;
-        }
+        let part = end < turn.e;
+        let reply = seg.last().filter(|i| matches!(i.k, K::Say(_)) && (turn_over || part)).copied();
+        let shown: Vec<&It> = seg.iter().filter(|i| self.tl.set[MESSAGES] == 0 || !matches!(i.k, K::Say(_)) || reply.is_some_and(|r| r.id == i.id)).copied().collect();
         if !turn_over {
-            return self.body(seg, 0, w, false, false);
+            return self.body(&shown, 0, w, false, false);
         }
-        let work: Vec<&It> = seg.iter().filter(|i| reply.is_none_or(|r| r.id != i.id)).copied().collect();
         let k = Key::Work(seg[0].id);
         let start = self.tl.sim.items.iter().rfind(|i| matches!(i.k, K::User(_)) && i.parent.is_none() && i.s <= seg[0].s).map_or(seg[0].s, |i| i.s);
         let bad = seg.iter().filter(|i| failed(i, self.t)).count();
         let ag = seg.iter().filter(|i| matches!(i.k, K::Agent { .. })).count();
-        let word = if turn.is_some_and(|x| x.stopped) && !part { "Stopped after" } else { "Worked for" };
+        let word = if turn.stopped && !part { "Stopped after" } else { "Worked for" };
         let mut head = vec![format!("{word} {}", dur(end - start)).fg(DIM)];
         if ag > 0 {
             head.push(format!(" · {}", plural(ag, "agent", "agents")).fg(DIM));
@@ -556,17 +535,19 @@ impl<'a> R<'a> {
         if bad > 0 {
             head.push(format!(" · {bad} failed").fg(Color::Red));
         }
-        let whole = turn.filter(|x| !part && start > x.s + 1.0).map(|x| format!(" · {} in all", dur(x.e - x.s)));
-        head.push(whole.unwrap_or_default().fg(DIM));
-        if self.tl.group == 2 && self.tl.filter != 3 {
-            // C: messages stay where they were, and the total goes under them
-            self.body(seg, 0, w, true, false);
+        if !part && start > turn.s + 1.0 {
+            head.push(format!(" · {} in all", dur(turn.e - turn.s)).fg(DIM));
+        }
+        if self.tl.set[FINISHED] > 0 {
+            // everything stays where it was, and the total goes under it
+            self.body(&shown, 0, w, true, false);
             self.gap();
-            self.push(0, Line::from(head), Some(k));
+            self.push(0, Line::from(head), None);
             return;
         }
+        let work: Vec<&It> = seg.iter().filter(|i| reply.is_none_or(|r| r.id != i.id)).copied().collect();
         let open = self.is_open(k);
-        if !work.is_empty() && self.tl.filter != 3 {
+        if !work.is_empty() {
             self.gap();
             head.push(if open { " ⌄" } else { " ›" }.fg(DIM));
             self.push(0, Line::from(head), Some(k));
@@ -578,6 +559,17 @@ impl<'a> R<'a> {
             self.gap();
             self.text(r, 0, w);
         }
+    }
+}
+
+/// One line for what an agent is doing.
+fn doing(x: &It) -> String {
+    match &x.k {
+        K::Think(_) => "Thinking".into(),
+        K::Say(_) => "Writing its reply".into(),
+        K::Call { tool, arg, .. } => format!("{}{arg}", verb(*tool, true)),
+        K::Agent { name, .. } => format!("Waiting for {name}"),
+        _ => String::new(),
     }
 }
 
@@ -595,7 +587,7 @@ fn outline(o: &str, tool: Tool, w: usize) -> S {
 
 fn renderer(tl: &Tl, h: u16) -> R<'_> {
     let t = tl.sim.t;
-    R { tl, t, ft: tl.fold_t.get().unwrap_or(t), lines: if tl.lines > 0 { tl.lines } else if h >= 24 { 5 } else { 3 }, out: vec![] }
+    R { tl, t, ft: tl.fold_t.get().unwrap_or(t), lines: tl.lines.min(usize::from(h / 4).max(2)), out: vec![] }
 }
 
 fn rows(app: &App, w: usize, h: u16) -> Vec<Row> {
@@ -619,11 +611,11 @@ fn rows(app: &App, w: usize, h: u16) -> Vec<Row> {
         let seg = &items[c[0]..c[1]];
         let turn = sim.turn_at(seg[0].s);
         let next = items.get(c[1]).map(|i| i.s).filter(|s| *s < turn.e);
-        r.segment(seg, w, next.unwrap_or(turn.e), Some(turn), look);
+        r.segment(seg, w, next.unwrap_or(turn.e), turn, look);
     }
-    if let Some(x) = sim.live().filter(|_| tl.group != 1) {
+    if let Some(x) = sim.live() {
         r.gap();
-        let thinking = tl.filter >= 2;
+        let thinking = tl.set[TOOLS] == 3;
         let mut v = vec![spin(tl), " ".into()];
         v.extend(shimmer(if thinking { "Thinking" } else { "Working" }, tl));
         v.push(format!(" · {}", dur(r.t - x.s)).fg(DIM));
@@ -654,7 +646,12 @@ pub fn dock_h(app: &App, h: u16) -> u16 {
     u16::from(n > 0) + list + panel_h(app, h)
 }
 fn panel_h(app: &App, h: u16) -> u16 {
-    if app.tl.group != 1 || app.tl.sim.live().is_none() { 0 } else if h >= 30 { 7 } else { 4 }
+    // it appears with the Turn's first command, then keeps its height until the Turn ends
+    let ran = app.tl.sim.live().is_some_and(|x| command(app).is_some_and(|i| i.s >= x.s));
+    if app.tl.set[OUTPUT] != 1 || !ran { 0 } else { app.tl.lines.min(usize::from(h / 5).max(2)) as u16 + 2 }
+}
+fn command(app: &App) -> Option<&It> {
+    app.tl.sim.items.iter().rfind(|i| i.parent.is_none() && i.s <= app.tl.sim.t && matches!(i.k, K::Call { tool: Tool::Run, .. }))
 }
 
 pub fn draw_dock(f: &mut Frame, r: Rect, app: &App, h: u16) {
@@ -666,30 +663,17 @@ pub fn draw_dock(f: &mut Frame, r: Rect, app: &App, h: u16) {
         let b = Rect { height: ph.min(r.height), ..r };
         let sim = &tl.sim;
         let inner_w = usize::from(b.width) - 4;
-        let cur = sim.items.iter().rfind(|i| i.parent.is_none() && i.s <= sim.t && !matches!(i.k, K::User(_) | K::Notice(_) | K::Agent { .. } | K::Call { tool: Tool::Shell, .. }));
-        let mut title: Vec<S> = vec![" ".into(), spin(tl), " ".into()];
+        let mut title: Vec<S> = vec![];
         let mut body: Vec<L> = vec![];
-        let hide = tl.filter >= 2;
-        match cur.map(|i| (i, &i.k)) {
-            Some((i, K::Call { tool, arg: a, out, .. })) if !hide => {
-                let s = format!("{}{}", verb(*tool, true), arg(*tool, a, inner_w.saturating_sub(24)));
-                title.extend(shimmer(&s, tl));
-                let o = if i.e > sim.t { rn.sofar(i, out) } else { out.clone() };
-                let n = usize::from(ph - 2);
-                if matches!(tool, Tool::Run | Tool::Edit) {
-                    body = o[o.len().saturating_sub(n)..].iter().map(|x| Line::from(outline(x, *tool, inner_w))).collect();
-                }
-            }
-            Some((i, K::Think(_))) if !hide => {
-                title.extend(shimmer("Thinking", tl));
-                body = md::plain(&sim.text(i).0, Style::new().fg(DIM).italic(), inner_w);
-                body = body.split_off(body.len().saturating_sub(usize::from(ph - 2)));
-            }
-            Some((_, K::Say(_))) if !hide => title.extend(shimmer("Writing", tl)),
-            _ => title.extend(shimmer(if hide { "Thinking" } else { "Working" }, tl)),
+        let mut time = String::new();
+        if let Some((i, K::Call { tool, arg: a, out, .. })) = command(app).map(|i| (i, &i.k)) {
+            let live = i.e > sim.t;
+            let s = format!(" $ {} ", arg(*tool, a, inner_w.saturating_sub(12)));
+            if live { title.extend(shimmer(&s, tl)) } else { title.push(s.fg(DIM)) }
+            time = format!(" {} ", dur(i.e.min(sim.t) - i.s));
+            let o = if live { rn.sofar(i, out) } else { out.clone() };
+            body = o[o.len().saturating_sub(usize::from(ph - 2))..].iter().map(|x| Line::from(outline(x, *tool, inner_w))).collect();
         }
-        title.push(" ".into());
-        let time = format!(" {} ", dur(sim.t - sim.live().map_or(0.0, |x| x.s)));
         let bl = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(DIM)).title(Line::from(title)).title(Line::from(time.fg(DIM)).right_aligned());
         let inner = bl.inner(b);
         f.render_widget(bl, b);
@@ -776,7 +760,11 @@ pub fn draw(f: &mut Frame, log: Rect, app: &App, focused: bool) {
     crate::convcopy::cache(app, log, &lines, top);
     f.render_widget(Paragraph::new(lines).scroll((top as u16, 0)), log);
     crate::convcopy::overlay(f, app);
-    if tl.hold.get().is_some() && app.cc.borrow().is_none() {
+    if let Some(q) = &tl.find {
+        let r = Rect { y: log.y + log.height - 1, height: 1, ..log };
+        f.render_widget(Clear, r);
+        f.render_widget(Line::from(vec!["  /".fg(ACCENT), q.clone().into(), "▏".fg(ACCENT)]), r);
+    } else if tl.hold.get().is_some() && app.cc.borrow().is_none() {
         let new = tl.sim.items.iter().any(|i| i.parent == tl.scope && i.s <= tl.sim.t && tl.fold_t.get().is_some_and(|f| i.s > f));
         let s = if new { " ↓ new · G " } else { " ↓ newest · G " };
         let w = s.chars().count() as u16;
@@ -797,6 +785,8 @@ pub fn load(app: &mut App) {
     tl.hold.set(None);
     tl.scope = None;
     tl.list = None;
+    tl.find = None;
+    tl.lines = tl.lines.max(if tl.lines == 0 { 5 } else { 1 });
     tl.paused = false;
     tl.was_working = false;
     app.open(Obj::Thread(1));
@@ -820,7 +810,7 @@ pub fn tick(app: &mut App, dt: f64) {
         app.tl.sim.stop();
     }
     let was = app.tl.sim.live().is_some();
-    let smooth = app.tl.motion == 0;
+    let smooth = app.tl.motion < 2;
     let (due, busy) = app.tl.sim.tick(dt, smooth);
     let sim = &mut app.tl.sim;
     use crate::comp::{parse, PState, Pend};
@@ -869,7 +859,7 @@ pub fn frame_ms(tl: &Tl) -> f64 {
     match (moving, tl.motion) {
         (false, _) => 250.0,
         (_, 0) if tl.busy => 33.0,
-        (_, 0) => 66.0,
+        (_, 0) | (_, 1) if tl.busy || tl.motion == 0 => 66.0,
         _ => 200.0,
     }
 }
@@ -898,15 +888,15 @@ pub fn proto(app: &mut App, n: u8) -> bool {
     let next = |x: &mut usize, len: usize| *x = (*x + 1) % len;
     let tl = &mut app.tl;
     match n {
-        2 => next(&mut tl.group, 3),
-        3 => next(&mut tl.cards, 3),
+        2 => tl.set = PRESETS[preset(tl).map_or(0, |p| (p + 1) % PRESETS.len())].1,
+        3 => next(&mut tl.set[SUBAGENTS], 3),
         4 => next(&mut tl.motion, 3),
         6 => {
             next(&mut tl.scene, SCENES.len());
             load(app);
         }
         7 => next(&mut app.pvars.size, SIZES.len()),
-        8 => next(&mut tl.filter, 4),
+        8 => tl.menu = if tl.menu.is_some() { None } else { Some(0) },
         9 => {
             next(&mut tl.rate, RATES.len());
             load(app);
@@ -953,49 +943,30 @@ pub fn list_key(app: &mut App, k: KeyEvent) -> bool {
 fn enter(app: &mut App, id: Option<u32>) {
     let back = app.tl.scope;
     app.tl.scope = id;
-    app.tl.col = 0;
     app.tl.hold.set(None);
     app.tl.fold_t.set(None);
     app.tl.sel = back.filter(|_| id.is_none()).map(Key::It);
     app.vm().focus = Focus::Timeline;
 }
 
-/// Side by side: the card `col` places after the first one of its row.
-fn beside(app: &App, first: u32) -> u32 {
-    let drawn: Vec<Key> = app.tl.keys.borrow().iter().flatten().copied().collect();
-    let p = app.tl.sim.get(first).and_then(|i| i.parent);
-    let mut ids: Vec<u32> = app.tl.sim.items.iter().filter(|i| i.parent == p && i.s <= app.tl.sim.t && matches!(i.k, K::Agent { .. })).skip_while(|i| i.id != first).map(|i| i.id).collect();
-    if let Some(end) = ids.iter().skip(1).position(|i| drawn.contains(&Key::It(*i))) {
-        ids.truncate(end + 1);
-    }
-    ids[app.tl.col.min(ids.len() - 1)]
-}
-
 fn toggle(app: &mut App, k: Key) {
     if let Key::It(id) = k {
         match app.tl.sim.get(id).map(|i| i.k.clone()) {
-            Some(K::Agent { .. }) => {
-                let id = if app.tl.cards == 2 { beside(app, id) } else { id };
-                return enter(app, Some(id));
-            }
+            Some(K::Agent { .. }) => return enter(app, Some(id)),
             Some(K::User(_) | K::Say(_) | K::Notice(_)) | None => return,
             _ => {}
         }
     }
-    let c = app.conv.borrow().top;
-    if let Some(l) = app.tl.keys.borrow().iter().position(|x| *x == Some(k)) {
-        if l >= c {
-            app.tl.anchor.set(Some((k, l - c)));
-        }
-    }
-    let o = app.tl.open.entry(k).or_insert(false);
+    flip(app, k);
+}
+fn flip(app: &mut App, k: Key) {
+    keep(app, k);
+    let shown = matches!(k, Key::It(id) if app.tl.set[THINKING] == 1 && app.tl.sim.get(id).is_some_and(|i| matches!(i.k, K::Think(_))));
+    let o = app.tl.open.entry(k).or_insert(shown);
     *o = !*o;
 }
 
-pub fn click(app: &mut App, line: usize, x: usize) {
-    // columns as agents() lays them out
-    let w = usize::from(app.conv.borrow().rect.width).saturating_sub(3);
-    app.tl.col = x.saturating_sub(2) * (w / 34).clamp(1, 3) / w.max(1);
+pub fn click(app: &mut App, line: usize) {
     let k = app.tl.keys.borrow().get(line).copied().flatten();
     if let Some(k) = k {
         app.tl.sel = Some(k);
@@ -1085,29 +1056,38 @@ pub fn key(app: &mut App, k: KeyEvent) -> bool {
             app.tl.hold.set(None);
             app.tl.sel = blocks(app).last().map(|b| b.0);
         }
-        (KeyCode::Enter | KeyCode::Char('o'), false) => {
+        (KeyCode::Enter, false) => {
             if let Some(s) = app.tl.sel {
                 toggle(app, s);
             }
         }
-        (KeyCode::Char('h') | KeyCode::Backspace, false) if app.tl.scope.is_some() && app.tl.col == 0 => {
+        (KeyCode::Char('o'), false) => {
+            // on a Subagent it peeks; elsewhere it's Enter
+            match app.tl.sel {
+                Some(Key::It(id)) if app.tl.sim.get(id).is_some_and(|i| matches!(i.k, K::Agent { .. })) => flip(app, Key::It(id)),
+                Some(s) => toggle(app, s),
+                None => {}
+            }
+        }
+        (KeyCode::Char('h') | KeyCode::Backspace, false) if app.tl.scope.is_some() => {
             let up = app.tl.scope.and_then(|s| app.tl.sim.get(s)).and_then(|i| i.parent);
             enter(app, up);
         }
-        (KeyCode::Char('l') | KeyCode::Right, false) => app.tl.col = (app.tl.col + 1).min(2),
-        (KeyCode::Char('h') | KeyCode::Left, false) => app.tl.col = app.tl.col.saturating_sub(1),
+        (KeyCode::Char('O'), false) => all_turns(app),
+        (KeyCode::Char('/'), false) => app.tl.find = Some(String::new()),
+        (KeyCode::Char('n'), false) => find(app, false),
         (KeyCode::Char('z'), false) => {
             // fold what the cursor is in: the nearest open header above it
             let b = blocks(app);
             if let Some(at) = app.tl.sel.and_then(|s| b.iter().position(|x| x.0 == s)) {
                 if let Some(x) = b[..=at].iter().rfind(|x| app.tl.open.get(&x.0) == Some(&true)) {
                     app.tl.sel = Some(x.0);
-                    toggle(app, x.0);
+                    flip(app, x.0);
                 }
             }
         }
-        (KeyCode::Char('+'), false) => app.tl.lines = (if app.tl.lines == 0 { 5 } else { app.tl.lines } + 1).min(12),
-        (KeyCode::Char('-'), false) => app.tl.lines = (if app.tl.lines == 0 { 5 } else { app.tl.lines } - 1).max(1),
+        (KeyCode::Char('+'), false) => app.tl.lines = (app.tl.lines + 1).min(20),
+        (KeyCode::Char('-'), false) => app.tl.lines = (app.tl.lines - 1).max(1),
         (KeyCode::Char(']'), false) => skip(app, 5000.0),
         (KeyCode::Char('['), false) => skip(app, -5000.0),
         _ => return false,
@@ -1116,6 +1096,170 @@ pub fn key(app: &mut App, k: KeyEvent) -> bool {
         app.toast = Some(format!("{} lines of live output", app.tl.lines));
     }
     true
+}
+
+// ---------------- the settings menu, find, and opening everything ----------------
+
+pub fn settings(tl: &Tl) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&str, String)> = (0..6).map(|i| (NAMES[i], format!("\"{}\"", VALUES[i][tl.set[i]]))).collect();
+    v.insert(3, ("output_lines", tl.lines.to_string()));
+    v.push(("motion", format!("\"{}\"", MOTION[tl.motion])));
+    v
+}
+pub fn preset(tl: &Tl) -> Option<usize> {
+    PRESETS.iter().position(|p| p.1 == tl.set)
+}
+fn menu_step(tl: &mut Tl, row: usize, d: i32) {
+    let step = |x: usize, n: usize| (x as i32 + d).rem_euclid(n as i32) as usize;
+    match row {
+        0 => tl.set = PRESETS[preset(tl).map_or(0, |p| step(p, PRESETS.len()))].1,
+        1..=3 => tl.set[row - 1] = step(tl.set[row - 1], VALUES[row - 1].len()),
+        4 => tl.lines = (tl.lines as i32 + d).clamp(1, 20) as usize,
+        5..=7 => tl.set[row - 2] = step(tl.set[row - 2], VALUES[row - 2].len()),
+        _ => tl.motion = step(tl.motion, 3),
+    }
+}
+const ABOUT: [&str; 9] = [
+    "sets the six keys marked • together; not saved as a key of its own",
+    "collapse to one line once done, keep in full, or hide",
+    "one line for a run of calls, one each, only running and failed ones, or none",
+    "a running command's output: under it, in a panel, or not at all",
+    "how much live output, and how much of a Subagent `o` shows",
+    "one row each, a card while running, or only in the list above the composer",
+    "what the agent writes between steps",
+    "fold to “Worked for”, fold only the work, or leave everything open",
+    "reduced drops the shimmer; off also stops the spinner and smooth text",
+];
+pub fn draw_menu(f: &mut Frame, area: Rect, app: &App) {
+    let Some(sel) = app.tl.menu else { return };
+    let tl = &app.tl;
+    let w = area.width.min(66);
+    let h = 14.min(area.height);
+    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, r);
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(" Conversation ".bold()).title_bottom(Line::from(" h l change · Esc close · saved to ui.toml ".fg(DIM)));
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    let mut rows = vec![("Preset", preset(tl).map_or("custom", |p| PRESETS[p].0).to_string())];
+    rows.extend(settings(tl));
+    for (i, (n, v)) in rows.iter().enumerate() {
+        let on = i == sel;
+        let used = matches!(i, 1..=3 | 5..=7);
+        let idle = i == 4 && tl.set[OUTPUT] == 2;
+        let mut l = Line::from(vec![if on { " ▌ ".fg(ACCENT) } else { "   ".into() }, format!("{}{n:<14}", if used { "• " } else { "  " }).into(), format!("‹ {} ›", v.trim_matches('"')).fg(if idle { DIM } else { ACCENT })]);
+        if on {
+            l = l.add_modifier(Modifier::BOLD);
+        }
+        let rr = Rect { y: inner.y + i as u16, height: 1, ..inner };
+        if rr.y < inner.y + inner.height {
+            f.render_widget(l, rr);
+            hit(app, rr, Hit::ConvMenu(i));
+        }
+    }
+    let about: Vec<L> = crate::ui::wrap(ABOUT[sel], usize::from(w) - 6).into_iter().map(|l| Line::from(format!("  {l}").fg(DIM))).collect();
+    let ay = inner.y + 10;
+    if ay < inner.y + inner.height {
+        f.render_widget(Paragraph::new(about), Rect { y: ay, height: inner.y + inner.height - ay, ..inner });
+    }
+}
+pub fn click_menu(app: &mut App, i: usize) {
+    app.tl.menu = Some(i);
+    menu_step(&mut app.tl, i, 1);
+}
+/// Keys while the menu or the find prompt is open, whatever has focus.
+pub fn over_key(app: &mut App, k: KeyEvent) -> bool {
+    if let Some(sel) = app.tl.menu {
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => app.tl.menu = Some((sel + 1).min(8)),
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => app.tl.menu = Some(sel.saturating_sub(1)),
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => menu_step(&mut app.tl, sel, 1),
+            KeyCode::Char('h') | KeyCode::Left => menu_step(&mut app.tl, sel, -1),
+            KeyCode::Esc | KeyCode::Char('q') => app.tl.menu = None,
+            _ => {}
+        }
+        return true;
+    }
+    if let Some(q) = &mut app.tl.find {
+        match k.code {
+            KeyCode::Char(c) => q.push(c),
+            KeyCode::Backspace => {
+                q.pop();
+            }
+            KeyCode::Enter => {
+                app.tl.query = app.tl.find.take().unwrap_or_default().to_lowercase();
+                find(app, true);
+            }
+            _ => app.tl.find = None,
+        }
+        return true;
+    }
+    false
+}
+
+/// Newest match first; opens whatever hides it.
+fn find(app: &mut App, fresh: bool) {
+    let q = app.tl.query.clone();
+    if q.is_empty() {
+        return;
+    }
+    let sim = &app.tl.sim;
+    let main: Vec<&It> = sim.items.iter().filter(|i| i.parent.is_none() && i.s <= sim.t).collect();
+    let has = |i: &&It| -> Option<bool> {
+        let c = |s: &str| s.to_lowercase().contains(&q);
+        match &i.k {
+            K::User(u) => c(&crate::comp::text_of(u)).then_some(false),
+            K::Say(s) | K::Notice(s) => c(s).then_some(false),
+            K::Think(s) => c(s).then_some(true),
+            K::Call { arg, out, .. } => if c(arg) { Some(false) } else { out.iter().any(|o| c(o)).then_some(true) },
+            K::Agent { name, result, .. } => (c(name) || c(result)).then_some(false),
+        }
+    };
+    let hits: Vec<(usize, bool)> = main.iter().enumerate().filter_map(|(n, i)| has(i).map(|x| (n, x))).collect();
+    if hits.is_empty() {
+        app.toast = Some(format!("No match for “{q}”"));
+        return;
+    }
+    app.tl.at = if fresh { hits.len() - 1 } else { (app.tl.at + hits.len() - 1) % hits.len() };
+    let (n, inner) = hits[app.tl.at];
+    let id = main[n].id;
+    let mut open = vec![];
+    let from = main[..=n].iter().rposition(|i| matches!(i.k, K::User(_))).unwrap_or(0);
+    let last = main.get(n + 1).is_none_or(|i| matches!(i.k, K::User(_)));
+    if from < n && !(last && matches!(main[n].k, K::Say(_))) {
+        open.push(Key::Work(main[from + 1].id));
+    }
+    if matches!(main[n].k, K::Call { .. }) {
+        let g = main[..n].iter().rposition(|i| !matches!(i.k, K::Call { .. })).map_or(0, |x| x + 1);
+        open.push(Key::Group(main[g].id));
+    }
+    if inner {
+        open.push(Key::It(id));
+    }
+    app.toast = Some(format!("“{q}” {} of {} · n older", hits.len() - app.tl.at, hits.len()));
+    for k in open {
+        app.tl.open.insert(k, true);
+    }
+    app.tl.sel = Some(Key::It(id));
+    app.tl.anchor.set(Some((Key::It(id), usize::from(app.conv.borrow().rect.height) / 3)));
+}
+
+/// `O`: open every finished Turn, or fold them all when they're open.
+fn all_turns(app: &mut App) {
+    let ks: Vec<Key> = app.tl.keys.borrow().iter().flatten().filter(|k| matches!(k, Key::Work(_))).copied().collect();
+    let to = ks.iter().any(|k| app.tl.open.get(k) != Some(&true));
+    if let Some(s) = app.tl.sel.or(ks.last().copied()) {
+        keep(app, s);
+    }
+    for k in ks {
+        app.tl.open.insert(k, to);
+    }
+    app.toast = Some(if to { "Every finished Turn is open · O folds them" } else { "Every finished Turn is folded" }.into());
+}
+fn keep(app: &App, k: Key) {
+    let top = app.conv.borrow().top;
+    if let Some(l) = app.tl.keys.borrow().iter().position(|x| *x == Some(k)).filter(|l| *l >= top) {
+        app.tl.anchor.set(Some((k, l - top)));
+    }
 }
 
 /// `--bench`: what each motion setting costs to redraw, in bytes written to the terminal.
@@ -1132,10 +1276,10 @@ pub fn bench(app: &mut App) {
         }
     }
     println!("{:<14} {:<9} {:<8} {:>6} {:>9} {:>9} {:>8}", "scene", "size", "motion", "secs", "avg kB/s", "peak kB/s", "frames/s");
-    for (scene, size, group) in [(0, (120, 40), 0), (0, (80, 24), 0), (0, (120, 40), 1), (0, (120, 40), 2), (1, (120, 40), 0), (2, (120, 40), 0)] {
+    for (scene, size, pre) in [(0, (120, 40), 0), (0, (80, 24), 0), (0, (120, 40), 1), (0, (120, 40), 2), (1, (120, 40), 0), (2, (120, 40), 0)] {
         for motion in 0..3 {
             app.tl.scene = scene;
-            app.tl.group = group;
+            app.tl.set = PRESETS[pre].1;
             app.tl.motion = motion;
             load(app);
             let n = std::rc::Rc::new(Cell::new(0));
@@ -1155,7 +1299,7 @@ pub fn bench(app: &mut App) {
                     from = n.get();
                     sec = 0.0;
                 }
-                last = GROUPS[group].into();
+                last = PRESETS[pre].0.into();
             }
             let s = app.tl.sim.t / 1e3;
             println!("{:<14} {:<9} {:<8} {:>6.0} {:>9.1} {:>9.1} {:>8.1}  {last}", SCENES[scene], format!("{}x{}", size.0, size.1), MOTION[motion], s, n.get() as f64 / s / 1e3, peak as f64 / 1e3, frames as f64 / s);

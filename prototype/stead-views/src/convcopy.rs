@@ -295,7 +295,7 @@ pub fn drag_end(app: &mut App) {
             crate::term::osc52(&text);
             app.toast = Some(format!("Copied {} chars (OSC 52)", text.chars().count()));
         } else if app.v().obj == crate::Obj::Thread(1) {
-            crate::conv::click(app, a.0, a.1);
+            crate::conv::click(app, a.0);
         }
     }
 }
