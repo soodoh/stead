@@ -38,7 +38,7 @@ In the conversation (`Esc Esc` from the composer, or a click):
 | `[` `]`                                       | 5 seconds back or on in the script                                              |
 | `C-Space g`, or a click on the "running" line | list the running Subagents and background shells                                |
 
-The settings are meant for `ui.toml`. The prototype only keeps them in memory. A preset isn't a key: choosing one sets the first six.
+The settings are meant for `config.toml`, the one Device file that replaces `client.toml`, `ui.toml` and `keys.toml`. The prototype only keeps them in memory. A preset isn't a key: choosing one sets the first six.
 
 ```toml
 [conversation]

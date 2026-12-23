@@ -1137,7 +1137,7 @@ pub fn draw_menu(f: &mut Frame, area: Rect, app: &App) {
     let h = 14.min(area.height);
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
     f.render_widget(Clear, r);
-    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(" Conversation ".bold()).title_bottom(Line::from(" h l change · Esc close · saved to ui.toml ".fg(DIM)));
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(" Conversation ".bold()).title_bottom(Line::from(" h l change · Esc close · saved to config.toml ".fg(DIM)));
     let inner = b.inner(r);
     f.render_widget(b, r);
     let mut rows = vec![("Preset", preset(tl).map_or("custom", |p| PRESETS[p].0).to_string())];
