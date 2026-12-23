@@ -11,9 +11,13 @@
 //! - A session's Subagents are sessions of their own. Reading one gives its conversation, with
 //!   its session id as the scope. Reading the session that started it tells only that it started
 //!   and finished, in the same scope. The finish has the anchor of the Subagent's message that
-//!   ended it. As a Turn stays open, a Subagent whose last step didn't end isn't told as
-//!   finished, until a prompt in a session above it comes after its last message while it isn't
-//!   being written: it is then told as stopped.
+//!   ended it. As a Turn stays open, a Subagent whose last message isn't an answer isn't told as
+//!   finished until something else shows that it is over. It is then told as stopped:
+//!   - The last tool call that named it waited for it, and either got its result or never will,
+//!     because opencode died during the call and has since begun another step in that session. A
+//!     call that left it running in the background doesn't count.
+//!   - A prompt in a session above it came after its last message, while it isn't being written.
+//!     Only its own session counts here, not the Subagents under it.
 //! - While a Subagent's session can't be read, its finish is left out, and so is its start
 //!   unless a tool call names it. A Subagent without messages is told only by such a call too.
 //! - A revert that opencode has staged but not carried out takes back the Subagents started from

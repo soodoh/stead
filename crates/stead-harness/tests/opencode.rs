@@ -946,11 +946,64 @@ fn finished(home: &Home, session: &NativeSessionId) -> Vec<(Event, SubagentOutco
         .collect()
 }
 
+/// Makes every row of a 1.x database one that was last written at `time`.
+fn set_1x_updated(home: &Home, time: i64) {
+    home.execute(&format!(
+        "UPDATE session SET time_updated = {time}; UPDATE message SET time_updated = {time}; \
+         UPDATE part SET time_updated = {time}"
+    ));
+}
+
 #[test]
-fn a_1x_subagent_whose_process_died_stops_at_the_next_prompt() {
+fn a_1x_subagent_stops_when_the_call_that_waited_for_it_failed() {
     let home = Home::recorded(V1);
     let (main, child) = home.main_and_child();
-    // opencode was killed while the `task` call ran, so neither session's last step ended.
+    // The user rejected what the Subagent asked permission for, which ended it after that step.
+    // The `task` call failed, and the model answered without it.
+    home.execute(
+        "DELETE FROM part WHERE message_id = 'msg_0003'; \
+         DELETE FROM message WHERE id = 'msg_0003'; \
+         UPDATE part SET data = json_set(json_remove(data, '$.state.output'), \
+         '$.state.status', 'error', '$.state.error', 'rejected') \
+         WHERE message_id IN ('msg_0002', 'msg_0005') AND json_extract(data, '$.type') = 'tool'",
+    );
+
+    // Also while the Subagent's step still counts as being written.
+    for updated in [now(), 0] {
+        set_1x_updated(&home, updated);
+        let [(event, outcome)] = &finished(&home, &main)[..] else {
+            panic!("{:?}", shape(&home.read(&main)));
+        };
+        assert_eq!(outcome, &SubagentOutcome::Stopped);
+        assert_eq!(event.anchor, Some(Anchor::opencode_message_id("msg_0002")));
+        assert_eq!(outcomes(&home.read(&main)), [TurnOutcome::Completed]);
+        check_home(&home.reader());
+    }
+
+    // Once it goes on after the call, the call says nothing about it anymore.
+    say_in_1x(&home, &child, "more", now(), &json!({"role": "user"}));
+    assert_eq!(finished(&home, &main), []);
+}
+
+#[test]
+fn a_1x_background_call_does_not_say_that_its_subagent_is_over() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    home.execute(
+        "UPDATE message SET data = json_remove(data, '$.finish', '$.time.completed') \
+         WHERE id = 'msg_0003'; \
+         UPDATE part SET data = json_set(data, '$.state.metadata.background', json('true')) \
+         WHERE message_id = 'msg_0005' AND json_extract(data, '$.type') = 'tool'",
+    );
+    set_1x_updated(&home, now());
+
+    assert_eq!(finished(&home, &main), []);
+    check_home(&home.reader());
+}
+
+/// Leaves a 1.x database as if opencode was killed while the `task` call ran, so that neither
+/// session's last step ended. The last write was at `time`.
+fn kill_during_the_1x_task_call(home: &Home, time: i64) {
     home.execute(
         "DELETE FROM part WHERE message_id = 'msg_0006'; \
          DELETE FROM message WHERE id = 'msg_0006'; \
@@ -958,10 +1011,37 @@ fn a_1x_subagent_whose_process_died_stops_at_the_next_prompt() {
          WHERE id IN ('msg_0003', 'msg_0005'); \
          UPDATE part SET data = \
          json_set(json_remove(data, '$.state.output'), '$.state.status', 'running') \
-         WHERE message_id = 'msg_0005' AND json_extract(data, '$.type') = 'tool'; \
-         UPDATE session SET time_updated = 0; UPDATE message SET time_updated = 0; \
-         UPDATE part SET time_updated = 0",
+         WHERE message_id = 'msg_0005' AND json_extract(data, '$.type') = 'tool'",
     );
+    set_1x_updated(home, time);
+}
+
+#[test]
+fn a_1x_subagent_whose_process_just_died_stops_once_the_model_answers_again() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let time = now();
+    kill_during_the_1x_task_call(&home, time);
+
+    // The call may still be running, with the prompt queued behind it.
+    say_in_1x(&home, &main, "next", time, &json!({"role": "user"}));
+    assert_eq!(finished(&home, &main), []);
+
+    let step = json!({"role": "assistant", "time": {"created": time + 1}});
+    say_in_1x(&home, &main, "answer", time + 1, &step);
+    let [(event, outcome)] = &finished(&home, &main)[..] else {
+        panic!("{:?}", shape(&home.read(&main)));
+    };
+    assert_eq!(outcome, &SubagentOutcome::Stopped);
+    assert_eq!(event.anchor, Some(Anchor::opencode_message_id("msg_0003")));
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_whose_process_died_stops_at_the_next_prompt() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    kill_during_the_1x_task_call(&home, 0);
     // Nothing says yet that the Subagent is over.
     assert_eq!(finished(&home, &main), []);
     let before = home.read(&main).len();

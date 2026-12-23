@@ -114,8 +114,17 @@ pub(super) struct Tool {
     pub(super) name: String,
     pub(super) input: Value,
     pub(super) state: ToolState,
-    /// The Subagent session the call started or continued.
-    pub(super) child: Option<String>,
+    /// When it got its result.
+    pub(super) ended: Option<i64>,
+    pub(super) child: Option<Child>,
+}
+
+/// The Subagent session a call started or continued.
+pub(super) struct Child {
+    pub(super) id: String,
+    /// Whether the call gets its result only once the Subagent is over, rather than while it runs
+    /// in the background.
+    pub(super) waited_for: bool,
 }
 
 pub(super) enum ToolState {
@@ -480,14 +489,19 @@ fn content(text: String, files: Vec<Value>) -> Body {
 }
 
 /// The Subagent session a call of the `subagent` tool (1.x's `task`) names in its metadata.
-fn child(name: &str, metadata: &Value) -> Option<String> {
+fn child(name: &str, metadata: &Value) -> Option<Child> {
     if !["subagent", "task"].contains(&name) {
         return None;
     }
     let id = metadata["sessionID"]
         .as_str()
         .or_else(|| metadata["sessionId"].as_str());
-    id.map(str::to_owned)
+    // 1.x marks a background call, and 2.x says that its Subagent runs.
+    let in_background = metadata["background"] == true || metadata["status"] == "running";
+    id.map(|id| Child {
+        id: id.to_owned(),
+        waited_for: !in_background,
+    })
 }
 
 /// Whether an assistant message, of either layout, records when it ended.
@@ -649,6 +663,8 @@ fn v2_part(part: Value) -> Part {
             id: String,
             name: String,
             state: State,
+            #[serde(default)]
+            time: Value,
         },
     }
     #[derive(Deserialize)]
@@ -671,8 +687,14 @@ fn v2_part(part: Value) -> Part {
     match Wire::deserialize(&part) {
         Ok(Wire::Text { text }) => Part::Text(text),
         Ok(Wire::Reasoning { text }) => Part::Reasoning(text),
-        Ok(Wire::Tool { id, name, state }) => Part::Tool(Tool {
+        Ok(Wire::Tool {
+            id,
+            name,
+            state,
+            time,
+        }) => Part::Tool(Tool {
             child: child(&name, &state.metadata),
+            ended: time["completed"].as_i64(),
             call_id: id,
             name,
             state: match state.status.as_str() {
@@ -771,6 +793,8 @@ fn v1_part(part: Value) -> Option<Part> {
         error: Option<String>,
         #[serde(default)]
         metadata: Value,
+        #[serde(default)]
+        time: Value,
     }
 
     let unknown = |part: Value| Part::Unknown {
@@ -787,6 +811,7 @@ fn v1_part(part: Value) -> Option<Part> {
                 state,
             }) => Part::Tool(Tool {
                 child: child(&tool, &state.metadata),
+                ended: state.time["end"].as_i64(),
                 name: tool,
                 call_id,
                 state: match state.status.as_str() {
