@@ -72,7 +72,7 @@ impl TextBudget {
         Some(if self.left.is_some() {
             text.into()
         } else {
-            (prefix(text, left).to_owned() + CUT_MARKER).into()
+            (prefix(text, left).0.to_owned() + CUT_MARKER).into()
         })
     }
 }
@@ -82,11 +82,13 @@ impl TextBudget {
 ///
 /// An item over the limit is cut to half of it, so that a tool call whose input is too long
 /// still has room for its output.
-pub fn cut_new_item(mut item: Item) -> (Item, TextBudget) {
-    let mut len = json_len(&item);
-    if len > MAX_ITEM_LEN {
-        (item, len) = cut_item(item, MAX_ITEM_LEN / 2);
-    }
+pub fn cut_new_item(item: Item) -> (Item, TextBudget) {
+    let len = json_len(&item);
+    let (item, len) = if len > MAX_ITEM_LEN {
+        cut_long_item(item, len, MAX_ITEM_LEN / 2)
+    } else {
+        (item, len)
+    };
     (item, TextBudget::for_item_len(len))
 }
 
@@ -94,14 +96,19 @@ pub fn cut_new_item(mut item: Item) -> (Item, TextBudget) {
 /// returns it with the bytes it takes then. If that can't make it fit, the marker takes the
 /// place of a tool's input, or else a placeholder that names the item's kind takes the place
 /// of all its content.
-pub fn cut_item(mut item: Item, max: usize) -> (Item, usize) {
+pub fn cut_item(item: Item, max: usize) -> (Item, usize) {
     let len = json_len(&item);
-    if len <= max {
-        return (item, len);
+    if len > max {
+        cut_long_item(item, len, max)
+    } else {
+        (item, len)
     }
-    if let Some(item) = cut_strings(&item, max) {
-        let len = json_len(&item);
-        return (item, len);
+}
+
+/// Does what [`cut_item`] does for an item that takes `len` bytes, which is more than `max`.
+fn cut_long_item(mut item: Item, len: usize, max: usize) -> (Item, usize) {
+    if let Some(cut) = cut_strings(&item, len, max) {
+        return cut;
     }
     if let ItemKind::ToolCall { input, .. } | ItemKind::ApprovalRequest { input, .. } =
         &mut item.kind
@@ -125,22 +132,23 @@ pub(crate) fn cut_entry(entry: Entry) -> Entry {
     if len <= MAX_SENT_LEN {
         return entry;
     }
+    if let Some((entry, _)) = cut_strings(&entry, len, MAX_SENT_LEN) {
+        return entry;
+    }
     let body = match entry.body {
         EntryBody::Create { item } => {
-            let besides_item = len - json_len(&item);
-            let (item, _) = cut_item(item, MAX_SENT_LEN - besides_item);
+            let item_len = json_len(&item);
+            let besides_item = len - item_len;
+            let (item, _) = cut_long_item(item, item_len, MAX_SENT_LEN - besides_item);
             EntryBody::Create { item }
         }
-        EntryBody::Patch { item_id, patch } => {
-            let besides_patch = len - json_len(&patch);
-            let patch = cut_strings(&patch, MAX_SENT_LEN - besides_patch).unwrap_or_else(|| {
-                Patch::Unknown {
-                    name: type_name(&patch),
-                    raw: left_out(),
-                }
-            });
-            EntryBody::Patch { item_id, patch }
-        }
+        EntryBody::Patch { item_id, patch } => EntryBody::Patch {
+            item_id,
+            patch: Patch::Unknown {
+                name: type_name(&patch),
+                raw: left_out(),
+            },
+        },
     };
     Entry { body, ..entry }
 }
@@ -170,24 +178,37 @@ fn type_name(tagged: &impl Serialize) -> String {
         .to_owned()
 }
 
-/// `whole` with its longest strings, wherever they are in it, cut to one length, the greatest
-/// at which it takes at most `max` bytes as JSON. `None` if that is below [`MIN_CUT_LEN`],
-/// because what makes it long isn't a few long strings.
-fn cut_strings<T: Serialize + DeserializeOwned>(whole: &T, max: usize) -> Option<T> {
+/// `whole`, which takes `len` bytes as JSON, with its longest strings, wherever they are in it,
+/// cut to one length, the greatest at which it takes at most `max` bytes. It comes with the
+/// bytes it takes then. `None` if that length is below [`MIN_CUT_LEN`], because what makes it
+/// long isn't a few long strings.
+///
+/// The strings can be many megabytes, so it goes through them as few times as it can.
+fn cut_strings<T: Serialize + DeserializeOwned>(
+    whole: &T,
+    len: usize,
+    max: usize,
+) -> Option<(T, usize)> {
     let mut json = to_value(whole);
     let mut lens = Vec::new();
     for_each_string(&mut json, &mut |text| lens.push(escaped_len(text)));
-    let besides_strings = json_len(&json) - lens.iter().sum::<usize>();
-    let longest = longest_that_fits(lens, max.checked_sub(besides_strings)?);
+    let besides_strings = len - lens.iter().sum::<usize>();
+    let longest = longest_that_fits(lens.clone(), max.checked_sub(besides_strings)?);
     if longest < MIN_CUT_LEN {
         return None;
     }
+    let mut cut_len = len;
+    let mut lens = lens.into_iter();
     for_each_string(&mut json, &mut |text| {
-        if escaped_len(text) > longest {
-            *text = prefix(text, longest - escaped_len(CUT_MARKER)).to_owned() + CUT_MARKER;
+        let len = lens.next().expect("the strings are the same as before");
+        if len > longest {
+            let marker_len = escaped_len(CUT_MARKER);
+            let (kept, kept_len) = prefix(text, longest - marker_len);
+            *text = kept.to_owned() + CUT_MARKER;
+            cut_len = cut_len - len + kept_len + marker_len;
         }
     });
-    serde_json::from_value(json).ok()
+    Some((serde_json::from_value(json).ok()?, cut_len))
 }
 
 /// The greatest length that strings of these lengths can be cut to so that together they take
@@ -215,14 +236,20 @@ fn for_each_string(json: &mut Value, visit: &mut impl FnMut(&mut String)) {
     }
 }
 
-/// The longest start of `text` that takes at most `max` bytes in a JSON string.
-fn prefix(text: &str, max: usize) -> &str {
+/// The longest start of `text` that takes at most `max` bytes in a JSON string, and the bytes
+/// it takes.
+fn prefix(text: &str, max: usize) -> (&str, usize) {
     let mut len = 0;
-    let past_max = text.bytes().position(|byte| {
-        len += escaped_byte_len(byte);
-        len > max
-    });
-    past_max.map_or(text, |at| &text[..text.floor_char_boundary(at)])
+    for (at, byte) in text.bytes().enumerate() {
+        let byte_len = escaped_byte_len(byte);
+        if len + byte_len > max {
+            let end = text.floor_char_boundary(at);
+            // JSON takes each byte of a character that isn't ASCII as it is.
+            return (&text[..end], len - (at - end));
+        }
+        len += byte_len;
+    }
+    (text, len)
 }
 
 /// How many bytes `text` takes in a JSON string, without the quotes around it.
