@@ -15,7 +15,8 @@ use stead_holder::client::{ClientError, LinkClient};
 use stead_holder::paths::SOCKET_ENV;
 use stead_holder::spool::MAX_LINK_FRAME_LEN;
 
-/// Why `steady hook` failed. The payload wasn't queued.
+/// Why `steady hook` failed. The holder didn't say it queued the payload, though after a
+/// timeout it still may.
 #[derive(Debug)]
 pub enum HookError {
     /// The environment names no holder socket, so no holder ran this.

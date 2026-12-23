@@ -374,6 +374,15 @@ struct HolderState {
     shutting_down: bool,
 }
 
+impl HolderState {
+    /// Whether the connection of this generation is still Steady's.
+    fn is_active(&self, generation: u64) -> bool {
+        self.active_conn
+            .as_ref()
+            .is_some_and(|conn| conn.generation == generation)
+    }
+}
+
 /// A connected link shim.
 struct Link {
     /// What its writer thread sends it.
@@ -856,10 +865,7 @@ fn serve_steady(
                     if state.shutting_down {
                         return;
                     }
-                    let is_active = state
-                        .active_conn
-                        .as_ref()
-                        .is_some_and(|c| c.generation == generation);
+                    let is_active = state.is_active(generation);
                     if !is_active {
                         return;
                     }
@@ -903,10 +909,7 @@ fn serve_steady(
                     if state.shutting_down {
                         return;
                     }
-                    let is_active = state
-                        .active_conn
-                        .as_ref()
-                        .is_some_and(|c| c.generation == generation);
+                    let is_active = state.is_active(generation);
                     if !is_active {
                         return;
                     }
@@ -925,11 +928,7 @@ fn serve_steady(
             ClientMessage::Signal { signal } => {
                 let is_active = {
                     let state = shared.lock_state();
-                    !state.shutting_down
-                        && state
-                            .active_conn
-                            .as_ref()
-                            .is_some_and(|c| c.generation == generation)
+                    !state.shutting_down && state.is_active(generation)
                 };
                 if !is_active {
                     return;
@@ -938,11 +937,7 @@ fn serve_steady(
             }
             ClientMessage::LinkReply { link, bytes } => {
                 let mut state = shared.lock_state();
-                let is_active = !state.shutting_down
-                    && state
-                        .active_conn
-                        .as_ref()
-                        .is_some_and(|c| c.generation == generation);
+                let is_active = !state.shutting_down && state.is_active(generation);
                 if !is_active {
                     return;
                 }
@@ -1036,7 +1031,7 @@ fn relay_reply(state: &mut HolderState, link: LinkId, bytes: Vec<u8>) {
     };
     if shim
         .outbound
-        .try_send(HolderMessage::LinkFrame { bytes })
+        .try_send(HolderMessage::LinkReply { bytes })
         .is_err()
     {
         let _ = shim.stream.shutdown(Shutdown::Both);

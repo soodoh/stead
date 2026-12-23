@@ -488,7 +488,7 @@ impl LinkClient {
         loop {
             match self.reader.read_until(Some(deadline))? {
                 Some(HolderMessage::LinkQueued) => return Ok(()),
-                Some(HolderMessage::LinkFrame { bytes }) => self.received.push_back(bytes),
+                Some(HolderMessage::LinkReply { bytes }) => self.received.push_back(bytes),
                 Some(other) => return Err(unexpected(&other, "LinkQueued")),
                 None => return Err(ClientError::NotQueued),
             }
@@ -505,8 +505,8 @@ impl LinkClient {
             return Ok(Some(frame));
         }
         match self.reader.next_message_timeout(timeout)? {
-            Some(HolderMessage::LinkFrame { bytes }) => Ok(Some(bytes)),
-            Some(other) => Err(unexpected(&other, "LinkFrame")),
+            Some(HolderMessage::LinkReply { bytes }) => Ok(Some(bytes)),
+            Some(other) => Err(unexpected(&other, "LinkReply")),
             None => Ok(None),
         }
     }

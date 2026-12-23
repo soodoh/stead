@@ -20,7 +20,7 @@ use stead_holder::protocol::{
     self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, Role, Signal,
 };
 use stead_holder::spool::{
-    CommandId, ExitStatus, LinkId, OutputStream, Record, Seq, Spool, SpoolError,
+    CommandId, ExitStatus, LinkId, OutputStream, Record, Seq, Spool, SpoolError, SpooledRecord,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -885,6 +885,14 @@ fn failed_spawn_cleans_up_files_and_duplicate_id_is_refused() {
     assert_eq!(client.next_message_timeout(TIMEOUT).unwrap(), None);
 }
 
+/// The next record `client` reads.
+fn next_record(client: &mut HolderClient) -> SpooledRecord {
+    match client.next_message_timeout(TIMEOUT).unwrap() {
+        Some(HolderMessage::Record(rec)) => rec,
+        other => panic!("expected a record, got {other:?}"),
+    }
+}
+
 /// A shell function that runs a real `steady hook` on its first argument, a `printf` format,
 /// and reports the hook's exit code and anything it printed.
 const RUN_HOOK: &str = r#"
@@ -904,10 +912,7 @@ fn read_links_until(client: &mut HolderClient, marker: &str) -> (Vec<Vec<u8>>, S
     let mut frames = Vec::new();
     let mut stdout = Vec::new();
     loop {
-        let message = client.next_message_timeout(TIMEOUT).unwrap();
-        let Some(HolderMessage::Record(rec)) = message else {
-            panic!("expected a record, got {message:?}");
-        };
+        let rec = next_record(client);
         match rec.record {
             Record::LinkFrame { bytes, .. } => frames.push(bytes),
             Record::Output {
@@ -982,11 +987,7 @@ IFS= read -r _
 /// The next link frame among the records `client` reads, with the link it came over.
 fn next_link_frame(client: &mut HolderClient) -> (LinkId, Vec<u8>) {
     loop {
-        let message = client.next_message_timeout(TIMEOUT).unwrap();
-        let Some(HolderMessage::Record(rec)) = message else {
-            panic!("expected a record, got {message:?}");
-        };
-        if let Record::LinkFrame { link, bytes } = rec.record {
+        if let Record::LinkFrame { link, bytes } = next_record(client).record {
             return (link, bytes);
         }
     }

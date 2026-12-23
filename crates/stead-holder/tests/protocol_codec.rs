@@ -106,7 +106,7 @@ fn holder_messages() -> Vec<HolderMessage> {
             last: 9,
         },
         HolderMessage::LinkQueued,
-        HolderMessage::LinkFrame {
+        HolderMessage::LinkReply {
             bytes: b"reply".to_vec(),
         },
     ]

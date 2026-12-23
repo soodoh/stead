@@ -47,7 +47,7 @@
 //! | 2 | `Record` | seq (u64), the spool record's kind (u8), its payload (the rest) |
 //! | 3 | `CursorOutOfRange` | cursor (u64), acknowledged seq (u64), last seq (u64) |
 //! | 4 | `LinkQueued` | empty |
-//! | 5 | `LinkFrame` | the frame (the rest) |
+//! | 5 | `LinkReply` | the frame (the rest) |
 //!
 //! A `Record` carries a spool record with the spool's own kinds and payloads.
 //!
@@ -63,8 +63,10 @@
 //! shim sends, under the id of the shim's connection, and only then answers `LinkQueued`,
 //! one for each frame and in order. Steady reads the frame as a `Record` like any other, so
 //! one sent while Steady is away waits in the spool. Steady answers with a `LinkReply`,
-//! which the holder passes to that shim as a `LinkFrame`. A reply to a shim that has
-//! disconnected is dropped, as replies are never spooled.
+//! which the holder passes to that shim as a `LinkReply`. A reply can reach a shim before
+//! the `LinkQueued` of a frame it just sent. Replies are never spooled: one to a shim that
+//! has disconnected is dropped, and a shim that falls too far behind in reading them is
+//! disconnected, so that it can't stall Steady.
 //!
 //! The holder closes a link shim's connection, without `LinkQueued`, when it can't queue a
 //! frame: one over [`MAX_LINK_FRAME_LEN`](crate::spool::MAX_LINK_FRAME_LEN) bytes, or one
@@ -186,8 +188,8 @@ pub enum HolderMessage {
     },
     /// The holder spooled a link shim's [`ClientMessage::LinkFrame`].
     LinkQueued,
-    /// Steady's frame, passed on to a link shim.
-    LinkFrame {
+    /// Steady's [`ClientMessage::LinkReply`], passed on to the link shim it names.
+    LinkReply {
         /// The frame.
         bytes: Vec<u8>,
     },
@@ -265,7 +267,7 @@ const REJECTED: u8 = 1;
 const RECORD: u8 = 2;
 const CURSOR_OUT_OF_RANGE: u8 = 3;
 const LINK_QUEUED: u8 = 4;
-const RELAYED_FRAME: u8 = 5;
+const RELAYED_REPLY: u8 = 5;
 
 impl HolderMessage {
     /// The wire tag byte for this message variant.
@@ -276,7 +278,7 @@ impl HolderMessage {
             Self::Record(_) => RECORD,
             Self::CursorOutOfRange { .. } => CURSOR_OUT_OF_RANGE,
             Self::LinkQueued => LINK_QUEUED,
-            Self::LinkFrame { .. } => RELAYED_FRAME,
+            Self::LinkReply { .. } => RELAYED_REPLY,
         }
     }
 }
@@ -440,8 +442,8 @@ impl sealed::Wire for HolderMessage {
                 out.extend_from_slice(&last.to_be_bytes());
             }
             Self::LinkQueued => out.push(LINK_QUEUED),
-            Self::LinkFrame { bytes } => {
-                out.push(RELAYED_FRAME);
+            Self::LinkReply { bytes } => {
+                out.push(RELAYED_REPLY);
                 out.extend_from_slice(bytes);
             }
         }
@@ -477,7 +479,7 @@ impl sealed::Wire for HolderMessage {
                 last: body.u64()?,
             },
             LINK_QUEUED => Self::LinkQueued,
-            RELAYED_FRAME => Self::LinkFrame {
+            RELAYED_REPLY => Self::LinkReply {
                 bytes: body.rest().to_vec(),
             },
             tag => return Err(ProtocolError::UnknownMessage { tag }),
