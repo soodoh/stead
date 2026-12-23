@@ -203,7 +203,7 @@ fn assistant_message() {
 }
 
 #[test]
-fn reasoning_in_a_subagent_during_takeover() {
+fn reasoning_in_a_migrated_subagent() {
     let mut item = live_item(
         "01KCRT0000ITEM000000000004",
         ItemKind::Reasoning {
@@ -212,7 +212,7 @@ fn reasoning_in_a_subagent_during_takeover() {
     );
     item.scope = Some(SubagentId::new("01KCRT0000SUBA000000000001"));
     item.session_index = 1;
-    item.origin = Origin::DuringTakeover;
+    item.origin = Origin::Migrated;
     golden(
         "create_reasoning",
         create(4, "2026-12-18T09:30:00.800Z", item),
@@ -448,8 +448,6 @@ fn profile_changed() {
 #[test]
 fn dividers_with_no_fields_of_their_own() {
     golden_kind_between_turns("create_fresh_session", 29, 1, ItemKind::FreshSession);
-    golden_kind_between_turns("create_takeover_started", 31, 0, ItemKind::TakeoverStarted);
-    golden_kind_between_turns("create_takeover_ended", 32, 0, ItemKind::TakeoverEnded);
     golden_kind_between_turns("create_external_catch_up", 33, 0, ItemKind::ExternalCatchUp);
 }
 

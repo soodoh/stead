@@ -26,7 +26,6 @@ declare module "@earendil-works/pi-coding-agent" {
 		mode: "tui" | "rpc" | "json" | "print";
 		sessionManager: ReadonlySessionManager;
 		ui: {
-			notify(message: string, type: "info" | "warning" | "error"): void;
 			setStatus(key: string, text: string | undefined): void;
 		};
 	}
@@ -42,7 +41,7 @@ declare module "@earendil-works/pi-coding-agent" {
 	export interface ExtensionAPI {
 		on(
 			event: string,
-			handler: (event: { reason?: string }, ctx: ExtensionContext) => unknown,
+			handler: (event: unknown, ctx: ExtensionContext) => unknown,
 		): void;
 		registerCommand(
 			name: string,

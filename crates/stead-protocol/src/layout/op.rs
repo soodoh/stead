@@ -35,8 +35,7 @@ pub enum LayoutOp {
         /// The Terminal the new Pane shows.
         terminal: TerminalId,
     },
-    /// Removes a Terminal and what showed it: its Pane, the conversation Pane or the Takeover
-    /// Tab. A split left with one child gives way to that child, and a Tab left with no Pane
+    /// Removes a Terminal and what showed it: its Pane or the conversation Pane. A split left with one child gives way to that child, and a Tab left with no Pane
     /// closes.
     RemoveTerminal {
         /// The Terminal to remove.
@@ -95,18 +94,6 @@ pub enum LayoutOp {
         /// Whether it shows.
         visible: bool,
     },
-    /// Adds the Takeover Tab, after every other Tab.
-    AddTakeoverTab {
-        /// The new Tab's id.
-        tab: TabId,
-        /// The Terminal the Harness's TUI runs in.
-        terminal: TerminalId,
-    },
-    /// Removes the Takeover Tab.
-    RemoveTakeoverTab {
-        /// The Takeover Tab's id, so that this never removes a later Takeover's Tab.
-        tab: TabId,
-    },
 }
 
 /// Where a new Tab goes.
@@ -147,14 +134,6 @@ pub enum LayoutRefusal {
     ConversationPaneInUse,
     /// The conversation Tab has no terminal Pane to show or hide.
     NoConversationPane,
-    /// The Takeover Tab's Pane never splits, swaps or moves.
-    TakeoverPaneIsFixed,
-    /// There is a Takeover Tab already.
-    TakeoverTabExists,
-    /// The Tab isn't a terminal Tab, so it has no name.
-    NotTerminalTab(TabId),
-    /// The Tab isn't the Takeover Tab.
-    NotTakeoverTab(TabId),
     /// The Pane is the only one in its Tab, so it already has a Tab to itself.
     OnlyPane(TerminalId),
     /// The Tab is already the first or last, so it can't move that way.
@@ -183,12 +162,6 @@ impl fmt::Display for LayoutRefusal {
                 f.write_str("the conversation Tab's Pane already holds a Terminal")
             }
             Self::NoConversationPane => f.write_str("the conversation Tab has no terminal Pane"),
-            Self::TakeoverPaneIsFixed => {
-                f.write_str("the Takeover Tab's Pane can't be split, swapped or moved")
-            }
-            Self::TakeoverTabExists => f.write_str("there is already a Takeover Tab"),
-            Self::NotTerminalTab(tab) => write!(f, "Tab {tab} isn't a terminal Tab"),
-            Self::NotTakeoverTab(tab) => write!(f, "Tab {tab} isn't the Takeover Tab"),
             Self::OnlyPane(terminal) => {
                 write!(f, "the Pane of Terminal {terminal} already has its own Tab")
             }
@@ -250,7 +223,6 @@ impl LayoutOp {
                     Place::Conversation => {
                         return Err(LayoutRefusal::ConversationPaneNeverSplits);
                     }
-                    Place::Takeover => return Err(LayoutRefusal::TakeoverPaneIsFixed),
                     Place::Tab { root, .. } => root.split_pane(pane, *direction, terminal, 0)?,
                 }
             }
@@ -269,7 +241,6 @@ impl LayoutOp {
                     } => return Err(LayoutRefusal::OnlyPane(pane.clone())),
                     Place::Tab { index, .. } => index + 1,
                     Place::Conversation => 0,
-                    Place::Takeover => return Err(LayoutRefusal::TakeoverPaneIsFixed),
                 };
                 next.remove(pane);
                 next.tabs.insert(at, Tab::terminal(tab, moved));
@@ -286,12 +257,8 @@ impl LayoutOp {
             Self::SetWeights { split, weights } => next.set_weights(*split, weights)?,
             Self::RenameTab { tab, name: new } => {
                 let at = next.tab_index(tab)?;
-                match &mut next.tabs[at].kind {
-                    TabKind::Terminal { name, .. } => name.clone_from(new),
-                    TabKind::Takeover { .. } => {
-                        return Err(LayoutRefusal::NotTerminalTab(tab.clone()));
-                    }
-                }
+                let TabKind::Terminal { name, .. } = &mut next.tabs[at].kind;
+                name.clone_from(new);
             }
             Self::SetConversationPane { terminal } => {
                 if next.conversation_pane.is_some() {
@@ -309,27 +276,6 @@ impl LayoutOp {
                     .as_mut()
                     .ok_or(LayoutRefusal::NoConversationPane)?
                     .visible = *visible;
-            }
-            Self::AddTakeoverTab { tab, terminal } => {
-                if next.tabs.iter().any(Tab::is_takeover) {
-                    return Err(LayoutRefusal::TakeoverTabExists);
-                }
-                next.check_new_tab(tab)?;
-                next.check_new_terminal(terminal)?;
-                next.tabs.push(Tab {
-                    id: tab.clone(),
-                    kind: TabKind::Takeover {
-                        terminal: terminal.clone(),
-                        extra: Map::new(),
-                    },
-                });
-            }
-            Self::RemoveTakeoverTab { tab } => {
-                let at = next.tab_index(tab)?;
-                if !next.tabs[at].is_takeover() {
-                    return Err(LayoutRefusal::NotTakeoverTab(tab.clone()));
-                }
-                next.tabs.remove(at);
             }
         }
         Ok(next)
@@ -353,7 +299,6 @@ enum Place<'a> {
         index: usize,
         root: &'a mut LayoutNode,
     },
-    Takeover,
 }
 
 impl ThreadLayout {
@@ -385,14 +330,9 @@ impl ThreadLayout {
             return Ok(Place::Conversation);
         }
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            match &mut tab.kind {
-                TabKind::Terminal { root, .. } if root.pane(terminal).is_some() => {
-                    return Ok(Place::Tab { index, root });
-                }
-                TabKind::Takeover { terminal: held, .. } if held == terminal => {
-                    return Ok(Place::Takeover);
-                }
-                _ => {}
+            let TabKind::Terminal { root, .. } = &mut tab.kind;
+            if root.pane(terminal).is_some() {
+                return Ok(Place::Tab { index, root });
             }
         }
         Err(LayoutRefusal::UnknownTerminal(terminal.clone()))
@@ -402,15 +342,15 @@ impl ThreadLayout {
     fn remove(&mut self, terminal: &TerminalId) {
         self.conversation_pane
             .take_if(|pane| pane.terminal == *terminal);
-        self.tabs.retain_mut(|tab| match &mut tab.kind {
-            TabKind::Terminal { root, .. } => match root.clone().without(terminal) {
+        self.tabs.retain_mut(|tab| {
+            let TabKind::Terminal { root, .. } = &mut tab.kind;
+            match root.clone().without(terminal) {
                 Some(rest) => {
                     *root = rest;
                     true
                 }
                 None => false,
-            },
-            TabKind::Takeover { terminal: held, .. } => held != terminal,
+            }
         });
     }
 
@@ -436,9 +376,7 @@ impl ThreadLayout {
             slot.terminal.clone_from(&other.pane);
         }
         for tab in &mut self.tabs {
-            let TabKind::Terminal { root, .. } = &mut tab.kind else {
-                continue;
-            };
+            let TabKind::Terminal { root, .. } = &mut tab.kind;
             for slot in root.panes_mut() {
                 match replacement_for(&slot.pane) {
                     Some(other) if both_in_tabs => slot.clone_from(other),
@@ -455,7 +393,6 @@ impl ThreadLayout {
         match self.place(terminal)? {
             Place::Conversation => Ok(None),
             Place::Tab { root, .. } => Ok(root.pane(terminal).cloned()),
-            Place::Takeover => Err(LayoutRefusal::TakeoverPaneIsFixed),
         }
     }
 
@@ -473,7 +410,7 @@ impl ThreadLayout {
         let (first, _) = weights.first().ok_or(LayoutRefusal::NotOneSplit)?;
         match self.place(first)? {
             Place::Tab { root, .. } => root.set_weights(direction, weights),
-            Place::Conversation | Place::Takeover => Err(LayoutRefusal::NotOneSplit),
+            Place::Conversation => Err(LayoutRefusal::NotOneSplit),
         }
     }
 }
@@ -489,10 +426,6 @@ impl Tab {
                 extra: Map::new(),
             },
         }
-    }
-
-    fn is_takeover(&self) -> bool {
-        matches!(self.kind, TabKind::Takeover { .. })
     }
 }
 
