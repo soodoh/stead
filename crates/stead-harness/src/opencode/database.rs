@@ -91,6 +91,9 @@ pub(super) struct Assistant {
     /// Why the step ended, such as `stop` or `tool-calls`.
     pub(super) finish: Option<String>,
     pub(super) error: Option<Failure>,
+    /// When the step ended, if the user turned down one of its calls in a 1.x session. opencode
+    /// then stops, unless `experimental.continue_loop_on_deny` is set.
+    pub(super) turned_down: Option<i64>,
 }
 
 pub(super) struct Failure {
@@ -607,6 +610,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
                         aborted: error.kind == "aborted",
                         message: error.message,
                     }),
+                    turned_down: None,
                 };
                 assistant(step)
             }
@@ -754,8 +758,11 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
         Some("assistant") => match decode::<Step>("assistant", &data) {
             Ok(Step { summary: true, .. }) => Body::Quiet,
             Ok(step) => {
+                let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
+                let turned_down = parts.iter().any(is_turned_down);
                 let step = Assistant {
-                    parts: parts.into_iter().filter_map(v1_part).collect(),
+                    turned_down: data["time"]["completed"].as_i64().filter(|_| turned_down),
+                    parts,
                     completed: is_completed(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
@@ -774,6 +781,19 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             raw: data,
         },
     }
+}
+
+/// Whether a 1.x call failed because the user rejected its permission request or dismissed its
+/// question. A rejection with feedback has another error, and opencode goes on after it.
+fn is_turned_down(part: &Part) -> bool {
+    const ERRORS: [&str; 2] = [
+        "The user rejected permission to use this specific tool call.",
+        "The user dismissed this question",
+    ];
+    matches!(
+        part,
+        Part::Tool(Tool { state: ToolState::Failed(error), .. }) if ERRORS.contains(&error.as_str())
+    )
 }
 
 fn v1_part(part: Value) -> Option<Part> {
