@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -11,6 +12,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::events;
 use crate::event::NativeSessionId;
+use crate::json;
 use crate::reader::{FlagReason, ReaderError};
 use crate::time::Timestamp;
 
@@ -33,6 +35,15 @@ pub(super) struct ChatFile {
     pub(super) id: String,
 }
 
+/// Where a `$rewindTo` goes that names a message of what replaced a compressed history.
+#[derive(Clone)]
+enum Rewind {
+    /// To the message that the named one is a copy of.
+    Original(String),
+    /// To the conversation as it was when it was compressed, which holds these messages.
+    Compression(Rc<HashSet<String>>),
+}
+
 /// A session as its log leaves it.
 #[derive(Default)]
 pub(super) struct Chat {
@@ -43,6 +54,8 @@ pub(super) struct Chat {
     messages: HashMap<String, Value>,
     /// The messages added since the last record that wasn't a message.
     added: Vec<String>,
+    /// The messages that compressions brought and this conversation left out.
+    replaced: HashMap<String, Rewind>,
 }
 
 impl Chat {
@@ -89,11 +102,32 @@ impl Chat {
         }
     }
 
-    /// Removes the message `id` and all after it, or everything where there is no such one.
+    /// Removes the message `id` and all after it, or everything where the log never held
+    /// such a one.
     fn rewind_to(&mut self, id: &str) {
-        let from = self.order.iter().position(|known| known == id);
-        for removed in self.order.split_off(from.unwrap_or(0)) {
-            self.messages.remove(&removed);
+        if self.messages.contains_key(id) {
+            self.remove_from(id);
+            return;
+        }
+        match self.replaced.get(id).cloned() {
+            Some(Rewind::Original(original)) => self.remove_from(&original),
+            Some(Rewind::Compression(kept)) => {
+                self.order.retain(|id| kept.contains(id));
+                self.messages.retain(|id, _| kept.contains(id));
+            }
+            None => {
+                self.order.clear();
+                self.messages.clear();
+            }
+        }
+    }
+
+    /// Removes the message `id` and all after it, if it is still there.
+    fn remove_from(&mut self, id: &str) {
+        if let Some(from) = self.order.iter().position(|known| known == id) {
+            for removed in self.order.split_off(from) {
+                self.messages.remove(&removed);
+            }
         }
     }
 
@@ -105,11 +139,7 @@ impl Chat {
             self.patch_message(update);
         }
         if list("removeIds").next().is_some() && self.has_added_summary() {
-            // Gemini CLI replaced the history with a summary of it and copies of the latest
-            // messages. What was said stays, and the replacement goes.
-            for id in std::mem::take(&mut self.added) {
-                self.remove(&id);
-            }
+            self.leave_out_replacement();
             return;
         }
         for id in list("removeIds").filter_map(Value::as_str) {
@@ -137,9 +167,46 @@ impl Chat {
         self.added
             .iter()
             .filter_map(|id| self.messages.get(id))
-            .any(|message| {
-                message["type"] == "gemini" && events::text(&message["content"]) == SUMMARIZED
+            .any(is_summary_answer)
+    }
+
+    /// Gemini CLI replaced the history with a summary of it and copies of the latest
+    /// messages. What was said stays, the replacement goes, and each message of it is noted
+    /// for a rewind to it.
+    fn leave_out_replacement(&mut self) {
+        let added = std::mem::take(&mut self.added);
+        let replacement: Vec<(String, Value)> = added
+            .into_iter()
+            .filter_map(|id| {
+                let message = self.messages.remove(&id)?;
+                Some((id, message))
             })
+            .collect();
+        self.order.retain(|id| self.messages.contains_key(id));
+        let answer = replacement
+            .iter()
+            .position(|(_, message)| is_summary_answer(message))
+            .unwrap_or_default();
+        let kept = Rc::new(self.order.iter().cloned().collect::<HashSet<_>>());
+        // The copies end the history, so their originals are looked up from its end.
+        let mut before = self.order.len();
+        for (index, (id, copy)) in replacement.into_iter().enumerate().rev() {
+            let original = (index > answer)
+                .then(|| {
+                    self.order[..before]
+                        .iter()
+                        .rposition(|id| is_copy_of(&copy, &self.messages[id]))
+                })
+                .flatten();
+            let rewind = match original {
+                Some(at) => {
+                    before = at;
+                    Rewind::Original(self.order[at].clone())
+                }
+                None => Rewind::Compression(Rc::clone(&kept)),
+            };
+            self.replaced.insert(id, rewind);
+        }
     }
 
     /// Replaces a message's content, and the results of its tool calls.
@@ -187,6 +254,26 @@ impl Chat {
     }
 }
 
+fn is_summary_answer(message: &Value) -> bool {
+    message["type"] == "gemini" && events::text(&message["content"]) == SUMMARIZED
+}
+
+/// Whether `copy` is what Gemini CLI rebuilds from `original`. Tool calls and their results
+/// are told apart by the calls' ids, because compression can shorten a result.
+fn is_copy_of(copy: &Value, original: &Value) -> bool {
+    let calls = |message: &Value| -> Vec<Value> {
+        events::calls(message)
+            .into_iter()
+            .chain(events::responses(&message["content"]))
+            .map(|mut call| call["id"].take())
+            .collect()
+    };
+    let ids = calls(copy);
+    copy["type"] == original["type"]
+        && ids == calls(original)
+        && (!ids.is_empty() || events::text(&copy["content"]) == events::text(&original["content"]))
+}
+
 /// Reads and replays a chat file.
 pub(super) fn load(path: &Path) -> Result<Chat, ReaderError> {
     let bytes = fs::read(path).map_err(|source| io_error(path, source))?;
@@ -194,12 +281,12 @@ pub(super) fn load(path: &Path) -> Result<Chat, ReaderError> {
     let text = String::from_utf8_lossy(&bytes);
     let mut chat = Chat::default();
     // A `.json` file is one record, which may span lines.
-    if let Ok(record) = serde_json::from_str(&text) {
+    if let Some(record) = json::parse(text.as_bytes()) {
         chat.apply(record);
     } else {
         // A line that can't be read is skipped, as Gemini CLI does.
         for line in text.lines() {
-            if let Ok(record) = serde_json::from_str(line) {
+            if let Some(record) = json::parse(line.as_bytes()) {
                 chat.apply(record);
             }
         }
@@ -304,11 +391,11 @@ fn chat_file(path: PathBuf, parent_dir: Option<String>) -> Option<ChatFile> {
 
 /// The session id in a file's first record.
 fn header_id(path: &Path) -> Option<String> {
-    let mut first = String::new();
+    let mut first = Vec::new();
     BufReader::new(fs::File::open(path).ok()?)
-        .read_line(&mut first)
+        .read_until(b'\n', &mut first)
         .ok()?;
-    if let Ok(record) = serde_json::from_str::<Value>(&first) {
+    if let Some(record) = json::parse(String::from_utf8_lossy(&first).as_bytes()) {
         return record["sessionId"].as_str().map(str::to_owned);
     }
     // An older `.json` file can spread its one record over many lines.

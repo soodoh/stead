@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::chat::{self, Chat, ChatFile, Project, Session, timestamp};
 use super::events;
 use crate::event::{NativeSessionId, SubagentScope};
-use crate::reader::{DiscoveredSession, FlagReason, ParentLink};
+use crate::reader::{DiscoveredSession, FlagReason, ParentLink, ReaderError};
 
 /// How long after its last write a session still counts as being written. Gemini CLI takes no
 /// lock and closes its log after each record, so the time of the last write is all there is.
@@ -98,8 +98,11 @@ fn describe(id: &str, session: &Session<'_>) -> DiscoveredSession {
     let chat = match &session.chat {
         Ok(chat) => chat,
         Err(error) => {
-            discovered.flagged = Some(FlagReason::Undecodable {
-                detail: error.to_string(),
+            discovered.flagged = Some(match error {
+                ReaderError::Flagged(reason) => reason.clone(),
+                error => FlagReason::Undecodable {
+                    detail: error.to_string(),
+                },
             });
             return discovered;
         }

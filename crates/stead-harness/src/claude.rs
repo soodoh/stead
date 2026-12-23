@@ -28,6 +28,7 @@ use crate::event::{
     Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
     ToolCallId, ToolCallStatus, TurnOutcome,
 };
+use crate::json;
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
 
 use lines::LineBuffer;
@@ -196,7 +197,7 @@ impl ClaudeAdapter {
         if line.is_empty() {
             return;
         }
-        let Some(raw) = wire::parse(line) else {
+        let Some(raw) = json::parse(line) else {
             let text = String::from_utf8_lossy(line).into_owned();
             return self.emit_unrecognized(None, Value::String(text));
         };

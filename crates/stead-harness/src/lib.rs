@@ -30,6 +30,7 @@ pub mod driver;
 pub mod event;
 pub mod gemini;
 mod id;
+mod json;
 pub mod launch;
 pub mod reader;
 pub mod request;

@@ -23,6 +23,9 @@ const INJECTED: &[&str] = &[
     "<hook_context>",
     "Here is the user's editor context",
     "Here is a summary of changes in the user's editor context",
+    // Loop recovery. After a loop in a Turn's first response, what the user typed is the
+    // message's `displayContent`, and the only copy of the prompt left.
+    "System: Potential loop detected.",
 ];
 
 /// The events of the session that `file` logs as `chat`, with those of its Subagents inside
@@ -317,12 +320,17 @@ impl Mapper<'_> {
             .as_str()
             .or_else(|| result.and_then(Value::as_str))
             .map(str::to_owned);
-        let outcome = match status {
+        // Gemini CLI records a Subagent that died as a successful call, and says what
+        // happened in what it displays.
+        let failed = || SubagentOutcome::Failed {
+            error: reported.clone().unwrap_or_default(),
+        };
+        let outcome = match (call["resultDisplay"]["state"].as_str(), status) {
+            (Some("error"), _) => failed(),
+            (Some("cancelled"), _) => SubagentOutcome::Stopped,
             _ if call["status"] == "cancelled" => SubagentOutcome::Stopped,
-            ToolCallStatus::Completed => SubagentOutcome::Completed,
-            _ => SubagentOutcome::Failed {
-                error: reported.clone().unwrap_or_default(),
-            },
+            (_, ToolCallStatus::Completed) => SubagentOutcome::Completed,
+            _ => failed(),
         };
         let finished = EventKind::SubagentFinished {
             subagent,
@@ -367,6 +375,12 @@ impl Mapper<'_> {
                     started.is_some() && event.event.scope.is_none() && event.timestamp > started
                 })
                 .unwrap_or(self.events.len());
+            // Not before the first Turn, which a log rewritten at a later time would ask for.
+            let first_turn = self
+                .events
+                .iter()
+                .position(|event| matches!(event.event.kind, EventKind::TurnStarted));
+            at = at.max(first_turn.map_or(0, |turn| turn + 1));
             // Not between two Turns.
             if let Some(before) = at.checked_sub(1)
                 && matches!(
@@ -496,7 +510,7 @@ fn thoughts(message: &Value) -> Vec<String> {
 }
 
 /// The tool calls of a response.
-fn calls(message: &Value) -> Vec<Value> {
+pub(super) fn calls(message: &Value) -> Vec<Value> {
     let mut calls = message["toolCalls"].as_array().cloned().unwrap_or_default();
     // A message that Gemini CLI rebuilt from its history names them in its content alone.
     for part in parts(&message["content"]) {
@@ -509,7 +523,7 @@ fn calls(message: &Value) -> Vec<Value> {
 }
 
 /// The function responses in a content.
-fn responses(content: &Value) -> Vec<Value> {
+pub(super) fn responses(content: &Value) -> Vec<Value> {
     parts(content)
         .into_iter()
         .filter_map(|mut part| part.get_mut("functionResponse").map(Value::take))
