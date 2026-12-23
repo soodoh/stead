@@ -348,7 +348,7 @@ struct Shared {
     /// Never held while writing to a socket or the child's stdin, so a slow peer can't stall
     /// the others.
     state: Mutex<HolderState<UnixStream>>,
-    /// Notified after every change to `state`.
+    /// Notified after every change to `state` that another thread may be waiting for.
     changed: Condvar,
     child_pid: i32,
     wakeup_tx: OwnedFd,
@@ -775,7 +775,7 @@ fn receive_from_steady(
     })
 }
 
-/// Closes Steady's connection after reading from it or writing to it failed.
+/// Closes Steady's connection once it can't be read from or written to.
 fn close_steady(shared: &Shared, conn: SteadyConn, stream: &UnixStream) {
     shared.update(|state| state.steady_closed(conn));
     let _ = stream.shutdown(Shutdown::Both);
@@ -843,7 +843,7 @@ fn serve_link(
     shared.update(|state| state.link_left(link));
 }
 
-/// Closes a link shim's connection after writing to it failed.
+/// Closes a link shim's connection that can't be written to, and drops what is queued for it.
 fn close_link(shared: &Shared, link: LinkId, stream: &UnixStream) {
     shared.update(|state| state.link_closed(link));
     let _ = stream.shutdown(Shutdown::Both);

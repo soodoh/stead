@@ -53,8 +53,8 @@ const KILL: ClientMessage = ClientMessage::Signal {
 
 #[test]
 fn a_new_steady_connection_replaces_the_one_before() {
-    let mut state = Holder::new();
-    let state = &mut state.state;
+    let mut holder = Holder::new();
+    let state = &mut holder.state;
     let (_, replaced) = state.steady_connected("first").unwrap();
     assert_eq!(replaced, None);
     let (_, replaced) = state.steady_connected("second").unwrap();
@@ -201,6 +201,7 @@ fn a_command_id_too_long_to_spool_closes_the_connection() {
         Received::Close
     );
     assert_eq!(state.next_input(), Step::Wait);
+    assert_eq!(state.next_for_steady(conn), Step::Stop);
 
     let (conn, _) = state.steady_connected("next").unwrap();
     assert_eq!(
@@ -224,6 +225,7 @@ fn a_message_only_others_send_closes_steadys_connection() {
         let mut holder = Holder::new();
         let conn = holder.steady();
         assert_eq!(holder.state.steady_message(conn, message), Received::Close);
+        assert_eq!(holder.state.next_for_steady(conn), Step::Stop);
     }
 }
 
@@ -249,7 +251,8 @@ fn next_seqs<C>(state: &mut HolderState<C>, conn: SteadyConn) -> Vec<Seq> {
     }
 }
 
-/// Every record left in the spool, as Steady streams them.
+/// Every record left in the spool, as a new Steady connection reads them. It replaces the
+/// current connection.
 fn spooled<C>(state: &mut HolderState<C>, handle: C) -> Vec<Record> {
     let (conn, _) = state.steady_connected(handle).unwrap();
     let _ = state.steady_message(conn, read_from(0));
@@ -590,6 +593,22 @@ fn a_link_frame_that_cannot_be_spooled_is_refused() {
     let records = spooled(state, "steady");
     assert_eq!(records.len(), 2);
     assert!(matches!(records[1], Record::Exit { .. }));
+}
+
+#[test]
+fn a_link_frame_the_spool_fails_to_append_is_refused() {
+    let dir = TempDir::new("state");
+    let path = dir.path().join("h.spool");
+    // Every seq is used, so the spool can't append anything.
+    let mut header = b"STEADSPL".to_vec();
+    header.extend_from_slice(&1u32.to_be_bytes());
+    header.extend_from_slice(&u64::MAX.to_be_bytes());
+    std::fs::write(&path, header).unwrap();
+
+    let mut state = HolderState::new(Spool::open(&path).unwrap());
+    let link = state.link_connected("shim").unwrap();
+    assert_eq!(state.link_message(link, &frame(b"a")), Step::Stop);
+    assert_eq!(state.next_for_link(link), Step::Close);
 }
 
 #[test]

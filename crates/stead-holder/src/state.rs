@@ -157,29 +157,28 @@ impl<C> HolderState<C> {
             Some(steady) if steady.conn == conn && !self.ending => steady,
             _ => return Received::Stop,
         };
-        match message {
+        let received = match message {
             ClientMessage::ReadFrom { cursor } => {
                 steady.read_from = Some(cursor);
                 Received::Continue
             }
             ClientMessage::Acknowledge { seq } => {
-                let acknowledged = self.spool.as_mut().map(|spool| spool.acknowledge(seq));
-                if !matches!(acknowledged, Some(Ok(()))) {
-                    steady.closed = true;
-                    return Received::Close;
+                match self.spool.as_mut().map(|spool| spool.acknowledge(seq)) {
+                    Some(Ok(())) if self.exit_seq.is_some_and(|exit| seq >= exit) => {
+                        self.ending = true;
+                        Received::End
+                    }
+                    Some(Ok(())) => Received::Continue,
+                    Some(Err(_)) | None => Received::Close,
                 }
-                if self.exit_seq.is_some_and(|exit| seq >= exit) {
-                    self.ending = true;
-                    return Received::End;
-                }
-                Received::Continue
+            }
+            // Such an id could never be recorded as written.
+            ClientMessage::WriteInput { command_id, .. }
+                if command_id.as_str().len() > MAX_RECORD_PAYLOAD_LEN =>
+            {
+                Received::Close
             }
             ClientMessage::WriteInput { command_id, bytes } => {
-                // It could never be recorded as written.
-                if command_id.as_str().len() > MAX_RECORD_PAYLOAD_LEN {
-                    steady.closed = true;
-                    return Received::Close;
-                }
                 if self.seen_commands.insert(command_id.clone()) && self.input_open {
                     self.input.push_back(Input { command_id, bytes });
                 }
@@ -187,13 +186,14 @@ impl<C> HolderState<C> {
             }
             ClientMessage::Signal { signal } if self.child_running => Received::Signal(signal),
             ClientMessage::Signal { .. } => Received::Continue,
+            ClientMessage::LinkReply { link, bytes } => return self.relay_reply(link, bytes),
             // A second Hello, or a link shim's frame.
-            ClientMessage::Hello { .. } | ClientMessage::LinkFrame { .. } => {
-                steady.closed = true;
-                Received::Close
-            }
-            ClientMessage::LinkReply { link, bytes } => self.relay_reply(link, bytes),
+            ClientMessage::Hello { .. } | ClientMessage::LinkFrame { .. } => Received::Close,
+        };
+        if matches!(received, Received::Close) {
+            steady.closed = true;
         }
+        received
     }
 
     /// What to send Steady next: records it asked for, in seq order.
