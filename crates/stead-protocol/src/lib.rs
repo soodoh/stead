@@ -4,7 +4,9 @@
 //! every transport shares one codec. A control frame is a [`ControlFrame`], which is JSON
 //! by the wire conventions:
 //!
-//! - Enums are internally tagged with a `type` field, and names are snake_case.
+//! - Enums are internally tagged with a `type` field, and names are snake_case. The
+//!   [`layout`] document has its own shape: `kind` tells its Tabs apart, and a node is told
+//!   by which fields it has.
 //! - Timestamps are [`Timestamp`]s: RFC 3339 UTC with milliseconds.
 //! - Ids are strings: a [`Ulid`] for ids Steady assigns, and a [`UuidV7`] for client
 //!   request ids. The exception is an id that only names something on one connection,
@@ -18,11 +20,15 @@
 //! Steady core runs for each connection. [`client`] holds its counterpart, the client session
 //! core that `stead-client` wraps.
 //!
+//! [`layout`] holds the document that arranges a Thread's Terminals in Tabs and Panes, and the
+//! operations that Steady and every client edit it with.
+//!
 //! The conformance fixtures in the repository's `fixtures/protocol/` are recorded
 //! exchanges that the server session and the clients must reproduce exactly.
 //!
 //! With the `ts` feature, every wire type derives `ts_rs::TS`, so `cargo xtask gen-ts` can
-//! generate the TypeScript client's types from it.
+//! generate the TypeScript client's types from it. With the `json-schema` feature, the layout
+//! document's types derive `schemars::JsonSchema`.
 #![deny(missing_docs)]
 
 pub mod client;
@@ -30,9 +36,11 @@ pub mod codec;
 mod control;
 pub mod environment_index;
 pub mod handshake;
+pub mod layout;
 pub mod request;
 pub mod server;
 pub mod stream;
+mod string_id;
 pub mod thread;
 pub mod thread_log;
 mod wire;

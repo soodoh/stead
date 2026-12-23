@@ -60,6 +60,19 @@ reason: RejectReason, } | { "type": "request" } & Request | { "type": "response"
 reason: string, };
 
 /**
+ * The conversation Tab's terminal Pane. It holds one Terminal and never splits.
+ */
+export type ConversationPane = { 
+/**
+ * The Terminal it shows.
+ */
+terminal: TerminalId, 
+/**
+ * Whether it shows, on every Device. Hiding it keeps its Terminal running.
+ */
+visible: boolean, };
+
+/**
  * A position in a stream: everything up to and including `seq`, in `epoch`.
  *
  * Seq 0 is the position before the first event.
@@ -357,6 +370,17 @@ export type ItemStatus = "pending" | "in_progress" | "completed" | "failed";
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 /**
+ * A place in a terminal Tab: a Pane, told by its `pane` field, or a split, told by its
+ * `split` field.
+ */
+export type LayoutNode = PaneNode | SplitNode;
+
+/**
+ * The version of the layout document this build reads and writes: the number 1.
+ */
+export type LayoutVersion = 1;
+
+/**
  * The 32 random bytes the server sends in its
  * [`ServerHello`](crate::handshake::ServerHello), fresh for every connection.
  *
@@ -368,6 +392,15 @@ export type Nonce = string;
  * How an item reached the Thread log.
  */
 export type Origin = "live" | "during_takeover" | "external" | "migrated";
+
+/**
+ * A Pane, showing one Terminal.
+ */
+export type PaneNode = { 
+/**
+ * The Terminal it shows.
+ */
+pane: TerminalId, };
 
 /**
  * A change to an existing item's state.
@@ -579,6 +612,38 @@ capabilities: Array<string>,
 nonce: Nonce, };
 
 /**
+ * One part of a split.
+ */
+export type SplitChild = { 
+/**
+ * Its share of the split's area, relative to the other children's weights. It is above
+ * zero.
+ */
+weight: Weight, 
+/**
+ * What it holds.
+ */
+node: LayoutNode, };
+
+/**
+ * Where a new or later part of a split goes.
+ */
+export type SplitDirection = "beside" | "below";
+
+/**
+ * A split: two or more children sharing its area.
+ */
+export type SplitNode = { 
+/**
+ * Where each child goes from the one before it.
+ */
+split: SplitDirection, 
+/**
+ * The children, in order. There are at least two.
+ */
+children: Array<SplitChild>, };
+
+/**
  * What a client subscribes to.
  *
  * Later work adds Terminals, so matches outside this crate need a wildcard arm.
@@ -601,6 +666,37 @@ cursor?: Cursor | null, } | { "type": "unsupported" };
  * A Steady-assigned Subagent id (a ULID).
  */
 export type SubagentId = string;
+
+/**
+ * A Tab other than the conversation Tab.
+ */
+export type Tab = { 
+/**
+ * The Tab's id.
+ */
+id: TabId, } & ({ "kind": "terminal", 
+/**
+ * The name the user gave the Tab, or `null` to title it by its program.
+ */
+name: string | null, 
+/**
+ * Its Pane, or the split that holds its Panes.
+ */
+root: LayoutNode, } | { "kind": "takeover", 
+/**
+ * The Terminal the TUI runs in.
+ */
+terminal: TerminalId, });
+
+/**
+ * A Tab's id, unique within its Thread's layout. Whoever adds the Tab picks it.
+ */
+export type TabId = string;
+
+/**
+ * A Steady-assigned Terminal id.
+ */
+export type TerminalId = string;
 
 /**
  * A Thread's metadata.
@@ -631,6 +727,32 @@ profile: string, };
  * A Steady-assigned Thread id (a ULID).
  */
 export type ThreadId = string;
+
+/**
+ * How a Thread arranges its Terminals in Tabs and Panes: the layout document, version 1.
+ *
+ * The conversation Tab is always the first Tab, and isn't in `tabs`. An object may carry
+ * fields that aren't declared here; whoever edits the document keeps them.
+ */
+export type ThreadLayout = { 
+/**
+ * The document's version.
+ */
+version: LayoutVersion, 
+/**
+ * Which stored document this is. Steady assigns it, and raises it with every change it
+ * stores; an operation leaves it alone. It stays below 2^53, so that it is exact as a
+ * TypeScript `number`.
+ */
+revision: number, 
+/**
+ * The conversation Tab's terminal Pane, or `null` until a Terminal is first opened there.
+ */
+conversation_pane: ConversationPane | null, 
+/**
+ * The other Tabs, from left to right.
+ */
+tabs: Array<Tab>, };
 
 /**
  * One Thread log entry, delivered when a subscription resumes or as it happens.
@@ -734,3 +856,9 @@ export type Upgrade = "client" | "server" | "either";
  * `017f22e2-79b0-7cc3-98c4-dc0c0c07398f`.
  */
 export type UuidV7 = string;
+
+/**
+ * A [`SplitChild`]'s weight: a finite number. [`ThreadLayout::validate`] checks that it is
+ * above zero.
+ */
+export type Weight = number;
