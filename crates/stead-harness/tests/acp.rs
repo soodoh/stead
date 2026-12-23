@@ -884,6 +884,81 @@ fn a_v2_prompt_the_agent_refuses_is_settled_without_ending_the_running_turn() {
     );
 }
 
+#[test]
+fn a_v2_prompt_refused_after_an_interrupt_still_says_why() {
+    let mut adapter = ready(&v2_agent());
+    feed(&mut adapter, &[state("running")]);
+    assert_eq!(events(&mut adapter), [turn_started()]);
+    interrupt(&mut adapter);
+    // The interrupt doesn't cover what is sent after it.
+    let later = prompt(&mut adapter, "cmd-2", "more");
+    feed(
+        &mut adapter,
+        &[error(&later, -32602, "too long"), idle("cancelled")],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            user_message(Some("cmd-2"), "more"),
+            Event::new(EventKind::Notice {
+                level: NoticeLevel::Error,
+                text: "too long".to_owned(),
+            }),
+            turn_finished(TurnOutcome::Interrupted),
+        ]
+    );
+
+    // What it does cover is cancelled, which is no error.
+    let covered = prompt(&mut adapter, "cmd-3", "again");
+    interrupt(&mut adapter);
+    feed(
+        &mut adapter,
+        &[error(&covered, -32800, "Request cancelled")],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            turn_started(),
+            user_message(Some("cmd-3"), "again"),
+            turn_finished(TurnOutcome::Interrupted),
+        ]
+    );
+}
+
+#[test]
+fn a_v1_prompt_refused_during_another_ones_turn_does_not_end_it() {
+    let mut adapter = ready(&v1_agent());
+    let first = prompt(&mut adapter, "cmd-1", "hello");
+    feed(&mut adapter, &[chunk("agent_message_chunk", "Hi")]);
+    events(&mut adapter);
+    let second = prompt(&mut adapter, "cmd-2", "more");
+    feed(
+        &mut adapter,
+        &[
+            error(&second, -32603, "busy"),
+            chunk("agent_message_chunk", " there"),
+            result(&first, &json!({"stopReason": "end_turn"})),
+        ],
+    );
+    let message_id = MessageId::new("message-1");
+    assert_eq!(
+        events(&mut adapter),
+        [
+            user_message(Some("cmd-2"), "more"),
+            Event::new(EventKind::Notice {
+                level: NoticeLevel::Error,
+                text: "busy".to_owned(),
+            }),
+            Event::new(EventKind::AssistantTextDelta {
+                message_id: message_id.clone(),
+                delta: " there".to_owned(),
+            }),
+            Event::new(EventKind::AssistantMessageFinished { message_id }),
+            turn_finished(TurnOutcome::Completed),
+        ]
+    );
+}
+
 /// Sends `cmd-2` while a Turn that just started runs.
 fn prompt_during(adapter: &mut AcpAdapter) -> Value {
     assert_eq!(events(adapter), [turn_started()]);
@@ -1618,6 +1693,80 @@ fn a_v2_turns_usage_is_the_sum_of_its_model_calls_or_what_its_end_says() {
         cost_nanos: None,
     };
     assert_eq!(events(&mut adapter)[1], usage.event());
+}
+
+#[test]
+fn a_first_message_the_agent_never_took_does_not_hide_what_the_next_turn_cost() {
+    // The adapter doesn't send it.
+    let mut unsent = ready(&v1_agent());
+    unsent.handle_command(prompt_with(Attachment::native(image())));
+    // The agent refuses it.
+    let mut refused = [ready(&v1_agent()), ready(&v2_agent())];
+    for adapter in &mut refused {
+        let first = prompt(adapter, "cmd-1", "hello");
+        feed(adapter, &[error(&first, -32602, "too long")]);
+    }
+    let [refused_v1, refused_v2] = refused;
+
+    let usage = json!({"totalTokens": 3, "inputTokens": 1, "outputTokens": 2});
+    let turn_usage = Usage {
+        input: 1,
+        cache_read: 0,
+        cache_write: 0,
+        output: 2,
+        model: "",
+        cost_nanos: Some(250_000_000),
+    }
+    .event();
+    for mut adapter in [unsent, refused_v1] {
+        events(&mut adapter);
+        let prompt = prompt(&mut adapter, "cmd-2", "again");
+        let answer = json!({"stopReason": "end_turn", "usage": usage});
+        feed(
+            &mut adapter,
+            &[usage_update(1_000, 0.25), result(&prompt, &answer)],
+        );
+        assert!(events(&mut adapter).contains(&turn_usage));
+    }
+
+    let mut adapter = refused_v2;
+    events(&mut adapter);
+    let token_usage = json!({"sessionUpdate": "token_usage", "usage": usage});
+    feed(
+        &mut adapter,
+        &[
+            state("running"),
+            usage_update(1_000, 0.25),
+            update(&token_usage),
+            idle("end_turn"),
+        ],
+    );
+    assert!(events(&mut adapter).contains(&turn_usage));
+}
+
+#[test]
+fn a_message_that_is_not_sent_leaves_the_calls_in_the_background_alone() {
+    let mut adapter = working_v2();
+    let call = |status: &str| {
+        update(&json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "watch", "title": "Watch",
+            "status": status,
+        }))
+    };
+    let background = json!([{"type": "tool_call", "toolCallId": "watch"}]);
+    let idle = update(&json!({
+        "sessionUpdate": "state_update", "state": "idle", "background": background,
+    }));
+    feed(&mut adapter, &[call("in_progress"), idle]);
+    events(&mut adapter);
+
+    adapter.handle_command(prompt_with(Attachment::native(image())));
+    assert_eq!(events(&mut adapter).len(), 3, "only the message's own Turn");
+    feed(&mut adapter, &[call("completed")]);
+    assert_eq!(
+        events(&mut adapter),
+        [call_finished("watch", ToolCallStatus::Completed, None)]
+    );
 }
 
 #[test]

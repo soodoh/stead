@@ -47,7 +47,7 @@ use transcript::Transcript;
 use usage::{Meter, TokenUsage};
 use wire::{Agent, Background, Change, Outgoing, PromptAnswer, Protocol, Reopen, Setup, Update};
 
-/// Drives one process of an agent that speaks ACP over stdio.
+/// Drives one process of a Harness that speaks ACP over stdio.
 ///
 /// Create a new adapter for every process, including one that resumes a session. It opens
 /// with the `initialize` request, ready to be written.
@@ -147,7 +147,7 @@ impl AcpAdapter {
     /// Creates the adapter for one process, which opens `session` in the absolute directory
     /// `cwd`.
     ///
-    /// The agent chooses the id of a new session, so the caller can't.
+    /// The Harness chooses the id of a new session, so the caller can't.
     pub fn new(cwd: impl Into<PathBuf>, session: HeadlessSession) -> Result<Self, LaunchError> {
         let cwd = cwd.into();
         if !cwd.is_absolute() || cwd.to_str().is_none() {
@@ -161,7 +161,7 @@ impl AcpAdapter {
                 session_id: Some(id),
             } => {
                 return Err(LaunchError::InvalidRequest(format!(
-                    "an ACP agent chooses the id of a new session, so it can't be {id}"
+                    "an ACP Harness chooses the id of a new session, so it can't be {id}"
                 )));
             }
             HeadlessSession::Resume { session_id } => Some(session_id),
@@ -388,24 +388,30 @@ impl AcpAdapter {
             }
             Err(error) => {
                 let error = format!("The message wasn't sent: {error}");
-                self.settle_unsent(prompt, TurnOutcome::Failed { error });
+                self.settle_untaken(prompt, TurnOutcome::Failed { error });
             }
         }
     }
 
     /// Settles a message the agent didn't take. It is reported nonetheless, so that Steady
-    /// doesn't wait for it, and gets a Turn of its own unless it was meant for a running one.
-    fn settle_unsent(&mut self, prompt: Prompt, outcome: TurnOutcome) {
-        let joins_turn = self.turn_active;
-        if !joins_turn {
-            self.start_turn();
+    /// doesn't wait for it, and gets a Turn of its own unless one is running.
+    ///
+    /// The agent knows nothing of that Turn, so it has no usage and leaves what goes on in the
+    /// background alone.
+    fn settle_untaken(&mut self, prompt: Prompt, outcome: TurnOutcome) {
+        if self.turn_active {
+            self.report_prompt(prompt, None);
+            if let TurnOutcome::Failed { error } = outcome {
+                self.notice(NoticeLevel::Error, error);
+            }
+            return;
         }
+        self.transcribe(Transcript::close_text);
+        self.emit(Event::new(EventKind::TurnStarted));
         self.report_prompt(prompt, None);
-        if !joins_turn {
-            self.finish_turn(Ending::complete(outcome, None));
-        } else if let TurnOutcome::Failed { error } = outcome {
-            self.notice(NoticeLevel::Error, error);
-        }
+        self.emit(Event::new(EventKind::TurnFinished { outcome }));
+        // An interrupt still counts for the other prompts it was meant for.
+        self.interrupted &= !self.in_flight.is_empty();
     }
 
     /// Reports a message Steady sent, with its id in the Harness session if it has one.
@@ -455,14 +461,12 @@ impl AcpAdapter {
             (PromptAnswer::TurnFinished { outcome, usage }, _) => {
                 self.finish_prompt(unreported, outcome, usage);
             }
-            (PromptAnswer::Refused(outcome), Protocol::V1) => {
-                self.finish_prompt(unreported, outcome, None);
-            }
-            (PromptAnswer::Refused(outcome), Protocol::V2) => {
-                if let Some(prompt) = unreported {
-                    self.settle_unsent(prompt, outcome);
-                }
-            }
+            (PromptAnswer::Refused(outcome), protocol) => match unreported {
+                // The agent did nothing about it, so a running Turn is another prompt's.
+                Some(prompt) => self.settle_untaken(prompt, outcome),
+                None if protocol == Protocol::V1 => self.finish_prompt(None, outcome, None),
+                None => {}
+            },
         }
         self.report_unmatched();
         if self.unmatched.is_empty()
@@ -488,10 +492,13 @@ impl AcpAdapter {
         self.finish_turn(Ending::complete(outcome, usage));
     }
 
-    /// How a prompt ended that the agent answered with an error. Agents can fail to tell an
-    /// interruption from an error.
+    /// How a prompt ended that the agent answered with an error.
+    ///
+    /// A v1 agent can fail to tell an interruption from an error. In v2 an interrupt doesn't
+    /// cover later prompts, and those it covers get an error code of their own.
     fn refusal(&self, error: &Error) -> TurnOutcome {
-        if self.interrupted || error.code == ErrorCode::RequestCancelled {
+        let is_interruption = self.interrupted && self.protocol == Protocol::V1;
+        if is_interruption || error.code == ErrorCode::RequestCancelled {
             return TurnOutcome::Interrupted;
         }
         TurnOutcome::Failed {
@@ -752,7 +759,7 @@ impl Adapter for AcpAdapter {
         let profile = &request.profile;
         if profile.home_dir.is_some() {
             return Err(LaunchError::Unsupported(
-                "a home directory for an ACP agent, which has to be set in its environment"
+                "a home directory for an ACP Harness, which has to be set in its environment"
                     .to_owned(),
             ));
         }
@@ -787,7 +794,7 @@ impl Adapter for AcpAdapter {
                         content,
                         starts_turn: true,
                     };
-                    self.settle_unsent(prompt, TurnOutcome::Failed { error });
+                    self.settle_untaken(prompt, TurnOutcome::Failed { error });
                 }
             },
             CommandBody::Interrupt => match (&self.phase, &self.session_id) {
