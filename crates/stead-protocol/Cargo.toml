@@ -9,7 +9,10 @@ repository.workspace = true
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# The layout document and unknown JSON pass through Steady and clients again and again, so a
+# float must decode to exactly the value that was encoded, which takes `float_roundtrip`.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+schemars = { version = "1.2.3", optional = true }
 # `no-serde-warnings` quiets ts-rs about `#[serde(transparent)]` and `#[serde(other)]`, which
 # it renders correctly anyway; xtask's gen-ts tests pin the generated shapes.
 ts-rs = { version = "12.0.1", default-features = false, features = [
@@ -19,6 +22,9 @@ ts-rs = { version = "12.0.1", default-features = false, features = [
 ], optional = true }
 
 [features]
+# Derives `schemars::JsonSchema` for the layout document's types. Off by default, because only
+# a program that publishes the schema needs it.
+json-schema = ["dep:schemars"]
 # Adds the `test_increment` request, a mutating request that exists only so the
 # conformance fixtures can show dedupe apart from any feature. Steady never enables it.
 test-support = []
@@ -28,6 +34,8 @@ test-support = []
 ts = ["dep:ts-rs"]
 
 [dev-dependencies]
-# Enables `test-support` for this crate's own tests and fixtures.
-stead-protocol = { path = ".", features = ["test-support"] }
+# Enables `test-support` for this crate's own tests and fixtures, and `json-schema` for the
+# test that pins the layout document's schema.
+stead-protocol = { path = ".", features = ["json-schema", "test-support"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+schemars = "1.2.3"
