@@ -6,6 +6,9 @@ use libghostty_vt::color::Rgb;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::grid_ref::GridRef;
 use libghostty_vt::mode::Mode;
+use libghostty_vt::mouse::{
+    self, Action, Button, Encoder, EncoderSize, Event, Position, TrackingMode,
+};
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
 use libghostty_vt::style::StyleColor;
@@ -87,10 +90,19 @@ impl Emulator {
     /// snapshot taken inside an escape sequence or a character ends with its unfinished part.
     ///
     /// While a program is on the alternate screen, the snapshot holds only that screen, so the
-    /// primary screen and its scrollback are missing when the program leaves it. The cursor saved
-    /// by `DECSC`, modes saved by `XTSAVE` and `OSC 133` prompt marks are always missing. A
-    /// soft-wrapped line that was partly erased since may not reflow after a replay, and joined emoji
-    /// may change width in a row where the program turned grapheme clustering on or off midway.
+    /// primary screen and its scrollback are missing when the program leaves it.
+    ///
+    /// These are always missing:
+    /// - the cursor saved by `DECSC` and modes saved by `XTSAVE`;
+    /// - kitty keyboard flags under the current ones, which a program that exits goes back to;
+    /// - the character that `REP` would repeat;
+    /// - the pointer shape (`OSC 22`) and whether the program wants Shift with the mouse
+    ///   (`XTSHIFTESCAPE`);
+    /// - `OSC 133` prompt marks.
+    ///
+    /// A soft-wrapped line that was partly erased since may not reflow after a replay, and joined
+    /// emoji may change width in a row where the program turned grapheme clustering on or off
+    /// midway.
     ///
     /// Reading the scrollback decompresses it, so call [`Self::compress_step`] again once idle.
     pub fn snapshot(&mut self) -> Result<Vec<u8>, Error> {
@@ -98,6 +110,7 @@ impl Emulator {
         self.push_colours(&mut snapshot)?;
         self.push_title(&mut snapshot)?;
         self.push_cursor_shape(&mut snapshot)?;
+        self.push_mouse_modes(&mut snapshot)?;
         // Last, because the bytes fed next must carry on from it.
         self.push_unfinished_sequence(&mut snapshot)?;
         Ok(snapshot)
@@ -155,7 +168,7 @@ impl Emulator {
             formatted.extend_from_slice(b"\x1b[?7l");
         }
         if overridden.contains(&Mode::GRAPHEME_CLUSTER) {
-            formatted.extend_from_slice(set_clustering(true));
+            formatted.extend_from_slice(clustering_sequence(true));
         }
         Ok(formatted)
     }
@@ -176,7 +189,7 @@ impl Emulator {
                     }
                     start = row;
                 }
-                before.extend_from_slice(set_clustering(clustered));
+                before.extend_from_slice(clustering_sequence(clustered));
                 clustering = clustered;
             }
             if row + 1 < total && self.must_cut_after(row)? {
@@ -201,11 +214,11 @@ impl Emulator {
         let cursor_row = screen_top + u32::from(self.terminal.cursor_y()?);
         let clustered = self.is_clustered(cursor_row)?;
         if clustered != clustering {
-            let mode = set_clustering(clustered);
+            let mode = clustering_sequence(clustered);
             formatted.splice(text_end..text_end, mode.iter().copied());
         }
         if clustered {
-            formatted.extend_from_slice(set_clustering(false));
+            formatted.extend_from_slice(clustering_sequence(false));
         }
         let text_start = text_end - text;
         formatted.splice(text_start..text_start, before);
@@ -363,6 +376,85 @@ impl Emulator {
         Ok(())
     }
 
+    /// Sets the mouse tracking mode and format that are in effect again. The one a program set last
+    /// wins, while the formatter restores all that are set in the order of their numbers.
+    fn push_mouse_modes(&self, snapshot: &mut Vec<u8>) -> Result<(), Error> {
+        self.push_mouse_mode_in_effect(
+            snapshot,
+            [
+                (Mode::X10_MOUSE, TrackingMode::X10),
+                (Mode::NORMAL_MOUSE, TrackingMode::Normal),
+                (Mode::BUTTON_MOUSE, TrackingMode::Button),
+                (Mode::ANY_MOUSE, TrackingMode::Any),
+            ],
+            |encoder, tracking| {
+                encoder.set_tracking_mode(tracking);
+            },
+            |encoder| {
+                encoder.set_format(mouse::Format::Sgr);
+            },
+        )?;
+        self.push_mouse_mode_in_effect(
+            snapshot,
+            [
+                (Mode::UTF8_MOUSE, mouse::Format::Utf8),
+                (Mode::SGR_MOUSE, mouse::Format::Sgr),
+                (Mode::URXVT_MOUSE, mouse::Format::Urxvt),
+                (Mode::SGR_PIXELS_MOUSE, mouse::Format::SgrPixels),
+            ],
+            |encoder, format| {
+                encoder.set_format(format);
+            },
+            |encoder| {
+                encoder.set_tracking_mode(TrackingMode::Any);
+            },
+        )
+    }
+
+    /// Sets the one of `modes` that is in effect again, or none of them when none is.
+    ///
+    /// The terminal doesn't tell which one is, but a mouse encoder can copy it. `set` gives an
+    /// encoder one of them to compare with, and `fix_rest` makes the encoders alike otherwise.
+    fn push_mouse_mode_in_effect<T: Copy>(
+        &self,
+        snapshot: &mut Vec<u8>,
+        modes: [(Mode, T); 4],
+        set: impl Fn(&mut Encoder<'_>, T),
+        fix_rest: impl Fn(&mut Encoder<'_>),
+    ) -> Result<(), Error> {
+        let mut any_on = false;
+        let mut off = None;
+        for (mode, _) in modes {
+            if self.terminal.mode(mode)? {
+                any_on = true;
+            } else {
+                off = Some(mode);
+            }
+        }
+        if !any_on {
+            return Ok(());
+        }
+        let in_effect = mouse_reports(|encoder| {
+            encoder.set_options_from_terminal(&self.terminal);
+            fix_rest(encoder);
+        })?;
+        for (mode, value) in modes {
+            let reports = mouse_reports(|encoder| {
+                set(encoder, value);
+                fix_rest(encoder);
+            })?;
+            if reports == in_effect {
+                push(snapshot, format_args!("\x1b[?{}h", mode.value()));
+                return Ok(());
+            }
+        }
+        if let Some(mode) = off {
+            // Turning any of them off, even one that is off already, leaves none in effect.
+            push(snapshot, format_args!("\x1b[?{}l", mode.value()));
+        }
+        Ok(())
+    }
+
     fn push_unfinished_sequence(&self, snapshot: &mut Vec<u8>) -> Result<(), Error> {
         match self.terminal.continuation_alloc(None) {
             Ok(unfinished) => {
@@ -380,8 +472,36 @@ impl Emulator {
     }
 }
 
+/// What a mouse encoder set up by `configure` writes for events that tell every tracking mode apart,
+/// at a position that tells every format apart.
+fn mouse_reports(configure: impl FnOnce(&mut Encoder<'_>)) -> Result<Vec<u8>, Error> {
+    let mut encoder = Encoder::new()?;
+    configure(&mut encoder);
+    // Columns past 95 differ between X10 and UTF-8, and cells of two pixels between SGR's formats.
+    encoder.set_size(EncoderSize {
+        screen_width: 400,
+        screen_height: 400,
+        cell_width: 2,
+        cell_height: 2,
+        ..EncoderSize::default()
+    })?;
+    let mut event = Event::new()?;
+    event.set_position(Position { x: 300.0, y: 300.0 });
+    let mut reports = Vec::new();
+    for (action, button) in [
+        (Action::Press, Some(Button::Left)),
+        (Action::Release, Some(Button::Left)),
+        (Action::Motion, Some(Button::Left)),
+        (Action::Motion, None),
+    ] {
+        event.set_action(action).set_button(button);
+        encoder.encode_to_vec(&event, &mut reports)?;
+    }
+    Ok(reports)
+}
+
 /// The sequence that turns grapheme clustering on or off.
-fn set_clustering(on: bool) -> &'static [u8] {
+fn clustering_sequence(on: bool) -> &'static [u8] {
     if on { b"\x1b[?2027h" } else { b"\x1b[?2027l" }
 }
 

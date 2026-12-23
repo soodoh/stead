@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use libghostty_vt::color::{PaletteIndex, Rgb};
 use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::mode::Mode;
+use libghostty_vt::mouse::{Action, Button, Encoder, EncoderSize, Event, Position};
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::{CellContentTag, Screen};
 use libghostty_vt::style::StyleColor;
@@ -204,6 +205,78 @@ fn modes_margins_tab_stops_and_cursor_state_survive() {
     assert_eq!(replayed.kitty_keyboard_flags().unwrap().bits(), 5);
     // Row 2 of the region that starts at the screen's row 2.
     assert_eq!(replayed.cursor_y().unwrap(), 2);
+}
+
+/// What libghostty-vt's encoder sends the program for a left press at column 6, row 2, then a drag, a
+/// release and a move without a button.
+fn mouse_reports(terminal: &Terminal<'_>) -> [String; 4] {
+    let mut encoder = Encoder::new().unwrap();
+    encoder.set_options_from_terminal(terminal);
+    encoder
+        .set_size(EncoderSize {
+            screen_width: 200,
+            screen_height: 120,
+            cell_width: 10,
+            cell_height: 20,
+            ..EncoderSize::default()
+        })
+        .unwrap();
+    [
+        (Action::Press, Some(Button::Left)),
+        (Action::Motion, Some(Button::Left)),
+        (Action::Release, Some(Button::Left)),
+        (Action::Motion, None),
+    ]
+    .map(|(action, button)| {
+        let mut event = Event::new().unwrap();
+        event
+            .set_action(action)
+            .set_button(button)
+            .set_position(Position { x: 55.0, y: 30.0 });
+        let mut report = Vec::new();
+        encoder.encode_to_vec(&event, &mut report).unwrap();
+        String::from_utf8(report).unwrap()
+    })
+}
+
+#[test]
+fn the_mouse_mode_and_format_set_last_still_win() {
+    let reports_of = |output: &str| {
+        let replayed = assert_replays(20, 6, output.as_bytes());
+        let original = terminal(20, 6, output.as_bytes());
+        let reports = mouse_reports(&replayed);
+        assert_eq!(reports, mouse_reports(&original), "{output:?}");
+        reports
+    };
+
+    // What crossterm writes to capture the mouse. It ends with SGR, which has the lower number.
+    let [pressed, _, _, moved] =
+        reports_of("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h");
+    assert_eq!(pressed, "\x1b[<0;6;2M");
+    assert_eq!(moved, "\x1b[<35;6;2M");
+
+    // Clicks only, though the mode for all motion is set too.
+    let [pressed, dragged, _, moved] = reports_of("\x1b[?1006h\x1b[?1003h\x1b[?1000h");
+    assert_eq!(pressed, "\x1b[<0;6;2M");
+    assert_eq!([dragged, moved], ["", ""]);
+
+    // Turning off one format goes back to the oldest one, though another is still set.
+    let [pressed, ..] = reports_of("\x1b[?1000h\x1b[?1006h\x1b[?1015h\x1b[?1015l");
+    assert_eq!(pressed, "\x1b[M &\"");
+
+    // Turning off one tracking mode turns tracking off, though another is still set.
+    assert_eq!(
+        reports_of("\x1b[?1000h\x1b[?1003h\x1b[?1003l"),
+        ["", "", "", ""]
+    );
+
+    let modes = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016];
+    for first in modes {
+        for second in modes {
+            reports_of(&format!("\x1b[?1000h\x1b[?{first}h\x1b[?{second}h"));
+            reports_of(&format!("\x1b[?1000h\x1b[?{first}h\x1b[?{second}l"));
+        }
+    }
 }
 
 #[test]
