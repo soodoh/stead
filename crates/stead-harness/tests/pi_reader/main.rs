@@ -7,4 +7,6 @@ mod home;
 mod read;
 mod rewind;
 mod running;
+#[path = "../session_checks/mod.rs"]
+mod session_checks;
 mod untouched;

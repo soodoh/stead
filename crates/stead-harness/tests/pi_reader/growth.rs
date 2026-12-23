@@ -1,7 +1,8 @@
 use serde_json::json;
-use stead_harness::reader::{GrowthCheck, ReaderError, SessionReader};
+use stead_harness::reader::{GrowthCheck, ReaderError};
 
 use crate::home::{Home, anchor, answer, id, user};
+use crate::session_checks::{check_growth, check_home};
 
 fn custom(entry: &str, parent: &str) -> serde_json::Value {
     json!({
@@ -14,18 +15,24 @@ fn custom(entry: &str, parent: &str) -> serde_json::Value {
 }
 
 #[test]
-fn a_session_has_grown_when_reading_after_the_anchor_gives_events() {
+fn sessions_pass_the_checks_of_every_reader() {
     let home = Home::pinned();
-    for session in ["pi-tools", "pi-branched", "pi-fork"] {
-        let events = home.reader().read(&id(session), None).unwrap();
-        for after in events
-            .iter()
-            .filter_map(|event| event.event.anchor.as_ref())
-        {
-            let grown = home.reader().has_grown(&id(session), after).unwrap();
-            let read = home.reader().read(&id(session), Some(after)).unwrap();
-            assert_eq!(grown, !read.is_empty(), "{session} after {after:?}");
-        }
+    // pi's `/tree` went back to the first answer.
+    home.write(
+        "s",
+        &[
+            user("u1", None, "One"),
+            answer("a1", "u1", "First"),
+            user("u2", Some("a1"), "Two"),
+            answer("a2", "u2", "Second"),
+            user("u3", Some("a1"), "Three"),
+            answer("a3", "u3", "Third"),
+        ],
+    );
+    let reader = home.reader();
+    check_home(&reader);
+    for session in ["pi-tools", "pi-branched", "pi-fork", "s"] {
+        check_growth(&reader, &id(session));
     }
 }
 

@@ -46,7 +46,13 @@ export type FixtureAction =
 			body: unknown;
 			client_request_id?: UuidV7;
 	  }
-	| { type: "subscribe"; thread_id: ThreadId; cursor?: Cursor }
+	| {
+			type: "subscribe";
+			thread_id: ThreadId;
+			cursor?: Cursor;
+			tail?: number;
+	  }
+	| { type: "load_older"; subscription_id: SubscriptionId; limit: number }
 	| { type: "unsubscribe"; subscription_id: SubscriptionId }
 	| { type: "attach_terminal"; terminal_id: TerminalId; size: TerminalSize }
 	| {
@@ -108,6 +114,7 @@ const KNOWN_ACTIONS = new Set([
 	"advance_clock",
 	"request",
 	"subscribe",
+	"load_older",
 	"unsubscribe",
 	"attach_terminal",
 	"terminal_input",
@@ -309,6 +316,9 @@ export function playScriptAgainstClient(
 							break;
 						}
 						case "subscribe": {
+							if (step.action.tail !== undefined) {
+								return `line ${line}: the client has no tail windows yet (#336)`;
+							}
 							client.subscribeThreadLog(
 								step.action.thread_id,
 								step.action.cursor ?? null,
@@ -319,6 +329,8 @@ export function playScriptAgainstClient(
 							client.unsubscribe(step.action.subscription_id);
 							break;
 						}
+						case "load_older":
+							return `line ${line}: the client has no tail windows yet (#336)`;
 						case "attach_terminal":
 						case "terminal_input":
 						case "resize_terminal":
