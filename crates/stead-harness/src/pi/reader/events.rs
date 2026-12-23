@@ -57,27 +57,20 @@ impl Entry {
         Some(name.trim()).filter(|name| !name.is_empty())
     }
 
-    /// Whether the entry has Harness events. The others, such as a Rewind's marker or a model
-    /// change, hold nothing of the conversation.
-    pub(super) fn has_events(&self) -> bool {
-        match self.kind.as_str() {
-            "message" => !matches!(
-                self.role(),
-                Some(role) if SILENT_ROLES.contains(&role)
-            ),
-            "session_info" => self.name().is_some(),
-            "branch_summary"
-            | "compaction"
-            | "context_edit"
-            | "custom"
-            | "custom_message"
-            | "label"
-            | "model_change"
-            | "thinking_level_change"
-            | "usage" => false,
-            // Reported as unrecognized.
-            _ => true,
-        }
+    /// Whether the entry adds to the conversation. A result of a call, an answer that was cut
+    /// before it said anything, a name, a Rewind's marker or a model change doesn't.
+    pub(super) fn adds_to_conversation(&self) -> bool {
+        adds_to_conversation(&Mapper::default().map(self))
+    }
+
+    /// Whether the conversation left the branch it was on to get to this entry, which
+    /// `previous` comes before in the file. A Rewind's marker says so even when it kept
+    /// everything.
+    pub(super) fn leaves_branch(&self, previous: Option<&Entry>) -> bool {
+        let is_rewind = self.kind == "custom"
+            && self.raw["customType"] == "stead"
+            && self.raw["data"]["rewoundTo"].is_string();
+        is_rewind || previous.is_some_and(|previous| self.parent_id.as_ref() != Some(&previous.id))
     }
 
     /// Whether pi still has to answer after this entry, or `None` when it isn't a message of
@@ -89,6 +82,14 @@ impl Entry {
             _ => None,
         }
     }
+}
+
+/// Whether the events of an entry add to the conversation, rather than only finish what an
+/// earlier entry began. The former have an anchor, or are of a kind the reader doesn't know.
+pub(super) fn adds_to_conversation(events: &[SessionEvent]) -> bool {
+    events.iter().any(|event| {
+        event.event.anchor.is_some() || matches!(event.event.kind, EventKind::Unrecognized { .. })
+    })
 }
 
 /// The path to the last entry, which pi takes for the leaf when it opens the file.
@@ -128,6 +129,9 @@ pub(super) fn branch(entries: &[Entry], leaf: &str) -> Vec<usize> {
 #[derive(Default)]
 pub(super) struct Mapper {
     turn_open: bool,
+    /// Whether the branch the open Turn was on has been left, so that the next prompt starts
+    /// another.
+    turn_left: bool,
     /// The calls without a result yet.
     open_calls: BTreeSet<String>,
     usage: UsageTotal,
@@ -144,6 +148,11 @@ impl Mapper {
             turn_open: true,
             ..Self::default()
         }
+    }
+
+    /// Notes that the conversation left its branch before the next entry.
+    pub(super) fn leave_branch(&mut self) {
+        self.turn_left |= self.turn_open;
     }
 
     /// Returns the events of the next entry.
@@ -164,8 +173,16 @@ impl Mapper {
                     self.usage.add(entry.raw.get("usage").cloned());
                 }
             }
-            _ if entry.has_events() => self.unrecognized(entry.kind.clone(), entry.raw.clone()),
-            _ => {}
+            // These hold nothing of the conversation.
+            "branch_summary"
+            | "context_edit"
+            | "custom"
+            | "custom_message"
+            | "label"
+            | "model_change"
+            | "thinking_level_change"
+            | "usage" => {}
+            _ => self.unrecognized(entry.kind.clone(), entry.raw.clone()),
         }
         std::mem::take(&mut self.events)
     }
@@ -185,8 +202,9 @@ impl Mapper {
         };
         match message {
             Message::User(message) => {
-                // pi died before these finished. Any other message into an open Turn steers it.
-                if !self.open_calls.is_empty() {
+                // pi died before these finished, or a Rewind or `/tree` left the Turn. Any
+                // other message into an open Turn steers it.
+                if self.turn_left || !self.open_calls.is_empty() {
                     self.finish_turn(TurnOutcome::Interrupted);
                 }
                 self.ensure_turn();
@@ -315,6 +333,7 @@ impl Mapper {
             });
         }
         self.turn_open = false;
+        self.turn_left = false;
         if let Some(usage) = std::mem::take(&mut self.usage).event() {
             self.emit(usage);
         }

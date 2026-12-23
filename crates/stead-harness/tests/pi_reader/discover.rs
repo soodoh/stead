@@ -3,7 +3,9 @@ use std::time::Duration;
 use serde_json::json;
 use stead_harness::Timestamp;
 use stead_harness::pi::PiReader;
-use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, SessionReader};
+use stead_harness::reader::{
+    DiscoveredSession, FlagReason, ForkOrigin, ReaderError, SessionReader,
+};
 
 use crate::home::{DIR, Home, anchor, answer, call, id, said, set_age, tool_result, user};
 
@@ -257,4 +259,26 @@ fn a_directory_that_cannot_be_read_does_not_hide_the_other_sessions() {
     set_mode(0o700);
     assert_eq!(ids(&listed.unwrap()), ["s"]);
     assert!(!read.unwrap().is_empty());
+}
+
+#[test]
+fn a_session_in_a_format_that_cannot_be_read_keeps_what_its_header_says() {
+    let home = Home::empty();
+    let mut old = header("old");
+    old.as_object_mut().unwrap().remove("version");
+    // pi didn't name this file, so only its header says which session it holds.
+    home.write_lines(&format!("{DIR}/mine.jsonl"), &[old]);
+    let session = discover(&home.reader()).remove(0);
+    assert_eq!(session.session_id, id("old"));
+    assert_eq!(session.cwd.as_deref(), Some("/work".as_ref()));
+    assert_eq!(
+        session.created_at,
+        Some(Timestamp::from_unix_millis(1_797_789_600_000))
+    );
+    assert!(matches!(
+        session.flagged,
+        Some(FlagReason::Undecodable { .. })
+    ));
+    let read = home.reader().read(&id("old"), None);
+    assert!(matches!(read, Err(ReaderError::Flagged(_))), "{read:?}");
 }

@@ -20,13 +20,21 @@
 //!   Rewind or pi's `/tree` left behind is left out. Reading after an anchor gives what is on
 //!   that path and was added after the anchor's entry, also when the anchor's own branch was
 //!   left since.
-//! - **Turns** end when the model answers without calling a tool, fails or is aborted. A
+//! - **Reading on.** What only finishes the anchored work, such as the results of its calls or
+//!   an answer cut before it said anything, is no growth: alone it reads as nothing, and before
+//!   a new Turn it is left out, since the Thread has it. It is read when the model or a steering
+//!   message goes on from it.
+//! - **Turns** end when the model answers without calling a tool, fails or is aborted. One that
+//!   a Rewind or `/tree` left in its middle ends as interrupted at the next prompt. A
 //!   message that pi retries therefore shows as a failed Turn before the one that answers. The
 //!   file doesn't say when pi took a queued message, or that a tool ended the run, so a
 //!   message queued for after an answer starts a Turn of its own, and one that follows such a
 //!   tool stays in its Turn. So does one sent after pi died with no call left to answer.
 //! - A shell command the user ran with `!` is left out, as the adapter never sees one.
-//! - **Title.** A session is titled only once it is named.
+//! - **Usage.** A compaction pi makes on its own after the final answer isn't counted, since the
+//!   file doesn't tell it from one the user asked for.
+//! - **Title.** A session is titled only once it is named. A name alone is no growth. One given
+//!   on a branch that was left since shows only in [`discover`](SessionReader::discover).
 //! - A session in format version 1, which pi converts when it next opens it, is flagged.
 //!
 //! # Discovery
@@ -45,10 +53,10 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use self::events::{Entry, Mapper, branch, current_branch};
+use self::events::{Entry, Mapper, adds_to_conversation, branch, current_branch};
 use self::files::{EntriesFromEnd, FirstLine, Header};
 use crate::command::CommandId;
-use crate::event::{Anchor, AnchorKind, NativeSessionId};
+use crate::event::{Anchor, AnchorKind, EventKind, NativeSessionId};
 use crate::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ReaderError, SessionEvent,
     SessionReader, changed_within,
@@ -154,7 +162,7 @@ impl PiReader {
         } else {
             Mapper::default()
         };
-        Ok(map(mapper, &entries, &path, new_from))
+        Ok(map(mapper, &entries, &path, after.map(|_| new_from)))
     }
 
     /// The entries of the file up to the anchored one, or none when the file can't say.
@@ -193,7 +201,12 @@ impl PiReader {
                             found = Some((written, path));
                         }
                     }
-                    Ok(FirstLine::Undecodable(detail)) if is_named => {
+                    Ok(FirstLine::Undecodable { detail, header })
+                        if is_named
+                            || header
+                                .as_ref()
+                                .is_some_and(|header| header.id == session.as_str()) =>
+                    {
                         broken = Some(files::undecodable(detail));
                     }
                     Err(error) if is_named => broken = Some(error),
@@ -232,9 +245,9 @@ impl SessionReader for PiReader {
             Some(anchor) => {
                 let id = anchored_entry(anchor)?;
                 let place = entries.iter().position(|entry| entry.id == id);
-                place.ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))? + 1
+                Some(place.ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))? + 1)
             }
-            None => 0,
+            None => None,
         };
         let path = current_branch(&entries);
         Ok(map(Mapper::default(), &entries, &path, new_from))
@@ -278,7 +291,7 @@ impl GrowthCheck for PiReader {
                 .as_ref()
                 .is_none_or(|wanted| wanted.as_ref() == Some(&entry.id))
             {
-                grown |= entry.has_events();
+                grown |= entry.adds_to_conversation();
                 wanted = Some(entry.parent_id);
             }
         }
@@ -294,19 +307,46 @@ fn anchored_entry(anchor: &Anchor) -> Result<&str, ReaderError> {
     }
 }
 
-/// The events of the entries at `path` that are at `new_from` or later.
+/// The events of the entries at `path`, or for a read after an anchor, of those at `new_from`
+/// or later.
 fn map(
     mut mapper: Mapper,
     entries: &[Entry],
     path: &[usize],
-    new_from: usize,
+    new_from: Option<usize>,
 ) -> Vec<SessionEvent> {
     let mut events = Vec::new();
+    // What only finished the anchored work, until something is added to the conversation.
+    let mut finishing = Vec::new();
+    let mut added = new_from.is_none();
     for &place in path {
+        let entry = &entries[place];
+        if entry.leaves_branch(place.checked_sub(1).map(|before| &entries[before])) {
+            mapper.leave_branch();
+        }
         // Earlier entries still say which calls and which Turn are open.
-        let mapped = mapper.map(&entries[place]);
-        if place >= new_from {
+        let mapped = mapper.map(entry);
+        if new_from.is_some_and(|new_from| place < new_from) {
+            continue;
+        }
+        if !added && adds_to_conversation(&mapped) {
+            added = true;
+            // A new Turn says that the anchored work was over, so the Thread has its end. A
+            // name is news whenever it was given.
+            if mapped
+                .iter()
+                .any(|event| event.event.kind == EventKind::TurnStarted)
+            {
+                finishing.retain(|event: &SessionEvent| {
+                    matches!(event.event.kind, EventKind::TitleChanged { .. })
+                });
+            }
+            events.append(&mut finishing);
+        }
+        if added {
             events.extend(mapped);
+        } else {
+            finishing.extend(mapped);
         }
     }
     events
@@ -324,8 +364,17 @@ fn describe(path: &Path) -> Option<DiscoveredSession> {
     let undecodable = |detail| FlagReason::Undecodable { detail };
     let header = match files::first_line(path) {
         Ok(FirstLine::Session(header)) => header,
-        // Only a file that pi named is sure to be a session.
-        Ok(FirstLine::Undecodable(detail)) => return flagged(id?, undecodable(detail)),
+        Ok(FirstLine::Undecodable {
+            detail,
+            header: Some(header),
+        }) => {
+            let mut session = flagged(&header.id, undecodable(detail))?;
+            session.cwd = header.cwd.map(PathBuf::from);
+            session.created_at = header.created_at;
+            return Some(session);
+        }
+        // Without a header, only a file that pi named is sure to be a session.
+        Ok(FirstLine::Undecodable { detail, .. }) => return flagged(id?, undecodable(detail)),
         Ok(FirstLine::Unfinished) => return None,
         Err(error) => return flagged(id?, undecodable(error.to_string())),
     };

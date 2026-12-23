@@ -5,5 +5,6 @@ mod discover;
 mod growth;
 mod home;
 mod read;
+mod rewind;
 mod running;
 mod untouched;

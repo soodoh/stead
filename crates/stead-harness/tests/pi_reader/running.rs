@@ -34,7 +34,7 @@ fn written(adapter: &mut PiAdapter) -> Vec<Value> {
 }
 
 /// An adapter for a pi that is in `session`.
-fn adapter(session: &str) -> PiAdapter {
+pub fn adapter(session: &str) -> PiAdapter {
     let mut adapter = PiAdapter::new(HeadlessSession::Resume {
         session_id: id(session),
     });
@@ -51,7 +51,7 @@ fn adapter(session: &str) -> PiAdapter {
 }
 
 /// Asks the adapter for the entries after `since` and has pi answer with `response`.
-fn ask(mut adapter: PiAdapter, since: Option<&Anchor>, mut response: Value) -> PiEntries {
+pub fn ask(mut adapter: PiAdapter, since: Option<&Anchor>, mut response: Value) -> PiEntries {
     adapter.request_entries(CommandId::new("cmd-9"), since);
     let mut request = json!({"id": "cmd-9", "type": "get_entries"});
     if let Some(since) = since {

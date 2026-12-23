@@ -28,8 +28,11 @@ pub(super) struct Header {
 /// What the first line of a file says it is.
 pub(super) enum FirstLine {
     Session(Header),
-    /// A session in a format the reader can't decode.
-    Undecodable(String),
+    /// A session in a format the reader can't decode, with its header if that could be read.
+    Undecodable {
+        detail: String,
+        header: Option<Header>,
+    },
     /// Nothing yet: the file is empty, or the line is still being written.
     Unfinished,
 }
@@ -43,30 +46,28 @@ pub(super) fn first_line(path: &Path) -> Result<FirstLine, ReaderError> {
     if !line.ends_with(b"\n") {
         return Ok(FirstLine::Unfinished);
     }
-    let Some(header) = jsonl::parse(line.trim_ascii()).filter(|record| record["type"] == "session")
+    let undecodable = |detail: String, header| Ok(FirstLine::Undecodable { detail, header });
+    let Some(record) = jsonl::parse(line.trim_ascii()).filter(|record| record["type"] == "session")
     else {
-        return Ok(FirstLine::Undecodable(
-            "it has no session header".to_owned(),
-        ));
+        return undecodable("it has no session header".to_owned(), None);
     };
-    let text = |field: &str| header[field].as_str().map(str::to_owned);
-    // Version 1, which has no version field, has no entry ids to anchor at. Version 2 differs
-    // from 3 only in a role the reader leaves out.
-    let version = header["version"].as_u64().unwrap_or(1);
-    if !(2..=3).contains(&version) {
-        return Ok(FirstLine::Undecodable(format!(
-            "session format version {version}"
-        )));
-    }
-    let Some(id) = text("id") else {
-        return Ok(FirstLine::Undecodable("its header has no id".to_owned()));
-    };
-    Ok(FirstLine::Session(Header {
+    let text = |field: &str| record[field].as_str().map(str::to_owned);
+    let header = text("id").map(|id| Header {
         id,
         cwd: text("cwd"),
         created_at: text("timestamp").and_then(|at| Timestamp::from_rfc3339(&at)),
         parent_session: text("parentSession").map(PathBuf::from),
-    }))
+    });
+    // Version 1, which has no version field, has no entry ids to anchor at. Version 2 differs
+    // from 3 only in a role the reader leaves out.
+    let version = record["version"].as_u64().unwrap_or(1);
+    if !(2..=3).contains(&version) {
+        return undecodable(format!("session format version {version}"), header);
+    }
+    match header {
+        Some(header) => Ok(FirstLine::Session(header)),
+        None => undecodable("its header has no id".to_owned(), None),
+    }
 }
 
 /// Every entry of the session file at `path`, in the order pi added them.
