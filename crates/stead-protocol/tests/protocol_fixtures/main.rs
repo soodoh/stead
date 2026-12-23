@@ -80,6 +80,7 @@ fn the_required_fixtures_exist() {
                 "no_duplicates",
             ],
         ),
+        ("fold", &["patches", "rewind", "item_kinds"]),
         ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {

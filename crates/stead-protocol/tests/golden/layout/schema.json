@@ -119,21 +119,6 @@
 					},
 					"required": ["kind", "root"],
 					"type": "object"
-				},
-				{
-					"description": "The Harness's own TUI, during a Takeover. A layout has at most one of these, and it\nnever splits.",
-					"properties": {
-						"kind": {
-							"const": "takeover",
-							"type": "string"
-						},
-						"terminal": {
-							"$ref": "#/$defs/TerminalId",
-							"description": "The Terminal the TUI runs in."
-						}
-					},
-					"required": ["kind", "terminal"],
-					"type": "object"
 				}
 			],
 			"properties": {

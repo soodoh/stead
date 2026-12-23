@@ -1,8 +1,8 @@
 //! The contract of the session readers, which read Harness sessions from the Harness's own
 //! storage.
 //!
-//! A reader is created for one Harness home. It only ever reads: it never copies, changes or
-//! locks a Harness's files. Its calls block on file I/O.
+//! A reader is created for one Harness home. It only ever reads: it never copies or changes a
+//! Harness's files, and never keeps the Harness from writing to them. Its calls block on file I/O.
 //!
 //! - Every reader is a [`SessionReader`], which is all that Migration needs.
 //! - The Claude, pi and agy readers are also a [`GrowthCheck`], for finding what another program
@@ -30,8 +30,10 @@
 //! ```
 
 use std::fmt;
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +63,8 @@ pub trait SessionReader {
 
 /// A [`SessionReader`] that can cheaply tell whether a session has grown.
 pub trait GrowthCheck: SessionReader {
-    /// Returns whether `session` holds anything after the record that `after` names.
+    /// Returns whether `session` holds anything after the record that `after` names. A reader
+    /// may leave out records that add nothing to the conversation, such as a new title.
     ///
     /// Steady asks before every Turn, so this must cost much less than a
     /// [`read`](SessionReader::read).
@@ -210,4 +213,11 @@ impl std::error::Error for ReaderError {
             Self::SessionNotFound(_) | Self::AnchorNotFound(_) | Self::Flagged(_) => None,
         }
     }
+}
+
+/// Whether the file at `path` changed less than `within` ago.
+pub(crate) fn changed_within(path: &Path, within: Duration) -> bool {
+    let modified = fs::metadata(path).and_then(|file| file.modified());
+    // A time in the future is a clock that was set back, and counts as just now.
+    modified.is_ok_and(|modified| modified.elapsed().unwrap_or_default() < within)
 }
