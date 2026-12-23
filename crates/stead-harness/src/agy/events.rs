@@ -1,0 +1,440 @@
+//! Turns a conversation's records into Harness events.
+
+use std::collections::{BTreeSet, VecDeque};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::tools;
+use super::transcript::{Record, ToolCall};
+use crate::command::ContentBlock;
+use crate::event::{
+    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
+    SubagentOutcome, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
+};
+use crate::reader::SessionEvent;
+use crate::time::Timestamp;
+
+/// Maps the records of one conversation, in order.
+///
+/// What a record gives depends only on the records up to it. So reading a conversation in parts
+/// gives the same events as reading it at once.
+pub(super) struct Mapper<'a> {
+    session: &'a NativeSessionId,
+    /// The scope of every event, when the conversation is a Subagent's. A Subagent has no Turns
+    /// of its own.
+    scope: Option<SubagentScope>,
+    turn_active: bool,
+    /// The calls without a result yet, in the order their results come.
+    open_calls: VecDeque<OpenCall>,
+    /// Whether the user canceled a tool call of the current planner response.
+    canceled: bool,
+    /// Every Subagent this conversation started.
+    subagents: BTreeSet<SubagentScope>,
+    /// The ones that haven't reported back.
+    running: BTreeSet<SubagentScope>,
+    usage: Usage,
+    /// The anchor and time of the current record's events.
+    anchor: Option<Anchor>,
+    timestamp: Option<Timestamp>,
+    events: Vec<SessionEvent>,
+}
+
+struct OpenCall {
+    /// The step that holds its result.
+    step: u64,
+    call: ToolCall,
+}
+
+/// What the current Turn used so far.
+#[derive(Default)]
+struct Usage {
+    model: Option<String>,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+}
+
+impl<'a> Mapper<'a> {
+    pub fn new(session: &'a NativeSessionId, scope: Option<SubagentScope>) -> Self {
+        Self {
+            session,
+            scope,
+            turn_active: false,
+            open_calls: VecDeque::new(),
+            canceled: false,
+            subagents: BTreeSet::new(),
+            running: BTreeSet::new(),
+            usage: Usage::default(),
+            anchor: None,
+            timestamp: None,
+            events: Vec::new(),
+        }
+    }
+
+    /// Returns the events of the next record.
+    pub fn map(&mut self, record: Record) -> Vec<SessionEvent> {
+        self.anchor = Some(anchor(record.step_index));
+        self.timestamp = happened_at(&record);
+        self.fail_calls_without_result(&record);
+        match record.kind.as_str() {
+            "USER_INPUT" => self.user_message(user_request(&record.content)),
+            "PLANNER_RESPONSE" => self.planner_response(&record),
+            "GENERIC" => self.tool_result(record),
+            "SYSTEM_MESSAGE" => self.system_message(&record),
+            "CHECKPOINT" => {
+                self.add_usage(&record);
+                let text = "Antigravity compacted the conversation.";
+                self.notice(NoticeLevel::Info, text);
+            }
+            "ERROR_MESSAGE" => self.notice(NoticeLevel::Error, &record.content),
+            _ => self.unrecognized(record),
+        }
+        std::mem::take(&mut self.events)
+    }
+
+    fn user_message(&mut self, text: &str) {
+        self.ensure_turn();
+        let message = EventKind::UserMessage {
+            command_id: None,
+            content: vec![ContentBlock::text(text)],
+        };
+        self.emit(message);
+    }
+
+    fn planner_response(&mut self, record: &Record) {
+        self.ensure_turn();
+        self.add_usage(record);
+        if !record.thinking.is_empty() {
+            let reasoning_id = ReasoningId::new(self.item_id(record.step_index));
+            let started = EventKind::ReasoningStarted {
+                reasoning_id: reasoning_id.clone(),
+            };
+            self.emit(started);
+            let delta = EventKind::ReasoningDelta {
+                reasoning_id: reasoning_id.clone(),
+                delta: record.thinking.clone(),
+            };
+            self.emit(delta);
+            self.emit(EventKind::ReasoningFinished { reasoning_id });
+        }
+        if !record.content.is_empty() {
+            let message_id = MessageId::new(self.item_id(record.step_index));
+            let started = EventKind::AssistantMessageStarted {
+                message_id: message_id.clone(),
+            };
+            self.emit(started);
+            let delta = EventKind::AssistantTextDelta {
+                message_id: message_id.clone(),
+                delta: record.content.clone(),
+            };
+            self.emit(delta);
+            self.emit(EventKind::AssistantMessageFinished { message_id });
+        }
+        for (step, call) in (record.step_index + 1..).zip(&record.tool_calls) {
+            let started = EventKind::ToolCallStarted {
+                call_id: ToolCallId::new(self.item_id(step)),
+                tool_name: call.name.clone(),
+                tool_kind: tools::kind(&call.name),
+                input: call.args.clone(),
+                title: tools::title(&call.name, &call.args),
+            };
+            self.emit(started);
+            let call = call.clone();
+            self.open_calls.push_back(OpenCall { step, call });
+        }
+
+        if record.status == "CANCELED" {
+            self.fail_open_calls();
+            self.finish_turn(TurnOutcome::Interrupted);
+        } else if record.tool_calls.is_empty()
+            && !record.content.is_empty()
+            && self.running.is_empty()
+        {
+            // While a Subagent runs, agy waits for its report and then goes on by itself.
+            self.finish_turn(TurnOutcome::Completed);
+        }
+    }
+
+    /// The result of the call whose position fits, because the transcript has no call ids.
+    fn tool_result(&mut self, record: Record) {
+        let Some(OpenCall { call, .. }) = self
+            .open_calls
+            .pop_front_if(|call| call.step == record.step_index)
+        else {
+            // The planner response that made the call is missing.
+            return self.unrecognized(record);
+        };
+        let (_, text) = tool_output(&record.content);
+        let call_id = ToolCallId::new(self.item_id(record.step_index));
+        if !text.is_empty() {
+            let output = EventKind::ToolOutputDelta {
+                call_id: call_id.clone(),
+                delta: text.to_owned(),
+            };
+            self.emit(output);
+        }
+        // A command that moved to the background is RUNNING, but its call is over.
+        let succeeded = matches!(record.status.as_str(), "DONE" | "RUNNING")
+            && record.exit_code.unwrap_or_default() == 0;
+        let status = if succeeded {
+            ToolCallStatus::Completed
+        } else {
+            ToolCallStatus::Failed
+        };
+        let result = if record.media.is_empty() {
+            Value::from(text)
+        } else {
+            json!({ "content": text, "media": record.media })
+        };
+        let finished = EventKind::ToolCallFinished {
+            call_id: call_id.clone(),
+            status,
+            result: Some(result),
+        };
+        self.emit(finished);
+
+        if succeeded && call.name == "invoke_subagent" {
+            self.start_subagent(call_id, &call.args, text);
+        }
+        if succeeded && call.name == "manage_subagents" && call.args["Action"] == "kill_all" {
+            self.stop_subagents();
+        }
+        self.canceled |= record.status == "CANCELED";
+        self.finish_canceled_turn();
+    }
+
+    /// Fails the open calls whose results `record` shows to be missing: it is a later step, or
+    /// it takes a result's place.
+    fn fail_calls_without_result(&mut self, record: &Record) {
+        if record.kind == "GENERIC" {
+            while let Some(open) = self
+                .open_calls
+                .pop_front_if(|call| call.step < record.step_index)
+            {
+                self.fail_call(&open);
+            }
+        } else {
+            self.fail_open_calls();
+        }
+        self.finish_canceled_turn();
+    }
+
+    fn fail_open_calls(&mut self) {
+        while let Some(open) = self.open_calls.pop_front() {
+            self.fail_call(&open);
+        }
+    }
+
+    fn fail_call(&mut self, open: &OpenCall) {
+        let finished = EventKind::ToolCallFinished {
+            call_id: ToolCallId::new(self.item_id(open.step)),
+            status: ToolCallStatus::Failed,
+            result: None,
+        };
+        self.emit(finished);
+    }
+
+    /// Ends the Turn once every call beside a canceled one has its result.
+    fn finish_canceled_turn(&mut self) {
+        if self.canceled && self.open_calls.is_empty() {
+            self.canceled = false;
+            self.finish_turn(TurnOutcome::Interrupted);
+        }
+    }
+
+    fn start_subagent(&mut self, call_id: ToolCallId, args: &Value, text: &str) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Created {
+            conversation_id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Arguments {
+            role: Option<String>,
+            type_name: Option<String>,
+            prompt: Option<String>,
+        }
+        // The new conversation is described as JSON between two sentences.
+        let created = text.find('{').and_then(|start| {
+            let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter();
+            values.next()?.ok()
+        });
+        let (Some(Created { conversation_id }), Ok(args)) = (created, Arguments::deserialize(args))
+        else {
+            return;
+        };
+        let subagent = SubagentScope::new(conversation_id);
+        self.subagents.insert(subagent.clone());
+        self.running.insert(subagent.clone());
+        let started = EventKind::SubagentStarted {
+            subagent,
+            call_id: Some(call_id),
+            description: args
+                .role
+                .or_else(|| args.type_name.clone())
+                .unwrap_or_else(|| "Subagent".to_owned()),
+            agent_type: args.type_name,
+            prompt: args.prompt,
+        };
+        self.emit(started);
+    }
+
+    fn stop_subagents(&mut self) {
+        for subagent in std::mem::take(&mut self.running) {
+            let finished = EventKind::SubagentFinished {
+                subagent,
+                outcome: SubagentOutcome::Stopped,
+                result: None,
+            };
+            self.emit(finished);
+        }
+    }
+
+    /// A message from another conversation, a background task or agy itself.
+    fn system_message(&mut self, record: &Record) {
+        let Some((sender, text)) = message(&record.content) else {
+            return self.notice(NoticeLevel::Info, &record.content);
+        };
+        let subagent = SubagentScope::new(sender);
+        if self.subagents.contains(&subagent) {
+            self.ensure_turn();
+            self.running.remove(&subagent);
+            let finished = EventKind::SubagentFinished {
+                subagent,
+                outcome: SubagentOutcome::Completed,
+                result: Some(text.to_owned()),
+            };
+            self.emit(finished);
+        } else if sender == "system" || sender.contains("/task-") {
+            // Agy says so when it restarts or when the user stops everything.
+            if sender == "system" && text.contains("All your subagents") {
+                self.stop_subagents();
+            }
+            self.notice(NoticeLevel::Info, text);
+        } else {
+            // The conversation that started this one, giving it its task.
+            self.user_message(text);
+        }
+    }
+
+    fn notice(&mut self, level: NoticeLevel, text: &str) {
+        let text = text.to_owned();
+        self.emit(EventKind::Notice { level, text });
+    }
+
+    fn unrecognized(&mut self, mut record: Record) {
+        let raw = record.raw.take();
+        let wire_type = Some(record.kind.clone());
+        self.emit(EventKind::Unrecognized { wire_type, raw });
+    }
+
+    fn add_usage(&mut self, record: &Record) {
+        let usage = &mut self.usage;
+        if record.model.is_some() {
+            usage.model.clone_from(&record.model);
+        }
+        usage.input_tokens += record.input_tokens;
+        usage.cache_read_tokens += record.cache_read_tokens;
+        usage.output_tokens += record.output_tokens;
+    }
+
+    fn ensure_turn(&mut self) {
+        if self.scope.is_none() && !self.turn_active {
+            self.turn_active = true;
+            self.emit(EventKind::TurnStarted);
+        }
+    }
+
+    fn finish_turn(&mut self, outcome: TurnOutcome) {
+        let usage = std::mem::take(&mut self.usage);
+        if !std::mem::take(&mut self.turn_active) {
+            return;
+        }
+        if let Some(model) = usage.model {
+            let turn_usage = EventKind::TurnUsage {
+                input_tokens: usage.input_tokens,
+                cache_read_tokens: usage.cache_read_tokens,
+                cache_write_tokens: 0,
+                output_tokens: usage.output_tokens,
+                model,
+                cost: None,
+            };
+            self.emit(turn_usage);
+        }
+        self.emit(EventKind::TurnFinished { outcome });
+    }
+
+    fn emit(&mut self, kind: EventKind) {
+        let event = Event {
+            scope: self.scope.clone(),
+            anchor: self.anchor.clone(),
+            kind,
+        };
+        let timestamp = self.timestamp;
+        self.events.push(SessionEvent { timestamp, event });
+    }
+
+    /// An id for what a step holds, unique among all conversations.
+    fn item_id(&self, step: u64) -> String {
+        format!("{}/{step}", self.session)
+    }
+}
+
+pub(super) fn anchor(step: u64) -> Anchor {
+    Anchor::agy_step_index(step.to_string())
+}
+
+pub(super) fn created_at(record: &Record) -> Option<Timestamp> {
+    Timestamp::from_rfc3339(record.created_at.as_deref()?)
+}
+
+/// When a record's events happened, which for a tool result is when the tool was done.
+fn happened_at(record: &Record) -> Option<Timestamp> {
+    let completed_at = match record.kind.as_str() {
+        "GENERIC" => tool_output(&record.content).0,
+        _ => None,
+    };
+    completed_at.or_else(|| created_at(record))
+}
+
+/// What the user wrote, without the metadata agy adds for the model.
+fn user_request(content: &str) -> &str {
+    let request = content
+        .strip_prefix("<USER_REQUEST>")
+        .and_then(|rest| rest.rsplit_once("</USER_REQUEST>"));
+    request.map_or(content, |(request, _)| request).trim()
+}
+
+/// Splits the lines that say when a tool ran from its output, and returns when it was done.
+fn tool_output(content: &str) -> (Option<Timestamp>, &str) {
+    let mut completed_at = None;
+    let mut rest = content;
+    if let Some((_, after)) = line_after(rest, "Created At: ") {
+        rest = after;
+        if let Some((time, after)) = line_after(rest, "Completed At: ") {
+            completed_at = Timestamp::from_rfc3339(time);
+            rest = after;
+        }
+    }
+    (completed_at, rest)
+}
+
+/// What follows `label` on the first line of `text`, and the lines after it.
+fn line_after<'t>(text: &'t str, label: &str) -> Option<(&'t str, &'t str)> {
+    let text = text.strip_prefix(label)?;
+    Some(text.split_once('\n').unwrap_or((text, "")))
+}
+
+/// The sender and text of a `[Message]`, without what agy puts around it for the model.
+fn message(content: &str) -> Option<(&str, &str)> {
+    let (_, message) = content.split_once("[Message] ")?;
+    let (header, text) = message.split_once(" content=")?;
+    let sender = header
+        .split(' ')
+        .find_map(|field| field.strip_prefix("sender="))?;
+    let text = text.trim_end();
+    let text = text.strip_suffix("</SYSTEM_MESSAGE>").unwrap_or(text);
+    Some((sender, text.trim_end()))
+}
