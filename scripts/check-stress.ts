@@ -166,6 +166,8 @@ function main(): void {
 			binary.name,
 			"--locked",
 			`--stress-count=${ITERATIONS}`,
+			// One failure already proves a race, so don't go on to .config/nextest.toml's cap.
+			"--fail-fast",
 			// A binary can be empty on one platform.
 			"--no-tests=pass",
 		);
