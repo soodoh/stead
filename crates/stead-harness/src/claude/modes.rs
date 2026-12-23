@@ -40,6 +40,8 @@ pub(super) struct Modes {
     plan_mode: bool,
     /// The level Claude last reported outside plan mode, which it returns to by itself.
     level: Option<AccessLevel>,
+    /// The level last asked for, until Claude has answered every request.
+    asked: Option<AccessLevel>,
     /// The level that was set in plan mode and still has to be asked for.
     deferred: Option<AccessLevel>,
 }
@@ -48,18 +50,30 @@ impl Modes {
     /// Sets the access level. Returns the mode to ask Claude for, unless plan mode has to end
     /// first.
     pub(super) fn set_access_level(&mut self, level: AccessLevel) -> Option<&'static str> {
-        self.deferred = self.plan_mode.then_some(level);
-        (!self.plan_mode).then(|| name(level))
+        if self.plan_mode {
+            self.deferred = Some(level);
+            return None;
+        }
+        Some(self.ask(level))
     }
 
-    /// Turns plan mode on or off. Returns the mode to ask Claude for.
-    pub(super) fn set_plan_mode(&mut self, enabled: bool) -> &'static str {
-        self.plan_mode = enabled;
+    /// Turns plan mode on or off. Returns the mode to ask Claude for, if that takes one.
+    pub(super) fn set_plan_mode(&mut self, enabled: bool) -> Option<&'static str> {
         if enabled {
-            return PLAN;
+            self.plan_mode = true;
+            return Some(PLAN);
         }
-        let level = self.deferred.take().or(self.level);
-        name(level.unwrap_or(AccessLevel::Supervised))
+        if !std::mem::take(&mut self.plan_mode) {
+            return None;
+        }
+        let level = self.deferred.or(self.asked).or(self.level);
+        Some(self.ask(level.unwrap_or(AccessLevel::Supervised)))
+    }
+
+    fn ask(&mut self, level: AccessLevel) -> &'static str {
+        self.deferred = None;
+        self.asked = Some(level);
+        name(level)
     }
 
     /// Records that the user approved Claude's plan, which ends plan mode. Returns the mode to
@@ -86,23 +100,30 @@ impl Modes {
             return None;
         }
         self.plan_mode = is_plan;
-        if is_plan {
+        self.asked = None;
+        self.next()
+    }
+
+    /// Records that Claude refused a mode and has no other request for one left to answer.
+    /// Returns the mode to ask Claude for next, if any.
+    pub(super) fn refused(&mut self) -> Option<&'static str> {
+        self.plan_mode = self.reported_plan_mode();
+        self.asked = None;
+        self.next()
+    }
+
+    /// The mode for a level that waited for plan mode to end, once it has.
+    fn next(&mut self) -> Option<&'static str> {
+        if self.plan_mode {
             return None;
         }
-        self.deferred
-            .take()
-            .filter(|&level| Some(level) != self.level)
-            .map(name)
+        let level = self.deferred.take()?;
+        (Some(level) != self.level).then(|| self.ask(level))
     }
 
-    /// Records that Claude refused a mode and has none left to answer for.
-    pub(super) fn refused(&mut self) {
-        self.plan_mode = self.reported_plan_mode();
-    }
-
-    /// The event for what changed since the last one, if anything did. `plan_mode` is whether
-    /// Claude is in plan mode now.
-    pub(super) fn changed(&mut self, plan_mode: bool) -> Option<EventKind> {
+    /// Takes note of the level and plan mode as they are now. Returns the event for them if
+    /// they changed since the last one. `plan_mode` is whether Claude is in plan mode.
+    pub(super) fn report(&mut self, plan_mode: bool) -> Option<EventKind> {
         let level = match self.deferred {
             Some(level) if plan_mode => Some(level),
             _ => self.level,

@@ -140,12 +140,13 @@ fn a_permission_request_becomes_an_approval_request_under_claudes_own_id() {
                 option(
                     "allow_always",
                     ApprovalOptionKind::AllowAlways,
-                    "Always allow Bash(touch made.txt) in this project"
+                    "Always allow Bash(touch made.txt) in this project, and work in /work in \
+                     this session"
                 ),
                 option(
                     "allow_mode",
                     ApprovalOptionKind::AllowAlways,
-                    "Allow, and stop asking about edits"
+                    "Allow, and stop asking about edits, also in /work"
                 ),
                 option("deny", ApprovalOptionKind::DenyOnce, "Deny"),
             ],
@@ -815,6 +816,50 @@ fn an_access_level_set_right_after_plan_mode_does_not_end_it() {
             mode_changed(Some(AccessLevel::Supervised), true),
         ]
     );
+}
+
+/// The modes that `commands` ask for in turn, before Claude answers any of them.
+fn modes_asked(adapter: &mut ClaudeAdapter, commands: Vec<Command>) -> Vec<Value> {
+    for command in commands {
+        adapter.handle_command(command);
+    }
+    let (requests, _) = requested(adapter);
+    let requests = requests.iter();
+    requests.map(|r| r["request"]["mode"].clone()).collect()
+}
+
+#[test]
+fn turning_plan_mode_off_never_undoes_a_level_claude_has_yet_to_report() {
+    let lower = || set_level(AccessLevel::Supervised);
+    // Plan mode is off already, so there is nothing to ask for.
+    assert_eq!(
+        modes_asked(&mut ready(), vec![lower(), set_plan(false)]),
+        ["default"]
+    );
+    assert_eq!(
+        modes_asked(&mut ready(), vec![lower(), set_plan(true), set_plan(false)]),
+        ["default", "plan", "default"]
+    );
+    let mut starting = adapter();
+    starting.drain_outputs();
+    assert_eq!(
+        modes_asked(&mut starting, vec![set_plan(false)]),
+        Vec::<Value>::new()
+    );
+}
+
+#[test]
+fn a_level_that_waited_for_a_refused_plan_mode_is_asked_for() {
+    let mut adapter = ready();
+    adapter.handle_command(set_plan(true));
+    let (_, plan) = written(&mut adapter);
+    adapter.handle_command(set_level(AccessLevel::Supervised));
+    assert_eq!(adapter.drain_outputs(), []);
+    feed(&mut adapter, &[refused(&plan, "no plan mode here")]);
+    let (requests, reported) = requested(&mut adapter);
+    assert!(matches!(reported[0].kind, EventKind::Notice { .. }));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["request"]["mode"], "default");
 }
 
 const PLAN: &str = "1. Run `touch made.txt`.\n";

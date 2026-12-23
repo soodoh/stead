@@ -92,6 +92,18 @@ enum ControlRequest {
     GetSettings,
 }
 
+impl ControlRequest {
+    fn subtype(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize",
+            Self::Interrupt => "interrupt",
+            Self::SetPermissionMode => "set_permission_mode",
+            Self::ApplyFlagSettings => "apply_flag_settings",
+            Self::GetSettings => "get_settings",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StreamingMessage {
     scope: Option<SubagentScope>,
@@ -183,32 +195,29 @@ impl ClaudeAdapter {
             unsorted_commands: None,
             skills: BTreeSet::new(),
         };
-        let initialize = json!({"subtype": "initialize"});
-        let initialize = adapter.control_request(ControlRequest::Initialize, &initialize);
+        let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
         adapter.write_protocol(initialize);
         adapter
     }
 
-    /// Registers a control request and returns its bytes.
-    fn control_request(&mut self, kind: ControlRequest, request: &Value) -> Vec<u8> {
+    /// Registers a control request with these `fields` and returns its bytes.
+    fn control_request(&mut self, kind: ControlRequest, fields: Value) -> Vec<u8> {
+        let mut request = fields;
+        request["subtype"] = kind.subtype().into();
         self.requests_sent += 1;
         let request_id = format!("stead-{}", self.requests_sent);
-        let bytes = wire::line(&wire::control_request(&request_id, request));
+        let bytes = wire::line(&wire::control_request(&request_id, &request));
         self.pending_requests.insert(request_id, kind);
         bytes
     }
 
     fn permission_mode_request(&mut self, mode: &str) -> Vec<u8> {
-        self.control_request(
-            ControlRequest::SetPermissionMode,
-            &json!({"subtype": "set_permission_mode", "mode": mode}),
-        )
+        self.control_request(ControlRequest::SetPermissionMode, json!({"mode": mode}))
     }
 
     /// Asks which model and effort are in force. Claude doesn't say so when they change.
     fn request_settings(&mut self) {
-        let request = json!({"subtype": "get_settings"});
-        let request = self.control_request(ControlRequest::GetSettings, &request);
+        let request = self.control_request(ControlRequest::GetSettings, json!({}));
         self.write_protocol(request);
     }
 
@@ -273,8 +282,8 @@ impl ClaudeAdapter {
             wire::Message::ControlRequest {
                 request_id,
                 request,
-            } => match wire::ControlRequest::deserialize(&request) {
-                Ok(wire::ControlRequest::CanUseTool(request)) => {
+            } => match wire::HostRequest::deserialize(&request) {
+                Ok(wire::HostRequest::CanUseTool(request)) => {
                     self.open_request(RequestId::new(request_id), request);
                 }
                 Err(_) => {
@@ -332,8 +341,9 @@ impl ClaudeAdapter {
                 self.emit_notice(NoticeLevel::Error, format!("Claude refused: {error}"));
                 if matches!(request, ControlRequest::SetPermissionMode) && self.modes_are_settled()
                 {
-                    self.modes.refused();
+                    let next = self.modes.refused();
                     self.report_mode(self.modes.reported_plan_mode());
+                    self.request_mode(next);
                 }
                 return;
             }
@@ -411,9 +421,9 @@ impl ClaudeAdapter {
         }
         self.skills = init.skills.into_iter().collect();
         if let Some(unsorted) = self.unsorted_commands.take() {
-            let sorted = self.sort_commands(unsorted.clone());
-            if sorted != unsorted {
-                self.emit(None, None, EventKind::CommandsChanged { commands: sorted });
+            let marked = self.mark_skills(unsorted.clone());
+            if marked != unsorted {
+                self.emit(None, None, EventKind::CommandsChanged { commands: marked });
             }
         }
     }
@@ -428,13 +438,13 @@ impl ClaudeAdapter {
             description: non_empty(command.description),
             argument_hint: non_empty(command.argument_hint),
         });
-        let commands = self.sort_commands(commands.collect());
+        let commands = self.mark_skills(commands.collect());
         self.unsorted_commands = Some(commands.clone());
         self.emit(None, None, EventKind::CommandsChanged { commands });
     }
 
     /// Tells the skills from the commands.
-    fn sort_commands(&self, mut commands: Vec<HarnessCommand>) -> Vec<HarnessCommand> {
+    fn mark_skills(&self, mut commands: Vec<HarnessCommand>) -> Vec<HarnessCommand> {
         for command in &mut commands {
             command.kind = if self.skills.contains(&command.name) {
                 HarnessCommandKind::Skill
@@ -454,14 +464,18 @@ impl ClaudeAdapter {
     fn observe_mode(&mut self, mode: &str) {
         let next = self.modes.observe(mode, self.modes_are_settled());
         self.report_mode(mode == modes::PLAN);
-        if let Some(next) = next {
-            let request = self.permission_mode_request(next);
+        self.request_mode(next);
+    }
+
+    fn request_mode(&mut self, mode: Option<&str>) {
+        if let Some(mode) = mode {
+            let request = self.permission_mode_request(mode);
             self.write_protocol(request);
         }
     }
 
     fn report_mode(&mut self, plan_mode: bool) {
-        if let Some(changed) = self.modes.changed(plan_mode) {
+        if let Some(changed) = self.modes.report(plan_mode) {
             self.emit(None, None, changed);
         }
     }
@@ -533,7 +547,7 @@ impl ClaudeAdapter {
     fn apply_settings(&mut self, settings: &Value) -> Vec<u8> {
         self.control_request(
             ControlRequest::ApplyFlagSettings,
-            &json!({"subtype": "apply_flag_settings", "settings": settings}),
+            json!({"settings": settings}),
         )
     }
 
@@ -548,9 +562,7 @@ impl ClaudeAdapter {
             CommandBody::Prompt { content } => self.message(command_id, &content, None),
             // `now` would end the Turn, and `later` would wait for the next one.
             CommandBody::Steer { content } => self.message(command_id, &content, Some("next")),
-            CommandBody::Interrupt => {
-                self.control_request(ControlRequest::Interrupt, &json!({"subtype": "interrupt"}))
-            }
+            CommandBody::Interrupt => self.control_request(ControlRequest::Interrupt, json!({})),
             CommandBody::AnswerApproval {
                 request_id,
                 option_id,
@@ -582,10 +594,10 @@ impl ClaudeAdapter {
                     return Ok(None);
                 }
             },
-            CommandBody::SetPlanMode { enabled } => {
-                let mode = self.modes.set_plan_mode(enabled);
-                self.permission_mode_request(mode)
-            }
+            CommandBody::SetPlanMode { enabled } => match self.modes.set_plan_mode(enabled) {
+                Some(mode) => self.permission_mode_request(mode),
+                None => return Ok(None),
+            },
             CommandBody::SetModel { model } => self.apply_settings(&json!({"model": model})),
             CommandBody::SetEffort { effort } => {
                 self.apply_settings(&json!({"effortLevel": effort}))

@@ -78,6 +78,8 @@ enum Answer {
     Question(&'static [(&'static [&'static str], Option<&'static str>)]),
     /// Dismisses the question and sends this message instead.
     Message(&'static str),
+    /// Interrupts the Turn instead of answering.
+    Interrupt,
 }
 
 const fn turn(prompt: &'static str) -> Turn {
@@ -187,7 +189,21 @@ const SCENARIOS: &[Scenario] = &[
         }]],
         ..BASIC
     },
-    // Two questions answered with options and text, and one that the user answers in chat.
+    // An approval request that Claude takes back because the user interrupts the Turn.
+    Scenario {
+        name: "withdrawn",
+        tools: "Bash",
+        access_level: AccessLevel::Supervised,
+        processes: &[&[
+            Turn {
+                answers: &[Answer::Interrupt],
+                ..turn("Run the bash command `touch one.txt`.")
+            },
+            turn("Reply with the single word: ok"),
+        ]],
+        ..BASIC
+    },
+    // Two questions answered with options and text, and one that the user answers with a message.
     Scenario {
         name: "questions",
         tools: "AskUserQuestion",
@@ -595,7 +611,8 @@ impl<'a> Recording<'a> {
                     }
                     EventKind::Notice { text, .. } => return Err(format!("a notice: {text}")),
                     EventKind::TurnFinished { outcome } => {
-                        let expected = if turn.interrupt {
+                        let gave_up = matches!(turn.answers.last(), Some(Answer::Interrupt));
+                        let expected = if turn.interrupt || gave_up {
                             TurnOutcome::Interrupted
                         } else {
                             TurnOutcome::Completed
@@ -676,6 +693,7 @@ impl Answer {
             Self::Message(text) => {
                 vec![CommandBody::DismissQuestion { request_id }, steer(text)]
             }
+            Self::Interrupt => vec![CommandBody::Interrupt],
         }
     }
 }

@@ -25,7 +25,7 @@ use stead_harness::event::{
     Event, EventKind, NativeSessionId, PlanContent, ToolCallStatus, TurnOutcome,
 };
 
-const SCENARIOS: [&str; 13] = [
+const SCENARIOS: [&str; 14] = [
     "approvals",
     "attachments",
     "compact",
@@ -39,6 +39,7 @@ const SCENARIOS: [&str; 13] = [
     "steer",
     "steer_priority",
     "streaming",
+    "withdrawn",
 ];
 
 #[derive(Deserialize)]
@@ -496,6 +497,29 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 assert_eq!(results, [done, done, failed], "{name}");
                 assert_eq!(asked(&events), 3, "{name}");
                 assert_eq!(modes(&events), [(Some(AccessLevel::Supervised), false)]);
+            }
+            "withdrawn" => {
+                let requests: Vec<(&str, &str)> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ApprovalRequested { request_id, .. } => {
+                            Some(("asked", request_id.as_str()))
+                        }
+                        EventKind::RequestWithdrawn { request_id } => {
+                            Some(("withdrawn", request_id.as_str()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let [("asked", asked), ("withdrawn", withdrawn)] = requests.as_slice() else {
+                    panic!("{name}: {requests:?}");
+                };
+                assert_eq!(asked, withdrawn, "{name}");
+                assert_eq!(
+                    outcomes(&events),
+                    [TurnOutcome::Interrupted, TurnOutcome::Completed],
+                    "{name}"
+                );
             }
             "questions" => {
                 assert_eq!(asked(&events), 2, "{name}");

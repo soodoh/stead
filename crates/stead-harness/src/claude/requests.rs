@@ -211,7 +211,7 @@ fn approval_options(
     // once. Each is an option of its own, so that saving a rule never raises the access level.
     let suggestions = Suggestions::of(request);
     if let Some(label) = suggestions.rule_label() {
-        let updates = suggestions.updates(&suggestions.rules);
+        let updates = [&*suggestions.rules, &suggestions.directories].concat();
         options.push((
             "allow_always",
             AllowAlways,
@@ -227,10 +227,14 @@ fn approval_options(
             AccessLevel::Auto => "Allow, and let Claude decide when to ask",
             AccessLevel::FullAccess => "Allow, and never ask again",
         };
+        let label = match suggestions.folders() {
+            Some(folders) => format!("{label}, also in {folders}"),
+            None => label.to_owned(),
+        };
         options.push((
             "allow_mode",
             AllowAlways,
-            label.to_owned(),
+            label,
             Choice::AllowAlways(updates),
         ));
     }
@@ -273,64 +277,64 @@ impl<'a> Suggestions<'a> {
         suggestions
     }
 
-    fn updates(&self, first: &[Value]) -> Vec<Value> {
-        [first, &self.directories].concat()
-    }
-
-    /// Says what always allowing the action allows, or returns `None` where Claude doesn't
-    /// offer that by itself.
+    /// Says everything that always allowing the action allows, or returns `None` where Claude
+    /// doesn't offer that by itself.
     fn rule_label(&self) -> Option<String> {
-        /// How much of a rule or folder is shown.
-        const LIMIT: usize = 60;
-        let list = |updates: &[Value], field: &str, show: fn(&Value) -> Option<String>| {
-            let shown: Vec<String> = updates
-                .iter()
-                .filter_map(|update| update[field].as_array())
-                .flatten()
-                .filter_map(show)
-                .collect();
-            shown.join(", ")
-        };
-        let what = if !self.rules.is_empty() {
-            list(&self.rules, "rules", |rule| {
-                let tool = rule["toolName"].as_str()?;
-                Some(match rule["ruleContent"].as_str() {
-                    Some(content) => format!("{tool}({})", shortened(content, LIMIT)),
-                    None => tool.to_owned(),
-                })
-            })
-        } else if self.mode.is_none() {
-            // With a mode, the folders are part of that option.
-            let folders = list(&self.directories, "directories", |folder| {
-                Some(shortened(folder.as_str()?, LIMIT))
-            });
-            if folders.is_empty() {
-                return None;
-            }
-            format!("work in {folders}")
-        } else {
-            return None;
-        };
-        if !self.offers_rule || what.is_empty() {
+        if !self.offers_rule {
             return None;
         }
-        let saved_in = self.rules.first().or(self.directories.first())?;
-        let scope = match saved_in["destination"].as_str() {
-            Some("userSettings") => "everywhere",
-            Some("localSettings" | "projectSettings") => "in this project",
-            _ => "in this session",
+        let scope = |updates: &[Value]| match updates.first()?["destination"].as_str() {
+            Some("userSettings") => Some("everywhere"),
+            Some("localSettings" | "projectSettings") => Some("in this project"),
+            _ => Some("in this session"),
         };
-        Some(format!("Always allow {what} {scope}"))
+        let rules = listed(&self.rules, "rules", |rule| {
+            let tool = rule["toolName"].as_str()?;
+            Some(match rule["ruleContent"].as_str() {
+                Some(content) => format!("{tool}({})", shortened(content)),
+                None => tool.to_owned(),
+            })
+        });
+        let work = self.folders().zip(scope(&self.directories));
+        let work = work.map(|(folders, scope)| format!("work in {folders} {scope}"));
+        match (rules.zip(scope(&self.rules)), work) {
+            (Some((rules, scope)), None) => Some(format!("Always allow {rules} {scope}")),
+            (Some((rules, scope)), Some(work)) => {
+                Some(format!("Always allow {rules} {scope}, and {work}"))
+            }
+            // With a mode, the folders are part of that option.
+            (None, Some(work)) if self.mode.is_none() => Some(format!("Always allow {work}")),
+            (None, _) => None,
+        }
+    }
+
+    /// The folders that Claude may work in from then on, if it suggests any.
+    fn folders(&self) -> Option<String> {
+        listed(&self.directories, "directories", |folder| {
+            Some(shortened(folder.as_str()?))
+        })
     }
 }
 
-/// `text` on one line, cut after `limit` characters.
-fn shortened(text: &str, limit: usize) -> String {
+/// What `updates` have in `field`, as text, or `None` if that is nothing.
+fn listed(
+    updates: &[Value],
+    field: &str,
+    show: impl Fn(&Value) -> Option<String>,
+) -> Option<String> {
+    let entries = updates.iter().filter_map(|update| update[field].as_array());
+    let shown: Vec<String> = entries.flatten().filter_map(show).collect();
+    (!shown.is_empty()).then(|| shown.join(", "))
+}
+
+/// `text` on one line, cut where it gets too long for an option.
+fn shortened(text: &str) -> String {
+    const LIMIT: usize = 60;
     let line = plain_text(text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    match line.char_indices().nth(limit) {
+    match line.char_indices().nth(LIMIT) {
         Some((end, _)) => format!("{}…", &line[..end]),
         None => line,
     }

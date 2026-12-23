@@ -115,7 +115,7 @@ pub(super) struct SlashCommand {
 /// What Claude asks the adapter.
 #[derive(Deserialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
-pub(super) enum ControlRequest {
+pub(super) enum HostRequest {
     CanUseTool(CanUseTool),
 }
 
