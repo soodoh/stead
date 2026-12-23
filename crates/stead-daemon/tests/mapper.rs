@@ -12,9 +12,14 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stead_daemon::mapper::{MappingState, map_event, process_ended};
-use stead_harness::{CommandId, Event, EventKind, MessageId, ReasoningId, ToolCallId};
+use stead_harness::{
+    CommandId, Event, EventKind, MessageId, ReasoningId, ToolCallId, ToolCallStatus, ToolKind,
+};
+use stead_protocol::codec::MAX_FRAME_LEN;
+use stead_protocol::thread_log::limit::CUT_MARKER;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, HarnessAnchor, ItemId, ItemKind, ItemStatus, Items, Patch, TurnOutcome, fold,
+    Entry, EntryBody, HarnessAnchor, Item, ItemId, ItemKind, ItemStatus, Items, Patch, TurnOutcome,
+    fold,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -173,6 +178,83 @@ fn a_thread_works_while_a_message_echoed_between_turns_has_no_turn() {
 
     let state = process_ended(state, TurnOutcome::Failed, &BTreeSet::new(), &mut new_id).state;
     assert!(!state.is_working());
+}
+
+/// Maps the events of one tool call and folds what comes out into its item. The state goes
+/// through its JSON form between events, as it does through SQLite.
+fn fold_tool_call(events: Vec<EventKind>) -> Item {
+    let mut new_id = sequential_ids();
+    let mut state = MappingState::new(0);
+    let mut items = Items::new();
+    let mut seq = 0;
+    for event in events {
+        let mapped = map_event(state, &Event::new(event), &mut new_id);
+        state = serde_json::from_value(json!(mapped.state)).unwrap();
+        for entry in mapped.entries {
+            seq += 1;
+            let entry = Entry {
+                seq,
+                timestamp: Timestamp::from_unix_millis(0).unwrap(),
+                turn_id: entry.turn_id,
+                body: entry.body,
+            };
+            items = fold(items, &entry);
+        }
+    }
+    assert_eq!(items.len(), 1);
+    items.into_iter().next().unwrap()
+}
+
+#[test]
+fn a_tool_call_too_long_to_send_is_cut_short_where_it_is_too_long() {
+    let call_id = ToolCallId::new("call-1");
+    let started = |input: Value| EventKind::ToolCallStarted {
+        call_id: call_id.clone(),
+        tool_name: "Bash".to_owned(),
+        tool_kind: ToolKind::Command,
+        input,
+        title: "Bash".to_owned(),
+    };
+    let output = |delta: String| EventKind::ToolOutputDelta {
+        call_id: call_id.clone(),
+        delta,
+    };
+    let finished = |result: Option<Value>| EventKind::ToolCallFinished {
+        call_id: call_id.clone(),
+        status: ToolCallStatus::Completed,
+        result,
+    };
+    // Each is over the limit only once JSON has escaped it.
+    let long = "\u{1b}".repeat(3 * 1024 * 1024);
+    let piece = "\u{1b}".repeat(300 * 1024);
+    let streamed = [
+        vec![started(json!({}))],
+        vec![output(piece); 10],
+        vec![finished(None)],
+    ]
+    .concat();
+    for (what, events, cut_field) in [
+        ("streamed output", streamed, "/output"),
+        (
+            "a result",
+            vec![started(json!({})), finished(Some(json!(long)))],
+            "/output",
+        ),
+        (
+            "an input",
+            vec![started(json!({ "command": long })), finished(None)],
+            "/input/command",
+        ),
+    ] {
+        let item = json!(fold_tool_call(events));
+        let len = item.to_string().len();
+        assert!(len < MAX_FRAME_LEN, "{what}: {len} bytes");
+        assert!(len > MAX_FRAME_LEN - 8 * 1024, "{what}: {len} bytes");
+        assert_eq!(item["status"], "completed", "{what}");
+        let text = item.pointer(cut_field).unwrap().as_str().unwrap();
+        assert!(text.ends_with(CUT_MARKER), "{what} isn't marked as cut");
+        assert_eq!(text.matches(CUT_MARKER).count(), 1, "{what}");
+    }
 }
 
 /// The assistant message, reasoning block or tool call an event is about, by the Harness's

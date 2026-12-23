@@ -28,7 +28,8 @@
 //! [`thread_log_changed`](ServerSession::thread_log_changed) on every session, and each
 //! session sends its subscribers the entries after the last cursor it sent them. So a
 //! subscriber gets every entry exactly once, however its resume and the live entries
-//! interleave.
+//! interleave. An item or entry too large for a frame is sent [cut
+//! short](crate::thread_log::limit), so it can't end the connection.
 //!
 //! A Terminal's bytes come from Steady core instead. While a View is attached, Steady core
 //! passes the session the Terminal's live output with
@@ -37,7 +38,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::codec::{Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES};
+use crate::codec::{Frame, MAX_STREAM_BYTES};
 use crate::handshake::{
     Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
 };
@@ -49,6 +50,7 @@ use crate::stream::{
     ThreadLogSnapshotEnd,
 };
 use crate::terminal::{TerminalId, TerminalSize};
+use crate::thread_log::limit::{MAX_SENT_LEN, cut_entry, cut_item};
 use crate::thread_log::{Entry, Item, ItemId, Items, ThreadId};
 use crate::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
 
@@ -57,9 +59,6 @@ pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// How many entries the session reads from a cursor source at a time.
 const ENTRIES_PER_READ: usize = 256;
-
-/// More bytes than a page's frame takes up besides its items: 1 KiB.
-const PAGE_FRAME_OVERHEAD: usize = 1024;
 
 /// What the server session needs to know about Steady and about the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -639,18 +638,12 @@ where
         let mut page: Vec<Item> = Vec::new();
         let mut page_bytes = 0;
         for item in items.as_slice()[..at].iter().rev().take(limit as usize) {
-            page_bytes += json_len(item);
+            let (item, item_bytes) = cut_item(item.clone(), MAX_SENT_LEN);
+            page_bytes += item_bytes;
             if !page.is_empty() && page_bytes > self.config.snapshot_chunk_bytes {
                 break;
             }
-            // Sending it would close the connection, and the client would ask again on the next.
-            if page_bytes > MAX_FRAME_LEN - PAGE_FRAME_OVERHEAD {
-                return request_error(
-                    ErrorCode::ItemTooLarge,
-                    "the item before this one is too large to send",
-                );
-            }
-            page.push(item.clone());
+            page.push(item);
         }
         page.reverse();
         Outcome::Result(ResponseBody::ThreadLogPage {
@@ -750,7 +743,7 @@ where
                 self.send(ControlFrame::ThreadLogEntry(Box::new(ThreadLogEntry {
                     subscription_id,
                     cursor: last,
-                    entry,
+                    entry: cut_entry(entry, MAX_SENT_LEN),
                 })));
             }
             if let Some(Subscription::ThreadLog(subscription)) =
@@ -767,8 +760,8 @@ where
     /// Sends the last `tail` items of `snapshot`, or all of them, in chunks, then its end, and
     /// returns its cursor.
     ///
-    /// An item larger than the chunk budget goes in a chunk of its own. One whose JSON
-    /// alone is over [`MAX_FRAME_LEN`] can't be sent.
+    /// An item larger than the chunk budget goes in a chunk of its own, cut short if it is
+    /// too large even for that.
     fn send_snapshot(
         &mut self,
         subscription_id: SubscriptionId,
@@ -781,7 +774,7 @@ where
         let mut chunks: Vec<Vec<Item>> = Vec::new();
         let mut chunk_bytes = 0;
         for item in snapshot.items.into_iter().skip(before_the_tail) {
-            let item_bytes = json_len(&item);
+            let (item, item_bytes) = cut_item(item, MAX_SENT_LEN);
             match chunks.last_mut() {
                 Some(chunk) if chunk_bytes + item_bytes <= budget => chunk.push(item),
                 _ => {
@@ -848,13 +841,6 @@ fn terminal(
         Subscription::Terminal(terminal) => Some(terminal),
         Subscription::ThreadLog(_) => None,
     }
-}
-
-/// How many bytes `item` takes as JSON.
-fn json_len(item: &Item) -> usize {
-    serde_json::to_vec(item)
-        .expect("an item always encodes")
-        .len()
 }
 
 fn request_error(code: ErrorCode, message: &str) -> Outcome {

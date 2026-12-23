@@ -12,6 +12,7 @@
 //! View can show a placeholder instead of failing.
 
 mod fold;
+pub mod limit;
 
 pub use fold::{Items, changed_item, fold};
 

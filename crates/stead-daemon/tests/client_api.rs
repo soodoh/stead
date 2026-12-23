@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -13,15 +14,24 @@ use std::time::Duration;
 
 use common::{Home, Say, build, next_event, outcome, said, say, thread_id};
 use stead_client::{Client, ClientConfig, ClientEvent};
-use stead_daemon::database::MIGRATIONS;
+use stead_daemon::database::thread_log::{self, NewEntry};
+use stead_daemon::database::{MIGRATIONS, WriteTx, threads};
+use stead_daemon::mapper::{MappingState, map_event};
 use stead_daemon::serve::{self, Options};
-use stead_protocol::codec::{Frame, length_prefixed};
+use stead_daemon::session::Requests;
+use stead_harness::{Event, EventKind, MessageId, TurnOutcome};
+use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::handshake::{Build, ClientKind, RejectReason, Upgrade};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
+use stead_protocol::server::Principal;
 use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::{ItemKind, Items, ThreadId};
-use stead_protocol::{ControlFrame, UuidV7};
+use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread_log::limit::CUT_MARKER;
+use stead_protocol::thread_log::{
+    EntryBody, Item, ItemId, ItemKind, Items, Origin, Patch, ThreadId, Todo, TodoStatus,
+};
+use stead_protocol::{ControlFrame, Timestamp, Ulid, UuidV7};
 
 /// Asserts that `event` delivers the entry at `cursor` to `subscription_id`.
 #[track_caller]
@@ -127,6 +137,18 @@ fn next_snapshot(client: &Client) -> (Cursor, Items) {
             return (cursor, items);
         }
     }
+}
+
+/// The page of older items that `client` gets next, and whether there are items before it.
+fn next_page(client: &Client) -> (Items, bool) {
+    let event = next_event(client);
+    let ClientEvent::ThreadLogPage {
+        items, has_older, ..
+    } = event
+    else {
+        panic!("not a page: {event:?}");
+    };
+    (items, has_older)
 }
 
 /// Subscribes to the Thread's log from its start, and waits for the snapshot.
@@ -253,13 +275,7 @@ fn a_tail_window_opens_at_the_latest_items_and_loads_older_ones() {
 
     let load_older = |limit| {
         viewer.load_older(subscription_id, limit);
-        let ClientEvent::ThreadLogPage {
-            items, has_older, ..
-        } = next_event(&viewer)
-        else {
-            panic!("the page arrives");
-        };
-        (items, has_older)
+        next_page(&viewer)
     };
     let (page, has_older) = load_older(3);
     assert_eq!(messages(&page), ["message 2", "message 3", "message 4"]);
@@ -325,36 +341,120 @@ fn a_long_log_resumes_with_every_entry_after_the_cursor() {
     }
 }
 
-#[test]
-fn an_entry_too_large_to_send_closes_the_connection_instead_of_leaving_a_gap() {
-    let home = Home::new();
-    let _steady = home.start(Options {
+/// How a Steady runs whose message `seq` is too long for one frame.
+fn oversized_options(home: &Home, seq: u64) -> Options {
+    Options {
         requests: Arc::new(Say {
-            oversized: Some(2),
+            oversized: Some(seq),
             ..Say::default()
         }),
         ..home.options()
-    });
-    let (writer, _) = home.connect();
-    say(&writer);
-    let (viewer, _) = home.connect();
-    let (subscription_id, cursor) = subscribe(&viewer);
-    say(&writer);
-    say(&writer);
-    assert_eq!(next_event(&viewer), ClientEvent::Disconnected);
-    assert_eq!(viewer.thread_log(subscription_id).unwrap().0, Some(cursor));
+    }
+}
+
+/// Asserts that `text` starts as the oversized message does and says that it was cut short.
+#[track_caller]
+fn assert_cut_short(text: &str) {
+    assert!(text.starts_with("xxxx"));
+    assert!(text.ends_with(CUT_MARKER), "it isn't marked as cut");
+    assert!(text.len() < MAX_FRAME_LEN);
 }
 
 #[test]
-fn an_item_too_large_to_page_back_to_is_refused_and_the_connection_stays() {
+fn a_thread_with_an_item_too_large_to_send_opens_with_the_item_cut_short() {
     let home = Home::new();
-    let _steady = home.start(Options {
-        requests: Arc::new(Say {
-            oversized: Some(2),
-            ..Say::default()
-        }),
-        ..home.options()
-    });
+    let _steady = home.start(oversized_options(&home, 1));
+    let (writer, _) = home.connect();
+    say(&writer);
+    let (viewer, _) = home.connect();
+    let subscription_id = viewer.subscribe_thread_log(thread_id(), None);
+    assert_eq!(
+        next_event(&viewer),
+        ClientEvent::Subscribed { subscription_id }
+    );
+    let ClientEvent::ThreadLogSnapshot { cursor, items, .. } = next_event(&viewer) else {
+        panic!("the snapshot arrives");
+    };
+    assert_eq!(cursor.seq, 1);
+    assert_cut_short(messages(&items)[0]);
+    say(&writer);
+    assert_entry(
+        next_event(&viewer),
+        subscription_id,
+        Cursor { seq: 2, ..cursor },
+    );
+}
+
+#[test]
+fn a_live_entry_too_large_to_send_arrives_cut_short_and_interrupts_no_subscription() {
+    let home = Home::new();
+    let _steady = home.start(oversized_options(&home, 2));
+    let (writer, _) = home.connect();
+    say(&writer);
+    let (viewer, _) = home.connect();
+    let (first, cursor) = subscribe(&viewer);
+    let (second, _) = subscribe(&viewer);
+    say(&writer);
+    say(&writer);
+    let mut next = BTreeMap::from([(first, 2), (second, 2)]);
+    for _ in 0..4 {
+        let event = next_event(&viewer);
+        let ClientEvent::ThreadLogEntry {
+            subscription_id, ..
+        } = event
+        else {
+            panic!("not an entry: {event:?}");
+        };
+        let seq = next.get_mut(&subscription_id).unwrap();
+        assert_entry(
+            event,
+            subscription_id,
+            Cursor {
+                seq: *seq,
+                ..cursor
+            },
+        );
+        *seq += 1;
+    }
+    for subscription_id in [first, second] {
+        let (_, items) = viewer.thread_log(subscription_id).unwrap();
+        let messages = messages(&items);
+        assert_eq!((messages[0], messages[2]), ("message 1", "message 3"));
+        assert_cut_short(messages[1]);
+    }
+}
+
+#[test]
+fn a_resume_from_before_an_entry_too_large_to_send_gets_every_entry() {
+    let home = Home::new();
+    let _steady = home.start(oversized_options(&home, 2));
+    let (writer, _) = home.connect();
+    say(&writer);
+    let (_, cursor) = subscribe(&writer);
+    say(&writer);
+    say(&writer);
+
+    let (viewer, _) = home.connect();
+    let subscription_id = viewer.subscribe_thread_log(thread_id(), Some(cursor));
+    assert_eq!(
+        next_event(&viewer),
+        ClientEvent::Subscribed { subscription_id }
+    );
+    for seq in [2, 3] {
+        assert_entry(
+            next_event(&viewer),
+            subscription_id,
+            Cursor { seq, ..cursor },
+        );
+    }
+    let (_, items) = viewer.thread_log(subscription_id).unwrap();
+    assert_cut_short(messages(&items)[0]);
+}
+
+#[test]
+fn an_item_too_large_to_send_can_be_paged_back_to_and_past() {
+    let home = Home::new();
+    let _steady = home.start(oversized_options(&home, 2));
     let (writer, _) = home.connect();
     for _ in 0..3 {
         say(&writer);
@@ -363,16 +463,177 @@ fn an_item_too_large_to_page_back_to_is_refused_and_the_connection_stays() {
     let subscription_id = viewer.subscribe_thread_log_tail(thread_id(), 1);
     let (_, items) = next_snapshot(&viewer);
     assert_eq!(messages(&items), ["message 3"]);
+
     viewer.load_older(subscription_id, 10);
-    let ClientEvent::ThreadLogPageFailed { error, .. } = next_event(&viewer) else {
-        panic!("the page is refused");
+    let (page, has_older) = next_page(&viewer);
+    assert_eq!(page.len(), 1);
+    assert_cut_short(messages(&page)[0]);
+    assert!(has_older);
+
+    viewer.load_older(subscription_id, 10);
+    let (page, has_older) = next_page(&viewer);
+    assert_eq!(messages(&page), ["message 1"]);
+    assert!(!has_older);
+}
+
+/// Answers `test_increment` by creating the Thread with these entries in its log, and returns
+/// how many there are.
+struct WriteEntries(fn() -> Vec<EntryBody>);
+
+impl Requests for WriteEntries {
+    fn apply(
+        &self,
+        tx: &mut WriteTx<'_>,
+        _: Principal,
+        _: RequestBody,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        let thread = Thread {
+            id: thread_id(),
+            cwd: "/".to_owned(),
+            title: None,
+            state: ThreadState::Idle,
+            profile: "claude".to_owned(),
+        };
+        threads::create(tx, &thread)?;
+        let mut count = 0;
+        for body in (self.0)() {
+            let entry = NewEntry {
+                timestamp: now,
+                turn_id: None,
+                body,
+            };
+            count = thread_log::append(tx, &thread_id(), entry)?.seq;
+        }
+        Ok(Outcome::Result(ResponseBody::TestIncremented { count }))
+    }
+}
+
+/// What the mapper writes for a message that streams in as many small pieces, which are too
+/// long for one frame together, and the end of its Turn.
+fn long_streamed_message() -> Vec<EntryBody> {
+    let message_id = MessageId::new("message");
+    let started = EventKind::AssistantMessageStarted {
+        message_id: message_id.clone(),
     };
-    assert_eq!(error.code, ErrorCode::ItemTooLarge);
+    let delta = EventKind::AssistantTextDelta {
+        message_id: message_id.clone(),
+        delta: "x".repeat(64 * 1024),
+    };
+    let ended = [
+        EventKind::AssistantMessageFinished { message_id },
+        EventKind::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        },
+    ];
+    let mut state = MappingState::new(0);
+    let mut ids = 0;
+    let mut bodies = Vec::new();
+    for event in [vec![started], vec![delta; 300], ended.to_vec()].concat() {
+        let mapped = map_event(state, &Event::new(event), || {
+            ids += 1;
+            Ulid::from_u128(ids)
+        });
+        state = mapped.state;
+        bodies.extend(mapped.entries.into_iter().map(|entry| entry.body));
+    }
+    bodies
+}
+
+/// A todo list, and a patch that makes it too long for one frame though no todo is long.
+fn long_todo_list() -> Vec<EntryBody> {
+    let item_id = ItemId::new("todos");
+    let todo = Todo {
+        text: "x".repeat(900),
+        status: TodoStatus::Pending,
+    };
+    let item = Item {
+        id: item_id.clone(),
+        turn_id: None,
+        scope: None,
+        session_index: 0,
+        anchor: None,
+        origin: Origin::Live,
+        rewound_by: None,
+        resolution: None,
+        kind: ItemKind::TodoList { todos: Vec::new() },
+    };
+    let patch = Patch::SetTodos {
+        todos: vec![todo; 20_000],
+    };
+    vec![
+        EntryBody::Create { item },
+        EntryBody::Patch { item_id, patch },
+    ]
+}
+
+#[test]
+fn a_message_streamed_past_the_limit_opens_and_can_be_paged_back_to() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(WriteEntries(long_streamed_message)),
+        ..home.options()
+    });
+    let (writer, _) = home.connect();
     say(&writer);
-    assert!(matches!(
+
+    let assert_message_cut_short = |items: &Items| {
+        let ItemKind::AssistantMessage { text } = &items.as_slice()[0].kind else {
+            panic!("the message comes first");
+        };
+        assert_cut_short(text);
+    };
+    let (viewer, _) = home.connect();
+    viewer.subscribe_thread_log(thread_id(), None);
+    let (_, items) = next_snapshot(&viewer);
+    assert_eq!(items.len(), 2);
+    assert_message_cut_short(&items);
+
+    let (viewer, _) = home.connect();
+    let tail = viewer.subscribe_thread_log_tail(thread_id(), 1);
+    assert_eq!(next_snapshot(&viewer).1.len(), 1);
+    viewer.load_older(tail, 10);
+    let (page, has_older) = next_page(&viewer);
+    assert_message_cut_short(&page);
+    assert!(!has_older);
+}
+
+#[test]
+fn what_no_cut_makes_fit_arrives_as_a_placeholder_in_a_snapshot_and_on_resume() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(WriteEntries(long_todo_list)),
+        ..home.options()
+    });
+    let (writer, _) = home.connect();
+    say(&writer);
+    let placeholders = |items: &Items| -> Vec<String> {
+        let kinds = items.as_slice().iter().map(|item| &item.kind);
+        kinds
+            .filter_map(|kind| match kind {
+                ItemKind::Unknown { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let (viewer, _) = home.connect();
+    viewer.subscribe_thread_log(thread_id(), None);
+    let (head, items) = next_snapshot(&viewer);
+    assert_eq!(head.seq, 2);
+    assert_eq!(placeholders(&items), ["todo_list"]);
+
+    let start = Cursor { seq: 0, ..head };
+    let subscription_id = viewer.subscribe_thread_log(thread_id(), Some(start));
+    assert_eq!(
         next_event(&viewer),
-        ClientEvent::ThreadLogEntry { .. }
-    ));
+        ClientEvent::Subscribed { subscription_id }
+    );
+    for seq in [1, 2] {
+        assert_entry(next_event(&viewer), subscription_id, Cursor { seq, ..head });
+    }
+    let (_, items) = viewer.thread_log(subscription_id).unwrap();
+    assert_eq!(placeholders(&items), ["set_todos"]);
 }
 
 #[test]
