@@ -72,8 +72,6 @@ pub enum Capability {
     /// Forks a session natively. A launch for an item it can't fork at returns
     /// [`LaunchError::Unsupported`](crate::launch::LaunchError::Unsupported).
     Fork,
-    /// Opens a session in the Harness's own TUI.
-    Takeover,
 }
 
 /// How much a Harness may do without asking. Each adapter maps these four portable levels to
