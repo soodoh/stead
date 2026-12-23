@@ -26,6 +26,10 @@ Default five-role triage vocabulary (`needs-triage`, `needs-info`, `ready-for-ag
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
 
+### Harness behaviour
+
+Read `docs/agents/harness-quirks.md` before you write, change or review code that drives a harness. Add what you learn about one there, with how you know it.
+
 ### Automation
 
 Automated coding workflows (`triage`, `to-tickets`, `implement`, `pr-lifecycle`, `sweep`, `retro`, `arch-review`) run on the self-hosted T3 Code server from [`soodoh/dotfiles`](https://github.com/soodoh/dotfiles) (`dotfiles/personal/t3/workflows/`). Unlabeled or `needs-triage` issues are triaged automatically, `ready-for-agent` issues are implemented in isolated worktrees, and PRs are reviewed, then merged automatically (`mergePolicy: "auto"`, intentional). Merge gating is risk-assessed: the reviewer must explicitly assess changes to elevated paths (such as `.github/`, `.agents/`, `.claude/`, `renovate.json`, agent instruction files, and the docs the reviewer grades against, including `GLOSSARY.md`), and hands the PR to a human when a change weakens a guard or widens trust. CODEOWNERS changes, privileged or credential-bearing GitHub workflow or local action changes (except Renovate pin-only bumps), and external authors always wait for the owner in T3's Needs You queue. The full rules live in [`_lib/config.ts`](https://github.com/soodoh/dotfiles/blob/main/dotfiles/personal/t3/workflows/_lib/config.ts). CI builds and tests the code with `mise run check`'s tasks. stead's `verificationChecks` (set in `_lib/config.ts` in soodoh/dotfiles) must run `mise run check` too, and no other application-code issue becomes `ready-for-agent` until it does; otherwise auto-merge ships code the workflows never verified.
