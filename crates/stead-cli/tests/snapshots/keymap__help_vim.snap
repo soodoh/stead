@@ -1,0 +1,83 @@
+---
+source: crates/stead-cli/tests/keymap.rs
+expression: listing
+---
+[global]
+A-J, C-Space j          Next Thread
+A-K, C-Space k          Previous Thread
+A-a, C-Space a          Next Thread that needs you
+A-A, C-Space A          Previous Thread that needs you
+C-Space l               Back to the last Thread
+A-w, C-Space w          Pick a Thread
+A-n, C-Space N          New Thread
+A-L, C-Space )          Next Project
+A-H, C-Space (          Previous Project
+C-Space s               Pick a Project
+A-B, C-Space b          Show or hide the sidebar
+C-Space o               Thread options
+C-Space F               Pick a file to edit
+F1, C-Space ?           Show the keys
+C-Space C-Space         Send the prefix key itself
+C-Space d               Quit; Steady keeps running
+A-1, C-Space ' 1        Go to Thread 1
+A-2, C-Space ' 2        Go to Thread 2
+A-3, C-Space ' 3        Go to Thread 3
+A-4, C-Space ' 4        Go to Thread 4
+A-5, C-Space ' 5        Go to Thread 5
+A-6, C-Space ' 6        Go to Thread 6
+A-7, C-Space ' 7        Go to Thread 7
+A-8, C-Space ' 8        Go to Thread 8
+A-9, C-Space ' 9        Go to Thread 9
+
+[sidebar]
+C-c                     Stop the Turn, or clear the composer, or quit
+j, Down                 Down
+k, Up                   Up
+Enter                   Open or choose
+z                       Fold or unfold the group
+D                       Archive or delete the Thread
+
+[conversation]
+C-o                     Thread options
+S-Tab                   Cycle supervised, accept edits and plan
+C-c                     Stop the Turn, or clear the composer, or quit
+j, Down                 Down
+k, Up                   Up
+g g                     To the top
+G                       To the bottom
+Enter                   Open or choose
+/                       Find in the Thread
+y                       Copy the item
+Y                       Copy the Thread id
+f                       Fork from the item
+r                       Rewind to the item
+
+[page]
+C-c                     Stop the Turn, or clear the composer, or quit
+j, Down                 Down
+k, Up                   Up
+Enter                   Open or choose
+z                       Fold or unfold the group
+
+[popup]
+Down                    Down
+Up                      Up
+Enter                   Open or choose
+Esc                     Close
+
+[composer.insert]
+C-o                     Thread options
+Enter                   Send the message
+C-j, S-Enter            New line
+Esc                     NORMAL mode
+S-Tab                   Cycle supervised, accept edits and plan
+C-d                     Quit, if the composer is empty
+C-c                     Stop the Turn, or clear the composer, or quit
+
+[composer.normal]
+C-o                     Thread options
+Enter                   Send the message
+Esc                     Focus the conversation
+S-Tab                   Cycle supervised, accept edits and plan
+C-d                     Quit, if the composer is empty
+C-c                     Stop the Turn, or clear the composer, or quit
