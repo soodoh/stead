@@ -38,7 +38,7 @@
 			"environment": [
 				{
 					"name": "XDG_DATA_HOME",
-					"value": "~/opencode-data",
+					"value": "/made-up/opencode-data",
 					"sensitive": false
 				}
 			]
@@ -64,6 +64,98 @@
 		"some-acp-agent": {
 			"driver": "acpRegistry",
 			"config": { "agentId": "made-up-agent" }
+		},
+		"claude-acp-work": {
+			"driver": "acpRegistry",
+			"config": { "source": "registry", "agentId": "claude-acp" },
+			"environment": [
+				{
+					"name": "CLAUDE_CONFIG_DIR",
+					"value": "/made-up/claude-acp",
+					"sensitive": false
+				}
+			]
+		},
+		"claude-agent-local": {
+			"driver": "acpRegistry",
+			"config": {
+				"source": "local",
+				"commandPath": "/made-up/bin/claude-agent-acp"
+			},
+			"environment": [
+				{
+					"name": "CLAUDE_CONFIG_DIR",
+					"value": "~/claude-agent",
+					"sensitive": false
+				}
+			]
+		},
+		"codex-acp-work": {
+			"driver": "acpRegistry",
+			"config": { "source": "registry", "agentId": "codex-acp" },
+			"environment": [
+				{
+					"name": "CODEX_HOME",
+					"value": "/made-up/codex-acp",
+					"sensitive": false
+				}
+			]
+		},
+		"agy-acp-work": {
+			"driver": "acpRegistry",
+			"config": { "source": "registry", "agentId": "antigravity-acp" },
+			"environment": [
+				{
+					"name": "GEMINI_HOME",
+					"value": "/made-up/agy-acp",
+					"sensitive": false
+				}
+			]
+		},
+		"codex-shadow-env": {
+			"driver": "codex",
+			"config": { "shadowHomePath": "~/codex-shadow-env" },
+			"environment": [
+				{
+					"name": "CODEX_HOME",
+					"value": "/made-up/codex-env",
+					"sensitive": false
+				}
+			]
+		},
+		"codex-shadow-user": {
+			"driver": "codex",
+			"config": { "shadowHomePath": "~/codex-shadow-user" },
+			"environment": [
+				{ "name": "HOME", "value": "/made-up/other-user", "sensitive": false }
+			]
+		},
+		"codex-managed": {
+			"driver": "codex",
+			"config": { "setupMode": "managed" },
+			"environment": [
+				{
+					"name": "CODEX_HOME",
+					"value": "/made-up/ignored",
+					"sensitive": false
+				}
+			]
+		},
+		"pi-env": {
+			"driver": "pi",
+			"environment": [
+				{
+					"name": "PI_CODING_AGENT_DIR",
+					"value": "~/pi-env",
+					"sensitive": false
+				}
+			]
+		},
+		"opencode-tilde": {
+			"driver": "opencode",
+			"environment": [
+				{ "name": "XDG_DATA_HOME", "value": "~/ignored", "sensitive": false }
+			]
 		},
 		"cursor": { "driver": "cursor" }
 	},

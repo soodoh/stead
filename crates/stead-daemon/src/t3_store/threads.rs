@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, Row};
 use serde_json::Value;
+use stead_harness::NativeSessionId;
 
 use super::{Harness, NativeSession, Problems, PullRequest, T3Project, T3Thread, Worktree, count};
 
@@ -173,7 +174,7 @@ fn sessions(
         let of_thread = sessions.entry(thread).or_default();
         if of_thread
             .iter()
-            .any(|known| known.driver == driver && known.native_id == native_id)
+            .any(|known| known.driver == driver && known.native_id.as_str() == native_id)
         {
             continue;
         }
@@ -183,7 +184,7 @@ fn sessions(
             harness,
             driver,
             instance,
-            native_id,
+            native_id: NativeSessionId::new(native_id),
         });
     }
     Ok(sessions)

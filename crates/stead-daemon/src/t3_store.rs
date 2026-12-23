@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
+use stead_harness::NativeSessionId;
 
 mod settings;
 mod summary;
@@ -159,7 +160,9 @@ pub struct T3Thread {
     pub sessions: Vec<NativeSession>,
     /// The parent thread's id, for a Subagent thread.
     pub subagent_of: Option<String>,
-    /// The id of the thread it was forked from.
+    /// The id of the thread it was forked from. Where in that thread the fork happened isn't
+    /// returned: T3 records it as the id of a Run or a provider turn, which only its Runs and
+    /// turns resolve, and the reader doesn't read those.
     pub forked_from: Option<String>,
     /// For a thread a workflow started, whether that Run has ended.
     pub workflow_run_ended: Option<bool>,
@@ -207,7 +210,7 @@ pub struct NativeSession {
     /// The Harness it belongs to, if Stead has it.
     pub harness: Option<Harness>,
     /// The Harness's own id for the session.
-    pub native_id: String,
+    pub native_id: NativeSessionId,
 }
 
 /// A Harness Stead drives, as far as T3 can run it.

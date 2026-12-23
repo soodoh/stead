@@ -9,6 +9,7 @@ use stead_daemon::t3_store::{
     self, Harness, Location, NativeSession, Overlay, ProviderInstance, PullRequest, T3Project,
     T3Read, T3Thread, TESTED_SCHEMA_VERSIONS, Worktree,
 };
+use stead_harness::NativeSessionId;
 
 /// A scratch user home with a T3 `userdata` directory in it.
 struct T3Home {
@@ -130,7 +131,7 @@ fn session(driver: &str, harness: Option<Harness>, native_id: &str) -> NativeSes
         driver: driver.to_owned(),
         instance: driver.to_owned(),
         harness,
-        native_id: native_id.to_owned(),
+        native_id: NativeSessionId::new(native_id),
     }
 }
 
@@ -353,6 +354,7 @@ fn each_provider_instance_has_its_harness_and_home() {
     assert_eq!(
         home.overlay().instances,
         [
+            instance("agy-acp-work", Harness::Agy, "/made-up/agy-acp"),
             instance(
                 "agy-work",
                 Harness::Agy,
@@ -365,13 +367,21 @@ fn each_provider_instance_has_its_harness_and_home() {
                 Harness::Agy,
                 agy("ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32")
             ),
+            instance("claude-acp-work", Harness::Claude, "/made-up/claude-acp"),
+            instance("claude-agent-local", Harness::Claude, user("claude-agent")),
             instance("claude-env", Harness::Claude, "/made-up/claude-env"),
             instance("claude-work", Harness::Claude, user("claude-work")),
             instance("claudeAgent", Harness::Claude, user(".claude")),
             instance("codex", Harness::Codex, user(".codex")),
+            instance("codex-acp-work", Harness::Codex, "/made-up/codex-acp"),
+            // T3 ignores `CODEX_HOME` for a Codex it manages.
+            instance("codex-managed", Harness::Codex, user(".codex")),
             // A shadow home only holds its account's credentials; sessions stay in the
             // shared one.
             instance("codex-shadow", Harness::Codex, "/made-up/codex-shared"),
+            instance("codex-shadow-env", Harness::Codex, "/made-up/codex-env"),
+            // T3 finds the shared home itself, so under its own user's home.
+            instance("codex-shadow-user", Harness::Codex, user(".codex")),
             instance("copilot-work", Harness::Copilot, "/made-up/copilot"),
             instance(
                 "gemini-work",
@@ -379,12 +389,19 @@ fn each_provider_instance_has_its_harness_and_home() {
                 "/made-up/gemini-user/.gemini"
             ),
             instance("opencode", Harness::Opencode, user(".local/share/opencode")),
+            // `~` is not expanded in this variable, and a relative one counts for nothing.
+            instance(
+                "opencode-tilde",
+                Harness::Opencode,
+                user(".local/share/opencode")
+            ),
             instance(
                 "opencode-work",
                 Harness::Opencode,
-                user("opencode-data/opencode")
+                "/made-up/opencode-data/opencode"
             ),
             instance("pi", Harness::Pi, user(".pi/agent")),
+            instance("pi-env", Harness::Pi, user("pi-env")),
         ]
     );
 }
@@ -398,7 +415,7 @@ fn a_session_of_an_acp_instance_belongs_to_the_harness_the_instance_runs() {
                 driver: "acpRegistry".to_owned(),
                 instance: "copilot-work".to_owned(),
                 harness: Some(Harness::Copilot),
-                native_id: "copilot-session".to_owned(),
+                native_id: NativeSessionId::new("copilot-session"),
             }]
         );
     });
@@ -444,6 +461,26 @@ fn settings_it_cannot_use_are_counted_and_the_threads_are_still_read() {
             .get("a provider instance's home is stored as a secret"),
         Some(&1)
     );
+
+    // A shadow home shares the home `CODEX_HOME` names, so that one has to be known.
+    fs::write(
+        home.settings(),
+        r#"{"providerInstances": {"codex": {"driver": "codex",
+            "config": {"shadowHomePath": "~/codex-shadow"},
+            "environment": [{"name": "CODEX_HOME", "value": "", "sensitive": true}]}}}"#,
+    )
+    .unwrap();
+    let overlay = home.overlay();
+    assert_eq!(
+        ids(&overlay),
+        ["antigravity", "claudeAgent", "opencode", "pi"]
+    );
+    assert_eq!(
+        overlay
+            .problems
+            .get("a provider instance's home is stored as a secret"),
+        Some(&1)
+    );
 }
 
 #[test]
@@ -453,7 +490,7 @@ fn its_summary_is_counts_and_nothing_from_the_store() {
     assert_eq!(
         home.read().summary(),
         "T3 store: read at schema version 164
-provider instances: 12 (Claude 3, Codex 2, agy 2, pi 1, opencode 2, Gemini CLI 1, Copilot 1)
+provider instances: 21 (Claude 5, Codex 6, agy 3, pi 2, opencode 3, Gemini CLI 1, Copilot 1)
 Projects: 2
 threads: 12
   pinned: 1

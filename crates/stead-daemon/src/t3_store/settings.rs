@@ -101,7 +101,9 @@ fn harness(instance: &Instance) -> Option<Harness> {
         _ => config("agentId")?,
     };
     match agent {
-        "agy" | "antigravity" => Some(Harness::Agy),
+        "claude-acp" | "claude-agent-acp" => Some(Harness::Claude),
+        "codex-acp" => Some(Harness::Codex),
+        "agy" | "antigravity" | "antigravity-acp" => Some(Harness::Agy),
         "copilot" | "github-copilot-cli" => Some(Harness::Copilot),
         "gemini" => Some(Harness::GeminiCli),
         "opencode" | "opencode-v2" => Some(Harness::Opencode),
@@ -125,12 +127,17 @@ fn home(
         return Ok(location.userdata.join("providers/antigravity").join(name));
     }
 
-    // T3 expands `~` to its own user's home, in settings and variables alike.
+    // T3 expands `~` to its own user's home in its settings, and in only some variables.
     let expand = |path: &str| expand_home(path, &location.user_home, &location.user_home);
     let variable = |name: &str| match instance.environment.iter().rfind(|v| v.name == name) {
         Some(variable) if variable.sensitive && variable.value.is_empty() => Err(Secret),
         Some(variable) if !variable.value.trim().is_empty() => {
-            Ok(Some(expand(variable.value.trim())))
+            let value = variable.value.trim();
+            Ok(Some(match name {
+                // pi expands `~` in its own variable.
+                "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "PI_CODING_AGENT_DIR" => expand(value),
+                _ => PathBuf::from(value),
+            }))
         }
         _ => Ok(None),
     };
@@ -150,15 +157,29 @@ fn home(
 
     match harness {
         Harness::Claude => configured(setting("homePath"), "CLAUDE_CONFIG_DIR", ".claude"),
-        // With a shadow home, T3 shares the sessions of the home the settings name.
-        Harness::Codex if setting("shadowHomePath").is_some() => match setting("homePath") {
-            Some(path) => Ok(expand(path)),
-            None => Ok(user_home()?.join(".codex")),
-        },
-        Harness::Codex => configured(setting("homePath"), "CODEX_HOME", ".codex"),
+        // A shadow home only holds its account's credentials. The sessions are in the home it
+        // shares, which `homePath` or `CODEX_HOME` names as it does without a shadow home.
+        Harness::Codex => {
+            // T3 ignores `CODEX_HOME` for a Codex it manages.
+            let managed = setting("setupMode") == Some("managed");
+            let named = match setting("homePath") {
+                Some(path) => Some(expand(path)),
+                None if managed => None,
+                None => variable("CODEX_HOME")?,
+            };
+            match named {
+                Some(path) => Ok(path),
+                // T3 finds a shared or managed home itself, under its own user's home.
+                None if managed || setting("shadowHomePath").is_some() => {
+                    Ok(location.user_home.join(".codex"))
+                }
+                None => Ok(user_home()?.join(".codex")),
+            }
+        }
         Harness::Agy => configured(None, "GEMINI_HOME", ".gemini"),
         Harness::Pi => configured(None, "PI_CODING_AGENT_DIR", ".pi/agent"),
-        Harness::Opencode => match variable("XDG_DATA_HOME")? {
+        // A relative `XDG_DATA_HOME` counts for nothing.
+        Harness::Opencode => match variable("XDG_DATA_HOME")?.filter(|data| data.is_absolute()) {
             Some(data) => Ok(data.join("opencode")),
             None => Ok(user_home()?.join(".local/share/opencode")),
         },
