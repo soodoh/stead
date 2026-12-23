@@ -473,6 +473,13 @@ fn an_autopilot_nudge_after_a_reply_keeps_the_turn_open() {
         reply(2, "one"),
         turn_end(3),
         line(4, "session.usage_checkpoint", "", "{}"),
+        // An older version's record of what a Subagent in the background said.
+        line(
+            9,
+            "assistant.message",
+            "",
+            r#"{"content":"","toolRequests":[],"parentToolCallId":"c"}"#,
+        ),
         nudge(5),
         reply(6, "two"),
         turn_end(7),
@@ -486,6 +493,129 @@ fn an_autopilot_nudge_after_a_reply_keeps_the_turn_open() {
             "user \"a\"",
             "assistant \"one\"",
             "assistant \"two\"",
+            "turn_finished Completed",
+        ]
+    );
+}
+
+/// A message Copilot had waiting until the agent stopped, or took in while it worked.
+fn queued(number: u32, text: &str) -> String {
+    line(
+        number,
+        "user.message",
+        "",
+        &format!(r#"{{"content":"{text}","messageId":"u{number}","delivery":"queued"}}"#),
+    )
+}
+
+/// One call of the model, which answers in the run that the message `run` started, and the
+/// `agentStop` hook that ran as it stopped.
+fn stop(first: u32, text: &str, run: &str, hook_output: &str) -> String {
+    [
+        line(
+            first,
+            "assistant.message",
+            "",
+            &format!(r#"{{"content":"{text}","toolRequests":[],"originatingMessageId":"{run}"}}"#),
+        ),
+        turn_end(first + 1),
+        line(first + 2, "hook.start", "", r#"{"hookType":"agentStop"}"#),
+        line(
+            first + 3,
+            "hook.end",
+            "",
+            &format!(r#"{{"hookType":"agentStop","success":true{hook_output}}}"#),
+        ),
+    ]
+    .concat()
+}
+
+const BLOCKED: &str = r#","output":{"decision":"block","reason":"keep going"}"#;
+
+#[test]
+fn a_stop_hook_that_sends_the_agent_back_keeps_the_turn_open() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        stop(10, "one", "u1", BLOCKED),
+        queued(20, "keep going"),
+        stop(30, "two", "u1", BLOCKED),
+        queued(40, "keep going"),
+        stop(50, "three", "u1", ""),
+        // The user's own, though it says the same.
+        queued(60, "keep going"),
+        stop(70, "four", "u60", BLOCKED),
+        queued(80, "keep going"),
+        line(90, "session.shutdown", "", "{}"),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "assistant \"one\"",
+            "assistant \"two\"",
+            "assistant \"three\"",
+            "turn_finished Completed",
+            "turn_started",
+            "user \"keep going\"",
+            "assistant \"four\"",
+            "turn_finished Interrupted",
+        ]
+    );
+}
+
+#[test]
+fn a_message_the_user_queued_starts_its_own_turn_after_a_stop_hook() {
+    // Copilot stops all the same when a hook has blocked it too many times in a row.
+    for hook_output in ["", BLOCKED] {
+        let home = TempHome::new();
+        let log = [
+            prompt(1, "a"),
+            stop(10, "one", "u1", hook_output),
+            queued(20, "b"),
+            stop(30, "two", "u20", hook_output),
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        assert_eq!(
+            sketch_of(&home),
+            [
+                "turn_started",
+                "user \"a\"",
+                "assistant \"one\"",
+                "turn_finished Completed",
+                "turn_started",
+                "user \"b\"",
+                "assistant \"two\"",
+                "turn_finished Completed",
+            ],
+            "{hook_output}"
+        );
+    }
+}
+
+#[test]
+fn a_message_that_steers_the_agent_comes_before_what_a_stop_hook_said() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        stop(10, "one", "u1", BLOCKED),
+        queued(20, "and b"),
+        stop(30, "two", "u1", ""),
+        queued(40, "keep going"),
+        stop(50, "three", "u1", ""),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "assistant \"one\"",
+            "user \"and b\"",
+            "assistant \"two\"",
+            "assistant \"three\"",
             "turn_finished Completed",
         ]
     );

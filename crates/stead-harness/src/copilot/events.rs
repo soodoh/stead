@@ -17,8 +17,8 @@ use crate::reader::SessionEvent;
 ///
 /// Copilot's `assistant.turn_start` and `turn_end` frame one call of the model. A Turn goes
 /// from a message until the agent stops to wait for the user: it answers without asking for a
-/// tool and autopilot doesn't nudge it on, or autopilot accepts that its task is done. It can
-/// also be cut short.
+/// tool or autopilot accepts that its task is done, and neither autopilot nor a stop hook sends
+/// it back to work. It can also be cut short.
 pub(super) fn map(records: &[Record]) -> Vec<(usize, SessionEvent)> {
     let mut mapper = Mapper::default();
     for (index, record) in records.iter().enumerate() {
@@ -37,6 +37,10 @@ struct Mapper {
     /// Whether the current call of the model is the Turn's last: it asked for no tool, or
     /// completed the task.
     answered: bool,
+    /// The message that started the run of the agent's last reply.
+    run: Option<String>,
+    /// What stop hooks told the agent to go on with, until Copilot passes it on.
+    stop_reasons: Vec<String>,
     /// The scope each tool call was made in.
     calls: HashMap<String, Option<SubagentScope>>,
     /// What each tool call that takes a prompt was given.
@@ -56,9 +60,14 @@ impl Mapper {
             "user.message" => self.user_message(record, scope),
             "assistant.message" => self.assistant_message(record, scope),
             "assistant.turn_end" => {
-                if scope.is_none() && self.answered && !is_nudged_on(later) {
+                if scope.is_none() && self.answered && !self.is_sent_back(later) {
                     self.finish_turn(record, TurnOutcome::Completed);
                 }
+            }
+            // The hook of a stop that ended the Turn blocked it in vain.
+            "hook.end" if scope.is_none() && self.turn_open => {
+                self.stop_reasons
+                    .extend(stop_reason(record).map(str::to_owned));
             }
             "tool.execution_start" => self.tool_started(record, scope),
             // A command the user runs has no `execution_start`.
@@ -144,6 +153,7 @@ impl Mapper {
         if self.turn_open {
             self.turn_open = false;
             self.answered = false;
+            self.stop_reasons.clear();
             self.emit(record, None, EventKind::TurnFinished { outcome });
         }
     }
@@ -152,6 +162,11 @@ impl Mapper {
         if scope.is_none() {
             // What Copilot puts in the user's place is not shown as their message.
             if !is_from_user(record) {
+                return;
+            }
+            let said = |reason: &String| passes_on(record, reason);
+            if let Some(index) = self.stop_reasons.iter().position(said) {
+                self.stop_reasons.remove(index);
                 return;
             }
             // A message that found the agent idle ends a Turn that never said it ended.
@@ -180,6 +195,7 @@ impl Mapper {
             self.answered = record.data["toolRequests"]
                 .as_array()
                 .is_none_or(Vec::is_empty);
+            self.run = record.text("originatingMessageId").map(str::to_owned);
         }
         if let Some(delta) = record.text("reasoningText") {
             let reasoning_id = ReasoningId::new(id);
@@ -220,6 +236,41 @@ impl Mapper {
                 self.emit(record, scope.clone(), kind);
             }
         }
+    }
+
+    /// Whether the agent, having stopped, is told to go on before anything else happens: by
+    /// autopilot, as its task isn't finished, or by a stop hook. Copilot ignores a stop hook
+    /// that has blocked too often, so what it said has to follow.
+    fn is_sent_back(&self, later: &[Record]) -> bool {
+        let mut reasons: Vec<&str> = self.stop_reasons.iter().map(String::as_str).collect();
+        for record in top_level(later) {
+            match record.kind.as_str() {
+                "hook.end" => reasons.extend(stop_reason(record)),
+                "user.message" if record.data["isAutopilotContinuation"] == true => return true,
+                "user.message" if reasons.iter().any(|reason| passes_on(record, reason)) => {
+                    return true;
+                }
+                // One that steers the agent can come before what the hook said, and only the
+                // reply tells it from one that waited for the agent to stop.
+                "user.message"
+                    if is_from_user(record)
+                        && (reasons.is_empty() || record.data["delivery"] == "idle") =>
+                {
+                    return false;
+                }
+                "assistant.message" => {
+                    let run = record.text("originatingMessageId");
+                    return !reasons.is_empty() && run.is_some() && run == self.run.as_deref();
+                }
+                "tool.execution_start"
+                | "tool.user_requested"
+                | "abort"
+                | "session.shutdown"
+                | "session.resume" => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn tool_started(&mut self, record: &Record, scope: Option<SubagentScope>) {
@@ -342,12 +393,17 @@ impl Mapper {
     }
 }
 
+/// The records that belong to no Subagent.
+fn top_level(records: &[Record]) -> impl Iterator<Item = &Record> {
+    records
+        .iter()
+        .filter(|record| record.agent_id.is_none() && record.text("parentToolCallId").is_none())
+}
+
 /// Whether the agent goes on after an error, as it does after a rate limit that Copilot gets
 /// around by changing model, before anything else starts or ends its process.
 fn carries_on(later: &[Record]) -> bool {
-    later
-        .iter()
-        .filter(|record| record.agent_id.is_none())
+    top_level(later)
         .find_map(|record| match record.kind.as_str() {
             "assistant.message" | "tool.execution_start" => Some(true),
             "abort" | "session.shutdown" | "session.resume" => Some(false),
@@ -359,24 +415,21 @@ fn carries_on(later: &[Record]) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether autopilot tells the agent to go on, having stopped without finishing its task,
-/// before anything else happens.
-fn is_nudged_on(later: &[Record]) -> bool {
-    later
-        .iter()
-        .filter(|record| record.agent_id.is_none())
-        .find_map(|record| match record.kind.as_str() {
-            "user.message" if record.data["isAutopilotContinuation"] == true => Some(true),
-            "user.message" if is_from_user(record) => Some(false),
-            "assistant.message"
-            | "tool.execution_start"
-            | "tool.user_requested"
-            | "abort"
-            | "session.shutdown"
-            | "session.resume" => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
+/// What a stop hook that blocked the agent's stop told it to go on with.
+fn stop_reason(record: &Record) -> Option<&str> {
+    let output = &record.data["output"];
+    if record.data["hookType"] != "agentStop" || output["decision"] != "block" {
+        return None;
+    }
+    output["reason"]
+        .as_str()
+        .filter(|reason| !reason.is_empty())
+}
+
+/// Whether a `user.message` is Copilot passing on what a stop hook said. Nothing but its text
+/// tells it from one the user queued.
+fn passes_on(record: &Record, reason: &str) -> bool {
+    record.data["content"] == reason && record.data["delivery"] != "idle"
 }
 
 /// Whether a `session.task_complete` ends the work, rather than rejecting the completion so
