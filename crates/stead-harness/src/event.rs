@@ -22,7 +22,7 @@ string_id!(
 
 string_id!(
     /// A Harness's own identifier for a Subagent (such as Claude's parent tool-use id,
-    /// agy's `parent_conversation_id`, or an ACP child session id).
+    /// the native session id of agy's Subagent, or an ACP child session id).
     SubagentScope
 );
 
@@ -55,6 +55,8 @@ pub enum AnchorKind {
     AgyStepIndex,
     /// An ACP v2 message identifier.
     AcpMessageId,
+    /// An opencode message identifier, as in its database.
+    OpencodeMessageId,
 }
 
 /// A Harness-native pointer to an item in a Harness session, serialized as `{kind, value}`.
@@ -93,6 +95,11 @@ impl Anchor {
     /// Creates a [`AnchorKind::AcpMessageId`] anchor.
     pub fn acp_message_id(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::AcpMessageId, value)
+    }
+
+    /// Creates a [`AnchorKind::OpencodeMessageId`] anchor.
+    pub fn opencode_message_id(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::OpencodeMessageId, value)
     }
 }
 
@@ -213,10 +220,10 @@ pub enum TodoStatus {
 pub enum SwitchCause {
     /// A [`FreshSession`](crate::command::CommandBody::FreshSession) command.
     FreshSession,
-    /// The user moved to another session in the Harness's own TUI during a Takeover.
-    Takeover,
     /// A native Fork: `from` is the parent Thread's session and `to` the new Thread's.
     Fork,
+    /// The Harness moved by itself while Steady drives it, such as for a pi extension's command.
+    Harness,
 }
 
 /// How serious a [`Notice`](EventKind::Notice) is.

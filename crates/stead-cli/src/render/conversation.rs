@@ -10,7 +10,7 @@ use stead_protocol::thread_log::{
 };
 
 use super::{GUTTER, gutter};
-use crate::text::{one_line, outcome_name, status_name, truncate, wrap};
+use crate::text::{kind_name, one_line, outcome_name, status_name, truncate, wrap};
 
 /// How many lines of a running tool call's output show.
 const OUTPUT_LINES: usize = 5;
@@ -75,9 +75,12 @@ fn shows(item: &Item) -> bool {
 
 /// Whether an item is a line that needs no space around it.
 fn is_one_liner(item: &Item) -> bool {
-    matches!(
+    !matches!(
         item.kind,
-        ItemKind::Reasoning { .. } | ItemKind::ToolCall { .. } | ItemKind::Unknown { .. }
+        ItemKind::TurnStarted
+            | ItemKind::TurnFinished { .. }
+            | ItemKind::UserMessage { .. }
+            | ItemKind::AssistantMessage { .. }
     )
 }
 
@@ -116,6 +119,10 @@ fn lines_of(item: &Item, width: u16) -> Vec<Line<'static>> {
         }
         ItemKind::Unknown { name, .. } => {
             vec![one_liner("?", &format!("Unknown item: {name}"), text_width).dim()]
+        }
+        // Steady writes none of the other kinds yet.
+        kind => {
+            vec![one_liner("·", &format!("Item: {}", kind_name(kind)), text_width).dim()]
         }
     }
 }

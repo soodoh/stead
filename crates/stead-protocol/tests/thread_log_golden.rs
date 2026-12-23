@@ -10,9 +10,12 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
-    Attachment, ContentRef, DeviceId, Entry, EntryBody, HarnessAnchor, InterruptReason, Item,
-    ItemId, ItemKind, ItemStatus, Items, Origin, Patch, Resolution, RewindId, SubagentId,
-    ToolCallId, ToolKind, TurnId, TurnOutcome,
+    ApprovalAnswer, ApprovalDecision, Attachment, CheckpointRef, ContentRef, DeviceId, Entry,
+    EntryBody, HandoffReason, HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason,
+    Item, ItemId, ItemKind, ItemStatus, Items, NoticeLevel, Origin, Patch, ProfileSlug,
+    ProfileSwitch, PromptAnswer, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution,
+    RewindId, SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnId,
+    TurnOutcome,
 };
 
 fn golden_text(name: &str) -> String {
@@ -200,7 +203,7 @@ fn assistant_message() {
 }
 
 #[test]
-fn reasoning_in_a_subagent_during_takeover() {
+fn reasoning_in_a_migrated_subagent() {
     let mut item = live_item(
         "01KCRT0000ITEM000000000004",
         ItemKind::Reasoning {
@@ -209,7 +212,7 @@ fn reasoning_in_a_subagent_during_takeover() {
     );
     item.scope = Some(SubagentId::new("01KCRT0000SUBA000000000001"));
     item.session_index = 1;
-    item.origin = Origin::DuringTakeover;
+    item.origin = Origin::Migrated;
     golden(
         "create_reasoning",
         create(4, "2026-12-18T09:30:00.800Z", item),
@@ -236,6 +239,281 @@ fn tool_call() {
         "create_tool_call",
         create(5, "2026-12-18T09:30:02.000Z", item),
     );
+}
+
+/// The golden file creates an item of `kind`, inside the Turn.
+fn golden_kind(name: &str, seq: u64, kind: ItemKind) {
+    let item = live_item(&format!("01KCRT0000ITEM0000000000{seq}"), kind);
+    golden(name, create(seq, "2026-12-18T09:32:00.000Z", item));
+}
+
+/// The golden file creates an item of `kind` between Turns, in the Harness session with this
+/// index.
+fn golden_kind_between_turns(name: &str, seq: u64, session_index: u32, kind: ItemKind) {
+    let mut item = live_item(&format!("01KCRT0000ITEM0000000000{seq}"), kind);
+    item.session_index = session_index;
+    let mut entry = create(seq, "2026-12-18T09:32:00.000Z", item);
+    entry.turn_id = None;
+    golden(name, entry);
+}
+
+#[test]
+fn approval_request() {
+    golden_kind(
+        "create_approval_request",
+        20,
+        ItemKind::ApprovalRequest {
+            request_id: HarnessRequestId::new("req-7f3a"),
+            call_id: Some(ToolCallId::new("toolu_01ABCDEF")),
+            tool_name: "Bash".to_owned(),
+            tool_kind: ToolKind::Command,
+            input: json!({ "command": "cargo publish" }),
+            title: "cargo publish".to_owned(),
+            can_always_allow: true,
+        },
+    );
+}
+
+#[test]
+fn question() {
+    golden_kind(
+        "create_question",
+        21,
+        ItemKind::Question {
+            request_id: HarnessRequestId::new("req-7f3b"),
+            prompts: vec![
+                QuestionPrompt {
+                    header: Some("Database".to_owned()),
+                    text: "Which database should the tests use?".to_owned(),
+                    choices: vec![
+                        QuestionChoice {
+                            label: "SQLite".to_owned(),
+                            description: Some("In memory, so nothing to install".to_owned()),
+                        },
+                        QuestionChoice {
+                            label: "Postgres".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: false,
+                },
+                QuestionPrompt {
+                    header: None,
+                    text: "What should the crate be called?".to_owned(),
+                    choices: vec![],
+                    multi_select: false,
+                },
+            ],
+        },
+    );
+}
+
+#[test]
+fn plan() {
+    golden_kind(
+        "create_plan",
+        22,
+        ItemKind::Plan {
+            text: "# Fix the build\n\n1. Read the error\n2. Fix it".to_owned(),
+        },
+    );
+}
+
+fn todo(text: &str, status: TodoStatus) -> Todo {
+    Todo {
+        text: text.to_owned(),
+        status,
+    }
+}
+
+#[test]
+fn todo_list_with_each_status() {
+    golden_kind(
+        "create_todo_list",
+        23,
+        ItemKind::TodoList {
+            todos: vec![
+                todo("Read the error", TodoStatus::Completed),
+                todo("Fix it", TodoStatus::InProgress),
+                todo("Run the tests", TodoStatus::Pending),
+            ],
+        },
+    );
+}
+
+#[test]
+fn turn_diff() {
+    let checkpoint = |end: &str| {
+        CheckpointRef::new(format!(
+            "refs/stead/checkpoints/01KCRT0000THREAD0000000001/01KCRT0000TURN000000000001/{end}"
+        ))
+    };
+    golden_kind(
+        "create_turn_diff",
+        24,
+        ItemKind::TurnDiff {
+            start_ref: checkpoint("start"),
+            end_ref: checkpoint("end"),
+        },
+    );
+}
+
+#[test]
+fn context_usage() {
+    golden_kind(
+        "create_context_usage",
+        25,
+        ItemKind::ContextUsage {
+            used_tokens: 48_210,
+            window_tokens: 200_000,
+        },
+    );
+}
+
+#[test]
+fn subagent_started_by_another_subagent() {
+    let mut item = live_item(
+        "01KCRT0000ITEM000000000026",
+        ItemKind::SubagentStarted {
+            subagent_id: SubagentId::new("01KCRT0000SUBA000000000002"),
+            description: "Review the diff".to_owned(),
+            harness_ids: vec![
+                HarnessSubagentId::new("toolu_01REVIEW"),
+                HarnessSubagentId::new("task-42"),
+            ],
+            status: ItemStatus::InProgress,
+        },
+    );
+    item.scope = Some(SubagentId::new("01KCRT0000SUBA000000000001"));
+    golden(
+        "create_subagent_started",
+        create(26, "2026-12-18T09:32:00.000Z", item),
+    );
+}
+
+#[test]
+fn handoff() {
+    golden_kind_between_turns(
+        "create_handoff",
+        27,
+        1,
+        ItemKind::Handoff {
+            from_session_index: Some(0),
+            to_session_index: 1,
+            reason: HandoffReason::ProfileSwitch,
+            digest_tokens: 3_120,
+        },
+    );
+    // A Fork's Handoff comes from a Harness session of the parent Thread.
+    golden_kind_between_turns(
+        "create_handoff_fork",
+        41,
+        0,
+        ItemKind::Handoff {
+            from_session_index: None,
+            to_session_index: 0,
+            reason: HandoffReason::Fork,
+            digest_tokens: 3_120,
+        },
+    );
+}
+
+#[test]
+fn rewind() {
+    golden_kind_between_turns(
+        "create_rewind",
+        28,
+        0,
+        ItemKind::Rewind {
+            rewind_id: RewindId::new("01KCRT0000RWND000000000001"),
+            target_item_id: ItemId::new("01KCRT0000ITEM000000000002"),
+        },
+    );
+}
+
+#[test]
+fn profile_changed() {
+    golden_kind_between_turns(
+        "create_profile_changed",
+        30,
+        0,
+        ItemKind::ProfileChanged {
+            from_profile: ProfileSlug::new("claude"),
+            to_profile: ProfileSlug::new("claude-work"),
+            switch: ProfileSwitch::Native,
+        },
+    );
+}
+
+#[test]
+fn dividers_with_no_fields_of_their_own() {
+    golden_kind_between_turns("create_fresh_session", 29, 1, ItemKind::FreshSession);
+    golden_kind_between_turns("create_external_catch_up", 33, 0, ItemKind::ExternalCatchUp);
+}
+
+#[test]
+fn links_to_other_threads() {
+    golden_kind_between_turns(
+        "create_fork_origin",
+        34,
+        0,
+        ItemKind::ForkOrigin {
+            parent_thread_id: ThreadId::new("01KCRT0000THREAD0000000001"),
+            parent_item_id: ItemId::new("01KCRT0000ITEM000000000003"),
+        },
+    );
+    golden_kind(
+        "create_thread_link",
+        35,
+        ItemKind::ThreadLink {
+            thread_id: ThreadId::new("01KCRT0000THREAD0000000002"),
+            relation: ThreadRelation::Delegated,
+        },
+    );
+}
+
+#[test]
+fn notice() {
+    golden_kind_between_turns(
+        "create_notice",
+        36,
+        0,
+        ItemKind::Notice {
+            level: NoticeLevel::Warning,
+            text: "Couldn't fetch origin/main, so the Worktree starts from the last known one."
+                .to_owned(),
+        },
+    );
+}
+
+/// The values that no golden file above shows.
+#[test]
+fn every_other_value_has_its_wire_name() {
+    fn named<T: Serialize>(values: impl IntoIterator<Item = (T, &'static str)>) {
+        for (value, name) in values {
+            assert_eq!(serde_json::to_value(value).unwrap(), json!(name));
+        }
+    }
+    named([
+        (HandoffReason::Rewind, "rewind"),
+        (HandoffReason::Recovery, "recovery"),
+    ]);
+    named([(ProfileSwitch::Handoff, "handoff")]);
+    named([(NoticeLevel::Info, "info"), (NoticeLevel::Error, "error")]);
+    named([
+        (ApprovalDecision::AllowAlways, "allow_always"),
+        (ApprovalDecision::Deny, "deny"),
+        (ApprovalDecision::Cancelled, "cancelled"),
+    ]);
+    for (answer, name) in [
+        (QuestionAnswer::Dismissed, "dismissed"),
+        (QuestionAnswer::Cancelled, "cancelled"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(answer).unwrap(),
+            json!({ "type": name })
+        );
+    }
 }
 
 #[test]
@@ -329,13 +607,91 @@ fn resolve_outside_a_turn() {
         "01KCRT0000ITEM000000000012",
         Patch::Resolve {
             resolution: Resolution {
-                answer: json!({ "decision": "allow_once" }),
+                answer: serde_json::to_value(ApprovalAnswer {
+                    decision: ApprovalDecision::AllowOnce,
+                })
+                .unwrap(),
                 device_id: Some(DeviceId::new("01KCRT0000DEVC000000000001")),
             },
         },
     );
     entry.turn_id = None;
     golden("patch_resolve", entry);
+}
+
+#[test]
+fn resolve_a_question() {
+    let answer = QuestionAnswer::Answered {
+        answers: vec![
+            PromptAnswer {
+                choices: vec!["SQLite".to_owned()],
+                other: None,
+            },
+            PromptAnswer {
+                choices: vec![],
+                other: Some("stead-store".to_owned()),
+            },
+        ],
+    };
+    golden(
+        "patch_resolve_question",
+        patch(
+            40,
+            "01KCRT0000ITEM000000000021",
+            Patch::Resolve {
+                resolution: Resolution {
+                    answer: serde_json::to_value(answer).unwrap(),
+                    device_id: Some(DeviceId::new("01KCRT0000DEVC000000000001")),
+                },
+            },
+        ),
+    );
+}
+
+#[test]
+fn set_plan() {
+    golden(
+        "patch_set_plan",
+        patch(
+            37,
+            "01KCRT0000ITEM000000000022",
+            Patch::SetPlan {
+                text: "# Fix the build\n\n1. Fix it".to_owned(),
+            },
+        ),
+    );
+}
+
+#[test]
+fn set_todos() {
+    golden(
+        "patch_set_todos",
+        patch(
+            38,
+            "01KCRT0000ITEM000000000023",
+            Patch::SetTodos {
+                todos: vec![
+                    todo("Read the error", TodoStatus::Completed),
+                    todo("Fix it", TodoStatus::Completed),
+                ],
+            },
+        ),
+    );
+}
+
+#[test]
+fn set_context_usage() {
+    golden(
+        "patch_set_context_usage",
+        patch(
+            39,
+            "01KCRT0000ITEM000000000025",
+            Patch::SetContextUsage {
+                used_tokens: 51_877,
+                window_tokens: 200_000,
+            },
+        ),
+    );
 }
 
 #[test]
@@ -346,8 +702,8 @@ fn an_unknown_item_kind_keeps_its_name_and_raw_json() {
         live_item(
             "01KCRT0000ITEM000000000013",
             ItemKind::Unknown {
-                name: "plan".to_owned(),
-                raw: json!({ "type": "plan", "steps": ["Read the test", "Fix the bug"] }),
+                name: "recipe".to_owned(),
+                raw: json!({ "type": "recipe", "steps": ["Read the test", "Fix the bug"] }),
             },
         ),
     );
@@ -388,8 +744,8 @@ fn a_snapshot_is_an_array_of_items() {
     let mut answered = live_item(
         "01KCRT0000ITEM000000000012",
         ItemKind::Unknown {
-            name: "question".to_owned(),
-            raw: json!({ "type": "question", "prompt": "Run the migration?" }),
+            name: "riddle".to_owned(),
+            raw: json!({ "type": "riddle", "prompt": "What has keys but no locks?" }),
         },
     );
     answered.resolution = Some(Resolution {

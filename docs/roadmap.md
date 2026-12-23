@@ -50,7 +50,9 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Interrupt and Stop (Stop also stops the Threads a Thread launched) | v1 | It's basic control | [Agent loop][28] |
 | Queue and steer, with edit, cancel and reorder | v1 | The owner steers often. Steady holds the queue, so it survives restarts | [Agent loop][28] |
 | Steer by interrupting and restarting | never | Capabilities are never emulated. Harnesses that can't steer get queue plus "interrupt and send" | [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
-| Structured questions, with the composer as the "Other" answer | v1 | The owner answers them, and steering into an open question failed an agy turn | [Agent loop][28] |
+| Structured questions, with the composer as the "Other" answer | v1 | The owner answers them, and steering into an open question failed an agy turn. pi has no question tool, so the Stead pi extension adds one | [Agent loop][28], [Agent questions](https://github.com/soodoh/stead/issues/430) |
+| Async questions, which the agent asks while it keeps working | L2, with native Codex | No v1 adapter has them. The Thread log reserves a flag for them | [Agent questions](https://github.com/soodoh/stead/issues/430) |
+| An `ask_user` MCP tool for ACP agents without question forms | L2, when the owner uses such a harness | Claude and agy have their own questions, and the Stead pi extension covers pi. Until then these agents ask in text | [Agent questions](https://github.com/soodoh/stead/issues/430) |
 | Approvals with portable levels, plan mode and Implement | v1 | Workflows use plan mode and approvals. The Shift-Tab cycle came from the views ticket | [Agent loop][28], [Views][37] |
 | Switching model, effort or Harness profile mid-Thread | v1 | The owner switches after usage limits. The continuation key decides native resume or Handoff | [Thread model][25] |
 | Portable Handoff between harnesses | v1 | Any cross-harness switch needs it | [Thread model][25] |
@@ -68,7 +70,7 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | **Fresh session** (`/clear`) | v1 | The owner uses `/clear` | [Agent loop][28] |
 | `/goal` and `/compact` passed through | v1 | They're harness commands. pi's `/compact` maps to its RPC | [Agent loop][28] |
 | One `/` menu with a `$` skill alias | v1 | The owner uses `$skills` | [Agent loop][28] |
-| Slash commands only the harness's own TUI can run | v1 via **Takeover** | It gives parity without emulation | [Harness roster][24] |
+| Slash commands only the harness's own TUI can run, and opening a Thread's Harness session in that TUI | never | T3 has neither, and Stead's own UI should be good enough. The harness's CLI still runs in any Terminal, and Turns it adds to the Thread's current session are brought in | [TUI parity][443] |
 | Commands that configure only the harness's TUI (`/theme`, `/vim`, …) | never | They mean nothing in Stead | [Harness roster][24] |
 | `@` file paths, plus image and PDF attachments as native blocks | v1 | Attaching a file is basic. Unsupported types are sent as a path | [Agent loop][28] |
 | Titles from a text-generation profile, refined once | v1 | The same mechanism writes commit, PR and branch text | [Pages][52] |
@@ -104,7 +106,8 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Vendor ACP flavors: Kiro and fx text steering, Kiro fork, and T3's quirk fixes for devin, droid, kimi and omp | L2, each when the owner uses that harness | Generic ACP runs them in v1. A flavor only covers known quirks | [Roadmap gaps][82], [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
 | T3's native OpenCode driver (HTTP, `opencode serve`) | L2 | It adds fork, rollback, resume and approvals beyond `opencode acp` | [Roadmap gaps][82] |
 | Installing or updating harnesses (T3's `provider.install.*`, ACP Registry installs) | never | Stead finds harnesses on PATH or at a profile's `binary_path` | [Harness roster][24] |
-| Harness sign-in (`provider.auth.*`) | v1 through the harness's own TUI (`/login`), in a sign-in Terminal or Takeover | The harness owns its login | [Harness roster][24], [stead core][128] |
+| Harness sign-in (`provider.auth.*`) | v1 through the harness's own TUI (`/login`), in a sign-in Terminal | The harness owns its login | [Harness roster][24], [stead core][128] |
+| pi's project trust: Stead asks once per Project, remembers the answer for all its Worktrees, and passes it to pi at launch | v1 | pi can't ask when Steady runs it, and silently skips the repo's `.pi` files | [TUI parity][443] |
 | **Harness profiles** (T3's provider instances) | v1 | The owner runs several Claude and agy instances | [Harness roster][24], [Settings][35] |
 | Tested version ranges that warn but never block, and a daily contract-test job | v1 | Upstream harnesses change weekly | [Harness roster][24], [Testing][64] |
 | Migrating Claude, agy, pi, Codex, Gemini CLI, opencode and Copilot history in place, on the machine Steady runs on, one Thread per (harness, native session id) | v1 | It keeps the owner's history across cutover, with no session imported twice | [Thread model][25], [ADR 0017](adr/0017-migration-reads-t3-codes-store-as-a-metadata-overlay.md) |
@@ -193,7 +196,8 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | `submit_output`, issue and PR link tools, `thread_read`, delegation | v1 | They're the tools the owner's agents actually call, and they need to know the calling Thread | [ADR 0012](adr/0012-steadys-mcp-server-is-a-small-caller-bound-tool-set.md) |
 | The forge tools (issues, PRs, `ci_logs`, `ci_rerun`) | L2 | They arrive with the second forge | [Agent tools][36] |
 | A `tool_search` + `tool_call` proxy | L2, or sooner if the v1 size test trips | Every tool is listed directly until agy's ~10 KB limit is near | [Agent tools][36] |
-| `request_secret`, `background_wait`, `thread_list`/`thread_search`/`thread_send`, a PR-watch tool, waking the parent when a Delegated thread finishes | L1 | The `stead` CLI covers v1 | [Agent tools][36] |
+| `request_secret`: the owner answers a private card, and the agent gets the path of an owner-only file that lasts 24 hours | v1 | Without it, agents ask for passwords and tokens in chat | [Secret requests][432] |
+| `background_wait`, `thread_list`/`thread_search`/`thread_send`, a PR-watch tool, waking the parent when a Delegated thread finishes | L1 | The `stead` CLI covers v1 | [Agent tools][36] |
 | An HTTP MCP endpoint for outside agents (static bearer) | L5 | Outside agents use the `stead` CLI in v1 | [Agent tools][36] |
 | T3's control-plane tools (scheduled tasks, workflows, worktrees, environments, projects, MCP config, attachments, previews, devices, HTML, themes, feedback) and `send_to_user` | never | Agents operate Stead through the `stead` CLI | [Agent tools][36] |
 | The MCP Events extension | never | It was a patch on Effect, and nothing consumes Events | [MCP research][23], [Agent tools][36] |
@@ -216,6 +220,10 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Restart-only `T3CODE_*` variables | never | No Stead setting needs a restart | [Settings][35] |
 | T3's feature flags (`T3CODE_FEATURE_FLAGS`) | never | Stead has no runtime flag mechanism. Unfinished work stays off `main` or behind an ordinary setting | [Roadmap gaps][82] |
 | Secrets as `{env}` or `{secret}` references in a 0600 store | v1 | mise-seeded keys keep working | [Settings][35] |
+| Saving a Secret request's answer to the secret store, or answering from it | L1 | `stead secret set` and the Settings View cover v1 | [Secret requests][432] |
+| Detecting keys pasted into the composer and moving them into private files | L1 | In v1 the agent can request the key instead | [Secret requests][432] |
+| Masking a Secret request's value in the Thread log when a command prints it | L1 | Exact matching misses encoded and split values, and short ones match unrelated text | [Secret requests][432] |
+| Codex's secret questions: hidden input, and an answer the Thread log doesn't record | L2 | Only native Codex sends them | [Secret requests][432] |
 | `op://` references through the `op` CLI | L3 | The owner seeds secrets from env today | [Automation placement][30] |
 | Quota per billing provider from harness reports, `agy usage`, and an HTTP source | v1 | The owner switches harnesses on limits | [Automation placement][30] |
 | Cost and tokens page (filters, timeline, totals, by type, by model and day) | v1 | The prototype pulled it into v1 | [Pages][52] |
@@ -260,7 +268,7 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Native notifications: macOS through `Stead Notifier.app`, Linux through D-Bus. Click focuses or opens the Tab | v1 | The owner relies on them | [Notifications][34] |
 | An outbound webhook (ntfy preset), off by default | v1 | A zero-setup fallback to the phone | [Notifications][34] |
 | Web UI served by Steady (Needs you, Thread list, conversation, New thread, Pin, Archive and rename, photo and file attachments), installed as a Home Screen app, with Web Push | v1 | Without it, switching off T3 would lose phone access | [ADR 0013](adr/0013-steady-serves-an-optional-web-ui-and-sends-web-push.md), [web UI spec][140] |
-| Web UI pages beyond v1: Terminals, Takeover, diffs, workflow and PR pages, Settings | L1 | v1's web UI covers the phone's daily uses | [Web UI][57] |
+| Web UI pages beyond v1: Terminals, diffs, workflow and PR pages, Settings | L1 | v1's web UI covers the phone's daily uses | [Web UI][57] |
 | Precise window raising (Ghostty tty matching, iTerm2, kitty) and inline Approve/Deny on desktop notifications | L1 | v1 raises the terminal app as best it can | [Notifications][34] |
 | The Linux portal or `org.gtk.Notifications` path (clicks after a restart on GNOME) | L1 | It's a known v1 gap | [Notifications][34] |
 | Tauri desktop and mobile apps (the macOS and iPhone app replacements) | L4 | The web UI covers the phone first | [ADR 0013](adr/0013-steady-serves-an-optional-web-ui-and-sends-web-push.md) |
@@ -296,3 +304,5 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 [130]: https://github.com/soodoh/stead/issues/130
 [132]: https://github.com/soodoh/stead/issues/132
 [140]: https://github.com/soodoh/stead/issues/140
+[432]: https://github.com/soodoh/stead/issues/432
+[443]: https://github.com/soodoh/stead/issues/443

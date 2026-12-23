@@ -50,7 +50,7 @@ fn split(split: SplitDirection, children: Vec<(f64, LayoutNode)>) -> LayoutNode 
 }
 
 #[test]
-fn a_document_holds_the_conversation_pane_split_tabs_and_the_takeover_tab() {
+fn a_document_holds_the_conversation_pane_and_split_tabs() {
     let expected = ThreadLayout {
         version: LayoutVersion,
         revision: 12,
@@ -82,8 +82,9 @@ fn a_document_holds_the_conversation_pane_split_tabs_and_the_takeover_tab() {
             },
             Tab {
                 id: TabId::new("tab_02"),
-                kind: TabKind::Takeover {
-                    terminal: TerminalId::new("trm_05"),
+                kind: TabKind::Terminal {
+                    name: None,
+                    root: pane("trm_05"),
                     extra: Default::default(),
                 },
             },
@@ -91,13 +92,13 @@ fn a_document_holds_the_conversation_pane_split_tabs_and_the_takeover_tab() {
         extra: Default::default(),
     };
     assert_eq!(golden("example"), expected);
-    assert_eq!(expected.validate(|_, _| true), Ok(()));
+    assert_eq!(expected.validate(|_| true), Ok(()));
 }
 
 #[test]
 fn a_new_layout_has_no_panes_or_tabs() {
     assert_eq!(golden("empty"), ThreadLayout::new());
-    assert_eq!(ThreadLayout::new().validate(|_, _| true), Ok(()));
+    assert_eq!(ThreadLayout::new().validate(|_| true), Ok(()));
 }
 
 #[test]
@@ -107,7 +108,7 @@ fn unknown_fields_survive_a_round_trip_at_every_level() {
         layout.extra,
         *json!({ "preset": null }).as_object().unwrap()
     );
-    assert_eq!(layout.validate(|_, _| true), Ok(()));
+    assert_eq!(layout.validate(|_| true), Ok(()));
 }
 
 #[test]
