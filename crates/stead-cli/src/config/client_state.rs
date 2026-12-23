@@ -1,0 +1,178 @@
+//! `client-state.json`: what `stead` remembers on this Device between runs. It is never synced.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use stead_protocol::thread_log::ThreadId;
+use stead_protocol::{Timestamp, Ulid};
+
+use super::files::{self, Exclusive};
+
+/// What `stead` remembers on this Device.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientState {
+    /// Whether each group of rows is folded, by a name that the View with the group gives it. A
+    /// group that isn't here is as it comes.
+    pub folds: BTreeMap<String, bool>,
+    /// The Project that was open last.
+    pub last_project: Option<ProjectKey>,
+    /// The View that was open last in each Project.
+    pub last_views: BTreeMap<ProjectKey, View>,
+    /// Whether the sidebar is hidden.
+    pub sidebar_hidden: bool,
+    /// The one-time hints that were shown, by name.
+    pub hints_shown: BTreeSet<String>,
+    /// Whether the welcome wizard was finished or skipped.
+    pub welcome_done: bool,
+    /// A click on a notification whose View is still to be opened.
+    pub pending_click: Option<PendingClick>,
+    /// What another version of `stead` keeps here.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, Value>,
+}
+
+/// A Project on one Environment, or all of them. In the file it is `all` or
+/// `<Environment id>/<Project id>`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum ProjectKey {
+    /// All Projects.
+    All,
+    /// One Project.
+    One {
+        /// The Environment it is on.
+        environment_id: Ulid,
+        /// Its id there.
+        project_id: String,
+    },
+}
+
+impl fmt::Display for ProjectKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::One {
+                environment_id,
+                project_id,
+            } => write!(f, "{environment_id}/{project_id}"),
+        }
+    }
+}
+
+impl From<ProjectKey> for String {
+    fn from(key: ProjectKey) -> Self {
+        key.to_string()
+    }
+}
+
+impl FromStr for ProjectKey {
+    /// What is wrong with it.
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        if text == "all" {
+            return Ok(Self::All);
+        }
+        let (environment_id, project_id) = text
+            .split_once('/')
+            .ok_or_else(|| format!("`{text}` names no Project"))?;
+        Ok(Self::One {
+            environment_id: environment_id
+                .parse()
+                .map_err(|error| format!("`{environment_id}` is no Environment id: {error}"))?,
+            project_id: project_id.to_owned(),
+        })
+    }
+}
+
+impl TryFrom<String> for ProjectKey {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
+    }
+}
+
+/// A View that `stead` can come back to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum View {
+    /// A Thread's conversation.
+    Thread {
+        /// The Environment it is on. In All Projects, it can be any.
+        environment_id: Ulid,
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Needs you.
+    NeedsYou,
+    /// The Workflows page.
+    Workflows,
+    /// The Pull requests page.
+    PullRequests,
+    /// The Issues page.
+    Issues,
+    /// The Usage page.
+    Usage,
+    /// The Settings View.
+    Settings,
+}
+
+/// A click on a notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingClick {
+    /// The View it asks for.
+    pub view: View,
+    /// When it was clicked.
+    pub clicked_at: Timestamp,
+}
+
+/// The `client-state.json` on disk, which every `stead` on this Device shares.
+#[derive(Clone, Debug)]
+pub struct ClientStateFile {
+    path: PathBuf,
+}
+
+impl ClientStateFile {
+    /// The file at `path`, which may be missing.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Where it is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// What it says. A missing or damaged file says nothing, so everything is as on the first
+    /// run: a lost fold is no reason to keep the user out.
+    pub fn load(&self) -> io::Result<ClientState> {
+        files::read(&self.path).map(parse)
+    }
+
+    /// Changes what the file says now, which another `stead` may have written, and returns the
+    /// result. It writes only if `change` changed something.
+    pub fn update(&self, change: impl FnOnce(&mut ClientState)) -> io::Result<ClientState> {
+        let file = Exclusive::open(&self.path)?;
+        let old = parse(file.read()?);
+        let mut new = old.clone();
+        change(&mut new);
+        if new != old {
+            let mut text = serde_json::to_string_pretty(&new)?;
+            text.push('\n');
+            file.write(&text)?;
+        }
+        Ok(new)
+    }
+}
+
+fn parse(text: Option<String>) -> ClientState {
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}

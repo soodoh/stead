@@ -1,0 +1,129 @@
+---
+source: crates/stead-cli/tests/config.rs
+expression: "refusals.join(\"\\n\")"
+---
+[usage
+show = 'used'
+=> line 1: unclosed table, expected `]`
+=> TOML parse error at line 1, column 7
+     |
+   1 | [usage
+     |       ^
+   unclosed table, expected `]`
+
+[usage]
+show = 'used'
+show = 'left'
+=> line 3: duplicate key
+=> TOML parse error at line 3, column 1
+     |
+   3 | show = 'left'
+     | ^^^^
+   duplicate key
+
+[conversation]
+thinking = 'sometimes'
+=> line 2: unknown variant `sometimes`, expected one of `collapse`, `show`, `hide`
+=> TOML parse error at line 2, column 12
+     |
+   2 | thinking = 'sometimes'
+     |            ^^^^^^^^^^^
+   unknown variant `sometimes`, expected one of `collapse`, `show`, `hide`
+
+[conversation]
+output_lines = -1
+=> line 2: invalid value: integer `-1`, expected u16
+=> TOML parse error at line 2, column 16
+     |
+   2 | output_lines = -1
+     |                ^^
+   invalid value: integer `-1`, expected u16
+
+confirm_destructive = 'yes'
+=> line 1: invalid type: string "yes", expected a boolean
+=> TOML parse error at line 1, column 23
+     |
+   1 | confirm_destructive = 'yes'
+     |                       ^^^^^
+   invalid type: string "yes", expected a boolean
+
+[chips.files]
+color = 'bleu'
+=> line 2: `bleu` is not a color; write a name such as `blue`, a number up to 255, or `#rrggbb`
+=> TOML parse error at line 2, column 9
+     |
+   2 | color = 'bleu'
+     |         ^^^^^^
+   `bleu` is not a color; write a name such as `blue`, a number up to 255, or `#rrggbb`
+
+[harness.claude]
+color = '#ééé'
+=> line 2: `#ééé` is not a color; write a name such as `blue`, a number up to 255, or `#rrggbb`
+=> TOML parse error at line 2, column 9
+     |
+   2 | color = '#ééé'
+     |         ^^^^^^^^^
+   `#ééé` is not a color; write a name such as `blue`, a number up to 255, or `#rrggbb`
+
+[sidebar]
+groups = ['pinned']
+=> line 2: unknown variant `pinned`, expected one of `drafts`, `active`, `archived`
+=> TOML parse error at line 2, column 11
+     |
+   2 | groups = ['pinned']
+     |           ^^^^^^^^
+   unknown variant `pinned`, expected one of `drafts`, `active`, `archived`
+
+[statusline]
+lines = ['git']
+=> line 2: invalid type: string "git", expected a sequence
+=> TOML parse error at line 2, column 10
+     |
+   2 | lines = ['git']
+     |          ^^^^^
+   invalid type: string "git", expected a sequence
+
+[statusline]
+lines = [['clock']]
+=> line 2: unknown variant `clock`, expected one of `model`, `effort`, `mode`, `usage`, `context`, `git`, `env`, `workspace`, `vim`
+=> TOML parse error at line 2, column 11
+     |
+   2 | lines = [['clock']]
+     |           ^^^^^^^
+   unknown variant `clock`, expected one of `model`, `effort`, `mode`, `usage`, `context`, `git`, `env`, `workspace`, `vim`
+
+[statusline]
+lines = [[{ format = '{branch}' }]]
+=> line 2: missing field `segment`
+=> TOML parse error at line 2, column 11
+     |
+   2 | lines = [[{ format = '{branch}' }]]
+     |           ^^^^^^^^^^^^^^^^^^^^^^^
+   missing field `segment`
+
+[usage]
+show = 'used'
+[keys.sidebar]
+'q' = 'frobnicate'
+=> line 4: unknown action `frobnicate`
+=> TOML parse error at line 4, column 7
+     |
+   4 | 'q' = 'frobnicate'
+     |       ^^^^^^^^^^^^
+   unknown action `frobnicate`
+
+[keys]
+prest = 'emacs'
+=> line 2: unknown field `prest`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `command`
+=> TOML parse error at line 2, column 1
+     |
+   2 | prest = 'emacs'
+     | ^^^^^
+   unknown field `prest`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `command`
+
+[usage]
+show = 'used'
+[keys.sidebar]
+'Ctrl-j' = 'select_next'
+=> [keys.sidebar] `Ctrl-j`: `Ctrl-j` is not a key
+=> [keys.sidebar] `Ctrl-j`: `Ctrl-j` is not a key
