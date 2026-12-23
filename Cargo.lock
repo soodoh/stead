@@ -1257,6 +1257,7 @@ dependencies = [
 name = "stead-harness"
 version = "0.0.0"
 dependencies = [
+ "rusqlite",
  "ruzstd",
  "serde",
  "serde_json",
