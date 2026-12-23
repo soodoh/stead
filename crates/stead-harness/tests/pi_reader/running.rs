@@ -83,9 +83,7 @@ fn a_running_pi_and_its_file_give_the_same_events() {
         let since = since.as_deref().map(anchor);
         let running = ask(adapter(session), since.as_ref(), response);
         assert_eq!(running.command_id, CommandId::new("cmd-9"));
-        let from_pi = home
-            .reader()
-            .read_running(&id(session), since.as_ref(), &running);
+        let from_pi = home.reader().read_running(&id(session), &running);
         let from_file = home.reader().read(&id(session), since.as_ref()).unwrap();
         assert!(!from_file.is_empty(), "{case}");
         assert_eq!(from_pi.unwrap(), from_file, "{case}");
@@ -100,7 +98,7 @@ fn what_a_running_pi_holds_is_read_without_its_file() {
     let running = ask(adapter("pi-tools"), since.as_ref(), response);
     let events = home
         .reader()
-        .read_running(&id("pi-tools"), since.as_ref(), &running)
+        .read_running(&id("pi-tools"), &running)
         .unwrap();
     assert_eq!(
         said(&events),
@@ -121,7 +119,7 @@ fn a_turn_that_was_open_at_the_anchor_is_not_started_again() {
     let running = ask(adapter("s"), Some(&since), response);
     let events = Home::empty()
         .reader()
-        .read_running(&id("s"), Some(&since), &running)
+        .read_running(&id("s"), &running)
         .unwrap();
     assert_eq!(turns(&events), [Some(TurnOutcome::Completed)]);
 }
@@ -133,9 +131,7 @@ fn a_leaf_that_pi_moved_back_leaves_nothing_new() {
     let since = since.as_deref().map(anchor);
     response["data"]["leafId"] = json!(since.as_ref().unwrap().value);
     let running = ask(adapter("pi-tools"), since.as_ref(), response);
-    let events = home
-        .reader()
-        .read_running(&id("pi-tools"), since.as_ref(), &running);
+    let events = home.reader().read_running(&id("pi-tools"), &running);
     assert_eq!(events.unwrap(), []);
 }
 
@@ -150,20 +146,18 @@ fn the_file_answers_when_pi_refuses_or_is_in_another_session() {
 
     let (_, refused) = recorded("unknown_since");
     let running = ask(adapter("s"), Some(&since), refused);
-    let events = home.reader().read_running(&id("s"), Some(&since), &running);
+    let events = home.reader().read_running(&id("s"), &running);
     assert_eq!(said(&events.unwrap()), ["From the file"]);
 
     let (_, other) = recorded("tools");
     let running = ask(adapter("pi-tools"), Some(&since), other);
-    let events = home.reader().read_running(&id("s"), Some(&since), &running);
+    let events = home.reader().read_running(&id("s"), &running);
     assert_eq!(said(&events.unwrap()), ["From the file"]);
 
     let (_, refused) = recorded("unknown_since");
     let unknown = anchor("nothing0");
     let running = ask(adapter("s"), Some(&unknown), refused);
-    let events = home
-        .reader()
-        .read_running(&id("s"), Some(&unknown), &running);
+    let events = home.reader().read_running(&id("s"), &running);
     assert!(
         matches!(events, Err(ReaderError::AnchorNotFound(_))),
         "{events:?}"

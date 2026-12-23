@@ -25,41 +25,43 @@ pub(super) struct Header {
     pub(super) parent_session: Option<PathBuf>,
 }
 
-/// What the start of a file says it is.
-pub(super) enum Start {
+/// What the first line of a file says it is.
+pub(super) enum FirstLine {
     Session(Header),
     /// A session in a format the reader can't decode.
     Undecodable(String),
-    /// Nothing yet: the file is empty, or its first line is still being written.
-    Empty,
+    /// Nothing yet: the file is empty, or the line is still being written.
+    Unfinished,
 }
 
-/// Reads the header of the file at `path`.
-pub(super) fn start(path: &Path) -> Result<Start, ReaderError> {
+/// Reads the first line of the file at `path`, which holds a session's header.
+pub(super) fn first_line(path: &Path) -> Result<FirstLine, ReaderError> {
     let mut line = Vec::new();
     File::open(path)
         .and_then(|file| BufReader::new(file).read_until(b'\n', &mut line))
         .map_err(|source| io_error(path, source))?;
     if !line.ends_with(b"\n") {
-        return Ok(Start::Empty);
+        return Ok(FirstLine::Unfinished);
     }
     let Some(header) = jsonl::parse(line.trim_ascii()).filter(|record| record["type"] == "session")
     else {
-        return Ok(Start::Undecodable("it has no session header".to_owned()));
+        return Ok(FirstLine::Undecodable(
+            "it has no session header".to_owned(),
+        ));
     };
     let text = |field: &str| header[field].as_str().map(str::to_owned);
     // Version 1, which has no version field, has no entry ids to anchor at. Version 2 differs
     // from 3 only in a role the reader leaves out.
     let version = header["version"].as_u64().unwrap_or(1);
     if !(2..=3).contains(&version) {
-        return Ok(Start::Undecodable(format!(
+        return Ok(FirstLine::Undecodable(format!(
             "session format version {version}"
         )));
     }
     let Some(id) = text("id") else {
-        return Ok(Start::Undecodable("its header has no id".to_owned()));
+        return Ok(FirstLine::Undecodable("its header has no id".to_owned()));
     };
-    Ok(Start::Session(Header {
+    Ok(FirstLine::Session(Header {
         id,
         cwd: text("cwd"),
         created_at: text("timestamp").and_then(|at| Timestamp::from_rfc3339(&at)),
@@ -202,7 +204,9 @@ pub(super) fn session_files(dirs: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Reade
                     && path.is_file()
             };
             if path.is_dir() {
-                files.extend(children(&path)?.into_iter().filter(is_session));
+                // One that can't be read must not hide the sessions in the others.
+                let inside = children(&path).unwrap_or_default();
+                files.extend(inside.into_iter().filter(is_session));
             } else if is_session(&path) {
                 files.insert(path);
             }
@@ -217,7 +221,15 @@ fn children(dir: &Path) -> Result<Vec<PathBuf>, ReaderError> {
         fs::read_dir(dir)?.map(|entry| Ok(entry?.path())).collect()
     };
     match read() {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        // A `sessionDir` that names a file holds no sessions either.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Vec::new())
+        }
         children => children.map_err(|source| io_error(dir, source)),
     }
 }

@@ -30,8 +30,10 @@
 //! ```
 
 use std::fmt;
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -210,4 +212,11 @@ impl std::error::Error for ReaderError {
             Self::SessionNotFound(_) | Self::AnchorNotFound(_) | Self::Flagged(_) => None,
         }
     }
+}
+
+/// Whether the file at `path` changed less than `within` ago.
+pub(crate) fn changed_within(path: &Path, within: Duration) -> bool {
+    let modified = fs::metadata(path).and_then(|file| file.modified());
+    // A time in the future is a clock that was set back, and counts as just now.
+    modified.is_ok_and(|modified| modified.elapsed().unwrap_or_default() < within)
 }

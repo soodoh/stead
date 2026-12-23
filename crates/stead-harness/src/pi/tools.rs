@@ -2,7 +2,18 @@
 
 use serde_json::Value;
 
-use crate::event::ToolKind;
+use crate::event::{EventKind, ToolCallId, ToolKind};
+
+/// The event that a call started.
+pub(super) fn started(call_id: &str, tool_name: String, input: Value) -> EventKind {
+    EventKind::ToolCallStarted {
+        call_id: ToolCallId::new(call_id),
+        tool_kind: kind(&tool_name),
+        title: title(&tool_name, &input),
+        tool_name,
+        input,
+    }
+}
 
 /// The coarse category of a tool.
 pub(super) fn kind(name: &str) -> ToolKind {

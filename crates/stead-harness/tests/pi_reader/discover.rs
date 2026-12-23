@@ -5,7 +5,7 @@ use stead_harness::Timestamp;
 use stead_harness::pi::PiReader;
 use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, SessionReader};
 
-use crate::home::{DIR, Home, anchor, answer, call, id, said, set_age, user};
+use crate::home::{DIR, Home, anchor, answer, call, id, said, set_age, tool_result, user};
 
 fn discover(reader: &PiReader) -> Vec<DiscoveredSession> {
     reader.discover().unwrap()
@@ -55,7 +55,7 @@ fn a_fork_names_its_parent_and_the_last_entry_it_copied() {
     let new = home.reader().read(&id("pi-fork"), Some(&at)).unwrap();
     assert_eq!(said(&new), ["After the fork", "Answer to After the fork."]);
     let parent = home.reader().read(&id("pi-tools"), Some(&at)).unwrap();
-    assert_eq!(parent, []);
+    assert_eq!(said(&parent), [""; 0]);
 }
 
 #[test]
@@ -216,4 +216,45 @@ fn a_session_in_two_places_is_listed_once_from_the_file_written_last() {
     assert_eq!(ids(&discover(&home.reader())), ["s"]);
     let grown = home.reader().read(&id("s"), Some(&anchor("u1"))).unwrap();
     assert_eq!(said(&grown), ["First"]);
+}
+
+#[test]
+fn a_fork_point_is_a_message_that_a_thread_item_is_anchored_at() {
+    let home = Home::empty();
+    let shared = [
+        user("u1", None, "List"),
+        call("a1", "u1", "c1"),
+        tool_result("t1", "a1", "c1", "a.txt"),
+    ];
+    let parent = home.write("parent", &shared);
+    let mut fork = header("fork");
+    fork["parentSession"] = json!(parent);
+    let mut lines = vec![fork];
+    lines.extend(shared);
+    home.write_lines(
+        &format!("{DIR}/2026-01-01T00-00-00-000Z_fork.jsonl"),
+        &lines,
+    );
+    let found = discover(&home.reader()).remove(0).fork.unwrap();
+    assert_eq!(found.at, Some(anchor("a1")));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_directory_that_cannot_be_read_does_not_hide_the_other_sessions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Home::empty();
+    home.write("s", &[user("u1", None, "One")]);
+    let locked = home.path().join("sessions/--locked--");
+    std::fs::create_dir_all(&locked).unwrap();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
+    let listed = home.reader().discover();
+    let read = home.reader().read(&id("s"), None);
+    set_mode(0o700);
+    assert_eq!(ids(&listed.unwrap()), ["s"]);
+    assert!(!read.unwrap().is_empty());
 }

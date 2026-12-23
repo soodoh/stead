@@ -21,15 +21,18 @@
 //!   that path and was added after the anchor's entry, also when the anchor's own branch was
 //!   left since.
 //! - **Turns** end when the model answers without calling a tool, fails or is aborted. A
-//!   message that pi retries therefore shows as a failed Turn before the one that answers.
+//!   message that pi retries therefore shows as a failed Turn before the one that answers. The
+//!   file doesn't say when pi took a queued message, or that a tool ended the run, so a
+//!   message queued for after an answer starts a Turn of its own, and one that follows such a
+//!   tool stays in its Turn.
 //! - **Title.** A session is titled only once it is named.
 //! - A session in format version 1, which pi converts when it next opens it, is flagged.
 //!
 //! # Discovery
 //!
-//! - A **Fork** is a session that pi recorded a parent for. Its fork point is the last entry
-//!   of its conversation that the parent holds too, so reading it with that anchor leaves the
-//!   copies out. pi records no Subagents.
+//! - A **Fork** is a session that pi recorded a parent for. Its fork point is the last user or
+//!   assistant message of its conversation that the parent holds too, and reading it with that
+//!   anchor leaves the copied messages out. pi records no Subagents.
 //! - A session counts as **being written** when its file changed in the last minute, or in the
 //!   last hour with a message pi still has to answer.
 
@@ -41,13 +44,13 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use self::events::{Entry, Mapper, branch};
-use self::files::{EntriesFromEnd, Header, Start};
+use self::events::{Entry, Mapper, branch, current_branch};
+use self::files::{EntriesFromEnd, FirstLine, Header};
 use crate::command::CommandId;
 use crate::event::{Anchor, AnchorKind, NativeSessionId};
 use crate::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ReaderError, SessionEvent,
-    SessionReader,
+    SessionReader, changed_within,
 };
 
 mod events;
@@ -66,6 +69,8 @@ pub struct PiEntries {
     pub command_id: CommandId,
     /// The session pi was in.
     pub(super) session_id: Option<NativeSessionId>,
+    /// The anchor that was asked about.
+    pub(super) after: Option<Anchor>,
     /// The entries pi holds after the one asked about, or `None` when it refused.
     pub(super) entries: Option<Vec<Value>>,
     /// The entry the conversation is at.
@@ -106,14 +111,15 @@ impl PiReader {
         self
     }
 
-    /// Returns what `session` holds after `after`, from the answer of the pi process that is in
-    /// it. It reads the file instead when the answer is about another session, or pi refused.
+    /// Returns what `session` holds after the anchor that was asked about, from the answer of
+    /// the pi process that is in it. It reads the file instead when the answer is about another
+    /// session, or pi refused.
     pub fn read_running(
         &self,
         session: &NativeSessionId,
-        after: Option<&Anchor>,
         running: &PiEntries,
     ) -> Result<Vec<SessionEvent>, ReaderError> {
+        let after = running.after.as_ref();
         let Some(added) = running
             .entries
             .as_ref()
@@ -124,7 +130,7 @@ impl PiReader {
         let after = after.map(anchored_entry).transpose()?;
         // What came before says which Turn and calls are open.
         let mut entries = match after {
-            Some(after) => self.history(session, after)?,
+            Some(after) => self.entries_through(session, after)?,
             None => Vec::new(),
         };
         let new_from = entries.len();
@@ -140,7 +146,7 @@ impl PiReader {
             && new_from == 0
             && path
                 .iter()
-                .find_map(|&place| entries[place].raw["message"]["role"].as_str())
+                .find_map(|&place| entries[place].role())
                 .is_some_and(|role| role == "assistant" || role == "toolResult");
         let mapper = if starts_in_turn {
             Mapper::in_turn()
@@ -151,7 +157,11 @@ impl PiReader {
     }
 
     /// The entries of the file up to the anchored one, or none when the file can't say.
-    fn history(&self, session: &NativeSessionId, after: &str) -> Result<Vec<Entry>, ReaderError> {
+    fn entries_through(
+        &self,
+        session: &NativeSessionId,
+        after: &str,
+    ) -> Result<Vec<Entry>, ReaderError> {
         let path = match self.find(session) {
             Ok(path) => path,
             Err(ReaderError::SessionNotFound(_)) => return Ok(Vec::new()),
@@ -172,30 +182,29 @@ impl PiReader {
             .partition(|path| files::id_in_name(path) == Some(session.as_str()));
         for candidates in [named, other] {
             let mut found: Option<(SystemTime, &PathBuf)> = None;
-            let mut flagged = None;
+            let mut broken = None;
             for path in candidates {
-                match files::start(path) {
-                    Ok(Start::Session(header)) if header.id == session.as_str() => {
+                let is_named = files::id_in_name(path) == Some(session.as_str());
+                match files::first_line(path) {
+                    Ok(FirstLine::Session(header)) if header.id == session.as_str() => {
                         let written = modified(path);
                         if found.is_none_or(|(latest, _)| written > latest) {
                             found = Some((written, path));
                         }
                     }
-                    Ok(Start::Undecodable(detail))
-                        if files::id_in_name(path) == Some(session.as_str()) =>
-                    {
-                        flagged = Some(detail);
+                    Ok(FirstLine::Undecodable(detail)) if is_named => {
+                        broken = Some(files::undecodable(detail));
                     }
-                    // Another session's file, or one that can't be read, which must not hide
-                    // the rest.
+                    Err(error) if is_named => broken = Some(error),
+                    // Another session's file, which must not hide this one.
                     _ => {}
                 }
             }
             if let Some((_, path)) = found {
                 return Ok(path.clone());
             }
-            if let Some(detail) = flagged {
-                return Err(files::undecodable(detail));
+            if let Some(error) = broken {
+                return Err(error);
             }
         }
         Err(ReaderError::SessionNotFound(session.clone()))
@@ -226,10 +235,7 @@ impl SessionReader for PiReader {
             }
             None => 0,
         };
-        let path = entries
-            .last()
-            .map(|leaf| branch(&entries, &leaf.id))
-            .unwrap_or_default();
+        let path = current_branch(&entries);
         Ok(map(Mapper::default(), &entries, &path, new_from))
     }
 
@@ -315,11 +321,11 @@ fn describe(path: &Path) -> Option<DiscoveredSession> {
         Some(session)
     };
     let undecodable = |detail| FlagReason::Undecodable { detail };
-    let header = match files::start(path) {
-        Ok(Start::Session(header)) => header,
+    let header = match files::first_line(path) {
+        Ok(FirstLine::Session(header)) => header,
         // Only a file that pi named is sure to be a session.
-        Ok(Start::Undecodable(detail)) => return flagged(id?, undecodable(detail)),
-        Ok(Start::Empty) => return None,
+        Ok(FirstLine::Undecodable(detail)) => return flagged(id?, undecodable(detail)),
+        Ok(FirstLine::Unfinished) => return None,
         Err(error) => return flagged(id?, undecodable(error.to_string())),
     };
     let entries = match files::entries(path) {
@@ -356,8 +362,8 @@ fn describe(path: &Path) -> Option<DiscoveredSession> {
 
 fn fork_origin(header: &Header, entries: &[Entry]) -> Option<ForkOrigin> {
     let parent = header.parent_session.as_deref()?;
-    let (session_id, held) = match files::start(parent) {
-        Ok(Start::Session(parent_header)) => {
+    let (session_id, held) = match files::first_line(parent) {
+        Ok(FirstLine::Session(parent_header)) => {
             let held = files::entries(parent).unwrap_or_default();
             (parent_header.id, held)
         }
@@ -365,15 +371,14 @@ fn fork_origin(header: &Header, entries: &[Entry]) -> Option<ForkOrigin> {
         _ => (files::id_in_name(parent)?.to_owned(), Vec::new()),
     };
     let held: BTreeSet<&str> = held.iter().map(|entry| entry.id.as_str()).collect();
-    let path = entries
-        .last()
-        .map(|leaf| branch(entries, &leaf.id))
-        .unwrap_or_default();
-    let at = path
+    // Thread items are anchored at these, and at neither tool results nor names.
+    let is_message = |entry: &&Entry| matches!(entry.role(), Some("user" | "assistant"));
+    let at = current_branch(entries)
         .iter()
         .rev()
         .map(|&place| &entries[place])
-        .find(|entry| entry.has_events() && held.contains(entry.id.as_str()))
+        .filter(is_message)
+        .find(|entry| held.contains(entry.id.as_str()))
         .map(|entry| Anchor::pi_entry_id(&entry.id));
     Some(ForkOrigin {
         session_id: NativeSessionId::new(session_id),
@@ -385,10 +390,4 @@ fn fork_origin(header: &Header, entries: &[Entry]) -> Option<ForkOrigin> {
 fn modified(path: &Path) -> SystemTime {
     let modified = fs::metadata(path).and_then(|file| file.modified());
     modified.unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-/// Whether the file at `path` changed less than `within` ago.
-fn changed_within(path: &Path, within: Duration) -> bool {
-    // A time in the future is a clock that was set back, and counts as just now.
-    modified(path).elapsed().unwrap_or_default() < within
 }

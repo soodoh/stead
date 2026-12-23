@@ -71,6 +71,9 @@ pub struct PiAdapter {
     requests_sent: u64,
     /// Requests pi hasn't answered, except prompts, by the id they were sent with.
     requests: BTreeMap<String, Request>,
+    /// The anchor that each unanswered [`PiAdapter::request_entries`] asked after.
+    #[serde(default)]
+    entry_requests: BTreeMap<String, Option<Anchor>>,
     /// Messages pi hasn't added to the session, in the order they were sent.
     prompts: Vec<Prompt>,
     steering: Queue,
@@ -107,7 +110,6 @@ enum Request {
     Abort,
     ClearQueues,
     Compact,
-    Entries,
     FreshSession,
     Rename,
     Rewind,
@@ -121,7 +123,6 @@ impl Request {
             Self::Abort => "interrupt the Turn",
             Self::ClearQueues => "return the messages it hasn't taken",
             Self::Compact => "compact the context",
-            Self::Entries => "list the session's entries",
             Self::FreshSession => "start a new session",
             Self::Rename => "rename the session",
             Self::Rewind => "rewind the session",
@@ -344,6 +345,7 @@ impl PiAdapter {
             lines: LineBuffer::default(),
             requests_sent: 0,
             requests: BTreeMap::new(),
+            entry_requests: BTreeMap::new(),
             prompts: Vec::new(),
             steering: Queue::default(),
             follow_up: Queue::default(),
@@ -373,7 +375,9 @@ impl PiAdapter {
         if let Some(anchor) = after {
             record["since"] = Value::String(anchor.value.clone());
         }
-        self.request(command_id, Request::Entries, &record);
+        self.entry_requests
+            .insert(command_id.to_string(), after.cloned());
+        self.write(command_id, &record);
     }
 
     fn emit(&mut self, anchor: Option<Anchor>, kind: EventKind) {
@@ -544,10 +548,9 @@ impl PiAdapter {
             self.interrupt_due &= self.is_turn_due();
             self.reclaim_queued();
         } else if let Some(request) = self.requests.remove(&id) {
-            match request {
-                Request::Entries => self.put_out_entries(CommandId::new(id), result),
-                _ => self.handle_request_response(request, result),
-            }
+            self.handle_request_response(request, result);
+        } else if let Some(after) = self.entry_requests.remove(&id) {
+            self.put_out_entries(CommandId::new(id), after, result);
         } else {
             return self.emit_unrecognized(wire::wire_type(&raw), raw);
         }
@@ -556,7 +559,12 @@ impl PiAdapter {
 
     /// Puts out pi's answer to [`request_entries`](Self::request_entries). One it refused says
     /// nothing in the Thread, because the session file answers then.
-    fn put_out_entries(&mut self, command_id: CommandId, result: Result<Value, String>) {
+    fn put_out_entries(
+        &mut self,
+        command_id: CommandId,
+        after: Option<Anchor>,
+        result: Result<Value, String>,
+    ) {
         let mut data = result.unwrap_or_default();
         let entries = match data.get_mut("entries").map(Value::take) {
             Some(Value::Array(entries)) => Some(entries),
@@ -565,6 +573,7 @@ impl PiAdapter {
         self.outputs.push_back(AdapterOutput::Entries(PiEntries {
             command_id,
             session_id: self.session_id.clone(),
+            after,
             entries,
             leaf_id: data["leafId"].as_str().map(str::to_owned),
         }));
@@ -638,7 +647,7 @@ impl PiAdapter {
     fn handle_request_response(&mut self, request: Request, result: Result<Value, String>) {
         let mut error = result.as_ref().err().cloned();
         match request {
-            Request::Abort | Request::Entries | Request::Rename => {}
+            Request::Abort | Request::Rename => {}
             Request::State => {
                 match result.map(wire::State::deserialize) {
                     Ok(Ok(state)) => self.start_session(state),
@@ -1084,13 +1093,7 @@ impl PiAdapter {
 
     fn start_call(&mut self, call_id: String, tool_name: String, input: Value) {
         self.ensure_turn();
-        let started = EventKind::ToolCallStarted {
-            call_id: ToolCallId::new(&call_id),
-            tool_kind: tools::kind(&tool_name),
-            title: tools::title(&tool_name, &input),
-            tool_name: tool_name.clone(),
-            input,
-        };
+        let started = tools::started(&call_id, tool_name.clone(), input);
         let call = OpenCall {
             tool_name,
             output: String::new(),

@@ -12,6 +12,17 @@ use crate::event::{Anchor, Event, EventKind, ToolCallId, ToolCallStatus, TurnOut
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
+/// The roles of the messages that have no Harness events. `hookMessage` is what version 2 of
+/// the format called `custom`.
+const SILENT_ROLES: &[&str] = &[
+    "bashExecution",
+    "branchSummary",
+    "compactionSummary",
+    "custom",
+    "hookMessage",
+    "system",
+];
+
 /// One entry of a session's tree.
 pub(super) struct Entry {
     pub(super) id: String,
@@ -36,7 +47,7 @@ impl Entry {
     }
 
     /// The role of a `message` entry.
-    fn role(&self) -> Option<&str> {
+    pub(super) fn role(&self) -> Option<&str> {
         (self.kind == "message").then(|| self.raw["message"]["role"].as_str())?
     }
 
@@ -52,7 +63,7 @@ impl Entry {
         match self.kind.as_str() {
             "message" => !matches!(
                 self.role(),
-                Some("system" | "bashExecution" | "branchSummary" | "compactionSummary" | "custom")
+                Some(role) if SILENT_ROLES.contains(&role)
             ),
             "session_info" => self.name().is_some(),
             "branch_summary"
@@ -69,7 +80,8 @@ impl Entry {
         }
     }
 
-    /// Whether this is a message after which pi still has to answer.
+    /// Whether pi still has to answer after this entry, or `None` when it isn't a message of
+    /// the conversation.
     pub(super) fn awaits_answer(&self) -> Option<bool> {
         match self.role()? {
             "user" | "toolResult" => Some(true),
@@ -77,6 +89,14 @@ impl Entry {
             _ => None,
         }
     }
+}
+
+/// The path to the last entry, which pi takes for the leaf when it opens the file.
+pub(super) fn current_branch(entries: &[Entry]) -> Vec<usize> {
+    entries
+        .last()
+        .map(|leaf| branch(entries, &leaf.id))
+        .unwrap_or_default()
 }
 
 /// The places in `entries` of the path from the root to the entry `leaf`, which is the branch
@@ -151,6 +171,12 @@ impl Mapper {
     }
 
     fn message(&mut self, entry: &Entry) {
+        if entry
+            .role()
+            .is_some_and(|role| SILENT_ROLES.contains(&role))
+        {
+            return;
+        }
         let raw = &entry.raw["message"];
         let Ok(message) = Message::deserialize(raw) else {
             let role = entry.role().unwrap_or_default();
@@ -188,6 +214,11 @@ impl Mapper {
         self.usage.add(message.usage);
         self.usage.model = Some(format!("{}/{}", message.provider, message.model));
 
+        // pi runs none of the calls of such an answer.
+        let cut_short = matches!(
+            message.stop_reason,
+            Some(StopReason::Aborted | StopReason::Error)
+        );
         let mut blocks = Vec::new();
         let mut calls = Vec::new();
         for (index, block) in message.content.iter().enumerate() {
@@ -195,7 +226,9 @@ impl Mapper {
                 Some("text") => (BlockKind::Text, &block["text"]),
                 Some("thinking") => (BlockKind::Thinking, &block["thinking"]),
                 Some("toolCall") => {
-                    calls.push(block);
+                    if !cut_short {
+                        calls.push(block);
+                    }
                     continue;
                 }
                 other => {
@@ -219,13 +252,7 @@ impl Mapper {
             let (call_id, tool_name) = (text("id"), text("name"));
             let input = call["arguments"].clone();
             self.open_calls.insert(call_id.clone());
-            self.emit_anchored(EventKind::ToolCallStarted {
-                call_id: ToolCallId::new(call_id),
-                tool_kind: tools::kind(&tool_name),
-                title: tools::title(&tool_name, &input),
-                tool_name,
-                input,
-            });
+            self.emit_anchored(tools::started(&call_id, tool_name, input));
         }
 
         let outcome = match message.stop_reason {

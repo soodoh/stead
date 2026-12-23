@@ -1,13 +1,13 @@
 use serde_json::json;
-use stead_harness::reader::{ReaderError, SessionReader};
+use stead_harness::reader::{GrowthCheck, ReaderError, SessionReader};
 use stead_harness::{
     Anchor, ContentBlock, Cost, EventKind, MessageId, ReasoningId, Timestamp, ToolCallId,
     ToolCallStatus, ToolKind, TurnOutcome,
 };
 
 use crate::home::{
-    DIR, Home, anchor, anchors, answer, assistant, call, fixtures, id, kinds, said, tool_result,
-    turns, user,
+    DIR, Home, anchor, anchors, answer, assistant, call, fixtures, id, kinds, message, said,
+    tool_result, turns, user,
 };
 
 fn usage(turns: u64) -> EventKind {
@@ -446,4 +446,32 @@ fn reading_the_pinned_sessions_gives_the_pinned_events() {
             "{session}"
         );
     }
+}
+
+#[test]
+fn the_calls_of_an_answer_that_failed_or_was_aborted_are_left_out_as_pi_never_runs_them() {
+    let home = Home::empty();
+    let mut aborted = call("a1", "u1", "c1");
+    aborted["message"]["stopReason"] = json!("aborted");
+    home.write("s", &[user("u1", None, "List"), aborted]);
+    let events = home.reader().read(&id("s"), None).unwrap();
+    assert_eq!(
+        kinds(&events)[2..],
+        [EventKind::TurnFinished {
+            outcome: TurnOutcome::Interrupted
+        }]
+    );
+}
+
+#[test]
+fn a_role_that_version_2_named_otherwise_holds_nothing_either() {
+    let home = Home::empty();
+    let hook = json!({"role": "hookMessage", "content": "from a hook", "timestamp": 1});
+    home.write(
+        "s",
+        &[user("u1", None, "One"), message("h1", Some("u1"), hook)],
+    );
+    let events = home.reader().read(&id("s"), Some(&anchor("u1"))).unwrap();
+    assert_eq!(events, []);
+    assert!(!home.reader().has_grown(&id("s"), &anchor("u1")).unwrap());
 }
