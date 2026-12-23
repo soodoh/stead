@@ -10,5 +10,6 @@ Steady talks to a **Harness** through that harness's richest headless protocol. 
 ## Consequences
 
 - Each native adapter is a large, permanent investment. Native Codex (app-server) and native Copilot (SDK) are on the roadmap, and until they land those harnesses run through ACP.
-- Each adapter declares which capabilities it supports, and the live session can narrow them further. Stead hides what a harness can't do and never emulates it. For example, pi Threads get no approval UI and no plan mode.
+- Each adapter declares which capabilities it supports, and the live session can narrow them further. Stead hides what a harness can't do and never emulates it: it doesn't fake a harness's behaviour through a workaround, such as steering by interrupting and restarting. For example, pi Threads get no approval UI and no plan mode, because Stead would have to enforce those inside pi's own tools.
+- Stead may still give the agent a tool of its own where the harness has none, if the tool does fully what it says. The question tool in the Stead pi extension is one.
 - Adapters declare the harness versions they've been tested against. Outside that range they warn but still run. Unknown messages are logged, not treated as fatal.

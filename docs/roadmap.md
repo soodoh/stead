@@ -50,7 +50,9 @@ Eight specs describe the work, written in this order: protocol and Thread log, h
 | Interrupt and Stop (Stop also stops the Threads a Thread launched) | v1 | It's basic control | [Agent loop][28] |
 | Queue and steer, with edit, cancel and reorder | v1 | The owner steers often. Steady holds the queue, so it survives restarts | [Agent loop][28] |
 | Steer by interrupting and restarting | never | Capabilities are never emulated. Harnesses that can't steer get queue plus "interrupt and send" | [ADR 0005](adr/0005-drive-harnesses-natively-with-acp-as-the-fallback.md) |
-| Structured questions, with the composer as the "Other" answer | v1 | The owner answers them, and steering into an open question failed an agy turn | [Agent loop][28] |
+| Structured questions, with the composer as the "Other" answer | v1 | The owner answers them, and steering into an open question failed an agy turn. pi has no question tool, so the Stead pi extension adds one | [Agent loop][28], [Agent questions](https://github.com/soodoh/stead/issues/430) |
+| Async questions, which the agent asks while it keeps working | L2, with native Codex | No v1 adapter has them. The Thread log reserves a flag for them | [Agent questions](https://github.com/soodoh/stead/issues/430) |
+| An `ask_user` MCP tool for ACP agents without question forms | L2, when the owner uses such a harness | Claude and agy have their own questions, and the Stead pi extension covers pi. Until then these agents ask in text | [Agent questions](https://github.com/soodoh/stead/issues/430) |
 | Approvals with portable levels, plan mode and Implement | v1 | Workflows use plan mode and approvals. The Shift-Tab cycle came from the views ticket | [Agent loop][28], [Views][37] |
 | Switching model, effort or Harness profile mid-Thread | v1 | The owner switches after usage limits. The continuation key decides native resume or Handoff | [Thread model][25] |
 | Portable Handoff between harnesses | v1 | Any cross-harness switch needs it | [Thread model][25] |
