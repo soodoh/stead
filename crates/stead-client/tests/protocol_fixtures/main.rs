@@ -89,6 +89,7 @@ fn the_client_run_skips_no_required_fixture() {
             ],
         ),
         ("fold", &["patches", "rewind", "item_kinds"]),
+        ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {
         for name in *names {

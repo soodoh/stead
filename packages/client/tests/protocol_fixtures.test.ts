@@ -10,7 +10,16 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
  * Nothing here may be a server-only (`skip_client_run`) script or an M1 script,
  * and every entry must name an existing fixture file.
  */
-const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {};
+const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
+	"terminals/attach.jsonl": "Terminal streams are #338",
+	"terminals/detach.jsonl": "Terminal streams are #338",
+	"terminals/input.jsonl": "Terminal streams are #338",
+	"terminals/latest_input_sets_the_size.jsonl": "Terminal streams are #338",
+	"terminals/reconnect.jsonl": "Terminal streams are #338",
+	"terminals/reconnect_mid_snapshot.jsonl": "Terminal streams are #338",
+	"terminals/resize.jsonl": "Terminal streams are #338",
+	"terminals/unknown_terminal.jsonl": "Terminal streams are #338",
+};
 
 function scriptsUnder(dir: string): string[] {
 	const found: string[] = [];

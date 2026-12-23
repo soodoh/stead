@@ -25,8 +25,8 @@ use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob,
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
 use crate::command::{Command, CommandBody, CommandId};
 use crate::event::{
-    Anchor, Event, EventKind, MessageId, NativeSessionId, ReasoningId, SubagentScope, ToolCallId,
-    ToolCallStatus, TurnOutcome,
+    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
+    ToolCallId, ToolCallStatus, TurnOutcome,
 };
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
 
@@ -598,6 +598,27 @@ impl Adapter for ClaudeAdapter {
                 bytes
             }
             CommandBody::Interrupt => self.control_request(ControlRequest::Interrupt),
+            CommandBody::Steer { .. }
+            | CommandBody::AnswerApproval { .. }
+            | CommandBody::AnswerQuestion { .. }
+            | CommandBody::DismissQuestion { .. }
+            | CommandBody::SetAccessLevel { .. }
+            | CommandBody::SetPlanMode { .. }
+            | CommandBody::SetModel { .. }
+            | CommandBody::SetEffort { .. }
+            | CommandBody::Compact { .. }
+            | CommandBody::Rename { .. }
+            | CommandBody::FreshSession
+            | CommandBody::StopSubagent { .. }
+            | CommandBody::BackgroundSubagent { .. }
+            | CommandBody::SteerSubagent { .. }
+            | CommandBody::RewindTo { .. } => {
+                let notice = EventKind::Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Stead can't do that with Claude yet.".to_owned(),
+                };
+                return self.emit(None, None, notice);
+            }
         };
         self.outputs
             .push_back(AdapterOutput::write_for_command(command.id, bytes));

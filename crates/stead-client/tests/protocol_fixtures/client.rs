@@ -51,27 +51,24 @@ pub fn run(script: &Script) -> Result<(), String> {
                     .ok_or(format!("line {line}: no connection is open to close"))?
                     .close();
             }
+            Step::ServerStream { stream_id, bytes } => {
+                connection(&mut current, &connections, line)?.send_stream(*stream_id, &bytes.0);
+            }
             Step::Client { frame } => {
-                let received = connection(&mut current, &connections, line)?
-                    .receive(EXPECTED_WITHIN)
-                    .map_err(|err| format!("line {line}: {err}"))?;
-                match received {
-                    Received::Frame(sent) if &sent == frame => {}
-                    Received::Frame(sent) => {
-                        return Err(format!(
-                            "line {line}: expected the client to send {frame}, but it sent {sent}"
-                        ));
-                    }
-                    Received::Nothing => {
-                        return Err(format!(
-                            "line {line}: expected the client to send {frame}, but it sent nothing"
-                        ));
-                    }
-                    Received::Closed => {
-                        return Err(format!(
-                            "line {line}: expected the client to send {frame}, but it closed the connection"
-                        ));
-                    }
+                let sent = receive(&mut current, &connections, line)?;
+                if sent != Received::Frame(frame.clone()) {
+                    return Err(format!(
+                        "line {line}: expected the client to send {frame}, but it {sent}"
+                    ));
+                }
+            }
+            Step::ClientStream { stream_id, bytes } => {
+                let expected = Received::Stream(*stream_id, bytes.0.clone());
+                let sent = receive(&mut current, &connections, line)?;
+                if sent != expected {
+                    return Err(format!(
+                        "line {line}: expected that the client {expected}, but it {sent}"
+                    ));
                 }
             }
             Step::ClientEvent { event } => match client.events().recv_timeout(EXPECTED_WITHIN) {
@@ -120,18 +117,40 @@ pub fn run(script: &Script) -> Result<(), String> {
             Step::Action {
                 action: Action::Unsubscribe { subscription_id },
             } => client.unsubscribe(*subscription_id),
+            Step::Action {
+                action: Action::AttachTerminal { terminal_id, size },
+            } => {
+                client.attach_terminal(terminal_id.clone(), *size);
+            }
+            Step::Action {
+                action:
+                    Action::TerminalInput {
+                        subscription_id,
+                        bytes,
+                    },
+            } => client.terminal_input(*subscription_id, &bytes.0),
+            Step::Action {
+                action:
+                    Action::ResizeTerminal {
+                        subscription_id,
+                        size,
+                    },
+            } => client.resize_terminal(*subscription_id, *size),
             Step::Append { .. }
             | Step::ReplaceThreadLog { .. }
+            | Step::TerminalOutput { .. }
+            | Step::OtherViewResizes { .. }
             | Step::Action {
                 action: Action::AdvanceClock { .. },
             } => {}
         }
     }
 
-    if let Some(server_end) = &mut current
-        && let Received::Frame(sent) = server_end.receive(QUIET_FOR)?
-    {
-        return Err(format!("after the last step, the client sent {sent}"));
+    if let Some(server_end) = &mut current {
+        let sent = server_end.receive(QUIET_FOR)?;
+        if matches!(sent, Received::Frame(_) | Received::Stream(..)) {
+            return Err(format!("after the last step, the client {sent}"));
+        }
     }
     match client.events().try_recv() {
         Ok(event) => Err(format!(
@@ -140,6 +159,17 @@ pub fn run(script: &Script) -> Result<(), String> {
         )),
         Err(TryRecvError::Empty | TryRecvError::Disconnected) => Ok(()),
     }
+}
+
+/// The next thing the client does on the open connection, or on the next one it dials.
+fn receive(
+    current: &mut Option<ServerEnd>,
+    connections: &Receiver<ServerEnd>,
+    line: usize,
+) -> Result<Received, String> {
+    connection(current, connections, line)?
+        .receive(EXPECTED_WITHIN)
+        .map_err(|err| format!("line {line}: {err}"))
 }
 
 /// The open connection, or the next one the client dials.
