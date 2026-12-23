@@ -1,0 +1,16 @@
+{
+	"seq": 41,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000041",
+			"session_index": 0,
+			"origin": "live",
+			"type": "handoff",
+			"to_session_index": 0,
+			"reason": "fork",
+			"digest_tokens": 3120
+		}
+	}
+}

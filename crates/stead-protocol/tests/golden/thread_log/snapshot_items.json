@@ -17,10 +17,10 @@
 			"answer": "yes"
 		},
 		"type": "unknown",
-		"name": "question",
+		"name": "riddle",
 		"raw": {
-			"type": "question",
-			"prompt": "Run the migration?"
+			"type": "riddle",
+			"prompt": "What has keys but no locks?"
 		}
 	}
 ]

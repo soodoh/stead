@@ -9,9 +9,9 @@
 			"session_index": 0,
 			"origin": "live",
 			"type": "unknown",
-			"name": "plan",
+			"name": "recipe",
 			"raw": {
-				"type": "plan",
+				"type": "recipe",
 				"steps": ["Read the test", "Fix the bug"]
 			}
 		}

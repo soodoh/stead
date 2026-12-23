@@ -1,0 +1,27 @@
+{
+	"seq": 40,
+	"timestamp": "2026-12-18T09:30:03.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "patch",
+		"item_id": "01KCRT0000ITEM000000000021",
+		"patch": {
+			"type": "resolve",
+			"resolution": {
+				"answer": {
+					"type": "answered",
+					"answers": [
+						{
+							"choices": ["SQLite"]
+						},
+						{
+							"choices": [],
+							"other": "stead-store"
+						}
+					]
+				},
+				"device_id": "01KCRT0000DEVC000000000001"
+			}
+		}
+	}
+}
