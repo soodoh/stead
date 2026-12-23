@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::handshake::{Hello, RejectReason, ServerHello};
 use crate::request::{Request, Response};
-use crate::stream::{ThreadLogEntry, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd};
+use crate::stream::{TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd};
 
 /// A control frame: one JSON message on the wire.
 ///
@@ -36,6 +36,8 @@ pub enum ControlFrame {
     /// One Thread log entry, with its cursor. It is boxed because an entry is much larger
     /// than every other control frame.
     ThreadLogEntry(Box<ThreadLogEntry>),
+    /// A View of a Terminal starts over from a fresh snapshot. See [`stream`](crate::stream).
+    TerminalResync(TerminalResync),
     /// Sent just before a peer closes the connection because the other side broke the
     /// protocol, for example with a frame over [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN).
     /// This is how a length-prefixed connection "closes with a reason"; a WebSocket

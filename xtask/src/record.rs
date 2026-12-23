@@ -228,7 +228,7 @@ impl<'a> Recording<'a> {
         } else {
             HeadlessLaunchRequest::new_session(work)
         };
-        request.extra_args = CLAUDE_ARGS.iter().map(ToString::to_string).collect();
+        request.profile.extra_args = CLAUDE_ARGS.iter().map(ToString::to_string).collect();
         let spec = adapter
             .headless_launch_spec(&request)
             .map_err(|err| err.to_string())?;

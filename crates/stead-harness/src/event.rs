@@ -1,4 +1,4 @@
-//! Public M1 Harness event model, Subagent scopes, and harness-native anchors.
+//! Public Harness event model, Subagent scopes, and harness-native anchors.
 //!
 //! Every adapter turns its Harness's wire protocol into one stream of [`Event`] values.
 //! Each [`Event`] carries an optional harness-side Subagent [`scope`](Event::scope) and an
@@ -9,9 +9,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::capabilities::Capabilities;
+use crate::capabilities::{AccessLevel, Capabilities};
 use crate::command::{CommandId, ContentBlock};
 use crate::id::string_id;
+use crate::request::{ApprovalOption, Question, RequestId};
+use crate::time::Timestamp;
 
 string_id!(
     /// A Harness's own identifier for a Harness session.
@@ -137,6 +139,155 @@ pub enum ToolCallStatus {
     Completed,
     /// The tool call failed or returned an error.
     Failed,
+}
+
+/// How a Subagent ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SubagentOutcome {
+    /// The Subagent finished its work.
+    Completed,
+    /// The Subagent ended with an error.
+    Failed {
+        /// The Harness's error message.
+        error: String,
+    },
+    /// The Subagent was stopped before it finished.
+    Stopped,
+}
+
+/// A plan the Harness proposes or follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PlanContent {
+    /// A plan written as Markdown, such as Claude's in plan mode.
+    Markdown {
+        /// The whole plan.
+        text: String,
+    },
+    /// A plan made of steps, such as an ACP agent's.
+    Steps {
+        /// Every step, in order.
+        steps: Vec<TodoItem>,
+    },
+}
+
+/// One entry of a todo list, or one step of a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    /// What there is to do.
+    pub text: String,
+    /// How far it is.
+    pub status: TodoStatus,
+}
+
+impl TodoItem {
+    /// Creates an entry with the given text and status.
+    pub fn new(text: impl Into<String>, status: TodoStatus) -> Self {
+        Self {
+            text: text.into(),
+            status,
+        }
+    }
+}
+
+/// How far a [`TodoItem`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TodoStatus {
+    /// Not started.
+    Pending,
+    /// Being worked on.
+    InProgress,
+    /// Done.
+    Completed,
+}
+
+/// Why a conversation moved to another Harness session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SwitchCause {
+    /// A [`FreshSession`](crate::command::CommandBody::FreshSession) command.
+    FreshSession,
+    /// The user moved to another session in the Harness's own TUI during a Takeover.
+    Takeover,
+    /// A native Fork: `from` is the parent Thread's session and `to` the new Thread's.
+    Fork,
+}
+
+/// How serious a [`Notice`](EventKind::Notice) is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum NoticeLevel {
+    /// Something worth knowing.
+    Info,
+    /// Something may not work as expected.
+    Warning,
+    /// Something didn't work.
+    Error,
+}
+
+/// A slash command or skill the Harness offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessCommand {
+    /// Its name, without the leading `/` or `$`.
+    pub name: String,
+    /// Whether it is a command or a skill.
+    pub kind: HarnessCommandKind,
+    /// What it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What to type after the name, such as `[instructions]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+}
+
+/// Whether a [`HarnessCommand`] is a command or a skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HarnessCommandKind {
+    /// A slash command.
+    Command,
+    /// A skill.
+    Skill,
+}
+
+/// An amount of money, kept as an integer so that it adds up and compares exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cost {
+    /// Billionths of one unit of `currency`.
+    pub nanos: u64,
+    /// The ISO 4217 currency code, such as `"USD"`.
+    pub currency: String,
+}
+
+impl Cost {
+    /// Creates a cost from the decimal `amount` a Harness reports, rounded to a billionth.
+    ///
+    /// Returns `None` if the amount is negative, not finite or too large.
+    pub fn from_amount(amount: f64, currency: impl Into<String>) -> Option<Self> {
+        let nanos = (amount * 1e9).round();
+        // 2^64, the first value a u64 can't hold.
+        if !(0.0..18_446_744_073_709_551_616.0).contains(&nanos) {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the range check above"
+        )]
+        let nanos = nanos as u64;
+        Some(Self {
+            nanos,
+            currency: currency.into(),
+        })
+    }
 }
 
 /// One normalized Harness event emitted by an adapter.
@@ -272,6 +423,157 @@ pub enum EventKind {
         /// Optional structured or text result payload.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
+    },
+    /// The Harness waits for the user to allow or deny an action.
+    ApprovalRequested {
+        /// Identifies the request in its answer, also after a Steady restart.
+        request_id: RequestId,
+        /// The tool call that needs approval, if it is about one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<ToolCallId>,
+        /// Short human-readable description of the action.
+        title: String,
+        /// Why the Harness asks, when it says so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The action's input as JSON.
+        input: Value,
+        /// The possible answers, in the order to show them.
+        options: Vec<ApprovalOption>,
+    },
+    /// The Harness waits for the user to answer one or more questions.
+    QuestionAsked {
+        /// Identifies the request in its answer, also after a Steady restart.
+        request_id: RequestId,
+        /// The tool call that asks, if a tool does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<ToolCallId>,
+        /// The questions, which are answered together.
+        questions: Vec<Question>,
+    },
+    /// The Harness no longer waits for an answer to an approval request or question.
+    RequestWithdrawn {
+        /// The request.
+        request_id: RequestId,
+    },
+    /// The Harness proposed a plan or changed it.
+    PlanUpdated {
+        /// The whole plan, which replaces the previous one.
+        plan: PlanContent,
+    },
+    /// The Harness's todo list changed.
+    TodoUpdated {
+        /// The whole list, which replaces the previous one.
+        items: Vec<TodoItem>,
+    },
+    /// How full the model's context window is.
+    ContextUsage {
+        /// Tokens in the context now.
+        used_tokens: u64,
+        /// The size of the context window, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_tokens: Option<u64>,
+    },
+    /// The Harness stopped working because the account reached a usage limit.
+    ///
+    /// Getting close to a limit is not this event.
+    UsageLimit {
+        /// The Harness's name for the limit, such as `five_hour`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        /// When the limit resets, if the Harness says so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<Timestamp>,
+    },
+    /// The Harness session's title changed.
+    TitleChanged {
+        /// The new title.
+        title: String,
+    },
+    /// The Harness started a Subagent.
+    ///
+    /// The event's own [`scope`](Event::scope) is the one that started it.
+    SubagentStarted {
+        /// The scope that the Subagent's own events carry.
+        subagent: SubagentScope,
+        /// The tool call that started it, if a tool did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<ToolCallId>,
+        /// Short human-readable description of its task.
+        description: String,
+        /// The kind of agent, such as `reviewer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+        /// What it was asked to do.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+    /// A Subagent ended.
+    SubagentFinished {
+        /// The scope that the Subagent's own events carry.
+        subagent: SubagentScope,
+        /// How it ended.
+        outcome: SubagentOutcome,
+        /// What it reported back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+    },
+    /// The conversation moved to another Harness session.
+    SessionSwitched {
+        /// The session it left.
+        from: NativeSessionId,
+        /// The session it is in now.
+        to: NativeSessionId,
+        /// Why it moved.
+        cause: SwitchCause,
+    },
+    /// The access level or plan mode changed. It carries both as they are now.
+    ModeChanged {
+        /// The access level, or `None` when the Harness's mode matches none of the four. In
+        /// plan mode it is the level that applies once plan mode ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_level: Option<AccessLevel>,
+        /// Whether plan mode is on.
+        plan_mode: bool,
+    },
+    /// The model or its effort changed. It carries both as they are now.
+    ModelChanged {
+        /// The Harness's name for the model.
+        model: String,
+        /// The Harness's name for the effort level, if it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// The slash commands and skills the Harness offers changed.
+    CommandsChanged {
+        /// All of them, which replaces the previous list.
+        commands: Vec<HarnessCommand>,
+    },
+    /// Something the user should know about how the Harness runs, such as an untested version.
+    Notice {
+        /// How serious it is.
+        level: NoticeLevel,
+        /// The text to show.
+        text: String,
+    },
+    /// What a Turn used, reported once per Turn.
+    ///
+    /// Every number is for this Turn alone. An adapter whose Harness reports running totals has
+    /// to subtract the previous ones.
+    TurnUsage {
+        /// Input tokens, without the ones read from or written to the cache.
+        input_tokens: u64,
+        /// Input tokens read from the prompt cache.
+        cache_read_tokens: u64,
+        /// Input tokens written to the prompt cache.
+        cache_write_tokens: u64,
+        /// Output tokens, with reasoning.
+        output_tokens: u64,
+        /// The Harness's name for the model that ran the Turn.
+        model: String,
+        /// What the Turn cost, when the Harness reports it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<Cost>,
     },
     /// A wire message this adapter does not recognize; Steady logs and ignores it.
     Unrecognized {

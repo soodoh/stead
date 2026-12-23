@@ -32,7 +32,7 @@
 //! | 2 | stderr output | the bytes |
 //! | 3 | `input_written` | Steady's command id, UTF-8 |
 //! | 4 | `exit` | a u8, `0` for an exit code or `1` for a signal, then that number as an i32 |
-//! | 5 | reserved for M2's link records | |
+//! | 5 | a link frame | the link id, a u64, then the frame's bytes |
 //!
 //! A reader keeps a record of a kind it doesn't know as [`Record::Unknown`] rather than
 //! failing, so a newer holder's record kinds still drain.
@@ -55,6 +55,10 @@ use std::path::{Path, PathBuf};
 /// A cursor is a seq too: the last record its reader has, or 0 for none.
 pub type Seq = u64;
 
+/// The holder's id for one link shim's connection, unique within its spool and counting
+/// from 1.
+pub type LinkId = u64;
+
 /// The spool format version this build writes and reads.
 pub const SPOOL_FORMAT_VERSION: u32 = 1;
 
@@ -62,6 +66,9 @@ pub const SPOOL_FORMAT_VERSION: u32 = 1;
 ///
 /// It leaves room for a record to travel in one holder protocol frame.
 pub const MAX_RECORD_PAYLOAD_LEN: usize = 8 * 1024 * 1024;
+
+/// The largest link frame a record may carry: the record's payload less its link id.
+pub const MAX_LINK_FRAME_LEN: usize = MAX_RECORD_PAYLOAD_LEN - 8;
 
 const MAGIC: [u8; 8] = *b"STEADSPL";
 const HEADER_LEN: u64 = 20;
@@ -76,6 +83,7 @@ const KIND_STDOUT: u8 = 1;
 const KIND_STDERR: u8 = 2;
 const KIND_INPUT_WRITTEN: u8 = 3;
 const KIND_EXIT: u8 = 4;
+const KIND_LINK_FRAME: u8 = 5;
 
 const EXIT_CODE: u8 = 0;
 const EXIT_SIGNAL: u8 = 1;
@@ -140,8 +148,15 @@ pub enum Record {
         /// How the child ended.
         status: ExitStatus,
     },
-    /// A record of a kind this build doesn't know, such as an M2 link record, kept as it
-    /// was spooled. Appending one writes its kind and payload unchanged, and refuses the
+    /// A frame a link shim sent the holder, for Steady.
+    LinkFrame {
+        /// The shim's connection, which Steady's reply names.
+        link: LinkId,
+        /// The frame, which the holder never looks into.
+        bytes: Vec<u8>,
+    },
+    /// A record of a kind this build doesn't know, such as one a newer holder spools, kept
+    /// as it was spooled. Appending one writes its kind and payload unchanged, and refuses the
     /// kinds this build knows.
     Unknown {
         /// The record's kind byte.
@@ -165,6 +180,7 @@ impl Record {
             } => KIND_STDERR,
             Self::InputWritten { .. } => KIND_INPUT_WRITTEN,
             Self::Exit { .. } => KIND_EXIT,
+            Self::LinkFrame { .. } => KIND_LINK_FRAME,
             Self::Unknown { kind, .. } => *kind,
         }
     }
@@ -181,6 +197,10 @@ impl Record {
                 };
                 out.push(tag);
                 out.extend_from_slice(&number.to_be_bytes());
+            }
+            Self::LinkFrame { link, bytes } => {
+                out.extend_from_slice(&link.to_be_bytes());
+                out.extend_from_slice(bytes);
             }
             Self::Unknown { payload, .. } => out.extend_from_slice(payload),
         }
@@ -218,6 +238,15 @@ impl Record {
                     other => return Err(format!("exit status tag {other} is unknown")),
                 };
                 Self::Exit { status }
+            }
+            KIND_LINK_FRAME => {
+                let Some((link, bytes)) = payload.split_first_chunk::<8>() else {
+                    return Err("link frame record is shorter than its link id".to_owned());
+                };
+                Self::LinkFrame {
+                    link: LinkId::from_be_bytes(*link),
+                    bytes: bytes.to_vec(),
+                }
             }
             kind => Self::Unknown {
                 kind,
@@ -453,7 +482,7 @@ impl Spool {
     /// make it survive a power loss as well as a crash.
     pub fn append(&mut self, record: &Record) -> Result<Seq, SpoolError> {
         if let Record::Unknown { kind, .. } = record
-            && (KIND_STDOUT..=KIND_EXIT).contains(kind)
+            && (KIND_STDOUT..=KIND_LINK_FRAME).contains(kind)
         {
             return Err(SpoolError::KnownKind { kind: *kind });
         }

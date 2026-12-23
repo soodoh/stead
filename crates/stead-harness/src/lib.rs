@@ -4,10 +4,15 @@
 //! # Modules
 //!
 //! - [`event`]: Normalized Harness events, Subagent scopes, and Harness-native anchors.
-//! - [`command`]: Steady-assigned commands (`prompt` and `interrupt`) and content blocks.
-//! - [`launch`]: Plain-data launch specifications for new and resumed headless sessions.
-//! - [`capabilities`]: Static and live-narrowed capabilities, tested version ranges, and
-//!   the native session synthesis declaration seam.
+//! - [`command`]: Steady-assigned commands and content blocks.
+//! - [`request`]: Approval requests and questions, and their answers.
+//! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, Takeover
+//!   TUIs, one-shot text generation and probes.
+//! - [`capabilities`]: Static and live-narrowed capabilities, access levels, tested version
+//!   ranges, and the native session synthesis declaration seam.
+//! - [`version_notice`]: Notices about Harness versions Stead wasn't tested with.
+//! - [`reader`]: The session reader contract, for catch-up and Migration discovery.
+//! - [`time`]: Instants that Harnesses report.
 //! - [`adapter`]: The sans-IO [`Adapter`] state-machine contract and
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
@@ -24,20 +29,39 @@ pub mod driver;
 pub mod event;
 mod id;
 pub mod launch;
+pub mod reader;
+pub mod request;
+pub mod time;
+pub mod version_notice;
 
 pub use adapter::{
     Adapter, AdapterOutput, ClockTick, ExitRequest, OutputStream, STATE_BLOB_ENVELOPE_VERSION,
     StateBlob, StateError, WriteBytes,
 };
 pub use capabilities::{
-    Capabilities, Capability, HarnessVersion, InvalidVersionRangeError, NativeSessionSynthesis,
-    ParseVersionError, TestedVersionRange, VersionCheck,
+    AccessLevel, Capabilities, Capability, HarnessVersion, InvalidVersionRangeError,
+    NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
 };
 pub use claude::ClaudeAdapter;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{
-    Anchor, AnchorKind, Event, EventKind, MessageId, NativeSessionId, ReasoningId, SubagentScope,
-    ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+    Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
+    NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
 };
-pub use launch::{HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchSpec};
+pub use launch::{
+    HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,
+    OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
+    TakeoverLaunchRequest, UsageWindow,
+};
+pub use reader::{
+    DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,
+    SessionReader,
+};
+pub use request::{
+    ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer, QuestionId,
+    QuestionOption, RequestId,
+};
+pub use time::Timestamp;
+pub use version_notice::{SessionVersionNotice, UntestedHarnessNotice};

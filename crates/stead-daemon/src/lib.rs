@@ -27,6 +27,7 @@ pub mod connections;
 pub mod database;
 pub mod harnesses;
 pub mod hold;
+pub mod hook;
 pub mod listener;
 pub mod lock;
 pub mod logging;
