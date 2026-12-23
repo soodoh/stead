@@ -22,6 +22,8 @@ pub(super) struct SessionFiles {
     pub(super) transcript: PathBuf,
     /// Its Subagents, the ones nearest to the session first.
     pub(super) agents: Vec<Agent>,
+    /// Why the Subagents couldn't all be listed.
+    pub(super) unlisted: Option<ReaderError>,
 }
 
 /// One Subagent's files.
@@ -57,9 +59,7 @@ pub(super) fn session(home: &Path, id: &str) -> Result<Option<SessionFiles>, Rea
         .into_iter()
         .map(|project| project.join(&name))
         .filter(|path| path.is_file());
-    newest(transcripts)
-        .map(|transcript| files(id.to_owned(), transcript))
-        .transpose()
+    Ok(newest(transcripts).map(|transcript| files(id.to_owned(), transcript)))
 }
 
 /// Every session in the home, by id.
@@ -80,11 +80,11 @@ pub(super) fn sessions(home: &Path) -> Result<Vec<SessionFiles>, ReaderError> {
             }
         }
     }
-    transcripts
+    Ok(transcripts
         .into_iter()
         .filter_map(|(id, paths)| Some((id, newest(paths)?)))
         .map(|(id, transcript)| files(id, transcript))
-        .collect()
+        .collect())
 }
 
 /// The same session can be kept under two working directories. The one changed last counts.
@@ -92,21 +92,27 @@ fn newest(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     paths.into_iter().max_by_key(|path| modified(path))
 }
 
-fn files(id: String, transcript: PathBuf) -> Result<SessionFiles, ReaderError> {
+fn files(id: String, transcript: PathBuf) -> SessionFiles {
     let subagents = transcript.with_extension("").join("subagents");
     let mut agents = Vec::new();
-    add_agents(&subagents, None, &mut agents)?;
-    for run in entries(&subagents.join("workflows"))? {
-        if let Some(name) = run.file_name().and_then(|name| name.to_str()) {
-            add_agents(&run, Some(name), &mut agents)?;
-        }
-    }
+    let unlisted = list_agents(&subagents, &mut agents).err();
     agents.sort_by(|a, b| (a.meta.spawn_depth, &a.id).cmp(&(b.meta.spawn_depth, &b.id)));
-    Ok(SessionFiles {
+    SessionFiles {
         id,
         transcript,
         agents,
-    })
+        unlisted,
+    }
+}
+
+fn list_agents(subagents: &Path, agents: &mut Vec<Agent>) -> Result<(), ReaderError> {
+    add_agents(subagents, None, agents)?;
+    for run in entries(&subagents.join("workflows"))? {
+        if let Some(name) = run.file_name().and_then(|name| name.to_str()) {
+            add_agents(&run, Some(name), agents)?;
+        }
+    }
+    Ok(())
 }
 
 fn add_agents(dir: &Path, run: Option<&str>, agents: &mut Vec<Agent>) -> Result<(), ReaderError> {

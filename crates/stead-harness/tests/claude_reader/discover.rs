@@ -68,7 +68,7 @@ fn the_users_title_wins_over_the_generated_one() {
 }
 
 #[test]
-fn a_branch_records_the_session_and_item_it_was_forked_from() {
+fn a_fork_records_the_session_and_item_it_was_forked_from() {
     let home = Home::new();
     home.session(
         SESSION,
@@ -257,4 +257,22 @@ fn snapshot(dir: PathBuf) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files
+}
+
+#[cfg(unix)]
+#[test]
+fn subagents_that_cannot_be_listed_flag_their_session_alone() {
+    let home = Home::new();
+    home.session(SESSION, &[prompt("u1", 0, "Hi")]);
+    home.session(FORK, &[prompt("u2", 1, "Hi")]);
+    let dir = home.project().join(SESSION);
+    fs::create_dir_all(&dir).unwrap();
+    // A link to itself cannot be followed.
+    std::os::unix::fs::symlink("subagents", dir.join("subagents")).unwrap();
+    let sessions = discover(&home);
+    assert!(matches!(
+        sessions[0].flagged,
+        Some(FlagReason::Undecodable { .. })
+    ));
+    assert_eq!(sessions[1].flagged, None);
 }

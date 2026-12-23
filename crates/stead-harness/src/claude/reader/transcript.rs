@@ -13,8 +13,6 @@ use time::format_description::well_known::Rfc3339;
 use crate::claude::wire;
 use crate::time::Timestamp;
 
-use super::millis;
-
 /// How much of a file the growth check reads at first.
 const CHUNK: u64 = 64 * 1024;
 
@@ -34,29 +32,9 @@ pub(super) fn precedes(order: i64, record: &Record) -> bool {
     order < record.order || (order == record.order && holds_tool_result(&record.value))
 }
 
-/// What the growth check needs to know about a record.
-pub(super) struct Line {
-    pub(super) uuid: String,
-    pub(super) timestamp: Option<Timestamp>,
-    value: Value,
-}
-
-impl Line {
-    /// Whether this record, from another file than `anchor`, comes after it.
-    pub(super) fn follows(&self, anchor: &Line, is_main: bool, anchor_is_main: bool) -> bool {
-        let (time, anchor_time) = (millis(self.timestamp), millis(anchor.timestamp));
-        time > anchor_time
-            || (time == anchor_time
-                && ((is_main && holds_tool_result(&self.value))
-                    || (anchor_is_main && !holds_tool_result(&anchor.value))))
-    }
-}
-
-/// The record in one line, if the line is a record of a conversation.
-fn record(line: &[u8]) -> Option<(String, Value)> {
-    let value = parse(line)?;
-    let uuid = value.get("uuid")?.as_str()?.to_owned();
-    Some((uuid, value))
+/// The uuid of a line that is a record of the conversation.
+fn uuid(value: &Value) -> Option<String> {
+    value.get("uuid")?.as_str().map(str::to_owned)
 }
 
 /// Parses a line. A file truncated in place and written on can hold NULs before a record.
@@ -86,27 +64,47 @@ fn lines(path: &Path, mut each: impl FnMut(&[u8])) -> io::Result<()> {
     }
 }
 
-/// Every record of the conversation, in file order, each uuid once.
-pub(super) fn records(path: &Path) -> io::Result<Vec<Record>> {
+/// The records of one transcript's conversation.
+pub(super) struct Records {
+    /// In file order, each uuid once, where it was written last.
+    pub(super) records: Vec<Record>,
+    /// The transcript has lines, and none of them can be read.
+    pub(super) undecodable: bool,
+}
+
+pub(super) fn records(path: &Path) -> io::Result<Records> {
     let mut records = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut order = i64::MIN;
+    let (mut any_line, mut any_json) = (false, false);
     lines(path, |line| {
-        let Some((uuid, value)) = record(line) else {
+        any_line |= !line.trim_ascii().is_empty();
+        let Some(value) = parse(line) else {
             return;
         };
-        if seen.insert(uuid.clone()) {
+        any_json = true;
+        if let Some(uuid) = uuid(&value) {
             let timestamp = timestamp(&value);
-            order = order.max(timestamp.map_or(i64::MIN, Timestamp::unix_millis));
             records.push(Record {
                 uuid,
                 timestamp,
-                order,
+                order: i64::MIN,
                 value,
             });
         }
     })?;
-    Ok(records)
+    // The growth check looks for an anchor from the end, so the last copy is the one that counts.
+    let mut seen = BTreeSet::new();
+    records.reverse();
+    records.retain(|record| seen.insert(record.uuid.clone()));
+    records.reverse();
+    let mut order = i64::MIN;
+    for record in &mut records {
+        order = order.max(record.timestamp.map_or(i64::MIN, Timestamp::unix_millis));
+        record.order = order;
+    }
+    Ok(Records {
+        records,
+        undecodable: any_line && !any_json,
+    })
 }
 
 /// What a transcript says about its session.
@@ -117,7 +115,7 @@ pub(super) struct Summary {
     pub(super) updated_at: Option<Timestamp>,
     pub(super) custom_title: Option<String>,
     pub(super) ai_title: Option<String>,
-    /// The session this one was branched from, and the last item it copied from there.
+    /// The session this one was forked from, and the last item it copied from there.
     pub(super) forked_from: Option<(String, Option<String>)>,
     /// It has lines, and none of them can be read.
     pub(super) undecodable: bool,
@@ -154,7 +152,7 @@ pub(super) fn summary(path: &Path) -> io::Result<Summary> {
                 .forked_from
                 .get_or_insert_with(|| (session.to_owned(), None));
             // Claude copies records that are no part of the conversation too.
-            if matches!(text("type"), Some("user" | "assistant")) && holds_items(&value, true) {
+            if matches!(text("type"), Some("user" | "assistant")) && holds_items(&value) {
                 *last = origin
                     .get("messageUuid")
                     .and_then(Value::as_str)
@@ -187,71 +185,68 @@ pub(super) fn is_placeholder_reply(value: &Value) -> bool {
         && value["message"]["content"][0]["text"] == "No response requested."
 }
 
-/// Whether reading the record can give events, where `in_turns` is false for a Subagent's
-/// record. It has to agree with [`events`](super::events): the growth check counts these records.
-pub(super) fn holds_items(value: &Value, in_turns: bool) -> bool {
+/// Whether reading the record may give events. The growth check looks for these records before
+/// it reads, so it has to be true for every record that [`events`](super::events) reports.
+pub(super) fn holds_items(value: &Value) -> bool {
     match value["type"].as_str() {
-        // Of what is said to a Subagent, only tool results and notifications are events.
-        Some("user") => {
-            !is_added_by_claude(value)
-                && (in_turns
-                    || holds_tool_result(value)
-                    || value["origin"]["kind"] == "task-notification")
-        }
+        Some("user") => holds_tool_result(value) || !is_added_by_claude(value),
         Some("assistant") => !is_placeholder_reply(value),
-        Some("attachment") => {
-            let attachment = &value["attachment"];
-            attachment["type"] == "queued_command"
-                && (in_turns || attachment["commandMode"] == "task-notification")
-        }
-        Some("system") => {
-            in_turns && value["subtype"] == "local_command" && value["content"].is_string()
-        }
+        Some("attachment") => value["attachment"]["type"] == "queued_command",
+        Some("system") => value["subtype"] == "local_command" && value["content"].is_string(),
         Some("progress") => false,
         _ => true,
     }
 }
 
-/// The record with `uuid`, looking from the end of the file.
-pub(super) fn find(path: &Path, uuid: &str) -> io::Result<Option<Line>> {
+/// When the record with `uuid` was written, looking from the end of the file. The outer value
+/// is `None` when the file holds no such record.
+pub(super) fn find(path: &Path, uuid: &str) -> io::Result<Option<Option<Timestamp>>> {
     for line in Backwards::open(path)? {
         let line = line?;
         // Parsing is the expensive part, so only lines that can be it are parsed.
-        if !line.windows(uuid.len()).any(|part| part == uuid.as_bytes()) {
+        if !line
+            .windows(uuid.len().max(1))
+            .any(|part| part == uuid.as_bytes())
+        {
             continue;
         }
-        if let Some((found, value)) = record(&line)
-            && found == uuid
+        if let Some(value) = parse(&line)
+            && self::uuid(&value).as_deref() == Some(uuid)
         {
-            return Ok(Some(Line {
-                uuid: found,
-                timestamp: timestamp(&value),
-                value,
-            }));
+            return Ok(Some(timestamp(&value)));
         }
     }
     Ok(None)
 }
 
-/// Whether the records at the end of the file that `is_after` accepts hold anything.
-pub(super) fn grew(
-    path: &Path,
-    in_turns: bool,
-    is_after: impl Fn(&Line) -> bool,
-) -> io::Result<bool> {
+/// How far a transcript's clock can step back between two of its records. Nearly every step is
+/// a few milliseconds, but Claude writes some records minutes after their time.
+const SKEW_MILLIS: i64 = 10 * 60 * 1000;
+
+/// Whether the end of the file may hold something after the anchor. In the anchor's own file,
+/// that is what follows `anchor`. In another file, it is what is not older than `since`.
+pub(super) fn may_have_grown(path: &Path, anchor: Option<&str>, since: i64) -> io::Result<bool> {
+    let (mut items, mut newer) = (false, anchor.is_some());
     for line in Backwards::open(path)? {
-        let Some((uuid, value)) = record(&line?) else {
+        let Some(value) = parse(&line?) else {
             continue;
         };
-        let line = Line {
-            uuid,
-            timestamp: timestamp(&value),
-            value,
+        let Some(uuid) = self::uuid(&value) else {
+            continue;
         };
-        if !is_after(&line) {
+        if anchor == Some(uuid.as_str()) {
             break;
         }
-        if holds_items(&line.value, in_turns) {
+        if anchor.is_none()
+            && let Some(at) = timestamp(&value)
+        {
+            if at.unix_millis() < since.saturating_sub(SKEW_MILLIS) {
+                break;
+            }
+            newer |= at.unix_millis() >= since;
+        }
+        items |= holds_items(&value);
+        if items && newer {
             return Ok(true);
         }
     }

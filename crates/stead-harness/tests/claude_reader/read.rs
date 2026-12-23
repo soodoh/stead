@@ -3,7 +3,7 @@
 use serde_json::json;
 use stead_harness::claude::ClaudeReader;
 use stead_harness::event::{Anchor, EventKind, NativeSessionId, ToolKind};
-use stead_harness::reader::{ReaderError, SessionReader};
+use stead_harness::reader::{FlagReason, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
@@ -469,5 +469,36 @@ fn a_command_the_tui_records_on_its_own_reads_as_a_turn() {
             "text Branched session @o1",
             "turn_finished completed @o1",
         ]
+    );
+}
+
+#[test]
+fn a_transcript_with_no_readable_line_is_flagged() {
+    let home = Home::new();
+    home.session(SESSION, &[]);
+    home.append(&home.transcript(SESSION), "not json\n");
+    let read = home.reader().read(&NativeSessionId::new(SESSION), None);
+    assert!(
+        matches!(
+            read,
+            Err(ReaderError::Flagged(FlagReason::Undecodable { .. }))
+        ),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn a_subagents_record_inside_the_sessions_transcript_is_not_the_users() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Real"),
+            sidechain("old", prompt("s1", 1, "A task for a Subagent")),
+        ],
+    );
+    assert_eq!(
+        outline(&home.read(None)),
+        ["turn_started @u1", "user Real @u1"]
     );
 }

@@ -44,7 +44,7 @@ use crate::time::Timestamp;
 
 use events::Source;
 use store::{Agent, LiveSessions, SessionFiles};
-use transcript::{Line, Record, Summary};
+use transcript::{Record, Summary};
 
 /// Reads the Harness sessions in one Claude home.
 #[derive(Debug, Clone)]
@@ -69,7 +69,10 @@ impl ClaudeReader {
             ),
             None => (session.as_str(), None),
         };
-        let files = store::session(&self.home, root)?.ok_or_else(not_found)?;
+        let mut files = store::session(&self.home, root)?.ok_or_else(not_found)?;
+        if let Some(error) = files.unlisted.take() {
+            return Err(error);
+        }
         let agent = match agent {
             Some(id) => Some(
                 files
@@ -95,6 +98,11 @@ impl ClaudeReader {
             session_id: NativeSessionId::new(parent),
             at: at.map(Anchor::claude_uuid),
         });
+        if let Some(error) = &files.unlisted {
+            root.flagged = Some(FlagReason::Undecodable {
+                detail: error.to_string(),
+            });
+        }
         root.being_written = running
             || store::recently_changed(&files.transcript)
             || files
@@ -132,9 +140,7 @@ fn describe_from(session: &mut DiscoveredSession, path: &std::path::Path) -> Sum
             session.created_at = summary.created_at;
             session.updated_at = summary.updated_at;
             if summary.undecodable {
-                session.flagged = Some(FlagReason::Undecodable {
-                    detail: "none of its lines is a JSON record".to_owned(),
-                });
+                session.flagged = Some(undecodable());
             }
             summary
         }
@@ -144,6 +150,13 @@ fn describe_from(session: &mut DiscoveredSession, path: &std::path::Path) -> Sum
             });
             Summary::default()
         }
+    }
+}
+
+/// Why a transcript of which no line is JSON can't be read.
+fn undecodable() -> FlagReason {
+    FlagReason::Undecodable {
+        detail: "none of its lines is a JSON record".to_owned(),
     }
 }
 
@@ -185,11 +198,15 @@ impl SessionReader for ClaudeReader {
         let (path, agents) = target.parts();
         let own = target.agent.map(|index| target.files.agents[index].scope());
         let main = transcript::records(path).map_err(|source| io_error(path, source))?;
+        if main.undecodable {
+            return Err(ReaderError::Flagged(undecodable()));
+        }
+        let main = main.records;
         let mut side: Vec<(Record, &Agent)> = Vec::new();
         for agent in agents {
             let records =
                 transcript::records(&agent.path).map_err(|source| io_error(&agent.path, source))?;
-            side.extend(records.into_iter().map(|record| (record, agent)));
+            side.extend(records.records.into_iter().map(|record| (record, agent)));
         }
         // Stable, so each file keeps its own order.
         side.sort_by_key(|(record, _)| record.order);
@@ -232,12 +249,13 @@ impl SessionReader for ClaudeReader {
 }
 
 impl GrowthCheck for ClaudeReader {
-    /// Reads each transcript from its end, back to the anchor or to the records older than it.
+    /// Looks at the end of each transcript, and reads the session only when there may be
+    /// something after the anchor.
     fn has_grown(&self, session: &NativeSessionId, after: &Anchor) -> Result<bool, ReaderError> {
         let target = self.find(session)?;
         let (path, agents) = target.parts();
         let not_found = || ReaderError::AnchorNotFound(after.clone());
-        if after.kind != AnchorKind::ClaudeUuid {
+        if after.kind != AnchorKind::ClaudeUuid || after.value.is_empty() {
             return Err(not_found());
         }
         let files = || std::iter::once(path).chain(agents.iter().map(|agent| agent.path.as_path()));
@@ -245,30 +263,24 @@ impl GrowthCheck for ClaudeReader {
         let mut anchor = None;
         for (index, path) in files().enumerate() {
             let found = transcript::find(path, &after.value).map_err(|err| io_error(path, err))?;
-            if let Some(line) = found {
-                anchor = Some((index, line));
+            if let Some(timestamp) = found {
+                anchor = Some((index, timestamp));
                 break;
             }
         }
-        let (anchor_file, anchor) = anchor.ok_or_else(not_found)?;
+        let (anchor_file, timestamp) = anchor.ok_or_else(not_found)?;
 
         for (index, path) in files().enumerate() {
-            let in_anchor_file = index == anchor_file;
+            let own = (index == anchor_file).then_some(after.value.as_str());
             // A file last changed before the anchor was written holds nothing newer.
-            if !in_anchor_file && store::changed_before(path, anchor.timestamp) {
+            if own.is_none() && store::changed_before(path, timestamp) {
                 continue;
             }
-            let in_turns = index == 0 && target.agent.is_none();
-            let grew = transcript::grew(path, in_turns, |line: &Line| {
-                if in_anchor_file {
-                    line.uuid != after.value
-                } else {
-                    line.follows(&anchor, index == 0, anchor_file == 0)
-                }
-            })
-            .map_err(|err| io_error(path, err))?;
-            if grew {
-                return Ok(true);
+            let may_have = transcript::may_have_grown(path, own, millis(timestamp))
+                .map_err(|err| io_error(path, err))?;
+            // Which records give events depends on what came before them, so reading decides.
+            if may_have {
+                return Ok(!self.read(session, Some(after))?.is_empty());
             }
         }
         Ok(false)

@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::claude::{tools, wire};
+use crate::claude::{BlockKind, tools, wire};
 use crate::command::ContentBlock;
 use crate::event::{
-    Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
-    ToolCallStatus, TurnOutcome,
+    Anchor, Event, EventKind, SubagentOutcome, SubagentScope, ToolCallId, ToolCallStatus,
+    TurnOutcome,
 };
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
@@ -129,6 +129,11 @@ impl Mapper {
 
     fn map(&mut self, at: At, source: &Source<'_>) {
         let value = &source.record.value;
+        // Old versions wrote Subagents' records into the session's transcript, with nothing to
+        // tell their scopes by.
+        if self.has_turns && source.agent.is_none() && value["isSidechain"] == true {
+            return;
+        }
         let scope = source.scope.as_ref();
         if let Some(agent) = source.agent {
             self.announce(&at, agent);
@@ -138,10 +143,10 @@ impl Mapper {
         match value["type"].as_str() {
             Some("user") => self.user(&at, scope, in_turns, value),
             Some("assistant") => self.assistant(&at, scope, in_turns, value),
-            Some("attachment") if transcript::holds_items(value, in_turns) => {
+            Some("attachment") if transcript::holds_items(value) => {
                 self.queued(&at, scope, in_turns, &value["attachment"]);
             }
-            Some("system") if transcript::holds_items(value, in_turns) => {
+            Some("system") if in_turns && transcript::holds_items(value) => {
                 let content = value["content"].as_str().unwrap_or_default();
                 if is_command_output(content) {
                     self.command_output(&at, content);
@@ -334,7 +339,7 @@ impl Mapper {
         .collect::<Vec<_>>()
         .join("\n");
         if !text.is_empty() {
-            self.block(at, None, at.uuid.clone(), Block::Text, text);
+            self.block(at, None, at.uuid.clone(), BlockKind::Text, text);
         }
         self.reply = None;
         self.finish_turn(at, TurnOutcome::Completed);
@@ -366,10 +371,10 @@ impl Mapper {
             match wire::AssistantBlock::deserialize(raw) {
                 Ok(wire::AssistantBlock::Text { text }) => {
                     answered = true;
-                    self.block(at, scope, id, Block::Text, text);
+                    self.block(at, scope, id, BlockKind::Text, text);
                 }
                 Ok(wire::AssistantBlock::Thinking { thinking }) => {
-                    self.block(at, scope, id, Block::Thinking, thinking);
+                    self.block(at, scope, id, BlockKind::Thinking, thinking);
                 }
                 Ok(wire::AssistantBlock::ToolUse { id, name, input }) => {
                     self.start_call(at, scope, ToolCallId::new(id), name, input);
@@ -409,43 +414,15 @@ impl Mapper {
         at: &At,
         scope: Option<&SubagentScope>,
         id: String,
-        block: Block,
+        kind: BlockKind,
         delta: String,
     ) {
         if delta.is_empty() {
             return;
         }
-        let kinds = match block {
-            Block::Text => {
-                let message_id = MessageId::new(id);
-                [
-                    EventKind::AssistantMessageStarted {
-                        message_id: message_id.clone(),
-                    },
-                    EventKind::AssistantTextDelta {
-                        message_id: message_id.clone(),
-                        delta,
-                    },
-                    EventKind::AssistantMessageFinished { message_id },
-                ]
-            }
-            Block::Thinking => {
-                let reasoning_id = ReasoningId::new(id);
-                [
-                    EventKind::ReasoningStarted {
-                        reasoning_id: reasoning_id.clone(),
-                    },
-                    EventKind::ReasoningDelta {
-                        reasoning_id: reasoning_id.clone(),
-                        delta,
-                    },
-                    EventKind::ReasoningFinished { reasoning_id },
-                ]
-            }
-        };
-        for kind in kinds {
-            self.emit(at, scope, kind);
-        }
+        self.emit(at, scope, kind.started(&id));
+        self.emit(at, scope, kind.delta(&id, delta));
+        self.emit(at, scope, kind.finished(&id));
     }
 
     fn start_call(
@@ -591,13 +568,6 @@ impl Mapper {
             self.finish_subagent(at, scope, subagent, outcome.clone(), result.clone());
         }
     }
-}
-
-/// The two kinds of streamed text.
-#[derive(Clone, Copy)]
-enum Block {
-    Text,
-    Thinking,
 }
 
 /// Whether the text is what a command or a `!` line printed.

@@ -6,9 +6,13 @@ use stead_harness::reader::{GrowthCheck, ReaderError};
 
 use crate::home::{Home, SESSION, prompt, sidechain, text, tool_use};
 
+/// Asks the growth check, and holds it to what `read` returns.
 fn grown(home: &Home, after: &str) -> Result<bool, ReaderError> {
-    home.reader()
-        .has_grown(&NativeSessionId::new(SESSION), &Anchor::claude_uuid(after))
+    let session = NativeSessionId::new(SESSION);
+    let anchor = Anchor::claude_uuid(after);
+    let grown = home.reader().has_grown(&session, &anchor)?;
+    assert_eq!(grown, !home.read(Some(after)).is_empty(), "after {after}");
+    Ok(grown)
 }
 
 #[test]
@@ -106,4 +110,74 @@ fn what_gives_no_event_in_a_subagent_is_not_growth() {
     );
     assert_eq!(home.read(Some("s1")), []);
     assert!(!grown(&home, "s1").unwrap());
+}
+
+#[test]
+fn a_subagent_record_written_out_of_order_is_still_growth() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[tool_use("a1", 10, "toolu_1", "Agent", json!({}))],
+    );
+    home.subagent(
+        None,
+        "abc",
+        &json!({"toolUseId": "toolu_1"}),
+        &[
+            sidechain("abc", text("s1", 20, "msg_s", "Later")),
+            sidechain("abc", text("s2", 5, "msg_t", "Stamped earlier")),
+        ],
+    );
+    assert!(grown(&home, "a1").unwrap());
+}
+
+#[test]
+fn another_subagents_record_of_the_same_millisecond_is_growth() {
+    let home = Home::new();
+    home.session(SESSION, &[tool_use("a1", 1, "toolu_1", "Agent", json!({}))]);
+    for (agent, uuid) in [("aaa", "s1"), ("bbb", "s2")] {
+        home.subagent(
+            None,
+            agent,
+            &json!({"toolUseId": "toolu_1"}),
+            &[sidechain(agent, text(uuid, 20, "msg_s", "Same time"))],
+        );
+    }
+    assert!(grown(&home, "s1").unwrap());
+    assert!(!grown(&home, "s2").unwrap());
+}
+
+#[test]
+fn a_workflow_agent_that_has_only_its_task_is_growth() {
+    let home = Home::new();
+    home.session(SESSION, &[text("a1", 1, "msg_1", "Started.")]);
+    home.subagent(
+        Some("wf_1"),
+        "w1",
+        &json!({}),
+        &[sidechain("w1", prompt("s1", 2, "Scout around"))],
+    );
+    assert!(grown(&home, "a1").unwrap());
+}
+
+#[test]
+fn records_that_read_as_nothing_are_not_growth() {
+    let home = Home::new();
+    let mut peer = prompt("p1", 2, "A message from another agent");
+    peer["origin"] = json!({"kind": "peer"});
+    home.session(SESSION, &[text("a1", 1, "msg_1", "Hello"), peer]);
+    // Complete but for its newline, so Claude is still writing it.
+    let path = home.transcript(SESSION);
+    home.append(&path, &prompt("u2", 3, "Unfinished").to_string());
+    assert!(!grown(&home, "a1").unwrap());
+}
+
+#[test]
+fn an_empty_anchor_is_not_in_the_session() {
+    let home = Home::new();
+    home.session(SESSION, &[prompt("u1", 0, "Hi")]);
+    assert!(matches!(
+        grown(&home, ""),
+        Err(ReaderError::AnchorNotFound(_))
+    ));
 }
