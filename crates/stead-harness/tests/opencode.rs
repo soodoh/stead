@@ -1152,6 +1152,9 @@ fn a_1x_prompt_sent_while_a_step_ran_stays_in_its_turn() {
 /// permission, and a dismissed question.
 const REJECTED: &str = "The user rejected permission to use this specific tool call.";
 const DISMISSED: &str = "The user dismissed this question";
+/// A rejection with feedback, which opencode goes on after.
+const CORRECTED: &str = "The user rejected permission to use this specific tool call with the \
+                         following feedback: use rg";
 
 /// Adds a step of a 1.x session whose tool call failed with `error`. The call got its result, and
 /// the step ended, at `time + 2`.
@@ -1238,10 +1241,8 @@ fn a_1x_turn_that_the_user_stopped_by_rejecting_a_call_ends_at_the_next_prompt()
 
 #[test]
 fn a_1x_turn_that_went_on_after_a_rejection_stays_one_turn() {
-    let feedback = "The user rejected permission to use this specific tool call with the \
-                    following feedback: use rg";
     // With `experimental.continue_loop_on_deny`, opencode makes another step after a rejection.
-    for error in [REJECTED, DISMISSED, feedback] {
+    for error in [REJECTED, DISMISSED, CORRECTED] {
         let home = Home::recorded(V1);
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
@@ -1258,6 +1259,7 @@ fn a_1x_turn_that_went_on_after_a_rejection_stays_one_turn() {
             [TurnOutcome::Completed],
             "{error}"
         );
+        check_home(&home.reader());
     }
 }
 
@@ -1267,19 +1269,18 @@ fn a_1x_rejection_with_feedback_does_not_end_the_turn() {
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
     let time = now();
-    let error = "The user rejected permission to use this specific tool call with the \
-                 following feedback: use rg";
     say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-    fail_a_call_in_1x(&home, &main, "corrected", time + 1, "tool-calls", error);
-    say_in_1x(&home, &main, "queued", time + 10, &json!({"role": "user"}));
+    fail_a_call_in_1x(&home, &main, "corrected", time + 1, "tool-calls", CORRECTED);
+    say_in_1x(&home, &main, "more", time + 10, &json!({"role": "user"}));
 
     let events = home.read(&main);
-    assert_eq!(prompts(&events[before..]), ["first", "queued"]);
+    assert_eq!(prompts(&events[before..]), ["first", "more"]);
     assert_eq!(outcomes(&events[before..]), []);
+    check_home(&home.reader());
 }
 
 #[test]
-fn a_1x_prompt_queued_before_the_user_rejected_a_call_stays_in_that_turn() {
+fn a_1x_prompt_sent_before_the_user_rejected_a_call_stays_in_that_turn() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
@@ -1294,7 +1295,13 @@ fn a_1x_prompt_queued_before_the_user_rejected_a_call_stays_in_that_turn() {
         REJECTED,
     );
     // Sent while the step, made at `time + 1`, waited for the user until `time + 3`.
-    say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
+    say_in_1x(
+        &home,
+        &main,
+        "meanwhile",
+        time + 2,
+        &json!({"role": "user"}),
+    );
     say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
     answer_in_1x(&home, &main, "answer", time + 11);
 
@@ -1304,7 +1311,7 @@ fn a_1x_prompt_queued_before_the_user_rejected_a_call_stays_in_that_turn() {
         .iter()
         .position(|kind| kind == "turn_finished")
         .unwrap();
-    assert_eq!(prompts(&events[before..][..ended]), ["first", "queued"]);
+    assert_eq!(prompts(&events[before..][..ended]), ["first", "meanwhile"]);
     assert_eq!(prompts(&events[before..][ended..]), ["next"]);
     assert_eq!(
         outcomes(&events[before..]),

@@ -66,7 +66,7 @@ fn turn_part(message: &Message) -> Option<&Body> {
 /// Whether the model had nothing more to do after this step.
 fn is_answer(step: &Assistant) -> bool {
     step.error.is_some()
-        || step.turned_down.is_some()
+        || step.turned_down_at.is_some()
         || step
             .finish
             .as_deref()
@@ -82,7 +82,7 @@ fn outcome_of(step: Option<&Assistant>) -> TurnOutcome {
         (Some(error), _) if !error.aborted => TurnOutcome::Failed {
             error: error.message.clone(),
         },
-        (None, Some("stop" | "length")) if step.turned_down.is_none() => TurnOutcome::Completed,
+        (None, Some("stop" | "length")) if step.turned_down_at.is_none() => TurnOutcome::Completed,
         _ => TurnOutcome::Interrupted,
     }
 }
@@ -310,29 +310,25 @@ impl Teller<'_> {
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the
             // user spoke next. After a call the user turned down, a prompt from before that step
-            // ended was queued while opencode worked, so only a later one ends it. Where the
+            // ended was sent while opencode worked, so only a later one ends it. Where the
             // messages end, only an answer ends it, or for a Subagent the call that waited for it
             // or a later prompt above it: opencode may still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let next_in_turn = messages[index + 1..]
                     .iter()
                     .find(|message| turn_part(message).is_some());
+                let answered = matches!(&message.body, Body::Assistant(step) if is_answer(step));
                 let ends = match next_in_turn {
                     Some(next) if matches!(next.body, Body::User(_)) => {
-                        match last_step.and_then(|step| step.turned_down) {
+                        match last_step.and_then(|step| step.turned_down_at) {
                             Some(stopped) => next.created >= stopped,
-                            None => {
-                                abandoned
-                                    || matches!(&message.body, Body::Assistant(step) if is_answer(step))
-                            }
+                            None => abandoned || answered,
                         }
                     }
                     Some(_) => false,
                     None => {
                         self.is_over()
-                            || !self.source.being_written
-                                && (matches!(&message.body, Body::Assistant(step) if is_answer(step))
-                                    || self.is_prompted_past())
+                            || !self.source.being_written && (answered || self.is_prompted_past())
                     }
                 };
                 if ends {

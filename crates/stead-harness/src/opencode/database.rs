@@ -93,7 +93,7 @@ pub(super) struct Assistant {
     pub(super) error: Option<Failure>,
     /// When the step ended, if the user turned down one of its calls in a 1.x session. opencode
     /// then stops, unless `experimental.continue_loop_on_deny` is set.
-    pub(super) turned_down: Option<i64>,
+    pub(super) turned_down_at: Option<i64>,
 }
 
 pub(super) struct Failure {
@@ -610,7 +610,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
                         aborted: error.kind == "aborted",
                         message: error.message,
                     }),
-                    turned_down: None,
+                    turned_down_at: None,
                 };
                 assistant(step)
             }
@@ -761,7 +761,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
                 let turned_down = parts.iter().any(is_turned_down);
                 let step = Assistant {
-                    turned_down: data["time"]["completed"].as_i64().filter(|_| turned_down),
+                    turned_down_at: data["time"]["completed"].as_i64().filter(|_| turned_down),
                     parts,
                     completed: is_completed(&data),
                     finish: step.finish,
