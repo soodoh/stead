@@ -1,8 +1,8 @@
 //! The reader of Gemini CLI's sessions, which serves Migration.
 //!
 //! A Gemini home is what Gemini CLI gets as `GEMINI_CLI_HOME`: the directory that holds
-//! `.gemini`. Each project has a directory under `.gemini/tmp/`, named after it or, by older
-//! versions, after a hash of its path, with:
+//! `.gemini`. Each project has a directory under `.gemini/tmp/` (`.cache/.gemini/tmp/` under
+//! the macOS sandbox), named after it or, by older versions, after a hash of its path, with:
 //!
 //! - `.project_root`, the project's path, which the hashed directories lack;
 //! - `chats/session-<time>-<id>.jsonl`, one log per session, or `.json` with the whole
@@ -10,6 +10,9 @@
 //! - `chats/<session id>/<agent id>.jsonl`, the logs of the Subagents that the session ran.
 //!
 //! The files are only ever read.
+//!
+//! Gemini CLI compresses a long history into a summary and removes what it summarized. The
+//! reader keeps the conversation and leaves the summary out.
 
 mod chat;
 mod discovery;
@@ -46,7 +49,12 @@ impl GeminiReader {
     }
 
     fn projects(&self) -> Result<Vec<Project>, ReaderError> {
-        chat::projects(&self.home.join(".gemini").join("tmp"))
+        let mut projects = Vec::new();
+        // Under the macOS sandbox, Gemini CLI keeps its sessions below `.cache`.
+        for dir in [".gemini/tmp", ".cache/.gemini/tmp"] {
+            projects.extend(chat::projects(&self.home.join(dir))?);
+        }
+        Ok(projects)
     }
 }
 

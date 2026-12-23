@@ -9,9 +9,13 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use super::events;
 use crate::event::NativeSessionId;
 use crate::reader::{FlagReason, ReaderError};
 use crate::time::Timestamp;
+
+/// What Gemini CLI writes as the model's answer to the summary of a compressed history.
+const SUMMARIZED: &str = "Got it. Thanks for the additional context!";
 
 /// One project's directory under `.gemini/tmp/`.
 pub(super) struct Project {
@@ -37,6 +41,8 @@ pub(super) struct Chat {
     /// The messages that are still part of the conversation, in order.
     order: Vec<String>,
     messages: HashMap<String, Value>,
+    /// The messages added since the last record that wasn't a message.
+    added: Vec<String>,
 }
 
 impl Chat {
@@ -58,10 +64,17 @@ impl Chat {
         let Value::Object(mut record) = record else {
             return;
         };
+        if record.get("id").is_none_or(|id| !id.is_string()) {
+            // Keeps what was added for the `$patch` that follows it.
+            if !record.contains_key("$patch") {
+                self.added.clear();
+            }
+        }
         if let Some(id) = record.get("$rewindTo").and_then(Value::as_str) {
             self.rewind_to(id);
         } else if let Some(patch) = record.get("$patch") {
             self.patch(patch);
+            self.added.clear();
         } else if record.get("id").is_some_and(Value::is_string) {
             self.upsert(Value::Object(record));
         } else if let Some(Value::Object(mut update)) = record.remove("$set") {
@@ -91,10 +104,16 @@ impl Chat {
         for update in list("updates") {
             self.patch_message(update);
         }
-        for id in list("removeIds").filter_map(Value::as_str) {
-            if self.messages.remove(id).is_some() {
-                self.order.retain(|known| known != id);
+        if list("removeIds").next().is_some() && self.has_added_summary() {
+            // Gemini CLI replaced the history with a summary of it and copies of the latest
+            // messages. What was said stays, and the replacement goes.
+            for id in std::mem::take(&mut self.added) {
+                self.remove(&id);
             }
+            return;
+        }
+        for id in list("removeIds").filter_map(Value::as_str) {
+            self.remove(id);
         }
         // The messages it names move to the end, in the order it gives.
         let moved: Vec<String> = list("orderIds")
@@ -105,6 +124,22 @@ impl Chat {
         let named: HashSet<&str> = moved.iter().map(String::as_str).collect();
         self.order.retain(|id| !named.contains(id.as_str()));
         self.order.extend(moved);
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.messages.remove(id).is_some() {
+            self.order.retain(|known| known != id);
+        }
+    }
+
+    /// Whether the messages just added hold what Gemini CLI puts after a summary.
+    fn has_added_summary(&self) -> bool {
+        self.added
+            .iter()
+            .filter_map(|id| self.messages.get(id))
+            .any(|message| {
+                message["type"] == "gemini" && events::text(&message["content"]) == SUMMARIZED
+            })
     }
 
     /// Replaces a message's content, and the results of its tool calls.
@@ -146,6 +181,7 @@ impl Chat {
             return;
         };
         if self.messages.insert(id.clone(), message).is_none() {
+            self.added.push(id.clone());
             self.order.push(id);
         }
     }
@@ -153,7 +189,9 @@ impl Chat {
 
 /// Reads and replays a chat file.
 pub(super) fn load(path: &Path) -> Result<Chat, ReaderError> {
-    let text = fs::read_to_string(path).map_err(|source| io_error(path, source))?;
+    let bytes = fs::read(path).map_err(|source| io_error(path, source))?;
+    // A write that was cut off can end inside a character, which costs only its line.
+    let text = String::from_utf8_lossy(&bytes);
     let mut chat = Chat::default();
     // A `.json` file is one record, which may span lines.
     if let Ok(record) = serde_json::from_str(&text) {
@@ -183,15 +221,27 @@ pub(super) fn projects(tmp: &Path) -> Result<Vec<Project>, ReaderError> {
             continue;
         }
         let mut files = Vec::new();
-        for entry in entries(&dir.join("chats"))? {
-            if entry.is_dir() {
-                let parent = entry.file_name().and_then(|name| name.to_str());
-                for child in entries(&entry)? {
-                    files.extend(chat_file(child, parent.map(str::to_owned)));
+        let chats = dir.join("chats");
+        match entries(&chats) {
+            Ok(found) => {
+                for entry in found {
+                    if !entry.is_dir() {
+                        files.extend(chat_file(entry, None));
+                        continue;
+                    }
+                    let parent = entry.file_name().and_then(|name| name.to_str());
+                    let parent = parent.map(str::to_owned);
+                    match entries(&entry) {
+                        Ok(children) => {
+                            for child in children {
+                                files.extend(chat_file(child, parent.clone()));
+                            }
+                        }
+                        Err(_) => files.extend(unlisted(entry, &dir, parent.clone())),
+                    }
                 }
-            } else {
-                files.extend(chat_file(entry, None));
             }
+            Err(_) => files.extend(unlisted(chats, &dir, None)),
         }
         let root = fs::read_to_string(dir.join(".project_root"))
             .ok()
@@ -200,6 +250,21 @@ pub(super) fn projects(tmp: &Path) -> Result<Vec<Project>, ReaderError> {
         projects.push(Project { root, files });
     }
     Ok(projects)
+}
+
+/// Stands for a directory that can't be listed, so that discovery flags it. Reading it
+/// says why.
+fn unlisted(path: PathBuf, project: &Path, parent_dir: Option<String>) -> Option<ChatFile> {
+    let id = format!(
+        "{}/{}",
+        project.file_name()?.to_str()?,
+        path.file_name()?.to_str()?
+    );
+    Some(ChatFile {
+        path,
+        parent_dir,
+        id,
+    })
 }
 
 /// The paths in a directory, sorted, or none where there is no such directory.

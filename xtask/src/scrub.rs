@@ -844,8 +844,10 @@ mod tests {
             .unwrap()
             .join("crates/stead-harness/fixtures");
         let mut checked = 0;
-        // Gemini CLI fixtures are sets of session files, checked a set at a time.
-        for version in std::fs::read_dir(root.join("gemini")).unwrap() {
+        // Gemini CLI fixtures are sets of session files, checked a set at a time. Every
+        // other file is a transcript.
+        let gemini = root.join("gemini");
+        for version in std::fs::read_dir(&gemini).unwrap() {
             for scenario in std::fs::read_dir(version.unwrap().path()).unwrap() {
                 let scenario = scenario.unwrap().path();
                 if !scenario.is_dir() {
@@ -863,12 +865,14 @@ mod tests {
         }
         assert!(checked >= 3, "found only {checked} session files");
         checked = 0;
-        let mut dirs = vec![root.join("claude")];
+        let mut dirs = vec![root];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    dirs.push(path);
+                    if path != gemini {
+                        dirs.push(path);
+                    }
                 } else if is_transcript(&path) {
                     let text = std::fs::read_to_string(&path).unwrap();
                     assert_eq!(transcript(&text, &[]).unwrap(), text, "{}", path.display());

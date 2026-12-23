@@ -18,7 +18,12 @@ use crate::time::Timestamp;
 const INTERRUPTED: &str = "[The previous response was interrupted before it completed.]";
 
 /// How the context that Gemini CLI adds to a user message starts.
-const INJECTED: &[&str] = &["<session_context>", "<hook_context>"];
+const INJECTED: &[&str] = &[
+    "<session_context>",
+    "<hook_context>",
+    "Here is the user's editor context",
+    "Here is a summary of changes in the user's editor context",
+];
 
 /// The events of the session that `file` logs as `chat`, with those of its Subagents inside
 /// the calls that started them.
@@ -26,7 +31,7 @@ pub(super) fn map(project: &Project, file: &ChatFile, chat: &Chat) -> Vec<Sessio
     let mut mapper = Mapper {
         project,
         // A Subagent's own Subagents are logged beside it, under the main session's id.
-        children: file
+        subagents_dir: file
             .parent_dir
             .clone()
             .unwrap_or_else(|| dir_name(&file.id)),
@@ -71,7 +76,7 @@ impl Source {
 
 /// The Turn that is open.
 struct Turn {
-    last: Source,
+    last_source: Source,
     /// How it ends if nothing more comes.
     outcome: TurnOutcome,
 }
@@ -79,7 +84,7 @@ struct Turn {
 struct Mapper<'a> {
     project: &'a Project,
     /// The directory under `chats/` with the Subagents' logs.
-    children: String,
+    subagents_dir: String,
     /// The sessions already mapped, so that no log is mapped twice.
     visited: HashSet<String>,
     events: Vec<SessionEvent>,
@@ -123,7 +128,7 @@ impl Mapper<'_> {
             self.emit(source, None, EventKind::TurnStarted);
         }
         self.turn = Some(Turn {
-            last: source.clone(),
+            last_source: source.clone(),
             outcome,
         });
     }
@@ -131,19 +136,20 @@ impl Mapper<'_> {
     fn finish_turn(&mut self) {
         if let Some(turn) = self.turn.take() {
             let outcome = turn.outcome;
-            self.emit(&turn.last, None, EventKind::TurnFinished { outcome });
+            self.emit(&turn.last_source, None, EventKind::TurnFinished { outcome });
         }
     }
 
     fn user_message(&mut self, source: &Source, message: &Value) {
+        // The results of tool calls belong to the reply that made them.
+        if !responses(&message["content"]).is_empty() {
+            if let Some(turn) = &mut self.turn {
+                turn.last_source = source.clone();
+            }
+            return;
+        }
         let content = user_content(message);
         if content.is_empty() {
-            // The results of tool calls, which belong to the reply that made them.
-            if let Some(turn) = &mut self.turn
-                && !responses(&message["content"]).is_empty()
-            {
-                turn.last = source.clone();
-            }
             return;
         }
         self.finish_turn();
@@ -165,14 +171,14 @@ impl Mapper<'_> {
         later: &[&Value],
         scope: Option<&SubagentScope>,
     ) {
-        let text = text(&message["content"]);
+        let text = Some(text(&message["content"]))
+            .filter(|text| text != INTERRUPTED)
+            .unwrap_or_default();
         let calls = calls(message);
         if scope.is_none() {
             // A Subagent answers by calling `complete_task`.
-            let answered = (calls.is_empty() && !text.is_empty() && text != INTERRUPTED)
-                || calls
-                    .iter()
-                    .any(|call| call["name"] == "complete_task" && call["status"] == "success");
+            let answered =
+                (calls.is_empty() && !text.is_empty()) || calls.iter().any(completes_task);
             let outcome = if answered {
                 TurnOutcome::Completed
             } else {
@@ -279,7 +285,7 @@ impl Mapper<'_> {
             return;
         }
         let file = self.project.files.iter().find(|file| {
-            file.id == agent && file.parent_dir.as_deref() == Some(self.children.as_str())
+            file.id == agent && file.parent_dir.as_deref() == Some(self.subagents_dir.as_str())
         });
         // A log that is gone or can't be read leaves the call and its result.
         let chat = file.and_then(|file| chat::load(&file.path).ok());
@@ -292,10 +298,7 @@ impl Mapper<'_> {
             .as_str()
             .or_else(|| call["name"].as_str())
             .map(str::to_owned);
-        let description = prompt
-            .as_deref()
-            .and_then(|prompt| prompt.trim().lines().next())
-            .map(str::to_owned)
+        let description = first_line(prompt.as_deref())
             .or_else(|| agent_type.clone())
             .unwrap_or_default();
         let subagent = SubagentScope::new(agent);
@@ -336,7 +339,7 @@ impl Mapper<'_> {
             .project
             .files
             .iter()
-            .filter(|file| file.parent_dir.as_deref() == Some(self.children.as_str()))
+            .filter(|file| file.parent_dir.as_deref() == Some(self.subagents_dir.as_str()))
             .filter(|file| !self.visited.contains(&file.id))
             .filter_map(|file| {
                 let chat = chat::load(&file.path).ok()?;
@@ -377,11 +380,7 @@ impl Mapper<'_> {
 
             let subagent = SubagentScope::new(agent);
             let prompt = prompt(&chat);
-            let description = prompt
-                .as_deref()
-                .and_then(|prompt| prompt.trim().lines().next())
-                .unwrap_or_default()
-                .to_owned();
+            let description = first_line(prompt.as_deref()).unwrap_or_default();
             let began = EventKind::SubagentStarted {
                 subagent: subagent.clone(),
                 call_id: None,
@@ -394,7 +393,7 @@ impl Mapper<'_> {
             let completed = chat
                 .messages()
                 .flat_map(calls)
-                .any(|call| call["name"] == "complete_task" && call["status"] == "success");
+                .any(|call| completes_task(&call));
             let outcome = if completed {
                 SubagentOutcome::Completed
             } else {
@@ -420,9 +419,18 @@ fn parts(content: &Value) -> Vec<Value> {
         part => vec![part.clone()],
     }
 }
+/// Whether a call handed a Subagent's result to the session that started it.
+fn completes_task(call: &Value) -> bool {
+    call["name"] == "complete_task" && call["status"] == "success"
+}
+
+/// The first line of a Subagent's prompt, which describes its task.
+fn first_line(prompt: Option<&str>) -> Option<String> {
+    prompt?.trim().lines().next().map(str::to_owned)
+}
 
 /// The text of a content, without the model's thoughts.
-fn text(content: &Value) -> String {
+pub(super) fn text(content: &Value) -> String {
     parts(content)
         .iter()
         .filter(|part| part["thought"] != true)

@@ -786,3 +786,157 @@ fn thoughts_attachments_and_what_the_user_typed_are_read() {
         ]
     );
 }
+
+/// A message as Gemini CLI records one that it rebuilds from its history.
+fn rebuilt(id: &str, kind: &str, text: &str) -> Value {
+    json!({ "id": id, "type": kind, "content": [{ "text": text }] })
+}
+
+#[test]
+fn compression_keeps_the_conversation_that_it_summarized() {
+    let home = Home::new();
+    let session = json!({ "$set": { "sessionId": "a" } });
+    let noted = json!({ "$set": { "lastUpdated": "2026-12-23T10:00:03.000Z" } });
+    let summary = "<state_snapshot>what happened</state_snapshot>";
+    let ack = "Got it. Thanks for the additional context!";
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "first"),
+            noted.clone(),
+            gemini("2", "one"),
+            noted.clone(),
+            // The summary, its acknowledgment and copies of the latest messages replace the
+            // history.
+            session.clone(),
+            rebuilt("s", "user", summary),
+            rebuilt("k", "gemini", ack),
+            rebuilt("1b", "user", "first"),
+            json!({ "$patch": { "removeIds": ["1", "2"] } }),
+            user("3", "second"),
+            noted.clone(),
+            gemini("4", "two"),
+            noted,
+            // And again later.
+            session,
+            rebuilt("s2", "user", summary),
+            rebuilt("k2", "gemini", ack),
+            json!({ "$patch": { "removeIds": ["s", "k", "1b", "3", "4"] } }),
+            user("5", "third"),
+        ],
+    );
+
+    assert_eq!(
+        said(&home.read("a")),
+        [
+            "user first",
+            "gemini one",
+            "user second",
+            "gemini two",
+            "user third"
+        ]
+    );
+}
+
+#[test]
+fn what_comes_with_a_tool_result_is_no_user_message() {
+    let home = Home::new();
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "look at it"),
+            calling("2", "c", "success"),
+            // Models before Gemini 3 get a file that a tool read beside its response.
+            json!({ "id": "3", "type": "user", "content": [
+                response("c", "output", "Binary content provided"),
+                { "inlineData": { "mimeType": "image/png", "data": "AA==" } },
+            ] }),
+            gemini("4", "a cat"),
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(said(&events), ["user look at it", "gemini a cat"]);
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+}
+
+#[test]
+fn what_gemini_writes_itself_is_no_part_of_the_conversation() {
+    let home = Home::new();
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user(
+                "0",
+                "Here is the user's editor context as a JSON object. This is for your information only.",
+            ),
+            user("1", "go"),
+            user(
+                "2",
+                "Here is a summary of changes in the user's editor context, in JSON format.",
+            ),
+            gemini("3", "[The previous response was interrupted before it completed.]"),
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(said(&events), ["user go"]);
+    assert_eq!(outcomes(&events), [TurnOutcome::Interrupted]);
+}
+
+#[test]
+fn a_write_cut_off_inside_a_character_costs_only_its_line() {
+    let home = Home::new();
+    let lines = format!("{}\n{}\n", header("a"), user("1", "hi"));
+    let mut bytes = lines.into_bytes();
+    bytes.extend(b"{\"id\":\"2\",\"content\":\"\xe2\x80");
+    home.write("work/chats/session-a.jsonl", "");
+    fs::write(
+        home.0.path().join(".gemini/tmp/work/chats/session-a.jsonl"),
+        bytes,
+    )
+    .unwrap();
+
+    assert_eq!(said(&home.read("a")), ["user hi"]);
+}
+
+#[test]
+fn sessions_recorded_under_the_macos_sandbox_are_found() {
+    let home = Home::new();
+    let chats = home.0.path().join(".cache/.gemini/tmp/work/chats");
+    fs::create_dir_all(&chats).unwrap();
+    let lines = format!("{}\n{}\n", header("a"), user("1", "hi"));
+    fs::write(chats.join("session-a.jsonl"), lines).unwrap();
+
+    assert_eq!(home.reader().discover().unwrap().len(), 1);
+    assert_eq!(said(&home.read("a")), ["user hi"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_listed_is_flagged_and_hides_no_other_session() {
+    let home = Home::new();
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[header("a"), user("1", "hi")],
+    );
+    home.write("broken/.project_root", "/home/user/broken");
+    // A link to itself, which not even root can list.
+    let chats = home.0.path().join(".gemini/tmp/broken/chats");
+    std::os::unix::fs::symlink(&chats, &chats).unwrap();
+
+    let found = home.reader().discover().unwrap();
+
+    let ids: Vec<&str> = found.iter().map(|it| it.session_id.as_str()).collect();
+    assert_eq!(ids, ["a", "broken/chats"]);
+    assert!(matches!(
+        found[1].flagged,
+        Some(FlagReason::Undecodable { .. })
+    ));
+    assert_eq!(said(&home.read("a")), ["user hi"]);
+}
