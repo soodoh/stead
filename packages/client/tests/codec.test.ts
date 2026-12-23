@@ -119,6 +119,49 @@ describe("wire codec", () => {
 		});
 	});
 
+	test("decodes the items of a thread_log_page response", () => {
+		const page = (items: unknown, hasOlder: unknown) =>
+			JSON.stringify({
+				type: "response",
+				id: 1,
+				result: { type: "thread_log_page", items, has_older: hasOlder },
+			});
+		const common = {
+			id: "a",
+			session_index: 0,
+			origin: "live" as const,
+		};
+
+		expect(
+			decodeFrame(page([{ ...common, type: "recipe", n: 1 }], true)),
+		).toEqual({
+			kind: "control",
+			frame: {
+				type: "response",
+				id: 1,
+				result: {
+					type: "thread_log_page",
+					items: [
+						{
+							...common,
+							type: "unknown",
+							name: "recipe",
+							raw: { type: "recipe", n: 1 },
+						},
+					],
+					has_older: true,
+				},
+			},
+		});
+		for (const malformed of [
+			page([{ ...common, type: "assistant_message" }], true),
+			page("none", true),
+			page([], "yes"),
+		]) {
+			expect(() => decodeFrame(malformed)).toThrow(CodecError);
+		}
+	});
+
 	test("rejects malformed or unknown JSON control frames", () => {
 		for (const input of [
 			"not json",

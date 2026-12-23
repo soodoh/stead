@@ -220,6 +220,7 @@ fn every_request_is_recorded_including_those_the_session_answers() {
                 stream: Stream::ThreadLog {
                     thread_id,
                     cursor: None,
+                    tail: None,
                 },
             },
             RequestBody::TestIncrement,

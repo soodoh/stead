@@ -16,7 +16,7 @@ use stead_protocol::server::{
 };
 use stead_protocol::stream::{Cursor, Stream};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::{Entry, ThreadId};
+use stead_protocol::thread_log::{Entry, Items, ThreadId};
 use stead_protocol::{ControlFrame, Nonce, Timestamp};
 
 /// Steady core with one blank Terminal, which records the attaches and detaches it is told of.
@@ -85,6 +85,10 @@ impl ThreadLogSource for Steady {
     }
 
     fn thread_log_snapshot(&mut self, _: &ThreadId) -> Option<ThreadLogSnapshot> {
+        None
+    }
+
+    fn thread_log_items_at(&mut self, _: &ThreadId, _: &Cursor) -> Option<Items> {
         None
     }
 }

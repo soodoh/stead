@@ -110,15 +110,37 @@ pub fn run(script: &Script) -> Result<(), String> {
                 client.request_with_client_request_id(body, *client_request_id);
             }
             Step::Action {
-                action: Action::Subscribe { thread_id, cursor },
+                action:
+                    Action::Subscribe {
+                        thread_id,
+                        cursor,
+                        tail,
+                    },
             } => {
-                client.subscribe_thread_log(thread_id.clone(), *cursor);
+                match (cursor, tail) {
+                    (_, None) => client.subscribe_thread_log(thread_id.clone(), *cursor),
+                    (None, Some(tail)) => {
+                        client.subscribe_thread_log_tail(thread_id.clone(), *tail)
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "line {line}: the client subscribes from a cursor or to a tail, not both"
+                        ));
+                    }
+                };
             }
             Step::Action {
                 action: Action::SubscribeEnvironmentIndex,
             } => {
                 client.subscribe_environment_index();
             }
+            Step::Action {
+                action:
+                    Action::LoadOlder {
+                        subscription_id,
+                        limit,
+                    },
+            } => client.load_older(*subscription_id, *limit),
             Step::Action {
                 action: Action::Unsubscribe { subscription_id },
             } => client.unsubscribe(*subscription_id),

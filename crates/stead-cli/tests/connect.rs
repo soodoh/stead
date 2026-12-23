@@ -416,10 +416,11 @@ fn reconnect_after_crash_triggers_auto_start_after_two_failed_attempts() {
 
 #[test]
 fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
-    // Steady must come back between the first and the second reconnect attempt. A loaded
-    // machine can wake the test too late for that, which shows nothing about auto-start, so
-    // the test then tries again with longer waits.
-    let restarted_in_time = [40, 160, 640, 2560]
+    // Steady must come back between the first and the second reconnect attempt. The waits are
+    // long so that a loaded machine can oversleep and still bring it back in time. One that
+    // wakes the test too late even so shows nothing about auto-start, so the test then tries
+    // again with longer waits.
+    let restarted_in_time = [500, 2000]
         .into_iter()
         .any(|millis| restart_between_reconnect_attempts(Duration::from_millis(millis)));
     assert!(

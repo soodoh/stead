@@ -23,7 +23,7 @@ use stead_protocol::server::{
 };
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::{Entry, ThreadId};
+use stead_protocol::thread_log::{Entry, Items, ThreadId};
 use stead_protocol::{ControlFrame, Nonce, Timestamp, Ulid};
 
 const ENVIRONMENT_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -126,6 +126,10 @@ impl ThreadLogSource for Steady {
     }
 
     fn thread_log_snapshot(&mut self, _: &ThreadId) -> Option<ThreadLogSnapshot> {
+        None
+    }
+
+    fn thread_log_items_at(&mut self, _: &ThreadId, _: &Cursor) -> Option<Items> {
         None
     }
 }

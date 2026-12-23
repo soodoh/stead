@@ -173,6 +173,12 @@ impl ThreadLogSetup {
             seq,
         }
     }
+
+    /// The fold of every entry up to `seq`.
+    fn items_at(&self, seq: u64) -> Items {
+        let entries = self.entries.iter().filter(|entry| entry.seq <= seq);
+        entries.fold(Items::new(), fold)
+    }
 }
 
 impl ThreadLogSource for InMemorySteady {
@@ -205,9 +211,17 @@ impl ThreadLogSource for InMemorySteady {
         let log = storage.thread_logs.get(thread_id)?;
         let mut cursor = log.head();
         cursor.seq = log.snapshot_seq.unwrap_or(cursor.seq);
-        let entries = log.entries.iter().filter(|entry| entry.seq <= cursor.seq);
-        let items = entries.fold(Items::new(), fold);
+        let items = log.items_at(cursor.seq);
         Some(ThreadLogSnapshot { cursor, items })
+    }
+
+    fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items> {
+        let storage = self.storage.borrow();
+        let log = storage
+            .thread_logs
+            .get(thread_id)
+            .filter(|log| log.epoch == cursor.epoch)?;
+        Some(log.items_at(cursor.seq))
     }
 }
 
@@ -553,6 +567,7 @@ pub fn run(script: &Script) -> Result<(), String> {
                     Action::Request { .. }
                     | Action::Subscribe { .. }
                     | Action::SubscribeEnvironmentIndex
+                    | Action::LoadOlder { .. }
                     | Action::Unsubscribe { .. }
                     | Action::AttachTerminal { .. }
                     | Action::TerminalInput { .. }

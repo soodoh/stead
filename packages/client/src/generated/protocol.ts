@@ -205,7 +205,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "item_too_large" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
 
 /**
  * Why a Handoff was needed.
@@ -760,7 +760,19 @@ stream: Stream, } | { "type": "unsubscribe",
 /**
  * The subscription to end.
  */
-subscription_id: number, } | { "type": "terminal_resize", 
+subscription_id: number, } | { "type": "thread_log_page", 
+/**
+ * The subscription. The page is folded as far as what it has been sent.
+ */
+subscription_id: number, 
+/**
+ * The item to page back from, usually the oldest the client holds.
+ */
+before: ItemId, 
+/**
+ * The most items to return.
+ */
+limit: number, } | { "type": "terminal_resize", 
 /**
  * The View's subscription.
  */
@@ -849,7 +861,17 @@ size: TerminalSize,
 /**
  * How many bytes of snapshot follow.
  */
-snapshot_len: number, } | { "type": "unsubscribed" } | { "type": "terminal_resized" } | { "type": "thread_created", 
+snapshot_len: number, } | { "type": "unsubscribed" } | { "type": "thread_log_page", 
+/**
+ * The items just before the one asked about, in order. There may be fewer than the
+ * limit even when there are older ones, so that the page fits in one frame, but there
+ * is always at least one if there is any, unless the limit is 0.
+ */
+items: Array<Item>, 
+/**
+ * Whether the log has items before these.
+ */
+has_older: boolean, } | { "type": "terminal_resized" } | { "type": "thread_created", 
 /**
  * The new Thread.
  */
@@ -938,7 +960,13 @@ thread_id: ThreadId,
 /**
  * Where the client stopped, or `None` for a snapshot.
  */
-cursor?: Cursor | null, } | { "type": "environment_index", 
+cursor?: Cursor | null, 
+/**
+ * How many of the last items each snapshot holds, or `None` for all of them. A
+ * subscription that resumes gets every entry after its cursor all the same. See
+ * [tail windows](self#tail-windows).
+ */
+tail?: number | null, } | { "type": "environment_index", 
 /**
  * Where the client stopped, or `None` for a snapshot.
  */

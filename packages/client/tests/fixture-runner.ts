@@ -46,7 +46,13 @@ export type FixtureAction =
 			body: unknown;
 			client_request_id?: UuidV7;
 	  }
-	| { type: "subscribe"; thread_id: ThreadId; cursor?: Cursor }
+	| {
+			type: "subscribe";
+			thread_id: ThreadId;
+			cursor?: Cursor;
+			tail?: number;
+	  }
+	| { type: "load_older"; subscription_id: SubscriptionId; limit: number }
 	| { type: "subscribe_environment_index" }
 	| { type: "unsubscribe"; subscription_id: SubscriptionId }
 	| { type: "attach_terminal"; terminal_id: TerminalId; size: TerminalSize }
@@ -116,6 +122,7 @@ const KNOWN_ACTIONS = new Set([
 	"request",
 	"subscribe",
 	"subscribe_environment_index",
+	"load_older",
 	"unsubscribe",
 	"attach_terminal",
 	"terminal_input",
@@ -317,10 +324,15 @@ export function playScriptAgainstClient(
 							break;
 						}
 						case "subscribe": {
-							client.subscribeThreadLog(
-								step.action.thread_id,
-								step.action.cursor ?? null,
-							);
+							const { thread_id, cursor, tail } = step.action;
+							if (tail === undefined) {
+								client.subscribeThreadLog(thread_id, cursor ?? null);
+								break;
+							}
+							if (cursor !== undefined) {
+								return `line ${line}: the client subscribes from a cursor or to a tail, not both`;
+							}
+							client.subscribeThreadLogTail(thread_id, tail);
 							break;
 						}
 						case "subscribe_environment_index": {
@@ -328,6 +340,10 @@ export function playScriptAgainstClient(
 						}
 						case "unsubscribe": {
 							client.unsubscribe(step.action.subscription_id);
+							break;
+						}
+						case "load_older": {
+							client.loadOlder(step.action.subscription_id, step.action.limit);
 							break;
 						}
 						case "attach_terminal":

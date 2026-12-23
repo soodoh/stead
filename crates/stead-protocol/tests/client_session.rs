@@ -1,16 +1,21 @@
 //! The client session core, where the conformance fixtures can't reach: an owner that
 //! reconnects before draining every output, what the Environment index cache holds between
-//! events, a server that repeats itself, a resync in the middle of a Terminal's snapshot, an
-//! empty snapshot, and input too long for one frame.
+//! events, a server that repeats itself, a snapshot that overtakes a page of older items, a
+//! load that asks for nothing, a resync in the middle of a Terminal's snapshot, an empty
+//! snapshot, and input too long for one frame.
 
 use serde_json::{Value, json};
 use stead_protocol::client::{ClientConfig, ClientEvent, ClientSession, Output};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind, PROTOCOL_MAJOR, ServerHello};
-use stead_protocol::request::{Outcome, RequestBody, Response, ResponseBody};
-use stead_protocol::stream::{SubscriptionId, TerminalResync};
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, Response, ResponseBody,
+};
+use stead_protocol::stream::{
+    Cursor, Epoch, SubscriptionId, TerminalResync, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
+};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{Item, ItemId, ItemKind, Items, Origin, ThreadId};
 use stead_protocol::{ControlFrame, Nonce};
 
 fn build() -> Build {
@@ -189,6 +194,158 @@ fn a_subscription_holds_only_the_stream_it_asked_for() {
 
     session.unsubscribe(index);
     assert_eq!(session.environment_index(index), None);
+}
+
+fn item(id: &str) -> Item {
+    Item {
+        id: ItemId::new(id),
+        turn_id: None,
+        scope: None,
+        session_index: 0,
+        anchor: None,
+        origin: Origin::Live,
+        rewound_by: None,
+        resolution: None,
+        kind: ItemKind::TurnStarted,
+    }
+}
+
+fn items(ids: &[&str]) -> Items {
+    ids.iter().map(|id| item(id)).collect()
+}
+
+/// Delivers a whole snapshot that holds the items with these ids.
+fn snapshot(session: &mut ClientSession, subscription_id: SubscriptionId, ids: &[&str]) {
+    session.handle_frame(Frame::Control(ControlFrame::ThreadLogSnapshotChunk(
+        ThreadLogSnapshotChunk {
+            subscription_id,
+            items: items(ids).into_iter().collect(),
+        },
+    )));
+    session.handle_frame(Frame::Control(ControlFrame::ThreadLogSnapshotEnd(
+        ThreadLogSnapshotEnd {
+            subscription_id,
+            cursor: Cursor {
+                epoch: Epoch(EPOCH.parse().unwrap()),
+                seq: 9,
+            },
+        },
+    )));
+}
+
+/// Answers the page request with this wire id.
+fn answer_page(session: &mut ClientSession, id: u64, ids: &[&str]) {
+    session.handle_frame(Frame::Control(ControlFrame::Response(Response {
+        id,
+        outcome: Outcome::Result(ResponseBody::ThreadLogPage {
+            items: items(ids).into_iter().collect(),
+            has_older: true,
+        }),
+    })));
+}
+
+/// An open session whose subscription to a tail window holds the items `c` and `d`. Its next
+/// request has the wire id 2.
+fn holding_a_tail() -> (ClientSession, SubscriptionId) {
+    let mut session = open_session();
+    let subscription_id =
+        session.subscribe_thread_log_tail(ThreadId::new("01KCRT0000THREAD0000000001"), 2);
+    snapshot(&mut session, subscription_id, &["c", "d"]);
+    drain(&mut session);
+    (session, subscription_id)
+}
+
+fn held(session: &ClientSession, subscription_id: SubscriptionId) -> Items {
+    session.thread_log(subscription_id).unwrap().1.clone()
+}
+
+#[test]
+fn a_page_overtaken_by_a_snapshot_is_dropped_even_when_another_is_on_its_way() {
+    let (mut session, subscription_id) = holding_a_tail();
+    session.load_older(subscription_id, 1);
+    snapshot(&mut session, subscription_id, &["y", "z"]);
+    session.load_older(subscription_id, 1);
+    drain(&mut session);
+
+    answer_page(&mut session, 2, &["b"]);
+    assert_eq!(drain(&mut session), []);
+    assert_eq!(held(&session, subscription_id), items(&["y", "z"]));
+
+    answer_page(&mut session, 3, &["x"]);
+    assert_eq!(
+        drain(&mut session),
+        [Output::Event(ClientEvent::ThreadLogPage {
+            subscription_id,
+            items: items(&["x"]),
+            has_older: true,
+        })]
+    );
+    assert_eq!(held(&session, subscription_id), items(&["x", "y", "z"]));
+}
+
+#[test]
+fn a_subscription_loads_one_page_at_a_time() {
+    let (mut session, subscription_id) = holding_a_tail();
+    session.load_older(subscription_id, 1);
+    session.load_older(subscription_id, 1);
+    let requests = drain(&mut session);
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [Output::Send(Frame::Control(ControlFrame::Request(_)))]
+        ),
+        "{requests:?}"
+    );
+    answer_page(&mut session, 2, &["b"]);
+    drain(&mut session);
+    session.load_older(subscription_id, 1);
+    answer_page(&mut session, 3, &["a"]);
+    assert_eq!(
+        held(&session, subscription_id),
+        items(&["a", "b", "c", "d"])
+    );
+}
+
+#[test]
+fn a_refused_page_is_reported_and_can_be_asked_for_again() {
+    let (mut session, subscription_id) = holding_a_tail();
+    session.load_older(subscription_id, 1);
+    drain(&mut session);
+    let error = RequestError {
+        code: ErrorCode::UnknownItem,
+        message: "why".to_owned(),
+    };
+    session.handle_frame(Frame::Control(ControlFrame::Response(Response {
+        id: 2,
+        outcome: Outcome::Error(error.clone()),
+    })));
+    assert_eq!(
+        drain(&mut session),
+        [Output::Event(ClientEvent::ThreadLogPageFailed {
+            subscription_id,
+            error,
+        })]
+    );
+    session.load_older(subscription_id, 1);
+    answer_page(&mut session, 3, &["b"]);
+    assert_eq!(held(&session, subscription_id), items(&["b", "c", "d"]));
+}
+
+#[test]
+fn there_is_nothing_to_load_before_the_first_snapshot() {
+    let mut session = ClientSession::new(ClientConfig::local(build(), ClientKind::Stead));
+    let subscription_id =
+        session.subscribe_thread_log_tail(ThreadId::new("01KCRT0000THREAD0000000001"), 2);
+    session.load_older(subscription_id, 1);
+    session.connected();
+    session.handle_frame(server_hello());
+    drain(&mut session);
+    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    let sent = drain(&mut session)
+        .into_iter()
+        .filter(|output| matches!(output, Output::Send(_)))
+        .count();
+    assert_eq!(sent, 1, "only the subscribe");
 }
 
 fn size(columns: u16, rows: u16) -> TerminalSize {

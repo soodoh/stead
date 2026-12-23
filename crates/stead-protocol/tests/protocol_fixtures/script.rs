@@ -81,7 +81,10 @@
 //!   - `request`: the app sends the request `body`, with `client_request_id` if the action
 //!     has one.
 //!   - `subscribe`: the app subscribes to the log of `thread_id`, from `cursor` if the
-//!     action has one.
+//!     action has one, or to a tail window of its last `tail` items if it has that. It never
+//!     has both.
+//!   - `load_older`: the app loads up to `limit` items from before the oldest that the
+//!     subscription `subscription_id` holds.
 //!   - `subscribe_environment_index`: the app subscribes to the Environment index.
 //!   - `unsubscribe`: the app ends the subscription `subscription_id`, which for a Terminal's
 //!     detaches the View.
@@ -322,6 +325,12 @@ pub enum Action {
         thread_id: ThreadId,
         #[serde(default)]
         cursor: Option<Cursor>,
+        #[serde(default)]
+        tail: Option<u32>,
+    },
+    LoadOlder {
+        subscription_id: SubscriptionId,
+        limit: u32,
     },
     SubscribeEnvironmentIndex,
     Unsubscribe {
