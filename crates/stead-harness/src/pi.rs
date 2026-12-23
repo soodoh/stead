@@ -1,6 +1,7 @@
 //! The native pi adapter (ADR 0005): `pi --mode rpc`, with the Stead pi extension loaded.
 //!
-//! pi has no approvals and no plan mode, so it always runs at full access.
+//! pi has no approvals and no plan mode, so it always runs at full access. [`PiReader`] reads
+//! pi's sessions.
 //!
 //! # The Stead pi extension
 //!
@@ -22,6 +23,7 @@
 
 mod dialog;
 mod launch;
+mod reader;
 mod tools;
 mod wire;
 
@@ -46,6 +48,8 @@ use crate::launch::{
 };
 use crate::request::{QuestionAnswer, RequestId};
 use crate::version_notice::SessionVersionNotice;
+
+pub use reader::{PiEntries, PiReader};
 
 use wire::{Dialog, StopReason, WireEvent};
 
@@ -103,6 +107,7 @@ enum Request {
     Abort,
     ClearQueues,
     Compact,
+    Entries,
     FreshSession,
     Rename,
     Rewind,
@@ -116,6 +121,7 @@ impl Request {
             Self::Abort => "interrupt the Turn",
             Self::ClearQueues => "return the messages it hasn't taken",
             Self::Compact => "compact the context",
+            Self::Entries => "list the session's entries",
             Self::FreshSession => "start a new session",
             Self::Rename => "rename the session",
             Self::Rewind => "rewind the session",
@@ -359,6 +365,17 @@ impl PiAdapter {
         adapter
     }
 
+    /// Asks pi for the entries of its session after the one that `after` names, or for all of
+    /// them. The answer comes out as [`AdapterOutput::Entries`], which
+    /// [`PiReader::read_running`] reads. The holder writes each `command_id` once.
+    pub fn request_entries(&mut self, command_id: CommandId, after: Option<&Anchor>) {
+        let mut record = json!({"id": command_id, "type": "get_entries"});
+        if let Some(anchor) = after {
+            record["since"] = Value::String(anchor.value.clone());
+        }
+        self.request(command_id, Request::Entries, &record);
+    }
+
     fn emit(&mut self, anchor: Option<Anchor>, kind: EventKind) {
         self.outputs.push_back(AdapterOutput::event(Event {
             scope: None,
@@ -527,11 +544,30 @@ impl PiAdapter {
             self.interrupt_due &= self.is_turn_due();
             self.reclaim_queued();
         } else if let Some(request) = self.requests.remove(&id) {
-            self.handle_request_response(request, result);
+            match request {
+                Request::Entries => self.put_out_entries(CommandId::new(id), result),
+                _ => self.handle_request_response(request, result),
+            }
         } else {
             return self.emit_unrecognized(wire::wire_type(&raw), raw);
         }
         self.send_deferred();
+    }
+
+    /// Puts out pi's answer to [`request_entries`](Self::request_entries). One it refused says
+    /// nothing in the Thread, because the session file answers then.
+    fn put_out_entries(&mut self, command_id: CommandId, result: Result<Value, String>) {
+        let mut data = result.unwrap_or_default();
+        let entries = match data.get_mut("entries").map(Value::take) {
+            Some(Value::Array(entries)) => Some(entries),
+            _ => None,
+        };
+        self.outputs.push_back(AdapterOutput::Entries(PiEntries {
+            command_id,
+            session_id: self.session_id.clone(),
+            entries,
+            leaf_id: data["leafId"].as_str().map(str::to_owned),
+        }));
     }
 
     /// Handles what pi did with the prompt at this index: it started on it, queued it, had an
@@ -602,7 +638,7 @@ impl PiAdapter {
     fn handle_request_response(&mut self, request: Request, result: Result<Value, String>) {
         let mut error = result.as_ref().err().cloned();
         match request {
-            Request::Abort | Request::Rename => {}
+            Request::Abort | Request::Entries | Request::Rename => {}
             Request::State => {
                 match result.map(wire::State::deserialize) {
                     Ok(Ok(state)) => self.start_session(state),

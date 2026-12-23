@@ -17,7 +17,8 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
-//! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension.
+//! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension, and
+//!   the [`PiReader`] over pi's session tree.
 //! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
 //! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
@@ -66,7 +67,7 @@ pub use launch::{
     TakeoverLaunchRequest, UsageWindow,
 };
 pub use opencode::OpencodeReader;
-pub use pi::PiAdapter;
+pub use pi::{PiAdapter, PiEntries, PiReader};
 pub use reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,
     SessionReader,
