@@ -13,10 +13,11 @@ A Thread's Tabs and Panes are part of its **Open items**. Steady keeps them, so 
 - **A general-purpose multiplexer** with arbitrary windows and layouts across Threads and Projects. It is still rejected: Stead's Tabs and Panes exist only within one Thread, never across Threads or Projects.
 - **A T3-style drawer** under a fixed conversation, holding every Terminal. The prototype tried it. Terminal tabs with their own Panes worked better for long-lived shells, and the conversation tab's Pane covers the drawer's quick-look use.
 - **The conversation as just another Pane** that can sit anywhere in any Tab. The prototype tried this too. We rejected it because fixing the conversation to its own Tab, with one optional Pane, keeps the layout predictable and lets narrow widths fall back to one surface at a time.
+- **A Tab for the Harness's own TUI**, which this ADR first planned: Steady would have stopped its headless process, opened the Thread's **Harness session** in that Tab, and caught the **Thread** up when the TUI exited. We dropped it because Stead's own conversation should be good enough. Signing in to a **Harness** still runs its TUI, in a full-screen Terminal outside any Thread.
 
 ## Consequences
 
 - `stead` contains a terminal renderer. It draws a Terminal from the holder's libghostty-vt snapshot and then its byte stream ([ADR 0007](0007-one-holder-process-per-terminal-and-harness-process.md)). Copy mode, search, scrollback and selection are Stead's to provide, since no outer Multiplexer does them. Copies reach the system clipboard through the outer terminal with OSC 52.
 - In a focused Terminal only Stead's global key layer reaches Stead, as with herdr's keys. Every other key goes to the program.
-- **Takeover** runs the **Harness**'s own TUI in its own Stead Tab. The Tab closes when the TUI exits, and Steady then catches the **Thread** up.
+- Running a **Harness**'s own CLI in an ordinary Terminal is an external writer to Steady, which brings the Turns it adds to a Thread's current **Harness session** into the **Thread log** ([ADR 0006](0006-the-thread-log-is-the-system-of-record.md)).
 - Nothing remains of the multiplexer integration: no adapters or herdr plugin, no OSC 7501 or 7577, no status reporting to herdr, and no notification de-duplication against it. Steady still strips multiplexer environment variables from what it launches. A notification click focuses Stead's own Tab, then raises the terminal app.
