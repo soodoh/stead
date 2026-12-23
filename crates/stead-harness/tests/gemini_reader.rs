@@ -970,6 +970,132 @@ fn what_gemini_notes_between_turns_is_no_turn() {
     }
 }
 
+/// The call that a slash command makes, as Gemini CLI logs it once it is done.
+fn slash_command_call(name: &str, args: Value) -> Value {
+    let id = format!("{name}-1798012621772-9f3b1c2d4e5a6");
+    let mut result = response(&id, "output", "ok");
+    result["functionResponse"]["name"] = json!(name);
+    json!({ "id": id, "name": name, "args": args, "status": "success", "result": [result] })
+}
+
+/// What Gemini CLI logs for `/my-skill` after its call, up to the model's reply. It gives
+/// `stand_in`, the call that the model sees, an id when it writes the message again.
+fn skill_prompt(call: &Value, stand_in: Value) -> Vec<Value> {
+    let mut activation = gemini("a", "");
+    activation["content"] = json!([{ "functionCall": stand_in }]);
+    let mut result = user("b", "");
+    result["content"] = call["result"].clone();
+    result["timestamp"] = json!("2026-12-23T11:00:00.000Z");
+    vec![
+        activation,
+        result,
+        gemini(
+            "c",
+            "[The previous response was interrupted before it completed.]",
+        ),
+        shown_as(
+            "d",
+            "Use the skill my-skill",
+            json!({ "text": "/my-skill" }),
+        ),
+        gemini("e", "ok"),
+    ]
+}
+
+#[test]
+fn a_skill_that_the_user_runs_belongs_to_the_turn_of_its_prompt() {
+    let skill_turn = [
+        "turn_started",
+        r#"user [{"type":"text","text":"/my-skill"}]"#,
+        r#"call activate_skill Other "activate_skill""#,
+        r#"called Completed "ok""#,
+        "assistant_started",
+        r#"text "ok""#,
+        "assistant_finished",
+        r#"turn_finished {"type":"completed"}"#,
+    ];
+    let args = json!({ "name": "my-skill" });
+    let call = slash_command_call("activate_skill", args.clone());
+    let stand_ins = [
+        json!({ "name": "activate_skill", "args": args }),
+        json!({ "name": "activate_skill", "args": args, "id": "synth_activate_skill_0a1b2c" }),
+    ];
+    for stand_in in stand_ins {
+        // After a finished Turn, the call is added to its last reply.
+        let home = Home::new();
+        let mut answer = gemini("2", "done");
+        let mut log = vec![header("a"), user("1", "go"), answer.clone()];
+        answer["toolCalls"] = json!([call]);
+        log.push(answer);
+        log.extend(skill_prompt(&call, stand_in.clone()));
+        home.log("work/chats/session-a.jsonl", &log);
+
+        let events = home.read("a");
+
+        assert_eq!(
+            outcomes(&events),
+            [TurnOutcome::Completed, TurnOutcome::Completed]
+        );
+        assert_eq!(lines(&events)[6..], skill_turn);
+        // The first Turn ended with its answer, not when the skill ran.
+        assert_eq!(events[5].event.anchor, events[4].event.anchor);
+        let rest = home
+            .reader()
+            .read(
+                &NativeSessionId::new("a"),
+                Some(&Anchor::gemini_message_id("2")),
+            )
+            .unwrap();
+        assert_eq!(rest, events[6..]);
+
+        // As the first prompt, it gets a reply of its own.
+        let home = Home::new();
+        let mut own = gemini("2", "");
+        own["toolCalls"] = json!([call]);
+        let mut log = vec![header("a"), user("1", "<session_context>\nToday"), own];
+        log.extend(skill_prompt(&call, stand_in));
+        home.log("work/chats/session-a.jsonl", &log);
+
+        assert_eq!(lines(&home.read("a")), skill_turn);
+    }
+}
+
+#[test]
+fn a_command_that_gemini_runs_for_the_user_leaves_the_turn_as_it_ended() {
+    let home = Home::new();
+    let mut answer = gemini("2", "done");
+    // `/setup-github`.
+    answer["toolCalls"] = json!([slash_command_call(
+        "run_shell_command",
+        json!({ "command": "echo" })
+    )]);
+    let mut cancelled = calling("4", "run_shell_command-1798012621772-0", "cancelled");
+    cancelled["content"] = json!("let me look");
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "go"),
+            answer,
+            // The model's own call, which Gemini CLI named when the user cancelled it.
+            user("3", "next"),
+            cancelled,
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(
+        outcomes(&events),
+        [TurnOutcome::Completed, TurnOutcome::Interrupted]
+    );
+    let calls = lines(&events)
+        .iter()
+        .filter(|line| line.starts_with("call "))
+        .count();
+    assert_eq!(calls, 2);
+}
+
 #[test]
 fn a_prompt_that_loop_recovery_took_over_is_read_once() {
     let home = Home::new();

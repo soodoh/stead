@@ -47,6 +47,7 @@ pub(super) fn map(project: &Project, file: &ChatFile, chat: &Chat) -> Vec<Sessio
         events: Vec::new(),
         turn: None,
         prompt: None,
+        for_next_turn: Vec::new(),
     };
     mapper.chat(chat, None);
     mapper.finish_turn();
@@ -100,6 +101,8 @@ struct Mapper<'a> {
     turn: Option<Turn>,
     /// The last message that the user sent.
     prompt: Option<Value>,
+    /// The calls that slash commands made and the next Turn reports.
+    for_next_turn: Vec<Value>,
 }
 
 impl Mapper<'_> {
@@ -153,8 +156,11 @@ impl Mapper<'_> {
 
     fn user_message(&mut self, source: &Source, message: &Value) {
         // The results of tool calls belong to the reply that made them.
-        if !responses(&message["content"]).is_empty() {
-            if let Some(turn) = &mut self.turn {
+        let responses = responses(&message["content"]);
+        if !responses.is_empty() {
+            if let Some(turn) = &mut self.turn
+                && !responses.iter().all(is_from_slash_command)
+            {
                 turn.last_source = source.clone();
             }
             return;
@@ -175,6 +181,9 @@ impl Mapper<'_> {
             content,
         };
         self.emit(source, None, echo);
+        for call in std::mem::take(&mut self.for_next_turn) {
+            self.tool_call(source, &call, &[], None);
+        }
     }
 
     /// Maps one response of the model: its thoughts, its text and the tools it called.
@@ -190,7 +199,23 @@ impl Mapper<'_> {
         let text = Some(text(&message["content"]))
             .filter(|text| text != INTERRUPTED)
             .unwrap_or_default();
-        let calls = calls(message);
+        let thoughts = thoughts(message);
+        let (slash_command_calls, calls): (Vec<_>, Vec<_>) =
+            calls(message).into_iter().partition(is_from_slash_command);
+        for call in slash_command_calls {
+            // A skill is activated for the prompt that follows, but logged with the reply
+            // before it.
+            if self.turn.is_none() || call["name"] == "activate_skill" {
+                self.for_next_turn.push(call);
+            } else {
+                self.tool_call(source, &call, later, scope);
+            }
+        }
+        // Gemini CLI also logs replies that hold nothing of the model's, such as one that
+        // stands for a slash command's call. They say nothing about how the Turn ends.
+        if text.is_empty() && calls.is_empty() && thoughts.is_empty() {
+            return;
+        }
         if scope.is_none() {
             // A Subagent answers by calling `complete_task`.
             let answered =
@@ -202,7 +227,7 @@ impl Mapper<'_> {
             };
             self.turn_goes_on(source, outcome);
         }
-        for (number, thought) in thoughts(message).into_iter().enumerate() {
+        for (number, thought) in thoughts.into_iter().enumerate() {
             let reasoning_id = ReasoningId::new(format!("{id}:{number}"));
             let started = EventKind::ReasoningStarted {
                 reasoning_id: reasoning_id.clone(),
@@ -449,6 +474,26 @@ fn parts(content: &Value) -> Vec<Value> {
         part => vec![part.clone()],
     }
 }
+
+/// Whether a slash command such as `/my-skill` or `/setup-github` made a call, and not the
+/// model. `call` is the call or its response.
+///
+/// Gemini CLI gives such a call the id `<tool>-<ms>-<random hex>`. A cancelled call of the model
+/// can have `<tool>-<ms>-<index>`.
+fn is_from_slash_command(call: &Value) -> bool {
+    let (Some(id), Some(name)) = (call["id"].as_str(), call["name"].as_str()) else {
+        return false;
+    };
+    id.strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-')?.split_once('-'))
+        .is_some_and(|(millis, random)| {
+            !millis.is_empty()
+                && millis.bytes().all(|byte| byte.is_ascii_digit())
+                && random.len() > 3
+                && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 /// Whether a call handed a Subagent's result to the session that started it.
 fn completes_task(call: &Value) -> bool {
     call["name"] == "complete_task" && call["status"] == "success"
@@ -562,7 +607,15 @@ pub(super) fn calls(message: &Value) -> Vec<Value> {
     // A message that Gemini CLI rebuilt from its history names them in its content alone.
     for part in parts(&message["content"]) {
         let call = &part["functionCall"];
-        if call["id"].is_string() && !calls.iter().any(|known| known["id"] == call["id"]) {
+        let Some(id) = call["id"].as_str() else {
+            continue;
+        };
+        // What stands for a skill that a slash command activated has no id, or one that
+        // Gemini CLI made up later. The call itself is logged under its own id.
+        let made_up = call["name"]
+            .as_str()
+            .is_some_and(|name| id.starts_with(&format!("synth_{name}_")));
+        if !made_up && !calls.iter().any(|known| known["id"] == call["id"]) {
             calls.push(call.clone());
         }
     }
