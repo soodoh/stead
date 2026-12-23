@@ -31,6 +31,9 @@ pub(super) fn headless(
     let (flag, requested_id) = match &request.session {
         HeadlessSession::New { session_id } => ("--session-id", session_id.as_ref()),
         HeadlessSession::Resume { session_id } => ("--resume", Some(session_id)),
+        HeadlessSession::Fork { .. } => {
+            return Err(LaunchError::Unsupported("native Fork".to_owned()));
+        }
     };
     if let Some(requested) = requested_id
         && requested != own_id
@@ -45,14 +48,18 @@ pub(super) fn headless(
         )));
     }
 
-    let binary = request.binary.clone().unwrap_or_else(|| "claude".into());
+    let binary = request
+        .profile
+        .binary
+        .clone()
+        .unwrap_or_else(|| "claude".into());
     let mut spec = LaunchSpec::new(binary, request.cwd.clone());
     // Claude lets the last repeated flag win, so a profile can't change the wire.
-    spec.args.clone_from(&request.extra_args);
+    spec.args.clone_from(&request.profile.extra_args);
     spec.args.extend(WIRE_FLAGS.iter().map(ToString::to_string));
     spec.args.extend([flag.to_owned(), own_id.to_string()]);
-    spec.env.clone_from(&request.env);
-    if let Some(home) = &request.home_dir {
+    spec.env.clone_from(&request.profile.env);
+    if let Some(home) = &request.profile.home_dir {
         let home = home.to_str().ok_or_else(|| {
             LaunchError::InvalidRequest(format!("home directory {home:?} is not valid UTF-8"))
         })?;

@@ -9,10 +9,10 @@ use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
 use stead_harness::capabilities::{Capabilities, Capability, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
-use stead_harness::command::{Attachment, Command, CommandId, ContentBlock};
+use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, Event, EventKind, MessageId, NativeSessionId, ReasoningId, SubagentScope, ToolCallId,
-    ToolCallStatus, ToolKind, TurnOutcome,
+    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
+    ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
 };
 use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
 
@@ -75,8 +75,11 @@ fn launch_applies_the_profile_without_letting_it_override_the_wire_flags() {
     let mut request = HeadlessLaunchRequest::new_session("/work")
         .with_binary("/opt/claude")
         .with_home_dir("/homes/work");
-    request.extra_args = vec!["--model".to_owned(), "haiku".to_owned()];
-    request.env.insert("FOO".to_owned(), "bar".to_owned());
+    request.profile.extra_args = vec!["--model".to_owned(), "haiku".to_owned()];
+    request
+        .profile
+        .env
+        .insert("FOO".to_owned(), "bar".to_owned());
     let spec = adapter().headless_launch_spec(&request).unwrap();
 
     assert_eq!(spec.binary, PathBuf::from("/opt/claude"));
@@ -1230,4 +1233,30 @@ fn a_restart_keeps_the_outstanding_handshake_and_numbers_requests_onwards() {
         &[initialize_response(&initialize["request_id"])],
     );
     assert_eq!(events(&mut restored), [session_started(all_capabilities())]);
+}
+
+#[test]
+fn a_command_claude_does_not_support_yet_writes_nothing_and_gets_a_notice() {
+    let mut adapter = ClaudeAdapter::new(NativeSessionId::new(SESSION));
+    adapter.drain_outputs();
+    adapter.handle_command(Command::new(
+        CommandId::new("c1"),
+        CommandBody::FreshSession,
+    ));
+    let outputs = adapter.drain_outputs();
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [AdapterOutput::Event { event }]
+                if matches!(event.kind, EventKind::Notice { level: NoticeLevel::Warning, .. })
+        ),
+        "{outputs:?}"
+    );
+}
+
+#[test]
+fn a_native_fork_is_not_supported_yet() {
+    let request = HeadlessLaunchRequest::fork("/work", NativeSessionId::new(SESSION), None);
+    let spec = ClaudeAdapter::new(NativeSessionId::new(SESSION)).headless_launch_spec(&request);
+    assert!(matches!(spec, Err(LaunchError::Unsupported(_))), "{spec:?}");
 }

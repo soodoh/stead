@@ -1,4 +1,4 @@
-//! Public M1 command model sent from Steady to a Harness adapter.
+//! Public command model sent from Steady to a Harness adapter.
 //!
 //! Every [`Command`] carries a Steady-assigned [`CommandId`], which flows through to the
 //! holder's write request so commands are written to the Harness process exactly once across
@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::capabilities::AccessLevel;
+use crate::event::{Anchor, SubagentScope};
 use crate::id::string_id;
+use crate::request::{OptionId, QuestionAnswer, RequestId};
 
 string_id!(
     /// A Steady-assigned command identifier used to deduplicate writes across restarts.
@@ -152,4 +155,89 @@ pub enum CommandBody {
     },
     /// Interrupts the currently running Turn.
     Interrupt,
+    /// Sends a user message into the running Turn.
+    Steer {
+        /// Ordered text and attachment blocks.
+        content: Vec<ContentBlock>,
+    },
+    /// Answers an [`ApprovalRequested`](crate::event::EventKind::ApprovalRequested).
+    AnswerApproval {
+        /// The request.
+        request_id: RequestId,
+        /// The option the user chose.
+        option_id: OptionId,
+        /// What to tell the Harness along with the answer, such as why it was denied. A Harness
+        /// that takes no message doesn't get it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Answers a [`QuestionAsked`](crate::event::EventKind::QuestionAsked).
+    AnswerQuestion {
+        /// The request.
+        request_id: RequestId,
+        /// One answer per question.
+        answers: Vec<QuestionAnswer>,
+    },
+    /// Closes a [`QuestionAsked`](crate::event::EventKind::QuestionAsked) without an answer,
+    /// because the user replies with an ordinary message instead.
+    DismissQuestion {
+        /// The request.
+        request_id: RequestId,
+    },
+    /// Changes what the Harness may do without asking.
+    SetAccessLevel {
+        /// The new level.
+        level: AccessLevel,
+    },
+    /// Turns plan mode on or off.
+    SetPlanMode {
+        /// Whether plan mode should be on.
+        enabled: bool,
+    },
+    /// Switches the model.
+    SetModel {
+        /// The Harness's name for the model.
+        model: String,
+    },
+    /// Changes how much effort the model makes.
+    SetEffort {
+        /// The Harness's name for the effort level.
+        effort: String,
+    },
+    /// Compacts the model's context.
+    Compact {
+        /// What the summary should focus on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    /// Renames the Harness session.
+    Rename {
+        /// The new title.
+        title: String,
+    },
+    /// Starts a Fresh session, which the Harness reports as a
+    /// [`SessionSwitched`](crate::event::EventKind::SessionSwitched).
+    FreshSession,
+    /// Stops one Subagent.
+    StopSubagent {
+        /// The scope that its events carry.
+        subagent: SubagentScope,
+    },
+    /// Moves a Subagent to the background, so that the Turn goes on without waiting for it.
+    BackgroundSubagent {
+        /// The scope that its events carry.
+        subagent: SubagentScope,
+    },
+    /// Sends a message to a running Subagent.
+    SteerSubagent {
+        /// The scope that its events carry.
+        subagent: SubagentScope,
+        /// Ordered text and attachment blocks.
+        content: Vec<ContentBlock>,
+    },
+    /// Rewinds the Harness session so that the item at the anchor is the last one it keeps.
+    RewindTo {
+        /// The last item to keep.
+        anchor: Anchor,
+    },
 }
