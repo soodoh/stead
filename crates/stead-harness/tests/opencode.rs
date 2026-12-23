@@ -615,13 +615,177 @@ fn a_fork_taken_mid_turn_starts_its_own_turn() {
 }
 
 #[test]
+fn a_fork_taken_mid_step_points_at_the_last_message_it_copied() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let fork = home
+        .discover()
+        .into_iter()
+        .find(|session| session.fork.is_some())
+        .unwrap()
+        .session_id;
+    let all = home.read(&main);
+    let prompt = all[0].event.anchor.clone().unwrap();
+    let step = all[2].event.anchor.clone().unwrap();
+    // The fork's boundary is the running step, which opencode doesn't copy.
+    home.execute(&format!(
+        "UPDATE session_message SET data = json_remove(data, '$.time.completed') \
+         WHERE id = '{}'; \
+         UPDATE session_v2 SET fork_boundary = \
+         '{{\"type\":\"through\",\"messageID\":\"{}\"}}' WHERE id = '{fork}'; \
+         DELETE FROM session_message WHERE session_id = '{fork}' AND seq BETWEEN 5 AND 41",
+        step.value, step.value
+    ));
+
+    let at = home
+        .discover()
+        .into_iter()
+        .find_map(|session| session.fork)
+        .and_then(|fork| fork.at);
+    assert_eq!(at, Some(prompt.clone()));
+    let own = home.reader().read(&fork, Some(&prompt)).unwrap();
+    assert_eq!(shape(&own)[..2], ["turn_started", "user_message"]);
+}
+
+/// Adds what 1.x stores for a `!command`: a prompt of its own making and a step that holds the
+/// call, with no `finish`.
+fn run_a_1x_command(home: &Home, session: &NativeSessionId, time: i64) {
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_cmd', '{session}', {time}, {time}, \
+         '{{\"role\":\"user\",\"time\":{{\"created\":{time}}}}}'); \
+         INSERT INTO part VALUES ('prt_cmd', 'msg_cmd', '{session}', {time}, {time}, \
+         '{{\"type\":\"text\",\"synthetic\":true,\
+         \"text\":\"The following tool was executed by the user\"}}'); \
+         INSERT INTO message VALUES ('msg_ran', '{session}', {time} + 1, {time} + 1, \
+         '{{\"role\":\"assistant\",\
+         \"time\":{{\"created\":{time},\"completed\":{time}}}}}'); \
+         INSERT INTO part VALUES ('prt_ran', 'msg_ran', '{session}', {time}, {time}, \
+         '{{\"type\":\"tool\",\"tool\":\"bash\",\"callID\":\"call_ran\",\
+         \"state\":{{\"status\":\"completed\",\"input\":{{\"command\":\"ls\"}},\
+         \"output\":\"notes.txt\"}}}}')"
+    ));
+}
+
+/// The command a `!ls` reads as, and its result.
+fn assert_tells_the_command(events: &[SessionEvent]) {
+    let call = events
+        .iter()
+        .find_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::ToolCallStarted {
+                call_id,
+                tool_kind,
+                title,
+                ..
+            } if title == "ls" => Some((call_id.clone(), *tool_kind)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(call.1, ToolKind::Command);
+    assert!(events.iter().any(|SessionEvent { event, .. }| matches!(
+        &event.kind,
+        EventKind::ToolCallFinished { call_id, status: ToolCallStatus::Completed, result }
+            if *call_id == call.0 && *result == Some(json!("notes.txt"))
+    )));
+}
+
+#[test]
+fn a_1x_shell_command_reads_outside_any_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main);
+    let time = now();
+    run_a_1x_command(&home, &main, time);
+
+    // It has finished, so nothing is writing the session.
+    assert!(home.discover().iter().all(|session| !session.being_written));
+    let events = home.read(&main);
+    assert_eq!(events[..before.len()], before);
+    assert_eq!(
+        shape(&events[before.len()..]),
+        ["tool_call_started", "tool_call_finished"]
+    );
+    assert_tells_the_command(&events);
+
+    // The prompt after it starts its own Turn.
+    let next = time + 2;
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_next', '{main}', {next}, {next}, \
+         '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_next', 'msg_next', '{main}', {next}, {next}, \
+         '{{\"type\":\"text\",\"text\":\"and again\"}}'); \
+         INSERT INTO message VALUES ('msg_said', '{main}', {next} + 1, {next} + 1, \
+         '{{\"role\":\"assistant\",\"finish\":\"stop\"}}'); \
+         INSERT INTO part VALUES ('prt_said', 'msg_said', '{main}', {next}, {next}, \
+         '{{\"type\":\"text\",\"text\":\"done\"}}')"
+    ));
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before.len()..]),
+        [
+            "tool_call_started",
+            "tool_call_finished",
+            "turn_started",
+            "user_message",
+            "assistant_message_started",
+            "assistant_text_delta",
+            "assistant_message_finished",
+            "turn_finished",
+        ]
+    );
+    assert_eq!(
+        outcomes(&events),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+}
+
+#[test]
+fn a_shell_command_2x_imported_from_1x_reads_outside_any_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main);
+    // A prompt and its answer, then a `!ls`, with no end-of-Turn markers, as 2.x imports them.
+    home.execute(&format!(
+        "INSERT INTO session_message VALUES \
+         ('msg_a', '{main}', 'user', 90, 1798100000000, 1798100000000, \
+         '{{\"text\":\"first\"}}'), \
+         ('msg_b', '{main}', 'assistant', 91, 1798100000001, 1798100000001, \
+         '{{\"finish\":\"stop\",\"content\":[]}}'), \
+         ('msg_c', '{main}', 'synthetic', 92, 1798100000002, 1798100000002, \
+         '{{\"text\":\"The following tool was executed by the user\"}}'), \
+         ('msg_d', '{main}', 'assistant', 93, 1798100000003, 1798100000003, \
+         '{{\"time\":{{\"completed\":1798100000003}},\"content\":[{{\"type\":\"tool\",\
+         \"id\":\"call_ran\",\"name\":\"shell\",\"state\":{{\"status\":\"completed\",\
+         \"input\":{{\"command\":\"ls\"}},\
+         \"content\":[{{\"type\":\"text\",\"text\":\"notes.txt\"}}]}}}}]}}'), \
+         ('msg_e', '{main}', 'user', 94, 1798100000004, 1798100000004, \
+         '{{\"text\":\"second\"}}')"
+    ));
+
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before.len()..]),
+        [
+            "turn_started",
+            "user_message",
+            "turn_finished",
+            "tool_call_started",
+            "tool_call_finished",
+            "turn_started",
+            "user_message",
+            "turn_finished",
+        ]
+    );
+    assert_tells_the_command(&events);
+}
+
+#[test]
 fn a_fork_point_names_a_message_the_original_reads_as_events() {
     let home = Home::recorded(V2);
     let (main, _) = home.main_and_child();
     let last = home.read(&main).last().unwrap().event.anchor.clone();
     // An empty prompt just before the end of what was copied, which reads as nothing.
     home.execute(&format!(
-        "UPDATE session_message SET seq = 39 WHERE session_id = '{main}' AND seq = 41; \
+        "UPDATE session_message SET seq = 39 WHERE seq = 41; \
          INSERT INTO session_message VALUES \
          ('msg_new', '{main}', 'user', 40, 1798100000000, 1798100000000, '{{\"text\":\"\"}}'); \
          UPDATE session_v2 SET fork_boundary = \

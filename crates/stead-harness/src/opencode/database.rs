@@ -380,6 +380,20 @@ impl Database {
         Ok(found.first().copied())
     }
 
+    /// The places of a 2.x session's messages up to `last`.
+    pub(super) fn seqs_through(
+        &self,
+        session: &str,
+        last: i64,
+    ) -> Result<BTreeSet<i64>, ReaderError> {
+        let found = self.rows(
+            "SELECT seq FROM session_message WHERE session_id = ?1 AND seq <= ?2",
+            params![session, last],
+            |row| row.get(0),
+        )?;
+        Ok(found.into_iter().collect())
+    }
+
     /// When a message was made, if its session still has it.
     pub(super) fn created(
         &self,
@@ -484,6 +498,37 @@ fn child(name: &str, metadata: &Value) -> Option<String> {
     id.map(str::to_owned)
 }
 
+/// The body of an assistant message: a step of the model's answer, or a command the user ran.
+/// 1.x stores a `!command` as a step that completed with neither `finish` nor `error` and holds
+/// only the shell call, and 2.x imports it in that shape. It reads as a 2.x shell command does,
+/// outside any Turn.
+fn assistant(data: &Value, step: Assistant) -> Body {
+    if !data["time"]["completed"].is_null()
+        && step.finish.is_none()
+        && step.error.is_none()
+        && let [Part::Tool(tool)] = step.parts.as_slice()
+        && ["bash", "shell"].contains(&tool.name.as_str())
+    {
+        let result = match &tool.state {
+            ToolState::Completed(output) => Some((output, true)),
+            ToolState::Failed(error) => Some((error, false)),
+            ToolState::Open => None,
+        };
+        if let Some((output, succeeded)) = result {
+            return Body::Shell(Shell {
+                id: tool.call_id.clone(),
+                command: tool.input["command"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                output: Some(output.clone()),
+                succeeded: Some(succeeded),
+            });
+        }
+    }
+    Body::Assistant(step)
+}
+
 fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
     #[derive(Deserialize)]
     struct User {
@@ -493,7 +538,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
     }
     #[derive(Deserialize)]
     struct Step {
-        /// Where the parts were before 2.4 gave them a table.
+        /// Where the parts were before 2.3 gave them a table.
         #[serde(default)]
         content: Vec<Value>,
         finish: Option<String>,
@@ -543,14 +588,15 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
             }
             "assistant" => {
                 let step: Step = decode(&kind, &data)?;
-                Body::Assistant(Assistant {
+                let step = Assistant {
                     parts: parts.into_iter().chain(step.content).map(v2_part).collect(),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
                         aborted: error.kind == "aborted",
                         message: error.message,
                     }),
-                })
+                };
+                assistant(&data, step)
             }
             "shell" => {
                 let command: Command = decode(&kind, &data)?;
@@ -687,16 +733,19 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
         }
         Some("assistant") => match decode::<Step>("assistant", &data) {
             Ok(Step { summary: true, .. }) => Body::Quiet,
-            Ok(step) => Body::Assistant(Assistant {
-                parts: parts.into_iter().filter_map(v1_part).collect(),
-                finish: step.finish,
-                error: step.error.map(|error| Failure {
-                    aborted: error.name == "MessageAbortedError",
-                    message: error.data["message"]
-                        .as_str()
-                        .map_or(error.name, str::to_owned),
-                }),
-            }),
+            Ok(step) => {
+                let step = Assistant {
+                    parts: parts.into_iter().filter_map(v1_part).collect(),
+                    finish: step.finish,
+                    error: step.error.map(|error| Failure {
+                        aborted: error.name == "MessageAbortedError",
+                        message: error.data["message"]
+                            .as_str()
+                            .map_or(error.name, str::to_owned),
+                    }),
+                };
+                assistant(&data, step)
+            }
             Err(unknown) => unknown,
         },
         role => Body::Unknown {

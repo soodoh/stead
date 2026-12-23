@@ -4,6 +4,8 @@
 //! `~/.local/share/opencode`, or a Harness profile's `$XDG_DATA_HOME/opencode`. It reads both
 //! layouts that opencode has kept there, 1.x's `session`, `message` and `part` tables and 2.x's
 //! `session_v2`, `session_message` and `session_part`. It was tested with 1.19.6 and 2.6.7.
+//! A 2.x database last written by a version before 2.3 lacks a table and columns that the reader
+//! queries, so reading it fails.
 //!
 //! - Anchors are message ids. All events from one message share its id.
 //! - A session's Subagents are sessions of their own. Reading a session includes theirs, with
@@ -15,7 +17,8 @@
 //! - While 2.x is still bringing 1.x's sessions into its own tables, the rest are read from
 //!   1.x's.
 //!
-//! Nothing is written to the database. While no write-ahead log holds data, it is opened as
+//! Nothing is written to the database, but unless it is opened as immutable, reading it holds
+//! SQLite's read lock. While no write-ahead log holds data, it is opened as
 //! immutable, so that SQLite creates no file beside it. Otherwise SQLite needs the `-shm` file
 //! that goes with the log, and creates it if a crash or a copy left the log without one.
 
@@ -156,9 +159,9 @@ fn children(sessions: &[Session]) -> BTreeMap<&str, Vec<&Session>> {
 
 /// Where a fork left the session it came from.
 struct ForkPoint {
-    /// The place of the last message it copied, which the copy keeps.
+    /// The place its copies end at or before. Its own messages come after.
     copied_seq: i64,
-    /// The original's last message among those, which has events.
+    /// The original's last message that has events and that the fork holds a copy of.
     at: Option<Anchor>,
 }
 
@@ -189,9 +192,12 @@ fn fork_point(
         being_written: false,
         copied_through: None,
     }]);
+    // opencode leaves what is still running out of a fork, even at its boundary. A copy keeps
+    // its message's place.
+    let copied = database.seqs_through(&session.id, copied_seq)?;
     let at = told
         .iter()
-        .rfind(|record| record.seq <= copied_seq && !record.events.is_empty())
+        .rfind(|record| copied.contains(&record.seq) && !record.events.is_empty())
         .map(|record| Anchor::opencode_message_id(&record.message_id));
     Ok(Some(ForkPoint { copied_seq, at }))
 }

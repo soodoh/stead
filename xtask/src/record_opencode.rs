@@ -6,8 +6,8 @@
 //! own binary. The fixture has one record per line:
 //!
 //! - `{"schema":…}`: the statement that creates one table, as opencode wrote it;
-//! - `{"<table>":{…}}`: one row of that table. A column that holds JSON is embedded as JSON,
-//!   so the scrubber reaches into it.
+//! - `{"<table>":{…}}`: one row of that table. A column that holds a JSON object is embedded
+//!   as JSON, so the scrubber reaches into it.
 //!
 //! opencode runs in a throwaway home with a model that needs no account, so nothing set up on
 //! this machine reaches the model or the database.
@@ -265,8 +265,8 @@ fn export(layout: &Layout, path: &PathBuf) -> Result<String, String> {
     Ok(records)
 }
 
-/// A text value as the fixture writes it: the JSON itself for a JSON column, byte for byte,
-/// and a string otherwise.
+/// A text value as the fixture writes it: the JSON itself for an object in a JSON column, byte
+/// for byte, and a string otherwise.
 fn json_column(column: &str, text: &str) -> String {
     let is_json = JSON_COLUMNS.contains(&column)
         && !text.contains('\n')

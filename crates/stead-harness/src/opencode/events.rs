@@ -83,19 +83,19 @@ pub(super) fn records(tree: &[SessionMessages<'_>]) -> Vec<Record> {
     // The Subagents whose start a tool call already told.
     let mut started = BTreeSet::new();
     let mut told: Vec<VecDeque<Record>> = Vec::new();
-    for (index, thread) in tree.iter().enumerate() {
+    for (index, source) in tree.iter().enumerate() {
         let scope_of =
             |id: &str| (id != tree[0].session.id.as_str()).then(|| SubagentScope::new(id));
         let teller = Teller {
-            thread,
-            scope: scope_of(&thread.session.id),
-            parent_scope: thread.session.parent_id.as_deref().and_then(scope_of),
+            source,
+            scope: scope_of(&source.session.id),
+            parent_scope: source.session.parent_id.as_deref().and_then(scope_of),
             children: tree
                 .iter()
-                .filter(|child| child.session.parent_id.as_ref() == Some(&thread.session.id))
+                .filter(|child| child.session.parent_id.as_ref() == Some(&source.session.id))
                 .map(|child| child.session)
                 .collect(),
-            unstarted: index > 0 && !started.contains(&thread.session.id),
+            unstarted: index > 0 && !started.contains(&source.session.id),
         };
         told.push(teller.tell(&mut started));
     }
@@ -104,8 +104,8 @@ pub(super) fn records(tree: &[SessionMessages<'_>]) -> Vec<Record> {
     let mut records = Vec::new();
     while let Some(next) = told
         .iter_mut()
-        .filter(|thread| !thread.is_empty())
-        .min_by_key(|thread| thread[0].created)
+        .filter(|queue| !queue.is_empty())
+        .min_by_key(|queue| queue[0].created)
     {
         records.extend(next.pop_front());
     }
@@ -113,7 +113,7 @@ pub(super) fn records(tree: &[SessionMessages<'_>]) -> Vec<Record> {
 }
 
 struct Teller<'a> {
-    thread: &'a SessionMessages<'a>,
+    source: &'a SessionMessages<'a>,
     /// The scope of its events, or `None` for the session being read.
     scope: Option<SubagentScope>,
     /// The scope of the session that started it.
@@ -148,7 +148,7 @@ impl Told {
 
 impl Teller<'_> {
     fn tell(mut self, started: &mut BTreeSet<String>) -> VecDeque<Record> {
-        let messages = &self.thread.messages;
+        let messages = &self.source.messages;
         let mut records = VecDeque::new();
         let mut open = false;
         // The running Turn's last step, and the last text it wrote.
@@ -162,7 +162,7 @@ impl Teller<'_> {
                 events: Vec::new(),
             };
             if std::mem::take(&mut self.unstarted) {
-                let session = self.thread.session;
+                let session = self.source.session;
                 let kind = EventKind::SubagentStarted {
                     subagent: SubagentScope::new(&session.id),
                     call_id: None,
@@ -240,7 +240,7 @@ impl Teller<'_> {
                 }),
             }
             // A Turn that a fork copied is over where the copies end.
-            let ends_the_copies = self.thread.copied_through.is_some_and(|last| {
+            let ends_the_copies = self.source.copied_through.is_some_and(|last| {
                 message.seq <= last && messages.get(index + 1).is_none_or(|next| next.seq > last)
             });
             if open && ends_the_copies && ended.is_none() {
@@ -254,7 +254,7 @@ impl Teller<'_> {
                         matches!(&message.body, Body::Assistant(step) if is_answer(step))
                     }
                     Some(_) => false,
-                    None => !self.thread.being_written,
+                    None => !self.source.being_written,
                 };
                 if ends {
                     ended = Some(outcome_of(last_step));
@@ -266,7 +266,7 @@ impl Teller<'_> {
             }
             records.push_back(Record {
                 message_id: message.id.clone(),
-                session_id: self.thread.session.id.clone(),
+                session_id: self.source.session.id.clone(),
                 seq: message.seq,
                 created: message.created,
                 events: told.events,
@@ -325,7 +325,7 @@ impl Teller<'_> {
         let (status, result) = match &tool.state {
             ToolState::Completed(output) => (ToolCallStatus::Completed, Some(output)),
             ToolState::Failed(error) => (ToolCallStatus::Failed, Some(error)),
-            ToolState::Open if self.thread.being_written => return,
+            ToolState::Open if self.source.being_written => return,
             ToolState::Open => (ToolCallStatus::Failed, None),
         };
         told.push(EventKind::ToolCallFinished {
@@ -347,7 +347,7 @@ impl Teller<'_> {
         });
         let status = match shell.succeeded {
             Some(true) => ToolCallStatus::Completed,
-            None if self.thread.being_written => return,
+            None if self.source.being_written => return,
             _ => ToolCallStatus::Failed,
         };
         told.push(EventKind::ToolCallFinished {

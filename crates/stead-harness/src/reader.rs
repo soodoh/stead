@@ -2,7 +2,8 @@
 //! storage.
 //!
 //! A reader is created for one Harness home. It only ever reads: it never copies, changes or
-//! locks a Harness's files. Its calls block on file I/O.
+//! locks a Harness's files, except that the opencode reader may hold SQLite's read lock while it
+//! reads a database. Its calls block on file I/O.
 //!
 //! - Every reader is a [`SessionReader`], which is all that Migration needs.
 //! - The Claude, pi and agy readers are also a [`GrowthCheck`], for finding what another program
