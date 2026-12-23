@@ -8,6 +8,7 @@
 - To test one crate, run `mise run test -- -p <crate>`; it first rebuilds the binaries that the `stead-daemon` and `stead-cli` tests launch.
 - Before the first release (root `package.json` still at `0.0.0`), no change gets a changeset, including Rust crates and generated or protocol-only edits to `packages/client`.
 - `main` requires the `CI gate` and `PR title` checks.
+- CI tests a PR on macOS only when it touches a path in `os_paths` in `.github/workflows/ci.yml`. Add new code or tests there when their behaviour depends on the operating system, such as processes, sockets, file locks or terminals.
 
 ## Agent skills
 
