@@ -224,6 +224,8 @@ pub enum SwitchCause {
     Takeover,
     /// A native Fork: `from` is the parent Thread's session and `to` the new Thread's.
     Fork,
+    /// The Harness moved by itself while Steady drives it, such as for a pi extension's command.
+    Harness,
 }
 
 /// How serious a [`Notice`](EventKind::Notice) is.
