@@ -273,6 +273,45 @@ fn an_always_allow_option_says_what_it_allows_and_for_how_long() {
 }
 
 #[test]
+fn what_the_user_reads_has_no_terminal_escapes() {
+    let red = |text: &str| format!("\u{1b}[31m{text}\u{1b}[0m");
+    let mut adapter = ready();
+    let input = json!({"command": "ls", "description": red("List files")});
+    feed(&mut adapter, &[can_use_tool("Bash", input, json!({}))]);
+    let asked = events(&mut adapter).pop().unwrap().kind;
+    assert!(
+        matches!(&asked, EventKind::ApprovalRequested { title, .. } if title == "List files"),
+        "{asked:?}"
+    );
+
+    let questions = json!([{"question": red("Which?"), "header": red("Pick"),
+        "options": [{"label": red("A"), "description": red("first")}]}]);
+    let mut adapter = ready();
+    let input = json!({"questions": questions});
+    feed(
+        &mut adapter,
+        &[can_use_tool("AskUserQuestion", input, json!({}))],
+    );
+    let asked = events(&mut adapter).pop().unwrap().kind;
+    let EventKind::QuestionAsked { questions, .. } = &asked else {
+        panic!("expected a question, got {asked:?}");
+    };
+    let [question] = questions.as_slice() else {
+        panic!("expected one question, got {questions:?}");
+    };
+    assert_eq!(question.text, "Which?");
+    assert_eq!(question.header.as_deref(), Some("Pick"));
+    assert_eq!(question.options[0].label, "A");
+    assert_eq!(question.options[0].description.as_deref(), Some("first"));
+    // Claude finds the answer by the text it wrote itself.
+    let input = answered_input(
+        &mut adapter,
+        answer_question(vec![choose("1", &["1"], None)]),
+    );
+    assert_eq!(input["answers"][red("Which?")], red("A"));
+}
+
+#[test]
 fn a_subagents_approval_request_carries_its_scope() {
     let mut adapter = ready();
     let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": touch()});
@@ -760,6 +799,22 @@ fn a_refused_access_level_is_reported_and_changes_nothing() {
 }
 
 #[test]
+fn the_mode_in_claudes_answer_counts_without_a_status() {
+    let mut adapter = ready();
+    adapter.handle_command(set_level(AccessLevel::AutoAcceptEdits));
+    let (_, request) = written(&mut adapter);
+    // Claude can settle for another mode than the one it was asked for.
+    feed(
+        &mut adapter,
+        &[accepted(&request, json!({"mode": "default"}))],
+    );
+    let supervised = mode_changed(Some(AccessLevel::Supervised), false);
+    assert_eq!(events(&mut adapter), [supervised]);
+    feed(&mut adapter, &[status("default")]);
+    assert_eq!(events(&mut adapter), []);
+}
+
+#[test]
 fn plan_mode_keeps_the_access_level_beside_it() {
     let mut adapter = ready();
     assert_eq!(
@@ -1001,6 +1056,95 @@ fn a_rejected_plan_stays_in_plan_mode() {
         events(&mut adapter),
         [mode_changed(Some(AccessLevel::AutoAcceptEdits), true)]
     );
+}
+
+/// Claude suggests a mode that ends plan mode even while it plans.
+#[test]
+fn no_option_of_an_approval_ends_plan_mode() {
+    for level in [None, Some(AccessLevel::FullAccess)] {
+        let mut adapter = ready();
+        switch(&mut adapter, set_plan(true), "plan");
+        if let Some(level) = level {
+            adapter.handle_command(set_level(level));
+        }
+        feed(&mut adapter, &[touch_request()]);
+        let asked = events(&mut adapter).pop().unwrap();
+        let EventKind::ApprovalRequested { options, .. } = asked.kind else {
+            panic!("expected an approval request, got {asked:?}");
+        };
+        let ids: Vec<&str> = options.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, ["allow", "allow_always", "deny"], "{level:?}");
+
+        adapter.handle_command(answer_approval("allow_always", None));
+        let (_, answer) = written(&mut adapter);
+        let [rule, directory, _] = touch_suggestions();
+        assert_eq!(
+            answer["response"]["response"]["updatedPermissions"],
+            json!([rule, directory]),
+            "{level:?}"
+        );
+        // Still planning, so no other mode is asked for.
+        feed(&mut adapter, &[answer, status("plan")]);
+        assert_eq!(adapter.drain_outputs(), [], "{level:?}");
+    }
+}
+
+#[test]
+fn folders_suggested_with_a_mode_can_still_be_allowed_in_plan_mode() {
+    let [_, directory, mode] = touch_suggestions();
+    let mut adapter = ready();
+    switch(&mut adapter, set_plan(true), "plan");
+    let suggestions = json!({"permission_suggestions": [mode, directory]});
+    let input = json!({"file_path": "/work/a"});
+    feed(&mut adapter, &[can_use_tool("Write", input, suggestions)]);
+    let asked = events(&mut adapter).pop().unwrap();
+    let EventKind::ApprovalRequested { options, .. } = asked.kind else {
+        panic!("expected an approval request, got {asked:?}");
+    };
+    assert_eq!(
+        options[1],
+        option(
+            "allow_always",
+            ApprovalOptionKind::AllowAlways,
+            "Always allow work in /work in this session"
+        )
+    );
+    assert_eq!(options.len(), 3);
+}
+
+#[test]
+fn an_option_from_before_plan_mode_does_not_end_it() {
+    let [_, directory, _] = touch_suggestions();
+    // Claude may not have carried out the switch to plan mode yet.
+    for reported in [true, false] {
+        let mut adapter = ready();
+        feed(&mut adapter, &[touch_request()]);
+        adapter.drain_outputs();
+        if reported {
+            switch(&mut adapter, set_plan(true), "plan");
+        } else {
+            adapter.handle_command(set_plan(true));
+        }
+        adapter.handle_command(set_level(AccessLevel::FullAccess));
+        adapter.drain_outputs();
+
+        let mut adapter = restart(&adapter);
+        adapter.handle_command(answer_approval("allow_mode", None));
+        let (answers, told) = requested(&mut adapter);
+        let [answer] = answers.as_slice() else {
+            panic!("expected one answer, got {answers:?}");
+        };
+        assert_eq!(answer["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            answer["response"]["response"]["updatedPermissions"],
+            json!([directory])
+        );
+        // The option promised more than that.
+        assert!(
+            matches!(told.as_slice(), [event] if matches!(event.kind, EventKind::Notice { .. })),
+            "{told:?}"
+        );
+    }
 }
 
 #[test]

@@ -135,6 +135,12 @@ impl Modes {
         })
     }
 
+    /// Whether plan mode is on, or will be once Claude has carried out what it was asked for.
+    /// A mode that comes with an approval would then end it without an approved plan.
+    pub(super) fn is_planning(&self) -> bool {
+        self.plan_mode || self.reported_plan_mode()
+    }
+
     /// Whether the last event reported plan mode.
     pub(super) fn reported_plan_mode(&self) -> bool {
         self.reported.is_some_and(|(_, plan_mode)| plan_mode)

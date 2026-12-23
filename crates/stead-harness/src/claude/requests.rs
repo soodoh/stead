@@ -49,8 +49,13 @@ pub(super) enum Choice {
 }
 
 impl Ask {
-    /// Reads a request. Returns it with the event that asks the user.
-    pub(super) fn new(request_id: RequestId, request: wire::CanUseTool) -> (Self, EventKind) {
+    /// Reads a request. Returns it with the event that asks the user. `planning` is whether
+    /// plan mode is on, which no option but the approval of a plan may end.
+    pub(super) fn new(
+        request_id: RequestId,
+        request: wire::CanUseTool,
+        planning: bool,
+    ) -> (Self, EventKind) {
         let call_id = Some(ToolCallId::new(&*request.tool_use_id));
         if request.tool_name == ASK_TOOL
             && let Some(questions) = questions(&request.input)
@@ -58,14 +63,14 @@ impl Ask {
             let asked = EventKind::QuestionAsked {
                 request_id,
                 call_id,
-                questions,
+                questions: questions.into_iter().map(shown).collect(),
             };
             let input = request.input;
             return (Self::Question { input }, asked);
         }
         let mut choices = Vec::new();
         let mut options = Vec::new();
-        for (id, kind, label, choice) in approval_options(&request) {
+        for (id, kind, label, choice) in approval_options(&request, planning) {
             let id = OptionId::new(id);
             choices.push((id.clone(), choice));
             options.push(ApprovalOption { id, kind, label });
@@ -73,10 +78,8 @@ impl Ask {
         let title = if request.tool_name == PLAN_TOOL {
             "Approve the plan".to_owned()
         } else {
-            request
-                .title
-                .map(|title| plain_text(&title))
-                .unwrap_or_else(|| tools::title(&request.tool_name, &request.input))
+            let title = request.title;
+            plain_text(&title.unwrap_or_else(|| tools::title(&request.tool_name, &request.input)))
         };
         let asked = EventKind::ApprovalRequested {
             request_id,
@@ -149,6 +152,16 @@ impl Ask {
 }
 
 impl Choice {
+    /// Leaves out a change of the permission mode. Returns whether there was one.
+    pub(super) fn keep_mode(&mut self) -> bool {
+        let Self::AllowAlways(updates) = self else {
+            return false;
+        };
+        let before = updates.len();
+        updates.retain(|update| update["type"] != "setMode");
+        updates.len() < before
+    }
+
     /// The permission result for this choice. `message` is what the user said about it, and
     /// `after_plan` the mode to leave plan mode in, if not the one from before it.
     pub(super) fn result(&self, message: Option<&str>, after_plan: Option<&str>) -> Value {
@@ -192,6 +205,7 @@ fn denial(message: Option<&str>) -> String {
 /// The options of an approval request, in the order to show them.
 fn approval_options(
     request: &wire::CanUseTool,
+    planning: bool,
 ) -> Vec<(&'static str, ApprovalOptionKind, String, Choice)> {
     use ApprovalOptionKind::{AllowAlways, AllowOnce, DenyOnce};
 
@@ -209,7 +223,11 @@ fn approval_options(
     let mut options = vec![("allow", AllowOnce, "Allow once".to_owned(), Choice::Allow)];
     // Claude suggests everything it would take to stop asking, a rule and a broader mode at
     // once. Each is an option of its own, so that saving a rule never raises the access level.
-    let suggestions = Suggestions::of(request);
+    let mut suggestions = Suggestions::of(request);
+    if planning {
+        // Claude suggests a mode even then, and taking it would end plan mode.
+        suggestions.mode = None;
+    }
     if let Some(label) = suggestions.rule_label() {
         let updates = [&*suggestions.rules, &suggestions.directories].concat();
         options.push((
@@ -391,6 +409,22 @@ fn questions(input: &Value) -> Option<Vec<Question>> {
         })
         .collect();
     (!questions.is_empty()).then_some(questions)
+}
+
+/// A question as the user reads it. Its answer still goes by the text Claude wrote.
+fn shown(question: Question) -> Question {
+    let plain = |text: String| plain_text(&text);
+    let options = question.options.into_iter().map(|option| QuestionOption {
+        label: plain(option.label),
+        description: option.description.map(plain),
+        ..option
+    });
+    Question {
+        header: question.header.map(plain),
+        text: plain(question.text),
+        options: options.collect(),
+        ..question
+    }
 }
 
 /// The permission result for the ask tool. `texts` has each question's text and its answer, and

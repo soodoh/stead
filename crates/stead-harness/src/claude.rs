@@ -320,8 +320,15 @@ impl ClaudeAdapter {
             }
         };
         match (self.pending_requests.remove(&request_id), answer) {
-            // A `status` follows with the new permission mode.
-            (Some(ControlRequest::Interrupt | ControlRequest::SetPermissionMode), Ok(_)) => return,
+            (Some(ControlRequest::Interrupt), Ok(_)) => return,
+            (Some(ControlRequest::SetPermissionMode), Ok(answer)) => {
+                // Claude can settle for another mode than the one it was asked for. The `status`
+                // that usually follows repeats it.
+                if let Some(mode) = answer["mode"].as_str() {
+                    self.observe_mode(mode);
+                }
+                return;
+            }
             (Some(ControlRequest::Initialize), Ok(answer)) => {
                 if let Ok(answer) = wire::InitializeResponse::deserialize(answer) {
                     return self.start_session(answer);
@@ -487,7 +494,7 @@ impl ClaudeAdapter {
             .iter()
             .find(|call| call.call_id.as_str() == request.tool_use_id)
             .and_then(|call| call.scope.clone());
-        let (ask, asked) = Ask::new(request_id.clone(), request);
+        let (ask, asked) = Ask::new(request_id.clone(), request, self.modes.is_planning());
         self.emit(scope.as_ref(), None, asked);
         self.open_requests
             .insert(request_id, OpenRequest { scope, ask });
@@ -515,7 +522,15 @@ impl ClaudeAdapter {
         message: Option<&str>,
     ) -> Result<Vec<u8>, String> {
         let choice = self.ask(request_id)?.choice(option_id).cloned();
-        let choice = choice.ok_or_else(|| format!("That request has no option \"{option_id}\""))?;
+        let mut choice =
+            choice.ok_or_else(|| format!("That request has no option \"{option_id}\""))?;
+        // Plan mode may have been turned on since the option was offered.
+        if self.modes.is_planning() && choice.keep_mode() {
+            self.emit_notice(
+                NoticeLevel::Info,
+                "Plan mode stays on, so what Claude asks about didn't change".to_owned(),
+            );
+        }
         let after_plan = match choice {
             Choice::ApprovePlan => self.modes.approve_plan(),
             _ => None,
