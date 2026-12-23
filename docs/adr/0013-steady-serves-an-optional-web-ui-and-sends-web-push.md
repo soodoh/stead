@@ -21,4 +21,4 @@ The first phone client is a web UI that **Steady** serves, not the Tauri app. In
 - If the Serving Environment is down, you get no pushes; the ntfy webhook remains the fallback.
 - If the browser evicts the key's storage, you pair again; the old Device stays listed with "last seen" until you revoke it. The web UI requests `navigator.storage.persist()` when pairing to make eviction less likely.
 - Every Environment the phone uses needs its own `wss://` Route the phone can reach, and an `allowed_origins` entry for the Serving Environment. The Serving Environment itself needs no entry, because its own origin is allowed by default.
-- The v1 web UI covers **Needs you**, the **Thread** list and the conversation. Terminals, Takeover, diffs and Settings stay in `stead`.
+- The v1 web UI covers **Needs you**, the **Thread** list and the conversation. Terminals, diffs and Settings stay in `stead`.
