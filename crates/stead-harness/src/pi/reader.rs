@@ -24,7 +24,8 @@
 //!   message that pi retries therefore shows as a failed Turn before the one that answers. The
 //!   file doesn't say when pi took a queued message, or that a tool ended the run, so a
 //!   message queued for after an answer starts a Turn of its own, and one that follows such a
-//!   tool stays in its Turn.
+//!   tool stays in its Turn. So does one sent after pi died with no call left to answer.
+//! - A shell command the user ran with `!` is left out, as the adapter never sees one.
 //! - **Title.** A session is titled only once it is named.
 //! - A session in format version 1, which pi converts when it next opens it, is flagged.
 //!
