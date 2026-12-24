@@ -28,6 +28,10 @@
 //!   holds only a `subtask` part. It is told with no user message, and otherwise counts as a
 //!   prompt, so one sent after opencode stopped starts a new Turn. One sent while the model
 //!   writes its answer stays in that Turn, as the same run goes on to it.
+//! - 2.x's import drops such a message, and the step that ran its Subagent. A session that 2.x
+//!   imported gets both back from 1.x's rows, so it reads as above, unless a revert in 2.x has
+//!   taken them back. A 2.x fork's copy of that history has no such rows: there the command's
+//!   answer joins the Turn before it, and a command that was interrupted is not told.
 //! - In 1.x, a background Subagent's report wakes the session that started it. One that comes
 //!   after the model answered starts a new Turn, with no user message. One that comes during a
 //!   step doesn't end the Turn, which ends as it would without the report. But a step that failed
