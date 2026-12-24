@@ -3,6 +3,8 @@ import type {
 	Entry,
 	EntryBody,
 	HandoffReason,
+	IndexChange,
+	IndexRecord,
 	InterruptReason,
 	Item,
 	ItemStatus,
@@ -739,4 +741,37 @@ export function decodeEntry(value: unknown): Entry | undefined {
 		entry.turn_id = turnId.value;
 	}
 	return entry;
+}
+
+/** Validates and decodes one wire `IndexRecord`, whose value may be any JSON. */
+export function decodeIndexRecord(value: unknown): IndexRecord | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.kind !== "string" ||
+		typeof value.key !== "string" ||
+		!Object.hasOwn(value, "value") ||
+		!isJsonValue(value.value)
+	) {
+		return undefined;
+	}
+	return { kind: value.kind, key: value.key, value: cloneJson(value.value) };
+}
+
+/** Validates and decodes one wire `IndexChange`. */
+export function decodeIndexChange(value: unknown): IndexChange | undefined {
+	if (!isRecord(value)) {
+		return undefined;
+	}
+	switch (value.type) {
+		case "upsert": {
+			const record = decodeIndexRecord(value.record);
+			return record !== undefined ? { type: "upsert", record } : undefined;
+		}
+		case "delete":
+			return typeof value.kind === "string" && typeof value.key === "string"
+				? { type: "delete", kind: value.kind, key: value.key }
+				: undefined;
+		default:
+			return undefined;
+	}
 }

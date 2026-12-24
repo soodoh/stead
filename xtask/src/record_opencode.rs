@@ -1,6 +1,18 @@
-//! `cargo xtask record-harness opencode session`: runs a real opencode and commits the rows it
+//! `cargo xtask record-harness opencode <scenario>`: runs a real opencode and commits the rows it
 //! wrote to its `opencode.db`, scrubbed, as
-//! `crates/stead-harness/fixtures/opencode/<version>/session.jsonl`.
+//! `crates/stead-harness/fixtures/opencode/<version>/<scenario>.jsonl`.
+//!
+//! - `session`: a Subagent, a tool call and, in 2.x, a fork, all of which succeed.
+//! - `rejected`: the user rejects a permission request without feedback, then sends another prompt.
+//! - `rejected-subagent`: the user rejects a permission request of a foreground Subagent.
+//! - `killed`: opencode is killed while a `task` call runs, and the session is then resumed.
+//! - `background`: a Subagent started in the background reports after the Turn has ended.
+//!
+//! All but `session` are recorded from 1.x only. `opencode run` without `--auto` rejects every
+//! permission request by itself, so a rejection needs only a setting that makes opencode ask.
+//! Background Subagents are behind `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`, and
+//! `opencode run` exits as soon as its session is idle, which would take the Subagent with it, so
+//! that scenario runs `opencode serve` and attaches to it.
 //!
 //! opencode 1.x and 2.x keep their sessions in different tables, and each is recorded from its
 //! own binary. The fixture has one record per line:
@@ -10,10 +22,14 @@
 //!   as JSON, so the scrubber reaches into it.
 //!
 //! opencode runs in a throwaway home with a model that needs no account, so nothing set up on
-//! this machine reaches the model or the database.
+//! this machine reaches the model or the database. The model chooses its own actions, so a
+//! recording whose database lacks the ending of its scenario fails and has to be made again.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Child, Command as Process, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
@@ -26,14 +42,175 @@ use crate::scrub::{self, Literal};
 /// A free model of opencode's own provider.
 const MODEL: &str = "opencode/big-pickle";
 
+/// How long opencode has to get as far as a scenario waits for.
+const DEADLINE: Duration = Duration::from_secs(5 * 60);
+
 /// A Subagent and a tool call, so the session has a child session. It rules out a shell,
 /// whose listings would name this machine's user.
 const PROMPT: &str = "Start a general subagent that reads notes.txt and reports the sum of its \
                       numbers. Then answer with that sum in one short sentence. Neither you nor \
                       the subagent may run a shell command.";
 
-/// The prompt of a fork of that session, so that 2.x records a fork point. 1.x records none.
-const FORK_PROMPT: &str = "Reply with the single word: ok";
+/// A prompt that needs no tool.
+const SHORT_PROMPT: &str = "Reply with the single word: ok";
+
+/// Makes opencode ask before it reads a file, which `opencode run` rejects.
+const ASK_TO_READ: &str = r#"{"permission":{"read":"ask"}}"#;
+
+const REJECTED_PROMPT: &str = "Read notes.txt with the read tool and report the sum of its \
+                               numbers. Use no other tool.";
+
+const REJECTED_SUBAGENT_PROMPT: &str = "Start a general subagent that reads notes.txt with the read tool and reports the sum of its \
+     numbers. Do not read the file yourself. If the subagent fails, say so in one short sentence \
+     and stop. Neither you nor the subagent may run a shell command.";
+
+/// Long enough that the Subagent is still writing when opencode is killed.
+const KILLED_PROMPT: &str = "Start a general subagent that writes a story of 2000 words about a \
+                             lighthouse and returns it. Do not write it yourself. Neither you nor \
+                             the subagent may run a shell command.";
+
+const RESUMED_PROMPT: &str = "Do not use any tool. Reply with the single word: ok";
+
+/// The story keeps the Subagent working until the Turn that started it has ended.
+const BACKGROUND_PROMPT: &str = "Call the task tool with background set to true to start a general subagent that first writes \
+     a story of 800 words about a lighthouse, then reads notes.txt and reports the sum of its \
+     numbers. Do not read the file yourself. Once it has started, reply with the single word: \
+     started. When its result arrives, report the sum in one short sentence. Neither you nor the \
+     subagent may run a shell command.";
+
+struct Scenario {
+    name: &'static str,
+    /// Whether it is also recorded from 2.x.
+    records_2x: bool,
+    /// The throwaway home's `opencode.json`.
+    config: Option<&'static str>,
+    drive: fn(&Opencode) -> Result<(), String>,
+    /// What its database has to hold.
+    endings: &'static [Ending],
+}
+
+/// What a call fails with when the user rejects its permission request without feedback.
+const REJECTED: &str = "The user rejected permission to use this specific tool call.";
+
+/// Something a scenario is meant to capture.
+struct Ending {
+    /// Counts the rows that show it. `{sessions}` stands for the layout's table of sessions, and
+    /// `{rejected}` for [`REJECTED`].
+    query: &'static str,
+    /// What to say when there are none.
+    missing: &'static str,
+}
+
+const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: "session",
+        records_2x: true,
+        config: None,
+        drive: session,
+        // The model decides whether to start a Subagent, so check that it did.
+        endings: &[Ending {
+            query: "SELECT count(*) FROM {sessions} WHERE parent_id IS NOT NULL",
+            missing: "opencode started no Subagent",
+        }],
+    },
+    Scenario {
+        name: "rejected",
+        records_2x: false,
+        config: Some(ASK_TO_READ),
+        drive: rejected,
+        endings: &[Ending {
+            query: "SELECT count(*) FROM part \
+                    JOIN session ON session.id = part.session_id AND session.parent_id IS NULL \
+                    JOIN message asked ON asked.session_id = session.id \
+                    WHERE json_extract(part.data, '$.state.error') = '{rejected}' \
+                    AND json_extract(asked.data, '$.role') = 'user' \
+                    AND asked.time_created > part.time_created",
+            missing: "no call of the main session was rejected and followed by a prompt",
+        }],
+    },
+    Scenario {
+        name: "rejected-subagent",
+        records_2x: false,
+        config: Some(ASK_TO_READ),
+        drive: rejected_subagent,
+        endings: &[
+            Ending {
+                query: "SELECT count(*) FROM part \
+                        JOIN session ON session.id = part.session_id \
+                        AND session.parent_id IS NOT NULL \
+                        WHERE json_extract(part.data, '$.state.error') = '{rejected}'",
+                missing: "no call of a Subagent was rejected",
+            },
+            Ending {
+                query: "SELECT NOT EXISTS (SELECT 1 FROM part \
+                        JOIN session ON session.id = part.session_id \
+                        AND session.parent_id IS NULL \
+                        WHERE json_extract(part.data, '$.state.error') = '{rejected}')",
+                missing: "a call of the main session was rejected too",
+            },
+        ],
+    },
+    Scenario {
+        name: "killed",
+        records_2x: false,
+        config: None,
+        drive: killed,
+        endings: &[Ending {
+            query: "SELECT count(*) FROM part \
+                    JOIN session ON session.id = part.session_id AND session.parent_id IS NULL \
+                    JOIN message answer ON answer.session_id = session.id \
+                    WHERE json_extract(part.data, '$.tool') = 'task' \
+                    AND json_extract(part.data, '$.state.status') = 'running' \
+                    AND json_extract(answer.data, '$.finish') = 'stop' \
+                    AND answer.time_created > part.time_created",
+            missing: "no task call was left running by the kill and followed by an answer",
+        }],
+    },
+    Scenario {
+        name: "background",
+        records_2x: false,
+        config: None,
+        drive: background,
+        endings: &[
+            Ending {
+                query: "SELECT count(*) FROM part \
+                        WHERE json_extract(data, '$.tool') = 'task' \
+                        AND json_extract(data, '$.state.metadata.background')",
+                missing: "no Subagent ran in the background",
+            },
+            BACKGROUND_REPORTED,
+        ],
+    },
+];
+
+/// The report of a background Subagent that came after the session had answered, and the answer
+/// to it.
+const BACKGROUND_REPORTED: Ending = Ending {
+    query: "SELECT count(*) FROM part report \
+     JOIN session ON session.id = report.session_id AND session.parent_id IS NULL \
+     JOIN message woken ON woken.id = report.message_id \
+     JOIN message before ON before.session_id = session.id \
+     JOIN message answer ON answer.session_id = session.id \
+     WHERE json_extract(report.data, '$.synthetic') \
+     AND json_extract(report.data, '$.text') LIKE '<task id=%state=\"completed\"%' \
+     AND json_extract(before.data, '$.finish') = 'stop' \
+     AND json_extract(before.data, '$.time.completed') <= woken.time_created \
+     AND json_extract(answer.data, '$.finish') = 'stop' \
+     AND json_extract(answer.data, '$.time.completed') IS NOT NULL \
+     AND answer.time_created > woken.time_created",
+    missing: "no background Subagent reported after the Turn had ended and got an answer",
+};
+
+/// A Subagent of a `task` call that is still running has begun to answer.
+const SUBAGENT_AT_WORK: Ending = Ending {
+    query: "SELECT count(*) FROM message \
+     JOIN session ON session.id = message.session_id AND session.parent_id IS NOT NULL \
+     JOIN part ON part.session_id = session.parent_id \
+     WHERE json_extract(message.data, '$.role') = 'assistant' \
+     AND json_extract(part.data, '$.tool') = 'task' \
+     AND json_extract(part.data, '$.state.status') = 'running'",
+    missing: "no task call's Subagent got to work",
+};
 
 /// How one major version of opencode is driven and stored.
 struct Layout {
@@ -78,14 +255,19 @@ const JSON_COLUMNS: &[&str] = &[
 ];
 
 pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
-    if scenario != "session" {
-        return Err(format!("unknown scenario {scenario:?}; known: session"));
-    }
+    let scenario = find(scenario)?;
     let version = version()?;
-    let layout = if version.starts_with("1.") { &V1 } else { &V2 };
+    let is_1x = version.starts_with("1.");
+    let layout = if is_1x { &V1 } else { &V2 };
+    if !is_1x && !scenario.records_2x {
+        return Err(format!(
+            "{} is recorded from opencode 1.x only, and this is {version}",
+            scenario.name
+        ));
+    }
 
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
-    let recorded = record_in(layout, &scratch);
+    let recorded = record_in(scenario, layout, &scratch);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     let (rows, literals) = recorded?;
@@ -94,7 +276,7 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
     let dir = root
         .join("crates/stead-harness/fixtures/opencode")
         .join(&version);
-    let path = dir.join(format!("{scenario}.jsonl"));
+    let path = dir.join(format!("{}.jsonl", scenario.name));
     let io = |err: std::io::Error| format!("{}: {err}", path.display());
     std::fs::create_dir_all(&dir).map_err(io)?;
     std::fs::write(&path, transcript).map_err(io)?;
@@ -103,8 +285,18 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
         root,
         "opencode",
         "recorded_events_match",
-        &format!("{version}/{scenario}"),
+        &format!("{version}/{}", scenario.name),
     )
+}
+
+fn find(name: &str) -> Result<&'static Scenario, String> {
+    SCENARIOS
+        .iter()
+        .find(|scenario| scenario.name == name)
+        .ok_or_else(|| {
+            let known: Vec<&str> = SCENARIOS.iter().map(|scenario| scenario.name).collect();
+            format!("unknown scenario {name:?}; known: {}", known.join(", "))
+        })
 }
 
 /// The version `opencode --version` reports, such as `2.6.7`.
@@ -123,9 +315,13 @@ fn version() -> Result<String, String> {
         .ok_or_else(|| format!("opencode --version printed {printed:?}"))
 }
 
-/// Runs the session, and its fork where one is recorded, under `scratch`, and returns the unscrubbed rows and what
-/// to scrub from them.
-fn record_in(layout: &Layout, scratch: &Path) -> Result<(String, Vec<Literal>), String> {
+/// Runs the scenario under `scratch`, and returns the unscrubbed rows and what to scrub from
+/// them.
+fn record_in(
+    scenario: &Scenario,
+    layout: &'static Layout,
+    scratch: &Path,
+) -> Result<(String, Vec<Literal>), String> {
     let work = scratch.join("work");
     let home = scratch.join("home");
     let io = |err: std::io::Error| format!("{}: {err}", scratch.display());
@@ -136,20 +332,16 @@ fn record_in(layout: &Layout, scratch: &Path) -> Result<(String, Vec<Literal>), 
     // link.
     let work = work.canonicalize().map_err(io)?;
     let home = home.canonicalize().map_err(io)?;
-
-    let first = opencode(layout, &work, &home, &[], PROMPT)?;
-    if layout.records_forks {
-        opencode(
-            layout,
-            &work,
-            &home,
-            &["--session", &first, "--fork"],
-            FORK_PROMPT,
-        )?;
+    if let Some(config) = scenario.config {
+        let dir = home.join(".config/opencode");
+        std::fs::create_dir_all(&dir).map_err(io)?;
+        std::fs::write(dir.join("opencode.json"), config).map_err(io)?;
     }
 
-    let database = home.join(".local/share/opencode/opencode.db");
-    let rows = export(layout, &database)?;
+    let opencode = Opencode { layout, work, home };
+    (scenario.drive)(&opencode)?;
+    let rows = export(scenario, layout, &opencode.database())?;
+    let Opencode { work, home, .. } = opencode;
 
     let mut literals = record::literals(
         &work,
@@ -175,59 +367,220 @@ fn record_in(layout: &Layout, scratch: &Path) -> Result<(String, Vec<Literal>), 
     Ok((rows, literals))
 }
 
-/// Sends one prompt with `opencode run` and returns the id of the session it ran in.
-fn opencode(
-    layout: &Layout,
-    work: &Path,
-    home: &Path,
-    args: &[&str],
-    prompt: &str,
-) -> Result<String, String> {
-    let output = Process::new("opencode")
-        .args(["run", "--auto", "--format", "json"])
-        .args(layout.run_args)
-        .args(["--model", MODEL])
-        .args(args)
-        .arg(prompt)
-        .current_dir(work)
-        .env_clear()
-        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
-        .env("HOME", home)
-        .output()
-        .map_err(|err| format!("opencode run: {err}"))?;
-    if !output.status.success() {
-        return Err(format!("opencode run exited with {}", output.status));
+fn session(opencode: &Opencode) -> Result<(), String> {
+    let first = opencode.run(&["--auto"], PROMPT)?;
+    // 1.x records no fork point.
+    if opencode.layout.records_forks {
+        opencode.run(&["--auto", "--session", &first, "--fork"], SHORT_PROMPT)?;
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find_map(|event| event["sessionID"].as_str().map(str::to_owned))
-        .ok_or_else(|| "opencode run reported no session".to_owned())
+    Ok(())
+}
+
+fn rejected(opencode: &Opencode) -> Result<(), String> {
+    let first = opencode.run(&[], REJECTED_PROMPT)?;
+    opencode.run(&["--session", &first], SHORT_PROMPT)?;
+    Ok(())
+}
+
+fn rejected_subagent(opencode: &Opencode) -> Result<(), String> {
+    opencode.run(&[], REJECTED_SUBAGENT_PROMPT)?;
+    Ok(())
+}
+
+fn killed(opencode: &Opencode) -> Result<(), String> {
+    let mut running = opencode
+        .command("run")
+        .args(["--auto", "--model", MODEL, KILLED_PROMPT])
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("opencode run: {err}"))?;
+    let at_work = opencode.wait_for(&SUBAGENT_AT_WORK, &mut running);
+    // SIGKILL, so that opencode gets no chance to say how the call ended.
+    stop(running);
+    at_work?;
+    let session = opencode.main_session()?;
+    opencode.run(&["--auto", "--session", &session], RESUMED_PROMPT)?;
+    Ok(())
+}
+
+fn background(opencode: &Opencode) -> Result<(), String> {
+    // Keeps other users of this machine off a server that approves every call.
+    let password = Uuid::new_v4().to_string();
+    let mut server = opencode
+        .command("serve")
+        .env("OPENCODE_SERVER_PASSWORD", &password)
+        .env("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS", "true")
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("opencode serve: {err}"))?;
+    let reported = report_in_background(opencode, &mut server, &password);
+    stop(server);
+    reported
+}
+
+/// Sends the prompt to `server` and waits for the Subagent's report to be answered.
+fn report_in_background(
+    opencode: &Opencode,
+    server: &mut Child,
+    password: &str,
+) -> Result<(), String> {
+    let printed = server.stdout.take().ok_or("opencode serve has no stdout")?;
+    let mut lines = BufReader::new(printed).lines();
+    let url = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .find_map(|line| {
+            let (_, url) = line.split_once("listening on ")?;
+            Some(url.trim().to_owned())
+        })
+        .ok_or("opencode serve printed no address")?;
+    // The server must not block on a full pipe, or die writing to a closed one.
+    thread::spawn(move || lines.for_each(drop));
+    let work = opencode
+        .work
+        .to_str()
+        .ok_or("the work directory isn't UTF-8")?;
+    let attach = [
+        "--auto",
+        "--attach",
+        &url,
+        "--dir",
+        work,
+        "--password",
+        password,
+    ];
+    opencode.run(&attach, BACKGROUND_PROMPT)?;
+    opencode.wait_for(&BACKGROUND_REPORTED, server)
+}
+
+/// Kills a process and waits for it to be gone.
+fn stop(mut process: Child) {
+    // It fails only for a process that has already exited.
+    let _ = process.kill();
+    let _ = process.wait();
+}
+
+/// The opencode of one recording, in its throwaway directories.
+struct Opencode {
+    layout: &'static Layout,
+    work: PathBuf,
+    home: PathBuf,
+}
+
+impl Opencode {
+    /// `opencode <subcommand>`, which sees nothing set up on this machine.
+    fn command(&self, subcommand: &str) -> Process {
+        let mut command = Process::new("opencode");
+        command
+            .arg(subcommand)
+            .current_dir(&self.work)
+            .env_clear()
+            .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+            .env("HOME", &self.home)
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Sends one prompt with `opencode run` and returns the id of the session it ran in.
+    fn run(&self, args: &[&str], prompt: &str) -> Result<String, String> {
+        let output = self
+            .command("run")
+            .args(["--format", "json"])
+            .args(self.layout.run_args)
+            .args(["--model", MODEL])
+            .args(args)
+            .arg(prompt)
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|err| format!("opencode run: {err}"))?;
+        if !output.status.success() {
+            return Err(format!("opencode run exited with {}", output.status));
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|event| event["sessionID"].as_str().map(str::to_owned))
+            .ok_or_else(|| "opencode run reported no session".to_owned())
+    }
+
+    fn database(&self) -> PathBuf {
+        self.home.join(".local/share/opencode/opencode.db")
+    }
+
+    /// The session that no other one started (1.x).
+    fn main_session(&self) -> Result<String, String> {
+        let path = self.database();
+        open(&path)?
+            .query_row(
+                "SELECT id FROM session WHERE parent_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    /// Waits until the database holds `ending`, while `process` runs.
+    fn wait_for(&self, ending: &Ending, process: &mut Child) -> Result<(), String> {
+        let Ending { query, missing } = ending;
+        let deadline = Instant::now() + DEADLINE;
+        while Instant::now() < deadline {
+            // opencode may not have made the database or its tables yet.
+            let found = open(&self.database()).ok().and_then(|database| {
+                database
+                    .query_row(query, [], |row| row.get::<_, i64>(0))
+                    .ok()
+            });
+            if found.is_some_and(|rows| rows > 0) {
+                return Ok(());
+            }
+            if let Ok(Some(status)) = process.try_wait() {
+                return Err(format!(
+                    "{missing} before opencode exited with {status}; record again"
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("{missing} in time; record again"))
+    }
+}
+
+fn open(path: &Path) -> Result<Connection, String> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// Fails when the database lacks an ending that the scenario is meant to capture.
+fn check_endings(
+    scenario: &Scenario,
+    layout: &Layout,
+    database: &Connection,
+) -> Result<(), String> {
+    let (sessions, _) = layout.tables[0];
+    let fork = Ending {
+        query: "SELECT count(*) FROM {sessions} WHERE fork_session_id IS NOT NULL",
+        missing: "opencode recorded no fork",
+    };
+    let fork = layout.records_forks.then_some(&fork);
+    for ending in scenario.endings.iter().chain(fork) {
+        let query = ending
+            .query
+            .replace("{sessions}", sessions)
+            .replace("{rejected}", REJECTED);
+        let rows: i64 = database
+            .query_row(&query, [], |row| row.get(0))
+            .map_err(|err| format!("{}: {err}", ending.missing))?;
+        if rows == 0 {
+            return Err(format!("{}; record again", ending.missing));
+        }
+    }
+    Ok(())
 }
 
 /// The fixture records of the database at `path`.
-fn export(layout: &Layout, path: &PathBuf) -> Result<String, String> {
+fn export(scenario: &Scenario, layout: &Layout, path: &Path) -> Result<String, String> {
     let failed = |err: rusqlite::Error| format!("{}: {err}", path.display());
-    let database =
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(failed)?;
-    let count = |sql: &str| {
-        database
-            .query_row(sql, [], |row| row.get::<_, i64>(0))
-            .map_err(failed)
-    };
-    // The model decides whether to start a Subagent, so check that it did.
-    let (sessions, _) = layout.tables[0];
-    if count(&format!(
-        "SELECT count(*) FROM {sessions} WHERE parent_id IS NOT NULL"
-    ))? == 0
-    {
-        return Err("opencode started no Subagent; record again".to_owned());
-    }
-    if layout.records_forks
-        && count("SELECT count(*) FROM session_v2 WHERE fork_session_id IS NOT NULL")? == 0
-    {
-        return Err("opencode recorded no fork".to_owned());
-    }
+    let database = open(path)?;
+    check_endings(scenario, layout, &database)?;
 
     let mut records = String::new();
     for (table, _) in layout.tables {
@@ -278,5 +631,64 @@ fn json_column(column: &str, text: &str) -> String {
         text.to_owned()
     } else {
         json!(text).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use rusqlite::{Connection, params_from_iter};
+    use serde_json::{Map, Value};
+
+    use super::{SCENARIOS, V1, check_endings};
+
+    /// The database that the committed 1.x recording of `scenario` came from.
+    fn recorded(scenario: &str) -> Connection {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/stead-harness/fixtures/opencode/1.19.6")
+            .join(format!("{scenario}.jsonl"));
+        let database = Connection::open_in_memory().unwrap();
+        database.pragma_update(None, "foreign_keys", false).unwrap();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let record: Map<String, Value> = serde_json::from_str(line).unwrap();
+            let (table, row) = record.into_iter().next().unwrap();
+            if table == "schema" {
+                database.execute_batch(row.as_str().unwrap()).unwrap();
+                continue;
+            }
+            let row = row.as_object().unwrap();
+            let columns: Vec<String> = row.keys().map(|column| format!("`{column}`")).collect();
+            let insert = format!(
+                "INSERT INTO {table} ({}) VALUES ({})",
+                columns.join(","),
+                vec!["?"; row.len()].join(",")
+            );
+            let values = row.values().map(|value| match value {
+                Value::Null => rusqlite::types::Value::Null,
+                Value::Number(number) => number.as_i64().map_or_else(
+                    || number.as_f64().unwrap().into(),
+                    rusqlite::types::Value::from,
+                ),
+                Value::String(text) => text.clone().into(),
+                json => json.to_string().into(),
+            });
+            database.execute(&insert, params_from_iter(values)).unwrap();
+        }
+        database
+    }
+
+    #[test]
+    fn each_scenario_finds_its_ending_in_its_recording_and_not_in_one_that_succeeded() {
+        let succeeded = recorded("session");
+        for scenario in SCENARIOS {
+            let own = check_endings(scenario, &V1, &recorded(scenario.name));
+            assert_eq!(own, Ok(()), "{}", scenario.name);
+            if scenario.name == "session" {
+                continue;
+            }
+            let other = check_endings(scenario, &V1, &succeeded).unwrap_err();
+            assert!(other.ends_with("; record again"), "{other}");
+        }
     }
 }
