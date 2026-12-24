@@ -119,13 +119,14 @@ fn with_literal_urls(text: String) -> String {
     out
 }
 
-/// The punctuation that `text` starts with and that [`urls`] leaves out at the end of an address.
+/// The ASCII punctuation that `text` starts with and that [`urls`] leaves out at the end of an
+/// address.
 fn punctuation_after(text: &str) -> &str {
     let rest = text.trim_start_matches(|c| ".,;:!?'*)]".contains(c));
     &text[..text.len() - rest.len()]
 }
 
-/// Where in `url` the text around an address can go on, as [`urls`] only ends one at a space: at a
+/// Where in `url` the text around an address can go on, though [`urls`] doesn't end it there: at a
 /// bracket that closes one before the address, and at the punctuation of a sentence that
 /// addresses hardly ever have in them.
 fn ends_of_address(url: &str) -> Vec<usize> {
@@ -139,8 +140,7 @@ fn ends_of_address(url: &str) -> Vec<usize> {
         let open = match c {
             '(' | ')' => &mut round,
             '[' | ']' => &mut square,
-            '—' | '…' | '‘'..='”' | '、' | '。' | '〈'..='】' | '！'..='／' | '：'..='＠' =>
-            {
+            '—' | '…' | '‘'..='”' => {
                 ends.push(at);
                 continue;
             }
@@ -751,12 +751,18 @@ mod tests {
 
         {blue underlined}v1<https://a.dev/v1>{}→{blue bold underlined}v2<https://a.dev/v2>
 
-        {blue underlined}https://a.dev/x，<https://a.dev/x，>{bold}重要{}说明，{blue underlined}https://a.dev/_y_/z<https://a.dev/_y_/z>
+        {blue underlined}https://a.dev/x<https://a.dev/x>{}，{bold}重要{}说明，{blue underlined}https://a.dev/_y_/z<https://a.dev/_y_/z>
 
         {blue underlined}https://a.dev/_x_/y和<https://a.dev/_x_/y和>{bold}重要{}说明，({blue underlined}https://a.dev/x<https://a.dev/x>{}){bold}b
 
         {blue underlined}https://a.dev/x<https://a.dev/x>{}:{yellow bold}c{} {blue underlined}i<https://a.dev/i>{italic}d
         ");
+    }
+
+    #[test]
+    fn a_link_keeps_the_cjk_punctuation_of_its_destination() {
+        let text = "[wiki](https://a.dev/東京（区）) <https://a.dev/a。b>";
+        insta::assert_snapshot!(shown(text, 60), @"{blue underlined}wiki<https://a.dev/東京（区）>{} {blue underlined}https://a.dev/a。b<https://a.dev/a。b>");
     }
 
     #[test]
