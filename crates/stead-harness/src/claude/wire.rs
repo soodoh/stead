@@ -79,6 +79,8 @@ pub(super) enum System {
         commands: Vec<SlashCommand>,
     },
     Status {
+        /// `requesting` before every request to the model outside a Subagent.
+        status: Option<String>,
         /// Set when the permission mode changed.
         #[serde(rename = "permissionMode")]
         permission_mode: Option<String>,

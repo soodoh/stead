@@ -297,7 +297,16 @@ impl ClaudeAdapter {
             wire::Message::System(wire::System::CommandsChanged { commands }) => {
                 self.publish_commands(commands);
             }
-            wire::Message::System(wire::System::Status { permission_mode }) => {
+            wire::Message::System(wire::System::Status {
+                status,
+                permission_mode,
+            }) => {
+                if status.as_deref() == Some("requesting") {
+                    let mut pending = self.pending_requests.values();
+                    let is_switching =
+                        pending.any(|kind| matches!(kind, ControlRequest::GetSettings));
+                    self.usage.send_request(is_switching);
+                }
                 if let Some(mode) = permission_mode {
                     self.observe_mode(&mode);
                 }

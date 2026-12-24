@@ -24,8 +24,11 @@ use crate::time::Timestamp;
 pub(super) struct Usage {
     /// The model of the latest answer outside a Subagent, or of the Turn that started since.
     model: Option<String>,
-    /// The model in force, by its full name. It answers from the next response on.
+    /// The model in force, by its full name. It answers from the next request on.
     selected: Option<String>,
+    /// The model that the latest request outside a Subagent went to, by its full name. `None`
+    /// if the answer to `get_settings` has yet to tell it.
+    requested: Option<String>,
     /// The session's cost so far, in billionths of a US dollar, if known.
     total_cost: Option<u64>,
     /// The size of each model's context window, as far as Claude has said.
@@ -45,24 +48,29 @@ impl Usage {
     /// Notes the model that `init` says a Turn starts with, by its full name.
     pub(super) fn start_turn(&mut self, model: String) {
         self.model = Some(model.clone());
+        self.requested = Some(model.clone());
         self.selected = Some(model);
     }
 
-    /// Notes the model that the settings select, by its full name. A response that is still
-    /// streaming comes from the one before.
+    /// Notes the model that the settings select, by its full name. A request that Claude has
+    /// already sent is still answered by the one before.
     pub(super) fn select(&mut self, model: String) {
+        self.requested.get_or_insert_with(|| model.clone());
         self.selected = Some(model);
     }
 
-    /// Notes the model that answers. `message_start` names it without the variant in brackets,
-    /// such as `[1m]`, that its full name can have.
+    /// Notes that Claude sends a request. While it `is_switching`, the settings have changed but
+    /// the answer to `get_settings` is still to come, and the request goes to the model it names.
+    pub(super) fn send_request(&mut self, is_switching: bool) {
+        self.requested = self.selected.clone().filter(|_| !is_switching);
+    }
+
+    /// Notes the model that answers. The full name that the request went to is kept if
+    /// `message_start` means the same model, because `modelUsage` lists its window under it.
     pub(super) fn answered_by(&mut self, model: String) {
-        let full = self.selected.as_ref().or(self.model.as_ref());
-        let selected = full.filter(|selected| {
-            let variant = selected.strip_prefix(&model);
-            variant.is_some_and(|variant| variant.starts_with('['))
-        });
-        self.model = Some(selected.cloned().unwrap_or(model));
+        let full = self.requested.as_ref().or(self.selected.as_ref());
+        let requested = full.filter(|full| is_answer_of(full, &model));
+        self.model = Some(requested.cloned().unwrap_or(model));
     }
 
     /// The window of the model that answered. Each variant has its own, so another one's says
@@ -78,6 +86,16 @@ impl Usage {
         // A smaller total means that Claude started counting again.
         Some(total.checked_sub(before).unwrap_or(total))
     }
+}
+
+/// Whether `message_start` names the model `full` as `answer`: without the variant in brackets,
+/// such as `[1m]`, and with the date of the snapshot (`-YYYYMMDD`) that an alias stands for.
+fn is_answer_of(full: &str, answer: &str) -> bool {
+    let base = full.split_once('[').map_or(full, |(base, _)| base);
+    let is_date = |date: &str| date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit());
+    answer
+        .strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('-').is_some_and(is_date))
 }
 
 fn nanos(amount: f64) -> Option<u64> {

@@ -819,6 +819,11 @@ fn a_failed_call_leaves_the_todo_list_alone() {
 
 // --- Usage and limits ----------------------------------------------------------------------
 
+/// What Claude writes when it sends a request to the model.
+fn requesting() -> Value {
+    json!({"type": "system", "subtype": "status", "status": "requesting"})
+}
+
 fn message_start(model: &str) -> Value {
     json!({"type": "stream_event", "parent_tool_use_id": null,
         "event": {"type": "message_start", "message": {"id": "msg_1", "model": model}}})
@@ -866,6 +871,10 @@ fn turn_usage(events: &[Event]) -> Vec<&EventKind> {
 }
 
 fn used(tokens: [u64; 4], cost_nanos: Option<u64>) -> EventKind {
+    used_by("claude-haiku-5-5", tokens, cost_nanos)
+}
+
+fn used_by(model: &str, tokens: [u64; 4], cost_nanos: Option<u64>) -> EventKind {
     let [
         input_tokens,
         cache_read_tokens,
@@ -877,7 +886,7 @@ fn used(tokens: [u64; 4], cost_nanos: Option<u64>) -> EventKind {
         cache_read_tokens,
         cache_write_tokens,
         output_tokens,
-        model: "claude-haiku-5-5".to_owned(),
+        model: model.to_owned(),
         cost: cost_nanos.map(|nanos| Cost {
             nanos,
             currency: "USD".to_owned(),
@@ -1042,8 +1051,9 @@ fn a_switch_to_a_larger_window_variant_is_measured_against_it() {
     assert_eq!(contexts(&events), [(1557, Some(200_000))]);
 }
 
-/// Switches the model through `SetModel` and answers the settings check with `applied_model`.
-fn switch_model(adapter: &mut ClaudeAdapter, applied_model: &str) {
+/// Switches the model through `SetModel` and returns Claude's answer to the settings check that
+/// follows, which names `applied_model`.
+fn start_switch(adapter: &mut ClaudeAdapter, applied_model: &str) -> Value {
     let model = applied_model.to_owned();
     command(adapter, "switch", CommandBody::SetModel { model });
     let (_, request) = written(adapter);
@@ -1051,7 +1061,12 @@ fn switch_model(adapter: &mut ClaudeAdapter, applied_model: &str) {
     let (_, request) = written(adapter);
     assert_eq!(request["request"], json!({"subtype": "get_settings"}));
     let applied = json!({"applied": {"model": applied_model, "effort": "high"}});
-    after(adapter, &[answered(&request, applied)]);
+    answered(&request, applied)
+}
+
+fn switch_model(adapter: &mut ClaudeAdapter, applied_model: &str) {
+    let answer = start_switch(adapter, applied_model);
+    after(adapter, &[answer]);
 }
 
 /// The window of a variant says nothing about the model's own, which only `result` tells.
@@ -1063,6 +1078,7 @@ fn a_switch_from_a_larger_window_variant_waits_for_the_models_own_window() {
         line
     };
     let answer = [
+        requesting(),
         message_start("claude-sonnet-4-6"),
         message_delta([2, 1100, 451, 4]),
     ];
@@ -1096,9 +1112,9 @@ fn a_switch_from_a_larger_window_variant_waits_for_the_models_own_window() {
 
     // During a Turn only the settings do. The response that is streaming isn't affected.
     after(&mut adapter, &[init("claude-sonnet-4-6[1m]")]);
-    after(&mut adapter, &answer[..1]);
+    after(&mut adapter, &answer[..2]);
     switch_model(&mut adapter, "claude-sonnet-4-6");
-    let events = after(&mut adapter, &answer[1..]);
+    let events = after(&mut adapter, &answer[2..]);
     assert_eq!(contexts(&events), [(1557, Some(1_000_000))]);
     let mut adapter = restart(&adapter);
     let events = after(&mut adapter, &answer);
@@ -1108,12 +1124,125 @@ fn a_switch_from_a_larger_window_variant_waits_for_the_models_own_window() {
 
     // Switching back to `[1m]` mid-Turn takes effect on the next response too.
     after(&mut adapter, &[init("claude-sonnet-4-6")]);
-    after(&mut adapter, &answer[..1]);
+    after(&mut adapter, &answer[..2]);
     switch_model(&mut adapter, "claude-sonnet-4-6[1m]");
-    let events = after(&mut adapter, &answer[1..]);
+    let events = after(&mut adapter, &answer[2..]);
     assert_eq!(contexts(&events), [(1557, Some(200_000))]);
     let events = after(&mut adapter, &answer);
     assert_eq!(contexts(&events), [(1557, Some(1_000_000))]);
+}
+
+/// Two variants of a model, each with its window, in both orders to switch between them.
+const SWITCHES: [[(&str, u64); 2]; 2] = [
+    [
+        ("claude-sonnet-4-6[1m]", 1_000_000),
+        ("claude-sonnet-4-6", 200_000),
+    ],
+    [
+        ("claude-sonnet-4-6", 200_000),
+        ("claude-sonnet-4-6[1m]", 1_000_000),
+    ],
+];
+
+/// An adapter in a Turn of `model` that knows the windows of both variants, and the `result` that
+/// ends a Turn.
+fn in_a_turn_of(model: &str) -> (ClaudeAdapter, Value) {
+    let mut init = common::init();
+    init["model"] = model.into();
+    let mut ending = result([2, 1100, 451, 4], 0.5);
+    ending["modelUsage"] = json!({"claude-sonnet-4-6": {"contextWindow": 200_000},
+        "claude-sonnet-4-6[1m]": {"contextWindow": 1_000_000}});
+    let mut adapter = costing(0.5);
+    after(&mut adapter, &[init.clone(), ending.clone(), init]);
+    (adapter, ending)
+}
+
+/// Claude answers a request with the variant it was sent to, however late the answer starts.
+#[test]
+fn a_switch_after_a_request_was_sent_leaves_its_response_to_the_old_variant() {
+    let response = [
+        message_start("claude-sonnet-4-6"),
+        message_delta([2, 1100, 451, 4]),
+    ];
+    for [(old, old_window), (new, new_window)] in SWITCHES {
+        // The Turn's first request, or a later one.
+        for earlier in [&[][..], &[requesting(), response[0].clone()][..]] {
+            let (mut adapter, ending) = in_a_turn_of(old);
+            after(&mut adapter, earlier);
+            after(&mut adapter, &[requesting()]);
+            switch_model(&mut adapter, new);
+            let mut adapter = restart(&adapter);
+            let events = after(&mut adapter, &response);
+            assert_eq!(contexts(&events), [(1557, Some(old_window))], "{old}");
+
+            let mut ended = restart(&adapter);
+            let events = after(&mut ended, std::slice::from_ref(&ending));
+            assert_eq!(contexts(&events), [], "{old}");
+            let usage = used_by(old, [2, 1100, 451, 4], Some(0));
+            assert_eq!(turn_usage(&events), [&usage]);
+
+            // The next request goes to the new variant.
+            after(&mut adapter, &[requesting()]);
+            let events = after(&mut adapter, &response);
+            assert_eq!(contexts(&events), [(1557, Some(new_window))], "{new}");
+            let events = after(&mut adapter, &[ending]);
+            let usage = used_by(new, [2, 1100, 451, 4], Some(0));
+            assert_eq!(turn_usage(&events), [&usage]);
+        }
+    }
+}
+
+/// Claude has switched once it accepts the settings, before it says which model applies.
+#[test]
+fn a_request_sent_before_the_settings_are_told_goes_to_the_new_variant() {
+    for [(old, _), (new, new_window)] in SWITCHES {
+        let (mut adapter, _) = in_a_turn_of(old);
+        let settings = start_switch(&mut adapter, new);
+        after(&mut adapter, &[requesting()]);
+        let mut adapter = restart(&adapter);
+        let response = [
+            settings,
+            message_start("claude-sonnet-4-6"),
+            message_delta([2, 1100, 451, 4]),
+        ];
+        let events = after(&mut adapter, &response);
+        assert_eq!(contexts(&events), [(1557, Some(new_window))], "{new}");
+    }
+}
+
+/// `modelUsage` lists the window under the alias that was asked for.
+#[test]
+fn an_answer_that_names_the_dated_snapshot_keeps_the_alias() {
+    let cases = [
+        ("claude-sonnet-4-5", "claude-sonnet-4-5-20250929", true),
+        ("claude-sonnet-4-5[1m]", "claude-sonnet-4-5-20250929", true),
+        ("claude-sonnet-4", "claude-sonnet-4-5", false),
+        ("claude-sonnet-4", "claude-sonnet-4-5-20250929", false),
+    ];
+    for (selected, answering, is_same) in cases {
+        let mut init = common::init();
+        init["model"] = selected.into();
+        let mut adapter = costing(0.25);
+        let response = [
+            init,
+            requesting(),
+            message_start(answering),
+            message_delta([2, 1100, 451, 4]),
+        ];
+        after(&mut adapter, &response);
+        let mut ending = result([2, 1100, 451, 4], 0.5);
+        ending["modelUsage"] = json!({ selected: {"contextWindow": 200_000} });
+        let events = after(&mut adapter, &[ending]);
+
+        let (model, context) = if is_same {
+            (selected, vec![(1557, Some(200_000))])
+        } else {
+            (answering, vec![])
+        };
+        assert_eq!(contexts(&events), context, "{selected}, {answering}");
+        let usage = used_by(model, [2, 1100, 451, 4], Some(250_000_000));
+        assert_eq!(turn_usage(&events), [&usage]);
+    }
 }
 
 #[test]
