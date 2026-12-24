@@ -864,7 +864,7 @@ fn a_1x_turn_that_opencode_died_in_ends_at_the_next_prompt() {
 /// Adds a prompt `first` to a 1.x session at `time`, a step with no end whose `bash` call last
 /// wrote its row at `time + 5`, and a prompt `next` at `time + 2`, with the session last changed
 /// at `time`.
-fn queue_a_prompt_behind_a_1x_call(home: &Home, session: &NativeSessionId, time: i64) {
+fn prompt_during_a_1x_call(home: &Home, session: &NativeSessionId, time: i64) {
     say_in_1x(home, session, "first", time, &json!({"role": "user"}));
     let step = json!({"role": "assistant", "time": {"created": time + 1}});
     say_in_1x(home, session, "partial", time + 1, &step);
@@ -880,7 +880,7 @@ fn queue_a_prompt_behind_a_1x_call(home: &Home, session: &NativeSessionId, time:
     ));
     say_in_1x(home, session, "next", time + 2, &json!({"role": "user"}));
     home.execute(&format!(
-        "UPDATE session SET time_created = {time}, time_updated = {time} WHERE id = '{session}'"
+        "UPDATE session SET time_updated = {time} WHERE id = '{session}'"
     ));
 }
 
@@ -890,7 +890,7 @@ fn a_1x_prompt_sent_while_a_call_still_wrote_stays_in_the_turn_opencode_died_in(
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
     let time = now() - 2 * 60 * 60 * 1000;
-    queue_a_prompt_behind_a_1x_call(&home, &main, time);
+    prompt_during_a_1x_call(&home, &main, time);
 
     let events = home.read(&main);
     assert!(!is_listed_as_being_written(&home, &main));
@@ -907,19 +907,14 @@ fn a_1x_prompt_sent_while_a_call_still_wrote_stays_in_the_turn_opencode_died_in(
 }
 
 #[test]
-fn a_1x_forks_copy_of_a_step_does_not_say_when_opencode_was_working() {
+fn a_1x_step_written_again_with_the_prompt_does_not_say_when_opencode_was_working() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
     let time = now() - 2 * 60 * 60 * 1000;
-    queue_a_prompt_behind_a_1x_call(&home, &main, time);
-    // A fork writes its copies anew: they keep when they were made, and each row's write time is
-    // when it forked.
-    let forked = time + 1000;
-    set_1x_updated(&home, forked);
-    home.execute(&format!(
-        "UPDATE session SET time_created = {forked} WHERE id = '{main}'"
-    ));
+    prompt_during_a_1x_call(&home, &main, time);
+    // A fork and `opencode import` write every row anew. They keep when each was made.
+    set_1x_updated(&home, time + 1000);
 
     let events = home.read(&main);
     assert_eq!(turns(&events[before..]), "first: interrupted | next: open");
@@ -932,14 +927,14 @@ fn a_1x_step_written_again_after_the_next_one_does_not_say_when_opencode_was_wor
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
     let time = now() - 2 * 60 * 60 * 1000;
-    queue_a_prompt_behind_a_1x_call(&home, &main, time);
+    prompt_during_a_1x_call(&home, &main, time);
     say_in_1x(&home, &main, "third", time + 100, &json!({"role": "user"}));
     answer_in_1x(&home, &main, "answer", time + 101);
     let events = home.read(&main);
     let expected = "first next: interrupted | third: completed";
     assert_eq!(turns(&events[before..]), expected);
 
-    // Pruning old output and `opencode import` write the rows again, after that answer.
+    // Pruning old output writes the row again, after that answer.
     home.execute("UPDATE part SET time_updated = time_updated + 1000 WHERE id = 'prt_z'");
     let events = home.read(&main);
     let expected = "first: interrupted | next third: completed";
@@ -5057,11 +5052,9 @@ fn turn_boundary_home(
         set_1x_updated(&home, time);
     }
     if last == LastStep::Died {
-        // Its running call, the step's third part, reported output until opencode died. The
-        // session is older than the history, which only a fork's copies are not.
+        // Its running call, the step's third part, reported output until opencode died.
         home.execute(&format!(
-            "UPDATE part SET time_updated = {} WHERE id = 'prt_last_2'; \
-             UPDATE session SET time_created = {time} WHERE id = '{main}'",
+            "UPDATE part SET time_updated = {} WHERE id = 'prt_last_2'",
             time + STEP_ENDED
         ));
     }

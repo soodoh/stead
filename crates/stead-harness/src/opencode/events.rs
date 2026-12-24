@@ -329,6 +329,7 @@ impl Teller<'_> {
             if is_in_turn(&message.body) && !open {
                 open = true;
                 last_step = None;
+                last_step_written = None;
                 last_text = None;
                 // A Subagent has no Turns.
                 if self.scope.is_none() {
@@ -411,7 +412,8 @@ impl Teller<'_> {
                 ended = Some(outcome_of(last_step));
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the user
-            // spoke next. A Subagent's report that woke opencode after the model answered starts a
+            // spoke next. A 1.x step that opencode died in shows that it still worked when it was
+            // last written, so a prompt from before then waits in its Turn. A Subagent's report that woke opencode after the model answered starts a
             // Turn of its own, while one that came during a step says nothing about where the Turn
             // ends, unless the step failed or was aborted, which ends its run, and the next one
             // answers the report. A prompt that 1.x got while it wrote an answer joins that run,
@@ -442,11 +444,13 @@ impl Teller<'_> {
                     .or_else(stopped_step)
                     .is_some_and(|step| is_woken(step, later.clone()));
                 let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
-                // Whether opencode died during the last step, and the next message was made no
-                // earlier than what the step last wrote. Until then, opencode was working.
+                // Whether opencode died during the last step, with no sign that it still worked when
+                // the next message came. A fork and `opencode import` write every row again in
+                // message order, so the next message's row is then no older than the step's.
                 let died_before_next = next_in_turn.is_some_and(|next| {
                     last_step.is_some_and(|step| self.is_abandoned(step, next_step))
-                        && last_step_written.is_none_or(|written| next.created >= written)
+                        && last_step_written
+                            .is_none_or(|written| next.created.max(next.updated) >= written)
                 });
                 // When the last step ended, if it stopped a 1.x run that prompts can join. For
                 // an imported step without 1.x's row, that is when its call was turned down.
@@ -530,14 +534,12 @@ impl Teller<'_> {
         step.completed_at.is_none() && (!self.may_go_on || next_step.is_some())
     }
 
-    /// When the run of `message`, a 1.x step, last wrote it or one of its parts. `None` if the rows
-    /// don't say: 2.x imported them, they are a fork's copies, which are dated when it forked, or
-    /// something wrote them again after `next_step`, such as pruning or `opencode import`.
+    /// When 1.x last wrote `message`, a step, or one of its parts. `None` if that says nothing
+    /// about its run: 2.x imported the rows, or something wrote them again after `next_step` was
+    /// made, as pruning does.
     fn last_written(&self, message: &Message, next_step: Option<i64>) -> Option<i64> {
-        let session = self.source.session;
-        let of_the_run = session.is_v1
-            && message.created >= session.created
-            && next_step.is_none_or(|at| message.updated <= at);
+        let of_the_run =
+            self.source.session.is_v1 && next_step.is_none_or(|at| message.updated <= at);
         of_the_run.then_some(message.updated)
     }
 
