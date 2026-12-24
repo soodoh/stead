@@ -81,15 +81,21 @@ actions! {
         SendPrefix "send_prefix" "Send the prefix key itself",
         Quit "quit" "Quit; Steady keeps running",
         NextRegion "next_region" "Focus the next region",
+        NextPageTab "next_page_tab" "Next tab of the page",
+        PreviousPageTab "previous_page_tab" "Previous tab of the page",
+        SearchPage "search_page" "Search the page",
+        FilterPage "filter_page" "Filter the page",
+        OpenLink "open_link" "Open the link in the browser",
 
         // The composer
         Send "send" "Send the message",
         Newline "newline" "New line",
         NormalMode "normal_mode" "NORMAL mode",
         FocusConversation "focus_conversation" "Focus the conversation",
+        FocusComposer "focus_composer" "Write in the composer",
         CycleMode "cycle_mode" "Cycle supervised, accept edits and plan",
-        QuitIfEmpty "quit_if_empty" "Quit, if the composer is empty",
-        Cancel "cancel" "Stop the Turn, or clear the composer, or quit",
+        QuitIfEmpty "quit_if_empty" "Quit if empty, else delete forward",
+        Cancel "cancel" "Leave INSERT, stop, clear or quit",
         StopTurn "stop_turn" "Stop the Turn",
 
         // Lists and the conversation
@@ -98,7 +104,7 @@ actions! {
         SelectFirst "select_first" "To the top",
         SelectLast "select_last" "To the bottom",
         Open "open" "Open or choose",
-        Fold "fold" "Fold or unfold the group",
+        Fold "fold" "Fold, or unfold a group",
         Close "close" "Close",
         ArchiveOrDeleteThread "archive_or_delete_thread" "Archive or delete the Thread",
         Find "find" "Find in the Thread",
@@ -106,6 +112,7 @@ actions! {
         CopyThreadId "copy_thread_id" "Copy the Thread id",
         ForkThread "fork_thread" "Fork from the item",
         RewindThread "rewind_thread" "Rewind to the item",
+        ImplementPlan "implement_plan" "Implement the plan",
     }
     reserved: {
         FocusPaneLeft "focus_pane_left" "To the Pane on the left",

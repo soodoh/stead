@@ -4,3 +4,6 @@ xtask = "run --quiet --package xtask --"
 [env]
 # Builds for x86_64 musl compile C (the bundled SQLite) with Zig: tests and releases alike.
 CC_x86_64_unknown_linux_musl = { value = "scripts/zig-cc-x86_64-linux-musl.sh", relative = true }
+# Dev builds would otherwise build libghostty-vt in Zig's Debug mode, whose integrity checks take
+# about 2 ms per line of output. Release builds use ReleaseFast already.
+LIBGHOSTTY_VT_SYS_OPTIMIZE = "ReleaseFast"

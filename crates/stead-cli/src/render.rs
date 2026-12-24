@@ -6,8 +6,19 @@
 //! panel's edge. That line is heavy and coloured, so it also shows without colours.
 
 mod bars;
+mod cards;
 pub(crate) mod conversation;
+mod filter_bar;
+pub(crate) mod folding;
+mod highlight;
+mod hyperlink;
+mod markdown;
+pub mod outline;
+mod popup;
+mod rows;
 mod sidebar;
+mod subagents;
+mod tool_calls;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect, Size};
@@ -15,13 +26,12 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::Timestamp;
-use unicode_width::UnicodeWidthStr;
 
-use crate::app::{ConnectionState, Focus, ThreadStatus, Toggle, ViewState};
+use crate::app::{CancelStep, ConnectionState, Focus, Hit, ThreadStatus, ViewState};
 use crate::composer::Composer;
 use crate::config::View;
-use crate::keymap::Action;
-use crate::text::{one_line, truncate};
+use crate::keymap::{Action, Context};
+use crate::text::truncate;
 
 /// The column that marks what a block of text is, and the space after it.
 const GUTTER: u16 = 2;
@@ -51,6 +61,8 @@ struct Shell {
     sidebar: Option<Rect>,
     main: Option<MainColumn>,
     panel: Option<Rect>,
+    /// The sheet with the detail of a page's row.
+    sheet: Option<Rect>,
     bar: Rect,
 }
 
@@ -73,7 +85,8 @@ impl Shell {
         let panel_has_focus = has_panel && view.focus == Focus::Panel;
 
         if is_narrow(area.as_size()) {
-            let main = !sidebar_has_focus && !panel_has_focus;
+            let has_sheet = view.sheet().is_some();
+            let main = !sidebar_has_focus && !panel_has_focus && !has_sheet;
             return Self {
                 sidebar: sidebar_has_focus.then_some(area),
                 main: main.then(|| {
@@ -81,6 +94,7 @@ impl Shell {
                     column.with_body(Some(body))
                 }),
                 panel: panel_has_focus.then_some(area),
+                sheet: has_sheet.then_some(area),
                 bar,
             };
         }
@@ -104,6 +118,7 @@ impl Shell {
             sidebar: shows_sidebar.then_some(sidebar),
             main: Some(main.with_body(body)),
             panel,
+            sheet: None,
             bar,
         }
     }
@@ -209,12 +224,82 @@ pub(crate) fn shows_panel(view: &ViewState<'_>, size: Size) -> bool {
     Shell::new(view, whole(size)).panel.is_some()
 }
 
-/// The header's toggle at this place on a screen of this size.
-pub(crate) fn toggle_at(view: &ViewState<'_>, size: Size, at: Position) -> Option<Toggle> {
+/// What a click at this place on a screen of this size is on.
+pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit> {
     let shell = Shell::new(view, whole(size));
-    let toggles = bars::toggles(view, &shell);
-    let mut toggles = toggles.into_iter();
-    toggles.find_map(|(toggle, _, area)| area.contains(at).then_some(toggle))
+    if let Some(open) = view.popup {
+        return Some(popup::hit(view, open, over_shell(whole(size)), at));
+    }
+    if view
+        .tip
+        .is_some_and(|tip| popup::tip_area(tip, size).contains(at))
+    {
+        return Some(Hit::Tip);
+    }
+    if shell.bar.contains(at) {
+        return bars::hit_bottom(view, shell.bar, at);
+    }
+    if let Some(area) = shell.sidebar.filter(|area| area.contains(at)) {
+        return sidebar::hit(view, area, area.width == size.width, at);
+    }
+    if let Some(area) = shell.sheet.filter(|area| area.contains(at)) {
+        let is_back = outline::is_back(&view.sheet()?, page_areas(area).1, at);
+        return is_back.then_some(Hit::CloseSheet);
+    }
+    let main = shell.main.as_ref()?;
+    if main.header.contains(at) {
+        return bars::hit_header(view, &shell, main.header, at);
+    }
+    let body = main.body.filter(|body| body.contains(at))?;
+    match view.view {
+        None | Some(View::Thread { .. }) => {
+            let areas = ThreadAreas::new(view.composer, body);
+            if areas.border.contains(at) || areas.composer.contains(at) {
+                Some(Hit::Composer)
+            } else if areas.conversation.contains(at) {
+                let rows = conversation::window(view, areas.conversation.as_size());
+                let shown = rows.into_iter().nth((at.y - areas.conversation.y).into());
+                let column = usize::from(at.x - areas.conversation.x);
+                let hit = shown.map(|shown| match shown.row.hit(column) {
+                    Some(hit) => hit.clone(),
+                    None => shown.block.map_or(Hit::Conversation, Hit::Block),
+                });
+                Some(hit.unwrap_or(Hit::Conversation))
+            } else if areas.edge.contains(at) {
+                Some(Hit::Conversation)
+            } else {
+                None
+            }
+        }
+        Some(_) => {
+            let (_, inner) = page_areas(body);
+            let page = view.outline(is_narrow(size))?;
+            outline::part_at(&page, view.page_state.selection.as_ref(), inner, at).map(Hit::Page)
+        }
+    }
+}
+
+/// How far the open sheet scrolls on a screen of this size.
+pub(crate) fn sheet_max_scroll(view: &ViewState<'_>, size: Size) -> usize {
+    let area = Shell::new(view, whole(size)).sheet;
+    let scroll = area.zip(view.sheet()).map(|(area, sheet)| {
+        let (_, inner) = page_areas(area);
+        outline::sheet_max_scroll(&sheet, inner)
+    });
+    scroll.unwrap_or(0)
+}
+
+/// How far the help for `of` scrolls on a screen of this size.
+pub(crate) fn help_max_scroll(view: &ViewState<'_>, size: Size, of: Context) -> usize {
+    popup::help_max_scroll(view, of, over_shell(whole(size)))
+}
+
+/// What a popup opens over: the screen, but for the bottom bar.
+fn over_shell(area: Rect) -> Rect {
+    Rect {
+        height: area.height.saturating_sub(1),
+        ..area
+    }
 }
 
 /// Draws the whole screen.
@@ -230,33 +315,53 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
         if let Some(body) = main.body {
             match view.view {
                 None | Some(View::Thread { .. }) => draw_thread(frame, view, body),
-                Some(page) => draw_page(frame, view, page, body),
+                Some(_) => draw_page(frame, view, body),
             }
         }
     }
     if let Some(area) = shell.panel {
         draw_panel(frame, view, area);
     }
+    if let Some((area, sheet)) = shell.sheet.zip(view.sheet()) {
+        let (edge, inner) = page_areas(area);
+        draw_edge(frame, edge, true);
+        outline::draw_sheet(frame, &sheet, inner);
+    }
     bars::draw_bottom(frame, view, shell.bar);
+    if let Some(tip) = view.tip {
+        popup::draw_tip(frame, tip);
+    }
+    if let Some(open) = view.popup {
+        popup::draw(frame, view, open, over_shell(frame.area()));
+    }
 }
 
 fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let areas = ThreadAreas::new(view.composer, area);
-    draw_edge(frame, areas.edge, view.focus == Focus::Conversation);
-    draw_conversation(frame, view, areas.conversation);
+    draw_conversation(frame, view, &areas);
     let has_focus = view.focus == Focus::Composer;
     frame.render_widget(horizontal(areas.border, has_focus), areas.border);
-    draw_composer(frame, view.composer, has_focus, areas.composer);
+    // Under a popup, the cursor is the popup's.
+    let has_cursor = has_focus && view.popup.is_none();
+    draw_composer(frame, view.composer, has_cursor, areas.composer);
     draw_status(frame, view, areas.status);
 }
 
-fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
-    let height = usize::from(area.height);
-    let mut lines = conversation::tail(view.items, area.width, view.scroll + height);
-    let end = lines.len().saturating_sub(view.scroll).max(height);
-    lines.truncate(end);
-    lines.drain(..lines.len().saturating_sub(height));
-    frame.render_widget(Paragraph::new(lines), area);
+/// Draws the conversation, and the cursor as a thicker part of the line at its left.
+fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, areas: &ThreadAreas) {
+    let area = areas.conversation;
+    let shown = conversation::window(view, area.as_size());
+    if view.focus == Focus::Conversation {
+        draw_edge(frame, areas.edge, true);
+        let cursor = conversation::cursor(view, &shown);
+        for (row, shown) in areas.edge.rows().zip(&shown) {
+            if cursor.is_some() && shown.block.as_ref() == cursor {
+                frame.render_widget(Line::from("█").style(border(true)), row);
+            }
+        }
+    }
+    let rows = shown.into_iter().map(|shown| shown.row);
+    hyperlink::draw_lines(frame, rows.map(|row| (row.line, row.links)), area);
 }
 
 fn draw_composer(frame: &mut Frame<'_>, composer: &Composer, has_focus: bool, area: Rect) {
@@ -320,77 +425,48 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     frame.render_widget(spread(spans, hint, area.width), area);
 }
 
-/// The key that interrupts the running Turn, or else the one that quits, if there is one where the
-/// focus is.
+/// The keys that interrupt the running Turn, or else the ones that quit, if there are any where
+/// the focus is.
 fn key_hint(view: &ViewState<'_>) -> Option<String> {
+    // Under a popup, the keys are the popup's.
+    if view.popup.is_some() {
+        return None;
+    }
     let key_for = |action| view.loaded.keymap.key_for(view.context, action);
     let cancel = key_for(Action::Cancel);
+    let step = view.cancel_step();
     if view.status == ThreadStatus::Working {
+        // The first press leaves INSERT, and the next one interrupts.
+        let cancel = cancel.map(|key| match step {
+            CancelStep::LeaveInsert => format!("{key} {key}"),
+            _ => key,
+        });
         let key = cancel.or_else(|| key_for(Action::StopTurn))?;
         return Some(format!("{key} interrupt"));
     }
-    let quit = cancel.or_else(|| key_for(Action::Quit));
-    let quit_if_empty = || {
-        let is_empty = view.composer.text().is_empty();
-        is_empty.then(|| key_for(Action::QuitIfEmpty)).flatten()
+    let is_empty = view.composer.text().is_empty();
+    let quit_if_empty = is_empty.then(|| key_for(Action::QuitIfEmpty)).flatten();
+    let quit = match cancel {
+        Some(key) if step == CancelStep::Quit => Some(key),
+        Some(_) => quit_if_empty.or_else(|| key_for(Action::Quit)),
+        None => key_for(Action::Quit).or(quit_if_empty),
     };
-    Some(format!("{} quit", quit.or_else(quit_if_empty)?))
+    Some(format!("{} quit", quit?))
 }
 
-/// A page. Each gets its own content later, so for now all but Needs you only say what they are.
-fn draw_page(frame: &mut Frame<'_>, view: &ViewState<'_>, page: &View, area: Rect) {
+/// The line at the left of a page, and where its content goes.
+fn page_areas(area: Rect) -> (Rect, Rect) {
     let [edge, inner] =
         Layout::horizontal([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    (edge, inner.inner(Margin::new(1, 0)))
+}
+
+/// A View that isn't a Thread's.
+fn draw_page(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+    let (edge, inner) = page_areas(area);
     draw_edge(frame, edge, view.focus == Focus::Page);
-    let inner = inner.inner(Margin::new(1, 0));
-    let width = usize::from(inner.width);
-    let lines = if *page == View::NeedsYou {
-        needs_you(view, width)
-    } else {
-        vec![Line::from("This page isn't built yet.").dim()]
-    };
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-/// Everything that needs the user, a line for its title and one for its summary.
-fn needs_you(view: &ViewState<'_>, width: usize) -> Vec<Line<'static>> {
-    let records = view.index.needs_you();
-    if records.is_empty() {
-        return vec![Line::from("Nothing needs you.").dim()];
-    }
-    let mut lines = Vec::new();
-    for record in records {
-        let age = age(record.created_at, view.now);
-        let title = fit(
-            &one_line(&record.title),
-            width.saturating_sub(GUTTER.into()).saturating_sub(4),
-        );
-        lines.push(Line::from(vec![
-            gutter("◆").magenta(),
-            title.into(),
-            format!("{age:>4}").dim(),
-        ]));
-        if let Some(summary) = &record.summary {
-            let summary = truncate(
-                &one_line(summary),
-                width.saturating_sub(GUTTER.into()).saturating_sub(4),
-            );
-            lines.push(Line::from(vec![gutter(""), summary.dim()]));
-        }
-    }
-    lines
-}
-
-/// What a View that isn't a Thread is called.
-fn page_name(page: &View) -> &'static str {
-    match page {
-        View::Thread { .. } => "Thread",
-        View::NeedsYou => "Needs you",
-        View::Workflows => "Workflows",
-        View::PullRequests => "Pull requests",
-        View::Issues => "Issues",
-        View::Usage => "Usage",
-        View::Settings => "Settings",
+    if let Some(page) = view.outline(is_narrow(frame.area().as_size())) {
+        outline::draw(frame, &page, view.page_state.selection.as_ref(), inner);
     }
 }
 
@@ -462,15 +538,8 @@ fn spread(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: u16) -> Li
     Line::from(spans)
 }
 
-/// `text` in exactly `width` columns.
-fn fit(text: &str, width: usize) -> String {
-    let mut text = truncate(text, width);
-    text.push_str(&" ".repeat(width.saturating_sub(text.width())));
-    text
-}
-
 /// How long ago `then` was, such as `5m` or `3d`. It is blank if either time isn't known.
-fn age(then: Option<Timestamp>, now: Option<Timestamp>) -> String {
+pub(crate) fn age(then: Option<Timestamp>, now: Option<Timestamp>) -> String {
     let (Some(then), Some(now)) = (then, now) else {
         return String::new();
     };

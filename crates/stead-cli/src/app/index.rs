@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use stead_protocol::Timestamp;
 use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
-use stead_protocol::{Timestamp, Ulid};
 
 use crate::config::ProjectKey;
+use crate::text::created_at;
 
 /// A `thread` record, whose key is the Thread's id.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -111,6 +112,8 @@ struct ProjectRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub(crate) struct NeedsYouRecord {
+    /// Such as `approval` or `question`.
+    pub(crate) kind: String,
     pub(crate) title: String,
     pub(crate) summary: Option<String>,
     /// The Thread it belongs to, if it belongs to one.
@@ -256,7 +259,7 @@ impl Index {
             },
             project_id,
             empty,
-            updated_at: created_at(&thread.id),
+            updated_at: created_at(thread.id.as_str()),
             ..ThreadRecord::default()
         };
         self.threads.insert(thread.id, record);
@@ -269,8 +272,18 @@ impl Index {
         }
     }
 
+    /// The Thread that the `needs_you` record with this key belongs to, if it belongs to one.
+    pub(crate) fn needs_you_thread(&self, id: &str) -> Option<&ThreadId> {
+        self.needs_you.get(id)?.thread_id.as_ref()
+    }
+
     pub(crate) fn thread(&self, id: &ThreadId) -> Option<&ThreadRecord> {
         self.threads.get(id)
+    }
+
+    /// The id of every Thread, in the ids' own order.
+    pub(crate) fn thread_ids(&self) -> impl Iterator<Item = &ThreadId> {
+        self.threads.keys()
     }
 
     /// The Threads of `project`, with the one that something happened in last first.
@@ -287,6 +300,20 @@ impl Index {
             .collect();
         threads.sort_by_key(|(id, thread)| Reverse((thread.updated_at, *id)));
         threads
+    }
+
+    /// The ids of the Projects, in the alphabet of their names, whatever the case.
+    pub(crate) fn projects(&self) -> Vec<String> {
+        let mut projects: Vec<String> = if self.is_by_directory() {
+            let threads = self.threads.values();
+            let directories = threads.map(|thread| thread.cwd.clone());
+            directories.filter(|cwd| !cwd.is_empty()).collect()
+        } else {
+            self.projects.keys().cloned().collect()
+        };
+        projects.sort_by_cached_key(|id| (self.project_name(id).to_lowercase(), id.clone()));
+        projects.dedup();
+        projects
     }
 
     /// The id of the Project a Thread is in.
@@ -349,10 +376,11 @@ impl Index {
             .map(|(id, path)| (id.to_owned(), path.to_owned()))
     }
 
-    /// Everything that needs the user, oldest first.
-    pub(crate) fn needs_you(&self) -> Vec<&NeedsYouRecord> {
-        let mut records: Vec<_> = self.needs_you.values().collect();
-        records.sort_by_key(|record| record.created_at);
+    /// Everything that needs the user, with the key of its record, oldest first.
+    pub(crate) fn needs_you(&self) -> Vec<(&str, &NeedsYouRecord)> {
+        let records = self.needs_you.iter();
+        let mut records: Vec<_> = records.map(|(id, it)| (id.as_str(), it)).collect();
+        records.sort_by_key(|(_, record)| record.created_at);
         records
     }
 
@@ -370,11 +398,4 @@ impl Index {
 
 fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {
     T::deserialize(value).ok()
-}
-
-/// When a Thread was created, which its id says if it is a ULID.
-fn created_at(id: &ThreadId) -> Option<Timestamp> {
-    let id: Ulid = id.as_str().parse().ok()?;
-    // The first 48 of a ULID's 128 bits are the time.
-    Timestamp::from_unix_millis(i64::try_from(id.to_u128() >> 80).ok()?)
 }

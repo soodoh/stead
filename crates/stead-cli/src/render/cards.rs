@@ -1,0 +1,222 @@
+//! What stands out in the conversation: the user's messages, and the cards of what the agent asks
+//! and plans.
+
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::Span;
+use stead_protocol::thread_log::{
+    ApprovalAnswer, ApprovalDecision, Attachment, PromptAnswer, QuestionAnswer, QuestionPrompt,
+    Resolution, Todo, TodoStatus,
+};
+
+use super::highlight::Colors;
+use super::markdown;
+use super::rows::{Piece, Row, boxed, cut, gutter_of, marked, plain, wrapped};
+use super::tool_calls::Call;
+use crate::app::Hit;
+
+/// The columns that a box takes up around its text.
+const BORDERS: usize = 4;
+
+/// How a card that waits for the user looks.
+const WAITING: Color = Color::Yellow;
+
+/// A message of the user's, in a bubble at the right.
+pub(super) fn bubble(text: &str, attachments: &[Attachment], width: usize) -> Vec<Row> {
+    let widest = (width * 4 / 5).max(20).min(width);
+    let room = widest.saturating_sub(BORDERS).max(1);
+    let mut rows = Vec::new();
+    if !text.trim().is_empty() || attachments.is_empty() {
+        rows.extend(plain(text.trim_end(), Style::new(), room));
+    }
+    rows.extend(attachments.iter().map(|attachment| {
+        let name = match attachment {
+            Attachment::Path { path } => path.as_str(),
+            Attachment::Content { content_ref } => content_ref.as_str(),
+        };
+        cut(&format!("attached: {name}"), Style::new().dim(), room)
+    }));
+    let text_width = rows.iter().map(|row| row.line.width()).max().unwrap_or(0);
+    let bubble_width = text_width + BORDERS;
+    let left = " ".repeat(width.saturating_sub(bubble_width));
+    let border = Style::new().cyan().dim();
+    let rows = boxed("".into(), None, rows, border, bubble_width.min(width));
+    let to_the_right = |row: Row| row.after(left.clone().into());
+    rows.into_iter().map(to_the_right).collect()
+}
+
+/// Something that the user has been asked, and how it was answered.
+fn request(title: &'static str, outcome: Option<String>, rows: Vec<Row>, width: usize) -> Vec<Row> {
+    let (color, label) = match outcome {
+        Some(outcome) => (Color::Reset, outcome.dim()),
+        None => (WAITING, "waiting for you".fg(WAITING).bold()),
+    };
+    let border = match color {
+        Color::Reset => Style::new().dim(),
+        color => Style::new().fg(color),
+    };
+    boxed(
+        title.fg(color).bold(),
+        Some((label, None)),
+        rows,
+        border,
+        width,
+    )
+}
+
+/// An approval request. What it would do shows in full until it is answered, or longer if it is
+/// `held`.
+pub(super) fn approval(
+    call: Call<'_>,
+    resolution: Option<&Resolution>,
+    held: bool,
+    width: usize,
+) -> Vec<Row> {
+    let room = width.saturating_sub(BORDERS).max(1);
+    let Some(resolution) = resolution else {
+        return request("Approval", None, call.detail(room), width);
+    };
+    let answer = serde_json::from_value::<ApprovalAnswer>(resolution.answer.clone());
+    let outcome = match answer.map(|answer| answer.decision) {
+        Ok(ApprovalDecision::AllowOnce) => "allowed once",
+        Ok(ApprovalDecision::AllowAlways) => "always allowed",
+        Ok(ApprovalDecision::Deny) => "denied",
+        Ok(ApprovalDecision::Cancelled) => "withdrawn",
+        Err(_) => "answered",
+    };
+    let rows = if held {
+        call.detail(room)
+    } else {
+        vec![call.summary(room)]
+    };
+    request("Approval", Some(outcome.to_owned()), rows, width)
+}
+
+/// A question. `by` names the Thread that answered it, if one did instead of the user. What can be
+/// answered shows until it is, or longer if it is `held`.
+pub(super) fn question(
+    prompts: &[QuestionPrompt],
+    resolution: Option<&Resolution>,
+    by: Option<&str>,
+    held: bool,
+    width: usize,
+) -> Vec<Row> {
+    let room = width.saturating_sub(BORDERS).max(1);
+    let answer = resolution
+        .map(|resolution| serde_json::from_value::<QuestionAnswer>(resolution.answer.clone()));
+    let (outcome, answers) = match answer {
+        None => (None, None),
+        Some(Ok(QuestionAnswer::Answered { answers })) => {
+            let by = by.map(|by| format!(" by {by}")).unwrap_or_default();
+            (Some(format!("answered{by}")), Some(answers))
+        }
+        Some(Ok(QuestionAnswer::Dismissed)) => (Some("dismissed".to_owned()), None),
+        Some(Ok(QuestionAnswer::Cancelled)) => (Some("withdrawn".to_owned()), None),
+        Some(Err(_)) => (Some("answered".to_owned()), None),
+    };
+    let mut rows = Vec::new();
+    for prompt in prompts {
+        if !rows.is_empty() {
+            rows.push(Row::default());
+        }
+        let header = prompt.header.as_deref().filter(|it| !it.trim().is_empty());
+        let header = header.map(|header| Piece::new(&format!("{header}  "), Style::new().dim()));
+        let text = Piece::new(prompt.text.trim(), Style::new().bold());
+        let asked: Vec<_> = header.into_iter().chain([text]).collect();
+        rows.extend(wrapped(&asked, room));
+        if held || outcome.is_none() {
+            rows.extend(choices(prompt, room));
+        }
+        if let Some(answers) = &answers {
+            let answer = answers.iter().find(|answer| answer.prompt_id == prompt.id);
+            rows.extend(answered(prompt, answer, room));
+        }
+    }
+    request("Question", outcome, rows, width)
+}
+
+/// What can be answered to `prompt`.
+fn choices(prompt: &QuestionPrompt, width: usize) -> Vec<Row> {
+    let mark = if prompt.multi_select { "☐" } else { "○" };
+    let mut rows = Vec::new();
+    for choice in &prompt.choices {
+        let mut pieces = vec![Piece::new(choice.label.trim(), Style::new())];
+        let description = choice.description.as_deref().map(str::trim);
+        pieces.extend(
+            description
+                .filter(|it| !it.is_empty())
+                .map(|it| Piece::new(&format!("  {it}"), Style::new().dim())),
+        );
+        rows.extend(in_list(mark.dim(), &pieces, width));
+    }
+    if prompt.free_text {
+        let hint = if prompt.choices.is_empty() {
+            "Answer in your own words"
+        } else {
+            "Or answer in your own words"
+        };
+        rows.push(cut(hint, Style::new().dim(), width));
+    }
+    rows
+}
+
+/// What was answered to `prompt`.
+fn answered(prompt: &QuestionPrompt, answer: Option<&PromptAnswer>, width: usize) -> Vec<Row> {
+    let picked = answer.map_or(&[][..], |answer| &answer.choices);
+    let picked = picked.iter().map(|id| {
+        let choice = prompt.choices.iter().find(|choice| choice.id == *id);
+        choice.map_or(id.as_str(), |choice| choice.label.trim())
+    });
+    let other = answer.and_then(|answer| answer.other.as_deref());
+    let answers: Vec<&str> = picked
+        .chain(other.map(str::trim))
+        .filter(|answer| !answer.is_empty())
+        .collect();
+    if answers.is_empty() {
+        return vec![cut("skipped", Style::new().dim(), width)];
+    }
+    let row = |answer: &&str| in_list("→".cyan(), &[Piece::new(answer, Style::new())], width);
+    answers.iter().flat_map(row).collect()
+}
+
+/// Wrapped text after a mark.
+fn in_list(mark: Span<'static>, pieces: &[Piece], width: usize) -> Vec<Row> {
+    let mark = gutter_of(mark);
+    let room = width.saturating_sub(mark.width()).max(1);
+    marked(mark, wrapped(pieces, room))
+}
+
+/// A plan the agent proposes. `implement` names the key that has the agent carry it out, if it
+/// can be.
+pub(super) fn plan(text: &str, colors: Colors, implement: Option<&str>, width: usize) -> Vec<Row> {
+    let button = implement.map(|key| {
+        let label = format!(" {} ", format!("{key} Implement").trim());
+        (label.cyan().reversed(), Some(Hit::ImplementPlan))
+    });
+    let rows = markdown::render(text, colors, width.saturating_sub(BORDERS));
+    boxed(
+        "Plan".cyan().bold(),
+        button,
+        rows,
+        Style::new().cyan(),
+        width,
+    )
+}
+
+/// The agent's list of what it has to do.
+pub(super) fn todo_list(todos: &[Todo], width: usize) -> Vec<Row> {
+    let is_done = |todo: &&Todo| todo.status == TodoStatus::Completed;
+    let done = todos.iter().filter(is_done).count();
+    let label = format!("{done} of {} done", todos.len()).dim();
+    let row = |todo: &Todo| {
+        let (mark, style) = match todo.status {
+            TodoStatus::Pending => ("○".dim(), Style::new()),
+            TodoStatus::InProgress => ("●".yellow(), Style::new().bold()),
+            TodoStatus::Completed => ("✓".green(), Style::new().dim()),
+        };
+        let text = Piece::new(todo.text.trim(), style);
+        in_list(mark, &[text], width.saturating_sub(BORDERS))
+    };
+    let rows = todos.iter().flat_map(row).collect();
+    let border = Style::new().dim();
+    boxed("Todos".bold(), Some((label, None)), rows, border, width)
+}

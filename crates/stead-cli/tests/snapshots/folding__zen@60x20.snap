@@ -1,0 +1,47 @@
+---
+source: crates/stead-cli/tests/folding.rs
+---
+                       ╭───────────────────────────────────╮
+                       │ Where does the archive code live? │
+                       ╰───────────────────────────────────╯
+
+   Worked for 12s ›
+
+   It lives in archive.rs.
+
+                ╭──────────────────────────────────────────╮
+                │ The archive test fails now and then. Fix │
+                │ it.                                      │
+                ╰──────────────────────────────────────────╯
+
+   Worked for 38s ›
+~~~ next page ~~~
+
+   The test passes now.
+
+               ╭───────────────────────────────────────────╮
+               │ Also have the change reviewed, and commit │
+               │ it.                                       │
+               ╰───────────────────────────────────────────╯
+
+   Worked for 15s · 53s in all ›
+
+ ╭─ Approval ─────────────────────────────── allowed once ─╮
+ │ $ git commit -am 'Wait for the holder'                  │
+ ╰─────────────────────────────────────────────────────────╯
+
+~~~ next page ~~~
+   The test passes now.
+
+               ╭───────────────────────────────────────────╮
+               │ Also have the change reviewed, and commit │
+               │ it.                                       │
+               ╰───────────────────────────────────────────╯
+
+   Worked for 15s · 53s in all ›
+
+ ╭─ Approval ─────────────────────────────── allowed once ─╮
+ │ $ git commit -am 'Wait for the holder'                  │
+ ╰─────────────────────────────────────────────────────────╯
+
+   The review found nothing, and the fix is committed.

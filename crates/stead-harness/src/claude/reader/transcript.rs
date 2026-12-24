@@ -10,9 +10,9 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::claude::tools;
 use crate::jsonl;
 use crate::time::Timestamp;
+use crate::tool_output::output_text;
 
 /// How much of a file the growth check reads at first.
 const CHUNK: u64 = 64 * 1024;
@@ -171,7 +171,7 @@ fn is_prompt(value: &Value) -> bool {
         Some("user") => {
             !holds_tool_result(value)
                 && !is_added_by_claude(value)
-                && !tools::output_text(&value["message"]["content"])
+                && !output_text(&value["message"]["content"])
                     .starts_with("[Request interrupted by user")
         }
         Some("system") => value["subtype"] == "local_command",

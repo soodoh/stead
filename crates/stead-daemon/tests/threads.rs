@@ -128,14 +128,15 @@ fn logged(home: &Home, thread_id: &ThreadId) -> Vec<Item> {
     }
 }
 
-/// The first `count` things the Harness was sent after the handshake, once they are there:
+/// The first `count` things the Harness was sent after the three requests it is opened with,
+/// once they are there:
 /// each prompt's text, or a control request's subtype.
 fn received(home: &Home, count: usize) -> Vec<String> {
     let stdin = home.claude().with_extension("stdin");
     wait_for("what the Harness is sent", || {
         let sent = std::fs::read_to_string(&stdin).unwrap_or_default();
         let whole = &sent[..sent.rfind('\n')?];
-        let received: Vec<String> = whole.lines().skip(1).map(prompt_or_control).collect();
+        let received: Vec<String> = whole.lines().skip(3).map(prompt_or_control).collect();
         (received.len() >= count).then_some(received)
     })
 }

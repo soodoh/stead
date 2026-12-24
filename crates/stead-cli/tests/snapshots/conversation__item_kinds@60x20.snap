@@ -1,0 +1,62 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+ ⇠ Forked from a Thread that isn't here
+
+ ╭─ Approval ──────────────────────────── waiting for you ─╮
+ │ $ cargo test                                            │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Question ──────────────────────────── waiting for you ─╮
+ │ Database  Which databases?                              │
+ │ ☐ SQLite  In memory                                     │
+ │ ☐ Postgres                                              │
+ │                                                         │
+ │ Which name?                                             │
+ │ Answer in your own words                                │
+ ╰─────────────────────────────────────────────────────────╯
+~~~ next page ~~~
+
+ ╭─ Plan ──────────────────────────────────────────────────╮
+ │ 1. Fix it                                               │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Todos ─────────────────────────────────── 1 of 2 done ─╮
+ │ ✓ Read the error                                        │
+ │ ○ Fix it                                                │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ● Review the diff  Waiting for Review the tests
+   ● Review the tests  Waiting for Run the tests
+     ● Run the tests  Writing its reply
+ ⇢ Delegated to Review the diff
+~~~ next page ~~~
+ ± Changes of this Turn
+ ! Couldn't fetch origin/main.
+
+ ── Another program wrote to the Harness session ───────────
+
+ ┆ External: from another program
+ ┆                                  ╭──────────────────────╮
+ ┆                                  │ From another program │
+ ┆                                  ╰──────────────────────╯
+
+ ── Harness profile: claude → pi, with a Handoff ───────────
+
+ ── Handoff to the new Harness profile ─────────────────────
+
+~~~ next page ~~~
+ ── Another program wrote to the Harness session ───────────
+
+ ┆ External: from another program
+ ┆                                  ╭──────────────────────╮
+ ┆                                  │ From another program │
+ ┆                                  ╰──────────────────────╯
+
+ ── Harness profile: claude → pi, with a Handoff ───────────
+
+ ── Handoff to the new Harness profile ─────────────────────
+
+ ── Fresh session: the agent knows nothing from before ─────
+
+ ? Unknown item: recipe

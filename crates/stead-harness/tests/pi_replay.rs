@@ -6,6 +6,7 @@
 
 mod replay;
 
+use serde_json::Value;
 use stead_harness::adapter::Adapter;
 use stead_harness::capabilities::VersionCheck;
 use stead_harness::event::{
@@ -16,12 +17,13 @@ use stead_harness::pi::PiAdapter;
 
 use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
 
-const SCENARIOS: [&str; 13] = [
+const SCENARIOS: [&str; 14] = [
     "dialogs",
     "interrupt",
     "interrupt_compacting",
     "interrupt_starting",
     "interrupt_tool",
+    "questions",
     "rewind_and_fork",
     "sessions",
     "steer",
@@ -123,10 +125,30 @@ fn check_events(transcript: &Transcript, events: &[Event]) {
         "interrupt_compacting",
         "interrupt_starting",
         "interrupt_tool",
+        "questions",
     ];
     if !interrupts_later.contains(&transcript.scenario.as_str()) {
         assert_eq!(usages, answered, "{name}");
     }
+}
+
+/// The descriptions of the tools with this name that pi declared to the model.
+fn declared(transcript: &Transcript, tool: &str) -> Vec<String> {
+    let mut descriptions = Vec::new();
+    for record in &transcript.records {
+        let Record::Stdout(line) = record else {
+            continue;
+        };
+        let record: Value = serde_json::from_slice(line).unwrap();
+        if record["type"] != "message_end" {
+            continue;
+        }
+        let added = record["message"]["toolsAdded"].as_array();
+        let added = added.into_iter().flatten();
+        let named = added.filter(|added| added["name"] == tool);
+        descriptions.extend(named.map(|added| added["description"].as_str().unwrap().to_owned()));
+    }
+    descriptions
 }
 
 /// What each scenario exists to show, stated apart from the pinned events so that a
@@ -252,6 +274,47 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     "{name}"
                 );
                 assert_eq!(notices(&events).last(), Some(&"hello!"), "{name}");
+            }
+            "questions" => {
+                // Two other extensions registered the name too: one of the profile's while it
+                // loaded, and an installed one once the session started.
+                let rivals = [
+                    "profile.ts registered ask_user_question",
+                    "installed.ts registered ask_user_question",
+                ];
+                assert_eq!(notices(&events), rivals, "{name}");
+                let declared = declared(&transcript, "ask_user_question");
+                assert_eq!(declared.len(), 1, "{name}");
+                assert!(declared[0].starts_with("Ask the user one or more questions"));
+                let asked: Vec<usize> = events
+                    .iter()
+                    .filter_map(|event| match &event.kind {
+                        EventKind::QuestionAsked { questions, .. } => Some(questions.len()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(asked, [3, 3, 3], "{name}");
+                // The user answered two and skipped one, then dismissed them all, then stopped.
+                let told: Vec<&str> = events
+                    .iter()
+                    .filter_map(|event| match &event.kind {
+                        EventKind::ToolOutputDelta { delta, .. } => Some(delta.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = [
+                    "The user replied to your questions.",
+                    "The user closed the questions without answering them",
+                    "The user stopped you before answering the questions.",
+                ];
+                assert_eq!(told.len(), expected.len(), "{name}");
+                for (told, expected) in told.iter().zip(expected) {
+                    assert!(told.starts_with(expected), "{name}: {told}");
+                }
+                assert!(told[0].contains("Selected: Small, Large"), "{name}");
+                assert!(told[0].contains("Skipped:"), "{name}");
+                let expected = [Completed, Completed, Interrupted];
+                assert_eq!(outcomes(&events), expected, "{name}");
             }
             "sessions" => {
                 assert_eq!(switches(&events), [SwitchCause::FreshSession], "{name}");

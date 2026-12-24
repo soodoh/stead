@@ -340,7 +340,7 @@ fn queued_after_error(dirs: &mut Scratch) -> Result<Vec<String>, String> {
     let model = start_model(
         dirs,
         vec![
-            Reply::refusal("The scripted model refused the request.", held),
+            Reply::refusal(400, None, "The scripted model refused the request.").held(held),
             Reply::text("Goodbye."),
         ],
     )?;

@@ -162,6 +162,35 @@ fn scrub(raw: &str, literals: &[Literal], clocks: Clocks) -> Result<String, Stri
     Ok(scrubbed)
 }
 
+/// Scrubs the files of one Codex recording together, so that an identifier gets the same
+/// placeholder in all of them. Each file is given and returned as its path inside the Codex
+/// home, which is scrubbed too, and its text of one JSON record per line.
+pub fn codex_files(
+    files: &[(String, String)],
+    literals: &[Literal],
+) -> Result<Vec<(String, String)>, String> {
+    let mut scrubber = Scrubber::new(literals);
+    scrubber.prefixed_uuids = true;
+    let blank =
+        |object: &Value, _: &[String], key: &str, value: &str| codex_blanked(object, key, value);
+    let mut scrubbed = Vec::new();
+    for (name, text) in files {
+        let mut lines = String::new();
+        for (number, line) in text.lines().enumerate() {
+            let unreadable = |err: serde_json::Error| format!("{name} line {}: {err}", number + 1);
+            let record: &RawValue = serde_json::from_str(line).map_err(unreadable)?;
+            let record = scrubber
+                .rewrite(record, &mut Vec::new(), number, &blank)
+                .map_err(unreadable)?;
+            lines.push_str(&record);
+            lines.push('\n');
+        }
+        // The name is scrubbed after the text, so that the ids are numbered as they appear.
+        scrubbed.push((scrubber.redacted(name), lines));
+    }
+    Ok(scrubbed)
+}
+
 /// Scrubs the files of Copilot sessions together, so that an identifier gets the same
 /// placeholder in all of them. Each file is given and returned as its path inside
 /// `session-state/`, which is scrubbed too, and its text.
@@ -242,6 +271,8 @@ type Blank<'a> = dyn Fn(&Value, &[String], &str, &str) -> Option<String> + 'a;
 const UUID_PLACEHOLDER: &str = "00000000-0000-4000-8000-";
 
 struct Scrubber<'a> {
+    /// Whether ids carry a uuid after a prefix, such as Codex's `msg_` or `fco_`.
+    prefixed_uuids: bool,
     literals: &'a [Literal],
     kept_uuids: BTreeSet<String>,
     /// Placeholders already given out, by the identifier they replace.
@@ -285,6 +316,7 @@ const FRAGMENT_FIELDS: &[&str] = &["partial_json", "text", "thinking"];
 impl<'a> Scrubber<'a> {
     fn new(literals: &'a [Literal]) -> Self {
         Self {
+            prefixed_uuids: false,
             literals,
             kept_uuids: BTreeSet::new(),
             placeholders: BTreeMap::new(),
@@ -435,13 +467,21 @@ impl<'a> Scrubber<'a> {
             }
         }
         for at in (0..text.len()).filter(|&at| text.is_char_boundary(at)) {
-            if let Some(range) = uuid_at(text, at)
+            let codex = self.prefixed_uuids;
+            // Codex's ids carry a uuid after a prefix, such as `msg_` or `fco_`.
+            let after_prefix = codex && text[..at].ends_with('_');
+            let uuid = uuid_at(text, at).or_else(|| after_prefix.then(|| uuid_shape(text, at))?);
+            if let Some(range) = uuid
                 && !self.kept_uuids.contains(&text[range.clone()])
             {
                 found.push((range, Find::Numbered("uuid")));
             }
             for prefix in ["msg_", "req_", "srvtoolu_", "toolu_"] {
-                if let Some(range) = id_at(text, at, prefix) {
+                let holds_uuid = codex
+                    && text[at..]
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| uuid_shape(rest, 0).is_some());
+                if !holds_uuid && let Some(range) = id_at(text, at, prefix) {
                     found.push((range, Find::Numbered(prefix)));
                 }
             }
@@ -586,14 +626,53 @@ fn prefix_len(text: &str, belongs: impl Fn(u8) -> bool) -> usize {
         .count()
 }
 
+/// The blank for a member of a Codex record that describes the recording machine or account,
+/// or that holds Codex's own prompts.
+fn codex_blanked(object: &Value, key: &str, value: &str) -> Option<String> {
+    let kind = object["type"].as_str().unwrap_or_default();
+    let role = object["role"].as_str().unwrap_or_default();
+    // What Codex tells the model about itself and the machine, rather than the conversation.
+    let context = kind == "message"
+        && (role == "developer"
+            || (role == "user"
+                && object["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with('<'))));
+    let blank = match key {
+        "content" if context => "[]",
+        "tools" if kind == "additional_tools" => "[]",
+        "base_instructions"
+        | "creator_account_id"
+        | "creator_user_id"
+        | "developer_instructions"
+        | "dynamic_tools"
+        | "instructions"
+        | "rate_limits"
+        | "user_instructions" => "null",
+        // A world state lists what is installed.
+        "state" if object["full"].is_boolean() => "{}",
+        "encrypted_content" if value.starts_with('"') => "\"\"",
+        "timezone" if value.starts_with('"') => "\"Etc/UTC\"",
+        _ => return None,
+    };
+    Some(blank.to_owned())
+}
+
+/// The uuid at `at`, unless it is part of a longer word.
 fn uuid_at(text: &str, at: usize) -> Option<Range<usize>> {
+    // The shape comes first: only a match is sure to start where a character does.
+    uuid_shape(text, at).filter(|_| starts_a_word(text, at))
+}
+
+/// The uuid at `at`, whatever comes before it.
+fn uuid_shape(text: &str, at: usize) -> Option<Range<usize>> {
     let bytes = text.as_bytes().get(at..at + 36)?;
     let shaped = bytes.iter().enumerate().all(|(index, byte)| match index {
         8 | 13 | 18 | 23 => *byte == b'-',
         _ => byte.is_ascii_hexdigit(),
     });
     // Only a match is sure to be ASCII, so that `text` can be sliced at both of its ends.
-    if !shaped || !starts_a_word(text, at) {
+    if !shaped {
         return None;
     }
     let goes_on = text[at + 36..].starts_with(|after: char| after.is_ascii_alphanumeric());
@@ -692,7 +771,7 @@ fn user_name_at(text: &str, at: usize) -> Option<Range<usize>> {
 mod tests {
     use std::path::Path;
 
-    use super::{Literal, copilot_files, transcript};
+    use super::{Literal, codex_files, copilot_files, transcript};
 
     fn literal(private: &str, placeholder: &str) -> Literal {
         Literal {
@@ -711,6 +790,102 @@ mod tests {
             "scrubbing is a fixed point"
         );
         scrubbed.lines().map(str::to_owned).collect()
+    }
+
+    fn codex(files: &[(&str, &[&str])]) -> Vec<(String, String)> {
+        let files: Vec<(String, String)> = files
+            .iter()
+            .map(|(name, lines)| {
+                let text = lines.iter().map(|line| format!("{line}\n")).collect();
+                ((*name).to_owned(), text)
+            })
+            .collect();
+        let scrubbed = codex_files(&files, &[]).unwrap();
+        assert_eq!(
+            codex_files(&scrubbed, &[]).unwrap(),
+            scrubbed,
+            "scrubbing is a fixed point"
+        );
+        scrubbed
+    }
+
+    #[test]
+    fn codex_ids_stay_linked_across_files_and_their_names() {
+        let id = "01a2a203-c09c-7e01-908d-5a91204366ae";
+        let other = "01a2a203-cd77-7c53-936a-c136932d3369";
+        let first = format!(r#"{{"id":"{id}","item":"msg_{other}"}}"#);
+        let second = format!(r#"{{"id":"{other}","parent":"{id}"}}"#);
+        let names = [
+            format!("sessions/rollout-2026-12-23T08-28-04-{id}.jsonl"),
+            format!("sessions/rollout-2026-12-23T08-28-07-{other}_{id}.jsonl"),
+        ];
+        let one = "00000000-0000-4000-8000-000000000001";
+        let two = "00000000-0000-4000-8000-000000000002";
+        assert_eq!(
+            codex(&[(&names[0], &[&first]), (&names[1], &[&second])]),
+            [
+                (
+                    format!("sessions/rollout-2026-12-23T08-28-04-{one}.jsonl"),
+                    format!("{{\"id\":\"{one}\",\"item\":\"msg_{two}\"}}\n"),
+                ),
+                (
+                    format!("sessions/rollout-2026-12-23T08-28-07-{two}_{one}.jsonl"),
+                    format!("{{\"id\":\"{two}\",\"parent\":\"{one}\"}}\n"),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_prompts_and_account_are_blanked_and_its_clocks_kept() {
+        let lines = [
+            r#"{"timestamp":"2026-12-23T08:28:04.685Z","payload":{"base_instructions":{"text":"You are"},"creator_account_id":"acct","timezone":"Europe/Paris","started_at_ms":5}}"#,
+            r#"{"payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"skills"}]}}"#,
+            r#"{"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>"}]}}"#,
+            r#"{"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello"}]}}"#,
+            r#"{"payload":{"full":true,"state":{"agents_md":{}}}}"#,
+        ];
+        assert_eq!(
+            codex(&[("a.jsonl", &lines)])[0]
+                .1
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                r#"{"timestamp":"2026-12-23T08:28:04.685Z","payload":{"base_instructions":null,"creator_account_id":null,"timezone":"Etc/UTC","started_at_ms":5}}"#,
+                r#"{"payload":{"type":"message","role":"developer","content":[]}}"#,
+                r#"{"payload":{"type":"message","role":"user","content":[]}}"#,
+                lines[3],
+                r#"{"payload":{"full":true,"state":{}}}"#,
+            ]
+        );
+    }
+
+    /// Every committed Codex recording went through the scrubber.
+    #[test]
+    fn committed_codex_fixtures_are_scrubbed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("crates/stead-harness/fixtures/codex");
+        let mut recordings = 0;
+        for version in std::fs::read_dir(root).unwrap() {
+            for entry in std::fs::read_dir(version.unwrap().path()).unwrap() {
+                let home = entry.unwrap().path();
+                if !home.is_dir() {
+                    continue;
+                }
+                let files = crate::record_codex::files(&home).unwrap();
+                assert!(files.len() >= 2, "{}", home.display());
+                assert_eq!(
+                    codex_files(&files, &[]).unwrap(),
+                    files,
+                    "{}",
+                    home.display()
+                );
+                recordings += 1;
+            }
+        }
+        assert!(recordings >= 1, "found no recording");
     }
 
     #[test]
@@ -1043,7 +1218,9 @@ mod tests {
                     continue;
                 }
                 if path.is_dir() {
-                    if path != sessions {
+                    // Codex's files are scrubbed together, which
+                    // `committed_codex_fixtures_are_scrubbed` checks.
+                    if path != sessions && !path.ends_with("fixtures/codex") {
                         dirs.push(path);
                     }
                 } else if is_transcript(&path) {

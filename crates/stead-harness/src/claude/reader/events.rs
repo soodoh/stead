@@ -14,6 +14,7 @@ use crate::event::{
 };
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
+use crate::tool_output::output_text;
 
 use super::notification::{self, Notification};
 use super::store::Agent;
@@ -540,7 +541,7 @@ impl Mapper<'_> {
             } else {
                 ToolCallStatus::Completed
             };
-            let output = content.as_ref().map(tools::output_text).unwrap_or_default();
+            let output = content.as_ref().map(output_text).unwrap_or_default();
             self.finish_call(at, call_id.clone(), status, content);
             if let Some(run) = outcome["runId"].as_str() {
                 self.runs.insert(call_id, run.to_owned());
@@ -576,7 +577,7 @@ impl Mapper<'_> {
         result: Option<Value>,
     ) {
         self.open_calls.retain(|open| *open != call_id);
-        let delta = result.as_ref().map(tools::output_text).unwrap_or_default();
+        let delta = result.as_ref().map(output_text).unwrap_or_default();
         if !delta.is_empty() {
             let call_id = call_id.clone();
             self.emit(at, EventKind::ToolOutputDelta { call_id, delta });
@@ -667,7 +668,7 @@ fn call_scope(call: &ToolCallId) -> SubagentScope {
 
 /// The text of a message's content, which is a string or an array of blocks.
 fn text_of(content: &Value) -> String {
-    tools::output_text(content)
+    output_text(content)
 }
 
 /// What is between `<tag>` and its last `</tag>`.

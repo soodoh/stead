@@ -1,13 +1,13 @@
 //! The header over a View, with the Thread's details, and the bottom bar.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{ACCENT, Shell, page_name, spread, width_of};
-use crate::app::{ConnectionState, Toggle, ViewState};
+use super::{ACCENT, Shell, width_of};
+use crate::app::{ConnectionState, Hit, NoticeKind, Toggle, ViewState};
 use crate::keymap::Action;
 use crate::text::{one_line, truncate};
 
@@ -19,6 +19,9 @@ const ROOM_FOR_NAMES: u16 = 64;
 
 /// How much of the bottom bar an error gets at least.
 const ROOM_FOR_ERROR: usize = 24;
+
+/// The button that shows or hides the sidebar, at the header's left.
+const SIDEBAR_BUTTON: &str = " ≡ ";
 
 /// nf-md-message_text_outline: the conversation Tab.
 const CONVERSATION_TAB: &str = "\u{f036a}";
@@ -50,11 +53,28 @@ pub(super) fn toggles(view: &ViewState<'_>, shell: &Shell) -> Vec<(Toggle, &'sta
         .collect()
 }
 
-/// `Project / parent Thread / title`, and the toggles.
+/// What a click in the header at `at` is on.
+pub(super) fn hit_header(
+    view: &ViewState<'_>,
+    shell: &Shell,
+    area: Rect,
+    at: Position,
+) -> Option<Hit> {
+    let button = Span::raw(SIDEBAR_BUTTON).width();
+    if usize::from(at.x - area.x) < button {
+        return Some(Hit::SidebarButton);
+    }
+    let mut toggles = toggles(view, shell).into_iter();
+    toggles.find_map(|(toggle, _, area)| area.contains(at).then_some(Hit::Toggle(toggle)))
+}
+
+/// The button, `Project / parent Thread / title`, and the toggles.
 pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &Shell, area: Rect) {
     let toggles = toggles(view, shell);
     let end = toggles.first().map_or(area.right(), |(.., first)| first.x);
-    let width = usize::from(end.saturating_sub(area.x)).saturating_sub(2);
+    // The button comes before the names, and a space after them.
+    let taken = Span::raw(SIDEBAR_BUTTON).width() + 1;
+    let width = usize::from(end.saturating_sub(area.x)).saturating_sub(taken);
     let mut names = Vec::new();
     if let Some(id) = view.open_thread() {
         let thread = view.index.thread(id);
@@ -66,7 +86,7 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
         names.push(thread.map_or("", |thread| thread.name()).to_owned());
     } else {
         names.extend(view.project_name());
-        names.extend(view.view.map(|page| page_name(page).to_owned()));
+        names.extend(view.view.map(|page| page.title().to_owned()));
     }
     let mut names: Vec<String> = names.iter().map(|name| one_line(name)).collect();
     // Without room for all of it, the title is what counts.
@@ -81,7 +101,7 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
     let before: String = names.iter().map(|name| format!("{name} / ")).collect();
     let room = width.saturating_sub(Span::raw(before.as_str()).width());
     let line = Line::from(vec![
-        " ".into(),
+        SIDEBAR_BUTTON.dim(),
         before.dim(),
         truncate(&title, room).bold(),
     ]);
@@ -124,58 +144,87 @@ pub(super) fn draw_details(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Re
     frame.render_widget(Paragraph::new(lines.to_vec()), area);
 }
 
+/// A part of the bottom bar, and what a click on it does.
+struct Segment {
+    spans: Vec<Span<'static>>,
+    hit: Option<Hit>,
+}
+
+impl Segment {
+    fn new(spans: Vec<Span<'static>>) -> Self {
+        Self { spans, hit: None }
+    }
+
+    fn chip(spans: Vec<Span<'static>>, hit: Hit) -> Self {
+        Self {
+            spans,
+            hit: Some(hit),
+        }
+    }
+}
+
 /// The Project and Environment, the Thread's place and Tabs, what there is to say, and at the
 /// right the prefix key's badge, how much needs the user, and the help key.
-pub(super) fn draw_bottom(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     let mut right = Vec::new();
     if view.after_prefix {
-        right.extend([" PREFIX ".black().on_yellow().bold(), " ".into()]);
+        right.push(Segment::new(vec![
+            " PREFIX ".black().on_yellow().bold(),
+            " ".into(),
+        ]));
     }
     let needs_you = view.index.needs_you().len();
     if needs_you > 0 {
-        right.push(format!("◆ {needs_you}  ").magenta());
+        let count = format!("◆ {needs_you}  ").magenta();
+        right.push(Segment::chip(vec![count], Hit::NeedsYou));
     }
     if let Some(key) = view.loaded.keymap.key_for(view.context, Action::Help) {
-        right.push(format!("{key} keys ").dim());
+        let key = format!("{key} keys ").dim();
+        right.push(Segment::chip(vec![key], Hit::Help));
     }
 
-    let mut project = Vec::new();
+    let mut project = Segment::new(Vec::new());
     if let Some(name) = view.project_name() {
         // It leaves room for the rest, however long it is.
-        let name = truncate(&one_line(&name), usize::from(area.width / 4).max(8));
-        project.extend([format!(" {name} ").reversed().bold(), " ".into()]);
+        let name = truncate(&one_line(&name), usize::from(width / 4).max(8));
+        let spans = vec![format!(" {name} ").reversed().bold(), " ".into()];
+        project = Segment::chip(spans, Hit::ProjectPill);
     }
-    let mut segments = vec![project, environment(view)];
+    let mut segments = vec![project, Segment::new(environment(view))];
     if let Some(id) = view.open_thread() {
         let position = view.sidebar().position(id);
-        segments
-            .push(position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]));
-        segments.push(tabs());
+        let position =
+            position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]);
+        segments.push(Segment::new(position));
+        segments.push(Segment::new(tabs()));
     }
 
+    let notice = |kind| view.notice.filter(|notice| notice.kind == kind);
     let mut messages = Vec::new();
-    if let Some(notice) = view.notice.filter(|notice| notice.is_error) {
+    if let Some(notice) = notice(NoticeKind::Error) {
         messages.push(one_line(&notice.text).red());
+    }
+    if let Some(notice) = notice(NoticeKind::Prompt) {
+        messages.push(one_line(&notice.text).yellow().bold());
     }
     if let Some(error) = view.config_error {
         messages.push(format!("config.toml: {}", one_line(error)).red());
     }
-    let has_error = !messages.is_empty();
-    if let Some(notice) = view.notice.filter(|notice| !notice.is_error) {
+    let has_to_be_read = !messages.is_empty();
+    if let Some(notice) = notice(NoticeKind::Info) {
         messages.push(one_line(&notice.text).into());
     }
 
-    let room = |segments: &[Vec<Span<'_>>]| {
-        let used: usize = segments.iter().map(|segment| width_of(segment)).sum();
-        usize::from(area.width).saturating_sub(used + width_of(&right) + 1)
-    };
-    // An error has to be read, so where it is tight the segments give way to it, the last first.
-    while has_error && segments.len() > 1 && room(&segments) < ROOM_FOR_ERROR {
+    let used =
+        |segments: &[Segment]| -> usize { segments.iter().map(|it| width_of(&it.spans)).sum() };
+    let room =
+        |segments: &[Segment]| usize::from(width).saturating_sub(used(segments) + used(&right) + 1);
+    // Where it is tight, the segments give way to what has to be read, the last first.
+    while has_to_be_read && segments.len() > 1 && room(&segments) < ROOM_FOR_ERROR {
         segments.pop();
     }
     // Each message gets what the ones before it leave.
     let mut room = room(&segments);
-    let mut left = segments.concat();
     for message in messages {
         if room < 6 {
             break;
@@ -183,9 +232,41 @@ pub(super) fn draw_bottom(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rec
         let text = truncate(&message.content, room - 2);
         let text = Span::styled(text, message.style);
         room -= 2 + text.width();
-        left.extend(["  ".into(), text]);
+        segments.push(Segment::new(vec!["  ".into(), text]));
     }
-    frame.render_widget(spread(left, right, area.width), area);
+    // What doesn't fit beside the right side is cut off the end of the left.
+    let mut left = usize::from(width).saturating_sub(used(&right));
+    for span in segments.iter_mut().flat_map(|it| &mut it.spans) {
+        if span.width() > left {
+            span.content = truncate(&span.content, left).into();
+        }
+        left -= span.width();
+    }
+    // What is left between the two sides.
+    let gap = usize::from(width).saturating_sub(used(&segments) + used(&right));
+    segments.push(Segment::new(vec![" ".repeat(gap).into()]));
+    segments.extend(right);
+    segments
+}
+
+pub(super) fn draw_bottom(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+    let segments = bottom(view, area.width).into_iter();
+    let spans: Vec<Span<'_>> = segments.flat_map(|it| it.spans).collect();
+    frame.render_widget(Line::from(spans), area);
+}
+
+/// What a click in the bottom bar at `at` is on.
+pub(super) fn hit_bottom(view: &ViewState<'_>, area: Rect, at: Position) -> Option<Hit> {
+    let mut x = 0;
+    let column = usize::from(at.x - area.x);
+    bottom(view, area.width).into_iter().find_map(|segment| {
+        let start = x;
+        x += width_of(&segment.spans);
+        (start..x)
+            .contains(&column)
+            .then_some(segment.hit)
+            .flatten()
+    })
 }
 
 /// The Environment, and whether it can be reached.

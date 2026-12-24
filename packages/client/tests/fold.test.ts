@@ -124,6 +124,7 @@ const M2_KINDS: readonly ItemKind[] = [
 		subagent_id: "reviewer",
 		description: "Review the diff",
 		harness_ids: ["toolu_2", "task-1"],
+		model: "claude-haiku-5-5",
 		status: "in_progress",
 	},
 	{
@@ -568,7 +569,7 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 	test("rejects an M2 kind when any of its fields is missing or malformed", () => {
 		const common = { id: "a", session_index: 0, origin: "live" };
 		// The fields a Harness may leave out, which `null` leaves out too.
-		const optional = new Set(["call_id", "from_session_index"]);
+		const optional = new Set(["call_id", "from_session_index", "model"]);
 		for (const kind of M2_KINDS) {
 			expect(decodeItem({ ...common, ...kind })).toBeDefined();
 			for (const field of Object.keys(kind)) {

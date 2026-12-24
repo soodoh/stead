@@ -1,0 +1,13 @@
+{"timestamp":1798125707467,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0003"},"type":"turn_started"}}
+{"timestamp":1798125707492,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"tool_call_started","call_id":"01MAMA9R76GG902WV0TS1GS9HM","tool_name":"task","tool_kind":"other","input":{"prompt":"Review notes.txt.","description":"Reviews the notes","subagent_type":"build","command":"review"},"title":"Reviews the notes"}}
+{"timestamp":1798125707492,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"subagent_started","subagent":"ses_d575b1f14ffexFYb2ZV7nxec7s","call_id":"01MAMA9R76GG902WV0TS1GS9HM","description":"Reviews the notes","agent_type":"build","prompt":"Review notes.txt."}}
+{"timestamp":1798125707492,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"tool_call_finished","call_id":"01MAMA9R76GG902WV0TS1GS9HM","status":"failed","result":"Tool execution failed: Task cancelled"}}
+{"timestamp":1798125707520,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"subagent_finished","subagent":"ses_d575b1f14ffexFYb2ZV7nxec7s","outcome":{"type":"stopped"}}}
+{"timestamp":1798125708048,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0006"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
+{"timestamp":1798125708074,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0007"},"type":"turn_started"}}
+{"timestamp":1798125708074,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0007"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798125708087,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_message_started","message_id":"msg_0008"}}
+{"timestamp":1798125708087,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_text_delta","message_id":"msg_0008","delta":"Oak."}}
+{"timestamp":1798125708087,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_message_finished","message_id":"msg_0008"}}
+{"timestamp":1798125708087,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798125707508,"event":{"scope":"ses_d575b1f14ffexFYb2ZV7nxec7s","anchor":{"kind":"opencode_message_id","value":"msg_0001"},"type":"user_message","content":[{"type":"text","text":"Review notes.txt."}]}}

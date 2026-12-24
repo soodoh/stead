@@ -1,9 +1,11 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" stead / Fix the build                           i   >_   ± "
+" ≡ stead / Fix the build                         i   >_   ± "
 "────────────────────────────────────────────────────────────"
-" › Go                                                       "
+"                                                      ╭────╮"
+"                                                      │ Go │"
+"                                                      ╰────╯"
 "                                                            "
 "   Half a                                                   "
 "                                                            "
@@ -15,9 +17,7 @@ source: crates/stead-cli/tests/tui.rs
 "                                                            "
 "                                                            "
 "                                                            "
-"                                                            "
-"                                                            "
 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ›                                                          "
-" reconnecting · ⠋ working · 1 sending          C-c interrupt"
+" reconnecting · ⠋ working · 1 sending      C-c C-c interrupt"
 " stead  ○ local reconnecting  1/1   1 󰍪             F1 keys "

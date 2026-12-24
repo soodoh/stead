@@ -410,22 +410,25 @@ fn context_usage() {
 
 #[test]
 fn subagent_started_by_another_subagent() {
-    let mut item = live_item(
-        "01KCRT0000ITEM000000000026",
-        ItemKind::SubagentStarted {
+    let started = |model| {
+        let kind = ItemKind::SubagentStarted {
             subagent_id: SubagentId::new("01KCRT0000SUBA000000000002"),
             description: "Review the diff".to_owned(),
             harness_ids: vec![
                 HarnessSubagentId::new("toolu_01REVIEW"),
                 HarnessSubagentId::new("task-42"),
             ],
+            model,
             status: ItemStatus::InProgress,
-        },
-    );
-    item.scope = Some(SubagentId::new("01KCRT0000SUBA000000000001"));
+        };
+        let mut item = live_item("01KCRT0000ITEM000000000026", kind);
+        item.scope = Some(SubagentId::new("01KCRT0000SUBA000000000001"));
+        create(26, "2026-12-18T09:32:00.000Z", item)
+    };
+    golden("create_subagent_started", started(None));
     golden(
-        "create_subagent_started",
-        create(26, "2026-12-18T09:32:00.000Z", item),
+        "create_subagent_started_with_model",
+        started(Some("claude-haiku-5-5".to_owned())),
     );
 }
 

@@ -1,13 +1,13 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" stead ▾                 ● local │ stead / Fix the build             i   >_   ± "
+" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
 "                                 │──────────────────────────────────────────────"
-" ⌕ Command Palette               │ › Go                                         "
-" + New thread                A-n │                                              "
-" ◆ Needs you                   0 │   Half a                                     "
+" ⌕ Command Palette               │                                        ╭────╮"
+" + New thread                A-n │                                        │ Go │"
+" ◆ Needs you                   0 │                                        ╰────╯"
 "                                 │                                              "
-"▌ Fix the build                 │                                              "
+"▌ Fix the build                 │   Half a                                     "
 "▌  ● Working · local             │                                              "
 "                                 │                                              "
 "                                 │                                              "
@@ -23,5 +23,5 @@ source: crates/stead-cli/tests/tui.rs
 " ⇅ Pull requests                 │                                              "
 " ◎ Issues                        │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ▤ Usage                         │ ›                                            "
-" ⚙ Settings                      │ reconnecting · ⠋ working · 1 se…C-c interrupt"
+" ⚙ Settings                      │ reconnecting · ⠋ working · …C-c C-c interrupt"
 " stead  ○ local reconnecting  1/1   1 󰍪                                 F1 keys "

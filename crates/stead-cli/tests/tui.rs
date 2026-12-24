@@ -4,233 +4,15 @@
 mod common;
 
 use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
-use common::fake_steady::{self, FakeSteady};
-use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
-};
+use common::fake_steady::FakeSteady;
+use common::open_thread::*;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::layout::Size;
-use serde_json::{Value, json};
+use serde_json::json;
 use stead_cli::app::Exit;
 use stead_client::ClientEvent;
 use stead_protocol::handshake::RejectReason;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
-use stead_protocol::thread::{Thread, ThreadState};
-use stead_protocol::thread_log::{Entry, ItemId, ThreadId};
-
-const CWD: &str = "/work/stead";
-const THREAD: &str = "01KCRT00000000000000000001";
-const TURN: &str = "01KCRT000000000000000TVRN1";
-
-/// An idle Thread.
-fn a_thread(id: &str, cwd: &str, title: Option<&str>) -> Thread {
-    fake_steady::a_thread(id, cwd, title, ThreadState::Idle)
-}
-
-/// Answers `thread_list` with `threads`, and accepts every message and interrupt.
-fn answer(steady: &FakeSteady, threads: Vec<Thread>) {
-    steady.respond_with(move |body, _| {
-        let result = match body {
-            RequestBody::ThreadList => ResponseBody::ThreadList {
-                threads: threads.clone(),
-            },
-            RequestBody::ThreadSend { .. } => ResponseBody::ThreadSent {
-                item_id: ItemId::new("sent"),
-            },
-            RequestBody::ThreadInterrupt { .. } => ResponseBody::ThreadInterruptRequested,
-            _ => return None,
-        };
-        Some(Outcome::Result(result))
-    });
-}
-
-fn refuse(steady: &FakeSteady, code: ErrorCode, message: &str, refused: fn(&RequestBody) -> bool) {
-    let error = RequestError {
-        code,
-        message: message.to_owned(),
-    };
-    steady.respond_with(move |body, _| refused(body).then(|| Outcome::Error(error.clone())));
-}
-
-/// A Thread log being written, which numbers its entries.
-struct Log<'a> {
-    steady: &'a FakeSteady,
-    seq: u64,
-}
-
-impl<'a> Log<'a> {
-    fn new(steady: &'a FakeSteady) -> Self {
-        let log = Self { steady, seq: 0 };
-        steady.append_thread_log(&ThreadId::new(THREAD), []);
-        log
-    }
-
-    /// Appends an entry with this body for each of `bodies`. All but the user's messages are
-    /// in the same Turn: a message is sent before its Turn is known.
-    fn append(&mut self, bodies: impl IntoIterator<Item = Value>) {
-        let entries: Vec<Entry> = bodies
-            .into_iter()
-            .map(|body| {
-                self.seq += 1;
-                let is_message = body["item"]["type"] == "user_message";
-                serde_json::from_value(json!({
-                    "seq": self.seq,
-                    "timestamp": "2026-12-22T10:00:00.000Z",
-                    "turn_id": (!is_message).then_some(TURN),
-                    "body": body,
-                }))
-                .unwrap()
-            })
-            .collect();
-        let thread = ThreadId::new(THREAD);
-        self.steady.append_thread_log(&thread, entries);
-    }
-
-    /// Appends entries, and feeds them to the app.
-    fn stream(
-        &mut self,
-        driver: &mut AppDriver<SteadTui>,
-        bodies: impl IntoIterator<Item = Value>,
-    ) {
-        self.append(bodies);
-        let last = self.seq;
-        driver.wait_for(
-            |event| matches!(event, ClientEvent::ThreadLogEntry { cursor, .. } if cursor.seq == last),
-        );
-    }
-}
-
-/// The body of an entry that creates an item with these kind-specific fields.
-fn create(id: &str, mut kind: Value) -> Value {
-    let item = kind.as_object_mut().unwrap();
-    item.insert("id".to_owned(), id.into());
-    item.insert("session_index".to_owned(), 0.into());
-    item.insert("origin".to_owned(), "live".into());
-    json!({ "type": "create", "item": kind })
-}
-
-fn patch(id: &str, patch: Value) -> Value {
-    json!({ "type": "patch", "item_id": id, "patch": patch })
-}
-
-fn user(id: &str, text: &str) -> Value {
-    let kind = json!({ "type": "user_message", "text": text, "attachments": [] });
-    create(id, kind)
-}
-
-/// The Turn takes the message.
-fn set_turn(id: &str) -> Value {
-    patch(id, json!({ "type": "set_turn", "turn_id": TURN }))
-}
-
-fn started() -> Value {
-    create("started", json!({ "type": "turn_started" }))
-}
-
-fn finished(id: &str, outcome: Value) -> Value {
-    create(id, json!({ "type": "turn_finished", "outcome": outcome }))
-}
-
-fn completed(id: &str) -> Value {
-    finished(id, json!({ "type": "completed" }))
-}
-
-fn text(id: &str, kind: &str, text: &str) -> Value {
-    create(id, json!({ "type": kind, "text": text }))
-}
-
-fn append_text(id: &str, text: &str) -> Value {
-    patch(id, json!({ "type": "append_text", "text": text }))
-}
-
-fn tool(id: &str, title: &str, status: &str) -> Value {
-    let kind = json!({
-        "type": "tool_call",
-        "call_id": id,
-        "tool_name": "Bash",
-        "tool_kind": "command",
-        "input": {},
-        "title": title,
-        "output": "",
-        "status": status,
-    });
-    create(id, kind)
-}
-
-fn append_output(id: &str, output: &str) -> Value {
-    patch(id, json!({ "type": "append_output", "output": output }))
-}
-
-fn set_status(id: &str, status: &str) -> Value {
-    patch(id, json!({ "type": "set_status", "status": status }))
-}
-
-fn is_snapshot(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::ThreadLogSnapshot { .. })
-}
-
-fn is_response(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. })
-}
-
-/// The TUI with the Thread open, whose log so far is what was appended before.
-fn open(steady: &FakeSteady) -> AppDriver<SteadTui> {
-    answer(steady, vec![a_thread(THREAD, CWD, Some("Fix the build"))]);
-    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
-    driver.wait_for(is_snapshot);
-    driver
-}
-
-fn type_text(driver: &mut AppDriver<SteadTui>, text: &str) {
-    for typed in text.chars() {
-        driver.key(KeyCode::Char(typed));
-    }
-}
-
-fn control(key: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL)
-}
-
-fn wheel(kind: MouseEventKind) -> MouseEvent {
-    MouseEvent {
-        kind,
-        column: 0,
-        row: 0,
-        modifiers: KeyModifiers::NONE,
-    }
-}
-
-#[track_caller]
-fn assert_shows(driver: &AppDriver<SteadTui>, text: &str) {
-    let screen = driver.screen();
-    assert!(screen.contains(text), "no {text:?} in:\n{screen}");
-}
-
-#[track_caller]
-fn assert_hides(driver: &AppDriver<SteadTui>, text: &str) {
-    let screen = driver.screen();
-    assert!(!screen.contains(text), "{text:?} is in:\n{screen}");
-}
-
-/// The bodies of the requests received, without the subscription.
-fn asked(steady: &FakeSteady) -> Vec<RequestBody> {
-    let requests = steady.requests().into_iter().map(|request| request.body);
-    requests
-        .filter(|body| !matches!(body, RequestBody::Subscribe { .. }))
-        .collect()
-}
-
-fn send(text: &str) -> RequestBody {
-    RequestBody::ThreadSend {
-        thread_id: ThreadId::new(THREAD),
-        text: text.to_owned(),
-    }
-}
-
-fn interrupt() -> RequestBody {
-    RequestBody::ThreadInterrupt {
-        thread_id: ThreadId::new(THREAD),
-    }
-}
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 
 #[test]
 fn it_opens_the_newest_thread_of_the_current_directory() {
@@ -252,7 +34,7 @@ fn it_opens_the_newest_thread_of_the_current_directory() {
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
     assert_shows(&driver, "connecting · opening");
     driver.wait_for(is_snapshot);
-    assert_shows(&driver, "› Hello");
+    assert_shows(&driver, "│ Hello │");
     assert_shows(&driver, "connected · idle");
     assert_shows(&driver, " stead / Fix the build ");
     assert_eq!(asked(&steady), [RequestBody::ThreadList]);
@@ -399,7 +181,11 @@ fn c_c_interrupts_a_turn_and_quits_when_none_runs() {
     log.append([user("m1", "Go"), started(), set_turn("m1")]);
     let mut driver = open(&steady);
     assert_shows(&driver, "working");
+    // The first press leaves INSERT, and the next one interrupts.
+    assert_shows(&driver, "C-c C-c interrupt");
+    driver.key(control('c'));
     assert_shows(&driver, "C-c interrupt");
+    assert_hides(&driver, "interrupting");
     driver.key(control('c'));
     assert_shows(&driver, "interrupting");
     driver.wait_for(is_response);
@@ -410,6 +196,8 @@ fn c_c_interrupts_a_turn_and_quits_when_none_runs() {
     log.stream(&mut driver, [finished("f1", by_user)]);
     assert_shows(&driver, "Turn interrupted (user)");
     assert_shows(&driver, "connected · idle");
+    driver.key(control('c'));
+    assert_eq!(driver.app().exit, None);
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
     assert_eq!(asked(&steady).len(), 2);
@@ -499,7 +287,8 @@ fn a_change_above_a_scrolled_conversation_does_not_move_it() {
     let mut log = Log::new(&steady);
     log.append([
         started(),
-        tool("t1", "first", "in_progress"),
+        // Its output shows until it is done.
+        call("t1", ("wait", "other"), "first", json!({}), "in_progress"),
         append_output("t1", "a\nb\nc\nd\ne"),
         text("a1", "assistant_message", "1.\n2.\n3.\n4.\n5.\n6.\n7.\n8."),
     ]);
@@ -523,9 +312,11 @@ fn a_turn_that_ends_before_the_interrupt_arrives_leaves_the_thread_idle() {
     });
     let mut driver = open(&steady);
     driver.key(control('c'));
+    driver.key(control('c'));
     driver.wait_for(is_response);
     log.stream(&mut driver, [completed("f1")]);
     assert_shows(&driver, "connected · idle");
+    driver.key(control('c'));
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
     assert_eq!(asked(&steady), [RequestBody::ThreadList, interrupt()]);
@@ -558,13 +349,16 @@ fn a_dropped_connection_shows_and_the_turn_goes_on_after_it() {
 }
 
 #[test]
-fn without_a_steady_that_answers_a_second_c_c_quits() {
+fn without_a_steady_that_answers_c_c_still_quits() {
     let steady = FakeSteady::new();
     Log::new(&steady).append([user("m1", "Go"), started()]);
     let mut driver = open(&steady);
     driver.client_event(ClientEvent::Disconnected);
     driver.key(control('c'));
+    driver.key(control('c'));
     assert_shows(&driver, "reconnecting · ⠋ interrupting");
+    // The interrupt that isn't answered doesn't keep the user here.
+    driver.key(control('c'));
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
 }
@@ -614,7 +408,7 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
         user("m1", "Count"),
         started(),
         set_turn("m1"),
-        text("a1", "assistant_message", &lines.join("\n")),
+        text("a1", "assistant_message", &lines.join("  \n")),
     ]);
     let mut driver = open(&steady);
     driver.resize(Size::new(41, 16));
@@ -630,7 +424,10 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
     assert_shows(&driver, "more below");
     log.stream(
         &mut driver,
-        [append_text("a1", "\nline 51.\nline 52."), completed("f1")],
+        [
+            append_text("a1", "  \nline 51.  \nline 52."),
+            completed("f1"),
+        ],
     );
     assert_shows(&driver, "line 38.");
     assert_hides(&driver, "line 48.");
@@ -638,16 +435,16 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
     for _ in 0..10 {
         driver.key(KeyCode::PageUp);
     }
-    assert_shows(&driver, "› Count");
+    assert_shows(&driver, "│ Count │");
     // It stopped at the top, so one page down moves by a page.
     driver.key(KeyCode::PageDown);
-    assert_shows(&driver, "line 9.");
-    assert_hides(&driver, "line 8.");
+    assert_shows(&driver, "line 7.");
+    assert_hides(&driver, "line 6.");
 
     // Sending goes back to the end.
     type_text(&mut driver, "More");
     driver.key(KeyCode::Enter);
-    assert_shows(&driver, "Turn completed");
+    assert_hides(&driver, "more below");
     assert_shows(&driver, "line 52.");
 }
 

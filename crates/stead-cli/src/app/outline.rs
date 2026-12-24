@@ -1,0 +1,240 @@
+//! The outline page (#52): tabs, foldable groups of rows, the detail inline under the selected
+//! row or in a sheet of its own, and that row's keys on the bottom line. Needs you, Settings and
+//! the pages of #132 are all one, drawn by [`render::outline`](crate::render::outline).
+//!
+//! A page builds an [`Outline`] of what it has now, and keeps the selected [`Target`] and the
+//! folds itself. Keys and clicks move the selection, and come to an [`Outcome`] when the page has
+//! something to do.
+
+use ratatui::text::Span;
+
+pub use super::filter_bar::FilterBar;
+
+/// What a page shows now.
+#[derive(Clone, Debug, Default)]
+pub struct Outline {
+    /// The tabs. With fewer than two, none show.
+    pub tabs: Vec<TabLabel>,
+    /// The tab that is open, from 0.
+    pub tab: usize,
+    /// What the rows are filtered by, over them.
+    pub filter_bar: FilterBar,
+    /// The groups of the open tab.
+    pub groups: Vec<Group>,
+    /// What it says when there are no groups.
+    pub empty: String,
+    /// The keys that fold and unfold a group, for the bottom line while one is selected.
+    pub fold_hints: Vec<Hint>,
+    /// The keys that act on the whole page, for the bottom line after the ones of what is
+    /// selected.
+    pub hints: Vec<Hint>,
+    /// Whether the screen is narrow. The tabs' names are the short ones then, and the detail
+    /// isn't under its row but in a [`Sheet`].
+    pub is_narrow: bool,
+}
+
+/// What a tab is called.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabLabel {
+    /// Its name.
+    pub name: String,
+    /// Its name on a narrow screen.
+    pub short: String,
+}
+
+/// Rows that fold together.
+#[derive(Clone, Debug, Default)]
+pub struct Group {
+    /// What the fold is kept under in the client state, which no other group may have.
+    pub name: String,
+    /// What it is called.
+    pub title: String,
+    /// Whether its rows are folded away.
+    pub folded: bool,
+    /// The rows.
+    pub rows: Vec<Row>,
+}
+
+/// One row of a group.
+#[derive(Clone, Debug, Default)]
+pub struct Row {
+    /// What it is, which no other row may have. The selection keeps to it as rows come and go.
+    pub id: String,
+    /// One column before the title, such as `◆`.
+    pub mark: Span<'static>,
+    /// Its line.
+    pub title: String,
+    /// What the line has at its right.
+    pub right: String,
+    /// What shows under it while it is selected.
+    pub detail: Vec<String>,
+    /// Its web address, which its title links to and a key opens.
+    pub url: Option<String>,
+    /// The keys that act on it, for the bottom line.
+    pub hints: Vec<Hint>,
+}
+
+/// A key, and what it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hint {
+    /// The key, as the keymap writes it.
+    pub key: String,
+    /// What it does.
+    pub label: String,
+}
+
+/// A row and its detail on a screen of their own, for a narrow one.
+#[derive(Clone, Debug, Default)]
+pub struct Sheet {
+    /// What closing it goes back to.
+    pub back: String,
+    /// The row.
+    pub row: Row,
+    /// The keys for its bottom line.
+    pub hints: Vec<Hint>,
+    /// How many lines it is scrolled down.
+    pub scroll: usize,
+}
+
+/// What can be selected: a group's own line, or a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The group with this name.
+    Group(String),
+    /// The row with this id.
+    Row(String),
+}
+
+/// A part of the page that can be clicked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The tab at this place.
+    Tab(usize),
+    /// What the rows are filtered by.
+    FilterBar,
+    /// A group's own line.
+    Group(String),
+    /// A row, or the detail under it.
+    Row(String),
+}
+
+/// Where the selection goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    /// One down.
+    Next,
+    /// One up.
+    Previous,
+    /// To the top.
+    First,
+    /// To the bottom.
+    Last,
+}
+
+/// Something for the page to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Open the row with this id.
+    Open(String),
+    /// Fold or unfold the group with this name.
+    Fold(String),
+    /// Show the tab at this place.
+    Tab(usize),
+    /// Let the user change what the rows are filtered by.
+    Filter,
+}
+
+impl Outline {
+    /// Everything that can be selected, from the top.
+    fn targets(&self) -> impl Iterator<Item = Target> {
+        self.groups.iter().flat_map(|group| {
+            let rows = group.rows.iter().filter(|_| !group.folded);
+            let rows = rows.map(|row| Target::Row(row.id.clone()));
+            std::iter::once(Target::Group(group.name.clone())).chain(rows)
+        })
+    }
+
+    /// What is selected: `selection` if it is still there, or else the first row, or the first
+    /// group when all of them are folded.
+    pub fn selected(&self, selection: Option<&Target>) -> Option<Target> {
+        let kept = selection.filter(|kept| self.targets().any(|it| it == **kept));
+        kept.cloned()
+            .or_else(|| self.targets().find(|it| matches!(it, Target::Row(_))))
+            .or_else(|| self.targets().next())
+    }
+
+    /// The selected row, unless a group is selected.
+    pub fn selected_row(&self, selection: Option<&Target>) -> Option<&Row> {
+        let Target::Row(id) = self.selected(selection)? else {
+            return None;
+        };
+        let mut rows = self.groups.iter().flat_map(|group| &group.rows);
+        rows.find(|row| row.id == id)
+    }
+
+    /// Moves the selection.
+    pub fn go(&self, selection: &mut Option<Target>, to: Move) {
+        let targets: Vec<Target> = self.targets().collect();
+        let selected = self.selected(selection.as_ref());
+        let at = targets.iter().position(|it| Some(it) == selected.as_ref());
+        let at = at.unwrap_or(0);
+        let last = targets.len().saturating_sub(1);
+        let to = match to {
+            Move::Next => (at + 1).min(last),
+            Move::Previous => at.saturating_sub(1),
+            Move::First => 0,
+            Move::Last => last,
+        };
+        *selection = targets.get(to).cloned();
+    }
+
+    /// Opens what is selected: a row, or a group, which folds or unfolds.
+    pub fn open(&self, selection: &mut Option<Target>) -> Option<Outcome> {
+        match self.selected(selection.as_ref())? {
+            Target::Group(name) => Some(self.fold_group(selection, name)),
+            Target::Row(id) => Some(Outcome::Open(id)),
+        }
+    }
+
+    /// Folds or unfolds the selected group, or the group of the selected row.
+    pub fn fold(&self, selection: &mut Option<Target>) -> Option<Outcome> {
+        let name = match self.selected(selection.as_ref())? {
+            Target::Group(name) => name,
+            Target::Row(id) => {
+                let has_it = |group: &&Group| group.rows.iter().any(|row| row.id == id);
+                self.groups.iter().find(has_it)?.name.clone()
+            }
+        };
+        Some(self.fold_group(selection, name))
+    }
+
+    /// The group's own line is what stays on screen, so it takes the selection.
+    fn fold_group(&self, selection: &mut Option<Target>, name: String) -> Outcome {
+        *selection = Some(Target::Group(name.clone()));
+        Outcome::Fold(name)
+    }
+
+    /// Goes `by` tabs on, around the ends.
+    pub fn turn(&self, by: isize) -> Option<Outcome> {
+        let count = isize::try_from(self.tabs.len()).ok()?;
+        let tab = isize::try_from(self.tab).ok()?;
+        (count > 1).then(|| Outcome::Tab((tab + by).rem_euclid(count).unsigned_abs()))
+    }
+
+    /// Takes a click. A first one on a row selects it, and one on the selected row opens it.
+    pub fn click(&self, selection: &mut Option<Target>, part: Part) -> Option<Outcome> {
+        match part {
+            Part::Tab(tab) => (tab != self.tab).then_some(Outcome::Tab(tab)),
+            Part::FilterBar => Some(Outcome::Filter),
+            Part::Group(name) => Some(self.fold_group(selection, name)),
+            Part::Row(id) => {
+                let target = Target::Row(id.clone());
+                if self.selected(selection.as_ref()).as_ref() == Some(&target) {
+                    return Some(Outcome::Open(id));
+                }
+                *selection = Some(target);
+                None
+            }
+        }
+    }
+}

@@ -9,35 +9,61 @@
 //! index has no Threads and Projects, is asked for a `thread_list` instead, and each Thread's
 //! directory stands in for its Project.
 
+mod conversation;
+pub mod filter_bar;
 mod index;
+mod navigation;
+mod needs_you;
 mod open_thread;
+pub mod outline;
+pub mod pages;
+mod pointer;
+mod popup;
+mod quit;
 mod sidebar;
 mod startup;
 
 use std::collections::BTreeMap;
 
-use ratatui::crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
-use ratatui::layout::{Position, Size};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread_log::{Entry as LogEntry, Items, ThreadId, changed_item};
+use stead_protocol::thread_log::{
+    ApprovalAnswer, ApprovalDecision, ItemId, ItemKind, Items, ThreadId,
+};
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::composer::Composer;
-use crate::config::{ClientState, LoadedConfig, ProjectKey, View};
+use crate::config::{ClientState, Filters, LoadedConfig, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
-use crate::keymap::{Action, ComposerMode, Context, Pending, Preset, Resolution};
-use crate::render::{self, conversation};
+use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
+use crate::render;
+use crate::render::folding::Folds;
+use crate::text::one_line;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
+use outline::{Group, Move};
+use pages::PageState;
+use pages::route::{PageRoute, PageTab};
+pub(crate) use pointer::Hit;
+pub(crate) use popup::{Choice, PickerKind, Popup};
+pub(crate) use quit::CancelStep;
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 
-/// How many lines one step of the mouse wheel scrolls.
-const WHEEL_LINES: usize = 3;
+/// The one-time hint about Option-composed characters, by its name in the client state.
+const OPTION_HINT: &str = "option_as_alt";
+
+/// How many ticks the hint stays, which is 20 seconds.
+const TIP_TICKS: usize = 200;
+
+/// The message that has the agent carry out the plan it proposed.
+const IMPLEMENT: &str = "Implement the plan.";
+
+/// How many lines PageUp and PageDown move a sheet.
+const SHEET_PAGE: isize = 10;
 
 /// Something that happens to the app.
 #[derive(Clone, Debug)]
@@ -68,6 +94,8 @@ pub enum Effect {
     Unsubscribe(SubscriptionId),
     /// Make this change to the client state on disk.
     Remember(Memory),
+    /// Open this web address in the user's browser.
+    OpenUrl(String),
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -98,8 +126,19 @@ pub enum Memory {
         /// Whether it is folded now.
         folded: bool,
     },
+    /// This tab of its page was opened.
+    Turned(PageTab),
+    /// This is what a page's tab is filtered by now.
+    Filtered {
+        /// The tab.
+        tab: PageTab,
+        /// Its filters.
+        filters: Filters,
+    },
     /// The sidebar was hidden or shown.
     SidebarHidden(bool),
+    /// The one-time hint with this name was shown.
+    HintShown(String),
 }
 
 impl Memory {
@@ -113,7 +152,21 @@ impl Memory {
             Self::Folded { group, folded } => {
                 state.folds.insert(group.clone(), *folded);
             }
+            Self::Turned(tab) => {
+                let page = pages::name(tab.page());
+                state.page_tabs.insert(page, tab.name().to_owned());
+            }
+            Self::Filtered { tab, filters } if filters.is_empty() => {
+                state.page_filters.remove(tab.name());
+            }
+            Self::Filtered { tab, filters } => {
+                let tab = tab.name().to_owned();
+                state.page_filters.insert(tab, filters.clone());
+            }
             Self::SidebarHidden(hidden) => state.sidebar_hidden = *hidden,
+            Self::HintShown(name) => {
+                state.hints_shown.insert(name.clone());
+            }
         }
     }
 }
@@ -175,7 +228,24 @@ pub(crate) enum Toggle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
     pub(crate) text: String,
-    pub(crate) is_error: bool,
+    pub(crate) kind: NoticeKind,
+}
+
+/// How much a [`Notice`] matters. An error and a prompt have to be read, so where the bottom bar
+/// is tight, its other parts give way to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Info,
+    /// What the next key would do.
+    Prompt,
+    Error,
+}
+
+/// A note over the View that a key doesn't take away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tip {
+    text: String,
+    ticks_left: usize,
 }
 
 /// Everything there is to draw, which [`render::draw`] takes.
@@ -200,6 +270,15 @@ pub struct ViewState<'a> {
     /// Whether the sidebar is hidden where there is room for it.
     pub(crate) sidebar_hidden: bool,
     archived_folded: bool,
+    /// What this Device remembers.
+    remembered: &'a ClientState,
+    /// What each page's tab lists.
+    lists: &'a BTreeMap<PageTab, Vec<Group>>,
+    pub(crate) popup: Option<&'a Popup>,
+    /// The note that shows over the View, if one does.
+    pub(crate) tip: Option<&'a str>,
+    /// What the user is doing on the outline page.
+    pub(crate) page_state: &'a PageState,
     pub(crate) details: bool,
     /// Whether the right panel is open.
     pub(crate) panel: bool,
@@ -207,6 +286,7 @@ pub struct ViewState<'a> {
     pub(crate) items: &'a Items,
     /// How many lines the conversation is scrolled up from its end.
     pub(crate) scroll: usize,
+    pub(crate) folds: &'a Folds,
     pub(crate) composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
@@ -250,6 +330,19 @@ impl ViewState<'_> {
         thread.is_draft() || composer.is_some_and(|it| !it.text().trim().is_empty())
     }
 
+    /// What a Thread is doing: what its record says, or for the open one what its log says,
+    /// which is newer.
+    pub(crate) fn activity(&self, id: &ThreadId, thread: &ThreadRecord) -> Activity {
+        let is_open = self.open_thread() == Some(id);
+        match (thread.state, self.status) {
+            (Activity::Idle, ThreadStatus::Working | ThreadStatus::Interrupting) if is_open => {
+                Activity::Working
+            }
+            (Activity::Working, ThreadStatus::Idle) if is_open => Activity::Idle,
+            (state, _) => state,
+        }
+    }
+
     /// Whether the main column has a Thread's View, or keeps its place for one that is opening.
     pub(crate) fn is_thread(&self) -> bool {
         matches!(self.view, None | Some(View::Thread { .. }))
@@ -275,6 +368,36 @@ impl ViewState<'_> {
             .find(|entry| entries.contains(entry))
             .or(entries.first())
             .cloned()
+    }
+
+    /// The plan that the agent proposed and that waits for the user, if there is one: the
+    /// Thread's last, as long as no Turn runs, the user has neither said anything nor allowed
+    /// anything since, and the agent hasn't gone on to work.
+    pub(crate) fn proposed_plan(&self) -> Option<&ItemId> {
+        if self.status != ThreadStatus::Idle {
+            return None;
+        }
+        let items = self.items.as_slice().iter().rev();
+        let mut of_thread = items.filter(|it| it.scope.is_none() && it.rewound_by.is_none());
+        let last = of_thread.find(|item| {
+            let is_allowed = || {
+                let answer = item.resolution.as_ref().map(|it| it.answer.clone());
+                let answer = answer.map(serde_json::from_value::<ApprovalAnswer>);
+                let decision = answer.and_then(Result::ok).map(|it| it.decision);
+                let allowed = [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways];
+                decision.is_some_and(|decision| allowed.contains(&decision))
+            };
+            match item.kind {
+                ItemKind::Plan { .. }
+                | ItemKind::UserMessage { .. }
+                | ItemKind::FreshSession
+                | ItemKind::ToolCall { .. } => true,
+                ItemKind::ApprovalRequest { .. } => is_allowed(),
+                _ => false,
+            }
+        });
+        let plan = last.filter(|item| matches!(item.kind, ItemKind::Plan { .. }));
+        plan.map(|item| &item.id)
     }
 
     /// What the open Project is called.
@@ -319,6 +442,20 @@ pub struct App {
     selection: Option<Entry>,
     /// The keys of a sequence that isn't complete.
     pending: Pending,
+    popup: Option<Popup>,
+    tip: Option<Tip>,
+    /// The action whose key asked, just before, to be pressed again to quit, and where that was.
+    quit_asked: Option<(Action, Context)>,
+    /// The Thread opened last, and the one opened before it.
+    recent: [Option<ThreadId>; 2],
+    /// What the user is doing on the outline page.
+    page_state: PageState,
+    /// What each page's tab lists.
+    lists: BTreeMap<PageTab, Vec<Group>>,
+    /// The tab whose search has changed since it was last remembered.
+    unsaved_search: Option<PageTab>,
+    /// When the user last pressed a key or used the mouse.
+    last_input: Option<Timestamp>,
     details: bool,
     panel: bool,
     /// The open Thread's composer. Text written while there is none goes to the next.
@@ -334,6 +471,7 @@ pub struct App {
     ticks: usize,
     /// What a View that isn't a Thread has for items.
     no_items: Items,
+    no_folds: Folds,
 }
 
 impl App {
@@ -361,6 +499,14 @@ impl App {
             focus: Focus::Composer,
             selection: None,
             pending: Pending::default(),
+            popup: None,
+            tip: None,
+            quit_asked: None,
+            recent: [None, None],
+            page_state: PageState::default(),
+            lists: BTreeMap::new(),
+            unsaved_search: None,
+            last_input: None,
             details: false,
             panel: false,
             composer: Composer::default(),
@@ -371,6 +517,7 @@ impl App {
             now: None,
             ticks: 0,
             no_items: Items::new(),
+            no_folds: Folds::default(),
         }
     }
 
@@ -390,12 +537,18 @@ impl App {
             context: self.context(),
             selection: self.selection.as_ref(),
             sidebar_hidden: self.state.sidebar_hidden,
-            archived_folded: self.is_folded(sidebar::ARCHIVED),
+            archived_folded: self.is_folded(sidebar::ARCHIVED, true),
+            remembered: &self.state,
+            lists: &self.lists,
+            popup: self.popup.as_ref(),
+            tip: self.tip.as_ref().map(|tip| tip.text.as_str()),
+            page_state: &self.page_state,
             details: self.details,
             panel: self.panel,
             status: self.status(),
             items: thread.map_or(&self.no_items, |thread| &thread.items),
             scroll: thread.map_or(0, |thread| thread.scroll),
+            folds: thread.map_or(&self.no_folds, |thread| &thread.folds),
             composer: &self.composer,
             composers: &self.composers,
             sending: self.sending(),
@@ -408,30 +561,47 @@ impl App {
 
     /// Handles one input, and returns what to do about it, in order.
     pub fn handle(&mut self, input: AppInput) -> Vec<Effect> {
-        match input {
+        let mut effects = match input {
             AppInput::Environment(event) => {
                 self.environment = event.environment;
                 self.client_event(event.event)
             }
             AppInput::Tty(event) => {
+                if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
+                    self.last_input = self.now;
+                }
                 let effects = self.tty_event(event);
                 // Any of them may have changed how much of the conversation shows.
                 self.clamp_scroll();
+                self.hold_or_let_go();
                 effects
             }
             AppInput::Config { loaded, error } => {
-                // The keys pressed so far may mean something else now.
+                // The keys pressed so far may mean something else now, and so may the one that
+                // was asked for.
                 self.pending = Pending::default();
-                self.loaded = *loaded;
+                self.withdraw_quit_question();
+                self.in_place(|app| app.loaded = *loaded);
                 self.config_error = error;
                 Vec::new()
             }
             AppInput::Tick(now) => {
                 self.now = Some(now);
                 self.ticks = self.ticks.wrapping_add(1);
+                // Behind a popup it can't be read, so its time waits.
+                if let Some(tip) = self.tip.as_mut().filter(|_| self.popup.is_none()) {
+                    tip.ticks_left = tip.ticks_left.saturating_sub(1);
+                    if tip.ticks_left == 0 {
+                        self.tip = None;
+                    }
+                }
                 Vec::new()
             }
-        }
+        };
+        self.check_quit_question();
+        // First, since nothing after an exit is carried out.
+        effects.splice(..0, self.save_search());
+        effects
     }
 
     /// Records the id that the request of an [`Effect::Request`] was sent under.
@@ -461,16 +631,23 @@ impl App {
         self.fail(format!("client-state.json can't be written: {reason}"));
     }
 
+    /// Tells the app that an [`Effect::OpenUrl`] couldn't be carried out, for this reason.
+    pub fn not_opened(&mut self, reason: &str) {
+        self.fail(format!("The browser can't be opened: {reason}"));
+    }
+
     fn client_event(&mut self, event: ClientEvent) -> Vec<Effect> {
         match event {
             ClientEvent::Connected { environment_id } => {
                 let first = self.connection == ConnectionState::Connecting;
                 self.connection = ConnectionState::Connected;
                 self.environment_id = Some(environment_id);
+                let mut effects: Vec<_> = self.view_activity().into_iter().collect();
                 // The Steady that answers now may be a newer one, which has an index.
                 if first || std::mem::take(&mut self.index_refused) {
-                    return vec![Effect::Subscribe(Topic::EnvironmentIndex)];
+                    effects.push(Effect::Subscribe(Topic::EnvironmentIndex));
                 }
+                return effects;
             }
             ClientEvent::Disconnected => self.connection = ConnectionState::Reconnecting,
             ClientEvent::Rejected { reason } => return vec![Effect::Exit(Exit::Rejected(reason))],
@@ -501,10 +678,13 @@ impl App {
                 items,
                 ..
             } => {
-                if let Some(thread) = self.subscriber(subscription_id) {
-                    thread.items = items;
-                    thread.loaded = true;
-                    self.clamp_scroll();
+                if self.subscriber(subscription_id).is_some() {
+                    self.in_place(|app| {
+                        if let Some(thread) = &mut app.thread {
+                            thread.items = items;
+                            thread.loaded = true;
+                        }
+                    });
                 }
             }
             ClientEvent::ThreadLogEntry {
@@ -513,7 +693,11 @@ impl App {
                 ..
             } => {
                 if self.subscriber(subscription_id).is_some() {
-                    self.fold_entry(&entry);
+                    self.in_place(|app| {
+                        if let Some(thread) = &mut app.thread {
+                            thread.fold(&entry);
+                        }
+                    });
                 }
             }
             ClientEvent::SubscribeFailed {
@@ -558,11 +742,14 @@ impl App {
                 self.index_changed()
             }
             (
-                RequestBody::ThreadCreate { .. },
+                RequestBody::ThreadCreate { cwd, .. },
                 Outcome::Result(ResponseBody::ThreadCreated { thread }),
             ) => {
                 let id = thread.id.clone();
-                self.index.created(thread, self.project.as_ref());
+                // The user may have gone to another Project since it was asked for.
+                let project_id = self.index.project_at(&cwd).map(|(id, _)| id);
+                let project = self.project_with(project_id);
+                self.index.created(thread, Some(&project));
                 if self.awaited != Some(request_id) {
                     // The user has gone somewhere else meanwhile, and may be typing there.
                     if let Some(written) = self.new_composers.remove(&request_id) {
@@ -579,7 +766,8 @@ impl App {
                 self.index.sent(&thread_id);
                 Vec::new()
             }
-            (_, Outcome::Result(_)) => Vec::new(),
+            // What Steady makes of it is nothing to tell the user.
+            (RequestBody::ViewActivity { .. }, _) | (_, Outcome::Result(_)) => Vec::new(),
             (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
@@ -643,17 +831,23 @@ impl App {
     }
 
     fn fail(&mut self, text: String) {
-        self.notice = Some(Notice {
-            text,
-            is_error: true,
-        });
+        self.notify(NoticeKind::Error, text);
     }
 
     fn inform(&mut self, text: String) {
-        self.notice = Some(Notice {
-            text,
-            is_error: false,
-        });
+        self.notify(NoticeKind::Info, text);
+    }
+
+    fn ask(&mut self, text: String) {
+        self.notify(NoticeKind::Prompt, text);
+    }
+
+    fn notify(&mut self, kind: NoticeKind, text: String) {
+        // Once another message takes a question's place, the next press doesn't answer it.
+        if kind != NoticeKind::Prompt {
+            self.quit_asked = None;
+        }
+        self.notice = Some(Notice { text, kind });
     }
 
     /// Opens a Project once the Threads are known, and afterwards leaves what is gone.
@@ -732,7 +926,8 @@ impl App {
     /// Opens a View, which gets the focus: a Thread in its composer.
     fn go_to(&mut self, view: View) -> Vec<Effect> {
         let mut effects = Vec::new();
-        if self.view.as_ref() != Some(&view) {
+        let is_new = self.view.as_ref() != Some(&view);
+        if is_new {
             effects.extend(self.leave_thread());
             if let Some(id) = self.awaited.take() {
                 let composer = std::mem::take(&mut self.composer);
@@ -740,7 +935,11 @@ impl App {
                     self.new_composers.insert(id, composer);
                 }
             }
+            self.page_state = PageState::default();
             if let View::Thread { thread_id, .. } = &view {
+                if self.recent[0].as_ref() != Some(thread_id) {
+                    self.recent = [Some(thread_id.clone()), self.recent[0].take()];
+                }
                 if let Some(composer) = self.composers.remove(thread_id) {
                     add_before(&mut self.composer, composer);
                 }
@@ -752,6 +951,9 @@ impl App {
         self.left_for_new_thread = None;
         self.selection = None;
         self.set_focus(self.main_region());
+        if is_new {
+            effects.extend(self.view_activity());
+        }
         effects
     }
 
@@ -770,51 +972,29 @@ impl App {
         Effect::Remember(memory)
     }
 
-    fn is_folded(&self, group: &str) -> bool {
-        // The Archived group comes folded, and is the only one.
-        self.state.folds.get(group).copied().unwrap_or(true)
-    }
-
-    /// Folds an entry in. A conversation that is scrolled up stays where it is when something
-    /// below what it shows changes height.
-    fn fold_entry(&mut self, entry: &LogEntry) {
-        let id = changed_item(entry);
-        let width = self.conversation_size().width;
-        let Some(thread) = &mut self.thread else {
-            return;
-        };
-        let height = |items: &Items| conversation::height_of(items, &id, width);
-        let is_below = conversation::lines_after(&thread.items, &id, width) < thread.scroll;
-        let before = is_below.then(|| height(&thread.items));
-        thread.fold(entry);
-        if let Some(before) = before {
-            thread.scroll = (thread.scroll + height(&thread.items)).saturating_sub(before);
-        }
+    /// Whether the group is folded, which without a choice of the user's is as it comes.
+    fn is_folded(&self, group: &str, comes_folded: bool) -> bool {
+        self.state.folds.get(group).copied().unwrap_or(comes_folded)
     }
 
     fn tty_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
-            Event::Paste(text) if self.focus == Focus::Composer => self.composer.insert(&text),
-            Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Paste(text) => {
+                self.withdraw_quit_question();
+                if self.popup.is_some() {
+                    self.paste_in_popup(&text);
+                } else if self.page_state.is_searching {
+                    self.write_search(|search| search.push_str(one_line(&text).trim()));
+                } else if self.focus == Focus::Composer {
+                    self.composer.insert(&text);
+                }
+            }
+            Event::Mouse(mouse) => return self.mouse(mouse),
             Event::Resize(width, height) => self.size = Size::new(width, height),
             _ => {}
         }
         Vec::new()
-    }
-
-    fn mouse(&mut self, mouse: MouseEvent) {
-        match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_up(WHEEL_LINES),
-            MouseEventKind::ScrollDown => self.scroll_down(WHEEL_LINES),
-            MouseEventKind::Down(MouseButton::Left) => {
-                let at = Position::new(mouse.column, mouse.row);
-                if let Some(toggle) = render::toggle_at(&self.view(), self.size, at) {
-                    self.toggle(toggle);
-                }
-            }
-            _ => {}
-        }
     }
 
     fn toggle(&mut self, toggle: Toggle) {
@@ -836,6 +1016,7 @@ impl App {
     fn set_focus(&mut self, focus: Focus) {
         if self.focus != focus {
             self.focus = focus;
+            self.page_state.is_searching = false;
             self.pending = Pending::default();
         }
     }
@@ -888,8 +1069,12 @@ impl App {
         vec![self.remember(Memory::SidebarHidden(hidden))]
     }
 
-    /// Where the focused region's keys are looked up.
+    /// Where the keys of the popup or the page's search, or else of the focused region, are looked
+    /// up.
     fn context(&self) -> Context {
+        if self.popup.is_some() || self.page_state.is_searching {
+            return Context::Popup;
+        }
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
@@ -897,53 +1082,132 @@ impl App {
                 Preset::Vim => ComposerMode::Insert,
                 Preset::Emacs => ComposerMode::Emacs,
             }),
-            Focus::Page | Focus::Panel => Context::Page,
+            Focus::Page => pages::context(self.view.as_ref()),
+            Focus::Panel => Context::Page,
         }
     }
 
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.notice = None;
+        if self.page_state.is_searching
+            && self.pending == Pending::default()
+            && let (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) =
+                (key.code, key.modifiers)
+        {
+            // Whatever `[keys.popup]` has for it.
+            self.write_search(|search| search.push(typed));
+            return Vec::new();
+        }
         let context = self.context();
         let keymap = &self.loaded.keymap;
-        match keymap.resolve(&mut self.pending, context, key) {
-            Resolution::Action(action) => self.act(action),
+        let resolution = keymap.resolve(&mut self.pending, context, key);
+        // Only what comes next can be the second press, which may take more than one key.
+        let asked = match resolution {
+            Resolution::Pending => None,
+            _ => self.quit_asked.take().map(|(action, _)| action),
+        };
+        match resolution {
+            Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
+            Resolution::Action(action) if self.page_state.is_searching => {
+                self.search_action(action)
+            }
+            Resolution::Action(action) => self.act(action, asked),
             Resolution::Command(command) => {
+                self.close_popup();
+                self.page_state.is_searching = false;
                 self.not_yet(&format!("Running `{}`", command.command));
                 Vec::new()
             }
             Resolution::Pending | Resolution::Unbound => Vec::new(),
-            Resolution::PassThrough { keys, .. } => {
+            Resolution::PassThrough { keys, option_hint } => {
+                let mut effects = Vec::new();
                 for key in keys {
-                    self.plain_key(key);
+                    if self.popup.is_some() {
+                        effects.extend(self.popup_key(key));
+                    } else if self.page_state.is_searching {
+                        self.search_key(key);
+                    } else {
+                        self.plain_key(key);
+                    }
                 }
-                Vec::new()
+                let hint = option_hint.and_then(|hint| self.hint_at_option(&hint));
+                effects.extend(hint);
+                effects
             }
         }
     }
 
-    fn act(&mut self, action: Action) -> Vec<Effect> {
+    /// Says once, on this Device, how to get an Alt chord that arrived as a character.
+    fn hint_at_option(&mut self, hint: &OptionHint) -> Option<Effect> {
+        if self.state.hints_shown.contains(OPTION_HINT) {
+            return None;
+        }
+        let OptionHint {
+            typed,
+            chord,
+            prefix_form,
+        } = hint;
+        let instead = prefix_form.as_ref();
+        let instead = instead.map(|keys| format!("Press {keys} instead, or set"));
+        let instead = instead.unwrap_or_else(|| "Set".to_owned());
+        self.tip = Some(Tip {
+            text: format!(
+                "Your terminal typed `{typed}` for Option, so {chord} didn't arrive. {instead} \
+                 your terminal to send Option as Alt (Meta): \"Use Option as Meta Key\" in \
+                 Terminal.app, \"Esc+\" in iTerm2, `macos-option-as-alt` in Ghostty."
+            ),
+            ticks_left: TIP_TICKS,
+        });
+        Some(self.remember(Memory::HintShown(OPTION_HINT.to_owned())))
+    }
+
+    /// Carries out an action, where `asked` is the key that asked to be pressed again just
+    /// before.
+    fn act(&mut self, action: Action, asked: Option<Action>) -> Vec<Effect> {
         match action {
             Action::ToggleSidebar => return self.toggle_sidebar(),
             Action::NextRegion => self.next_region(),
             // The composer has no NORMAL mode yet (#234).
             Action::NormalMode | Action::FocusConversation => self.set_focus(Focus::Conversation),
+            Action::FocusComposer if self.view().is_thread() => self.set_focus(Focus::Composer),
+            Action::FocusComposer => {}
+            Action::NextThread => return self.step_thread(false),
+            Action::PreviousThread => return self.step_thread(true),
+            Action::NextNeedsYou => return self.step_needs_you(false),
+            Action::PreviousNeedsYou => return self.step_needs_you(true),
+            Action::OpenThread(number) => return self.open_thread_number(number),
+            Action::LastThread => return self.open_last_thread(),
+            Action::PickThread => self.open_picker(PickerKind::Threads),
+            Action::NextProject => return self.step_project(false),
+            Action::PreviousProject => return self.step_project(true),
+            Action::PickProject => self.open_picker(PickerKind::Projects),
+            Action::Help => self.toggle_help(),
             Action::NewThread => return self.new_thread(),
             Action::Quit => return vec![Effect::Exit(Exit::Quit)],
-            Action::QuitIfEmpty if self.composer.text().is_empty() => {
-                return vec![Effect::Exit(Exit::Quit)];
-            }
-            Action::QuitIfEmpty => {}
-            Action::Cancel => return self.interrupt_or_quit(),
+            Action::QuitIfEmpty => return self.quit_if_empty(asked),
+            Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
             Action::Send => return self.send(),
             Action::Newline => self.composer.insert("\n"),
+            Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
             | Action::SelectPrevious
             | Action::SelectFirst
             | Action::SelectLast => self.move_to(action),
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
-            Action::Open | Action::Fold => {}
+            Action::Open if self.focus == Focus::Conversation => self.open_or_fold_block(),
+            Action::Fold if self.focus == Focus::Conversation => self.fold_around_cursor(),
+            Action::Close => self.page_state.sheet = None,
+            // Behind a sheet, nothing folds.
+            Action::Fold if self.shows_sheet() => {}
+            Action::Open => return self.on_page(outline::Outline::open),
+            Action::Fold => return self.on_page(outline::Outline::fold),
+            Action::NextPageTab => return self.turn_page(1),
+            Action::PreviousPageTab => return self.turn_page(-1),
+            Action::SearchPage => self.start_search(),
+            Action::FilterPage => self.open_filters(),
+            Action::OpenLink => return self.open_link().into_iter().collect(),
             action => self.not_yet(&action.description()),
         }
         Vec::new()
@@ -956,8 +1220,10 @@ impl App {
 
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
-        let page = usize::from(self.conversation_size().height).max(1);
+        let page = self.page_height();
         match key.code {
+            KeyCode::PageUp if self.shows_sheet() => return self.scroll_sheet(-SHEET_PAGE),
+            KeyCode::PageDown if self.shows_sheet() => return self.scroll_sheet(SHEET_PAGE),
             KeyCode::PageUp => return self.scroll_up(page),
             KeyCode::PageDown => return self.scroll_down(page),
             KeyCode::Esc if self.focus == Focus::Panel => {
@@ -982,9 +1248,21 @@ impl App {
         }
     }
 
-    /// Moves through the sidebar's entries, or scrolls the conversation.
+    /// Moves through the sidebar's entries, the page's or the conversation's blocks.
     fn move_to(&mut self, action: Action) {
         match (self.focus, action) {
+            (Focus::Page, _) if self.shows_sheet() => self.scroll_sheet(match action {
+                Action::SelectNext => 1,
+                Action::SelectPrevious => -1,
+                Action::SelectFirst => isize::MIN,
+                _ => isize::MAX,
+            }),
+            (Focus::Page, _) => self.move_on_page(match action {
+                Action::SelectNext => Move::Next,
+                Action::SelectPrevious => Move::Previous,
+                Action::SelectFirst => Move::First,
+                _ => Move::Last,
+            }),
             (Focus::Sidebar, _) => {
                 let view = self.view();
                 let sidebar = view.sidebar();
@@ -1000,10 +1278,10 @@ impl App {
                 };
                 self.selection = entries.get(to).cloned();
             }
-            (Focus::Conversation, Action::SelectNext) => self.scroll_down(1),
-            (Focus::Conversation, Action::SelectPrevious) => self.scroll_up(1),
-            (Focus::Conversation, Action::SelectFirst) => self.scroll_up(usize::MAX),
-            (Focus::Conversation, Action::SelectLast) => self.scroll_down(usize::MAX),
+            (Focus::Conversation, Action::SelectNext) => self.next_block(),
+            (Focus::Conversation, Action::SelectPrevious) => self.previous_block(),
+            (Focus::Conversation, Action::SelectFirst) => self.first_block(),
+            (Focus::Conversation, Action::SelectLast) => self.last_block(),
             _ => {}
         }
     }
@@ -1015,14 +1293,24 @@ impl App {
 
     fn open_selected(&mut self) -> Vec<Effect> {
         match self.selected() {
-            Some(Entry::View(view)) => self.show(view),
-            Some(Entry::NewThread) => self.new_thread(),
-            Some(Entry::Palette) => {
-                self.not_yet("The Command Palette");
+            Some(entry) => self.open_entry(entry),
+            None => Vec::new(),
+        }
+    }
+
+    /// Opens an entry of the sidebar, which for the Archived group folds or unfolds it.
+    fn open_entry(&mut self, entry: Entry) -> Vec<Effect> {
+        match entry {
+            Entry::View(view) => match view.page() {
+                Some(page) => self.open_page(PageRoute::page(page)),
+                None => self.show(view),
+            },
+            Entry::NewThread => self.new_thread(),
+            Entry::Palette => {
+                self.open_picker(PickerKind::Commands);
                 Vec::new()
             }
-            Some(Entry::Archived) => self.fold_archived(),
-            None => Vec::new(),
+            Entry::Archived => self.fold_archived(),
         }
     }
 
@@ -1047,7 +1335,7 @@ impl App {
         self.selection = Some(Entry::Archived);
         vec![self.remember(Memory::Folded {
             group: sidebar::ARCHIVED.to_owned(),
-            folded: !self.is_folded(sidebar::ARCHIVED),
+            folded: !self.is_folded(sidebar::ARCHIVED, true),
         })]
     }
 
@@ -1088,24 +1376,32 @@ impl App {
 
     /// Sends the message, unless it is blank or there is no Thread to send it to yet.
     fn send(&mut self) -> Vec<Effect> {
+        if self.thread.is_none() || self.composer.text().trim().is_empty() {
+            return Vec::new();
+        }
+        let text = self.composer.take();
+        self.send_text(text)
+    }
+
+    /// Sends the open Thread a message, and goes to the end of the conversation.
+    fn send_text(&mut self, text: String) -> Vec<Effect> {
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
-        if self.composer.text().trim().is_empty() {
-            return Vec::new();
-        }
         thread.scroll = 0;
         vec![Effect::Request(RequestBody::ThreadSend {
             thread_id: thread.id.clone(),
-            text: self.composer.take(),
+            text,
         })]
     }
 
-    /// Interrupts the Turn if one is running or due, and quits otherwise. It also quits when
-    /// Steady hasn't answered an earlier interrupt, so that a Steady that is gone doesn't
-    /// keep the user here.
-    fn interrupt_or_quit(&self) -> Vec<Effect> {
-        vec![self.interrupt().unwrap_or(Effect::Exit(Exit::Quit))]
+    /// Has the agent carry out the plan it proposed. What is in the composer stays there.
+    fn implement_plan(&mut self) -> Vec<Effect> {
+        if self.view().proposed_plan().is_none() {
+            self.inform("There is no plan to implement".to_owned());
+            return Vec::new();
+        }
+        self.send_text(IMPLEMENT.to_owned())
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.
@@ -1139,37 +1435,6 @@ impl App {
         };
         let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
-    }
-
-    fn conversation_size(&self) -> Size {
-        render::conversation_size(&self.view(), self.size)
-    }
-
-    fn scroll_up(&mut self, lines: usize) {
-        if let Some(thread) = &mut self.thread {
-            thread.scroll = thread.scroll.saturating_add(lines);
-        }
-        self.clamp_scroll();
-    }
-
-    fn scroll_down(&mut self, lines: usize) {
-        if let Some(thread) = &mut self.thread {
-            thread.scroll = thread.scroll.saturating_sub(lines);
-        }
-    }
-
-    /// Keeps the conversation from scrolling past its first line.
-    fn clamp_scroll(&mut self) {
-        if self.thread.as_ref().is_none_or(|thread| thread.scroll == 0) {
-            return;
-        }
-        let size = self.conversation_size();
-        let height = usize::from(size.height);
-        if let Some(thread) = &mut self.thread {
-            let wanted = thread.scroll.saturating_add(height);
-            let lines = conversation::tail(&thread.items, size.width, wanted).len();
-            thread.scroll = thread.scroll.min(lines.saturating_sub(height));
-        }
     }
 }
 
