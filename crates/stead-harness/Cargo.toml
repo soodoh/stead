@@ -17,6 +17,8 @@ serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 time = { version = "0.3.55", default-features = false, features = ["parsing", "std"] }
 tokio = { version = "1.55.0", default-features = false, features = ["io-util"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v5"] }
+# Copilot's `workspace.yaml`.
+yaml-rust2 = { version = "0.13.2", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Whether the process that holds a Harness session is alive.
