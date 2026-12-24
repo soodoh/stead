@@ -603,13 +603,27 @@ impl App {
                         self.tip = None;
                     }
                 }
-                Vec::new()
+                self.mark_read().into_iter().collect()
             }
         };
         self.check_quit_question();
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
         effects
+    }
+
+    /// Marks the open Thread as read, once the head of its log has been on the screen for a
+    /// moment, so that it reads as read on every Device.
+    fn mark_read(&mut self) -> Option<Effect> {
+        // A request made now would only be sent later.
+        let is_connected = self.connection == ConnectionState::Connected;
+        let shows_head = is_connected && render::shows_head(&self.view(), self.size);
+        let thread = self.thread.as_mut()?;
+        let seq = thread.tick_read(shows_head)?;
+        Some(Effect::Request(RequestBody::ThreadMarkRead {
+            thread_id: thread.id.clone(),
+            seq,
+        }))
     }
 
     /// Records the id that the request of an [`Effect::Request`] was sent under.
@@ -684,12 +698,12 @@ impl App {
             ClientEvent::ThreadLogSnapshot {
                 subscription_id,
                 items,
-                ..
+                cursor,
             } => {
                 if self.subscriber(subscription_id).is_some() {
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
-                            thread.replace(items);
+                            thread.replace(items, cursor.seq);
                         }
                     });
                 }
@@ -716,11 +730,12 @@ impl App {
             ClientEvent::ThreadLogEntry {
                 subscription_id,
                 entry,
-                ..
+                cursor,
             } => {
                 if self.subscriber(subscription_id).is_some() {
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
+                            thread.head = cursor.seq;
                             thread.fold(&entry);
                         }
                     });
@@ -792,8 +807,9 @@ impl App {
                 self.index.sent(&thread_id);
                 Vec::new()
             }
-            // What Steady makes of it is nothing to tell the user.
-            (RequestBody::ViewActivity { .. }, _) | (_, Outcome::Result(_)) => Vec::new(),
+            // What Steady makes of these is nothing to tell the user.
+            (RequestBody::ViewActivity { .. } | RequestBody::ThreadMarkRead { .. }, _)
+            | (_, Outcome::Result(_)) => Vec::new(),
             (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);

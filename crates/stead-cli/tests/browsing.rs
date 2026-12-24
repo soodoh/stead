@@ -6,12 +6,13 @@ mod common;
 use common::app_driver::{AppDriver, SteadTui};
 use common::fake_steady::FakeSteady;
 use common::open_thread::*;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-use serde_json::{Value, json};
+use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Size;
+use serde_json::Value;
 use stead_client::ClientEvent;
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::RequestBody;
 use stead_protocol::stream::Stream;
-use stead_protocol::thread_log::{ItemId, SubagentId, ThreadId};
+use stead_protocol::thread_log::ThreadId;
 
 /// How many items `stead` opens a Thread with.
 const TAIL: usize = 200;
@@ -148,4 +149,73 @@ fn a_turn_stays_open_when_older_items_of_it_load() {
     press(&mut driver, "gg");
     assert_shows(&driver, "failed ⌄");
     assert_shows(&driver, "$ echo 000");
+}
+
+/// Lets more than the read watermark's delay pass.
+fn wait_to_read(driver: &mut AppDriver<SteadTui>) {
+    for _ in 0..10 {
+        driver.tick();
+    }
+}
+
+/// The seqs that the Thread has been marked as read up to, in order, waiting for the last one.
+fn marked_up_to(steady: &FakeSteady, last: u64) -> Vec<u64> {
+    let is_last = |body: &RequestBody| matches!(body, RequestBody::ThreadMarkRead { seq, .. } if *seq == last);
+    steady.wait_for_request(is_last);
+    let requests = asked(steady).into_iter();
+    let marks = requests.filter_map(|body| match body {
+        RequestBody::ThreadMarkRead { thread_id, seq } => {
+            assert_eq!(thread_id, ThreadId::new(THREAD));
+            Some(seq)
+        }
+        _ => None,
+    });
+    marks.collect()
+}
+
+#[test]
+fn a_thread_whose_head_shows_is_marked_read_after_a_moment() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_on(&steady, &mut log, messages(3));
+    driver.tick();
+    driver.tick();
+    wait_to_read(&mut driver);
+    // Once is enough for one head.
+    wait_to_read(&mut driver);
+    assert_eq!(marked_up_to(&steady, 3), [3]);
+
+    log.stream(&mut driver, [user("m4", "message 004")]);
+    // Not at once: it may be gone before anyone saw it.
+    driver.tick();
+    log.stream(&mut driver, [user("m5", "message 005")]);
+    wait_to_read(&mut driver);
+    assert_eq!(marked_up_to(&steady, 5), [3, 5]);
+}
+
+#[test]
+fn a_thread_is_not_marked_read_while_its_head_cannot_be_seen() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_on(&steady, &mut log, messages(60));
+    wait_to_read(&mut driver);
+    assert_eq!(marked_up_to(&steady, 60), [60]);
+
+    // Scrolled up.
+    driver.key(KeyCode::PageUp);
+    log.stream(&mut driver, [user("m61", "message 061")]);
+    wait_to_read(&mut driver);
+    // Behind a popup.
+    press(&mut driver, "G");
+    driver.key(KeyCode::F(1));
+    wait_to_read(&mut driver);
+    driver.key(KeyCode::Esc);
+    // Behind the sidebar, where there is room for one region.
+    driver.resize(Size::new(60, 20));
+    driver.key(TOGGLE_SIDEBAR);
+    wait_to_read(&mut driver);
+    log.stream(&mut driver, [user("m62", "message 062")]);
+    driver.key(TOGGLE_SIDEBAR);
+    wait_to_read(&mut driver);
+    assert_eq!(marked_up_to(&steady, 62), [60, 62]);
 }

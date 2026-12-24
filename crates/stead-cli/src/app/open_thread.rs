@@ -13,6 +13,10 @@ use crate::render::folding::{Folds, is_done};
 /// How many items a Thread opens with, and how many one page back loads.
 pub(crate) const TAIL: u32 = 200;
 
+/// How many ticks the head of the log has to be on the screen before the Thread is marked as read
+/// up to it, which is half a second.
+const READ_TICKS: usize = 5;
+
 /// The Thread whose conversation shows.
 #[derive(Debug)]
 pub(super) struct OpenThread {
@@ -26,6 +30,12 @@ pub(super) struct OpenThread {
     pub(super) older: Older,
     /// How the Thread's conversation is read.
     pub(super) main: Reading,
+    /// The seq of the last entry of the log.
+    pub(super) head: u64,
+    /// The seq that the Thread was last marked as read up to.
+    marked: u64,
+    /// How many ticks a newer head than that has been on the screen.
+    seen: usize,
 }
 
 /// How one View of a Thread log is read.
@@ -57,7 +67,26 @@ impl OpenThread {
             items: Items::new(),
             older: Older::default(),
             main: Reading::default(),
+            head: 0,
+            marked: 0,
+            seen: 0,
         }
+    }
+
+    /// Takes a tick, during which the head was on the screen or wasn't. Returns the seq to mark
+    /// the Thread as read up to, once it has been there for long enough.
+    pub(super) fn tick_read(&mut self, shows_head: bool) -> Option<u64> {
+        if !shows_head || !self.loaded || self.head <= self.marked {
+            self.seen = 0;
+            return None;
+        }
+        self.seen += 1;
+        if self.seen < READ_TICKS {
+            return None;
+        }
+        self.seen = 0;
+        self.marked = self.head;
+        Some(self.head)
     }
 
     /// How the View that shows is read.
@@ -69,8 +98,13 @@ impl OpenThread {
         &mut self.main
     }
 
-    /// Takes a whole snapshot of the log's tail.
-    pub(super) fn replace(&mut self, items: Items) {
+    /// Takes a whole snapshot of the log's tail, which goes up to `head`.
+    pub(super) fn replace(&mut self, items: Items, head: u64) {
+        // A log that was restored may end earlier, and what follows there is unread.
+        if head < self.marked {
+            self.marked = 0;
+        }
+        self.head = head;
         // With fewer than were asked for, these are all there are.
         self.older.possible = items.len() >= TAIL as usize;
         self.older.loading = false;

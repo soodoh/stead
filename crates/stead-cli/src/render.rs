@@ -219,6 +219,16 @@ pub(crate) fn conversation_size(view: &ViewState<'_>, size: Size) -> Size {
     ThreadAreas::new(view.composer, body).conversation.as_size()
 }
 
+/// Whether the end of the open Thread's conversation is on a screen of this size.
+pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
+    let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
+    let conversation = body.map(|body| ThreadAreas::new(view.composer, body).conversation);
+    view.popup.is_none()
+        && view.open_thread().is_some()
+        && view.scroll == 0
+        && conversation.is_some_and(|area| !area.is_empty())
+}
+
 /// Whether the right panel shows on a screen of this size.
 pub(crate) fn shows_panel(view: &ViewState<'_>, size: Size) -> bool {
     Shell::new(view, whole(size)).panel.is_some()
