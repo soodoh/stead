@@ -343,22 +343,12 @@ fn remove(text: &str, path: &[String]) -> Result<String, RequestError> {
         let values = values_in(table);
         let before = values.iter().rfind(|it| it.start < value.start);
         let next = values.iter().find(|it| it.start > value.start);
-        let line = start_of_line(text, value.start)..end_of_line(text, value.end);
-        let comma = after_comma(text, value.end);
-        let has_its_lines = before.map_or(around.start + 1, |it| it.end) <= line.start
-            && line.end < around.end
-            && comma <= line.end
-            && next.is_none_or(|next| {
-                next.start >= line.end && !text[line.clone()].trim_start().starts_with(',')
-            });
-        let range = match before {
-            // Its own comment goes with it, and the others stay.
-            _ if has_its_lines => line,
-            Some(before) => before.end..value.end,
-            None => around.start + 1..comma,
-        };
+        let gap = before.map_or(around.start + 1, |it| it.end)..value.start;
+        let has_next = next.is_some();
+        let until = next.map_or(around.end - 1, |it| it.start);
+        let new = remove_in_braces(text, gap, &value, until, before.is_some(), has_next);
         // A table of dotted keys has more than one value.
-        return remove(&replaced(text, range, ""), path);
+        return remove(&new, path);
     }
 
     // Outside inline tables, a setting and a header each have their lines to themselves. Without
@@ -373,6 +363,55 @@ fn remove(text: &str, path: &[String]) -> Result<String, RequestError> {
         kept_from = end_of_line(text, span.end);
     }
     Ok(rest + &text[kept_from..])
+}
+
+/// `text` without the setting whose value is at `value`, in an inline table. The `gap` in front of
+/// the value has its key, and starts where the value before ends, or behind the brace. What comes
+/// behind it, the next value or the closing brace, is at `until`.
+///
+/// One comma goes too, and every comment on another line stays.
+fn remove_in_braces(
+    text: &str,
+    gap: Range<usize>,
+    value: &Range<usize>,
+    until: usize,
+    has_before: bool,
+    has_next: bool,
+) -> String {
+    let comma_before = find_comma(text, gap.start).filter(|_| has_before);
+    let comma_behind = find_comma(text, value.end);
+    let line = start_of_line(text, value.start)..end_of_line(text, value.end);
+
+    // Where the setting has its lines to itself, they go, with the comment behind it. The commas
+    // on them have to be the ones that go.
+    if gap.start <= line.start && line.end <= until {
+        let commas = [comma_before, comma_behind].into_iter().flatten();
+        let left = commas.filter(|comma| !line.contains(comma)).count();
+        let needed = usize::from(has_before);
+        if left == needed || (left < needed && !has_next) {
+            return replaced(text, line, "");
+        }
+    }
+
+    let key = skip_blank(text, comma_before.map_or(gap.start, |comma| comma + 1));
+    let indent = key - trailing_spaces(&text[..key]);
+    match (comma_before, comma_behind) {
+        (_, Some(comma)) if comma < line.end => {
+            let end = comma + 1 + leading_spaces(&text[comma + 1..]);
+            let ends_line = text[end..].starts_with(['\r', '\n']);
+            replaced(text, if ends_line { indent } else { key }..end, "")
+        }
+        (Some(comma), _) => {
+            let new = replaced(text, indent..value.end, "");
+            replaced(&new, comma..comma + 1, "")
+        }
+        (None, Some(comma)) => {
+            let end = comma + 1 + leading_spaces(&text[comma + 1..]);
+            let new = replaced(text, comma..end, "");
+            replaced(&new, indent..value.end, "")
+        }
+        (None, None) => replaced(text, indent..value.end, ""),
+    }
 }
 
 /// Where the values and headers of `item` are.
@@ -509,14 +548,27 @@ fn add_in_braces(text: &str, braces: &Range<usize>, last: Option<usize>, setting
     replaced(text, at..at, &new)
 }
 
-/// Where the comma behind the value that ends at `end` ends, or `end` if it has none.
-fn after_comma(text: &str, end: usize) -> usize {
-    let mut rest = text[end..].trim_start();
+/// Where the comma behind the value that ends at `end` is, if it has one.
+fn find_comma(text: &str, end: usize) -> Option<usize> {
+    let at = skip_blank(text, end);
+    text[at..].starts_with(',').then_some(at)
+}
+
+/// The first place from `at` on that is neither white space nor in a comment.
+fn skip_blank(text: &str, at: usize) -> usize {
+    let mut rest = text[at..].trim_start();
     while rest.starts_with('#') {
         rest = rest[end_of_line(rest, 0)..].trim_start();
     }
-    match rest.strip_prefix(',') {
-        Some(rest) => text.len() - rest.len(),
-        None => end,
-    }
+    text.len() - rest.len()
+}
+
+/// How many spaces and tabs `text` starts with.
+fn leading_spaces(text: &str) -> usize {
+    text.len() - text.trim_start_matches([' ', '\t']).len()
+}
+
+/// How many spaces and tabs `text` ends with.
+fn trailing_spaces(text: &str) -> usize {
+    text.len() - text.trim_end_matches([' ', '\t']).len()
 }

@@ -1,6 +1,6 @@
 //! `steady.toml` and the secret store on disk, and everything Steady writes there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use stead_protocol::request::{ErrorCode, RequestError};
 use stead_protocol::settings::{MAX_SETTINGS_LEN, SettingsEdit, SettingsRevision};
 
 use super::atomic::{self, Access};
-use super::secrets::SecretStore;
+use super::secrets::{ExtractedSecrets, SecretStore};
 use super::{Registry, Settings, SettingsError};
 
 /// The files that the settings are in.
@@ -122,7 +122,7 @@ impl Changing<'_> {
     /// Returns the file's text with the references to them, or `None` when it stays as it is:
     /// without any, or because the file isn't `text` any more.
     pub(super) fn move_secrets(&self, text: &str) -> io::Result<Option<String>> {
-        let Some(new) = self.stored_secrets_of(text)? else {
+        let Some(ExtractedSecrets { text: new, secrets }) = self.store_secrets_of(text)? else {
             return Ok(None);
         };
         let replacement = atomic::prepare(&self.files.path, new.as_bytes(), Access::Unchanged)?;
@@ -131,6 +131,7 @@ impl Changing<'_> {
             return Ok(None);
         }
         replacement.put_in_place()?;
+        log_moved(&secrets);
         Ok(Some(new))
     }
 
@@ -149,13 +150,14 @@ impl Changing<'_> {
             return Err(SettingsError::new(None, &message).into());
         }
         self.files.load(&new)?;
-        let new = self
-            .stored_secrets_of(&new)
-            .map_err(|error| RequestError {
-                code: ErrorCode::SecretStoreFailed,
-                message: format!("a credential can't go into the secret store: {error}"),
-            })?
-            .unwrap_or(new);
+        let extracted = self.store_secrets_of(&new).map_err(|error| RequestError {
+            code: ErrorCode::SecretStoreFailed,
+            message: format!("a credential can't go into the secret store: {error}"),
+        })?;
+        let (new, secrets) = match extracted {
+            Some(extracted) => (extracted.text, extracted.secrets),
+            None => (new, BTreeMap::new()),
+        };
         if new.as_bytes() != old {
             let failed = |error: io::Error| file_failed("written", &error.to_string());
             let replacement = atomic::prepare(&self.files.path, new.as_bytes(), Access::Unchanged)
@@ -166,15 +168,16 @@ impl Changing<'_> {
             }
             replacement.put_in_place().map_err(failed)?;
         }
+        log_moved(&secrets);
         Ok(revision_of(new.as_bytes()))
     }
 
-    /// Puts the credentials in `text`, a good `steady.toml`, into the secret store. Returns the
-    /// text that refers to them, or `None` without any.
+    /// Puts the credentials in `text`, a good `steady.toml`, into the secret store. Returns them and
+    /// the text that refers to them, or `None` without any.
     ///
     /// They are stored before the file refers to them, so that a crash in between loses nothing:
     /// the next time, each has the same name.
-    fn stored_secrets_of(&self, text: &str) -> io::Result<Option<String>> {
+    fn store_secrets_of(&self, text: &str) -> io::Result<Option<ExtractedSecrets>> {
         let registry = self.files.registry;
         // Most files have none, and don't need the store.
         if registry
@@ -188,10 +191,14 @@ impl Changing<'_> {
             return Ok(None);
         };
         store.add(&extracted.secrets)?;
-        for name in extracted.secrets.keys() {
-            tracing::info!(secret = %name, "moved a credential from the settings into the secret store");
-        }
-        Ok(Some(extracted.text))
+        Ok(Some(extracted))
+    }
+}
+
+/// Logs that the settings refer to `secrets` now, by their names alone.
+fn log_moved(secrets: &BTreeMap<String, String>) {
+    for name in secrets.keys() {
+        tracing::info!(secret = %name, "moved a credential from the settings into the secret store");
     }
 }
 

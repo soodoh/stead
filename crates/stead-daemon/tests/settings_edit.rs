@@ -191,16 +191,82 @@ fn a_setting_is_cleared_from_an_inline_table_with_its_own_comment() {
         all.replace("{ fast = true, effort", "{ effort")
     );
 
-    let commas_first = "threads.default_model = {\n  profile = \"a\"\n  , model = \"m\"\n  , \
-                        options = {}\n}\n";
-    for key in ["model", "options"] {
-        let edits = [clear_in(
-            SettingsScope::Environment,
-            &format!("threads default_model {key}"),
-        )];
-        let left = edited(commas_first, &edits);
-        let gone = format!(", {key} =");
-        assert!(!left.contains(&gone) && left.contains("profile"), "{left}");
+    let model = "  , model = \"m\"\n";
+    let options = "  , options = {}\n";
+    let commas_first = text(&format!("  profile = \"a\"\n{model}{options}"));
+    for (key, line) in [("model", model), ("options", options)] {
+        let edits = [self::clear(&format!("threads default_model {key}"))];
+        assert_eq!(
+            edited(&commas_first, &edits),
+            commas_first.replace(line, "")
+        );
+    }
+}
+
+#[test]
+fn a_setting_cleared_from_an_inline_table_leaves_the_comments_of_the_others() {
+    for (inside, key, left) in [
+        // The brace, or another setting, is on its line.
+        (
+            "\n  profile = 'a', # keep\n  model = 'm' }",
+            "model",
+            "\n  profile = 'a' # keep\n }",
+        ),
+        (
+            "\n  profile = 'a', # keep\n  model = 'm', options = {} # both\n}",
+            "model",
+            "\n  profile = 'a', # keep\n  options = {} # both\n}",
+        ),
+        (
+            "\n  profile = 'a', model = 'm', # both\n  options = {}\n}",
+            "model",
+            "\n  profile = 'a', # both\n  options = {}\n}",
+        ),
+        // The commas come first.
+        (
+            "\n  profile = 'a' # keep\n  , model = 'm' # goes\n  , options = {} # stays\n}",
+            "model",
+            "\n  profile = 'a' # keep\n  , options = {} # stays\n}",
+        ),
+        (
+            "\n  profile = 'a' # keep\n  , model = 'm' }",
+            "model",
+            "\n  profile = 'a' # keep\n   }",
+        ),
+        // It is the first one.
+        (
+            " # the table\n  model = 'm', profile = 'a' }",
+            "model",
+            " # the table\n  profile = 'a' }",
+        ),
+        (
+            " # the table\n  model = 'm' # goes\n  , profile = 'a' # stays\n}",
+            "model",
+            " # the table\n # goes\n  profile = 'a' # stays\n}",
+        ),
+        // Its comma is behind the comment.
+        (
+            "\n  profile = 'a', # keep\n  model = 'm' # behind\n  , options = {}\n}",
+            "model",
+            "\n  profile = 'a' # keep\n # behind\n  , options = {}\n}",
+        ),
+        // On one line.
+        (" profile = 'a', model = 'm' }", "model", " profile = 'a' }"),
+        (
+            " profile = 'a', model = 'm', }",
+            "model",
+            " profile = 'a', }",
+        ),
+        (" model = 'm', profile = 'a' }", "model", " profile = 'a' }"),
+        (
+            " profile = 'a', options.fast = true, model = 'm', options.effort = 'high' }",
+            "options",
+            " profile = 'a', model = 'm' }",
+        ),
+    ] {
+        let table = |inside: &str| format!("threads.default_model = {{{inside} # the end\n");
+        let edits = [clear(&format!("threads default_model {key}"))];
+        assert_eq!(edited(&table(inside), &edits), table(left));
     }
 }
 

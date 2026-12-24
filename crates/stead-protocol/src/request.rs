@@ -472,7 +472,8 @@ pub enum ErrorCode {
     ThreadNotWorking,
     /// `steady.toml` has changed since the revision that a `settings_edit` or `settings_replace`
     /// is for. Nothing was written, unless Steady stopped just before it could answer: then the
-    /// change can be this request's own. Either way, the client asks for the text again.
+    /// change can be this request's own. Either way, the client asks for the text again. A
+    /// credential that the request had can be in the secret store already.
     SettingsConflict,
     /// Steady would refuse the `steady.toml` that a `settings_edit` or `settings_replace` comes
     /// to, so nothing was written. The message says what is wrong with it, and on which line.
@@ -486,7 +487,8 @@ pub enum ErrorCode {
     /// A `settings_edit` renames or removes a Harness profile that the file doesn't have.
     /// Nothing was written.
     UnknownProfile,
-    /// Steady couldn't read or write `steady.toml`.
+    /// Steady couldn't read or write `steady.toml`. A credential that the request had can be in
+    /// the secret store already.
     SettingsFileFailed,
     /// A `secret_set` has a name or a value that a secret can't have, or a `secret_remove` names
     /// one of Steady's own.
