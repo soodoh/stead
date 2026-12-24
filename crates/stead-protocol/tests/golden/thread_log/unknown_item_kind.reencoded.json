@@ -11,8 +11,8 @@
 			"type": "unknown",
 			"name": "recipe",
 			"raw": {
-				"steps": ["Read the test", "Fix the bug"],
-				"type": "recipe"
+				"type": "recipe",
+				"steps": ["Read the test", "Fix the bug"]
 			}
 		}
 	}
