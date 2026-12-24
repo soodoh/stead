@@ -9,13 +9,20 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::Stylize;
-use stead_cli::app::outline::{Group, Hint, Move, Outcome, Outline, Part, Row, Target};
+use stead_cli::app::outline::{Group, Hint, Move, Outcome, Outline, Part, Row, TabLabel, Target};
 use stead_cli::render::outline;
 
 fn hint(key: &str, label: &str) -> Hint {
     Hint {
         key: key.to_owned(),
         label: label.to_owned(),
+    }
+}
+
+fn tab(name: &str, short: &str) -> TabLabel {
+    TabLabel {
+        name: name.to_owned(),
+        short: short.to_owned(),
     }
 }
 
@@ -27,6 +34,7 @@ fn row(id: &str, title: &str, right: &str, detail: &[&str]) -> Row {
         right: right.to_owned(),
         detail: detail.iter().map(|it| (*it).to_owned()).collect(),
         hints: vec![hint("Enter", &format!("open {id}")), hint("o", "override")],
+        ..Row::default()
     }
 }
 
@@ -46,7 +54,7 @@ fn settings() -> Outline {
         "Set in the Project.",
     ];
     Outline {
-        tabs: vec!["Environment".to_owned(), "Project".to_owned()],
+        tabs: vec![tab("Environment", "Env"), tab("Project", "Proj")],
         tab: 0,
         groups: vec![
             group(
@@ -61,6 +69,7 @@ fn settings() -> Outline {
         ],
         empty: "Nothing here.".to_owned(),
         fold_hints: vec![hint("z", "fold or unfold")],
+        ..Outline::default()
     }
 }
 
@@ -214,6 +223,25 @@ fn a_long_page_scrolls_to_keep_the_selected_row_and_its_detail_in_sight() {
         part_on(&page, row_target("r30").as_ref(), "Row 30"),
         Some(Part::Row("r30".to_owned()))
     );
+}
+
+#[test]
+fn keys_that_do_not_fit_on_one_line_take_another() {
+    let page = Outline {
+        hints: vec![hint("/", "search"), hint("F", "filter")],
+        ..settings()
+    };
+    let bottom = |width| -> Vec<String> {
+        let shown = screen(&page, None, Size::new(width, 20));
+        let lines = shown.lines().skip(18);
+        lines
+            .map(|line| line.trim_matches(['"', ' ']).to_owned())
+            .collect()
+    };
+    let all = "Enter open follow_up · o override · / search · F filter";
+    assert_eq!(bottom(80), ["", all]);
+    let two = ["Enter open follow_up · o override", "/ search · F filter"];
+    assert_eq!(bottom(40), two);
 }
 
 #[test]

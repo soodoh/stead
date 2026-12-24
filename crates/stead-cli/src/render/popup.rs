@@ -82,6 +82,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             let title = match kind {
                 PickerKind::Threads => "Threads",
                 PickerKind::Projects => "Projects",
+                PickerKind::Commands => "Command Palette",
             };
             draw_frame(frame, picker.outer, title, "Enter opens · Esc closes");
             let inner = inside(picker.outer);
@@ -104,6 +105,18 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
                     y: inner.y,
                 });
             }
+        }
+        Popup::Filters { at } => {
+            let filters = FiltersPopup::new(view, *at, area);
+            draw_frame(
+                frame,
+                filters.outer,
+                "Filters",
+                "Space toggles · Esc closes",
+            );
+            let lines = filters.lines.into_iter().skip(filters.first);
+            let lines: Vec<_> = lines.map(|(line, _)| line).collect();
+            frame.render_widget(Paragraph::new(lines), inside(filters.outer));
         }
     }
 }
@@ -128,6 +141,17 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
                 }
             }
             picker.outer
+        }
+        Popup::Filters { at: selected } => {
+            let filters = FiltersPopup::new(view, *selected, area);
+            let inner = inside(filters.outer);
+            if inner.contains(at) {
+                let line = filters.first + usize::from(at.y - inner.y);
+                if let Some((_, Some(option))) = filters.lines.get(line) {
+                    return Hit::FilterOption(*option);
+                }
+            }
+            filters.outer
         }
     };
     if outer.contains(at) {
@@ -207,6 +231,75 @@ impl Picker {
     }
 }
 
+/// The popup with a page's filters.
+struct FiltersPopup {
+    outer: Rect,
+    /// Its lines, with the option that each one shows.
+    lines: Vec<(Line<'static>, Option<usize>)>,
+    /// The first line that shows.
+    first: usize,
+}
+
+impl FiltersPopup {
+    /// The popup over `area`, with the option at `selected` selected.
+    fn new(view: &ViewState<'_>, selected: usize, area: Rect) -> Self {
+        let (offered, filters) = view.open_filters();
+        let mut lines: Vec<(Line<'static>, Option<usize>)> = Vec::new();
+        let mut selected_line = 0;
+        let mut at = 0;
+        for filter in &offered {
+            if !lines.is_empty() {
+                lines.push((Line::default(), None));
+            }
+            let title = one_line(&filter.title);
+            lines.push((Line::from(format!(" {title}")).bold(), None));
+            for option in &filter.options {
+                let sign = match (filter.takes_many, filter.is_chosen(&filters, &option.name)) {
+                    (true, true) => "[x] ",
+                    (true, false) => "[ ] ",
+                    (false, true) => "(•) ",
+                    (false, false) => "( ) ",
+                };
+                let is_selected = at == selected;
+                if is_selected {
+                    selected_line = lines.len();
+                }
+                let line = vec![
+                    mark(is_selected),
+                    sign.into(),
+                    one_line(&option.title).into(),
+                ];
+                let line = spread(line, Vec::new(), area.width.min(WIDTH).saturating_sub(2));
+                let line = if is_selected { line.reversed() } else { line };
+                lines.push((line, Some(at)));
+                at += 1;
+            }
+        }
+        let outer = frame_of(area, lines.len());
+        let height = usize::from(inside(outer).height);
+        // The first filter's name shows with its first option.
+        let first = if selected == 0 {
+            0
+        } else {
+            (selected_line + 1).saturating_sub(height)
+        };
+        Self {
+            outer,
+            lines,
+            first,
+        }
+    }
+}
+
+/// What a row that can be selected starts with.
+fn mark(is_selected: bool) -> Span<'static> {
+    if is_selected {
+        gutter("›").fg(ACCENT).bold()
+    } else {
+        gutter("")
+    }
+}
+
 fn row(view: &ViewState<'_>, choice: &Choice, is_selected: bool, width: u16) -> Line<'static> {
     let (name, right) = match choice {
         Choice::Thread(id) => {
@@ -230,15 +323,15 @@ fn row(view: &ViewState<'_>, choice: &Choice, is_selected: bool, width: u16) -> 
             view.index.project_name(id),
             view.index.project_path(id).unwrap_or_default(),
         ),
-    };
-    let mark = if is_selected {
-        gutter("›").fg(ACCENT).bold()
-    } else {
-        gutter("")
+        Choice::Route(route) => (route.title(), "page".to_owned()),
     };
     let right = truncate(&one_line(&right), usize::from(width) / 2);
     let right = Span::raw(format!(" {right} ")).dim();
-    let line = spread(vec![mark, one_line(&name).into()], vec![right], width);
+    let line = spread(
+        vec![mark(is_selected), one_line(&name).into()],
+        vec![right],
+        width,
+    );
     if is_selected { line.reversed() } else { line }
 }
 

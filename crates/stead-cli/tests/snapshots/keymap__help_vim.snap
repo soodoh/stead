@@ -65,6 +65,20 @@ k, Up                   Up
 Enter                   Open or choose
 z                       Fold or unfold the group
 
+[page.usage]
+C-w w                   Focus the next region
+Tab, Right, L           Next tab of the page
+S-Tab, Left, H          Previous tab of the page
+/                       Search the page
+F                       Filter the page
+o                       Open the link in the browser
+C-c                     Leave INSERT, stop, clear or quit
+j, Down                 Down
+k, Up                   Up
+Enter                   Open or choose
+z                       Fold or unfold the group
+Esc                     Close
+
 [popup]
 Down                    Down
 Up                      Up

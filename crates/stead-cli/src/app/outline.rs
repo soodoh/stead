@@ -1,5 +1,5 @@
 //! The outline page (#52): tabs, foldable groups of rows, the detail inline under the selected
-//! row, and that row's keys on the bottom line. Needs you, Settings and the pages of #132 are all
+//! row or in a sheet of its own, and that row's keys on the bottom line. Needs you, Settings and the pages of #132 are all
 //! one, drawn by [`render::outline`](crate::render::outline).
 //!
 //! A page builds an [`Outline`] of what it has now, and keeps the selected [`Target`] and the
@@ -8,19 +8,38 @@
 
 use ratatui::text::Span;
 
+pub use super::filter_bar::FilterBar;
+
 /// What a page shows now.
 #[derive(Clone, Debug, Default)]
 pub struct Outline {
-    /// The tabs' names. With fewer than two, no tabs show.
-    pub tabs: Vec<String>,
+    /// The tabs. With fewer than two, none show.
+    pub tabs: Vec<TabLabel>,
     /// The tab that is open, from 0.
     pub tab: usize,
+    /// What the rows are filtered by, over them.
+    pub filter_bar: FilterBar,
     /// The groups of the open tab.
     pub groups: Vec<Group>,
     /// What it says when there are no groups.
     pub empty: String,
     /// The keys that fold and unfold a group, for the bottom line while one is selected.
     pub fold_hints: Vec<Hint>,
+    /// The keys that act on the whole page, for the bottom line after the ones of what is
+    /// selected.
+    pub hints: Vec<Hint>,
+    /// Whether the screen is narrow. The tabs' names are the short ones then, and the detail
+    /// isn't under its row but in a [`Sheet`].
+    pub is_narrow: bool,
+}
+
+/// What a tab is called.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabLabel {
+    /// Its name.
+    pub name: String,
+    /// Its name on a narrow screen.
+    pub short: String,
 }
 
 /// Rows that fold together.
@@ -49,6 +68,8 @@ pub struct Row {
     pub right: String,
     /// What shows under it while it is selected.
     pub detail: Vec<String>,
+    /// Its web address, which its title links to and a key opens.
+    pub url: Option<String>,
     /// The keys that act on it, for the bottom line.
     pub hints: Vec<Hint>,
 }
@@ -60,6 +81,19 @@ pub struct Hint {
     pub key: String,
     /// What it does.
     pub label: String,
+}
+
+/// A row and its detail on a screen of their own, for a narrow one.
+#[derive(Clone, Debug, Default)]
+pub struct Sheet {
+    /// What closing it goes back to.
+    pub back: String,
+    /// The row.
+    pub row: Row,
+    /// The keys for its bottom line.
+    pub hints: Vec<Hint>,
+    /// How many lines it is scrolled down.
+    pub scroll: usize,
 }
 
 /// What can be selected: a group's own line, or a row.
@@ -76,6 +110,8 @@ pub enum Target {
 pub enum Part {
     /// The tab at this place.
     Tab(usize),
+    /// What the rows are filtered by.
+    FilterBar,
     /// A group's own line.
     Group(String),
     /// A row, or the detail under it.
@@ -104,6 +140,8 @@ pub enum Outcome {
     Fold(String),
     /// Show the tab at this place.
     Tab(usize),
+    /// Let the user change what the rows are filtered by.
+    Filter,
 }
 
 impl Outline {
@@ -123,6 +161,15 @@ impl Outline {
         kept.cloned()
             .or_else(|| self.targets().find(|it| matches!(it, Target::Row(_))))
             .or_else(|| self.targets().next())
+    }
+
+    /// The selected row, unless a group is selected.
+    pub fn selected_row(&self, selection: Option<&Target>) -> Option<&Row> {
+        let Target::Row(id) = self.selected(selection)? else {
+            return None;
+        };
+        let mut rows = self.groups.iter().flat_map(|group| &group.rows);
+        rows.find(|row| row.id == id)
     }
 
     /// Moves the selection.
@@ -178,6 +225,7 @@ impl Outline {
     pub fn click(&self, selection: &mut Option<Target>, part: Part) -> Option<Outcome> {
         match part {
             Part::Tab(tab) => (tab != self.tab).then_some(Outcome::Tab(tab)),
+            Part::FilterBar => Some(Outcome::Filter),
             Part::Group(name) => Some(self.fold_group(selection, name)),
             Part::Row(id) => {
                 let target = Target::Row(id.clone());

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use stead_cli::config::{
     ClientFiles, ClientState, ClientStateFile, Color, Config, ConfigError, ConfigFile, Edit,
-    EditError, LoadedConfig, PendingClick, ProjectKey, Segment, SegmentName, UsageFigure, Value,
-    View, schema,
+    EditError, Filters, LoadedConfig, PendingClick, ProjectKey, Segment, SegmentName, UsageFigure,
+    Value, View, schema,
 };
 use stead_cli::keymap::Preset;
 use stead_protocol::thread_log::ThreadId;
@@ -862,6 +862,17 @@ fn client_state() -> ClientState {
     };
     ClientState {
         folds: BTreeMap::from([("archived".to_owned(), false)]),
+        page_tabs: BTreeMap::from([("usage".to_owned(), "cost_and_tokens".to_owned())]),
+        page_filters: BTreeMap::from([(
+            "runs".to_owned(),
+            Filters {
+                text: "triage".to_owned(),
+                chosen: BTreeMap::from([(
+                    "state".to_owned(),
+                    BTreeSet::from(["held".to_owned(), "paused".to_owned()]),
+                )]),
+            },
+        )]),
         last_project: Some(project.clone()),
         last_views: BTreeMap::from([(project, thread.clone()), (ProjectKey::All, View::NeedsYou)]),
         sidebar_hidden: true,

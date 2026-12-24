@@ -16,11 +16,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::UuidV7;
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::TerminalSize;
 use crate::thread::Thread;
 use crate::thread_log::{Item, ItemId, ThreadId};
+use crate::{Timestamp, UuidV7};
 
 /// How long the server remembers the response to a mutating request, for dedupe: 24 hours.
 /// A repeat at least this long after the first was answered is applied again.
@@ -131,6 +131,19 @@ pub enum RequestBody {
     /// Asks for the JSON Schema of `steady.toml`, the file with Steady's settings. Steady answers
     /// [`ResponseBody::SettingsSchema`].
     SettingsSchema,
+    /// Tells Steady what a View of the client shows, and when the user last did something. Steady
+    /// answers [`ResponseBody::ViewActivityNoted`].
+    ///
+    /// It holds for this connection only. The client sends it anew on the next one, so it doesn't
+    /// count as mutating.
+    ViewActivity {
+        /// What the View shows.
+        object: ViewedObject,
+        /// Whether the View has the focus, in a terminal that has it.
+        focused: bool,
+        /// When the user last pressed a key or used the mouse in the client.
+        last_input: Timestamp,
+    },
     /// Replaces the running Steady with the `steady` at a path, in place: Steady keeps its
     /// process, its socket and every running Harness, and only the connections drop.
     ///
@@ -164,6 +177,7 @@ impl RequestBody {
             | Self::TerminalResize { .. }
             | Self::ThreadList
             | Self::SettingsSchema
+            | Self::ViewActivity { .. }
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
@@ -173,6 +187,40 @@ impl RequestBody {
             Self::TestIncrement => true,
         }
     }
+}
+
+/// What a View shows, in a [`RequestBody::ViewActivity`].
+///
+/// Later work may add more, so matches outside this crate need a wildcard arm.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ViewedObject {
+    /// One of Stead's pages.
+    Page {
+        /// The page.
+        page: Page,
+    },
+    /// An object of a kind this build doesn't know. It still decodes, so that the request doesn't
+    /// close the connection.
+    #[serde(other)]
+    Unsupported,
+}
+
+/// One of Stead's pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum Page {
+    /// Workflows: Runs, Workflows, Pools and the Store.
+    Workflows,
+    /// Pull requests.
+    PullRequests,
+    /// Issues.
+    Issues,
+    /// Usage: quota, and cost and tokens.
+    Usage,
 }
 
 /// The server's answer to a [`Request`].
@@ -261,6 +309,8 @@ pub enum ResponseBody {
         ///   mask.
         schema: Value,
     },
+    /// The answer to [`RequestBody::ViewActivity`].
+    ViewActivityNoted,
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
     SteadyRestarted,
     /// The answer to `test_increment`, with the counter's new value. It exists only with

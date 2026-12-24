@@ -14,10 +14,12 @@ mod preset;
 use std::fmt;
 
 use ratatui::crossterm::event::KeyEvent;
+use stead_protocol::request::Page;
 
 pub use action::Action;
 pub use config::{
-    Bindings, ComposerBindings, KeyCommand, KeysConfig, KeysError, OnExit, Preset, Remap, RunIn,
+    Bindings, ComposerBindings, KeyCommand, KeysConfig, KeysError, OnExit, PageBindings, Preset,
+    Remap, RunIn,
 };
 use key::Key;
 
@@ -33,9 +35,12 @@ pub enum Context {
     Conversation,
     /// The composer, in this mode.
     Composer(ComposerMode),
-    /// A page, such as Needs you.
+    /// A page without keys of its own, such as Needs you. What is bound here is bound on every
+    /// other page too.
     Page,
-    /// A popup.
+    /// This page.
+    OnPage(Page),
+    /// A popup, or a page's search field.
     Popup,
     /// A Terminal, whose program gets every key that isn't bound.
     Terminal,
@@ -52,7 +57,21 @@ pub enum ComposerMode {
     Emacs,
 }
 
+/// The pages with keys of their own.
+const PAGES: [Page; 4] = [
+    Page::Workflows,
+    Page::PullRequests,
+    Page::Issues,
+    Page::Usage,
+];
+
 impl Context {
+    /// Where a binding for this context is bound: here, and if this is every page, on each.
+    fn bound_in(self) -> impl Iterator<Item = Self> {
+        let pages = PAGES.into_iter().filter(move |_| self == Self::Page);
+        std::iter::once(self).chain(pages.map(Self::OnPage))
+    }
+
     /// Whether plain keys are text for the composer.
     fn is_writing(self) -> bool {
         matches!(
@@ -82,6 +101,10 @@ impl fmt::Display for Context {
             Self::Composer(ComposerMode::Normal) => "composer.normal",
             Self::Composer(ComposerMode::Emacs) => "composer.emacs",
             Self::Page => "page",
+            Self::OnPage(Page::Workflows) => "page.workflows",
+            Self::OnPage(Page::PullRequests) => "page.pull_requests",
+            Self::OnPage(Page::Issues) => "page.issues",
+            Self::OnPage(Page::Usage) => "page.usage",
             Self::Popup => "popup",
             Self::Terminal => "terminal",
         })
@@ -316,13 +339,15 @@ impl Keymap {
     }
 
     fn bind(&mut self, context: Context, keys: Vec<Key>, target: Option<Target>) {
-        self.bindings
-            .retain(|it| it.context != context || it.keys != keys);
-        self.bindings.extend(target.map(|target| Binding {
-            context,
-            keys,
-            target,
-        }));
+        for context in context.bound_in() {
+            self.bindings
+                .retain(|it| it.context != context || it.keys != keys);
+            self.bindings.extend(target.clone().map(|target| Binding {
+                context,
+                keys: keys.clone(),
+                target,
+            }));
+        }
     }
 
     /// The preset it started from, which says whether the composer has modes.

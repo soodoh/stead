@@ -9,11 +9,13 @@
 //! index has no Threads and Projects, is asked for a `thread_list` instead, and each Thread's
 //! directory stands in for its Project.
 
+pub mod filter_bar;
 mod index;
 mod navigation;
 mod needs_you;
 mod open_thread;
 pub mod outline;
+pub mod pages;
 mod pointer;
 mod popup;
 mod quit;
@@ -32,13 +34,15 @@ use stead_protocol::thread_log::{Entry as LogEntry, Items, ThreadId, changed_ite
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::composer::Composer;
-use crate::config::{ClientState, LoadedConfig, ProjectKey, View};
+use crate::config::{ClientState, Filters, LoadedConfig, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
 use crate::render::{self, conversation};
+use crate::text::one_line;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
-use outline::{Move, Outcome as PageOutcome, Part, Target};
+use outline::{Group, Move, Target};
+use pages::route::{PageRoute, Tab};
 pub(crate) use pointer::Hit;
 pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
@@ -49,6 +53,9 @@ const OPTION_HINT: &str = "option_as_alt";
 
 /// How many ticks the hint stays, which is 20 seconds.
 const TIP_TICKS: usize = 200;
+
+/// How many lines PageUp and PageDown move a sheet.
+const SHEET_PAGE: isize = 10;
 
 /// Something that happens to the app.
 #[derive(Clone, Debug)]
@@ -79,6 +86,8 @@ pub enum Effect {
     Unsubscribe(SubscriptionId),
     /// Make this change to the client state on disk.
     Remember(Memory),
+    /// Open this web address in the user's browser.
+    OpenUrl(String),
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -109,6 +118,15 @@ pub enum Memory {
         /// Whether it is folded now.
         folded: bool,
     },
+    /// This tab of its page was opened.
+    Turned(Tab),
+    /// This is what a page's tab is filtered by now.
+    Filtered {
+        /// The tab.
+        tab: Tab,
+        /// Its filters.
+        filters: Filters,
+    },
     /// The sidebar was hidden or shown.
     SidebarHidden(bool),
     /// The one-time hint with this name was shown.
@@ -125,6 +143,17 @@ impl Memory {
             }
             Self::Folded { group, folded } => {
                 state.folds.insert(group.clone(), *folded);
+            }
+            Self::Turned(tab) => {
+                let page = pages::name(tab.page());
+                state.page_tabs.insert(page, tab.name().to_owned());
+            }
+            Self::Filtered { tab, filters } if filters.is_empty() => {
+                state.page_filters.remove(tab.name());
+            }
+            Self::Filtered { tab, filters } => {
+                let tab = tab.name().to_owned();
+                state.page_filters.insert(tab, filters.clone());
             }
             Self::SidebarHidden(hidden) => state.sidebar_hidden = *hidden,
             Self::HintShown(name) => {
@@ -233,13 +262,21 @@ pub struct ViewState<'a> {
     /// Whether the sidebar is hidden where there is room for it.
     pub(crate) sidebar_hidden: bool,
     archived_folded: bool,
-    /// The folds the client state has, by the groups' names.
-    folds: &'a BTreeMap<String, bool>,
+    /// What this Device remembers.
+    remembered: &'a ClientState,
+    /// What each page's tab lists.
+    lists: &'a BTreeMap<Tab, Vec<Group>>,
     pub(crate) popup: Option<&'a Popup>,
     /// The note that shows over the View, if one does.
     pub(crate) tip: Option<&'a str>,
     /// What the user moved to on the outline page.
     pub(crate) page_selection: Option<&'a Target>,
+    /// The row that a route led to, which shows whatever is folded or filtered.
+    shown_record: Option<&'a str>,
+    /// Whether the user is writing in the page's search.
+    searching: bool,
+    /// How far the sheet with the selected row's detail is scrolled, if it was opened.
+    sheet_scroll: Option<usize>,
     pub(crate) details: bool,
     /// Whether the right panel is open.
     pub(crate) panel: bool,
@@ -380,6 +417,20 @@ pub struct App {
     recent: [Option<ThreadId>; 2],
     /// What the user moved to on the outline page.
     page_selection: Option<Target>,
+    /// What each page's tab lists.
+    lists: BTreeMap<Tab, Vec<Group>>,
+    /// The row that a route led to. Until the user folds or filters something, or leaves, it
+    /// shows whatever is folded or filtered.
+    shown_record: Option<String>,
+    /// Whether the user is writing in the page's search, which holds only while it has the focus.
+    searching: bool,
+    /// The tab whose search has changed since it was last remembered.
+    unsaved_search: Option<Tab>,
+    /// How far the sheet with the selected row's detail is scrolled, if it was opened. It only
+    /// shows on a narrow screen.
+    sheet_scroll: Option<usize>,
+    /// When the user last pressed a key or used the mouse.
+    last_input: Option<Timestamp>,
     details: bool,
     panel: bool,
     /// The open Thread's composer. Text written while there is none goes to the next.
@@ -427,6 +478,12 @@ impl App {
             quit_asked: None,
             recent: [None, None],
             page_selection: None,
+            lists: BTreeMap::new(),
+            shown_record: None,
+            searching: false,
+            unsaved_search: None,
+            sheet_scroll: None,
+            last_input: None,
             details: false,
             panel: false,
             composer: Composer::default(),
@@ -457,10 +514,14 @@ impl App {
             selection: self.selection.as_ref(),
             sidebar_hidden: self.state.sidebar_hidden,
             archived_folded: self.is_folded(sidebar::ARCHIVED, true),
-            folds: &self.state.folds,
+            remembered: &self.state,
+            lists: &self.lists,
             popup: self.popup.as_ref(),
             tip: self.tip.as_ref().map(|tip| tip.text.as_str()),
             page_selection: self.page_selection.as_ref(),
+            shown_record: self.shown_record.as_deref(),
+            searching: self.searching,
+            sheet_scroll: self.sheet_scroll,
             details: self.details,
             panel: self.panel,
             status: self.status(),
@@ -478,12 +539,15 @@ impl App {
 
     /// Handles one input, and returns what to do about it, in order.
     pub fn handle(&mut self, input: AppInput) -> Vec<Effect> {
-        let effects = match input {
+        let mut effects = match input {
             AppInput::Environment(event) => {
                 self.environment = event.environment;
                 self.client_event(event.event)
             }
             AppInput::Tty(event) => {
+                if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
+                    self.last_input = self.now;
+                }
                 let effects = self.tty_event(event);
                 // Any of them may have changed how much of the conversation shows.
                 self.clamp_scroll();
@@ -512,6 +576,8 @@ impl App {
             }
         };
         self.check_quit_question();
+        // First, since nothing after an exit is carried out.
+        effects.splice(..0, self.save_search());
         effects
     }
 
@@ -542,16 +608,23 @@ impl App {
         self.fail(format!("client-state.json can't be written: {reason}"));
     }
 
+    /// Tells the app that an [`Effect::OpenUrl`] couldn't be carried out, for this reason.
+    pub fn not_opened(&mut self, reason: &str) {
+        self.fail(format!("The browser can't be opened: {reason}"));
+    }
+
     fn client_event(&mut self, event: ClientEvent) -> Vec<Effect> {
         match event {
             ClientEvent::Connected { environment_id } => {
                 let first = self.connection == ConnectionState::Connecting;
                 self.connection = ConnectionState::Connected;
                 self.environment_id = Some(environment_id);
+                let mut effects: Vec<_> = self.view_activity().into_iter().collect();
                 // The Steady that answers now may be a newer one, which has an index.
                 if first || std::mem::take(&mut self.index_refused) {
-                    return vec![Effect::Subscribe(Topic::EnvironmentIndex)];
+                    effects.push(Effect::Subscribe(Topic::EnvironmentIndex));
                 }
+                return effects;
             }
             ClientEvent::Disconnected => self.connection = ConnectionState::Reconnecting,
             ClientEvent::Rejected { reason } => return vec![Effect::Exit(Exit::Rejected(reason))],
@@ -663,7 +736,8 @@ impl App {
                 self.index.sent(&thread_id);
                 Vec::new()
             }
-            (_, Outcome::Result(_)) => Vec::new(),
+            // What Steady makes of it is nothing to tell the user.
+            (RequestBody::ViewActivity { .. }, _) | (_, Outcome::Result(_)) => Vec::new(),
             (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
@@ -822,7 +896,8 @@ impl App {
     /// Opens a View, which gets the focus: a Thread in its composer.
     fn go_to(&mut self, view: View) -> Vec<Effect> {
         let mut effects = Vec::new();
-        if self.view.as_ref() != Some(&view) {
+        let is_new = self.view.as_ref() != Some(&view);
+        if is_new {
             effects.extend(self.leave_thread());
             if let Some(id) = self.awaited.take() {
                 let composer = std::mem::take(&mut self.composer);
@@ -830,7 +905,7 @@ impl App {
                     self.new_composers.insert(id, composer);
                 }
             }
-            self.page_selection = None;
+            self.reset_page();
             if let View::Thread { thread_id, .. } = &view {
                 if self.recent[0].as_ref() != Some(thread_id) {
                     self.recent = [Some(thread_id.clone()), self.recent[0].take()];
@@ -846,6 +921,9 @@ impl App {
         self.left_for_new_thread = None;
         self.selection = None;
         self.set_focus(self.main_region());
+        if is_new {
+            effects.extend(self.view_activity());
+        }
         effects
     }
 
@@ -893,6 +971,8 @@ impl App {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
                     self.paste_in_popup(&text);
+                } else if self.searching {
+                    self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.focus == Focus::Composer {
                     self.composer.insert(&text);
                 }
@@ -923,6 +1003,7 @@ impl App {
     fn set_focus(&mut self, focus: Focus) {
         if self.focus != focus {
             self.focus = focus;
+            self.searching = false;
             self.pending = Pending::default();
         }
     }
@@ -975,9 +1056,10 @@ impl App {
         vec![self.remember(Memory::SidebarHidden(hidden))]
     }
 
-    /// Where the keys of the popup, or else of the focused region, are looked up.
+    /// Where the keys of the popup or the page's search, or else of the focused region, are looked
+    /// up.
     fn context(&self) -> Context {
-        if self.popup.is_some() {
+        if self.popup.is_some() || self.searching {
             return Context::Popup;
         }
         match self.focus {
@@ -987,7 +1069,8 @@ impl App {
                 Preset::Vim => ComposerMode::Insert,
                 Preset::Emacs => ComposerMode::Emacs,
             }),
-            Focus::Page | Focus::Panel => Context::Page,
+            Focus::Page => pages::context(self.view.as_ref()),
+            Focus::Panel => Context::Page,
         }
     }
 
@@ -1003,23 +1086,29 @@ impl App {
         };
         match resolution {
             Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
+            Resolution::Action(action) if self.searching => self.search_action(action),
             Resolution::Action(action) => self.act(action, asked),
             Resolution::Command(command) => {
                 self.close_popup();
+                self.searching = false;
                 self.not_yet(&format!("Running `{}`", command.command));
                 Vec::new()
             }
             Resolution::Pending | Resolution::Unbound => Vec::new(),
             Resolution::PassThrough { keys, option_hint } => {
+                let mut effects = Vec::new();
                 for key in keys {
                     if self.popup.is_some() {
-                        self.popup_key(key);
+                        effects.extend(self.popup_key(key));
+                    } else if self.searching {
+                        self.search_key(key);
                     } else {
                         self.plain_key(key);
                     }
                 }
                 let hint = option_hint.and_then(|hint| self.hint_at_option(&hint));
-                hint.into_iter().collect()
+                effects.extend(hint);
+                effects
             }
         }
     }
@@ -1082,63 +1171,19 @@ impl App {
             | Action::SelectLast => self.move_to(action),
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
+            Action::Close => self.sheet_scroll = None,
+            // Behind a sheet, nothing folds.
+            Action::Fold if self.shows_sheet() => {}
             Action::Open => return self.on_page(outline::Outline::open),
             Action::Fold => return self.on_page(outline::Outline::fold),
             Action::NextPageTab => return self.turn_page(1),
             Action::PreviousPageTab => return self.turn_page(-1),
+            Action::SearchPage => self.start_search(),
+            Action::FilterPage => self.open_filters(),
+            Action::OpenLink => return self.open_link().into_iter().collect(),
             action => self.not_yet(&action.description()),
         }
         Vec::new()
-    }
-
-    /// The outline page that is open, if the View is one.
-    fn page(&self) -> Option<outline::Outline> {
-        (self.view == Some(View::NeedsYou)).then(|| self.view().needs_you())
-    }
-
-    /// Has the outline page that has the focus act on its selection.
-    fn on_page(
-        &mut self,
-        act: impl Fn(&outline::Outline, &mut Option<Target>) -> Option<PageOutcome>,
-    ) -> Vec<Effect> {
-        let Some(page) = self.page().filter(|_| self.focus == Focus::Page) else {
-            return Vec::new();
-        };
-        match act(&page, &mut self.page_selection) {
-            Some(outcome) => self.page_outcome(outcome),
-            None => Vec::new(),
-        }
-    }
-
-    fn turn_page(&mut self, by: isize) -> Vec<Effect> {
-        self.on_page(|page, _| page.turn(by))
-    }
-
-    fn move_on_page(&mut self, to: Move) {
-        if let Some(page) = self.page() {
-            page.go(&mut self.page_selection, to);
-        }
-    }
-
-    fn click_page(&mut self, part: Part) -> Vec<Effect> {
-        self.set_focus(Focus::Page);
-        self.on_page(|page, selection| page.click(selection, part.clone()))
-    }
-
-    fn page_outcome(&mut self, outcome: PageOutcome) -> Vec<Effect> {
-        match outcome {
-            // Opening never answers anything.
-            PageOutcome::Open(id) => match self.index.needs_you_thread(&id).cloned() {
-                Some(thread) => self.open_thread_anywhere(&thread),
-                None => Vec::new(),
-            },
-            PageOutcome::Fold(group) => {
-                let folded = !self.is_folded(&group, false);
-                vec![self.remember(Memory::Folded { group, folded })]
-            }
-            // Needs you has no tabs, and is the only outline page so far.
-            PageOutcome::Tab(_) => Vec::new(),
-        }
     }
 
     /// Says that something the shell has a place for doesn't exist yet.
@@ -1150,6 +1195,8 @@ impl App {
     fn plain_key(&mut self, key: KeyEvent) {
         let page = usize::from(self.conversation_size().height).max(1);
         match key.code {
+            KeyCode::PageUp if self.shows_sheet() => return self.scroll_sheet(-SHEET_PAGE),
+            KeyCode::PageDown if self.shows_sheet() => return self.scroll_sheet(SHEET_PAGE),
             KeyCode::PageUp => return self.scroll_up(page),
             KeyCode::PageDown => return self.scroll_down(page),
             KeyCode::Esc if self.focus == Focus::Panel => {
@@ -1177,6 +1224,12 @@ impl App {
     /// Moves through the sidebar's entries, or scrolls the conversation.
     fn move_to(&mut self, action: Action) {
         match (self.focus, action) {
+            (Focus::Page, _) if self.shows_sheet() => self.scroll_sheet(match action {
+                Action::SelectNext => 1,
+                Action::SelectPrevious => -1,
+                Action::SelectFirst => isize::MIN,
+                _ => isize::MAX,
+            }),
             (Focus::Page, _) => self.move_on_page(match action {
                 Action::SelectNext => Move::Next,
                 Action::SelectPrevious => Move::Previous,
@@ -1221,10 +1274,13 @@ impl App {
     /// Opens an entry of the sidebar, which for the Archived group folds or unfolds it.
     fn open_entry(&mut self, entry: Entry) -> Vec<Effect> {
         match entry {
-            Entry::View(view) => self.show(view),
+            Entry::View(view) => match view.page() {
+                Some(page) => self.open_route(PageRoute::page(page)),
+                None => self.show(view),
+            },
             Entry::NewThread => self.new_thread(),
             Entry::Palette => {
-                self.not_yet("The Command Palette");
+                self.open_picker(PickerKind::Commands);
                 Vec::new()
             }
             Entry::Archived => self.fold_archived(),

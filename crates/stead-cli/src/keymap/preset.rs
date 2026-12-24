@@ -6,6 +6,8 @@
 //! `n`, which is the next Tab, and `(`, `)`, `w` and `'` are tmux's keys for the same moves between
 //! its sessions and windows.
 
+use stead_protocol::request::Page;
+
 use super::action::Action;
 use super::config::Preset;
 use super::{ComposerMode, Context};
@@ -108,6 +110,13 @@ const LISTS_AND_POPUPS: Contexts = &[
     Context::Page,
     Context::Popup,
 ];
+/// The pages that have a search, filters and links.
+const PAGES: Contexts = &[
+    Context::OnPage(Page::Workflows),
+    Context::OnPage(Page::PullRequests),
+    Context::OnPage(Page::Issues),
+    Context::OnPage(Page::Usage),
+];
 const COMPOSER: Contexts = &[INSERT, NORMAL, EMACS];
 const WRITING: Contexts = &[INSERT, EMACS];
 const THREAD: Contexts = &[Context::Conversation, INSERT, NORMAL, EMACS];
@@ -137,6 +146,10 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Page], "Right", Action::NextPageTab),
     (&[Context::Page], "S-Tab", Action::PreviousPageTab),
     (&[Context::Page], "Left", Action::PreviousPageTab),
+    (PAGES, "/", Action::SearchPage),
+    (PAGES, "F", Action::FilterPage),
+    (PAGES, "o", Action::OpenLink),
+    (PAGES, "Esc", Action::Close),
     (&[Context::Sidebar], "D", Action::ArchiveOrDeleteThread),
     (&[Context::Popup], "Esc", Action::Close),
     (&[Context::Conversation], "g g", Action::SelectFirst),
