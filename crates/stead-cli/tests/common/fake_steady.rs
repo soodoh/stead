@@ -18,17 +18,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use stead_cli::build;
-use stead_client::{Backoff, Client, ClientConfig, Connection};
+use stead_client::{Backoff, Client, ClientConfig, Connection, Keepalive};
 use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestError};
 use stead_protocol::server::{
-    BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
-    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, EnvironmentIndexHead,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
+    RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig, ServerSession,
+    TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot,
+    ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -129,6 +130,15 @@ impl TerminalSource for Core {
     fn resize_terminal_view(&mut self, _: TerminalViewId, _: &TerminalId, _: TerminalSize) {}
 
     fn terminal_input(&mut self, _: TerminalViewId, _: &TerminalId, _: Vec<u8>) {}
+
+    fn resync_terminal_view(
+        &mut self,
+        _: TerminalViewId,
+        _: TerminalViewId,
+        _: &TerminalId,
+    ) -> Option<TerminalSnapshot> {
+        None
+    }
 
     fn detach_terminal(&mut self, _: TerminalViewId, _: &TerminalId) {}
 }
@@ -302,6 +312,7 @@ impl Shared {
             capabilities: Capabilities::new(),
             listener: Listener::Local,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+            outbound_queue_bytes: DEFAULT_OUTBOUND_QUEUE_BYTES,
         };
         let nonce = Nonce::from_bytes([7; Nonce::LEN]);
         let served = Arc::new(Served {
@@ -398,7 +409,8 @@ impl FakeSteady {
         }
     }
 
-    /// A `stead-client` connected in memory, which reconnects at once when it is dropped.
+    /// A `stead-client` connected in memory, which reconnects at once when it is dropped. It
+    /// never pings by itself, so that [`requests`](Self::requests) holds only what the app asked.
     pub fn client(&self) -> Client {
         let shared = Arc::clone(&self.shared);
         let config = ClientConfig::local(self.shared.build.clone(), ClientKind::Stead);
@@ -409,7 +421,10 @@ impl FakeSteady {
         Client::with_dialer(config, backoff, move || {
             let (ours, theirs) = UnixStream::pair()?;
             shared.serve(theirs)?;
-            Connection::unix(ours)
+            Ok(Connection::unix(ours)?.with_keepalive(Keepalive {
+                ping_after: Duration::MAX,
+                dead_after: Duration::MAX,
+            }))
         })
     }
 

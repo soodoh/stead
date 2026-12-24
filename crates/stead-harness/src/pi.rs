@@ -9,6 +9,11 @@
 //! version, the session pi is in and the id of each message's session entry, none of which pi's
 //! own wire has, and it carries out a Rewind. pi refuses to start when it can't load it.
 //!
+//! It also gives the agent `ask_user_question`, because pi has no tool to ask the user with. One
+//! call asks all its questions in one `input` dialog, as JSON, so that it is one request here. In
+//! RPC mode it takes the place of another extension's tool of that name. pi's own TUI doesn't get
+//! it, so there an installed extension's tool works as usual.
+//!
 //! # Anchors
 //!
 //! A `pi_entry_id` anchor names an entry of the Harness session. pi adds a message to the session
@@ -25,6 +30,27 @@
 //!
 //! A Turn goes on until pi settles, over retries, compactions and queued messages. A message sent
 //! into a Turn that is interrupted before pi takes it starts the next one.
+//!
+//! # Taking messages back
+//!
+//! pi gives the messages it hasn't taken back only all together, with `clear_queue`. To withdraw
+//! one, the adapter has them all given back and sends the others again. An interrupt has them
+//! given back too: pi would otherwise add the next one to the session and stop without answering
+//! it. That goes for one queued behind a prompt that pi still prepares, such as by compacting the
+//! context: pi carries the abort out only once the run starts, and takes the message before.
+//!
+//! Three things keep a message from being lost or read twice:
+//!
+//! - pi works on everything it is sent at once, so `clear_queue` overtakes a message that pi
+//!   hasn't acknowledged. It waits until pi has acknowledged them all, but not for long: pi
+//!   acknowledges an extension's command only once its handler returns, which can be after the
+//!   Turn.
+//! - What pi gives back is sent again, and anything newer sent, only after pi's answer.
+//! - pi takes messages when a run starts and between two steps, all of them at once if it is set
+//!   to, and announces them one by one before the model answers. A compaction, an extension or an
+//!   image can hold that up. In between, `clear_queue` gives back messages that the agent reads all
+//!   the same. A withdrawal waits until the model answers. Messages that pi gave back in between
+//!   after all are sent again only then, without the ones that pi has announced.
 
 mod dialog;
 mod launch;
@@ -38,13 +64,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
+use crate::adapter::{
+    Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError, WriteBytes,
+};
 use crate::blocks::BlockKind;
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, Cost, Event, EventKind, NativeSessionId, NoticeLevel, SwitchCause, ToolCallId,
-    ToolCallStatus, TurnOutcome,
+    ToolCallStatus, TurnOutcome, WithdrawalOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
@@ -56,7 +84,8 @@ use crate::version_notice::SessionVersionNotice;
 
 pub use reader::{PiEntries, PiReader};
 
-use wire::{Dialog, StopReason, WireEvent};
+use dialog::Ask;
+use wire::{StopReason, WireEvent};
 
 /// Drives one pi process.
 ///
@@ -95,10 +124,8 @@ pub struct PiAdapter {
     /// What was used since the last Turn ended. pi can compact the context for a prompt before it
     /// starts on it.
     usage: UsageTotal,
-    /// Whether the running Turn is being interrupted.
+    /// Whether the Turn that pi runs, or is known to prepare, is being interrupted.
     interrupting: bool,
-    /// Whether the next Turn is to be interrupted as soon as pi has started it.
-    interrupt_due: bool,
     message: Option<StreamingMessage>,
     held: Option<HeldMessage>,
     /// The entry of the last assistant message.
@@ -109,6 +136,51 @@ pub struct PiAdapter {
     open_calls: BTreeMap<String, OpenCall>,
     dialogs: Vec<OpenDialog>,
     outputs: VecDeque<AdapterOutput>,
+    // The fields below came later. A process can outlive the Steady that started it, so a state
+    // saved without them still has to load.
+    /// Withdrawals without an outcome.
+    #[serde(default)]
+    withdrawals: Vec<Withdrawal>,
+    /// Messages pi gave back, which are to be sent again in this order.
+    #[serde(default)]
+    returned: Vec<Prompt>,
+    /// Whether pi may have taken messages that it still counts as queued: from the start of a run,
+    /// or the end of a step, until the model answers.
+    #[serde(default)]
+    is_taking: bool,
+    /// Messages that an interrupt came after, but that pi has yet to say what it does with. A Turn
+    /// that one of them starts is to be interrupted too.
+    #[serde(default)]
+    interrupted: Vec<CommandId>,
+    /// An interrupt that waits until pi has acknowledged the messages it may have to give back, or
+    /// takes too long to.
+    #[serde(default)]
+    due_abort: Option<Abort>,
+    /// When to stop waiting for pi to acknowledge what it was sent. It is set by the first tick
+    /// after something started to wait.
+    #[serde(default)]
+    answer_deadline: Option<ClockTick>,
+}
+
+/// How long an interrupt or a withdrawal waits for pi to acknowledge what it was sent. pi takes
+/// milliseconds, unless an extension holds it up.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Abort {
+    /// The interrupt it is for, or `None` when the adapter repeats one for a Turn that had yet to
+    /// start.
+    command_id: Option<CommandId>,
+}
+
+/// A command to take a message back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Withdrawal {
+    command_id: CommandId,
+    /// The command that sent the message.
+    steer: CommandId,
+    /// Whether pi was asked to clear its queues for it.
+    asked: bool,
 }
 
 /// A request the adapter sent.
@@ -165,6 +237,23 @@ struct Prompt {
     steer: bool,
     /// Whether pi has said what it does with it.
     answered: bool,
+    /// Whether pi hasn't for so long that nothing waits for it any more.
+    #[serde(default)]
+    is_overdue: bool,
+    /// Whether it is an extension's message that pi gave back, so `command_id` is the adapter's
+    /// own.
+    #[serde(default)]
+    from_extension: bool,
+    /// The text it had in pi's queue, once pi gave it back.
+    #[serde(default)]
+    queued_as: String,
+}
+
+impl Prompt {
+    /// Steady's command that sent it, if one did.
+    fn sender(&self) -> Option<CommandId> {
+        (!self.from_extension).then(|| self.command_id.clone())
+    }
 }
 
 /// The adapter's copy of one of pi's message queues.
@@ -335,7 +424,9 @@ struct OpenCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OpenDialog {
     id: String,
-    dialog: Dialog,
+    // The name it had when it could only be a dialog, which saved states still have.
+    #[serde(rename = "dialog")]
+    ask: Ask,
     /// When pi stops waiting. A dialog with a timeout gets it with the first tick after it opened.
     expires_at: Option<ClockTick>,
 }
@@ -363,7 +454,6 @@ impl PiAdapter {
             turn: None,
             usage: UsageTotal::default(),
             interrupting: false,
-            interrupt_due: false,
             message: None,
             held: None,
             calls_anchor: None,
@@ -371,6 +461,12 @@ impl PiAdapter {
             open_calls: BTreeMap::new(),
             dialogs: Vec::new(),
             outputs: VecDeque::new(),
+            withdrawals: Vec::new(),
+            returned: Vec::new(),
+            is_taking: false,
+            interrupted: Vec::new(),
+            due_abort: None,
+            answer_deadline: None,
         };
         adapter.request_own(Request::State, |id| json!({"id": id, "type": "get_state"}));
         adapter
@@ -428,10 +524,14 @@ impl PiAdapter {
 
     /// Sends a request of the adapter's own.
     fn request_own(&mut self, request: Request, record: impl FnOnce(&str) -> Value) {
-        self.requests_sent += 1;
-        let id = format!("stead-{}", self.requests_sent);
+        let id = self.own_id();
         self.write_own(&record(&id));
         self.requests.insert(id, request);
+    }
+
+    fn own_id(&mut self) -> String {
+        self.requests_sent += 1;
+        format!("stead-{}", self.requests_sent)
     }
 
     fn handle_line(&mut self, line: &[u8]) {
@@ -448,11 +548,18 @@ impl PiAdapter {
         };
         match event {
             WireEvent::Response(response) => self.handle_response(response, raw),
-            WireEvent::AgentStart => self.ensure_turn(),
+            WireEvent::AgentStart => {
+                self.is_taking = true;
+                self.ensure_turn();
+            }
             WireEvent::AgentSettled { aborted } => self.finish_turn(aborted),
             WireEvent::MessageStart { message } => {
                 self.release_held(None);
+                if let wire::Message::User(message) = &message {
+                    self.recognize_returned(&wire::queued_text(&message.content));
+                }
                 if let wire::Message::Assistant(message) = message {
+                    self.is_taking = false;
                     self.ensure_turn();
                     self.close_message();
                     self.message = Some(StreamingMessage {
@@ -526,7 +633,14 @@ impl PiAdapter {
             } => self.handle_extension_error(&extension_path, error),
             WireEvent::ExtensionUiRequest { id } => self.handle_ui_request(id, raw),
             // The entry of a message that ends one of these was named before.
-            WireEvent::AgentEnd | WireEvent::TurnEnd => self.release_held(None),
+            WireEvent::TurnEnd => {
+                self.release_held(None);
+                self.is_taking = true;
+            }
+            WireEvent::AgentEnd => {
+                self.release_held(None);
+                self.is_taking = false;
+            }
             WireEvent::TurnStart
             | WireEvent::AutoRetryEnd
             | WireEvent::AutoRetryStart
@@ -538,6 +652,7 @@ impl PiAdapter {
             | WireEvent::SummarizationRetryScheduled
             | WireEvent::ThinkingLevelChanged => {}
         }
+        self.send_deferred();
     }
 
     fn handle_response(&mut self, response: wire::Response, raw: Value) {
@@ -554,16 +669,18 @@ impl PiAdapter {
         {
             self.prompts[at].answered = true;
             self.handle_prompt_response(at, result);
-            self.interrupt_due &= self.is_turn_due();
+            self.interrupted
+                .retain(|interrupted| interrupted.as_str() != id);
+            self.interrupting &= self.may_be_running();
+            self.interrupt_starting();
             self.reclaim_queued();
         } else if let Some(request) = self.requests.remove(&id) {
             self.handle_request_response(request, result);
         } else if let Some(after) = self.entry_requests.remove(&id) {
             self.put_out_entries(CommandId::new(id), after, result);
         } else {
-            return self.emit_unrecognized(wire::wire_type(&raw), raw);
+            self.emit_unrecognized(wire::wire_type(&raw), raw);
         }
-        self.send_deferred();
     }
 
     /// Puts out pi's answer to [`request_entries`](Self::request_entries). One it refused says
@@ -598,10 +715,11 @@ impl PiAdapter {
         match disposition {
             Some("started") => {
                 let command_id = self.prompts[at].command_id.clone();
-                self.next_messages.push_back(Some(command_id));
-                if std::mem::take(&mut self.interrupt_due) {
+                self.next_messages.push_back(Some(command_id.clone()));
+                // The others can only be queued into the Turn that starts now.
+                if std::mem::take(&mut self.interrupted).contains(&command_id) {
                     self.interrupting = true;
-                    self.request_own(Request::Abort, |id| json!({"id": id, "type": "abort"}));
+                    self.due_abort.get_or_insert(Abort { command_id: None });
                 }
                 return;
             }
@@ -639,7 +757,7 @@ impl PiAdapter {
         self.emit(
             None,
             EventKind::UserMessage {
-                command_id: Some(prompt.command_id),
+                command_id: prompt.sender(),
                 content: prompt.content,
             },
         );
@@ -680,11 +798,11 @@ impl PiAdapter {
             }
             Request::ClearQueues => {
                 self.exclusive = None;
-                let count = |queue: &str| match &result {
-                    Ok(data) => data[queue].as_array().map_or(0, Vec::len),
-                    Err(_) => 0,
-                };
-                self.resend_last(count("steering") + count("followUp"));
+                if let Ok(queues) = &result {
+                    self.take_back(queues);
+                }
+                // Only the messages that were on their way back made it look busy.
+                self.interrupting &= self.may_be_running();
             }
             Request::Rewind => match self.exclusive.take() {
                 Some(Exclusive::Rewind { error: failed }) => error = error.or(failed),
@@ -809,8 +927,8 @@ impl PiAdapter {
     }
 
     fn handle_ui_request(&mut self, id: String, raw: Value) {
-        if let Ok(dialog) = Dialog::deserialize(&raw) {
-            return self.open_dialog(id, dialog);
+        if let Some(ask) = Ask::read(&raw) {
+            return self.open_dialog(id, ask);
         }
         match wire::UiRequest::deserialize(&raw) {
             Ok(wire::UiRequest::Notify {
@@ -841,15 +959,17 @@ impl PiAdapter {
         }
     }
 
-    fn open_dialog(&mut self, id: String, dialog: Dialog) {
+    fn open_dialog(&mut self, id: String, ask: Ask) {
         // An aborted tool may go on to its next question, and pi can't stop before it is answered.
-        if self.interrupting || self.interrupt_due {
+        // pi doesn't say which prompt a dialog is for, so once a newer message waits for pi, the
+        // user gets to see it.
+        if self.interrupting || !self.interrupted.is_empty() && !self.awaits_newer_message() {
             return self.write_own(&wire::cancel_dialog(&id));
         }
-        self.emit(None, dialog.question(&id));
+        self.emit(None, ask.event(&id));
         self.dialogs.push(OpenDialog {
             id,
-            dialog,
+            ask,
             expires_at: None,
         });
     }
@@ -869,8 +989,8 @@ impl PiAdapter {
         let answer = match answers {
             Some(answers) => self
                 .check_answers(request_id, answers)
-                .map(|()| open.dialog.answer(&open.id, answers)),
-            None => Ok(Some(wire::cancel_dialog(&open.id))),
+                .map(|()| open.ask.answer(&open.id, answers)),
+            None => Ok(Some(open.ask.dismiss(&open.id))),
         };
         let problem = match answer {
             Ok(Some(answer)) => {
@@ -884,7 +1004,7 @@ impl PiAdapter {
         self.notice(NoticeLevel::Warning, text);
     }
 
-    fn withdraw(&mut self, id: &str) {
+    fn withdraw_dialog(&mut self, id: &str) {
         let request_id = RequestId::new(id);
         self.emit(None, EventKind::RequestWithdrawn { request_id });
     }
@@ -911,7 +1031,7 @@ impl PiAdapter {
                 continue;
             };
             let message = EventKind::UserMessage {
-                command_id: Some(command_id),
+                command_id: prompt.sender(),
                 content: prompt.content,
             };
             self.emit(None, message);
@@ -926,31 +1046,31 @@ impl PiAdapter {
             },
         };
         self.end_turn(outcome);
+        // Not in `end_turn`, which also ends the Turn of a message that never got to the model. pi
+        // can have started on another one by then.
+        self.interrupting = false;
+        self.interrupted.clear();
+        self.is_taking = false;
+        self.due_abort = None;
         self.reclaim_queued();
-        self.send_deferred();
     }
 
     /// Takes back the messages that pi left in its queues when it stopped. It would only take them
     /// with the next prompt.
     fn reclaim_queued(&mut self) {
-        let is_starting =
-            !self.next_messages.is_empty() || self.prompts.iter().any(|prompt| !prompt.answered);
+        let is_starting = !self.next_messages.is_empty() || !self.has_answered_all();
         if self.turn.is_some() || is_starting || self.exclusive.is_some() {
             return;
         }
         if self.steering.has_prompts() || self.follow_up.has_prompts() {
             self.exclusive = Some(Exclusive::ClearQueues);
-            self.request_own(
-                Request::ClearQueues,
-                |id| json!({"id": id, "type": "clear_queue"}),
-            );
+            self.request_own(Request::ClearQueues, wire::clear_queue);
         }
     }
 
     fn end_turn(&mut self, outcome: TurnOutcome) {
         let anchor = self.last_entry.take();
         self.fail_open_calls(anchor.as_ref());
-        self.interrupting = false;
         if self.turn.take().is_none() {
             return;
         }
@@ -969,21 +1089,119 @@ impl PiAdapter {
             .extend(left.into_iter().map(|message| message.command_id));
     }
 
-    /// Sends the last `count` messages that left a queue again, because pi gave them back.
-    fn resend_last(&mut self, count: usize) {
-        let at = self.next_messages.len().saturating_sub(count);
-        for command_id in self.next_messages.split_off(at).into_iter().flatten() {
-            let prompt = self
-                .prompts
-                .iter_mut()
-                .find(|prompt| prompt.command_id == command_id);
-            if let Some(prompt) = prompt {
-                prompt.answered = false;
-                let record = wire::prompt(command_id.as_str(), &prompt.content, prompt.steer);
-                // The command's own write is done, and a holder writes each only once.
-                self.write_own(&record);
+    /// Keeps the messages in pi's answer to `clear_queue`, which are the last ones that left its
+    /// queues.
+    fn take_back(&mut self, queues: &Value) {
+        let texts_in = |queue: &str| queues[queue].as_array().cloned().unwrap_or_default();
+        let steering = texts_in("steering").into_iter().map(|text| (text, true));
+        let follow_up = texts_in("followUp").into_iter().map(|text| (text, false));
+        let texts: Vec<(Value, bool)> = steering.chain(follow_up).collect();
+        let at = self.next_messages.len().saturating_sub(texts.len());
+        for (command_id, (text, steer)) in self.next_messages.split_off(at).into_iter().zip(texts) {
+            let text = text.as_str().unwrap_or_default();
+            let prompt = match command_id {
+                Some(command_id) => self.take_prompt(&command_id),
+                None => Some(Prompt {
+                    command_id: CommandId::new(self.own_id()),
+                    content: vec![ContentBlock::text(text)],
+                    steer,
+                    answered: true,
+                    is_overdue: false,
+                    from_extension: true,
+                    queued_as: String::new(),
+                }),
+            };
+            self.returned.extend(prompt.map(|prompt| Prompt {
+                queued_as: text.to_owned(),
+                ..prompt
+            }));
+        }
+    }
+
+    /// Notes that pi starts a user message with this text. If none has left a queue, it can be one
+    /// that pi had already taken when it gave it back.
+    fn recognize_returned(&mut self, text: &str) {
+        // pi adds what it did to the images in a message.
+        let is_it = |prompt: &Prompt| {
+            text.strip_prefix(&prompt.queued_as)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n"))
+        };
+        if self.next_messages.is_empty()
+            && let Some(at) = self.returned.iter().position(is_it)
+        {
+            let prompt = self.returned.remove(at);
+            self.next_messages
+                .push_back(Some(prompt.command_id.clone()));
+            self.prompts.push(prompt);
+        }
+    }
+
+    /// Sends the messages that pi gave back again.
+    fn resend_returned(&mut self) {
+        // An extension's message alone starts no Turn. In pi too, it waits for the next prompt.
+        let is_running = self.turn.is_some() || !self.prompts.is_empty();
+        let starts_turn = self.returned.iter().any(|prompt| !prompt.from_extension);
+        if !self.takes_messages() || !(is_running || starts_turn) {
+            return;
+        }
+        for mut prompt in std::mem::take(&mut self.returned) {
+            let id = prompt.command_id.as_str();
+            // The command's own write is done, and a holder writes each only once.
+            self.write_own(&wire::prompt(id, &prompt.content, prompt.steer));
+            prompt.answered = false;
+            prompt.is_overdue = false;
+            self.prompts.push(prompt);
+        }
+    }
+
+    /// Reports the withdrawals whose outcome is known without asking pi.
+    fn settle_withdrawals(&mut self) {
+        let steers = self.withdrawals.iter().map(|withdrawal| &withdrawal.steer);
+        for steer in steers.cloned().collect::<Vec<_>>() {
+            if self.take_unsent(&steer) {
+                self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
+            } else if !self.may_be_unread(&steer) {
+                self.finish_withdrawal(steer, WithdrawalOutcome::AlreadyRead);
             }
         }
+    }
+
+    fn finish_withdrawal(&mut self, steer: CommandId, outcome: WithdrawalOutcome) {
+        let before = self.withdrawals.len();
+        self.withdrawals
+            .retain(|withdrawal| withdrawal.steer != steer);
+        // Two commands can be about the same message.
+        if self.withdrawals.len() < before {
+            self.emit(None, EventKind::SteerWithdrawalFinished { steer, outcome });
+        }
+    }
+
+    /// Drops a message that pi doesn't have. Returns whether there was one.
+    fn take_unsent(&mut self, steer: &CommandId) -> bool {
+        let is_it = |prompt: &Prompt| prompt.command_id == *steer;
+        if !self.is_taking
+            && let Some(at) = self.returned.iter().position(is_it)
+        {
+            self.returned.remove(at);
+            return true;
+        }
+        let is_it = |command: &Command| command.id == *steer && is_message(&command.body);
+        if let Some(at) = self.deferred.iter().position(is_it) {
+            self.deferred.remove(at);
+            self.interrupted.retain(|interrupted| interrupted != steer);
+            return true;
+        }
+        false
+    }
+
+    /// Whether nothing says yet that pi has taken a message for good.
+    fn may_be_unread(&self, steer: &CommandId) -> bool {
+        let is_it = |prompt: &Prompt| prompt.command_id == *steer;
+        // The queues are also empty right before pi answers `clear_queue`.
+        let is_clearing = self.exclusive == Some(Exclusive::ClearQueues);
+        self.returned.iter().any(is_it)
+            || self.prompts.iter().any(is_it)
+                && (is_clearing || !self.next_messages.contains(&Some(steer.clone())))
     }
 
     fn take_prompt(&mut self, command_id: &CommandId) -> Option<Prompt> {
@@ -1012,9 +1230,8 @@ impl PiAdapter {
         match message {
             wire::Message::User(message) => {
                 let command_id = self.next_messages.pop_front().flatten();
-                if let Some(command_id) = &command_id {
-                    self.take_prompt(command_id);
-                }
+                let prompt = command_id.and_then(|command_id| self.take_prompt(&command_id));
+                let command_id = prompt.and_then(|prompt| prompt.sender());
                 self.hold("user", message.timestamp, |events| {
                     events.push(EventKind::UserMessage {
                         command_id,
@@ -1146,6 +1363,13 @@ impl PiAdapter {
             self.emit_output(call_id, format!("\n{output}"));
         }
         self.open_calls.remove(call_id);
+        // One that the user didn't answer or stop was ended by pi or another extension.
+        let asked_by_it =
+            |open: &mut OpenDialog| open.ask.call_id().is_some_and(|id| id.as_str() == call_id);
+        let unanswered: Vec<OpenDialog> = self.dialogs.extract_if(.., asked_by_it).collect();
+        for open in unanswered {
+            self.withdraw_dialog(&open.id);
+        }
         let status = if is_error {
             ToolCallStatus::Failed
         } else {
@@ -1171,18 +1395,109 @@ impl PiAdapter {
         }
     }
 
-    /// Whether pi can be sent a command now rather than once it is done with something else.
-    fn is_ready_for(&self, body: &CommandBody) -> bool {
-        let needs_idle = matches!(
-            body,
-            CommandBody::Compact { .. } | CommandBody::FreshSession | CommandBody::RewindTo { .. }
-        );
-        // pi would end the Turn for the first two, and refuse the third.
-        let is_idle = self.turn.is_none() && self.prompts.is_empty();
-        self.exclusive.is_none() && (is_idle || !needs_idle)
+    /// Whether pi can be sent a message now. While it is interrupted, it would add one to the
+    /// session unanswered. And none may overtake the messages that are to be sent again.
+    fn takes_messages(&self) -> bool {
+        let mut withdrawals = self.withdrawals.iter();
+        self.exclusive.is_none()
+            && !self.interrupting
+            && !self.awaits_interrupted_start()
+            && withdrawals.all(|w| w.asked || self.is_overdue(&w.steer))
+            && !(self.is_taking && !self.returned.is_empty())
     }
 
+    /// Whether pi has said what it does with everything it was sent.
+    fn has_answered_all(&self) -> bool {
+        self.prompts.iter().all(|prompt| prompt.answered)
+    }
+
+    /// Whether a message is still to be acknowledged, other than one that is overdue.
+    fn awaits_timely_answers(&self) -> bool {
+        let mut prompts = self.prompts.iter();
+        prompts.any(|prompt| !prompt.answered && !prompt.is_overdue)
+    }
+
+    /// The messages that pi can have queued without having said so.
+    fn possibly_queued(&self) -> impl Iterator<Item = &Prompt> {
+        // Without a run, pi prepares the first one. It says so only when it starts on it.
+        let is_starting = self.turn.is_none() && self.next_messages.is_empty();
+        let unanswered = self.prompts.iter().filter(|prompt| !prompt.answered);
+        unanswered.skip(usize::from(is_starting))
+    }
+
+    /// Whether an interrupt has to wait for acknowledgements.
+    fn holds_up_abort(&self) -> bool {
+        self.possibly_queued().any(|prompt| !prompt.is_overdue)
+    }
+
+    /// Whether pi may be about to start a Turn that is to be interrupted. It would add a message
+    /// that comes now to that Turn unanswered.
+    fn awaits_interrupted_start(&self) -> bool {
+        let mut prompts = self.prompts.iter();
+        prompts.any(|p| !p.answered && !p.is_overdue && self.interrupted.contains(&p.command_id))
+    }
+
+    /// Whether pi has yet to answer a message that it was sent and the interrupt didn't come
+    /// after.
+    fn awaits_newer_message(&self) -> bool {
+        let mut prompts = self.prompts.iter();
+        prompts.any(|p| !p.answered && !self.interrupted.contains(&p.command_id))
+    }
+
+    /// Whether pi is running or may be preparing to.
+    fn may_be_running(&self) -> bool {
+        self.turn.is_some() || !self.next_messages.is_empty() || !self.has_answered_all()
+    }
+
+    fn is_overdue(&self, id: &CommandId) -> bool {
+        let mut prompts = self.prompts.iter();
+        prompts.any(|p| p.command_id == *id && !p.answered && p.is_overdue)
+    }
+
+    /// Whether something waits for pi to acknowledge messages.
+    fn is_held_up(&self) -> bool {
+        let mut withdrawals = self.withdrawals.iter();
+        let mut deferred = self.deferred.iter();
+        let has_unsent = !self.returned.is_empty() || deferred.any(|c| is_message(&c.body));
+        self.due_abort.is_some() && self.holds_up_abort()
+            || self.awaits_timely_answers() && withdrawals.any(|w| !w.asked)
+            || self.awaits_interrupted_start() && has_unsent && !self.interrupting
+    }
+
+    /// Whether pi can be sent a command now rather than once it is done with something else.
+    fn is_ready_for(&self, body: &CommandBody) -> bool {
+        match body {
+            CommandBody::Prompt { .. } | CommandBody::Steer { .. } => self.takes_messages(),
+            // pi would end the Turn for the first two, and refuse the third.
+            CommandBody::Compact { .. }
+            | CommandBody::FreshSession
+            | CommandBody::RewindTo { .. } => {
+                self.exclusive.is_none() && self.turn.is_none() && self.prompts.is_empty()
+            }
+            _ => self.exclusive.is_none(),
+        }
+    }
+
+    /// Sends everything that waited and no longer has to.
     fn send_deferred(&mut self) {
+        if !self.holds_up_abort()
+            && let Some(abort) = self.due_abort.take()
+        {
+            self.abort(abort, Vec::new());
+        }
+        self.settle_withdrawals();
+        self.clear_for_withdrawals();
+        self.resend_returned();
+        // A steer is for the running Turn, so it can't wait behind what waits for its end.
+        if self.turn.is_some() && self.takes_messages() {
+            let is_steer = |command: &Command| matches!(command.body, CommandBody::Steer { .. });
+            let deferred = std::mem::take(&mut self.deferred).into_iter();
+            let (steers, others) = deferred.partition(is_steer);
+            self.deferred = others;
+            for steer in steers {
+                self.send(steer);
+            }
+        }
         while let Some(command) = self.deferred.front()
             && self.is_ready_for(&command.body)
         {
@@ -1191,6 +1506,33 @@ impl PiAdapter {
             };
             self.send(command);
         }
+        if !self.is_held_up() {
+            self.answer_deadline = None;
+        }
+    }
+
+    /// Has pi give back the messages it hasn't taken if one of them is to be withdrawn.
+    fn clear_for_withdrawals(&mut self) {
+        if self.exclusive.is_some() || self.is_taking || self.awaits_timely_answers() {
+            return;
+        }
+        // It can't give back one that it hasn't acknowledged.
+        let answered = self.prompts.iter().filter(|prompt| prompt.answered);
+        let answered: Vec<&CommandId> = answered.map(|prompt| &prompt.command_id).collect();
+        let mut id = None;
+        // One answer is enough for them all.
+        for withdrawal in &mut self.withdrawals {
+            if !withdrawal.asked && answered.contains(&&withdrawal.steer) {
+                withdrawal.asked = true;
+                id.get_or_insert_with(|| withdrawal.command_id.clone());
+            }
+        }
+        let Some(id) = id else {
+            return;
+        };
+        self.exclusive = Some(Exclusive::ClearQueues);
+        let record = wire::clear_queue(id.as_str());
+        self.request(id, Request::ClearQueues, &record);
     }
 
     fn send(&mut self, Command { id, body }: Command) {
@@ -1243,39 +1585,95 @@ impl PiAdapter {
             content,
             steer,
             answered: false,
+            is_overdue: false,
+            from_extension: false,
+            queued_as: String::new(),
         });
         self.write(id, &record);
+        self.resend_returned();
     }
 
-    /// Whether a prompt that pi hasn't started on may still start a Turn.
-    fn is_turn_due(&self) -> bool {
-        let starts_turn = |command: &Command| {
-            matches!(
-                command.body,
-                CommandBody::Prompt { .. } | CommandBody::Steer { .. }
-            )
-        };
-        self.turn.is_none()
-            && (self.prompts.iter().any(|prompt| !prompt.answered)
-                || self.deferred.iter().any(starts_turn))
+    /// Whether pi holds messages behind a prompt that it still prepares. It queues them only while
+    /// it works on another.
+    fn has_queued_before_start(&self) -> bool {
+        self.turn.is_none() && self.has_queued() && !self.has_answered_all()
     }
 
-    /// Aborts whatever pi is doing. A Turn that is still to come is aborted again once pi has
-    /// started it, because pi forgets an abort that comes before.
+    fn has_queued(&self) -> bool {
+        !self.steering.0.is_empty() || !self.follow_up.0.is_empty()
+    }
+
+    /// Interrupts the Turn that pi prepares again, if pi has queued a message into it since.
+    fn interrupt_starting(&mut self) {
+        let mut prompts = self.prompts.iter();
+        let is_due = prompts.any(|p| !p.answered && self.interrupted.contains(&p.command_id));
+        if is_due && self.has_queued_before_start() {
+            self.interrupting = true;
+            if self.exclusive.is_none() {
+                self.due_abort.get_or_insert(Abort { command_id: None });
+            }
+        }
+    }
+
+    /// Aborts whatever pi is doing, once pi has acknowledged the messages sent into the Turn or
+    /// takes too long to. A Turn that is still to come is aborted again once pi has started it,
+    /// because pi forgets an abort that comes before it prepares the prompt.
     fn interrupt(&mut self, id: CommandId) {
-        self.interrupting = self.turn.is_some() || !self.next_messages.is_empty();
-        self.interrupt_due = self.is_turn_due();
+        self.interrupting =
+            self.turn.is_some() || !self.next_messages.is_empty() || self.has_queued_before_start();
+        self.interrupted.clear();
+        if self.turn.is_none() {
+            let unanswered = self.prompts.iter().filter(|prompt| !prompt.answered);
+            let deferred = self.deferred.iter().filter(|c| is_message(&c.body));
+            let ids = unanswered.map(|prompt| &prompt.command_id);
+            self.interrupted = ids.chain(deferred.map(|c| &c.id)).cloned().collect();
+        }
         // pi can't stop while a tool waits for an answer, so they are closed with it.
         let mut bytes = Vec::new();
         for open in std::mem::take(&mut self.dialogs) {
             bytes.extend(jsonl::line(&wire::cancel_dialog(&open.id)));
-            self.withdraw(&open.id);
+            self.withdraw_dialog(&open.id);
         }
-        bytes.extend(jsonl::line(&json!({"id": id, "type": "abort"})));
-        self.requests.insert(id.to_string(), Request::Abort);
-        self.outputs
-            .push_back(AdapterOutput::write_for_command(id, bytes));
+        // The user who asks again doesn't want to wait.
+        let is_repeated = self.due_abort.take().is_some();
+        let abort = Abort {
+            command_id: Some(id),
+        };
+        if self.holds_up_abort() && !is_repeated {
+            self.due_abort = Some(abort);
+            if !bytes.is_empty() {
+                self.outputs.push_back(AdapterOutput::write_protocol(bytes));
+            }
+            return;
+        }
+        self.abort(abort, bytes);
     }
+
+    /// Writes an `abort` behind these `bytes`, after having pi give back the messages it would
+    /// add to the session unanswered.
+    fn abort(&mut self, Abort { command_id }: Abort, mut bytes: Vec<u8>) {
+        let has_queued =
+            self.interrupting && self.has_queued() || self.possibly_queued().next().is_some();
+        if has_queued && self.exclusive.is_none() {
+            let clear_id = self.own_id();
+            bytes.extend(jsonl::line(&wire::clear_queue(&clear_id)));
+            self.requests.insert(clear_id, Request::ClearQueues);
+            self.exclusive = Some(Exclusive::ClearQueues);
+        }
+        let id = match &command_id {
+            Some(command_id) => command_id.to_string(),
+            None => self.own_id(),
+        };
+        bytes.extend(jsonl::line(&json!({"id": id, "type": "abort"})));
+        self.requests.insert(id, Request::Abort);
+        self.outputs
+            .push_back(AdapterOutput::WriteBytes(WriteBytes { command_id, bytes }));
+    }
+}
+
+/// Whether the command sends a message to the agent.
+fn is_message(body: &CommandBody) -> bool {
+    matches!(body, CommandBody::Prompt { .. } | CommandBody::Steer { .. })
 }
 
 impl Adapter for PiAdapter {
@@ -1291,6 +1689,8 @@ impl Adapter for PiAdapter {
             Capability::PathAttachments,
             Capability::NativeAttachments,
             Capability::Steer,
+            Capability::WithdrawSteer,
+            Capability::ReportsSteerRead,
             Capability::Questions,
             Capability::FullAccess,
             Capability::Compact,
@@ -1339,7 +1739,7 @@ impl Adapter for PiAdapter {
     fn open_requests(&self) -> Vec<Event> {
         self.dialogs
             .iter()
-            .map(|open| Event::new(open.dialog.question(&open.id)))
+            .map(|open| Event::new(open.ask.event(&open.id)))
             .collect()
     }
 
@@ -1362,9 +1762,13 @@ impl Adapter for PiAdapter {
             CommandBody::DismissQuestion { request_id } => {
                 self.answer_dialog(command.id, &request_id, None);
             }
-            // It is for the running Turn, so it can't wait behind what waits for its end.
-            CommandBody::Steer { .. } if self.turn.is_some() && self.exclusive.is_none() => {
-                self.send(command);
+            CommandBody::WithdrawSteer { steer } => {
+                self.withdrawals.push(Withdrawal {
+                    command_id: command.id,
+                    steer,
+                    asked: false,
+                });
+                self.send_deferred();
             }
             CommandBody::Prompt { .. }
             | CommandBody::Steer { .. }
@@ -1388,10 +1792,22 @@ impl Adapter for PiAdapter {
         }
     }
 
-    /// Withdraws the dialogs that pi has stopped waiting for.
+    /// Withdraws the dialogs that pi has stopped waiting for, and stops waiting for messages that
+    /// pi takes too long to acknowledge.
     fn tick(&mut self, now: ClockTick) {
+        if self.is_held_up() {
+            let deadline = self.answer_deadline;
+            let deadline = deadline.or_else(|| now.checked_add(ANSWER_PATIENCE));
+            self.answer_deadline = deadline;
+            if deadline.is_some_and(|deadline| deadline <= now) {
+                for prompt in &mut self.prompts {
+                    prompt.is_overdue |= !prompt.answered;
+                }
+                self.send_deferred();
+            }
+        }
         for open in &mut self.dialogs {
-            if let Some(timeout) = open.dialog.timeout()
+            if let Some(timeout) = open.ask.timeout()
                 && open.expires_at.is_none()
             {
                 let timeout = Duration::from_millis(timeout);
@@ -1402,17 +1818,21 @@ impl Adapter for PiAdapter {
             |open: &mut OpenDialog| open.expires_at.is_some_and(|expires_at| expires_at <= now);
         let expired: Vec<OpenDialog> = self.dialogs.extract_if(.., has_expired).collect();
         for open in expired {
-            self.withdraw(&open.id);
+            self.withdraw_dialog(&open.id);
         }
     }
 
     fn next_tick(&self) -> Option<ClockTick> {
-        // One whose timeout isn't counting yet needs the time at once.
+        // A timeout that isn't counting yet needs the time at once.
         const AT_ONCE: ClockTick = ClockTick::from_unix_millis(0);
+        let answer = self
+            .is_held_up()
+            .then(|| self.answer_deadline.unwrap_or(AT_ONCE));
         self.dialogs
             .iter()
-            .filter(|open| open.dialog.timeout().is_some())
+            .filter(|open| open.ask.timeout().is_some())
             .map(|open| open.expires_at.unwrap_or(AT_ONCE))
+            .chain(answer)
             .min()
     }
 
@@ -1427,7 +1847,13 @@ impl Adapter for PiAdapter {
         self.release_held(None);
         self.close_message();
         for open in std::mem::take(&mut self.dialogs) {
-            self.withdraw(&open.id);
+            self.withdraw_dialog(&open.id);
+        }
+        self.settle_withdrawals();
+        // Nothing can read the rest any more.
+        while let Some(withdrawal) = self.withdrawals.first() {
+            let steer = withdrawal.steer.clone();
+            self.finish_withdrawal(steer, WithdrawalOutcome::Withdrawn);
         }
         self.end_turn(TurnOutcome::Failed {
             error: "pi's output ended before the Turn finished".to_owned(),

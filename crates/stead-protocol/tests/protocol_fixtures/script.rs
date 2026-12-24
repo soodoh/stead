@@ -40,7 +40,10 @@
 //!     server run plays it.
 //!
 //!   `server` may also set `snapshot_chunk_bytes`, the session's snapshot chunk budget; 1
-//!   puts each item in a chunk of its own.
+//!   puts each item in a chunk of its own. And it may set `outbound_queue_bytes`, how many
+//!   bytes of frames may wait for the client before a subscription falls behind. A frame counts
+//!   for one byte more than its JSON, and a binary one for five more than its bytes, but each
+//!   for at least 256.
 //!
 //!   Apart from the Thread logs and the Terminals, the in-memory storage starts empty. Its
 //!   request handler answers `test_increment` by adding one to a counter, and any other
@@ -52,6 +55,10 @@
 //!   `bytes`.
 //! - `client_stream`: the client sends a binary stream frame, likewise.
 //! - `server_closes`: the server closes the connection.
+//! - `client_stops_reading`: the client reads nothing until the next `server` or
+//!   `server_stream` step, so the frames the server has for it wait in its queue. The client may
+//!   still send frames meanwhile. Without this step, a script has the server send everything it
+//!   has before the client sends a frame.
 //! - `append`: Steady appends `entries` (in seq order) to the log of `thread_id`, then tells
 //!   the session the log grew. With no entries, it only tells the session, as a spurious
 //!   wake-up would.
@@ -103,7 +110,8 @@
 //! The server run skips `client_event` and `client_thread_log` steps and the actions that only
 //! drive the client; the client run skips `append`, `replace_thread_log`, the three
 //! `_environment_index` steps, `terminal_output` and `other_view_resizes`, which only drive
-//! Steady, and `advance_clock`, since the client's clock only paces its reconnects.
+//! Steady, `client_stops_reading`, since only the server can tell, and `advance_clock`, since the
+//! client's clock only paces its reconnects.
 #![allow(
     dead_code,
     reason = "the server run (stead-protocol) and the client run (stead-client) each read only their side's fields"
@@ -232,6 +240,8 @@ pub struct ServerSetup {
     pub listener: ListenerSetup,
     #[serde(default)]
     pub snapshot_chunk_bytes: Option<usize>,
+    #[serde(default)]
+    pub outbound_queue_bytes: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -269,6 +279,7 @@ pub enum Step {
         bytes: Hex,
     },
     ServerCloses,
+    ClientStopsReading,
     Append {
         thread_id: ThreadId,
         entries: Vec<Entry>,

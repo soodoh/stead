@@ -70,6 +70,10 @@ All of these are **[docs]**.
 
 - `priority: "now"` with a `uuid` and `origin: {"kind": "human"}` moves a running command to the background, and Claude reads the message in the same Turn. Without the origin, it waits for the command and the Turn ends as aborted. **[tested]** 2.1.353, with a command but not a Subagent
 - `priority: "next"` is read at the next tool boundary of the running Turn, as a message without a priority is. `later` waits for the next Turn. **[tested]** 2.1.348
+- `command_lifecycle` names a sent message by its uuid: `queued`, then `started` once Claude takes it, then `completed` or `cancelled`. T3 also handles `discarded` and `refused` **[T3]**. A message read in the middle of a Turn is echoed before its `started`, and one that starts a Turn after it. **[tested]** 2.1.348
+- After an interrupt, a message that was already read gets `cancelled` too. **[tested]** 2.1.348
+- `cancel_async_message` withdraws one unread message, with a `cancelled` frame before the answer. `cancelled: false` doesn't always mean that the message was read: one withdrawn right after it was sent is still dropped, with the `cancelled` frame after the answer. **[tested]** 2.1.348
+- Unread messages that start a Turn together are joined: each is echoed under its own uuid, but the last echo holds the text of them all. **[tested]** 2.1.348
 - `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353
 - An interrupt leaves background commands running. `/clear` leaves them running inside the new session. **[tested]** 2.1.353
 - When a background task ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353
@@ -77,15 +81,49 @@ All of these are **[docs]**.
 - A scheduled wake-up is in no list of running work, only in its own tool result. **[T3]**
 - Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
 
+## Codex
+
+These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agent is under [Particular agents](#particular-agents).
+
+- **Sessions:** a revert starts a new rollout, `rollout-<time>-<session>_<rollout>.jsonl`, and leaves the old one as it is. It numbers its records from the cut, so the ordinals of what it discarded are used again, and it is dated from the revert, not from the session's start. A revert to before the session's first Turn doesn't name the old rollout at all. **[docs]** 0.180.0, `thread-store/src/local/revert_thread.rs` and `paginated_fork.rs`
+- **Sessions:** the process that writes a session holds a lock on `thread-writer-locks/<session>.lock`. **[tested]** 0.180.0
+- **Sessions:** `codex migrate-rollouts --apply` rewrites older rollouts with numbered records. A Subagent without a compaction gets a `subagent_history_start_ordinal` past its last record, so Codex and stead's reader show nothing of it. A fork of a Subagent gets no `history_base`, so stead's reader also shows what it copied from the Subagent's parent. **[docs]** 0.180.0, `thread-store/src/local/rollout_migration.rs`, `rollout_migration/canonicalizer.rs` and `publish.rs`
+- **Turns:** Codex before 0.100 stores no start or end of a Turn, only `turn_aborted`. **[docs]** `core/src/rollout/policy.rs` at 0.98.0 and 0.100.0
+- **Turns:** a `!` command in an idle session is stored with the start and end of a Turn. **[docs]** 0.180.0, `core/src/tasks/user_shell.rs`
+- **Turns:** `thread_rolled_back.num_turns` counts the user's messages. Compactions and `!` commands after the last of them go with it. **[docs]** 0.110.0 and 0.180.0, `tui/src/app_backtrack.rs` and `core/src/context_manager/history.rs`
+- **Turns:** the TUI counts only the prompts it shows. Core and app-server also count a `/review`, which leaves a `user` message for the model and no `user_message` event. **[docs]** 0.110.0, `core/src/tasks/review.rs` and `app-server-protocol/src/protocol/thread_history.rs`
+- **Tools:** up to 0.140, a rollout by default says only in the output the model gets that a command failed. The part before `Output:` has a line `Process exited with code N` for `exec_command` and `Exit code: N` for `shell_command`. `shell` gives JSON with `metadata.exit_code`. A call that was rejected, aborted or never started gets a fixed text instead. **[docs]** 0.80.0, 0.110.0 and 0.140.0, `core/src/tools/` (`mod.rs`, `events.rs`, `parallel.rs`, `handlers/`) and `rollout/policy.rs`
+- **Subagents:** an older Subagent's rollout starts with a copy of its parent's history, up to its own first Turn. **[tested]** 0.110.0
+- **Subagents:** the reviewer of `/review` is a session with a `parent_thread_id`, but no record of the parent names it. **[docs]** 0.180.0, `core/src/codex_delegate.rs`
+- **Subagents:** in multi-agent v2, a task is a `response_item` of type `agent_message` whose text starts with `Message Type: NEW_TASK`. Its payload is readable if the parent called the tool from Code Mode, or directly with an empty `encrypted_function_args`. Other direct calls encrypt it. **[docs]** 0.180.0, `protocol/src/protocol.rs`, `core/src/context/inter_agent_message.rs`, `core/src/tools/router.rs` and `core/src/tools/handlers/multi_agents_v2.rs`
+- **Subagents:** older versions store a v2 task differently: 0.130 as an `assistant` message whose text is JSON with `author`, `recipient`, `content` and `trigger_turn`, and 0.140 as an `inter_agent_communication` record with those fields. **[docs]** 0.130.0 and 0.140.0, `protocol/src/protocol.rs` and `core/src/session/mod.rs`
+- **Subagents:** a v2 Subagent's rollout can start with records copied from its parent. Its own start at `subagent_history_start_ordinal`, and Codex doesn't show the ones before. A fork of the Subagent continues that rollout without repeating the ordinal. **[docs]** 0.180.0, `core/src/agent/history.rs` and `thread-store/src/local/thread_history_materialization.rs`
+
 ## pi
 
 - **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**
 - **Tools:** the first prompt waits up to 10 s for MCP servers, but only for `direct` ones. **[docs]**
 - **Tools:** a server named `stead` in the user's `mcp.json` wins over the extension's, and `--no-mcp` removes both. **[docs]**
+- **Tools:** of several extensions' tools with one name, pi takes the one of the first extension, whenever each registered its own. `--extension` flags come first, in their order, and installed extensions after them. If two have registered the same name by the time they have loaded, pi refuses to start ("Tool … conflicts with …"). From `session_start` on, it says nothing. **[tested]** 1.10.0
+- **Tools:** a session remembers which tools were turned off in it. After a resume, another extension's tool with the name of one of those stays inactive too, until `setActiveTools` names it. Navigating the session tree brings back the tools that were active at the target, right before `session_tree`. **[tested]** 1.10.0
+- **Tools:** with `codemode.mode: "only"`, a tool with `exposure: "direct"` isn't declared to the model. One with `"model-only"` is, and scripts can't call it. **[tested]** 1.10.0
+- **Tools:** an extension learns the mode (`tui`, `rpc`, `json` or `print`) only with `session_start`, not while it loads. **[docs]** 1.10.0
 - **Questions:** pi has no question tool. Extensions can open four blocking dialogs: `select`, `confirm`, `input` and `editor`. A `select` option is a plain string. **[docs]**
 - **Questions:** a dialog can have a timeout, after which pi answers it itself. **[docs]**
+- **Questions:** a dialog's request has its own id and nothing that names the prompt or Turn it is for. **[docs]** 1.10.0
+- **Questions:** a dialog that gets the tool's `signal` closes when the agent is aborted. Nothing on the wire says so until the tool call ends. **[docs]** 1.10.0
 - **Turns:** wait for `agent_settled`. Retries, compaction and queued messages can follow `agent_end`. **[docs]**
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
+- **Steering:** pi handles RPC lines concurrently, so `clear_queue` or `abort` overtakes a prompt it hasn't acknowledged. **[tested]** 1.10.0
+- **Steering:** an `abort` while a tool runs adds the next queued steer to the session, and pi stops without answering it. A prompt sent before `agent_settled` ends up the same way. **[tested]** 1.10.0
+- **Steering:** pi queues steers while it still prepares a prompt, such as by compacting the context, and answers that prompt only once it is prepared. An `abort` meanwhile is carried out when the run starts, after pi has taken a queued steer. **[tested]** 1.10.0. One that arrives before the preparation, such as during an extension's `input` handler, is forgotten. **[docs]** 1.10.0
+- **Steering:** pi answers a `prompt` that is an extension's command only once the handler returns. One that calls `ctx.waitForIdle()` is answered after the Turn. **[tested]** 1.10.0
+- **Steering:** pi takes steers when a run starts and right after `turn_end`, and announces them one by one before the model's `message_start`. In between, `clear_queue` returns the ones it hasn't announced although the model still gets them. **[tested]** 1.10.0 with a compaction and with an image to resize, **[docs]** for an extension's slow `turn_start` or `message_start` handler
+- **Steering:** when a steer is queued after `agent_end`, such as during a compaction, pi goes on by itself and takes it before it writes `agent_start`. An extension's slow `agent_start` handler delays that line, and until then `clear_queue` returns messages that the model still gets. Nothing on the wire shows it. **[docs]** 1.10.0
+- **Steering:** with `steeringMode: "all"` in the user's settings, pi takes every steer at once rather than one per step. **[tested]** 1.10.0
+- **Steering:** after a failed response, pi takes no steer until it tries again. **[docs]** 1.10.0
+- **Steering:** when pi resizes an image, it adds a note to the message's text, so the text no longer equals what was sent. **[tested]** 1.10.0
+- **Steering:** `clear_queue` returns only text, and drops an extension's queued custom messages (`pi.sendMessage`) without returning them. **[docs]** 1.10.0
 - **Compaction:** pi refuses a prompt while it compacts. Keep the message and send it again. **[T3]** 1.4.0
 
 ## Copilot
@@ -96,7 +134,9 @@ Seen in the session files of Copilot CLI 1.0.129, with a scripted model. The scr
 - **Turns:** `assistant.turn_start` and `turn_end` frame one call of the model. `turnId` counts them from `"0"` for each message, and from `"0"` again when Copilot wakes the agent for finished background work, after a `system.notification`. **[tested]** 1.0.129
 - **Turns:** after a reply that the output limit cuts off, Copilot calls the model again with the next `turnId`, and logs no `user.message` for its request to continue. A cut-off call of only reasoning logs no `assistant.message`. After a few cut-offs in a row (three, in these runs) Copilot stops with no `session.error`, and the last call logs an `assistant.message` even if it holds only reasoning. **[tested]** 1.0.129
 - **Turns:** a reply of only reasoning that wasn't cut off ends the Turn. **[tested]** 1.0.129
-- **Background work:** a background Subagent that has finished gets a second `subagent.completed`, with `cancelled: true`, when its session shuts down. **[tested]** 1.0.129
+- **Background work:** when the `--headless` server ends because its input closed, a background Subagent gets a `subagent.completed` with `cancelled: true`, even one that had already finished and so has one without it. `session.destroy` logged none, not even for a Subagent that was still running. **[tested]** 1.0.129
+- **Background work:** a finished background Subagent that `write_agent` sends more work logs only records of its own, from a `user.message` with `turnId` `"0"`. It logs no new `subagent.started`, and no `subagent.completed` when that work finishes; work that fails logs `subagent.failed`. A cut-off reply in that work goes on with `turnId` `"1"`, as in a Turn. **[tested]** 1.0.129
+- **Background work:** the parent gets a `system.notification` of kind `agent_idle` when a background Subagent goes idle, but none when it was waiting for it in `read_agent`. **[tested]** 1.0.129
 - **Steering:** a queued message is still delivered after a model call fails for good, with `delivery: "queued"`. So is one sent to steer that call (`mode: "immediate"`), whose reply's `originatingMessageId` then names the failed message. **[tested]** 1.0.129
 - **Hooks:** an `agentStop` hook that blocks has its reason logged as a `user.message` with that `content` and `delivery: "queued"`. It doesn't run after a fatal `session.error`. **[tested]** 1.0.129
 - **Hooks:** a `subagentStop` hook that blocks has its reason logged as a `user.message` of the Subagent with `source: "system"` and empty `content`; the reason is in `transformedContent`. Its `hook.start` and `hook.end` carry no `agentId`. **[tested]** 1.0.129
@@ -121,15 +161,21 @@ agy speaks ACP v1 only.
 
 ## opencode
 
-- **Sessions:** 2.x's import of a 1.x step keeps `finish`, adds no `error`, keeps a failed call's message and end time, sets the step's `time.completed` from when its row was last written, and writes no `idle` rows. **[docs]** 2.6.7
+- **Sessions:** 2.x's import of a 1.x step keeps `finish`, copies 1.x's own `error` (`MessageAbortedError` becomes type `aborted`, `APIError` becomes `provider.error`), keeps a failed call's message and end time, sets the step's `time.completed` from when its row was last written, and writes no `idle` rows. **[docs]** 2.6.7 `packages/core/src/database/v1-migration.bun.ts`
+- **Sessions:** a 2.x run that calls no model, such as a manual compaction, adds no `user` or `assistant` row and still ends with an `idle` row. **[docs]** 2.6.7 `runner/llm.ts`, `execution.ts` and `message-updater.ts` under `packages/core/src/session/`
 - **Sessions:** 2.x's import makes a 1.x user message of only synthetic text a `synthetic` row with the same id and creation time, and gives one that has other text too a `user` row with a `synthetic` row after it. It keeps 1.x's tables and writes them no more, so what 2.x makes itself, a fork's copies among them, has no row there. **[docs]** 2.6.7
 - **Sessions:** a 1.x fork writes the messages it copies as new rows. They keep the original's creation and completion times, but each row's `time_updated` is when it forked. **[docs]** 1.19.6
 - **Sessions:** 2.x fails a step that it stops for a declined permission or a dismissed question with an `aborted` error. A declined call's error is "The user declined this tool call", but a dismissed question keeps 1.x's words. **[docs]** 2.6.7
+- **Commands:** 1.x stores a command that runs as a subtask, such as the built-in `/review`, as a user message whose only part has type `subtask`. The run that takes it makes a step that calls `task`, then adds a user message of synthetic text, "Summarize the task tool output above and continue with your task.", and goes on. Read from the source (`command` and `handleSubtask` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
+- **Commands:** 1.x saves such a command sent while the model writes its answer, and the same run goes on to it: the run ends only after an answer to the last user message. Read from the source (`prompt` and `runLoop` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
+- **Commands:** an interrupt while 1.x runs such a subtask leaves its step with `finish: "tool-calls"`, a `time.completed` and no `error`; only the `task` call fails, with "Cancelled". Read from the source (`handleSubtask` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
 - **Permissions:** 1.x's `opencode run` without `--auto` rejects every permission request. **[tested]** 1.19.6
 - **Background work:** 1.x's `task` tool runs in the background only with `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`. **[docs]** 1.19.6
 - **Background work:** 1.x's `opencode run` exits once its session is idle, even with a background Subagent still to report. A run attached to `opencode serve` leaves it running. **[docs]** 1.19.6 for the exit, **[tested]** for the server
 - **Background work:** in 1.x, a background Subagent's report is a user message of synthetic text that begins `<task id=`, and it starts a new Turn in an idle session. **[tested]** 1.19.6
 - **Background work:** in 1.x, a report that arrives during a step is answered by a later step of the same Turn, unless that step stops opencode. **[docs]** 1.19.6
+- **Background work:** 1.x frees its runner before an aborted step records `time.completed`, so a report or prompt that arrives meanwhile starts a new run and is dated before the step's end. Read from the source (`Runner.cancel` in `effect/runner.ts`, `cleanup` in `session/processor.ts`), not recorded. **[docs]** 1.19.6
+- **Background work:** 1.x ends its run after a step with an error, even with `experimental.continue_loop_on_deny`. It dates a prompt or report before it saves it and joins or starts a run, so one dated before a failed step ended can start the next run. Read from the source (`process` in `session/processor.ts`, `createUserMessage` and `runLoop` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
 - **Background work:** in 1.x, a prompt sent during a run joins that run. If a step stops opencode first, nothing answers the prompt, and a later report starts a new run. **[docs]** 1.19.6
 - **Background work:** 2.x words its own background reports as `synthetic` rows that begin `<background-result`, not `<task id=`. **[docs]** 2.6.7
 - **Subagents:** in 1.x, a rejected call in a foreground Subagent fails the parent's `task` call, and the parent goes on. A `task` call that opencode was killed in stays `running` for good. **[tested]** 1.19.6

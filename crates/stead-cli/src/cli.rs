@@ -105,8 +105,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub quiet: bool,
 
-    /// What to do. Without it, `stead` opens the current directory's newest Thread in the
-    /// TUI, or a new one.
+    /// What to do. Without it, `stead` opens the TUI, on the current directory's Project or else
+    /// the last one.
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -226,7 +226,6 @@ fn run_tui(connections: &Connections, environment_id: Ulid) -> Result<ExitStatus
     match exit {
         Exit::Quit => Ok(ExitStatus::Ok),
         Exit::Rejected(reason) => Err(Failure::rejected(reason)),
-        Exit::Failed(message) => Err(Failure::request(message)),
     }
 }
 

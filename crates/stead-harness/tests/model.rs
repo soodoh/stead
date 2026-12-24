@@ -14,6 +14,7 @@ use stead_harness::event::{
     Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
     NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
     SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+    WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchProfile, LaunchSpec,
@@ -66,6 +67,8 @@ fn capabilities_serialize_as_sorted_snake_case_list() {
     let caps = Capabilities::from_iter([
         Capability::Rewind,
         Capability::AutoAcceptEditsAccess,
+        Capability::ReportsSteerRead,
+        Capability::WithdrawSteer,
         Capability::Interrupt,
         Capability::Streaming,
     ]);
@@ -74,6 +77,8 @@ fn capabilities_serialize_as_sorted_snake_case_list() {
         json!([
             "streaming",
             "interrupt",
+            "withdraw_steer",
+            "reports_steer_read",
             "auto_accept_edits_access",
             "rewind"
         ]),
@@ -163,6 +168,7 @@ fn all_anchor_kinds_serialize_as_kind_and_value() {
         (Anchor::pi_entry_id("e-2"), "pi_entry_id", "e-2"),
         (Anchor::agy_step_index("42"), "agy_step_index", "42"),
         (Anchor::acp_message_id("m-9"), "acp_message_id", "m-9"),
+        (Anchor::codex_ordinal("7"), "codex_ordinal", "7"),
         (Anchor::copilot_event_id("ev-3"), "copilot_event_id", "ev-3"),
         (
             Anchor::opencode_message_id("msg_1"),
@@ -966,6 +972,26 @@ fn subagent_events_name_the_subagent_apart_from_the_scope_that_started_it() {
 }
 
 #[test]
+fn a_finished_steer_withdrawal_names_the_steer_and_says_whether_it_was_in_time() {
+    for (outcome, expected) in [
+        (WithdrawalOutcome::Withdrawn, "withdrawn"),
+        (WithdrawalOutcome::AlreadyRead, "already_read"),
+    ] {
+        assert_json_roundtrip(
+            &Event::new(EventKind::SteerWithdrawalFinished {
+                steer: CommandId::new("cmd-0"),
+                outcome,
+            }),
+            json!({
+                "type": "steer_withdrawal_finished",
+                "steer": "cmd-0",
+                "outcome": expected
+            }),
+        );
+    }
+}
+
+#[test]
 fn session_mode_model_command_and_notice_events_roundtrip() {
     for (cause, expected) in [
         (SwitchCause::FreshSession, "fresh_session"),
@@ -1059,6 +1085,12 @@ fn m2_commands_roundtrip_with_their_command_id() {
                 content: vec![ContentBlock::text("also the docs")],
             },
             json!({ "type": "steer", "content": [{ "type": "text", "text": "also the docs" }] }),
+        ),
+        (
+            CommandBody::WithdrawSteer {
+                steer: CommandId::new("cmd-0"),
+            },
+            json!({ "type": "withdraw_steer", "steer": "cmd-0" }),
         ),
         (
             CommandBody::AnswerApproval {

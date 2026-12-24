@@ -59,6 +59,10 @@ pub enum AnchorKind {
     CopilotEventId,
     /// An opencode message identifier, as in its database.
     OpencodeMessageId,
+    /// The place of a record in a Codex rollout: its ordinal, or its line number where Codex
+    /// numbers no records. A revert's records have its rollout's id before it, and a
+    /// Subagent's records read in its parent have the Subagent's session id before that.
+    CodexOrdinal,
 }
 
 /// A Harness-native pointer to an item in a Harness session, serialized as `{kind, value}`.
@@ -94,6 +98,11 @@ impl Anchor {
         Self::new(AnchorKind::AgyStepIndex, value)
     }
 
+    /// Creates a [`AnchorKind::CodexOrdinal`] anchor.
+    pub fn codex_ordinal(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::CodexOrdinal, value)
+    }
+
     /// Creates a [`AnchorKind::AcpMessageId`] anchor.
     pub fn acp_message_id(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::AcpMessageId, value)
@@ -124,6 +133,17 @@ pub enum TurnOutcome {
     },
     /// The Turn was interrupted before completion.
     Interrupted,
+}
+
+/// Whether a steer was withdrawn in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawalOutcome {
+    /// The agent never read it, and never will.
+    Withdrawn,
+    /// It was too late: the [`UserMessage`](EventKind::UserMessage) for it has come or will. The
+    /// agent has read it, but for the exceptions named there.
+    AlreadyRead,
 }
 
 /// Coarse category of a tool call for display and icons.
@@ -365,14 +385,28 @@ pub enum EventKind {
         /// How the Turn ended.
         outcome: TurnOutcome,
     },
-    /// The Harness's echo of a sent user message (carrying its native anchor when known).
+    /// The Harness's echo of a sent user message (carrying its native anchor when known), once
+    /// the agent has read it.
+    ///
+    /// It also comes for a message that is over without the agent: one that the Harness refused,
+    /// that an extension handled, or that the Harness had taken when it stopped.
     UserMessage {
         /// The [`Command`](crate::command::Command) that sent the message, so that Steady can
         /// match the echo to it, or `None` when the message came from somewhere else.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<CommandId>,
-        /// Ordered text and attachment blocks echoed by the Harness.
+        /// Ordered text and attachment blocks, as the Harness echoes them or as Steady sent them.
         content: Vec<ContentBlock>,
+    },
+    /// A [`WithdrawSteer`](crate::command::CommandBody::WithdrawSteer) command has its outcome.
+    /// A message that the Harness drops unread by itself is reported as withdrawn too.
+    ///
+    /// A message has one outcome that counts, the first. Any later withdrawal of it is too late.
+    SteerWithdrawalFinished {
+        /// The [`Command`](crate::command::Command) that sent the message.
+        steer: CommandId,
+        /// Whether it was withdrawn in time.
+        outcome: WithdrawalOutcome,
     },
     /// An assistant message started streaming.
     AssistantMessageStarted {

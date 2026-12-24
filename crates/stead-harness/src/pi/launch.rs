@@ -128,7 +128,8 @@ pub(super) fn parse_one_shot(stdout: &[u8]) -> Result<String, OutputError> {
     Ok(text)
 }
 
-/// A launch that loads the Stead pi extension from Steady's state directory.
+/// A launch that loads the Stead pi extension from Steady's state directory. It comes before any
+/// other extension, because pi takes the first of several tools with the same name.
 fn with_extension(
     cwd: &Path,
     profile: &LaunchProfile,
@@ -141,8 +142,8 @@ fn with_extension(
     })?;
     let extension = state_dir.join(EXTENSION_PATH);
     let mut spec = base(cwd, profile)?;
-    spec.args
-        .extend(["--extension".to_owned(), utf8(&extension)?.to_owned()]);
+    let flag = ["--extension".to_owned(), utf8(&extension)?.to_owned()];
+    spec.args.splice(..0, flag);
     spec.state_files.push(StateFile {
         relative_path: EXTENSION_PATH.into(),
         contents: EXTENSION.to_owned(),
@@ -150,8 +151,8 @@ fn with_extension(
     Ok(spec)
 }
 
-/// What the profile sets. Its arguments come first, because pi lets the last repeated flag win,
-/// so a profile can't change the wire.
+/// What the profile sets. The arguments that set the wire come after its own, because pi lets the
+/// last repeated flag win.
 fn base(cwd: &Path, profile: &LaunchProfile) -> Result<LaunchSpec, LaunchError> {
     let binary = profile.binary.clone().unwrap_or_else(|| "pi".into());
     let mut spec = LaunchSpec::new(binary, cwd);

@@ -50,12 +50,16 @@ jobs:
             crates/stead-cli/tests/common/pty.rs
             crates/stead-cli/tests/config.rs
             crates/stead-cli/tests/connect.rs
+            crates/stead-client/src/lib.rs
+            crates/stead-client/tests/keepalive.rs
+            crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database/identity.rs
             crates/stead-daemon/src/hold.rs
             crates/stead-daemon/src/listener.rs
             crates/stead-daemon/src/lock.rs
             crates/stead-daemon/src/paths.rs
             crates/stead-daemon/src/serve.rs
+            crates/stead-daemon/src/settings/watch.rs
             crates/stead-daemon/src/start.rs
             crates/stead-daemon/src/upgrade
             crates/stead-daemon/src/upgrade.rs
@@ -63,8 +67,12 @@ jobs:
             crates/stead-daemon/tests/durability.rs
             crates/stead-daemon/tests/hold.rs
             crates/stead-daemon/tests/serve.rs
+            crates/stead-daemon/tests/settings_reload.rs
+            crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-harness/src/codex/store.rs
             crates/stead-harness/src/copilot.rs
+            crates/stead-harness/tests/codex_reader.rs
             crates/stead-harness/tests/copilot_reader.rs
             crates/stead-holder
             crates/stead-vt # native code

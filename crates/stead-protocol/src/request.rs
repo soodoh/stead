@@ -14,6 +14,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::UuidV7;
 use crate::stream::{Stream, SubscriptionId};
@@ -57,7 +58,8 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RequestBody {
-    /// Checks that the connection is alive. The server answers [`ResponseBody::Pong`].
+    /// Checks that the connection is alive. The server answers [`ResponseBody::Pong`]. Clients
+    /// send it when they are otherwise quiet: see [`keepalive`](crate::keepalive).
     Ping,
     /// Subscribes to a [`Stream`] under an id the client picks. The server answers
     /// [`ResponseBody::Subscribed`], or [`ResponseBody::TerminalAttached`] for a Terminal,
@@ -126,6 +128,9 @@ pub enum RequestBody {
         /// The Thread.
         thread_id: ThreadId,
     },
+    /// Asks for the JSON Schema of `steady.toml`, the file with Steady's settings. Steady answers
+    /// [`ResponseBody::SettingsSchema`].
+    SettingsSchema,
     /// Replaces the running Steady with the `steady` at a path, in place: Steady keeps its
     /// process, its socket and every running Harness, and only the connections drop.
     ///
@@ -158,6 +163,7 @@ impl RequestBody {
             | Self::ThreadLogPage { .. }
             | Self::TerminalResize { .. }
             | Self::ThreadList
+            | Self::SettingsSchema
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
@@ -243,6 +249,18 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ThreadInterrupt`].
     ThreadInterruptRequested,
+    /// The answer to [`RequestBody::SettingsSchema`].
+    SettingsSchema {
+        /// The JSON Schema. Besides the standard keywords, a setting's own schema can have:
+        ///
+        /// - `x-project`: `"overridable"` when a Project can override the setting, and `"only"`
+        ///   when only a Project has it. Without this, only the Environment has it. The settings
+        ///   that a Project can have are in the schema of `projects`, under
+        ///   `additionalProperties`;
+        /// - `x-sensitive`: `true` when its value, or each value in its table, is a secret, to
+        ///   mask.
+        schema: Value,
+    },
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
     SteadyRestarted,
     /// The answer to `test_increment`, with the counter's new value. It exists only with

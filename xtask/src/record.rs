@@ -1,7 +1,7 @@
 //! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what
 //! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
-//! `copilot` is recorded from its session files, in `record_copilot.rs`, and `opencode`
-//! from its database, in `record_opencode.rs`.
+//! `codex`'s session files are recorded, in `record_codex.rs`, `copilot`'s in
+//! `record_copilot.rs`, and `opencode` is recorded from its database, in `record_opencode.rs`.
 //!
 //! Claude is driven through its adapter. The adapter writes everything that goes to the
 //! Harness, so a replay of the transcript must write the same bytes. The format is
@@ -25,6 +25,7 @@ use stead_harness::launch::HeadlessLaunchRequest;
 use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
 use uuid::Uuid;
 
+use crate::record_codex;
 use crate::record_copilot;
 use crate::record_opencode;
 use crate::scrub::{self, Literal};
@@ -58,6 +59,8 @@ struct Turn {
     interrupt: bool,
     /// A second message, sent mid-Turn once a tool call starts.
     follow_up: Option<FollowUp>,
+    /// Steers that are sent together, and which message is withdrawn.
+    withdrawal: Option<Withdrawal>,
     /// The answers to what Claude asks, in order.
     answers: &'static [Answer],
 }
@@ -65,6 +68,16 @@ struct Turn {
 enum FollowUp {
     Prompt(&'static str),
     Steer(&'static str),
+}
+
+enum Withdrawal {
+    /// Withdraws the prompt right behind it. There is no Turn then.
+    OfPrompt,
+    /// Sends these once a tool call starts, and withdraws the one at this place right behind them.
+    OfSteer(&'static [&'static str], usize),
+    /// Sends these once the reply starts, where Claude has nothing to stop at. It withdraws the
+    /// last one as the Turn ends, when Claude has just taken them for the next Turn.
+    TooLate(&'static [&'static str]),
 }
 
 enum Setting {
@@ -92,6 +105,7 @@ const fn turn(prompt: &'static str) -> Turn {
         attachments: &[],
         interrupt: false,
         follow_up: None,
+        withdrawal: None,
         answers: &[],
     }
 }
@@ -171,6 +185,43 @@ const SCENARIOS: &[Scenario] = &[
             follow_up: Some(FollowUp::Steer("Also end your reply with the word: heron")),
             ..turn("Read notes.txt, then reply with the sum of its numbers.")
         }]],
+        ..BASIC
+    },
+    // One of three waiting steers, withdrawn in time.
+    Scenario {
+        name: "withdraw_steer",
+        tools: "Bash",
+        processes: &[&[Turn {
+            withdrawal: Some(Withdrawal::OfSteer(
+                &["Word: heron", "Word: kumquat", "Word: maple"],
+                1,
+            )),
+            ..turn("Run the bash command `sleep 4`, then reply with every word I gave you.")
+        }]],
+        ..BASIC
+    },
+    // Two steers that start the next Turn together, the last of which is withdrawn too late.
+    Scenario {
+        name: "withdraw_too_late",
+        processes: &[&[Turn {
+            withdrawal: Some(Withdrawal::TooLate(&[
+                "Word: heron",
+                "Word: maple. Reply with every word I gave you.",
+            ])),
+            ..turn("Count from 1 to 40 in words, one number per line, without using tools.")
+        }]],
+        ..BASIC
+    },
+    // A prompt withdrawn as soon as it is sent, and one more to show the session still works.
+    Scenario {
+        name: "withdraw_prompt",
+        processes: &[&[
+            Turn {
+                withdrawal: Some(Withdrawal::OfPrompt),
+                ..turn("Reply with the single word: heron")
+            },
+            turn("Reply with the single word: ok"),
+        ]],
         ..BASIC
     },
     // Three approval requests: allowed once, always allowed and denied with a message.
@@ -353,17 +404,18 @@ const CLAUDE_ARGS: &[&str] = &[
     "You are a concise assistant. Work only in the current directory.",
 ];
 
-/// How long a recording waits before it is abandoned: for Claude's next line, and for each
-/// whole Copilot process or answer.
+/// How long a recording waits before it is abandoned: for Claude's and Codex's next line, and
+/// for each whole Copilot process or answer.
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     match harness {
         "claude" => run_claude(root, scenario),
+        "codex" => record_codex::run(root, scenario),
         "copilot" => record_copilot::run(root, scenario),
         "opencode" => record_opencode::run(root, scenario),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, copilot, opencode"
+            "unknown harness {harness:?}; known: claude, codex, copilot, opencode"
         )),
     }
 }
@@ -617,13 +669,48 @@ impl<'a> Recording<'a> {
                 .ok_or_else(|| format!("the adapter takes no {media_type} natively"))?;
             content.push(ContentBlock::attachment(attachment));
         }
-        self.send(Command::prompt(next_id(), content))?;
+        let prompt = next_id();
+        self.send(Command::prompt(prompt.clone(), content))?;
+        if let Some(Withdrawal::OfPrompt) = turn.withdrawal {
+            let mut events = self.send(withdraw(next_id(), prompt))?;
+            let is_outcome =
+                |event: &EventKind| matches!(event, EventKind::SteerWithdrawalFinished { .. });
+            while !events.iter().any(is_outcome) {
+                events = self
+                    .read()?
+                    .ok_or("claude's output ended during a withdrawal")?;
+            }
+            return Ok(());
+        }
+        let mut steers: Vec<CommandId> = Vec::new();
+        let mut too_late = false;
         let mut interrupted = false;
         let mut follow_up = turn.follow_up.as_ref();
         let mut answers = turn.answers.iter();
         loop {
             let events = self.read()?.ok_or("claude's output ended during a Turn")?;
             for event in events {
+                match (&turn.withdrawal, &event) {
+                    (Some(Withdrawal::OfSteer(texts, at)), EventKind::ToolCallStarted { .. })
+                        if steers.is_empty() =>
+                    {
+                        steers = self.send_steers(texts, &mut next_id)?;
+                        self.send(withdraw(next_id(), steers[*at].clone()))?;
+                    }
+                    (Some(Withdrawal::TooLate(texts)), EventKind::AssistantTextDelta { .. })
+                        if steers.is_empty() =>
+                    {
+                        steers = self.send_steers(texts, &mut next_id)?;
+                    }
+                    (Some(Withdrawal::TooLate(_)), EventKind::TurnFinished { .. }) if !too_late => {
+                        too_late = true;
+                        let last = steers.last().ok_or("the Turn had no text to steer at")?;
+                        self.send(withdraw(next_id(), last.clone()))?;
+                        // The steers start another Turn.
+                        continue;
+                    }
+                    _ => {}
+                }
                 match event {
                     EventKind::AssistantTextDelta { .. } if turn.interrupt && !interrupted => {
                         interrupted = true;
@@ -673,6 +760,21 @@ impl<'a> Recording<'a> {
         }
     }
 
+    /// Sends these steers behind each other and returns their commands.
+    fn send_steers(
+        &mut self,
+        texts: &[&str],
+        next_id: &mut impl FnMut() -> CommandId,
+    ) -> Result<Vec<CommandId>, String> {
+        let mut ids = Vec::new();
+        for text in texts {
+            let id = next_id();
+            self.send(Command::new(id.clone(), steer(text)))?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
     /// Closes stdin, records what Claude still writes, and waits for it to exit.
     fn finish(mut self) -> Result<(), String> {
         self.stdin = None;
@@ -703,6 +805,10 @@ fn steer(text: &str) -> CommandBody {
     CommandBody::Steer {
         content: vec![ContentBlock::text(text)],
     }
+}
+
+fn withdraw(id: CommandId, steer: CommandId) -> Command {
+    Command::new(id, CommandBody::WithdrawSteer { steer })
 }
 
 impl Answer {
@@ -823,7 +929,7 @@ pub fn literals(
     literals
 }
 
-/// Writes the Harness events of the new transcript beside it, through `name`, the test in
+/// Writes the Harness events of the new recording beside it, through `name`, the test in
 /// `tests/<test>.rs` that pins them.
 pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());

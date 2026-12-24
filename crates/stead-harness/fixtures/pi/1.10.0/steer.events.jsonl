@@ -1,4 +1,4 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.10.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","questions","full_access","compact","rename","fresh_session","rewind","fork"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.10.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","questions","full_access","compact","rename","fresh_session","rewind","fork"]}
 {"type":"turn_started"}
 {"anchor":{"kind":"pi_entry_id","value":"606f656d"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"SLEEP"}]}
 {"anchor":{"kind":"pi_entry_id","value":"93d57089"},"type":"tool_call_started","call_id":"call_s","tool_name":"bash","tool_kind":"command","input":{"command":"echo start; sleep 2; echo end"},"title":"echo start; sleep 2; echo end"}

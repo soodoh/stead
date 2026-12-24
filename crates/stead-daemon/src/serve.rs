@@ -12,11 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use stead_protocol::Timestamp;
 use stead_protocol::handshake::Build;
-use tracing::level_filters::LevelFilter;
+use stead_protocol::keepalive;
 
 use crate::build;
 use crate::connections::{Clock, OpenConnections, Sessions};
@@ -24,10 +24,13 @@ use crate::database::{self, Changes, Database};
 use crate::harnesses::{self, Harnesses, LaunchProfile, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
-use crate::logging;
+use crate::logging::{self, LevelHandle};
 use crate::paths::{Paths, effective_uid};
 use crate::profile;
 use crate::session::{Requests, SteadyRequests};
+use crate::settings::sections::Log;
+use crate::settings::watch::Watcher;
+use crate::settings::{self, status};
 use crate::startup::{self, Recovery};
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
@@ -82,6 +85,9 @@ pub struct Options {
     pub steady_binary: PathBuf,
     /// The Harness profile every Thread runs under.
     pub launch_profile: LaunchProfile,
+    /// How long a client may be [quiet](stead_protocol::keepalive) before Steady closes its
+    /// connection.
+    pub dead_after: Duration,
 }
 
 impl Default for Options {
@@ -94,6 +100,7 @@ impl Default for Options {
             // It fails only when the system can't say, and then PATH has to do.
             steady_binary: std::env::current_exe().unwrap_or_else(|_| "steady".into()),
             launch_profile: Arc::new(profile::implicit_claude),
+            dead_after: keepalive::DEAD_AFTER,
         }
     }
 }
@@ -135,7 +142,9 @@ fn acquire_or_adopt(paths: &Paths, inherited: Option<OwnedFd>) -> Result<Instanc
 /// listener it `inherited`.
 pub fn serve(paths: &Paths, inherited: Inherited) -> Result<(), ServeError> {
     let lock = acquire_or_adopt(paths, inherited.lock)?;
-    logging::init(&paths.log(), LevelFilter::INFO).map_err(failed("open the log"))?;
+    // Until the settings are loaded.
+    let level = Log::default().level;
+    let log_level = logging::init(&paths.log(), level).map_err(failed("open the log"))?;
     let build = build::current();
     tracing::info!(
         version = build.version,
@@ -149,6 +158,7 @@ pub fn serve(paths: &Paths, inherited: Inherited) -> Result<(), ServeError> {
     );
     let mut steady = Steady::new(paths.clone(), lock, Options::default());
     steady.inherited_listener = inherited.local;
+    steady.log_level = Some(log_level);
     startup::run(&mut steady).map_err(failed("start"))
 }
 
@@ -205,11 +215,11 @@ impl Drop for RunningSteady {
     }
 }
 
-/// Steady's recovery start, and what each phase leaves for the ones after it. Until the
-/// settings land, the phase for them does nothing.
+/// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
-    // Fields drop in order, so the Harnesses stop before the database closes, and that before
-    // the lock is released.
+    // Fields drop in order, so the settings' watcher and the Harnesses stop before the database
+    // closes, and that before the lock is released.
+    settings: Option<Watcher>,
     harnesses: Option<Harnesses>,
     database: Option<Arc<Database>>,
     notifier: Notifier,
@@ -221,6 +231,8 @@ struct Steady {
     /// Told once connections are accepted.
     listening: Option<Sender<()>>,
     stopping: Arc<AtomicBool>,
+    /// Changes the log's level, if this Steady has the log. Taken by the settings.
+    log_level: Option<LevelHandle>,
     /// The listener of the Steady that upgraded into this one.
     inherited_listener: Option<OwnedFd>,
     /// Holds the single-instance lock.
@@ -231,6 +243,7 @@ impl Steady {
     fn new(paths: Paths, lock: InstanceLock, options: Options) -> Self {
         let (notifier, notifications) = harnesses::notifier();
         Self {
+            settings: None,
             harnesses: None,
             database: None,
             notifier,
@@ -240,6 +253,7 @@ impl Steady {
             options,
             listening: None,
             stopping: Arc::default(),
+            log_level: None,
             inherited_listener: None,
             upgrader: Arc::new(Upgrader::new(lock)),
         }
@@ -267,6 +281,22 @@ impl Recovery for Steady {
         )
         .map_err(io::Error::other)?;
         self.database = Some(Arc::new(database));
+        Ok(())
+    }
+
+    fn load_settings(&mut self) -> io::Result<()> {
+        let database = Arc::clone(self.database.as_ref().expect("the database is open"));
+        let clock = Arc::clone(&self.options.clock);
+        let file = self.paths.settings();
+        let watcher = Watcher::start(file.clone(), settings::registry(), move |error| {
+            status::publish(&database, &file, error, clock());
+        })?;
+        if let Some(log_level) = self.log_level.take() {
+            watcher
+                .settings()
+                .subscribe(move |settings| log_level.set(settings.get::<Log>().level));
+        }
+        self.settings = Some(watcher);
         Ok(())
     }
 
@@ -301,6 +331,7 @@ impl Recovery for Steady {
                 Arc::clone(database),
                 self.connections.clone(),
                 Arc::clone(&self.upgrader),
+                self.options.dead_after,
             ),
             stopping: Arc::clone(&self.stopping),
         };

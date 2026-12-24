@@ -14,14 +14,13 @@
 //! Lengths are of the JSON, because escaping can make a text up to six times as long.
 
 use std::borrow::Cow;
-use std::io;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Entry, EntryBody, Item, ItemKind, Patch};
-use crate::codec::MAX_FRAME_LEN;
+use crate::codec::{MAX_FRAME_LEN, json_len};
 
 /// The most bytes an item takes as JSON when it is written to a Thread log. The 4 KiB below
 /// [`MAX_FRAME_LEN`] leave room for the frame around the item, and for what later patches add
@@ -263,24 +262,6 @@ fn escaped_byte_len(byte: u8) -> usize {
         0..=0x1f => 6,
         _ => 1,
     }
-}
-
-/// How many bytes `value` takes as JSON.
-fn json_len(value: &impl Serialize) -> usize {
-    struct Counter(usize);
-    impl io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value).expect("the Thread log always encodes");
-    counter.0
 }
 
 fn to_value(value: &impl Serialize) -> Value {

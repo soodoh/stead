@@ -30,7 +30,8 @@ A-8, C-Space ' 8        Go to Thread 8
 A-9, C-Space ' 9        Go to Thread 9
 
 [sidebar]
-C-c                     Stop the Turn, or clear the composer, or quit
+C-w w                   Focus the next region
+C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
@@ -39,8 +40,10 @@ D                       Archive or delete the Thread
 
 [conversation]
 C-o                     Thread options
+C-w w                   Focus the next region
+i                       Write in the composer
 S-Tab                   Cycle supervised, accept edits and plan
-C-c                     Stop the Turn, or clear the composer, or quit
+C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
 g g                     To the top
@@ -53,7 +56,10 @@ f                       Fork from the item
 r                       Rewind to the item
 
 [page]
-C-c                     Stop the Turn, or clear the composer, or quit
+C-w w                   Focus the next region
+Tab, Right, L           Next tab of the page
+S-Tab, Left, H          Previous tab of the page
+C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
@@ -71,13 +77,14 @@ Enter                   Send the message
 C-j, S-Enter            New line
 Esc                     NORMAL mode
 S-Tab                   Cycle supervised, accept edits and plan
-C-d                     Quit, if the composer is empty
-C-c                     Stop the Turn, or clear the composer, or quit
+C-d                     Quit if empty, else delete forward
+C-c                     Leave INSERT, stop, clear or quit
 
 [composer.normal]
 C-o                     Thread options
+C-w w                   Focus the next region
 Enter                   Send the message
 Esc                     Focus the conversation
 S-Tab                   Cycle supervised, accept edits and plan
-C-d                     Quit, if the composer is empty
-C-c                     Stop the Turn, or clear the composer, or quit
+C-d                     Quit if empty, else delete forward
+C-c                     Leave INSERT, stop, clear or quit

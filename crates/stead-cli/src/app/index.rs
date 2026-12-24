@@ -1,0 +1,407 @@
+//! What the shell knows of an Environment's Threads, Projects and Needs you: the Environment
+//! index, read into types.
+//!
+//! The protocol carries any kind of record and says nothing about what is in one. The kinds here
+//! are the ones the shell shows. Every field has a default, so a record from another version of
+//! Steady loses only what this `stead` can't read.
+//!
+//! An Environment without any Project is shown by directory: each directory that a Thread runs in
+//! stands in for a Project. A Steady that keeps no Environment index is one of those, and its
+//! Threads come from a `thread_list` instead.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use stead_protocol::environment_index::{IndexChange, IndexRecords};
+use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread_log::ThreadId;
+use stead_protocol::{Timestamp, Ulid};
+
+use crate::config::ProjectKey;
+
+/// A `thread` record, whose key is the Thread's id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub(crate) struct ThreadRecord {
+    /// The directory its Harness runs in.
+    pub(crate) cwd: String,
+    pub(crate) title: Option<String>,
+    /// The slug of its Harness profile.
+    pub(crate) profile: String,
+    /// The name of its Harness.
+    pub(crate) harness: Option<String>,
+    pub(crate) state: Activity,
+    /// The key of its `project` record.
+    pub(crate) project_id: Option<String>,
+    /// The Thread that started it, or that it was forked from.
+    pub(crate) parent_id: Option<ThreadId>,
+    pub(crate) pinned: bool,
+    pub(crate) archived: bool,
+    /// Set while no message has been sent in it: it is an empty Draft.
+    pub(crate) empty: bool,
+    /// The text in its composer.
+    pub(crate) draft: Option<String>,
+    pub(crate) tags: Vec<String>,
+    /// When something last happened in it.
+    pub(crate) updated_at: Option<Timestamp>,
+}
+
+impl ThreadRecord {
+    /// The name its Harness has under `[harness]` in `config.toml`.
+    pub(crate) fn harness(&self) -> &str {
+        // A native Harness's default profile has its name.
+        self.harness.as_deref().unwrap_or(&self.profile)
+    }
+
+    /// What it is called.
+    pub(crate) fn name(&self) -> &str {
+        match self.title.as_deref() {
+            Some(title) if !title.trim().is_empty() => title,
+            _ if self.empty => "New thread",
+            _ => "Untitled thread",
+        }
+    }
+
+    /// Whether it has unsent text, or no message yet.
+    pub(crate) fn is_draft(&self) -> bool {
+        self.empty || self.has_unsent_text()
+    }
+
+    /// Whether there is nothing in it at all: no message, and no unsent text.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.empty && !self.has_unsent_text()
+    }
+
+    fn has_unsent_text(&self) -> bool {
+        let text = self.draft.as_deref().unwrap_or_default();
+        !text.trim().is_empty()
+    }
+}
+
+/// What a Thread is doing, as its record says. The protocol's `ThreadState` has only the first
+/// two so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Activity {
+    #[default]
+    Idle,
+    Working,
+    WaitingOnUser,
+    WaitingForReset,
+    SetupFailed,
+    Interrupted,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A `project` record, whose key is the Project's id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct ProjectRecord {
+    /// Its repository's directory.
+    path: String,
+    title: Option<String>,
+}
+
+/// A `needs_you` record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub(crate) struct NeedsYouRecord {
+    /// Such as `approval` or `question`.
+    pub(crate) kind: String,
+    pub(crate) title: String,
+    pub(crate) summary: Option<String>,
+    /// The Thread it belongs to, if it belongs to one.
+    pub(crate) thread_id: Option<ThreadId>,
+    pub(crate) created_at: Option<Timestamp>,
+}
+
+/// What the shell shows of a `git_status` record, whose key is a Thread's id or a Project's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct GitStatusRecord {
+    pull_request: Option<PullRequest>,
+}
+
+/// A Thread's pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct PullRequest {
+    pub(crate) number: u64,
+    #[serde(default)]
+    pub(crate) state: PullRequestState,
+}
+
+/// Where a pull request has got to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PullRequestState {
+    #[default]
+    Open,
+    Draft,
+    Merged,
+    Closed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The records of an Environment that the shell shows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Index {
+    threads: BTreeMap<ThreadId, ThreadRecord>,
+    projects: BTreeMap<String, ProjectRecord>,
+    needs_you: BTreeMap<String, NeedsYouRecord>,
+    git_status: BTreeMap<String, GitStatusRecord>,
+    /// Whether the Environment index has said anything of Threads or Projects.
+    is_live: bool,
+}
+
+impl Index {
+    /// Takes a whole snapshot. When it says nothing of Threads or Projects, the Threads there are
+    /// stay, until [`list`](Self::list) replaces them.
+    pub(crate) fn replace(&mut self, records: &IndexRecords) {
+        fn all<K: Ord, T: DeserializeOwned>(
+            records: &IndexRecords,
+            kind: &str,
+            key: impl Fn(&str) -> K,
+        ) -> BTreeMap<K, T> {
+            let records = records.of_kind(kind);
+            records
+                .filter_map(|(id, value)| Some((key(id), read(value)?)))
+                .collect()
+        }
+        let threads = all(records, "thread", |id| ThreadId::new(id));
+        self.projects = all(records, "project", str::to_owned);
+        self.needs_you = all(records, "needs_you", str::to_owned);
+        self.git_status = all(records, "git_status", str::to_owned);
+        self.is_live = !threads.is_empty() || !self.projects.is_empty();
+        if self.is_live {
+            self.threads = threads;
+        }
+    }
+
+    /// Whether the index has said anything of Threads or Projects. If not, the Threads have to
+    /// come from a `thread_list`.
+    pub(crate) fn is_live(&self) -> bool {
+        self.is_live
+    }
+
+    /// Takes one change. A record that can't be read changes nothing.
+    pub(crate) fn apply(&mut self, change: &IndexChange) {
+        fn set<K: Ord, T: DeserializeOwned>(
+            records: &mut BTreeMap<K, T>,
+            key: K,
+            value: Option<&Value>,
+        ) {
+            match value {
+                Some(value) => {
+                    if let Some(record) = read(value) {
+                        records.insert(key, record);
+                    }
+                }
+                None => {
+                    records.remove(&key);
+                }
+            }
+        }
+        let (kind, key, value) = match change {
+            IndexChange::Upsert { record } => (&record.kind, &record.key, Some(&record.value)),
+            IndexChange::Delete { kind, key } => (kind, key, None),
+        };
+        self.is_live |= matches!(kind.as_str(), "thread" | "project");
+        match kind.as_str() {
+            "thread" => set(&mut self.threads, ThreadId::new(key), value),
+            "project" => set(&mut self.projects, key.clone(), value),
+            "needs_you" => set(&mut self.needs_you, key.clone(), value),
+            "git_status" => set(&mut self.git_status, key.clone(), value),
+            _ => {}
+        }
+    }
+
+    /// Takes the answer to a `thread_list`, in place of the Threads there are. It does nothing
+    /// once the index has records of its own, which say more.
+    pub(crate) fn list(&mut self, threads: Vec<Thread>) {
+        if self.is_live {
+            return;
+        }
+        let old = std::mem::take(&mut self.threads);
+        for thread in threads {
+            // The answer doesn't say whether a Thread has a message yet.
+            let empty = old.get(&thread.id).is_some_and(|old| old.empty);
+            self.add(thread, None, empty);
+        }
+    }
+
+    /// Adds a Thread that Steady has just created, unless its record is here already.
+    pub(crate) fn created(&mut self, thread: Thread, project: Option<&ProjectKey>) {
+        if !self.threads.contains_key(&thread.id) {
+            let project_id = match project {
+                Some(ProjectKey::One { project_id, .. }) => Some(project_id.clone()),
+                _ => None,
+            };
+            self.add(thread, project_id, true);
+        }
+    }
+
+    fn add(&mut self, thread: Thread, project_id: Option<String>, empty: bool) {
+        let record = ThreadRecord {
+            cwd: thread.cwd,
+            title: thread.title,
+            profile: thread.profile,
+            state: match thread.state {
+                ThreadState::Idle => Activity::Idle,
+                ThreadState::Working => Activity::Working,
+                _ => Activity::Unknown,
+            },
+            project_id,
+            empty,
+            updated_at: created_at(&thread.id),
+            ..ThreadRecord::default()
+        };
+        self.threads.insert(thread.id, record);
+    }
+
+    /// Records that a message was sent in this Thread, which Steady's record says a little later.
+    pub(crate) fn sent(&mut self, id: &ThreadId) {
+        if let Some(thread) = self.threads.get_mut(id) {
+            thread.empty = false;
+        }
+    }
+
+    /// The Thread that the `needs_you` record with this key belongs to, if it belongs to one.
+    pub(crate) fn needs_you_thread(&self, id: &str) -> Option<&ThreadId> {
+        self.needs_you.get(id)?.thread_id.as_ref()
+    }
+
+    pub(crate) fn thread(&self, id: &ThreadId) -> Option<&ThreadRecord> {
+        self.threads.get(id)
+    }
+
+    /// The id of every Thread, in the ids' own order.
+    pub(crate) fn thread_ids(&self) -> impl Iterator<Item = &ThreadId> {
+        self.threads.keys()
+    }
+
+    /// The Threads of `project`, with the one that something happened in last first.
+    pub(crate) fn threads_of(&self, project: &ProjectKey) -> Vec<(&ThreadId, &ThreadRecord)> {
+        let mut threads: Vec<_> = self
+            .threads
+            .iter()
+            .filter(|(_, thread)| match project {
+                ProjectKey::All => true,
+                ProjectKey::One { project_id, .. } => {
+                    self.project_id(thread) == Some(project_id.as_str())
+                }
+            })
+            .collect();
+        threads.sort_by_key(|(id, thread)| Reverse((thread.updated_at, *id)));
+        threads
+    }
+
+    /// The ids of the Projects, in the alphabet of their names, whatever the case.
+    pub(crate) fn projects(&self) -> Vec<String> {
+        let mut projects: Vec<String> = if self.is_by_directory() {
+            let threads = self.threads.values();
+            let directories = threads.map(|thread| thread.cwd.clone());
+            directories.filter(|cwd| !cwd.is_empty()).collect()
+        } else {
+            self.projects.keys().cloned().collect()
+        };
+        projects.sort_by_cached_key(|id| (self.project_name(id).to_lowercase(), id.clone()));
+        projects.dedup();
+        projects
+    }
+
+    /// The id of the Project a Thread is in.
+    pub(crate) fn project_id<'a>(&self, thread: &'a ThreadRecord) -> Option<&'a str> {
+        if self.is_by_directory() {
+            Some(&thread.cwd)
+        } else {
+            thread.project_id.as_deref()
+        }
+    }
+
+    /// Whether directories stand in for Projects.
+    pub(crate) fn is_by_directory(&self) -> bool {
+        self.projects.is_empty()
+    }
+
+    /// Whether there is a Project with this id.
+    pub(crate) fn has_project(&self, project_id: &str) -> bool {
+        self.is_by_directory() || self.projects.contains_key(project_id)
+    }
+
+    /// What the Project with this id is called.
+    pub(crate) fn project_name(&self, project_id: &str) -> String {
+        let project = self.projects.get(project_id);
+        let title = project.and_then(|project| project.title.as_deref());
+        if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+            return title.to_owned();
+        }
+        let path = project.map_or(project_id, |project| &project.path);
+        let name = Path::new(path).file_name();
+        name.map_or_else(|| path.to_owned(), |name| name.to_string_lossy().into())
+    }
+
+    /// The directory of the Project with this id.
+    pub(crate) fn project_path(&self, project_id: &str) -> Option<String> {
+        match self.projects.get(project_id) {
+            Some(project) => Some(project.path.clone()),
+            None => self.is_by_directory().then(|| project_id.to_owned()),
+        }
+    }
+
+    /// The id of the Project that `directory` is in, and where its Threads run there: in the
+    /// Project's own directory, or in a Worktree that one of its Threads has.
+    pub(crate) fn project_at(&self, directory: &str) -> Option<(String, String)> {
+        if self.is_by_directory() {
+            return Some((directory.to_owned(), directory.to_owned()));
+        }
+        let projects = self.projects.iter();
+        let projects = projects.map(|(id, project)| (id.as_str(), project.path.as_str()));
+        let threads = self.threads.values().filter_map(|thread| {
+            let project_id = thread.project_id.as_deref()?;
+            self.projects
+                .contains_key(project_id)
+                .then_some((project_id, thread.cwd.as_str()))
+        });
+        projects
+            .chain(threads)
+            .filter(|(_, path)| !path.is_empty() && Path::new(directory).starts_with(path))
+            .max_by_key(|(_, path)| PathBuf::from(path).components().count())
+            .map(|(id, path)| (id.to_owned(), path.to_owned()))
+    }
+
+    /// Everything that needs the user, with the key of its record, oldest first.
+    pub(crate) fn needs_you(&self) -> Vec<(&str, &NeedsYouRecord)> {
+        let records = self.needs_you.iter();
+        let mut records: Vec<_> = records.map(|(id, it)| (id.as_str(), it)).collect();
+        records.sort_by_key(|(_, record)| record.created_at);
+        records
+    }
+
+    /// How many things need the user in this Thread.
+    pub(crate) fn needs_you_in(&self, id: &ThreadId) -> usize {
+        let in_thread = |record: &&NeedsYouRecord| record.thread_id.as_ref() == Some(id);
+        self.needs_you.values().filter(in_thread).count()
+    }
+
+    /// The pull request of this Thread, if it has one.
+    pub(crate) fn pull_request(&self, id: &ThreadId) -> Option<PullRequest> {
+        self.git_status.get(id.as_str())?.pull_request
+    }
+}
+
+fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {
+    T::deserialize(value).ok()
+}
+
+/// When a Thread was created, which its id says if it is a ULID.
+fn created_at(id: &ThreadId) -> Option<Timestamp> {
+    let id: Ulid = id.as_str().parse().ok()?;
+    // The first 48 of a ULID's 128 bits are the time.
+    Timestamp::from_unix_millis(i64::try_from(id.to_u128() >> 80).ok()?)
+}
