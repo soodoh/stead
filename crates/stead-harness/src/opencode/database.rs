@@ -73,6 +73,9 @@ pub(super) enum Body {
     /// sent it, but it holds the command's prompt for the Subagent rather than a message they
     /// wrote.
     Subtask,
+    /// What 1.x writes to compact a session after a step overflowed the model's context, before
+    /// its run goes on. It has no event.
+    OverflowCompaction,
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -97,6 +100,7 @@ pub(super) struct Assistant {
     pub(super) completed_at: Option<i64>,
     /// Why the step ended, such as `stop` or `tool-calls`.
     pub(super) finish: Option<String>,
+    /// Why it failed or was aborted, including a 1.x abort that only its `task` call records.
     pub(super) error: Option<Failure>,
     /// When the last call ended that failed with 1.x's words for one the user turned down.
     /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
@@ -105,6 +109,11 @@ pub(super) struct Assistant {
     /// user turned down, or, where 1.x's row shows that it was imported, one that failed or was
     /// aborted.
     pub(super) imported_stop: Option<ImportedStop>,
+    /// Set on a 1.x step that was cut off before it recorded why it ended: it has neither a
+    /// `finish` nor an error, and no context overflow explains that. A stop while opencode waits
+    /// to retry a request leaves one, and so does a stream that ends without a finish, after
+    /// which opencode goes on. Filled in once all of a session's messages are read.
+    pub(super) cut_off: bool,
 }
 
 /// What says when such an imported step ended.
@@ -417,6 +426,9 @@ impl<'a> Database<'a> {
                 body,
             });
         }
+        if session.is_v1 {
+            mark_cut_off(&mut messages);
+        }
         Ok(messages)
     }
 
@@ -528,6 +540,24 @@ struct Revert {
     message_id: String,
 }
 
+/// Marks the steps of a 1.x session that were cut off. A step that overflowed the context is
+/// stored the same way, and only the compaction that follows it tells it apart.
+fn mark_cut_off(messages: &mut [Message]) {
+    let mut overflowed = false;
+    for message in messages.iter_mut().rev() {
+        match &mut message.body {
+            Body::OverflowCompaction => overflowed = true,
+            Body::Assistant(step) => {
+                step.cut_off = !std::mem::take(&mut overflowed)
+                    && step.completed_at.is_some()
+                    && step.finish.is_none()
+                    && step.error.is_none();
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `data` as `T`, or the body that reports it as unknown.
 fn decode<T: DeserializeOwned>(kind: &str, data: &Value) -> Result<T, Body> {
     T::deserialize(data).map_err(|_| Body::Unknown {
@@ -584,7 +614,8 @@ fn completed_at(data: &Value) -> Option<i64> {
 /// The body of an assistant message: a step of the model's answer, or a command the user ran.
 /// 1.x stores a `!command` as a step that completed with neither `finish` nor `error` and holds
 /// only the shell call, and 2.x imports it in that shape. It reads as a 2.x shell command does,
-/// outside any Turn.
+/// outside any Turn. A 1.x step of the model's can be left in that shape too, but it starts with
+/// `step-start`, so it never comes here.
 fn assistant(step: Assistant) -> Body {
     if step.completed_at.is_some()
         && step.finish.is_none()
@@ -696,6 +727,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> B
                 let step = Assistant {
                     turned_down_at,
                     imported_stop,
+                    cut_off: false,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
@@ -843,6 +875,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             let mut files = Vec::new();
             let mut is_report = false;
             let mut is_subtask = false;
+            let mut is_overflow = false;
             for part in &parts {
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
@@ -851,33 +884,44 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                     Some("file") => files.push(part.clone()),
                     Some("text") if part["synthetic"] == true => is_report |= is_task_report(part),
                     Some("subtask") => is_subtask = true,
+                    Some("compaction") => is_overflow |= part["overflow"] == true,
                     _ => {}
                 }
             }
             match content(texts.join("\n"), files) {
                 Body::Quiet if is_report => Body::Report,
                 Body::Quiet if is_subtask => Body::Subtask,
+                Body::Quiet if is_overflow => Body::OverflowCompaction,
                 body => body,
             }
         }
         Some("assistant") => match decode::<Step>("assistant", &data) {
             Ok(Step { summary: true, .. }) => Body::Quiet,
             Ok(step) => {
+                // Looked for before the parts are decoded, which drops it.
+                let by_the_model = parts.iter().any(|part| part["type"] == "step-start");
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
+                let error = step.error.map(|error| Failure {
+                    aborted: error.name == "MessageAbortedError",
+                    message: error.data["message"]
+                        .as_str()
+                        .map_or(error.name, str::to_owned),
+                });
+                let error = error.or_else(|| interrupted_subtask(step.finish.as_deref(), &parts));
                 let step = Assistant {
                     turned_down_at: turned_down_at(&data, &parts),
                     imported_stop: None,
+                    cut_off: false,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
-                    error: step.error.map(|error| Failure {
-                        aborted: error.name == "MessageAbortedError",
-                        message: error.data["message"]
-                            .as_str()
-                            .map_or(error.name, str::to_owned),
-                    }),
+                    error,
                 };
-                assistant(step)
+                if by_the_model {
+                    Body::Assistant(step)
+                } else {
+                    assistant(step)
+                }
             }
             Err(unknown) => unknown,
         },
@@ -911,6 +955,24 @@ fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
             _ => None,
         })
         .max()
+}
+
+/// The abort that 1.x leaves unrecorded on the step that runs a command's Subagent. Interrupted
+/// during that call, as when its instance is disposed of, the step keeps `tool-calls` and no
+/// error, and only the call says `Cancelled`. After a call with another error opencode goes on,
+/// as it does when the Subagent is cancelled first.
+fn interrupted_subtask(finish: Option<&str>, parts: &[Part]) -> Option<Failure> {
+    let cancelled = parts.iter().any(|part| {
+        matches!(
+            part,
+            Part::Tool(Tool { name, state: ToolState::Failed(error), .. })
+                if name == "task" && error == "Cancelled"
+        )
+    });
+    (finish == Some("tool-calls") && cancelled).then(|| Failure {
+        aborted: true,
+        message: "Cancelled".to_owned(),
+    })
 }
 
 fn v1_part(part: Value) -> Option<Part> {

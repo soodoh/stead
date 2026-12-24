@@ -91,10 +91,11 @@ fn is_answer(step: &Assistant) -> bool {
             .is_some_and(|finish| finish != "tool-calls")
 }
 
-/// When a step that stopped opencode ended: one that failed, or whose call the user turned down.
+/// When a step that stopped opencode ended: one that failed, whose call the user turned down, or
+/// that was cut off.
 fn stopped_at(step: &Assistant) -> Option<i64> {
     step.completed_at
-        .filter(|_| step.error.is_some() || step.turned_down_at.is_some())
+        .filter(|_| step.error.is_some() || step.turned_down_at.is_some() || step.cut_off)
 }
 
 /// Whether one of the reports that `later` starts with woke opencode after `step`, an answer.
@@ -115,7 +116,8 @@ fn is_woken<'a>(step: &Assistant, later: impl Iterator<Item = &'a Message>) -> b
     // A step that failed or was aborted ends its run, so a step right after the reports belongs
     // to a new one, even if they are dated before its end: 1.x frees its runner before an aborted
     // step records that end, and dates a report before the report joins or starts a run. A
-    // rejected call without an error doesn't say as much, as 1.x may go on after it.
+    // rejected call without an error doesn't say as much, nor does a step that was cut off, as
+    // 1.x may go on after either.
     reports.iter().any(|&at| at >= end)
         || !reports.is_empty()
             && step.error.is_some()
@@ -363,7 +365,7 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
-                Body::Report | Body::Subtask | Body::Quiet => {}
+                Body::Report | Body::Subtask | Body::OverflowCompaction | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),
                     raw: raw.clone(),
@@ -384,9 +386,9 @@ impl Teller<'_> {
             // ended was sent while opencode worked, so only a later one ends the Turn. A prompt
             // that nothing answers, sent before a 1.x step ended that stopped opencode, only joined
             // its run: the Turn ends after it, at a later prompt or at a report that woke opencode.
-            // Where the messages end, only an answer or such a prompt ends it, or for a Subagent
-            // the call that waited for it or a later prompt above it: opencode may still be working
-            // on anything else.
+            // Where the messages end, only an answer, such a prompt or a step that was cut off
+            // ends it, or for a Subagent the call that waited for it or a later prompt above it:
+            // opencode may still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let mut later = messages[index + 1..]
                     .iter()
@@ -425,7 +427,8 @@ impl Teller<'_> {
                                 // An answer ends the Turn, unless the prompt only joined the run
                                 // of a step that failed and nothing answers it, or it is a command
                                 // that the answer's run goes on to. The last clause ends a Turn
-                                // that kept a prompt nothing answers.
+                                // whose last step was cut off, or that kept a prompt nothing
+                                // answers.
                                 None => {
                                     abandoned
                                         || answered
@@ -443,9 +446,13 @@ impl Teller<'_> {
                         }
                         Some(_) => false,
                         None => {
+                            let cut_off = last_step.is_some_and(|step| step.cut_off);
                             self.is_over()
                                 || !self.source.being_written
-                                    && (answered || unanswered || self.is_prompted_past())
+                                    && (answered
+                                        || unanswered
+                                        || cut_off
+                                        || self.is_prompted_past())
                         }
                     };
                 if ends {

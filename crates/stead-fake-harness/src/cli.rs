@@ -316,6 +316,7 @@ fn is_known_claude_bool_flag(arg: &str) -> bool {
             | "--strict-mcp-config"
             | "--await-initialize"
             | "--disable-slash-commands"
+            | "--forward-subagent-text"
             | "--no-chrome"
             | "--no-optional-locks"
             | "-c"

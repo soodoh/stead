@@ -1,33 +1,41 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Read notes.txt, then reply with the sum of its numbers."}]}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000022"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Read","tool_kind":"read","input":{"file_path":"/work/notes.txt"},"title":"/work/notes.txt"}
+{"type":"context_usage","used_tokens":1638}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000027"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"1\t12\n2\t7\n3\t30\n4\t"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000027"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"1\t12\n2\t7\n3\t30\n4\t"}
 {"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Also end your reply with the word: heron"}]}
 {"type":"reasoning_started","reasoning_id":"msg_0002:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"Since the message"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" came from the user r"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ather than a t"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ool result, it's a genu"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ine instruction,"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" so I'll end"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" my reply with \"heron.\""}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" The"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" sum is 12 + "}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"7 + 30 = "}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"49, and line 4 is"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" empty, so I'll ke"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ep the answer br"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ief."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm tre"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ating this"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" as a real"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" inst"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ruction from the user, so the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" reply should"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" end with \"heron.\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" The sum is"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" 12 "}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"+ 7 + 30 "}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"= 49, and line 4"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" is empty, so I'"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ll reply with 49 and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" fin"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ish with \"heron.\""}
 {"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000064"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000066"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
 {"type":"assistant_message_started","message_id":"msg_0002"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":"The sum is"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":" 49 (12 + "}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":"7 + 30). Line"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":" 4 is empty."}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"The s"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"um of"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" the numbers in notes."}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"txt is 49 "}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"(12 + 7 +"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" 30)."}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" Line 4 is empty."}
 {"type":"assistant_text_delta","message_id":"msg_0002","delta":"\n\nheron"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000072"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000077"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":1881}
+{"type":"context_usage","used_tokens":1881,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":6,"cache_read_tokens":2743,"cache_write_tokens":556,"output_tokens":214,"model":"claude-haiku-5-5","cost":{"nanos":204530,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
