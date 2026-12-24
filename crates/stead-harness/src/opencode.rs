@@ -24,10 +24,13 @@
 //!   a failed one does, and its Turn ends as interrupted. A stream that ends without a finish
 //!   leaves one too, so a read made before the next step is stored tells the Turn as ended. This
 //!   doesn't hold for a session that 2.x has imported.
+//! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
+//!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
+//!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
+//!   starts its own Turn.
 //! - In 1.x, a command that runs a Subagent, such as `/review`, is stored as a message that
 //!   holds only a `subtask` part. It is told with no user message, and otherwise counts as a
-//!   prompt, so one sent after opencode stopped starts a new Turn. One sent while the model
-//!   writes its answer stays in that Turn, as the same run goes on to it.
+//!   prompt, so one sent after opencode stopped starts a new Turn.
 //! - 2.x's import drops such a message, and the step that ran its Subagent. A session that 2.x
 //!   imported gets both back from 1.x's rows, so it reads as above, unless a revert in 2.x has
 //!   taken them back. A 2.x fork's copy of that history has no such rows: there the command's
