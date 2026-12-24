@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::events::{OpenTurn, open_turn_at_compaction};
 use crate::command::{Attachment, ContentBlock};
 use crate::event::TurnOutcome;
 use crate::reader::{FlagReason, ReaderError};
@@ -146,22 +147,23 @@ impl V1Message {
     }
 }
 
-/// What the message `id` requests, if it requests a compaction.
-fn request_of<'a>(messages: &'a [V1Message], id: &str) -> Option<&'a CompactionRequest> {
-    let message = messages.iter().find(|message| message.id == id);
-    message.and_then(V1Message::request)
-}
-
-/// Whether a 1.x summary step that a run took on `parent`, which requests no compaction itself,
-/// redoes one that the user asked for. `before` is what the session holds before the step.
-fn redoes_asked_compaction(before: &[V1Message], parent: &str) -> bool {
-    request_of(before, parent).is_none()
-        && request_to_do(before, parent).is_some_and(|request| request.is_asked)
+/// When the compaction that a 1.x summary step is of was asked for, if the user asked for it. Its
+/// run took the step on `parent`, which requests the compaction itself unless opencode does it
+/// again, or got another user message after the request. `before` is what the session holds
+/// before the step.
+fn asked_at(before: &[V1Message], parent: &str) -> Option<i64> {
+    let parent_message = before.iter().find(|message| message.id == parent)?;
+    let request = match parent_message.request() {
+        Some(_) => parent_message,
+        None => request_to_do(before, parent)?,
+    };
+    let is_asked = request.request().is_some_and(|request| request.is_asked);
+    is_asked.then_some(request.created)
 }
 
 /// The request that a 1.x run takes next when its last user message is `parent`, picked from what
 /// the session holds `before` that as `filterCompacted`, `latest` and `runLoop` do.
-fn request_to_do<'a>(before: &'a [V1Message], parent: &str) -> Option<&'a CompactionRequest> {
+fn request_to_do<'a>(before: &'a [V1Message], parent: &str) -> Option<&'a V1Message> {
     let parent = before.iter().position(|message| message.id == parent)?;
     // The parent is the last user message the run saw.
     let seen: Vec<&V1Message> = before
@@ -201,31 +203,57 @@ fn request_to_do<'a>(before: &'a [V1Message], parent: &str) -> Option<&'a Compac
         .into_iter()
         .flatten()
         .filter(|index| *index >= to_do)
-        .filter_map(|index| seen[index].request())
-        .next_back()
+        .map(|index| seen[index])
+        .rfind(|message| message.request().is_some())
 }
 
-/// A 1.x summary step that redid a compaction and ended, by its index among the messages.
-struct Redone {
+/// A 1.x summary step of a compaction that the user asked for, read once all of its session's
+/// messages are.
+struct AskedSummary {
+    /// Its place among the messages.
     index: usize,
     /// The message its run took it on.
     parent: String,
-    ended_at: i64,
+    asked_at: i64,
+    data: Value,
+    parts: Vec<Value>,
 }
 
-impl Redone {
-    /// Whether its run went on to answer. opencode ends one only after a step whose parent is the
-    /// last user message of any kind, so it answers if it got another before the step ended. Not
-    /// if the last of them requests a compaction and was made after the step: the run does that
-    /// one next, and ends with it.
-    fn went_on_to_answer(&self, messages: &[V1Message]) -> bool {
+impl AskedSummary {
+    /// Its body, going by the messages `before` it, already read, and by all that 1.x goes by.
+    fn read(self, before: &[Message], v1_messages: &[V1Message]) -> Body {
+        let turn = open_turn_at_compaction(before, self.asked_at);
+        let ended_at = match turn {
+            // It opens no Turn, however its summary step ended.
+            None => return Body::Quiet,
+            // The Turn ends as its answer did, however the compaction ended.
+            Some(OpenTurn::Answered) => completed_at(&self.data),
+            Some(OpenTurn::Unanswered) => run_end_after_summary(&self.data),
+        };
+        match ended_at {
+            Some(ended_at) if self.went_on_to_answer(ended_at, v1_messages) => Body::Quiet,
+            Some(_) => Body::CompactionEnd {
+                asked_at: self.asked_at,
+            },
+            // One that still runs, or wrote no summary, is a step of the Turn: it says that the
+            // run goes on, or how it ended.
+            None if turn == Some(OpenTurn::Unanswered) => v1_body(self.data, self.parts),
+            None => Body::Quiet,
+        }
+    }
+
+    /// Whether its run went on to answer after it. opencode ends one only after a step whose
+    /// parent is the last user message of any kind, so it answers if it got another before the
+    /// step ended. Not if the last of them requests a compaction and was made after the step: the
+    /// run does that one next, and ends with it.
+    fn went_on_to_answer(&self, ended_at: i64, messages: &[V1Message]) -> bool {
         messages
             .iter()
             .enumerate()
             .skip_while(|(_, message)| message.id != self.parent)
             .skip(1)
             .filter(|(_, message)| message.is_user())
-            .take_while(|(_, user)| user.created < self.ended_at)
+            .take_while(|(_, user)| user.created < ended_at)
             .last()
             .is_some_and(|(index, last)| last.request().is_none() || index < self.index)
     }
@@ -261,11 +289,12 @@ pub(super) enum Body {
     /// What 1.x writes to compact a session after a step overflowed the model's context, before
     /// its run goes on. It has no event.
     OverflowCompaction,
-    /// The summary step of a 1.x compaction that the user asked for, done again in the run of a
-    /// later prompt or report. The run ends without answering that, at this step or at a
-    /// compaction it does next. It tells nothing of its own. One whose run went on to answer reads
-    /// as `Quiet`.
-    RedoneCompaction,
+    /// The summary step of a 1.x compaction that the user asked for, where a run that had a Turn
+    /// going ended: one that took the request during a tool call, or that leaves a prompt or
+    /// report unanswered, as one does that redoes the compaction for it. A run can also go on to a
+    /// further compaction and end with that one. It tells nothing of its own. One whose run went
+    /// on to answer reads as `Quiet`, as does one with no such Turn.
+    CompactionEnd { asked_at: i64 },
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -409,6 +438,12 @@ impl Assistant {
     /// Whether it ended and records no reason: neither a `finish` nor an error.
     fn ended_without_a_reason(&self) -> bool {
         self.completed_at.is_some() && self.finish.is_none() && self.error.is_none()
+    }
+
+    /// Whether its run took a compaction that was asked for at `asked_at`: one asked for before
+    /// it ended, if the run goes on once its tool calls are done.
+    pub(super) fn takes_compaction(&self, asked_at: i64) -> bool {
+        self.goes_on_after_its_calls() && self.completed_at.is_some_and(|end| asked_at < end)
     }
 
     /// Whether its run goes on once its tool calls are done.
@@ -695,7 +730,7 @@ impl<'a> Database<'a> {
         let mut messages: Vec<Message> = Vec::new();
         // The same messages as `messages`, in a 1.x session.
         let mut v1_messages: Vec<V1Message> = Vec::new();
-        let mut redone = Vec::new();
+        let mut asked_summaries = Vec::new();
         for (index, row) in rows.into_iter().enumerate() {
             let MessageRow {
                 id,
@@ -733,26 +768,22 @@ impl<'a> Database<'a> {
                 Some(kind) => (seq, v2_body(kind, data, parts, v1_row.as_ref())),
                 None if session.is_v1 => {
                     let message = V1Message::new(id.clone(), created, &data, &parts);
-                    let body = match message.summary_on() {
-                        // Such a compaction is part of no Turn, however its summary step ended.
-                        Some(parent)
-                            if request_of(&v1_messages, parent)
-                                .is_some_and(|request| request.is_asked) =>
-                        {
+                    let asked = message.summary_on().and_then(|parent| {
+                        Some((parent.to_owned(), asked_at(&v1_messages, parent)?))
+                    });
+                    let body = match asked {
+                        None => v1_body(data, parts),
+                        Some((parent, asked_at)) => {
+                            asked_summaries.push(AskedSummary {
+                                index: messages.len(),
+                                parent,
+                                asked_at,
+                                data,
+                                parts,
+                            });
+                            // Until it is read, below.
                             Body::Quiet
                         }
-                        Some(parent)
-                            if redoes_asked_compaction(&v1_messages, parent)
-                                && let Some(ended_at) = run_end_after_summary(&data) =>
-                        {
-                            redone.push(Redone {
-                                index: messages.len(),
-                                parent: parent.to_owned(),
-                                ended_at,
-                            });
-                            Body::RedoneCompaction
-                        }
-                        _ => v1_body(data, parts),
                     };
                     v1_messages.push(message);
                     (i64::try_from(index).unwrap_or(i64::MAX), body)
@@ -780,12 +811,12 @@ impl<'a> Database<'a> {
             });
         }
         if session.is_v1 {
-            mark_cut_off(&mut messages);
-            for step in redone {
-                if step.went_on_to_answer(&v1_messages) {
-                    messages[step.index].body = Body::Quiet;
-                }
+            // In order, as each one goes by how the earlier ones read.
+            for summary in asked_summaries {
+                let index = summary.index;
+                messages[index].body = summary.read(&messages[..index], &v1_messages);
             }
+            mark_cut_off(&mut messages);
         }
         Ok(messages)
     }

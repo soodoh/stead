@@ -48,14 +48,54 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
                     None => !is_answer(step) || waiting.is_some(),
                 };
             }
-            // Its run ended without answering, at this step or at a compaction it did next, so
-            // only what came after it still waits.
-            Some(Body::RedoneCompaction) => break,
+            // Its run ended here, or at a compaction it did next, so only what came after it
+            // still waits.
+            Some(Body::CompactionEnd { .. }) => break,
             Some(_) => return true,
             None => {}
         }
     }
     waiting.is_some()
+}
+
+/// What the Turn that runs when opencode does a compaction has got.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum OpenTurn {
+    /// An answer, which the run goes on from to the compaction, as a prompt joined it.
+    Answered,
+    /// No answer yet.
+    Unanswered,
+}
+
+/// The Turn that the run of a compaction asked for at `asked_at` had going, if it had one, going
+/// by the `messages` before its summary step: one whose step it took the request during, or that
+/// holds a prompt or report that nothing answered.
+pub(super) fn open_turn_at_compaction(messages: &[Message], asked_at: i64) -> Option<OpenTurn> {
+    // When the last of the prompts and reports that no step follows was made.
+    let mut waiting = None;
+    for message in messages.iter().rev() {
+        match turn_part(message) {
+            Some(body) if is_prompt(body) || matches!(body, Body::Report) => {
+                waiting = waiting.max(Some(message.created));
+            }
+            Some(Body::Assistant(step)) if step.takes_compaction(asked_at) => {
+                return Some(OpenTurn::Unanswered);
+            }
+            Some(Body::Assistant(step)) => {
+                let sent = waiting?;
+                return if !is_answer(step) || step.completed_at.is_some_and(|end| sent >= end) {
+                    Some(OpenTurn::Unanswered)
+                } else {
+                    // A step that failed, or whose call the user turned down, ended its run.
+                    let goes_on = step.error.is_none() && step.turned_down_at.is_none();
+                    goes_on.then_some(OpenTurn::Answered)
+                };
+            }
+            Some(Body::CompactionEnd { .. }) => break,
+            _ => {}
+        }
+    }
+    waiting.map(|_| OpenTurn::Unanswered)
 }
 
 /// When the last prompt among `messages` was sent.
@@ -81,7 +121,7 @@ fn is_in_turn(body: &Body) -> bool {
 /// The body of a message that belongs to a Turn, or says where one ends.
 fn turn_part(message: &Message) -> Option<&Body> {
     let body = &message.body;
-    let ends_a_run = matches!(body, Body::Idle(_) | Body::RedoneCompaction);
+    let ends_a_run = matches!(body, Body::Idle(_) | Body::CompactionEnd { .. });
     (is_in_turn(body) || matches!(body, Body::Report) || ends_a_run).then_some(body)
 }
 
@@ -342,8 +382,13 @@ impl Teller<'_> {
             }
             let next_step = messages[index + 1..]
                 .iter()
-                // A redone compaction is a step that opencode made too.
-                .find(|message| matches!(message.body, Body::Assistant(_) | Body::RedoneCompaction))
+                // A compaction's summary step is one that opencode made too.
+                .find(|message| {
+                    matches!(
+                        message.body,
+                        Body::Assistant(_) | Body::CompactionEnd { .. }
+                    )
+                })
                 .map(|message| message.created);
             let abandoned = matches!(&message.body, Body::Assistant(step)
                 if self.is_abandoned(step, next_step));
@@ -402,7 +447,13 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
-                Body::RedoneCompaction => ended = open.then(|| outcome_of(last_step)),
+                Body::CompactionEnd { asked_at } => {
+                    ended = open.then(|| match last_step {
+                        // The user didn't stop the run that took the request during its call.
+                        Some(step) if step.takes_compaction(*asked_at) => TurnOutcome::Completed,
+                        step => outcome_of(step),
+                    });
+                }
                 Body::Report | Body::Subtask | Body::OverflowCompaction | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),
@@ -431,8 +482,8 @@ impl Teller<'_> {
             // ends after it, at a later prompt or at a report that woke opencode. Where the
             // messages end, only an answer, such a prompt or a step that was cut off ends it, or
             // for a Subagent the call that waited for it or a later prompt above it: opencode may
-            // still be working on anything else. A redone compaction whose run went on to no
-            // answer ends the Turn itself.
+            // still be working on anything else. The summary step of a compaction the user asked
+            // for ends the Turn itself where the run ended at it.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let mut later = messages[index + 1..]
                     .iter()
