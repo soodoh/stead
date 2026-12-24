@@ -1666,9 +1666,6 @@ fn add_synthetic_to_2x(home: &Home, session: &NativeSessionId, id: &str, time: i
     add_to_2x(home, session, id, "synthetic", time, &row);
 }
 
-/// How opencode 1.19.6 words the report of a background Subagent.
-const REPORT: &str = "<task id=\"ses_child\" state=\"completed\">\n</task>";
-
 #[test]
 fn an_imported_background_subagents_report_starts_another_turn() {
     let home = Home::recorded(V2);
@@ -1699,10 +1696,7 @@ fn an_imported_report_is_placed_by_when_1x_saw_the_step_before_it_end() {
     // The import keeps 1.x's tables, and dates a step's end from when its row was last written.
     // A 1.x fork writes the rows it copies anew, long after their steps ended.
     home.load(V1, "session");
-    home.execute(
-        "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
-         INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}')",
-    );
+    set_import_phase(&home, "completed");
     let step = json!({
         "role": "assistant", "finish": "stop",
         "time": {"created": time + 1, "completed": time + 2},
@@ -1779,14 +1773,20 @@ fn a_fork_point_names_a_message_the_original_reads_as_events() {
     assert_eq!(at, last);
 }
 
+/// Records how far 2.x's import of 1.x's sessions has got.
+fn set_import_phase(home: &Home, phase: &str) {
+    let state = json!({"phase": phase});
+    home.execute(&format!(
+        "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+         INSERT INTO kv VALUES ('migration.v1-v2', '{state}')"
+    ));
+}
+
 #[test]
 fn sessions_2x_has_not_brought_over_yet_are_read_from_1x() {
     let home = Home::recorded(V2);
     home.load(V1, "session");
-    home.execute(
-        "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
-         INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"sessions\"}')",
-    );
+    set_import_phase(&home, "sessions");
     let sessions = home.discover();
     assert_eq!(sessions.len(), 5);
     for session in sessions {
@@ -2092,13 +2092,13 @@ fn a_recorded_1x_background_subagents_report_starts_another_turn() {
     assert!(ended < next, "{told:?}");
 }
 
-/// Adds the report of a background Subagent to a 1.x session, as opencode 1.19.6 words it.
+/// How opencode 1.19.6 words the report of a background Subagent.
+const REPORT: &str = "<task id=\"ses_child\" state=\"completed\">\n</task>";
+
+/// Adds the report of a background Subagent to a 1.x session.
 fn report_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
     let message = json!({"role": "user", "time": {"created": time}});
-    let part = json!({
-        "type": "text", "synthetic": true,
-        "text": "<task id=\"ses_child\" state=\"completed\">\n</task>",
-    });
+    let part = json!({"type": "text", "synthetic": true, "text": REPORT});
     home.execute(&format!(
         "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{message}'); \
          INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{part}')"

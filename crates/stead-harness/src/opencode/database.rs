@@ -337,10 +337,10 @@ impl<'a> Database<'a> {
             parts.push(data);
         }
 
-        let ended_in_v1 = if session.is_v1 {
+        let v1_step_ends = if session.is_v1 {
             BTreeMap::new()
         } else {
-            self.ended_in_v1(session)?
+            self.v1_step_ends(session)?
         };
 
         let rows = self.rows(messages, params![session.id], |row| {
@@ -366,7 +366,7 @@ impl<'a> Database<'a> {
             let mut data = json(&data)?;
             // Only an imported step has a row in both, and 2.x's date for its end can be late.
             if kind.as_deref() == Some("assistant")
-                && let Some(&ended) = ended_in_v1.get(&id)
+                && let Some(&ended) = v1_step_ends.get(&id)
                 && let Some(completed) = data.pointer_mut("/time/completed")
             {
                 *completed = ended.into();
@@ -393,7 +393,7 @@ impl<'a> Database<'a> {
     /// When 1.x saw each step of an imported session end, by message id. 2.x keeps 1.x's rows,
     /// and its import dates a step's end from when its row was last written instead, which for a
     /// copy that a 1.x fork made is when it forked.
-    fn ended_in_v1(&self, session: &Session) -> Result<BTreeMap<String, i64>, ReaderError> {
+    fn v1_step_ends(&self, session: &Session) -> Result<BTreeMap<String, i64>, ReaderError> {
         if !self.has_v1 {
             return Ok(BTreeMap::new());
         }
@@ -692,8 +692,9 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
                     },
                 })
             }
-            // What 2.x's import makes of a 1.x message that holds only text opencode added. 2.x
-            // words its own reports otherwise.
+            // How 2.x's import keeps a 1.x report. 2.x words its own otherwise. The import also
+            // puts the added text of a prompt in such a row, after the prompt's, where a report
+            // splits nothing.
             "synthetic" if is_task_report(&data) => Body::Report,
             // Written by opencode itself, or about its own settings.
             "agent-switched" | "compaction" | "location-switched" | "skill" | "synthetic"
@@ -851,7 +852,8 @@ fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
     ];
     let completed = completed_at(data)?;
     // 2.x's import dates the step's end from when its row was last written, which can be long
-    // after the call's. So the step's end only stands in for a call that records none.
+    // after the call's, and a 2.x fork's copy of the step keeps that date. So the step's end only
+    // stands in for a call that records none.
     parts
         .iter()
         .filter_map(|part| match part {
