@@ -1,0 +1,28 @@
+{
+	"seq": 41,
+	"timestamp": "2026-12-18T09:30:03.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "patch",
+		"item_id": "01KCRT0000ITEM000000000021",
+		"patch": {
+			"type": "resolve",
+			"resolution": {
+				"answer": {
+					"type": "answered",
+					"answers": [
+						{
+							"prompt_id": "1",
+							"choices": ["postgres"]
+						},
+						{
+							"prompt_id": "2",
+							"choices": []
+						}
+					]
+				},
+				"thread_id": "01KCRT0000THREAD0000000009"
+			}
+		}
+	}
+}
