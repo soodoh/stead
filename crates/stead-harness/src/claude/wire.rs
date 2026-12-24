@@ -268,11 +268,6 @@ pub(super) fn wire_type(message: &Value) -> Option<String> {
     })
 }
 
-/// One JSON line for Claude's stdin.
-pub(super) fn line(message: &Value) -> Vec<u8> {
-    format!("{message}\n").into_bytes()
-}
-
 pub(super) fn control_request(request_id: &str, subtype: &str) -> Value {
     json!({
         "type": "control_request",

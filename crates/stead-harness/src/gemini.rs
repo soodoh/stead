@@ -11,8 +11,20 @@
 //!
 //! The files are only ever read.
 //!
-//! Gemini CLI compresses a long history into a summary and removes what it summarized. The
-//! reader keeps the conversation and leaves the summary out.
+//! - **Compression.** Gemini CLI compresses a long history into a summary and removes what it
+//!   summarized. The reader keeps the conversation and leaves the summary out.
+//! - **Subagents** are sessions of their own. Reading one gives its task and conversation, with
+//!   its session id as the scope and no Turns. Reading the session that started it tells only
+//!   that it started and finished. A call that was cut short doesn't name its Subagent, which
+//!   is then told where it started. A Subagent whose call a rewind removed is neither told nor
+//!   listed, and neither is what it started.
+//! - **A Turn** ends when the model answers without calling a tool, when Gemini CLI logs an
+//!   error, or when the user cancelled every call of a reply. One that was cut short ends as
+//!   interrupted at the next prompt. Until then it stays open, as while Gemini CLI is working.
+//! - **A slash command** can call a tool, which Gemini CLI logs with the reply before it. That
+//!   leaves the Turn as it ended. A skill belongs to the Turn of the prompt that follows it. In
+//!   some older sessions such a call looks like one of the model's, and is read as that.
+//! - A shell command that the user ran with `!` is left out.
 
 mod chat;
 mod discovery;

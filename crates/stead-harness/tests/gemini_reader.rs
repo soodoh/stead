@@ -2,111 +2,31 @@
 //!
 //! `fixtures/gemini/<version>/<scenario>/` holds the files that `cargo xtask record-harness
 //! gemini <scenario>` recorded, as they were under `.gemini`, and `<scenario>.events.jsonl`
-//! beside it pins what a full read returns. After a deliberate change to the events, rewrite
+//! beside it pins what a full read of each of its sessions returns, in the order of their ids. After a deliberate change to the events, rewrite
 //! it with `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and review the diff.
 //!
 //! What the recording doesn't hold, such as a rewind or a legacy file, is written out here in
 //! the format Gemini CLI 0.74.1 writes.
 
-use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+mod gemini_home;
+mod session_checks;
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use stead_harness::command::ContentBlock;
 use stead_harness::event::{Anchor, Event, EventKind, NativeSessionId, SubagentScope, TurnOutcome};
-use stead_harness::gemini::GeminiReader;
 use stead_harness::reader::{
     DiscoveredSession, FlagReason, ParentLink, ReaderError, SessionEvent, SessionReader,
 };
 use stead_harness::time::Timestamp;
-use tempfile::TempDir;
 
-const VERSION: &str = "0.74.1";
+use crate::gemini_home::{Home, fixtures, snapshot};
+
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const SUBAGENT: &str = "00000000-0000-4000-8000-000000000002";
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/gemini")
-}
-
-/// A Gemini home of its own, which `GEMINI_CLI_HOME` would name.
-struct Home(TempDir);
-
-impl Home {
-    fn new() -> Self {
-        Self(TempDir::new().unwrap())
-    }
-
-    /// A home holding the recorded session.
-    fn recorded() -> Self {
-        Self::recorded_by(VERSION)
-    }
-
-    /// A home holding the session that the Gemini CLI of `version` recorded.
-    fn recorded_by(version: &str) -> Self {
-        let home = Self::new();
-        copy(
-            &fixtures().join(version).join("session"),
-            &home.0.path().join(".gemini"),
-        );
-        home
-    }
-
-    /// Writes a file under `.gemini/tmp/`.
-    fn write(&self, relative: &str, contents: &str) {
-        let path = self.0.path().join(".gemini/tmp").join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-    }
-
-    /// Writes a log of the records under `.gemini/tmp/`.
-    fn log(&self, relative: &str, records: &[Value]) {
-        let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
-        self.write(relative, &lines);
-    }
-
-    /// Makes one file under `.gemini/tmp/` look as if it was last written `age` ago.
-    fn age_one(&self, relative: &str, age: Duration) {
-        age_file(&self.0.path().join(".gemini/tmp").join(relative), age);
-    }
-
-    fn reader(&self) -> GeminiReader {
-        GeminiReader::new(self.0.path())
-    }
-
-    /// Makes every file look as if it was last written `age` ago.
-    fn age(&self, age: Duration) {
-        for path in snapshot(self.0.path()).into_keys() {
-            age_file(&path, age);
-        }
-    }
-
-    fn read(&self, session: &str) -> Vec<SessionEvent> {
-        self.reader()
-            .read(&NativeSessionId::new(session), None)
-            .unwrap()
-    }
-}
-
-fn age_file(path: &Path, age: Duration) {
-    let file = File::options().write(true).open(path).unwrap();
-    file.set_modified(SystemTime::now() - age).unwrap();
-}
-
-fn copy(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let path = entry.unwrap().path();
-        let target = to.join(path.file_name().unwrap());
-        if path.is_dir() {
-            copy(&path, &target);
-        } else {
-            fs::copy(&path, &target).unwrap();
-        }
-    }
-}
 
 /// One line that shows what an event is, with `>` before a Subagent's events.
 fn line(event: &Event) -> String {
@@ -163,10 +83,11 @@ fn recorded_session_reads_as_pinned() {
     for version in fs::read_dir(fixtures()).unwrap() {
         let version = version.unwrap().file_name().into_string().unwrap();
         let name = format!("{version}/session");
-        let events: String = Home::recorded_by(&version)
-            .read(SESSION)
+        let home = Home::recorded_by(&version);
+        let events: String = [SESSION, SUBAGENT]
             .iter()
-            .map(|event| serde_json::to_string(event).unwrap() + "\n")
+            .flat_map(|session| home.read(session))
+            .map(|event| serde_json::to_string(&event).unwrap() + "\n")
             .collect();
         let pinned = fixtures().join(format!("{name}.events.jsonl"));
         if updated == name {
@@ -177,7 +98,7 @@ fn recorded_session_reads_as_pinned() {
 }
 
 #[test]
-fn a_full_read_returns_the_turns_with_the_subagent_inside_its_call() {
+fn a_full_read_returns_the_turns_and_tells_of_the_subagent_inside_its_call() {
     let found = lines(&Home::recorded().read(SESSION));
 
     let at = |start: &str| {
@@ -200,14 +121,10 @@ fn a_full_read_returns_the_turns_with_the_subagent_inside_its_call() {
         found[started + 1],
         format!("subagent {SUBAGENT} generalist")
     );
-    let done = at("subagent_done");
-    assert_eq!(found[done], r#"subagent_done {"type":"completed"}"#);
-    let inside = &found[started + 2..done];
-    assert!(inside.iter().all(|line| line.starts_with("> ")));
-    assert!(inside.contains(&r#"> call read_file Read "/work/notes.txt""#.to_owned()));
-    assert!(found[done + 1].starts_with("called Completed"));
+    assert_eq!(found[started + 2], r#"subagent_done {"type":"completed"}"#);
+    assert!(found[started + 3].starts_with("called Completed"));
     assert_eq!(
-        found[done + 2..],
+        found[started + 4..],
         [
             "assistant_started",
             r#"text "The sum of the numbers is 49.""#,
@@ -242,26 +159,6 @@ fn a_read_from_an_anchor_returns_what_follows_its_record() {
 
     assert_eq!(rest, all[all.len() - 6..]);
     assert_eq!(lines(&rest)[0], "turn_started");
-}
-
-#[test]
-fn a_read_from_a_subagents_anchor_goes_on_into_its_parent() {
-    let home = Home::recorded();
-    let all = home.read(SESSION);
-    let anchor = anchor_of(&all, r#"> call read_file Read "/work/notes.txt""#);
-
-    let rest = home
-        .reader()
-        .read(&NativeSessionId::new(SESSION), Some(&anchor))
-        .unwrap();
-
-    assert!(line(&rest[0].event).starts_with("> "), "{rest:?}");
-    assert_eq!(rest.last(), all.last());
-    assert!(
-        lines(&rest)
-            .iter()
-            .any(|line| line.starts_with("subagent_done"))
-    );
 }
 
 #[test]
@@ -311,42 +208,33 @@ fn discovery_reports_the_recorded_session_and_its_subagent() {
 }
 
 #[test]
-fn a_subagents_session_reads_on_its_own() {
-    let found = lines(&Home::recorded().read(SUBAGENT));
+fn a_subagents_session_holds_its_task_and_conversation_in_its_scope() {
+    let events = Home::recorded().read(SUBAGENT);
 
-    assert_eq!(found[0], "turn_started");
-    assert!(found[1].starts_with("user "), "{found:#?}");
-    assert_eq!(
-        found.last().unwrap(),
-        r#"turn_finished {"type":"completed"}"#
+    let scope = SubagentScope::new(SUBAGENT);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.event.scope.as_ref() == Some(&scope))
     );
-    assert!(found.iter().all(|line| !line.starts_with("> ")));
-}
-
-/// Every file under `dir`, with its contents and when it was last changed.
-fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
-    let mut files = BTreeMap::new();
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            files.extend(snapshot(&path));
-        } else {
-            let changed = fs::metadata(&path).unwrap().modified().unwrap();
-            files.insert(path.clone(), (fs::read(&path).unwrap(), changed));
-        }
-    }
-    files
+    let found = lines(&events);
+    assert!(
+        found[0].starts_with("> user ") && found[0].contains("return their sum"),
+        "{found:#?}"
+    );
+    assert!(found.contains(&r#"> call read_file Read "/work/notes.txt""#.to_owned()));
+    assert!(found.iter().all(|line| !line.contains("turn_")));
 }
 
 #[test]
 fn reading_and_discovery_change_nothing() {
     let home = Home::recorded();
-    let before = snapshot(home.0.path());
+    let before = snapshot(home.path());
 
     home.read(SESSION);
     home.reader().discover().unwrap();
 
-    assert_eq!(snapshot(home.0.path()), before);
+    assert_eq!(snapshot(home.path()), before);
 }
 
 #[test]
@@ -639,17 +527,25 @@ fn a_subagent_of_a_subagent_is_linked_to_the_one_that_started_it() {
         .collect();
     assert_eq!(parents, [None, Some("a"), Some("b")]);
 
-    let events = home.read("a");
-    let nested: Vec<String> = events
-        .iter()
-        .filter(|event| matches!(event.event.kind, EventKind::SubagentStarted { .. }))
-        .map(|event| line(&event.event))
-        .collect();
+    // Each session tells only of the Subagents that it started itself.
+    assert_eq!(told(&home.read("a"))[0], "subagent b lead");
+    assert_eq!(told(&home.read("a")).len(), 2);
     assert_eq!(
-        nested,
-        ["subagent b lead", "> subagent c codebase_investigator"]
+        told(&home.read("b")),
+        [
+            "> subagent c codebase_investigator",
+            r#"> subagent_done {"type":"completed"}"#
+        ]
     );
-    assert_eq!(said(&events), ["user go", "gemini found it"]);
+    assert_eq!(said(&home.read("c")), ["user look", "gemini found it"]);
+}
+
+/// The Subagents that started and finished.
+fn told(events: &[SessionEvent]) -> Vec<String> {
+    lines(events)
+        .into_iter()
+        .filter(|line| line.contains("subagent"))
+        .collect()
 }
 
 #[test]
@@ -671,19 +567,91 @@ fn a_subagent_that_no_call_names_is_read_where_it_started() {
     from_b["timestamp"] = json!("2026-12-23T10:00:03.000Z");
     home.log("work/chats/a/b.jsonl", &[late, user("4", "look"), from_b]);
 
-    let found: Vec<String> = lines(&home.read("a"))
-        .into_iter()
-        .filter(|line| {
-            line.starts_with("subagent") || line.contains("turn_") || line.starts_with('>')
-        })
-        .collect();
+    assert_eq!(
+        lines(&home.read("a"))[..5],
+        [
+            "turn_started",
+            r#"user [{"type":"text","text":"go"}]"#,
+            "subagent b ?",
+            r#"subagent_done {"type":"stopped"}"#,
+            r#"call run_shell_command Command "make""#,
+        ]
+    );
+    assert_eq!(said(&home.read("b")), ["user look", "gemini half done"]);
+}
+
+#[test]
+fn a_call_and_its_subagent_that_may_still_be_at_work_are_not_finished() {
+    let home = Home::new();
+    let mut late = header("b");
+    late["startTime"] = json!("2026-12-23T10:00:02.500Z");
+    let mut log = vec![
+        header("a"),
+        user("1", "go"),
+        calling("2", "c1", "scheduled"),
+    ];
+    home.log("work/chats/session-a.jsonl", &log);
+    home.log("work/chats/a/b.jsonl", &[late, user("4", "look")]);
+
+    let found = lines(&home.read("a"));
+    assert_eq!(
+        found[2..],
+        [r#"call run_shell_command Command "make""#, "subagent b ?"]
+    );
+
+    // The next prompt shows that Gemini CLI died.
+    let mut next = user("3", "next");
+    next["timestamp"] = json!("2026-12-23T10:05:00.000Z");
+    log.push(next);
+    home.log("work/chats/session-a.jsonl", &log);
+
+    let found = lines(&home.read("a"));
+    assert_eq!(
+        found[3..7],
+        [
+            "called Failed ",
+            "subagent b ?",
+            r#"subagent_done {"type":"stopped"}"#,
+            r#"turn_finished {"type":"interrupted"}"#,
+        ]
+    );
+}
+
+#[test]
+fn a_subagent_that_a_rewind_took_back_is_neither_told_nor_listed() {
+    let home = Home::new();
+    let calling = |id: &str, agent: &str| {
+        let mut reply = gemini(id, "");
+        reply["toolCalls"] = json!([{ "id": format!("call-{agent}"), "name": "invoke_agent",
+            "status": "success", "args": { "agent_name": "lead", "prompt": "plan" },
+            "agentId": agent }]);
+        reply
+    };
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "go"),
+            calling("2", "b"),
+            json!({ "$rewindTo": "1" }),
+            user("3", "again"),
+            calling("4", "d"),
+        ],
+    );
+    home.log(
+        "work/chats/a/b.jsonl",
+        &[header("b"), user("5", "plan"), calling("6", "c")],
+    );
+    home.log("work/chats/a/c.jsonl", &[header("c"), user("7", "plan")]);
+    home.log("work/chats/a/d.jsonl", &[header("d"), user("8", "plan")]);
 
     assert_eq!(
-        found[..3],
-        ["turn_started", "subagent b ?", "> assistant_started"]
+        told(&home.read("a")),
+        ["subagent d lead", r#"subagent_done {"type":"completed"}"#]
     );
-    assert_eq!(found[5], r#"subagent_done {"type":"stopped"}"#);
-    assert!(found[6].starts_with("turn_finished"), "{found:#?}");
+    let found = home.reader().discover().unwrap();
+    let ids: Vec<&str> = found.iter().map(|it| it.session_id.as_str()).collect();
+    assert_eq!(ids, ["a", "d"]);
 }
 
 #[test]
@@ -705,6 +673,8 @@ fn a_turn_ends_as_its_last_record_says() {
             gemini("7", "done"),
             user("8", "no result followed up"),
             calling("9", "c", "success"),
+            user("10", "stopped"),
+            calling("11", "d", "cancelled"),
         ],
     );
 
@@ -718,8 +688,33 @@ fn a_turn_ends_as_its_last_record_says() {
             },
             TurnOutcome::Completed,
             TurnOutcome::Interrupted,
+            TurnOutcome::Interrupted,
         ]
     );
+}
+
+#[test]
+fn a_last_turn_that_gemini_may_still_be_working_on_stays_open() {
+    let mut half_cancelled = calling("2", "c", "cancelled");
+    let done = json!({ "id": "d", "name": "glob", "args": {}, "status": "success" });
+    half_cancelled["toolCalls"]
+        .as_array_mut()
+        .unwrap()
+        .push(done);
+    for last in [
+        user("2", "<hook_context>added by a hook</hook_context>"),
+        calling("2", "c", "success"),
+        // Gemini CLI goes on with the calls that the user let through.
+        half_cancelled,
+    ] {
+        let home = Home::new();
+        home.log(
+            "work/chats/session-a.jsonl",
+            &[header("a"), user("1", "go"), last],
+        );
+
+        assert_eq!(outcomes(&home.read("a")), []);
+    }
 }
 
 #[test]
@@ -942,6 +937,9 @@ fn what_gemini_notes_between_turns_is_no_turn() {
         // `/directory add`.
         "- **Workspace Directories:**\n  - /work\n- **Directory Structure:**\n\nShowing up to 200 \
          items",
+        // `!ls`.
+        "I ran the following shell command:\n```sh\nls\n```\n\nThis produced the following \
+         result:\n```\nmain.rs\n```",
     ];
     for note in notes {
         let home = Home::new();
@@ -970,9 +968,10 @@ fn what_gemini_notes_between_turns_is_no_turn() {
     }
 }
 
-/// The call that a slash command makes, as Gemini CLI logs it once it is done.
+/// The call that a slash command makes, as Gemini CLI logs it once it is done. It was made at
+/// 10:05, after the replies that [`gemini`] gives.
 fn slash_command_call(name: &str, args: Value) -> Value {
-    let id = format!("{name}-1798012621772-9f3b1c2d4e5a6");
+    let id = format!("{name}-1798020300000-9f3b1c2d4e5a6");
     let mut result = response(&id, "output", "ok");
     result["functionResponse"]["name"] = json!(name);
     json!({ "id": id, "name": name, "args": args, "status": "success", "result": [result] })
@@ -1069,7 +1068,7 @@ fn a_command_that_gemini_runs_for_the_user_leaves_the_turn_as_it_ended() {
         "run_shell_command",
         json!({ "command": "echo" })
     )]);
-    let mut cancelled = calling("4", "run_shell_command-1798012621772-0", "cancelled");
+    let mut cancelled = calling("4", "run_shell_command-1798020300000-0", "cancelled");
     cancelled["content"] = json!("let me look");
     home.log(
         "work/chats/session-a.jsonl",
@@ -1094,6 +1093,129 @@ fn a_command_that_gemini_runs_for_the_user_leaves_the_turn_as_it_ended() {
         .filter(|line| line.starts_with("call "))
         .count();
     assert_eq!(calls, 2);
+}
+
+#[test]
+fn a_skill_whose_prompt_was_never_logged_stays_in_the_last_turn() {
+    let home = Home::new();
+    let mut answer = gemini("2", "done");
+    answer["toolCalls"] = json!([slash_command_call("activate_skill", json!({}))]);
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[header("a"), user("1", "go"), answer],
+    );
+
+    assert_eq!(
+        lines(&home.read("a"))[5..],
+        [
+            r#"call activate_skill Other "activate_skill""#,
+            r#"called Completed "ok""#,
+            r#"turn_finished {"type":"completed"}"#,
+        ]
+    );
+}
+
+/// A session as versions before 0.29 wrote it: one record with every message.
+fn older_log(home: &Home, messages: Value) {
+    let mut record = header("a");
+    record["messages"] = messages;
+    let record = serde_json::to_string_pretty(&record).unwrap();
+    home.write("work/chats/session-a.json", &record);
+}
+
+/// A call of the model that has no id from the API, as versions before 0.29 named it. It was
+/// made `millis` after 10:00:00, while the reply of [`gemini`] at 10:00:02 streamed in.
+fn older_call(name: &str, millis: i64, status: &str) -> Value {
+    let id = format!("{name}-{}-9f3b1c2d4e5a6", 1_798_020_000_000 + millis);
+    json!({ "id": id, "name": name, "args": {}, "status": status })
+}
+
+#[test]
+fn the_models_calls_in_an_older_session_are_its_own() {
+    let mut reply = gemini("2", "Let me run them.");
+    reply["thoughts"] = json!([{ "subject": "Plan", "description": "run them" }]);
+    let first = [
+        "turn_started",
+        r#"user [{"type":"text","text":"run the tests"}]"#,
+        "reasoning_started",
+        r#"reasoning "**Plan** run them""#,
+        "reasoning_finished",
+        "assistant_started",
+        r#"text "Let me run them.""#,
+        "assistant_finished",
+        r#"call run_shell_command Command "run_shell_command""#,
+    ];
+
+    // The user cancelled the call, which ended the Turn.
+    let home = Home::new();
+    reply["toolCalls"] = json!([older_call("run_shell_command", 1_900, "cancelled")]);
+    older_log(&home, json!([user("1", "run the tests"), reply]));
+    let found = lines(&home.read("a"));
+    assert_eq!(found[..9], first);
+    assert_eq!(
+        found[9..],
+        ["called Failed ", r#"turn_finished {"type":"interrupted"}"#]
+    );
+
+    // Gemini CLI exited before the next reply.
+    reply["toolCalls"] = json!([older_call("run_shell_command", 1_900, "success")]);
+    older_log(
+        &home,
+        json!([user("1", "run the tests"), reply, user("3", "next")]),
+    );
+    let events = home.read("a");
+    assert_eq!(lines(&events)[..9], first);
+    assert_eq!(outcomes(&events), [TurnOutcome::Interrupted]);
+
+    // The call of a later reply without text is added to the same message, and was made after
+    // that was logged.
+    reply["toolCalls"] = json!([
+        older_call("run_shell_command", 1_900, "success"),
+        older_call("activate_skill", 60_000, "success"),
+    ]);
+    older_log(
+        &home,
+        json!([
+            user("1", "run the tests"),
+            reply,
+            gemini("3", "done"),
+            user("4", "next")
+        ]),
+    );
+    let events = home.read("a");
+    let found = lines(&events);
+    assert_eq!(found[..9], first);
+    assert_eq!(found[10], r#"call activate_skill Other "activate_skill""#);
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+}
+
+#[test]
+fn a_skill_that_the_model_loaded_in_an_older_session_stays_in_its_turn() {
+    let home = Home::new();
+    let mut loading = gemini("2", "");
+    loading["toolCalls"] = json!([older_call("activate_skill", 1_900, "success")]);
+    let turn = [
+        "turn_started",
+        r#"user [{"type":"text","text":"refactor"}]"#,
+        r#"call activate_skill Other "activate_skill""#,
+        "called Completed ",
+        "assistant_started",
+        r#"text "done""#,
+        "assistant_finished",
+        r#"turn_finished {"type":"completed"}"#,
+    ];
+    let mut messages = vec![user("1", "refactor"), loading, gemini("3", "done")];
+    older_log(&home, json!(messages));
+    assert_eq!(lines(&home.read("a")), turn);
+
+    messages.push(user("4", "next"));
+    older_log(&home, json!(messages));
+    let found = lines(&home.read("a"));
+    assert_eq!(found[..8], turn);
+    assert_eq!(
+        found[8..],
+        ["turn_started", r#"user [{"type":"text","text":"next"}]"#]
+    );
 }
 
 #[test]
@@ -1221,7 +1343,7 @@ fn a_write_cut_off_inside_a_character_costs_only_its_line() {
     bytes.extend(b"{\"id\":\"2\",\"content\":\"\xe2\x80");
     home.write("work/chats/session-a.jsonl", "");
     fs::write(
-        home.0.path().join(".gemini/tmp/work/chats/session-a.jsonl"),
+        home.path().join(".gemini/tmp/work/chats/session-a.jsonl"),
         bytes,
     )
     .unwrap();
@@ -1232,7 +1354,7 @@ fn a_write_cut_off_inside_a_character_costs_only_its_line() {
 #[test]
 fn sessions_recorded_under_the_macos_sandbox_are_found() {
     let home = Home::new();
-    let chats = home.0.path().join(".cache/.gemini/tmp/work/chats");
+    let chats = home.path().join(".cache/.gemini/tmp/work/chats");
     fs::create_dir_all(&chats).unwrap();
     let lines = format!("{}\n{}\n", header("a"), user("1", "hi"));
     fs::write(chats.join("session-a.jsonl"), lines).unwrap();
@@ -1251,7 +1373,7 @@ fn a_directory_that_cannot_be_listed_is_flagged_and_hides_no_other_session() {
     );
     home.write("broken/.project_root", "/home/user/broken");
     // A link to itself, which not even root can list.
-    let chats = home.0.path().join(".gemini/tmp/broken/chats");
+    let chats = home.path().join(".gemini/tmp/broken/chats");
     std::os::unix::fs::symlink(&chats, &chats).unwrap();
 
     let found = home.reader().discover().unwrap();

@@ -14,6 +14,6 @@ pub use cli::{
 pub use engine::{RunError, run};
 pub use log::{StdinFrameKind, StdinLogEntry, read_stdin_log};
 pub use scenario::{
-    Action, BurstSpec, DEFAULT_CLAUDE_MODEL, DEFAULT_CLAUDE_VERSION, InitializeSpec, Scenario,
-    TurnOutcomeSpec, TurnResultSpec, TurnSpec, WireProtocol,
+    Action, BurstSpec, DEFAULT_CLAUDE_MODEL, DEFAULT_CLAUDE_VERSION, HoldSpec, InitializeSpec,
+    Scenario, TurnOutcomeSpec, TurnResultSpec, TurnSpec, WireProtocol,
 };

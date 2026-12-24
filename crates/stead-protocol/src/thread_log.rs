@@ -9,9 +9,11 @@
 //! An item kind or patch this build doesn't know still decodes: an unknown item kind becomes
 //! [`ItemKind::Unknown`], and an unknown patch becomes [`Patch::Unknown`], which [`fold`]
 //! turns into an [`ItemKind::Unknown`] item. Both keep the kind name and the raw JSON, so a
-//! View can show a placeholder instead of failing.
+//! View can show a placeholder instead of failing. A known one that is too large to send
+//! becomes the same placeholder when it can't be [cut short](limit).
 
 mod fold;
+pub mod limit;
 
 pub use fold::{Items, changed_item, fold};
 
@@ -160,8 +162,6 @@ pub struct Item {
 pub enum Origin {
     /// Steady recorded it as it happened.
     Live,
-    /// Steady caught it up after a Takeover.
-    DuringTakeover,
     /// Steady caught it up after another program wrote to the Harness session.
     External,
     /// A Migration brought it in.
@@ -387,11 +387,6 @@ pub enum ItemKind {
         /// How its context came along.
         switch: ProfileSwitch,
     },
-    /// A Takeover began.
-    TakeoverStarted,
-    /// A Takeover ended. The items caught up from it come before this one, with
-    /// [`Origin::DuringTakeover`].
-    TakeoverEnded,
     /// Another program wrote to the Harness session, and Steady caught the Thread log up. The
     /// items it caught up have [`Origin::External`].
     ExternalCatchUp,
@@ -416,12 +411,14 @@ pub enum ItemKind {
         /// What it says.
         text: String,
     },
-    /// An item kind this build doesn't know. Views show it as a placeholder.
+    /// An item kind this build doesn't know, or an item [too large](limit) to send. Views show
+    /// it as a placeholder.
     Unknown {
         /// The kind name it was sent with, or the type of the unknown patch it came from.
         name: String,
         /// The JSON this build couldn't decode: the item's `type` field and kind-specific
-        /// fields, or the whole patch. The item's common fields stay on the [`Item`].
+        /// fields, or the whole patch. The item's common fields stay on the [`Item`]. When it
+        /// was too large to send, a text that says so.
         raw: Value,
     },
 }
@@ -447,8 +444,6 @@ impl ItemKind {
         "rewind",
         "fresh_session",
         "profile_changed",
-        "takeover_started",
-        "takeover_ended",
         "external_catch_up",
         "fork_origin",
         "thread_link",
@@ -701,11 +696,12 @@ pub enum Patch {
         /// The Rewind's id.
         rewind_id: RewindId,
     },
-    /// A patch type this build doesn't know. [`fold`] shows it as an unknown item.
+    /// A patch type this build doesn't know, or a patch [too large](limit) to send. [`fold`]
+    /// shows it as an unknown item.
     Unknown {
         /// The patch type it was sent with.
         name: String,
-        /// The patch's JSON as received.
+        /// The patch's JSON as received. When it was too large to send, a text that says so.
         raw: Value,
     },
 }

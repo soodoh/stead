@@ -24,8 +24,25 @@
 //!   scope and no Turns. Each conversation has its own step indexes, so each needs its own
 //!   anchor. A Subagent finishes with every report, so one that is sent another message finishes
 //!   again.
-//! - **A Turn** ends when agy answers and no Subagent is running. It has no end when agy was
-//!   killed or is still working.
+//! - **A Turn** ends when agy answers and no Subagent is running, or when the user cancels a step.
+//!   When agy was killed, or the user stopped everything, it ends as interrupted at the next
+//!   prompt: agy then notes right after that prompt that everything was stopped. Until then the
+//!   Turn has no end, as while agy is still working. The end of Background work can wake agy
+//!   after its answer, which starts another Turn.
+//! - **A message** from another conversation is the user's message only in a Subagent's own
+//!   conversation, where it is the task. Elsewhere it is the report of a Subagent or a notice.
+//!   Agy's own messages are notices.
+//!
+//! # Limits
+//!
+//! Agy can rewind a conversation, which removes its last steps from the database and frees their
+//! indexes. What that does to the transcript isn't known: no recorded conversation was rewound.
+//! The reader takes every record of the transcript as part of the conversation, and
+//! can't tell an anchor from before a rewind from the new step with the same index.
+//!
+//! Agy writes the note that everything was stopped just after the prompt it belongs to. A
+//! conversation read between the two shows that prompt as part of the old Turn, and a catch-up
+//! from that prompt doesn't correct it.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -35,7 +52,7 @@ use std::time::Duration;
 use crate::event::{Anchor, AnchorKind, NativeSessionId, SubagentScope};
 use crate::reader::{
     DiscoveredSession, FlagReason, GrowthCheck, ParentLink, ReaderError, SessionEvent,
-    SessionReader,
+    SessionReader, changed_within,
 };
 use crate::sqlite;
 
@@ -180,10 +197,10 @@ impl SessionReader for AgyReader {
         }
         let mut mapper = Mapper::new(session, self.scope(session, &records)?);
         let mut events = Vec::new();
-        for record in records {
+        let mut records = records.into_iter();
+        while let Some(record) = records.next() {
             let is_new = after.is_none_or(|(after, _)| record.step_index > after);
-            // Earlier records still say which calls and which Turn are open.
-            let mapped = mapper.map(record);
+            let mapped = mapper.map(record, records.as_slice());
             if is_new {
                 events.extend(mapped);
             }
@@ -217,7 +234,11 @@ impl GrowthCheck for AgyReader {
         let transcript = self.existing_transcript(session)?;
         let after_step = step(after)?;
         match transcript::last_step(&transcript)? {
-            Some(last) if last >= after_step => Ok(last > after_step),
+            Some(last) if last == after_step => Ok(false),
+            // The later steps can all be ones without events, such as an empty answer. Calling
+            // that growth would repeat before every Turn, because their anchors never become the
+            // last one Steady knows. When there are events, the caller reads them next anyway.
+            Some(last) if last > after_step => Ok(!self.read(session, Some(after))?.is_empty()),
             _ => Err(ReaderError::AnchorNotFound(after.clone())),
         }
     }
@@ -266,11 +287,4 @@ fn first_workspace(uris: &str) -> Option<PathBuf> {
         };
     }
     Some(PathBuf::from(String::from_utf8(bytes).ok()?))
-}
-
-/// Whether the file at `path` changed less than `within` ago.
-fn changed_within(path: &Path, within: Duration) -> bool {
-    let modified = fs::metadata(path).and_then(|file| file.modified());
-    // A time in the future is a clock that was set back, and counts as just now.
-    modified.is_ok_and(|modified| modified.elapsed().unwrap_or_default() < within)
 }

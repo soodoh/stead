@@ -27,8 +27,9 @@
 		},
 		{
 			"id": "tab_02",
-			"kind": "takeover",
-			"terminal": "trm_05",
+			"kind": "terminal",
+			"name": null,
+			"root": { "pane": "trm_05" },
 			"pinned": true
 		}
 	],

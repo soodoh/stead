@@ -17,6 +17,9 @@ use crate::time::Timestamp;
 /// What Gemini CLI writes as the model's reply when a response was cut short.
 const INTERRUPTED: &str = "[The previous response was interrupted before it completed.]";
 
+/// The tool that loads a skill.
+const ACTIVATE_SKILL: &str = "activate_skill";
+
 /// How what Gemini CLI itself writes as the user starts, whether part of a message or all of it.
 const INJECTED: &[&str] = &[
     "<session_context>",
@@ -31,28 +34,37 @@ const INJECTED: &[&str] = &[
     "User has manually exited Plan Mode.",
     // `/directory add`.
     "- **Workspace Directories:**",
+    // A shell command that the user ran with `!`, and what it printed.
+    "I ran the following shell command:\n```sh\n",
+    // The model answered with nothing that older versions could use.
+    "System: Please continue.",
 ];
 
-/// The events of the session that `file` logs as `chat`, with those of its Subagents inside
-/// the calls that started them.
+/// The events of the session that `file` logs as `chat`. Of the Subagents it started, they only
+/// tell that each started and finished. A Subagent's own session gives its conversation.
 pub(super) fn map(project: &Project, file: &ChatFile, chat: &Chat) -> Vec<SessionEvent> {
     let mut mapper = Mapper {
         project,
+        scope: file
+            .parent_dir
+            .is_some()
+            .then(|| SubagentScope::new(&file.id)),
         // A Subagent's own Subagents are logged beside it, under the main session's id.
         subagents_dir: file
             .parent_dir
             .clone()
             .unwrap_or_else(|| dir_name(&file.id)),
-        visited: HashSet::from([file.id.clone()]),
+        told: HashSet::new(),
         events: Vec::new(),
         turn: None,
         prompt: None,
+        by_slash_commands: HashSet::new(),
         for_next_turn: Vec::new(),
     };
-    mapper.chat(chat, None);
-    mapper.finish_turn();
+    mapper.chat(chat);
+    mapper.end();
     if file.parent_dir.is_none() {
-        mapper.unnamed_subagents();
+        mapper.unnamed_subagents(chat);
     }
     mapper.events
 }
@@ -87,59 +99,62 @@ impl Source {
 /// The Turn that is open.
 struct Turn {
     last_source: Source,
-    /// How it ends if nothing more comes.
-    outcome: TurnOutcome,
+    /// How it ended if nothing more comes, or `None` while Gemini CLI has more to do.
+    outcome: Option<TurnOutcome>,
 }
 
 struct Mapper<'a> {
     project: &'a Project,
+    /// The scope of every event, when the session is a Subagent's. A Subagent has no Turns.
+    scope: Option<SubagentScope>,
     /// The directory under `chats/` with the Subagents' logs.
     subagents_dir: String,
-    /// The sessions already mapped, so that no log is mapped twice.
-    visited: HashSet<String>,
+    /// The Subagents already told, so that none is told twice.
+    told: HashSet<String>,
     events: Vec<SessionEvent>,
     turn: Option<Turn>,
     /// The last message that the user sent.
     prompt: Option<Value>,
-    /// The calls that slash commands made and the next Turn reports.
-    for_next_turn: Vec<Value>,
+    /// The ids of the calls that slash commands made.
+    by_slash_commands: HashSet<String>,
+    /// Those of them that the next Turn reports, with where they were logged.
+    for_next_turn: Vec<(Source, Value)>,
 }
 
 impl Mapper<'_> {
-    /// Maps a session's messages. `scope` is the Subagent whose session it is.
-    fn chat(&mut self, chat: &Chat, scope: Option<&SubagentScope>) {
+    fn chat(&mut self, chat: &Chat) {
         let messages: Vec<&Value> = chat.messages().collect();
         for (index, message) in messages.iter().enumerate() {
             let Some(source) = Source::of(message) else {
                 continue;
             };
-            let id = source.anchor.value.as_str();
             match message["type"].as_str() {
-                // A Subagent's prompt is reported where it starts.
-                Some("user") if scope.is_none() => self.user_message(&source, message),
-                Some("gemini") => self.reply(&source, id, message, &messages[index + 1..], scope),
-                Some("error") if scope.is_none() => {
+                Some("user") if self.scope.is_some() => self.task(&source, message),
+                Some("user") => self.user_message(&source, message),
+                Some("gemini") => self.reply(&source, message, &messages[index + 1..]),
+                Some("error") if self.scope.is_none() => {
                     let error = text(&message["content"]);
-                    self.turn_goes_on(&source, TurnOutcome::Failed { error });
+                    self.turn_goes_on(&source, Some(TurnOutcome::Failed { error }));
                 }
                 _ => {}
             }
         }
     }
 
-    fn emit(&mut self, source: &Source, scope: Option<&SubagentScope>, kind: EventKind) {
+    fn emit(&mut self, source: &Source, kind: EventKind) {
         let mut event = Event::new(kind).with_anchor(source.anchor.clone());
-        event.scope = scope.cloned();
+        event.scope.clone_from(&self.scope);
         self.events.push(SessionEvent {
             timestamp: source.timestamp,
             event,
         });
     }
 
-    /// Notes that the Turn now goes to `source`, starting one if none is open.
-    fn turn_goes_on(&mut self, source: &Source, outcome: TurnOutcome) {
+    /// Notes that the Turn now goes to `source`, starting one if none is open. `outcome` is how
+    /// it ended if nothing more comes, or `None` while Gemini CLI has more to do.
+    fn turn_goes_on(&mut self, source: &Source, outcome: Option<TurnOutcome>) {
         if self.turn.is_none() {
-            self.emit(source, None, EventKind::TurnStarted);
+            self.emit(source, EventKind::TurnStarted);
         }
         self.turn = Some(Turn {
             last_source: source.clone(),
@@ -149,8 +164,40 @@ impl Mapper<'_> {
 
     fn finish_turn(&mut self) {
         if let Some(turn) = self.turn.take() {
-            let outcome = turn.outcome;
-            self.emit(&turn.last_source, None, EventKind::TurnFinished { outcome });
+            // What Gemini CLI never came back to was cut short.
+            let outcome = turn.outcome.unwrap_or(TurnOutcome::Interrupted);
+            self.emit(&turn.last_source, EventKind::TurnFinished { outcome });
+        }
+    }
+
+    /// Maps what the end of the log says. A Turn that isn't over stays open, because Gemini CLI
+    /// may still be working on it.
+    fn end(&mut self) {
+        // No prompt followed these calls, so they stay where they were made.
+        for (source, call) in std::mem::take(&mut self.for_next_turn) {
+            let last = self.turn.as_ref().map(|turn| turn.last_source.clone());
+            self.tool_call(&last.unwrap_or(source), &call, &[]);
+        }
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.outcome.is_some())
+        {
+            self.finish_turn();
+        }
+    }
+
+    /// Maps a user message in a Subagent's log. The first is the task it was given, and Gemini
+    /// CLI wrote the others.
+    fn task(&mut self, source: &Source, message: &Value) {
+        let content = user_content(message);
+        if self.prompt.is_none() && !content.is_empty() {
+            self.prompt = Some(message.clone());
+            let echo = EventKind::UserMessage {
+                command_id: None,
+                content,
+            };
+            self.emit(source, echo);
         }
     }
 
@@ -159,14 +206,17 @@ impl Mapper<'_> {
         let responses = responses(&message["content"]);
         if !responses.is_empty() {
             if let Some(turn) = &mut self.turn
-                && !responses.iter().all(is_from_slash_command)
+                && !responses.iter().all(|response| {
+                    let id = response["id"].as_str();
+                    id.is_some_and(|id| self.by_slash_commands.contains(id))
+                })
             {
                 turn.last_source = source.clone();
             }
             return;
         }
         if continues(message, self.prompt.as_ref()) {
-            self.turn_goes_on(source, TurnOutcome::Interrupted);
+            self.turn_goes_on(source, None);
             return;
         }
         let content = user_content(message);
@@ -175,97 +225,130 @@ impl Mapper<'_> {
         }
         self.prompt = Some(message.clone());
         self.finish_turn();
-        self.turn_goes_on(source, TurnOutcome::Interrupted);
+        self.turn_goes_on(source, None);
         let echo = EventKind::UserMessage {
             command_id: None,
             content,
         };
-        self.emit(source, None, echo);
-        for call in std::mem::take(&mut self.for_next_turn) {
-            self.tool_call(source, &call, &[], None);
+        self.emit(source, echo);
+        for (_, call) in std::mem::take(&mut self.for_next_turn) {
+            self.tool_call(source, &call, &[]);
         }
     }
 
     /// Maps one response of the model: its thoughts, its text and the tools it called.
     /// `later` holds the messages after it, where the results of its calls can be.
-    fn reply(
-        &mut self,
-        source: &Source,
-        id: &str,
-        message: &Value,
-        later: &[&Value],
-        scope: Option<&SubagentScope>,
-    ) {
+    fn reply(&mut self, source: &Source, message: &Value, later: &[&Value]) {
+        let id = source.anchor.value.as_str();
         let text = Some(text(&message["content"]))
             .filter(|text| text != INTERRUPTED)
             .unwrap_or_default();
         let thoughts = thoughts(message);
-        let (slash_command_calls, calls): (Vec<_>, Vec<_>) =
-            calls(message).into_iter().partition(is_from_slash_command);
-        for call in slash_command_calls {
-            // A skill is activated for the prompt that follows, but logged with the reply
-            // before it.
-            if self.turn.is_none() || call["name"] == "activate_skill" {
-                self.for_next_turn.push(call);
-            } else {
-                self.tool_call(source, &call, later, scope);
-            }
-        }
+        let calls = calls(message);
+        let by_commands = self.slash_command_calls(source, &calls, later);
+        let is_by_command = |call: &Value| {
+            call["id"]
+                .as_str()
+                .is_some_and(|id| by_commands.contains(id))
+        };
+        // A skill is activated for the prompt that follows, but logged with the reply before it.
+        let (for_next_turn, calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(|call| {
+            is_by_command(call) && (self.turn.is_none() || call["name"] == ACTIVATE_SKILL)
+        });
+        let kept = for_next_turn.into_iter().map(|call| (source.clone(), call));
+        self.for_next_turn.extend(kept);
+        let own_calls: Vec<&Value> = calls.iter().filter(|call| !is_by_command(call)).collect();
         // Gemini CLI also logs replies that hold nothing of the model's, such as one that
         // stands for a slash command's call. They say nothing about how the Turn ends.
-        if text.is_empty() && calls.is_empty() && thoughts.is_empty() {
-            return;
-        }
-        if scope.is_none() {
-            // A Subagent answers by calling `complete_task`.
-            let answered =
-                (calls.is_empty() && !text.is_empty()) || calls.iter().any(completes_task);
-            let outcome = if answered {
-                TurnOutcome::Completed
+        let is_empty = text.is_empty() && own_calls.is_empty() && thoughts.is_empty();
+        if self.scope.is_none() && !is_empty {
+            let outcome = if own_calls.is_empty() {
+                (!text.is_empty()).then_some(TurnOutcome::Completed)
             } else {
-                TurnOutcome::Interrupted
+                // Gemini CLI stops once the user cancelled every call.
+                own_calls
+                    .iter()
+                    .all(|call| call["status"] == "cancelled")
+                    .then_some(TurnOutcome::Interrupted)
             };
             self.turn_goes_on(source, outcome);
         }
+        self.by_slash_commands.extend(by_commands);
         for (number, thought) in thoughts.into_iter().enumerate() {
             let reasoning_id = ReasoningId::new(format!("{id}:{number}"));
             let started = EventKind::ReasoningStarted {
                 reasoning_id: reasoning_id.clone(),
             };
-            self.emit(source, scope, started);
+            self.emit(source, started);
             let delta = EventKind::ReasoningDelta {
                 reasoning_id: reasoning_id.clone(),
                 delta: thought,
             };
-            self.emit(source, scope, delta);
-            self.emit(source, scope, EventKind::ReasoningFinished { reasoning_id });
+            self.emit(source, delta);
+            self.emit(source, EventKind::ReasoningFinished { reasoning_id });
         }
         if !text.is_empty() {
             let message_id = MessageId::new(id);
             let started = EventKind::AssistantMessageStarted {
                 message_id: message_id.clone(),
             };
-            self.emit(source, scope, started);
+            self.emit(source, started);
             let delta = EventKind::AssistantTextDelta {
                 message_id: message_id.clone(),
                 delta: text,
             };
-            self.emit(source, scope, delta);
+            self.emit(source, delta);
             let finished = EventKind::AssistantMessageFinished { message_id };
-            self.emit(source, scope, finished);
+            self.emit(source, finished);
         }
         for call in calls {
-            self.tool_call(source, &call, later, scope);
+            self.tool_call(source, &call, later);
         }
     }
 
-    fn tool_call(
-        &mut self,
+    /// The ids of the calls of one reply that a slash command such as `/my-skill` or
+    /// `/setup-github` made, and not the model.
+    ///
+    /// Gemini CLI gives such a call the id `<tool>-<ms>-<random hex>` and adds it to the reply
+    /// before it. Versions before 0.29 gave the model's calls ids like that too, where the API
+    /// sent none, so something else has to show that a command made it. Without that it counts
+    /// as the model's.
+    fn slash_command_calls(
+        &self,
         source: &Source,
-        call: &Value,
+        calls: &[Value],
         later: &[&Value],
-        scope: Option<&SubagentScope>,
-    ) {
+    ) -> HashSet<String> {
+        // A Subagent gets no commands.
+        if self.scope.is_some() {
+            return HashSet::new();
+        }
+        let candidates: Vec<(&str, i64, &Value)> = calls
+            .iter()
+            .filter_map(|call| {
+                let id = call["id"].as_str()?;
+                Some((id, made_at(id, call["name"].as_str()?)?, call))
+            })
+            .collect();
+        // The model calls a tool while its reply streams in, before the reply is logged. Older
+        // versions add the calls of the replies after it to the same message, so only the
+        // first call tells.
+        let after_reply = candidates.first().is_some_and(|(_, made_at, _)| {
+            source
+                .timestamp
+                .is_some_and(|logged| *made_at > logged.unix_millis())
+        });
+        candidates
+            .into_iter()
+            .filter(|(_, _, call)| {
+                // The model only acts in a Turn.
+                self.turn.is_none() || after_reply || has_stand_in(call, later)
+            })
+            .map(|(id, _, _)| id.to_owned())
+            .collect()
+    }
+
+    fn tool_call(&mut self, source: &Source, call: &Value, later: &[&Value]) {
         let call_id = call["id"].as_str().unwrap_or_default();
         let name = call["name"].as_str().unwrap_or_default();
         let input = call["args"].clone();
@@ -276,7 +359,7 @@ impl Mapper<'_> {
             title: tools::title(name, &input),
             input,
         };
-        self.emit(source, scope, started);
+        self.emit(source, started);
 
         // A call that was still running when it was recorded has its result in a later
         // message.
@@ -289,6 +372,12 @@ impl Mapper<'_> {
             response = Some(call["result"].clone());
         }
         let status = match call["status"].as_str() {
+            // It may still be running.
+            Some("scheduled" | "validating" | "executing" | "awaiting_approval") | None
+                if response.is_none() && later.is_empty() =>
+            {
+                return;
+            }
             Some("success") => ToolCallStatus::Completed,
             Some("error" | "cancelled") => ToolCallStatus::Failed,
             _ if response
@@ -302,17 +391,17 @@ impl Mapper<'_> {
         let result = response.map(result);
 
         if let Some(agent) = call["agentId"].as_str() {
-            self.subagent(source, agent, call, status, result.as_ref(), scope);
+            self.subagent(source, agent, call, status, result.as_ref());
         }
         let finished = EventKind::ToolCallFinished {
             call_id: ToolCallId::new(call_id),
             status,
             result,
         };
-        self.emit(source, scope, finished);
+        self.emit(source, finished);
     }
 
-    /// Maps the Subagent that `call` started, with what its log holds.
+    /// Tells that `call` started a Subagent, and how that finished.
     fn subagent(
         &mut self,
         source: &Source,
@@ -320,21 +409,15 @@ impl Mapper<'_> {
         call: &Value,
         status: ToolCallStatus,
         result: Option<&Value>,
-        scope: Option<&SubagentScope>,
     ) {
-        if !self.visited.insert(agent.to_owned()) {
+        if !self.told.insert(agent.to_owned()) {
             return;
         }
-        let file = self.project.files.iter().find(|file| {
-            file.id == agent && file.parent_dir.as_deref() == Some(self.subagents_dir.as_str())
-        });
-        // A log that is gone or can't be read leaves the call and its result.
-        let chat = file.and_then(|file| chat::load(&file.path).ok());
         let args = &call["args"];
-        let prompt = args["prompt"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| chat.as_ref().and_then(prompt));
+        let prompt = args["prompt"].as_str().map(str::to_owned).or_else(|| {
+            let file = self.subagent_files().find(|file| file.id == agent)?;
+            prompt(&chat::load(&file.path).ok()?)
+        });
         let agent_type = args["agent_name"]
             .as_str()
             .or_else(|| call["name"].as_str())
@@ -350,10 +433,7 @@ impl Mapper<'_> {
             agent_type,
             prompt,
         };
-        self.emit(source, scope, started);
-        if let Some(chat) = &chat {
-            self.chat(chat, Some(&subagent));
-        }
+        self.emit(source, started);
         let shown = &call["resultDisplay"];
         let reported = shown["result"]
             .as_str()
@@ -378,22 +458,32 @@ impl Mapper<'_> {
             outcome,
             result: reported,
         };
-        self.emit(source, scope, finished);
+        self.emit(source, finished);
     }
 
-    /// Maps the Subagents that no call names, each where it started. A call that was cut
-    /// short never learns its Subagent's id.
-    fn unnamed_subagents(&mut self) {
-        let mut unnamed: Vec<(Option<Timestamp>, &str, Chat)> = self
-            .project
+    /// The logs of the session's Subagents, and of those that they started.
+    fn subagent_files(&self) -> impl Iterator<Item = &ChatFile> {
+        self.project
             .files
             .iter()
             .filter(|file| file.parent_dir.as_deref() == Some(self.subagents_dir.as_str()))
-            .filter(|file| !self.visited.contains(&file.id))
-            .filter_map(|file| {
-                let chat = chat::load(&file.path).ok()?;
+    }
+
+    /// Tells the Subagents that no call names, each where it started. A call that was cut
+    /// short never learns its Subagent's id. `own` is the session's own log.
+    fn unnamed_subagents(&mut self, own: &Chat) {
+        let logs: Vec<(String, Chat)> = self
+            .subagent_files()
+            .filter_map(|file| Some((file.id.clone(), chat::load(&file.path).ok()?)))
+            .collect();
+        // What another of them started is told in that one's session.
+        let named: HashSet<&str> = logs.iter().flat_map(|(_, chat)| chat.subagents()).collect();
+        let mut unnamed: Vec<(Option<Timestamp>, &str, &Chat)> = logs
+            .iter()
+            .filter(|(id, _)| !named.contains(id.as_str()) && !own.took_back(id))
+            .map(|(id, chat)| {
                 let started = chat.metadata.get("startTime").and_then(timestamp);
-                Some((started, file.id.as_str(), chat))
+                (started, id.as_str(), chat)
             })
             .collect();
         unnamed.sort_by_key(|&(started, id, _)| (started, id));
@@ -405,16 +495,13 @@ impl Mapper<'_> {
             let (Some(first), Some(last)) = (Source::of(first), Source::of(last)) else {
                 continue;
             };
-            // A Subagent that another of these started is already mapped.
-            if !self.visited.insert(agent.to_owned()) {
+            if !self.told.insert(agent.to_owned()) {
                 continue;
             }
             let mut at = self
                 .events
                 .iter()
-                .position(|event| {
-                    started.is_some() && event.event.scope.is_none() && event.timestamp > started
-                })
+                .position(|event| started.is_some() && event.timestamp > started)
                 .unwrap_or(self.events.len());
             // Not before the first Turn, which a log rewritten at a later time would ask for.
             let first_turn = self
@@ -434,7 +521,7 @@ impl Mapper<'_> {
             let after = self.events.split_off(at);
 
             let subagent = SubagentScope::new(agent);
-            let prompt = prompt(&chat);
+            let prompt = prompt(chat);
             let description = first_line(prompt.as_deref()).unwrap_or_default();
             let began = EventKind::SubagentStarted {
                 subagent: subagent.clone(),
@@ -443,8 +530,7 @@ impl Mapper<'_> {
                 agent_type: None,
                 prompt,
             };
-            self.emit(&first, None, began);
-            self.chat(&chat, Some(&subagent));
+            self.emit(&first, began);
             let completed = chat
                 .messages()
                 .flat_map(calls)
@@ -454,12 +540,15 @@ impl Mapper<'_> {
             } else {
                 SubagentOutcome::Stopped
             };
-            let finished = EventKind::SubagentFinished {
-                subagent,
-                outcome,
-                result: None,
-            };
-            self.emit(&last, None, finished);
+            // While nothing came after it, it may still be at work.
+            if completed || !after.is_empty() {
+                let finished = EventKind::SubagentFinished {
+                    subagent,
+                    outcome,
+                    result: None,
+                };
+                self.emit(&last, finished);
+            }
             self.events.extend(after);
         }
     }
@@ -475,23 +564,36 @@ fn parts(content: &Value) -> Vec<Value> {
     }
 }
 
-/// Whether a slash command such as `/my-skill` or `/setup-github` made a call, and not the
-/// model. `call` is the call or its response.
-///
-/// Gemini CLI gives such a call the id `<tool>-<ms>-<random hex>`. A cancelled call of the model
-/// can have `<tool>-<ms>-<index>`.
-fn is_from_slash_command(call: &Value) -> bool {
-    let (Some(id), Some(name)) = (call["id"].as_str(), call["name"].as_str()) else {
-        return false;
-    };
-    id.strip_prefix(name)
-        .and_then(|rest| rest.strip_prefix('-')?.split_once('-'))
-        .is_some_and(|(millis, random)| {
-            !millis.is_empty()
-                && millis.bytes().all(|byte| byte.is_ascii_digit())
-                && random.len() > 3
-                && random.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+/// When a call was made, in Unix milliseconds, if its id is `<tool>-<ms>-<random hex>`. A
+/// cancelled call of the model can have `<tool>-<ms>-<index>`.
+fn made_at(id: &str, tool: &str) -> Option<i64> {
+    let (millis, random) = id.strip_prefix(tool)?.strip_prefix('-')?.split_once('-')?;
+    let is_random = random.len() > 3 && random.bytes().all(|byte| byte.is_ascii_hexdigit());
+    millis.parse().ok().filter(|_| is_random)
+}
+
+/// Whether a message after the call `call` holds what Gemini CLI shows the model in its place,
+/// which it only does for a skill that a slash command activated.
+fn has_stand_in(call: &Value, later: &[&Value]) -> bool {
+    call["name"] == ACTIVATE_SKILL
+        && later
+            .iter()
+            // Up to the user's next message.
+            .take_while(|it| it["type"] != "user" || !responses(&it["content"]).is_empty())
+            .flat_map(|message| parts(&message["content"]))
+            .any(|part| {
+                let shown = &part["functionCall"];
+                is_stand_in(shown) && shown["name"] == call["name"] && shown["args"] == call["args"]
+            })
+}
+
+/// Whether a `functionCall` stands for a call that is logged under another id. It has no id, or
+/// one that Gemini CLI made up later.
+fn is_stand_in(call: &Value) -> bool {
+    match (call["id"].as_str(), call["name"].as_str()) {
+        (Some(id), Some(name)) => id.starts_with(&format!("synth_{name}_")),
+        (id, _) => id.is_none(),
+    }
 }
 
 /// Whether a call handed a Subagent's result to the session that started it.
@@ -607,15 +709,7 @@ pub(super) fn calls(message: &Value) -> Vec<Value> {
     // A message that Gemini CLI rebuilt from its history names them in its content alone.
     for part in parts(&message["content"]) {
         let call = &part["functionCall"];
-        let Some(id) = call["id"].as_str() else {
-            continue;
-        };
-        // What stands for a skill that a slash command activated has no id, or one that
-        // Gemini CLI made up later. The call itself is logged under its own id.
-        let made_up = call["name"]
-            .as_str()
-            .is_some_and(|name| id.starts_with(&format!("synth_{name}_")));
-        if !made_up && !calls.iter().any(|known| known["id"] == call["id"]) {
+        if !is_stand_in(call) && !calls.iter().any(|known| known["id"] == call["id"]) {
             calls.push(call.clone());
         }
     }

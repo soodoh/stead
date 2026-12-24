@@ -4,7 +4,7 @@
 //! - `claude` is driven through its adapter, and the transcript of the wire is kept. The
 //!   adapter writes everything that goes to the Harness, so a replay of the transcript must
 //!   write the same bytes. The format is described in
-//!   `crates/stead-harness/tests/claude_replay.rs`.
+//!   `crates/stead-harness/tests/replay/mod.rs`.
 //! - `gemini` has no adapter of its own, only a session reader, so the session files it leaves
 //!   are kept (see [`gemini`]).
 //! - `opencode` is recorded from its database, in `record_opencode.rs`.

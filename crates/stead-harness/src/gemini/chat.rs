@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use super::events;
 use crate::event::NativeSessionId;
-use crate::json;
+use crate::jsonl;
 use crate::reader::{FlagReason, ReaderError};
 use crate::time::Timestamp;
 
@@ -54,11 +54,33 @@ pub(super) struct Chat {
     added: Vec<String>,
     /// The messages that compressions brought and this conversation left out.
     replaced: HashMap<String, Rewind>,
+    /// The Subagents that calls named which a rewind removed.
+    taken_back: HashSet<String>,
 }
 
 impl Chat {
     pub(super) fn messages(&self) -> impl DoubleEndedIterator<Item = &Value> {
         self.order.iter().filter_map(|id| self.messages.get(id))
+    }
+
+    /// The Subagents that its calls name.
+    pub(super) fn subagents(&self) -> impl Iterator<Item = &str> {
+        self.messages()
+            .flat_map(|message| message["toolCalls"].as_array().into_iter().flatten())
+            .filter_map(|call| call["agentId"].as_str())
+    }
+
+    /// Whether a rewind removed the call that started the Subagent `id`.
+    pub(super) fn took_back(&self, id: &str) -> bool {
+        self.taken_back.contains(id) && !self.subagents().any(|named| named == id)
+    }
+
+    /// The Subagents whose calls a rewind removed.
+    pub(super) fn taken_back(&self) -> impl Iterator<Item = &str> {
+        self.taken_back
+            .iter()
+            .map(String::as_str)
+            .filter(|id| self.took_back(id))
     }
 
     /// When something was last added to the session.
@@ -82,6 +104,8 @@ impl Chat {
             }
         }
         if let Some(id) = record.get("$rewindTo").and_then(Value::as_str) {
+            let named: Vec<String> = self.subagents().map(str::to_owned).collect();
+            self.taken_back.extend(named);
             self.rewind_to(id);
         } else if let Some(patch) = record.get("$patch") {
             self.patch(patch);
@@ -323,12 +347,12 @@ pub(super) fn load(path: &Path) -> Result<Chat, ReaderError> {
     let text = String::from_utf8_lossy(&bytes);
     let mut chat = Chat::default();
     // A `.json` file is one record, which may span lines.
-    if let Some(record) = json::parse(text.as_bytes()) {
+    if let Some(record) = jsonl::parse(text.as_bytes()) {
         chat.apply(record);
     } else {
         // A line that can't be read is skipped, as Gemini CLI does.
         for line in text.lines() {
-            if let Some(record) = json::parse(line.as_bytes()) {
+            if let Some(record) = jsonl::parse(line.as_bytes()) {
                 chat.apply(record);
             }
         }
@@ -437,7 +461,7 @@ fn header_id(path: &Path) -> Option<String> {
     BufReader::new(fs::File::open(path).ok()?)
         .read_until(b'\n', &mut first)
         .ok()?;
-    if let Some(record) = json::parse(String::from_utf8_lossy(&first).as_bytes()) {
+    if let Some(record) = jsonl::parse(String::from_utf8_lossy(&first).as_bytes()) {
         return record["sessionId"].as_str().map(str::to_owned);
     }
     // An older `.json` file can spread its one record over many lines.

@@ -32,14 +32,13 @@ pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredS
     let mut sessions: BTreeMap<&str, Found<'_>> = BTreeMap::new();
     // The session whose call names each Subagent.
     let mut spawners: HashMap<String, &str> = HashMap::new();
+    // The Subagents that a rewind took back.
+    let mut taken_back: Vec<String> = Vec::new();
     for (id, session) in chat::sessions(projects) {
         let chat = session.chat.as_ref().ok();
-        for message in chat.into_iter().flat_map(Chat::messages) {
-            for call in message["toolCalls"].as_array().into_iter().flatten() {
-                if let Some(agent) = call["agentId"].as_str() {
-                    spawners.insert(agent.to_owned(), id);
-                }
-            }
+        if let Some(chat) = chat {
+            spawners.extend(chat.subagents().map(|agent| (agent.to_owned(), id)));
+            taken_back.extend(chat.taken_back().map(str::to_owned));
         }
         let mut discovered = describe(id, &session);
         discovered.being_written = session
@@ -54,6 +53,14 @@ pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredS
                 parent_dir,
             },
         );
+    }
+
+    // The conversation no longer holds them, nor what they started.
+    while let Some(agent) = taken_back.pop() {
+        if sessions.remove(agent.as_str()).is_some() {
+            let started = spawners.iter().filter(|(_, by)| **by == agent);
+            taken_back.extend(started.map(|(started, _)| started.clone()));
+        }
     }
 
     // The session that each directory of Subagents' logs is named after.

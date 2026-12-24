@@ -178,6 +178,28 @@ export class Client {
 		return subscriptionId;
 	}
 
+	/**
+	 * Subscribes to a tail window of the Thread log of `threadId`: the snapshot holds only
+	 * the last `tail` items, so that a long Thread opens quickly, and `loadOlder` gets the
+	 * ones before them. Survives reconnects like any other subscription, keeping the older
+	 * items it has loaded unless Steady has to send a new snapshot.
+	 */
+	subscribeThreadLogTail(threadId: ThreadId, tail: number): SubscriptionId {
+		const subscriptionId = this.session.subscribeThreadLogTail(threadId, tail);
+		this.syncThreadLog(subscriptionId);
+		this.flushOutputs();
+		return subscriptionId;
+	}
+
+	/**
+	 * Loads up to `limit` items from before the oldest that a subscription holds, into the
+	 * synced cache; see `ClientSession.loadOlder`.
+	 */
+	loadOlder(subscriptionId: SubscriptionId, limit: number): void {
+		this.session.loadOlder(subscriptionId, limit);
+		this.flushOutputs();
+	}
+
 	/** Ends a subscription and removes it from the synced cache. */
 	unsubscribe(subscriptionId: SubscriptionId): void {
 		this.session.unsubscribe(subscriptionId);
@@ -380,6 +402,7 @@ export class Client {
 		switch (event.type) {
 			case "thread_log_snapshot":
 			case "thread_log_entry":
+			case "thread_log_page":
 				this.syncThreadLog(event.subscription_id);
 				break;
 			case "subscribe_failed":

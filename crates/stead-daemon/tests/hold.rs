@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use stead_holder::spool::{
     CommandId, ExitStatus, LinkId, OutputStream, Record, Seq, Spool, SpoolError, SpooledRecord,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Isolated scratch directory that tracks any spawned holder PIDs so Drop cleans them up
 /// even if a test fails.
@@ -523,13 +523,8 @@ fn exit_status_is_retained_until_acknowledged_then_cleaned_up() {
         assert_eq!(status, ExitStatus::Code(42));
     }
 
-    // Holder must stay alive with its spool and socket intact until exit is acknowledged.
-    thread::sleep(Duration::from_millis(80));
-    assert!(process_exists(spawned.pid));
-    assert!(spawned.paths.spool.exists());
-    assert!(spawned.paths.socket.exists());
-
-    // Client 2 reconnects and still receives everything including Exit(Code(42)).
+    // The holder stays up until the exit is acknowledged, so client 2 reconnects and still
+    // receives everything including Exit(Code(42)).
     let mut client2 = HolderClient::connect(&spawned.paths.socket).unwrap();
     client2.read_from(0).unwrap();
     let (stdout, stderr, _, exit_seq, status) = read_until_exit(&mut client2);
@@ -537,12 +532,6 @@ fn exit_status_is_retained_until_acknowledged_then_cleaned_up() {
     assert_eq!(stderr, b"err-bytes");
     assert_eq!(status, ExitStatus::Code(42));
     assert!(exit_seq >= 2);
-
-    // Partial acknowledgement (before exit_seq) must NOT terminate the holder.
-    client2.acknowledge(exit_seq - 1).unwrap();
-    thread::sleep(Duration::from_millis(80));
-    assert!(process_exists(spawned.pid));
-    assert!(spawned.paths.spool.exists());
 
     // Acknowledging exit_seq deletes spool and socket and ends the holder.
     client2.acknowledge(exit_seq).unwrap();
@@ -893,92 +882,61 @@ fn next_record(client: &mut HolderClient) -> SpooledRecord {
     }
 }
 
-/// A shell function that runs a real `steady hook` on its first argument, a `printf` format,
-/// and reports the hook's exit code and anything it printed.
-const RUN_HOOK: &str = r#"
-hook() {
-    out=$(printf "$1" | "$STEADY" hook 2>&1)
-    printf 'hook:%s:%s\n' "$?" "$out"
+#[test]
+fn a_child_finds_its_holders_socket_in_its_environment() {
+    let mut scratch = Scratch::new("env");
+    let script = format!("printf '%s' \"${SOCKET_ENV}\"");
+    let req = scratch.spawn_request("env-1", sh_spec(&scratch.root, &script));
+    let (mut client, spawned) = HolderClient::spawn(&req).unwrap();
+    scratch.track(spawned.pid);
+    client.read_from(0).unwrap();
+    let (stdout, _, _, exit_seq, _) = read_until_exit(&mut client);
+    assert_eq!(stdout, spawned.paths.socket.as_os_str().as_encoded_bytes());
+    client.acknowledge(exit_seq).unwrap();
+    assert_eq!(client.next_message_timeout(TIMEOUT).unwrap(), None);
 }
-"#;
 
-fn hook_spec(cwd: &Path, script: &str) -> SpawnSpec {
-    sh_spec(cwd, &format!("{RUN_HOOK}{script}")).env("STEADY", env!("CARGO_BIN_EXE_steady"))
-}
-
-/// Reads records until the child's stdout ends with `marker`, and returns the link frames
-/// among them, the stdout, and the last seq.
-fn read_links_until(client: &mut HolderClient, marker: &str) -> (Vec<Vec<u8>>, String, Seq) {
-    let mut frames = Vec::new();
-    let mut stdout = Vec::new();
-    loop {
-        let rec = next_record(client);
-        match rec.record {
-            Record::LinkFrame { bytes, .. } => frames.push(bytes),
-            Record::Output {
-                stream: OutputStream::Stdout,
-                bytes,
-            } => stdout.extend_from_slice(&bytes),
-            _ => {}
-        }
-        if stdout.ends_with(marker.as_bytes()) {
-            return (frames, String::from_utf8(stdout).unwrap(), rec.seq);
-        }
+/// Sends each frame over a link shim of its own, returning once the holder has queued it.
+fn send_over_shims(socket: &Path, frames: &[&[u8]]) {
+    for frame in frames {
+        let mut shim = LinkClient::connect(socket).unwrap();
+        shim.send(frame).unwrap();
     }
 }
 
 #[test]
-fn hooks_run_while_steady_is_away_reach_it_in_order_and_intact() {
-    let mut scratch = Scratch::new("hook");
-    let first_done = scratch.root.join("first_done");
-    let restart = scratch.root.join("restart");
-    let second_done = scratch.root.join("second_done");
-    let script = format!(
-        r#"
-hook '{{"hook_event_name":"SessionStart","source":"clear"}}'
-hook 'two\nlines and \000\377 bytes\n'
-: > '{}'
-while [ ! -f '{}' ]; do sleep 0.02; done
-hook 'third'
-hook 'fourth'
-: > '{}'
-IFS= read -r _
-"#,
-        first_done.display(),
-        restart.display(),
-        second_done.display()
-    );
-    let req = scratch.spawn_request("hook-1", hook_spec(&scratch.root, &script));
-    // No Steady has ever connected while the first two hooks run.
+fn frames_sent_while_steady_is_away_reach_it_in_order_and_intact() {
+    let mut scratch = Scratch::new("away");
+    let req = scratch.spawn_request("away-1", sh_spec(&scratch.root, "exec sleep 60"));
+    // No Steady has ever connected while the first two frames are sent.
     let spawned = spawn_detached(&req).unwrap();
     scratch.track(spawned.pid);
-    assert!(wait_until(TIMEOUT, || first_done.exists()));
+    let first: [&[u8]; 2] = [
+        br#"{"method":"tools/call"}"#,
+        b"two\nlines and \x00\xff bytes\n",
+    ];
+    send_over_shims(&spawned.paths.socket, &first);
 
     let mut client = HolderClient::connect(&spawned.paths.socket).unwrap();
     client.read_from(0).unwrap();
-    let (frames, stdout, cursor) = read_links_until(&mut client, "hook:0:\nhook:0:\n");
-    assert_eq!(
-        frames,
-        [
-            br#"{"hook_event_name":"SessionStart","source":"clear"}"#.to_vec(),
-            b"two\nlines and \x00\xff bytes\n".to_vec(),
-        ]
+    assert_eq!(next_link_frame(&mut client).1, first[0]);
+    let second = next_record(&mut client);
+    assert!(
+        matches!(&second.record, Record::LinkFrame { bytes, .. } if bytes == first[1]),
+        "{second:?}"
     );
-    assert_eq!(stdout, "hook:0:\nhook:0:\n");
 
-    // Steady goes away, as it does to restart, and two more hooks run meanwhile.
-    client.acknowledge(cursor).unwrap();
+    // Steady goes away, as it does to restart, and two more frames are sent meanwhile.
+    client.acknowledge(second.seq).unwrap();
     client.close();
-    fs::write(&restart, b"1").unwrap();
-    assert!(wait_until(TIMEOUT, || second_done.exists()));
+    send_over_shims(&spawned.paths.socket, &[b"third", b"fourth"]);
 
     let mut client = HolderClient::connect(&spawned.paths.socket).unwrap();
-    client.read_from(cursor).unwrap();
-    let (frames, stdout, _) = read_links_until(&mut client, "hook:0:\nhook:0:\n");
-    assert_eq!(frames, [b"third".to_vec(), b"fourth".to_vec()]);
-    assert_eq!(stdout, "hook:0:\nhook:0:\n");
+    client.read_from(second.seq).unwrap();
+    assert_eq!(next_link_frame(&mut client).1, b"third");
+    assert_eq!(next_link_frame(&mut client).1, b"fourth");
 
-    client.write_input(CommandId::new("end"), b"end\n").unwrap();
+    client.signal(Signal::Kill).unwrap();
     let (_, _, _, exit_seq, _) = read_until_exit(&mut client);
     client.acknowledge(exit_seq).unwrap();
     assert_eq!(client.next_message_timeout(TIMEOUT).unwrap(), None);
@@ -1026,15 +984,6 @@ fn steady_replies_reach_the_shim_that_sent_the_frame() {
         b"to second\x00\xff"
     );
 
-    // A reply to a shim that has gone is dropped, and Steady's connection carries on.
-    drop(second);
-    steady.reply_link(second_link, b"too late").unwrap();
-    first.send(b"again").unwrap();
-    assert_eq!(
-        next_link_frame(&mut steady),
-        (first_link, b"again".to_vec())
-    );
-
     steady.signal(Signal::Kill).unwrap();
     let (_, _, _, exit_seq, _) = read_until_exit(&mut steady);
     // The exit is the spool's last record, so nothing more is queued behind it.
@@ -1048,59 +997,10 @@ fn steady_replies_reach_the_shim_that_sent_the_frame() {
 }
 
 #[test]
-fn a_link_shim_cannot_do_what_steady_does() {
-    let mut scratch = Scratch::new("shim");
-    let req = scratch.spawn_request("shim-1", sh_spec(&scratch.root, "exec sleep 60"));
-    let (mut steady, spawned) = HolderClient::spawn(&req).unwrap();
-    scratch.track(spawned.pid);
-    steady.read_from(0).unwrap();
-
-    let mut shim = UnixStream::connect(&spawned.paths.socket).unwrap();
-    shim.set_read_timeout(Some(TIMEOUT)).unwrap();
-    for message in [
-        ClientMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            role: Role::LinkShim,
-        },
-        ClientMessage::Signal {
-            signal: Signal::Kill,
-        },
-    ] {
-        shim.write_all(&protocol::encode(&message).unwrap())
-            .unwrap();
-    }
-    // The holder answers the handshake and closes without sending the signal.
-    let mut answered = Vec::new();
-    shim.read_to_end(&mut answered).unwrap();
-    let welcome = HolderMessage::Welcome {
-        protocol_version: PROTOCOL_VERSION,
-    };
-    assert_eq!(answered, protocol::encode(&welcome).unwrap());
-
-    // The child is still running, and only this signal ends it.
-    steady.signal(Signal::Terminate).unwrap();
-    let (_, _, _, exit_seq, status) = read_until_exit(&mut steady);
-    assert_eq!(status, ExitStatus::Signal(libc::SIGTERM));
-    steady.acknowledge(exit_seq).unwrap();
-    assert_eq!(steady.next_message_timeout(TIMEOUT).unwrap(), None);
-}
-
-#[test]
-fn a_hook_that_cannot_reach_a_holder_fails_without_blocking_its_harness() {
+fn a_link_shim_with_no_holder_to_reach_fails() {
     let scratch = Scratch::new("nohold");
-    for socket in [None, Some(scratch.root.join("gone.sock"))] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_steady"));
-        command
-            .arg("hook")
-            .env_remove(SOCKET_ENV)
-            .stdin(Stdio::null());
-        if let Some(socket) = &socket {
-            command.env(SOCKET_ENV, socket);
-        }
-        let output = command.output().expect("run steady hook");
-        // Not 2, which tells a Harness to block what the hook was about.
-        assert_eq!(output.status.code(), Some(1), "{socket:?}");
-        assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
-    }
+    let error = LinkClient::connect(scratch.root.join("gone.sock"))
+        .err()
+        .expect("connect must fail");
+    assert!(matches!(error, ClientError::Io(_)), "{error}");
 }

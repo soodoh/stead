@@ -134,6 +134,20 @@ pub struct BurstSpec {
     /// Optional delay in milliseconds before each chunk.
     #[serde(default)]
     pub chunk_delay_ms: u64,
+    /// Optional barrier partway through the burst.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<HoldSpec>,
+}
+
+/// Holds a burst inside its content block until a file exists, so that a test decides when
+/// the rest of it streams. Control requests are still answered while it holds. The burst goes
+/// on after 30 s without the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldSpec {
+    /// 0-based index of the first chunk held back.
+    pub before_chunk: usize,
+    /// The file whose existence releases the burst.
+    pub until_exists: PathBuf,
 }
 
 impl BurstSpec {
@@ -308,6 +322,28 @@ impl Action {
                 chunk_text: chunk_text.into(),
                 indexed,
                 chunk_delay_ms,
+                hold: None,
+            },
+        }
+    }
+
+    /// Creates a [`Action::TextBurst`] action that stops at `hold`.
+    pub fn held_text_burst(
+        chunk_count: usize,
+        chunk_text: impl Into<String>,
+        indexed: bool,
+        chunk_delay_ms: u64,
+        hold: HoldSpec,
+    ) -> Self {
+        Self::TextBurst {
+            message_id: None,
+            uuid: None,
+            burst: BurstSpec {
+                chunk_count,
+                chunk_text: chunk_text.into(),
+                indexed,
+                chunk_delay_ms,
+                hold: Some(hold),
             },
         }
     }
