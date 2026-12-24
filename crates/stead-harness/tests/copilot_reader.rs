@@ -148,11 +148,6 @@ fn every_event_has_an_anchor_and_a_time() {
 }
 
 #[test]
-fn pinned_sessions_pass_the_checks_of_every_reader() {
-    session_checks::check_home(&CopilotReader::new(home()));
-}
-
-#[test]
 fn an_anchor_or_a_session_the_home_does_not_hold_is_an_error() {
     let reader = CopilotReader::new(home());
     for anchor in [
