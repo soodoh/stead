@@ -88,8 +88,8 @@ test("the filterset names each binary with its crate", () => {
 test("the filterset leaves a pure test out of the binary listed for it", () => {
 	const replay = binary("harness", "replay");
 	const pure = [
-		{ package: "harness", binary: "replay", test: "every_cut_resumes" },
-		{ package: "daemon", binary: "serve", test: "parses" },
+		{ package: "harness", name: "replay", test: "every_cut_resumes" },
+		{ package: "daemon", name: "serve", test: "parses" },
 	];
 	expect(stressFilterset([hold, replay], pure)).toBe(
 		"(binary_id(daemon::hold) + binary_id(harness::replay))" +

@@ -16,21 +16,20 @@ export interface TestBinary {
 	root: string;
 }
 
+/** A binary's package and name, which together are unique in the workspace. */
+type BinaryName = Pick<TestBinary, "package" | "name">;
+
 /** A test that the stress run leaves out, named with the binary it is in. */
-export interface PureTest {
-	package: string;
-	binary: string;
-	test: string;
-}
+export type PureTest = BinaryName & { test: string };
 
 // Tests that are pure computation, so that running one again can't end differently: no threads,
 // processes, sockets, files that change, or clock. Each still runs once in check:test and once in
-// check:test-musl. These replay recorded transcripts through an in-memory adapter, cutting at
-// every record, and grow slower with each fixture.
+// check:test-musl. These replay transcripts through an in-memory adapter, cutting at every record,
+// and grow slower with each fixture.
 const PURE_TESTS: PureTest[] = ["acp_replay", "claude_replay", "pi_replay"].map(
-	(binary) => ({
+	(name) => ({
 		package: "stead-harness",
-		binary,
+		name,
 		test: "every_record_boundary_resumes_to_the_same_output",
 	}),
 );
@@ -77,25 +76,20 @@ export function selectTestBinaries(
 }
 
 // Binary names repeat across crates, so each is named with its package.
-const binaryId = (crate: string, name: string): string =>
-	`binary_id(${crate}::${name})`;
+const binaryId = (binary: BinaryName): string =>
+	`binary_id(${binary.package}::${binary.name})`;
 
 /** The nextest filterset matching the tests of `binaries` that are worth repeating. */
 export function stressFilterset(
 	binaries: TestBinary[],
 	pureTests: PureTest[] = PURE_TESTS,
 ): string {
-	const selected = binaries.map((b) => binaryId(b.package, b.name));
+	const selected = binaries.map(binaryId);
 	const leftOut = pureTests
 		.filter((pure) =>
-			binaries.some(
-				(b) => b.package === pure.package && b.name === pure.binary,
-			),
+			binaries.some((b) => b.package === pure.package && b.name === pure.name),
 		)
-		.map(
-			(pure) =>
-				` - (${binaryId(pure.package, pure.binary)} & test(=${pure.test}))`,
-		);
+		.map((pure) => ` - (${binaryId(pure)} & test(=${pure.test}))`);
 	return `(${selected.join(" + ")})${leftOut.join("")}`;
 }
 
