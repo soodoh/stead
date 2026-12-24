@@ -1,6 +1,6 @@
 //! The opencode session reader, over databases rebuilt from the sessions recorded in
 //! `fixtures/opencode/<version>/`. `cargo xtask record-harness opencode <scenario>` records
-//! them, with the opencode on `PATH`.
+//! them, and its module docs say what each scenario captures.
 //!
 //! A fixture has one record per line: `{"schema":…}` creates a table and `{"<table>":{…}}` is
 //! one row of it. `<scenario>.events.jsonl` beside it pins what every session reads as. After a
@@ -49,6 +49,14 @@ impl Home {
             .find(|session| session.parent.is_some())
             .unwrap();
         (main.session_id.clone(), child.session_id.clone())
+    }
+
+    fn titled(&self, title: &str) -> NativeSessionId {
+        let sessions = self.discover();
+        let titled = sessions
+            .into_iter()
+            .find(|session| session.title.as_deref() == Some(title));
+        titled.unwrap().session_id
     }
 
     fn read(&self, session: &NativeSessionId) -> Vec<SessionEvent> {
@@ -3548,6 +3556,121 @@ fn a_recorded_1x_background_subagents_report_starts_another_turn() {
         .rposition(|kind| kind == "turn_started")
         .unwrap();
     assert!(ended < next, "{told:?}");
+}
+
+/// What a recorded session has to read as.
+struct Recorded {
+    title: &'static str,
+    /// Its Turns, as `turns` gives them.
+    turns: &'static str,
+    /// How its Subagent ended.
+    subagent: Option<SubagentOutcome>,
+}
+
+/// The 1.x scenarios that a scripted model answers. The `import` recording holds a session of the
+/// same title for each.
+const RECORDED_STOPS: [(&str, Recorded); 4] = [
+    (
+        "retry-stopped",
+        Recorded {
+            title: "Stopped in a retry wait",
+            turns: "Name a colour.: interrupted | Name a tree.: completed",
+            subagent: None,
+        },
+    ),
+    // opencode sends the prompt again after the compaction.
+    (
+        "overflow",
+        Recorded {
+            title: "Overflowed the context",
+            turns: "Name a colour.: completed | Name a tree. Name a tree.: completed",
+            subagent: None,
+        },
+    ),
+    (
+        "command-disposed",
+        Recorded {
+            title: "Disposed of during a command",
+            turns: "-: interrupted | Name a tree.: completed",
+            subagent: Some(SubagentOutcome::Stopped),
+        },
+    ),
+    (
+        "command-aborted",
+        Recorded {
+            title: "Aborted during a command",
+            turns: "-: interrupted | Name a tree.: completed",
+            subagent: Some(SubagentOutcome::Stopped),
+        },
+    ),
+];
+
+/// Checks what the session with the title of `expected` reads as.
+fn assert_reads_as(home: &Home, expected: &Recorded) {
+    let title = expected.title;
+    let session = home.titled(title);
+    assert_eq!(turns(&home.read(&session)), expected.turns, "{title}");
+    let subagents = Vec::from_iter(expected.subagent.clone());
+    assert_eq!(subagent_outcomes(home, &session), subagents, "{title}");
+}
+
+#[test]
+fn a_recorded_1x_run_that_was_stopped_or_compacted_ends_its_turn_where_it_ended() {
+    for (scenario, expected) in &RECORDED_STOPS {
+        let (home, _) = recorded_1x(scenario);
+        assert_reads_as(&home, expected);
+    }
+}
+
+#[test]
+fn a_recorded_import_reads_as_the_1x_sessions_it_was_made_from() {
+    let imported = Home::scenario(V2, "import");
+    check_home(&imported.reader());
+    // The same database as 1.x left it.
+    let before = Home::scenario(V2, "import");
+    before.execute(
+        "DROP TABLE session_part; DROP TABLE session_message; DROP TABLE session_v2; DROP TABLE kv",
+    );
+    check_home(&before.reader());
+
+    let others = [
+        Recorded {
+            title: "Completed a command",
+            turns: "-: completed | Name a tree.: completed",
+            subagent: Some(SubagentOutcome::Completed),
+        },
+        Recorded {
+            title: "Stopped in a retry wait after a shell call",
+            turns: "Read the notes.: interrupted | Name a tree.: completed",
+            subagent: None,
+        },
+    ];
+    let stops = RECORDED_STOPS.map(|(_, expected)| expected);
+    for expected in stops.iter().chain(&others) {
+        assert_reads_as(&imported, expected);
+        assert_reads_as(&before, expected);
+    }
+
+    // opencode does the stopped compaction again in the next prompt's run, and then sends the
+    // prompt that had overflowed the context once more.
+    let title = "Stopped in a compaction's retry wait";
+    let summary = "The user asked for a colour and a tree, and got blue.";
+    let events = before.read(&before.titled(title));
+    assert_eq!(
+        turns(&events),
+        "Name a colour.: completed | Name a tree.: interrupted | \
+         Name a metal. Name a tree.: completed"
+    );
+    assert_eq!(texts(&events), ["Blue.", "Oak."]);
+    // Wrong until #588 is fixed: once imported, the new summary reads as the model's answer, which
+    // also ends the Turn there.
+    let events = imported.read(&imported.titled(title));
+    assert_eq!(
+        turns(&events),
+        "Name a colour.: completed | Name a tree.: interrupted | \
+         Name a metal.: completed | Name a tree.: completed"
+    );
+    assert_eq!(texts(&events), ["Blue.", summary, "Oak."]);
 }
 
 /// How opencode 1.19.6 words the report of a background Subagent.
