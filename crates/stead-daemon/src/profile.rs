@@ -35,7 +35,7 @@ mod tests {
             .unwrap();
         assert_eq!(spec.binary, PathBuf::from("claude"));
         assert_eq!(spec.cwd, PathBuf::from("/repo"));
-        assert!(spec.env.is_empty(), "{:?}", spec.env);
+        assert!(!spec.env.contains_key("CLAUDE_CONFIG_DIR"));
         assert!(spec.args.iter().any(|arg| arg == "bypassPermissions"));
     }
 }

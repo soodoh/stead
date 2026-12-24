@@ -464,7 +464,7 @@ pub enum EventKind {
         /// The possible answers, in the order to show them.
         options: Vec<ApprovalOption>,
     },
-    /// The Harness waits for the user to answer one or more questions.
+    /// The Harness asks the user one or more questions.
     QuestionAsked {
         /// Identifies the request in its answer, also after a Steady restart.
         request_id: RequestId,
@@ -473,6 +473,14 @@ pub enum EventKind {
         call_id: Option<ToolCallId>,
         /// The questions, which are answered together.
         questions: Vec<Question>,
+        /// Whether the Harness waits for the answer before it goes on, which it does unless
+        /// this says otherwise.
+        ///
+        /// Only a blocking question makes the Thread `waiting_on_user` and makes Steady refuse a
+        /// steer. No adapter sends `false` yet: it is reserved for native Codex, which can ask
+        /// while it keeps working.
+        #[serde(default = "blocks_by_default")]
+        blocking: bool,
     },
     /// The Harness no longer waits for an answer to an approval request or question.
     RequestWithdrawn {
@@ -592,7 +600,7 @@ pub enum EventKind {
         cache_write_tokens: u64,
         /// Output tokens, with reasoning.
         output_tokens: u64,
-        /// The Harness's name for the model that ran the Turn.
+        /// The Harness's name for the model that ran the Turn, or empty when it doesn't say.
         model: String,
         /// What the Turn cost, when the Harness reports it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -606,4 +614,8 @@ pub enum EventKind {
         /// The raw unrecognized wire payload.
         raw: Value,
     },
+}
+
+fn blocks_by_default() -> bool {
+    true
 }

@@ -309,7 +309,7 @@ fn what_the_user_reads_has_no_terminal_escapes() {
     assert_eq!(title("\u{1b}(BList files"), "List files");
 
     let questions = json!([{"question": red("Which?"), "header": red("Pick"),
-        "options": [{"label": red("A"), "description": red("first")}]}]);
+        "options": [{"label": red("A"), "description": red("first"), "preview": red("a\nb")}]}]);
     let mut adapter = ready();
     let input = json!({"questions": questions});
     feed(
@@ -327,6 +327,7 @@ fn what_the_user_reads_has_no_terminal_escapes() {
     assert_eq!(question.header.as_deref(), Some("Pick"));
     assert_eq!(question.options[0].label, "A");
     assert_eq!(question.options[0].description.as_deref(), Some("first"));
+    assert_eq!(question.options[0].preview.as_deref(), Some("a\nb"));
     // Claude finds the answer by the text it wrote itself.
     let input = answered_input(
         &mut adapter,
@@ -506,7 +507,8 @@ fn a_fresh_adapter_has_nothing_to_answer() {
 fn color_and_fruits() -> Value {
     json!([
         {"question": "Which color?", "header": "Color", "multiSelect": false, "options": [
-            {"label": "Red", "description": "Choose red"}, {"label": "Blue", "description": ""}]},
+            {"label": "Red", "description": "Choose red", "preview": "# Red\n\n`#f00`"},
+            {"label": "Blue", "description": "", "preview": ""}]},
         {"question": "Which fruits?", "header": "Fruits", "multiSelect": true, "options": [
             {"label": "Apple", "description": "a"}, {"label": "Pear", "description": "b"},
             {"label": "Fig", "description": "c"}]},
@@ -579,37 +581,41 @@ fn claudes_ask_tool_becomes_a_question() {
         id: OptionId::new(id),
         label: label.to_owned(),
         description: description.map(str::to_owned),
+        preview: None,
     };
+    let red = QuestionOption {
+        preview: Some("# Red\n\n`#f00`".to_owned()),
+        ..option("1", "Red", Some("Choose red"))
+    };
+    let asked = |id: &str, header: &str, text: &str, options, multi_select| Question {
+        id: QuestionId::new(id),
+        header: Some(header.to_owned()),
+        text: text.to_owned(),
+        options,
+        multi_select,
+        // Claude always takes text, and an answer that leaves a question out.
+        free_text: true,
+        required: false,
+        default: None,
+        min_selected: None,
+        max_selected: None,
+    };
+    let colors = vec![red, option("2", "Blue", None)];
+    let fruits = vec![
+        option("1", "Apple", Some("a")),
+        option("2", "Pear", Some("b")),
+        option("3", "Fig", Some("c")),
+    ];
     assert_eq!(
         events(&mut adapter),
         [Event::new(EventKind::QuestionAsked {
             request_id: RequestId::new(REQUEST),
             call_id: Some(ToolCallId::new("toolu_1")),
             questions: vec![
-                Question {
-                    id: QuestionId::new("1"),
-                    header: Some("Color".to_owned()),
-                    text: "Which color?".to_owned(),
-                    options: vec![
-                        option("1", "Red", Some("Choose red")),
-                        option("2", "Blue", None),
-                    ],
-                    multi_select: false,
-                    free_text: true,
-                },
-                Question {
-                    id: QuestionId::new("2"),
-                    header: Some("Fruits".to_owned()),
-                    text: "Which fruits?".to_owned(),
-                    options: vec![
-                        option("1", "Apple", Some("a")),
-                        option("2", "Pear", Some("b")),
-                        option("3", "Fig", Some("c")),
-                    ],
-                    multi_select: true,
-                    free_text: true,
-                },
+                asked("1", "Color", "Which color?", colors, false),
+                asked("2", "Fruits", "Which fruits?", fruits, true),
             ],
+            blocking: true,
         })]
     );
 }
@@ -633,20 +639,20 @@ fn answers_go_back_to_claude_by_question_text() {
 }
 
 #[test]
-fn a_question_left_out_of_the_answers_counts_as_skipped() {
+fn a_question_answered_with_nothing_or_blank_text_counts_as_skipped() {
     let mut adapter = asked(&[UNANSWERED]);
     assert_eq!(
         answered_input(
             &mut adapter,
-            answer_question(vec![
-                choose("1", &[], Some("Mauve")),
-                choose("2", &[], Some(" "))
-            ])
+            answer_question(vec![choose("1", &[], None), choose("2", &[], Some(" "))])
         ),
         json!({
             "questions": color_and_fruits(),
-            "answers": {"Which color?": "Mauve"},
-            "annotations": {"Which fruits?": {"unanswered": "skipped"}},
+            "answers": {},
+            "annotations": {
+                "Which color?": {"unanswered": "skipped"},
+                "Which fruits?": {"unanswered": "skipped"},
+            },
         })
     );
 }
@@ -672,9 +678,12 @@ fn a_dismissed_question_tells_claude_the_user_replied_in_chat() {
 #[test]
 fn an_answer_that_does_not_fit_leaves_the_question_open() {
     let mut adapter = asked(&[UNANSWERED]);
+    let fruits = || choose("2", &["1"], None);
     let wrong = [
         answer_question(vec![choose("3", &["1"], None)]),
-        answer_question(vec![choose("1", &["9"], None)]),
+        answer_question(vec![choose("1", &["9"], None), fruits()]),
+        answer_question(vec![choose("1", &["1", "2"], None), fruits()]),
+        answer_question(vec![fruits()]),
         answer_approval("allow", None),
     ];
     for answer in wrong {
@@ -690,7 +699,8 @@ fn an_answer_that_does_not_fit_leaves_the_question_open() {
 fn an_open_question_survives_a_restart() {
     let mut adapter = asked(&[UNANSWERED]);
     let mut restored = restart(&adapter);
-    let answer = || answer_question(vec![choose("1", &["1"], None)]);
+    let answers = || vec![choose("1", &["1"], None), choose("2", &[], None)];
+    let answer = || answer_question(answers());
     assert_eq!(
         answered_input(&mut restored, answer()),
         answered_input(&mut adapter, answer())

@@ -33,21 +33,23 @@ pub(super) struct Record {
 
 /// Whether messages that hold no end-of-Turn marker end in the middle of a Turn.
 pub(super) fn awaits_more(messages: &[Message]) -> bool {
-    // When the last of the reports that no other part of a Turn follows was made.
-    let mut reported = None;
+    // When the last of the prompts and reports that no step follows was made.
+    let mut waiting = None;
     for message in messages.iter().rev() {
         match turn_part(message) {
-            Some(Body::Report) => reported = reported.max(Some(message.created)),
-            // A report made before a step stopped opencode is never answered.
+            Some(Body::Report | Body::User(_)) => waiting = waiting.max(Some(message.created)),
             Some(Body::Assistant(step)) => {
-                return !is_answer(step)
-                    || reported.is_some_and(|at| stopped_at(step).is_none_or(|end| at >= end));
+                return match stopped_at(step) {
+                    // What was sent before a step stopped opencode is never answered.
+                    Some(end) => waiting.is_some_and(|at| at >= end),
+                    None => !is_answer(step) || waiting.is_some(),
+                };
             }
             Some(_) => return true,
             None => {}
         }
     }
-    reported.is_some()
+    waiting.is_some()
 }
 
 /// When the last prompt among `messages` was sent.
@@ -102,6 +104,14 @@ fn is_woken<'a>(step: &Assistant, later: impl Iterator<Item = &'a Message>) -> b
         // opencode goes on to answer a report that came during the step, and with it any after.
         reports.next().is_some_and(|at| at >= end)
     }
+}
+
+/// Whether no step answers a prompt sent at `sent`, which only joined the run of a step that
+/// stopped opencode at `end`. `later` is what follows the prompt.
+fn is_unanswered<'a>(end: i64, sent: i64, mut later: impl Iterator<Item = &'a Message>) -> bool {
+    let answer_or_past =
+        later.find(|next| matches!(next.body, Body::Assistant(_)) || next.created >= end);
+    sent < end && !answer_or_past.is_some_and(|next| matches!(next.body, Body::Assistant(_)))
 }
 
 /// How a Turn with no end-of-Turn marker ended, going by its last step.
@@ -340,13 +350,15 @@ impl Teller<'_> {
                 ended = Some(outcome_of(last_step));
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the
-            // user spoke next. After a call the user turned down, a prompt from before that step
-            // ended was sent while opencode worked, so only a later one ends it. A Subagent's
-            // report that woke opencode after the model answered starts a Turn of its own, while
-            // one that came during a step says nothing about where the Turn ends. Where the
-            // messages end,
-            // only an answer ends it, or for a Subagent the call that waited for it or a later
-            // prompt above it: opencode may still be working on anything else.
+            // user spoke next. A Subagent's report that woke opencode after the model answered
+            // starts a Turn of its own, while one that came during a step says nothing about
+            // where the Turn ends. After a call the user turned down, a prompt from before the
+            // call ended was sent while opencode worked, so only a later one ends the Turn. A
+            // prompt that nothing answers, sent before a 1.x step ended that stopped opencode,
+            // only joined its run: the Turn ends after it, at a later prompt or at a report that
+            // woke opencode. Where the messages end, only an answer or such a prompt ends it, or
+            // for a Subagent the call that waited for it or a later prompt above it: opencode may
+            // still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let mut later = messages[index + 1..]
                     .iter()
@@ -356,21 +368,41 @@ impl Teller<'_> {
                     _ => None,
                 };
                 let answered = answer.is_some();
-                let woken = answer.is_some_and(|step| is_woken(step, later.clone()));
+                let stopped_step = || last_step.filter(|step| stopped_at(step).is_some());
+                let woken = answer
+                    .or_else(stopped_step)
+                    .is_some_and(|step| is_woken(step, later.clone()));
                 let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
+                // When the last step ended, if it stopped a 1.x run that prompts can join.
+                let run_end = last_step
+                    .filter(|_| self.source.session.is_v1)
+                    .and_then(stopped_at);
                 let ends = woken
                     || match next_in_turn {
                         Some(next) if matches!(next.body, Body::User(_)) => {
+                            let next_unanswered = run_end
+                                .is_some_and(|end| is_unanswered(end, next.created, later.clone()));
+                            // A prompt sent after the user turned a call down starts a Turn of
+                            // its own, even before the step ended, if a step answers it.
                             match last_step.and_then(|step| step.turned_down_at) {
-                                Some(stopped) => next.created >= stopped,
-                                None => abandoned || answered,
+                                Some(stopped) => next.created >= stopped && !next_unanswered,
+                                // An answer ends the Turn, unless the prompt only joined the run
+                                // of a step that failed and nothing answers it. The last clause
+                                // ends a Turn that kept such a prompt.
+                                None => {
+                                    abandoned
+                                        || answered && !next_unanswered
+                                        || run_end.is_some_and(|end| next.created >= end)
+                                }
                             }
                         }
                         Some(_) => false,
                         None => {
+                            let unanswered = matches!(message.body, Body::User(_))
+                                && run_end.is_some_and(|end| message.created < end);
                             self.is_over()
                                 || !self.source.being_written
-                                    && (answered || self.is_prompted_past())
+                                    && (answered || unanswered || self.is_prompted_past())
                         }
                     };
                 if ends {

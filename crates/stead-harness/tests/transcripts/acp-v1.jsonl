@@ -1,0 +1,42 @@
+{"launch":{"cwd":"/work"}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{}}}}
+{"command":{"id":"cmd-1","type":"prompt","content":[{"type":"text","text":"Run the tests"},{"type":"attachment","attachment":{"type":"path","path":"/work/notes.md","media_type":"text/markdown"}}]}}
+{"stdout":{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"Invalid params"}}}
+{"stdin":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"auth":{"terminal":false}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
+{"stdout":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
+{"stdin":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"init","description":"Set up"}]}}}}
+{"stdout":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-v1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"big-1","options":[{"value":"big-1","name":"Big"}]}]}}}
+{"stdin":{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess-v1","prompt":[{"type":"text","text":"Run the tests"},{"type":"resource_link","mimeType":"text/markdown","name":"notes.md","uri":"file:///work/notes.md"}]}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"The tests"}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":" are in cargo."}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I'll run"}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" them. ✓"}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Terminal","kind":"execute","status":"pending","rawInput":{}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"cargo test","rawInput":{"command":"cargo test"}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"one\n"}}]}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","content":[{"type":"content","content":{"type":"text","text":"one\ntwo\n"}}]}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","rawOutput":{"exitCode":0}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"usage_update","used":1000,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"They pass."}}}}}
+{"stdout":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"totalTokens":1075,"inputTokens":20,"outputTokens":55,"cachedReadTokens":900,"cachedWriteTokens":100}}}}
+{"command":{"id":"cmd-2","type":"prompt","content":[{"type":"text","text":"Look at this"},{"type":"attachment","attachment":{"type":"native","block":{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}}}]}}
+{"stdin":{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"sess-v1","prompt":[{"type":"text","text":"Look at this"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}]}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"A pict"}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"tool_call","toolCallId":"call-2","title":"Zoom","kind":"other","status":"in_progress"}}}}
+{"command":{"id":"cmd-3","type":"interrupt"}}
+{"stdin":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"sess-v1"}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"ure"}}}}}
+{"stdout":{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"aborted"}}}
+{"eof":true}
+{"launch":{"cwd":"/work","session_id":"sess-v1"}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{}}}}
+{"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
+{"stdin":{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"mcpServers":[],"cwd":"/work","sessionId":"sess-v1"}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run the tests"}}}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I'll run them."}}}}}
+{"stdout":{"jsonrpc":"2.0","id":1,"result":{}}}
+{"command":{"id":"cmd-4","type":"prompt","content":[{"type":"text","text":"And now?"}]}}
+{"stdin":{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"sess-v1","prompt":[{"type":"text","text":"And now?"}]}}}
+{"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Now I"}}}}}
+{"eof":true}
