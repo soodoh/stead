@@ -105,9 +105,8 @@ pub fn codex_files(
 ) -> Result<Vec<(String, String)>, String> {
     let mut scrubber = Scrubber::new(literals);
     scrubber.prefixed_uuids = true;
-    let blank = |object: &Value, _: &[String], key: &str, value: &str| {
-        codex_blanked(object, key, value)
-    };
+    let blank =
+        |object: &Value, _: &[String], key: &str, value: &str| codex_blanked(object, key, value);
     let mut scrubbed = Vec::new();
     for (name, text) in files {
         let mut lines = String::new();
