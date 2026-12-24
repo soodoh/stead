@@ -16,7 +16,7 @@ use stead_harness::pi::PiAdapter;
 
 use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
 
-const SCENARIOS: [&str; 11] = [
+const SCENARIOS: [&str; 12] = [
     "dialogs",
     "interrupt",
     "interrupt_compacting",
@@ -25,6 +25,7 @@ const SCENARIOS: [&str; 11] = [
     "sessions",
     "steer",
     "streaming",
+    "withdraw_all_at_once",
     "withdraw_compacting",
     "withdraw_steer",
     "withdraw_too_late",
@@ -187,9 +188,27 @@ fn each_scenario_shows_what_it_was_recorded_for() {
             "withdraw_too_late" => {
                 // pi took the message just before it got the request.
                 let echoes = echoes_by_turn(&events);
-                assert_eq!(echoes, [["cmd-1", "cmd-2", "cmd-3"]], "{name}");
+                // The other one is sent again once the model answers, which this one does at once.
+                assert_eq!(echoes, [vec!["cmd-1", "cmd-2"], vec!["cmd-3"]], "{name}");
                 let too_late = [("cmd-2", WithdrawalOutcome::AlreadyRead)];
                 assert_eq!(withdrawals(&events), too_late, "{name}");
+            }
+            "withdraw_all_at_once" => {
+                // Set to deliver all steers at once, pi had taken the three of them and was
+                // resizing the first one's image. It gave the other two back all the same.
+                let echoes = echoes_by_turn(&events);
+                assert_eq!(echoes, [["cmd-1", "cmd-2", "cmd-3", "cmd-4"]], "{name}");
+                let too_late = [("cmd-3", WithdrawalOutcome::AlreadyRead)];
+                assert_eq!(withdrawals(&events), too_late, "{name}");
+                let messages = events
+                    .iter()
+                    .filter(|e| matches!(e.kind, EventKind::UserMessage { .. }));
+                assert_eq!(messages.count(), 4, "{name}");
+                let given_back = transcript.records.iter().any(|record| {
+                    matches!(record, Record::Stdout(line) if String::from_utf8_lossy(line)
+                        .contains(r#""steering":["kumquat","maple"],"followUp":[]}}"#))
+                });
+                assert!(given_back, "{name}");
             }
             "withdraw_compacting" => {
                 // pi had taken the first steer before it compacted, but not the second.

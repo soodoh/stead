@@ -1,0 +1,16 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.10.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","questions","full_access","compact","rename","fresh_session","rewind","fork"]}
+{"type":"turn_started"}
+{"anchor":{"kind":"pi_entry_id","value":"547d9865"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"SLEEP"}]}
+{"anchor":{"kind":"pi_entry_id","value":"c854a961"},"type":"tool_call_started","call_id":"call_s","tool_name":"bash","tool_kind":"command","input":{"command":"echo start; sleep 2; echo end"},"title":"echo start; sleep 2; echo end"}
+{"type":"tool_output_delta","call_id":"call_s","delta":"start\n"}
+{"type":"tool_output_delta","call_id":"call_s","delta":"end\n"}
+{"type":"tool_call_finished","call_id":"call_s","status":"completed","result":{"content":[{"text":"start\nend\n","type":"text"}],"structuredContent":{"exit_code":0,"output":"start\nend\n","truncated":false,"wall_time_seconds":2}}}
+{"anchor":{"kind":"pi_entry_id","value":"c279f37b"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"heron\n\n[Image: original 2100x8, displayed at 2000x8. Multiply coordinates by 1.05 to map to original image.]"},{"type":"attachment","attachment":{"type":"native","media_type":"image/png","block":{"data":"iVBORw0KGgoAAAANSUhEUgAAB9AAAAAICAYAAACh8mS1AAABfUlEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a8C5qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqqv+f6Ny1VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVdRueqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrqFx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVSuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666ioqV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXUVlauuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq666ispVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXcU/Aqg5ASCd0TlwAAAAAElFTkSuQmCC","mimeType":"image/png","type":"image"}}}]}
+{"type":"steer_withdrawal_finished","steer":"cmd-3","outcome":"already_read"}
+{"anchor":{"kind":"pi_entry_id","value":"e6dad31e"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"kumquat"}]}
+{"anchor":{"kind":"pi_entry_id","value":"7ab4dd85"},"type":"user_message","command_id":"cmd-4","content":[{"type":"text","text":"maple"}]}
+{"type":"assistant_message_started","message_id":"1798086187493:0"}
+{"type":"assistant_text_delta","message_id":"1798086187493:0","delta":"ok"}
+{"anchor":{"kind":"pi_entry_id","value":"99a17f5e"},"type":"assistant_message_finished","message_id":"1798086187493:0"}
+{"anchor":{"kind":"pi_entry_id","value":"99a17f5e"},"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"99a17f5e"},"type":"turn_finished","outcome":{"type":"completed"}}

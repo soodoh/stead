@@ -40,8 +40,9 @@ pub enum Capability {
     /// Takes back a steer that the agent hasn't read yet.
     WithdrawSteer,
     /// Says when the agent read a steer, with the
-    /// [`UserMessage`](crate::event::EventKind::UserMessage) that names its command. Without
-    /// this, nothing tells an unread steer from a read one while the Turn runs.
+    /// [`UserMessage`](crate::event::EventKind::UserMessage) that names its command, or that the
+    /// steer is over without the agent. Without this, nothing tells an unread steer from a read
+    /// one while the Turn runs.
     ReportsSteerRead,
     /// Asks for approvals and takes their answers.
     Approvals,

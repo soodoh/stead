@@ -1,18 +1,21 @@
 {"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.10.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","questions","full_access","compact","rename","fresh_session","rewind","fork"]}
 {"type":"turn_started"}
-{"anchor":{"kind":"pi_entry_id","value":"21deb593"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"SLEEP"}]}
-{"anchor":{"kind":"pi_entry_id","value":"13333085"},"type":"tool_call_started","call_id":"call_s","tool_name":"bash","tool_kind":"command","input":{"command":"echo start; sleep 2; echo end"},"title":"echo start; sleep 2; echo end"}
+{"anchor":{"kind":"pi_entry_id","value":"ca7625b8"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"SLEEP"}]}
+{"anchor":{"kind":"pi_entry_id","value":"35275474"},"type":"tool_call_started","call_id":"call_s","tool_name":"bash","tool_kind":"command","input":{"command":"echo start; sleep 2; echo end"},"title":"echo start; sleep 2; echo end"}
 {"type":"tool_output_delta","call_id":"call_s","delta":"start\n"}
 {"type":"tool_output_delta","call_id":"call_s","delta":"end\n"}
 {"type":"tool_call_finished","call_id":"call_s","status":"completed","result":{"content":[{"text":"start\nend\n","type":"text"}],"structuredContent":{"exit_code":0,"output":"start\nend\n","truncated":false,"wall_time_seconds":2}}}
 {"type":"steer_withdrawal_finished","steer":"cmd-2","outcome":"already_read"}
-{"anchor":{"kind":"pi_entry_id","value":"bf69c2d4"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"heron"}]}
-{"type":"assistant_message_started","message_id":"1798082910459:0"}
-{"type":"assistant_text_delta","message_id":"1798082910459:0","delta":"ok"}
-{"anchor":{"kind":"pi_entry_id","value":"596dd898"},"type":"assistant_message_finished","message_id":"1798082910459:0"}
-{"anchor":{"kind":"pi_entry_id","value":"0972c55e"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"kumquat"}]}
-{"type":"assistant_message_started","message_id":"1798082910463:0"}
-{"type":"assistant_text_delta","message_id":"1798082910463:0","delta":"ok"}
-{"anchor":{"kind":"pi_entry_id","value":"01c11eac"},"type":"assistant_message_finished","message_id":"1798082910463:0"}
-{"anchor":{"kind":"pi_entry_id","value":"01c11eac"},"type":"turn_usage","input_tokens":1200,"cache_read_tokens":1800,"cache_write_tokens":0,"output_tokens":60,"model":"scripted/small","cost":{"nanos":1680000,"currency":"USD"}}
-{"anchor":{"kind":"pi_entry_id","value":"01c11eac"},"type":"turn_finished","outcome":{"type":"completed"}}
+{"anchor":{"kind":"pi_entry_id","value":"a0f28ef8"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"heron"}]}
+{"type":"assistant_message_started","message_id":"1798086191140:0"}
+{"type":"assistant_text_delta","message_id":"1798086191140:0","delta":"ok"}
+{"anchor":{"kind":"pi_entry_id","value":"b5342dcc"},"type":"assistant_message_finished","message_id":"1798086191140:0"}
+{"anchor":{"kind":"pi_entry_id","value":"b5342dcc"},"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"b5342dcc"},"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"turn_started"}
+{"anchor":{"kind":"pi_entry_id","value":"7f642ad3"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"kumquat"}]}
+{"type":"assistant_message_started","message_id":"1798086191145:0"}
+{"type":"assistant_text_delta","message_id":"1798086191145:0","delta":"ok"}
+{"anchor":{"kind":"pi_entry_id","value":"54352e96"},"type":"assistant_message_finished","message_id":"1798086191145:0"}
+{"anchor":{"kind":"pi_entry_id","value":"54352e96"},"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"54352e96"},"type":"turn_finished","outcome":{"type":"completed"}}

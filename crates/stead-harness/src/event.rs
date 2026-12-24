@@ -132,8 +132,8 @@ pub enum TurnOutcome {
 pub enum WithdrawalOutcome {
     /// The agent never read it, and never will.
     Withdrawn,
-    /// It was too late: the agent has read it. The [`UserMessage`](EventKind::UserMessage) that
-    /// says so can come before or after this.
+    /// It was too late: the [`UserMessage`](EventKind::UserMessage) for it has come or will. The
+    /// agent has read it, but for the exceptions named there.
     AlreadyRead,
 }
 
@@ -378,6 +378,9 @@ pub enum EventKind {
     },
     /// The Harness's echo of a sent user message (carrying its native anchor when known), once
     /// the agent has read it.
+    ///
+    /// It also comes for a message that is over without the agent: one that the Harness refused,
+    /// that an extension handled, or that the Harness had taken when it stopped.
     UserMessage {
         /// The [`Command`](crate::command::Command) that sent the message, so that Steady can
         /// match the echo to it, or `None` when the message came from somewhere else.

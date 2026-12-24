@@ -381,7 +381,7 @@ fn started() -> PiAdapter {
     adapter
 }
 
-/// An adapter in a Turn that the prompt `cmd-1` started, up to its user message.
+/// An adapter in a Turn that the prompt `cmd-1` started, once the model has begun to answer.
 fn in_turn() -> PiAdapter {
     let mut adapter = started();
     send(&mut adapter, "cmd-1", prompt("go"));
@@ -390,6 +390,7 @@ fn in_turn() -> PiAdapter {
         agent_start(),
         user_end("go", 1),
         entry("e1", "user", 1),
+        assistant_start(1),
     ];
     feed(&mut adapter, &lines);
     let _ = adapter.drain_outputs();
@@ -1125,6 +1126,85 @@ fn an_interrupt_while_pi_only_gives_messages_back_holds_nothing_up() {
     assert_eq!(records(&mut adapter).len(), 3);
 }
 
+fn tick(adapter: &mut PiAdapter, unix_millis: i64) {
+    adapter.tick(ClockTick::from_unix_millis(unix_millis));
+}
+
+/// pi acknowledges an extension's command only once its handler returns, and one that waits for pi
+/// to be idle returns only after the Turn.
+#[test]
+fn an_interrupt_does_not_wait_long_for_an_extensions_command() {
+    let mut adapter = in_turn();
+    send(&mut adapter, "slow", prompt("/my-cmd"));
+    send(&mut adapter, "cmd-2", steer("wait"));
+    feed(
+        &mut adapter,
+        &[queues(&["wait"], &[]), disposition("cmd-2", "queued")],
+    );
+    assert_eq!(adapter.next_tick(), None);
+    assert!(send(&mut adapter, "stop", CommandBody::Interrupt).is_empty());
+    assert!(adapter.next_tick().is_some());
+    tick(&mut adapter, 10_000);
+    let deadline = adapter.next_tick().unwrap().unix_millis();
+    assert!((10_001..=12_000).contains(&deadline), "{deadline}");
+    let mut adapter = restart(&adapter);
+    tick(&mut adapter, deadline - 1);
+    assert!(adapter.drain_outputs().is_empty());
+    tick(&mut adapter, deadline);
+    let (_, written) = drain(&mut adapter);
+    let stop = Some("stop".to_owned());
+    let expected = [(stop.clone(), clear("stead-2")), (stop, abort("stop"))];
+    assert_eq!(written, expected);
+    assert_eq!(adapter.next_tick(), None);
+
+    // The command is still running when the Turn ends, and holds nothing up then either.
+    feed(&mut adapter, &cleared("stead-2", &["wait"], &[]));
+    feed(&mut adapter, &[settled(true)]);
+    assert_eq!(
+        records(&mut adapter),
+        [prompt_record("cmd-2", "wait", "steer")]
+    );
+}
+
+#[test]
+fn an_acknowledgement_in_time_leaves_no_deadline() {
+    let mut adapter = in_turn();
+    send(&mut adapter, "cmd-2", steer("wait"));
+    send(&mut adapter, "stop", CommandBody::Interrupt);
+    tick(&mut adapter, 10_000);
+    let lines = [queues(&["wait"], &[]), disposition("cmd-2", "queued")];
+    feed(&mut adapter, &lines);
+    assert_eq!(records(&mut adapter), [clear("stead-2"), abort("stop")]);
+    assert_eq!(adapter.next_tick(), None);
+    tick(&mut adapter, 20_000);
+    assert!(adapter.drain_outputs().is_empty());
+}
+
+/// Two prompts sent together: pi started on the first, and an extension handles the second or pi
+/// refuses it. That gets a Turn of its own, whose end isn't the end of what pi is doing.
+#[test]
+fn an_interrupt_stops_a_started_prompt_although_another_one_ends_first() {
+    for second in [
+        disposition("cmd-2", "handled"),
+        refusal("cmd-2", "no such model"),
+    ] {
+        let mut adapter = started();
+        send(&mut adapter, "cmd-1", prompt("go"));
+        send(&mut adapter, "cmd-2", prompt("/my-cmd"));
+        feed(&mut adapter, &[disposition("cmd-1", "started")]);
+        assert!(send(&mut adapter, "stop", CommandBody::Interrupt).is_empty());
+        feed(&mut adapter, &[second]);
+        assert_eq!(records(&mut adapter), [abort("stop")]);
+        // It is still being interrupted, so what comes now waits for its end.
+        assert!(send(&mut adapter, "cmd-3", prompt("next")).is_empty());
+        feed(&mut adapter, &[agent_start(), settled(true)]);
+        assert_eq!(
+            records(&mut adapter),
+            [prompt_record("cmd-3", "next", "followUp")]
+        );
+    }
+}
+
 #[test]
 fn an_interrupt_that_waits_for_a_turn_that_ends_by_itself_stops_nothing() {
     let mut adapter = in_turn();
@@ -1555,9 +1635,9 @@ fn user_start(text: &str, timestamp: i64) -> Value {
     message("message_start", &user)
 }
 
-/// pi takes a message between two steps and says so only when the next one starts. A compaction or
-/// an extension can take long in between, when `clear_queue` gives back a message that the agent
-/// reads all the same.
+/// pi takes messages between two steps and announces them one by one before the model answers. A
+/// compaction, an extension or an image can take long in between, when `clear_queue` gives back
+/// messages that the agent reads all the same.
 #[test]
 fn a_withdrawal_waits_while_pi_goes_from_one_step_to_the_next() {
     let mut adapter = with_three_steers();
@@ -1569,29 +1649,168 @@ fn a_withdrawal_waits_while_pi_goes_from_one_step_to_the_next() {
     assert!(send(&mut adapter, "w1", withdraw("b")).is_empty());
     assert!(send(&mut adapter, "w2", withdraw("c")).is_empty());
     let mut adapter = restart(&adapter);
-    feed(&mut adapter, &[compaction("compaction_end")]);
-    assert!(adapter.drain_outputs().is_empty());
     let lines = [
+        compaction("compaction_end"),
         step("turn_start"),
         queues(&["C", "D"], &[]),
         user_start("B", 5),
     ];
     feed(&mut adapter, &lines);
+    let too_late = withdrawal("b", WithdrawalOutcome::AlreadyRead);
+    assert_eq!(events(&mut adapter), [too_late]);
+    feed(&mut adapter, &[user_end("B", 5), assistant_start(6)]);
+    let (_, written) = drain(&mut adapter);
+    assert_eq!(written, [(Some("w2".to_owned()), clear("w2"))]);
+    feed(&mut adapter, &cleared("w2", &["C", "D"], &[]));
     let (events, written) = drain(&mut adapter);
-    // pi has nothing more to say about what it took, so it can be asked at once.
-    assert_eq!(written, [(Some("w1".to_owned()), clear("w1"))]);
-    assert!(events.is_empty());
-    feed(&mut adapter, &[user_end("B", 5)]);
-    feed(&mut adapter, &cleared("w1", &["C", "D"], &[]));
-    let (events, written) = drain(&mut adapter);
-    assert_eq!(
-        events,
-        [
-            withdrawal("b", WithdrawalOutcome::AlreadyRead),
-            withdrawal("c", WithdrawalOutcome::Withdrawn),
-        ]
-    );
+    assert_eq!(events, [withdrawal("c", WithdrawalOutcome::Withdrawn)]);
     assert_eq!(written, [(None, prompt_record("d", "D", "steer"))]);
+}
+
+/// Set to `steeringMode: "all"`, pi takes every steer at once, but still counts the ones it hasn't
+/// announced as queued. The first one can take long, such as for its image.
+#[test]
+fn steers_taken_all_at_once_are_neither_withdrawn_nor_sent_again() {
+    let announced = [
+        queues(&["D"], &[]),
+        user_start("C", 6),
+        user_end("C", 6),
+        entry("e6", "user", 6),
+        queues(&[], &[]),
+        user_start("D", 7),
+        user_end("D", 7),
+        entry("e7", "user", 7),
+        assistant_start(8),
+    ];
+    let first = [
+        queues(&["C", "D"], &[]),
+        user_start("B", 5),
+        user_end("B", 5),
+        entry("e5", "user", 5),
+    ];
+    let read = |outcome: Option<Event>| -> Vec<Event> {
+        let echoes = [("e5", "b", "B"), ("e6", "c", "C"), ("e7", "d", "D")];
+        let mut events: Vec<Event> = echoes
+            .map(|(at_entry, id, text)| at(at_entry, echo(Some(id), text)))
+            .into();
+        if let Some(outcome) = outcome {
+            events.insert(1, outcome);
+        }
+        events
+    };
+    let too_late = withdrawal("c", WithdrawalOutcome::AlreadyRead);
+    // One step to the next, or the start of a run.
+    for start in ["turn_end", "agent_start"] {
+        // Asked for in between, it waits until the agent has them all.
+        let mut adapter = with_three_steers();
+        feed(&mut adapter, &[step(start), step("turn_start")]);
+        feed(&mut adapter, &first[..1]);
+        assert!(send(&mut adapter, "w", withdraw("c")).is_empty());
+        let mut adapter = restart(&adapter);
+        feed(&mut adapter, &first[1..]);
+        feed(&mut adapter, &announced);
+        assert_eq!(events(&mut adapter), read(Some(too_late.clone())));
+
+        // Asked for just before, pi gives back the two that it has yet to announce.
+        let mut adapter = with_three_steers();
+        assert_eq!(send(&mut adapter, "w", withdraw("c")), [clear("w")]);
+        feed(&mut adapter, &[step(start), step("turn_start")]);
+        feed(&mut adapter, &first[..1]);
+        feed(&mut adapter, &cleared("w", &["C", "D"], &[]));
+        assert!(adapter.drain_outputs().is_empty(), "{start}");
+        let mut adapter = restart(&adapter);
+        feed(&mut adapter, &first[1..]);
+        // pi's own list is empty by now, so it announces them without another update.
+        let is_update = |line: &&Value| line["type"] == "queue_update";
+        let unannounced: Vec<Value> = announced
+            .iter()
+            .filter(|l| !is_update(l))
+            .cloned()
+            .collect();
+        feed(&mut adapter, &unannounced);
+        assert_eq!(events(&mut adapter), read(Some(too_late.clone())));
+    }
+
+    // An interrupt doesn't wait, but doesn't have them read twice either.
+    let mut adapter = with_three_steers();
+    feed(&mut adapter, &[step("turn_end"), step("turn_start")]);
+    feed(&mut adapter, &first[..1]);
+    assert_eq!(
+        send(&mut adapter, "stop", CommandBody::Interrupt),
+        [clear("stead-2"), abort("stop")]
+    );
+    feed(&mut adapter, &cleared("stead-2", &["C", "D"], &[]));
+    feed(&mut adapter, &first[1..]);
+    let is_update = |line: &&Value| line["type"] == "queue_update";
+    let unannounced: Vec<Value> = announced
+        .iter()
+        .filter(|l| !is_update(l))
+        .cloned()
+        .collect();
+    feed(&mut adapter, &unannounced);
+    assert_eq!(events(&mut adapter), read(None));
+    feed(&mut adapter, &[settled(true)]);
+    assert!(records(&mut adapter).is_empty());
+}
+
+/// Without a limit, an extension's command that runs until the end of the Turn would hold back
+/// every steer, and the withdrawal itself.
+#[test]
+fn a_withdrawal_does_not_wait_long_for_an_extensions_command() {
+    let mut adapter = with_three_steers();
+    send(&mut adapter, "slow", prompt("/my-cmd"));
+    assert!(send(&mut adapter, "w1", withdraw("c")).is_empty());
+    assert!(send(&mut adapter, "e", steer("E")).is_empty());
+    tick(&mut adapter, 10_000);
+    let deadline = adapter.next_tick().unwrap();
+    adapter.tick(deadline);
+    assert_eq!(records(&mut adapter), [clear("w1")]);
+    feed(&mut adapter, &cleared("w1", &["B", "C", "D"], &[]));
+    let (events, written) = drain(&mut adapter);
+    assert_eq!(events, [withdrawal("c", WithdrawalOutcome::Withdrawn)]);
+    let expected = [
+        (None, prompt_record("b", "B", "steer")),
+        (None, prompt_record("d", "D", "steer")),
+        (Some("e".to_owned()), prompt_record("e", "E", "steer")),
+    ];
+    assert_eq!(written, expected);
+    // New messages are waited for again.
+    assert!(send(&mut adapter, "w2", withdraw("e")).is_empty());
+    let lines = [
+        queues(&["B"], &[]),
+        queues(&["B", "D"], &[]),
+        queues(&["B", "D", "E"], &[]),
+        disposition("b", "queued"),
+        disposition("d", "queued"),
+        disposition("e", "queued"),
+    ];
+    feed(&mut adapter, &lines);
+    assert_eq!(records(&mut adapter), [clear("w2")]);
+}
+
+/// pi can't give back what it hasn't queued yet, so there is nothing to ask for.
+#[test]
+fn withdrawing_a_message_pi_does_not_acknowledge_holds_up_no_other() {
+    let mut adapter = in_turn();
+    send(&mut adapter, "slow", steer("slow"));
+    assert!(send(&mut adapter, "w", withdraw("slow")).is_empty());
+    assert!(send(&mut adapter, "b", steer("B")).is_empty());
+    tick(&mut adapter, 10_000);
+    let deadline = adapter.next_tick().unwrap();
+    adapter.tick(deadline);
+    assert_eq!(records(&mut adapter), [prompt_record("b", "B", "steer")]);
+    // Once it is there, it can still be withdrawn.
+    let lines = [
+        queues(&["B"], &[]),
+        disposition("b", "queued"),
+        queues(&["B", "slow"], &[]),
+        disposition("slow", "queued"),
+    ];
+    feed(&mut adapter, &lines);
+    assert_eq!(records(&mut adapter), [clear("w")]);
+    feed(&mut adapter, &cleared("w", &["B", "slow"], &[]));
+    let (events, _) = drain(&mut adapter);
+    assert_eq!(events, [withdrawal("slow", WithdrawalOutcome::Withdrawn)]);
 }
 
 /// pi stops after a failed response without taking a message, however long it then waits to try
@@ -1799,9 +2018,9 @@ fn a_state_saved_before_withdrawals_existed_still_loads() {
     for field in [
         "withdrawals",
         "returned",
-        "holds_returned",
-        "between_steps",
+        "is_taking",
         "due_abort",
+        "answer_deadline",
     ] {
         assert!(fields.remove(field).is_some(), "{field}");
     }
@@ -1809,6 +2028,7 @@ fn a_state_saved_before_withdrawals_existed_still_loads() {
         let prompt = prompt.as_object_mut().unwrap();
         assert!(prompt.remove("from_extension").is_some());
         assert!(prompt.remove("queued_as").is_some());
+        assert!(prompt.remove("is_overdue").is_some());
     }
     let mut adapter = PiAdapter::restore_state(&blob).unwrap();
     assert_eq!(send(&mut adapter, "w", withdraw("c")), [clear("w")]);
