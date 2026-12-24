@@ -75,6 +75,21 @@ fn a_client_that_does_not_read_costs_no_reads_and_then_gets_every_entry_once() {
     assert_eq!(got, (1..=700).map(|seq| (1, seq)).collect::<Vec<_>>());
 }
 
+/// Only a few entries fit in the queue at a time, and those it had no room for are read again.
+#[test]
+fn catching_up_reads_little_more_than_it_sends() {
+    let steady = Steady::default();
+    steady.grow_log(&thread("a"), 0);
+    let mut session = open_session(steady.clone(), LIMIT);
+    subscribe(&mut session, 1, "a");
+    drain(&mut session);
+    steady.grow_log(&thread("a"), 2000);
+    session.thread_log_changed(&thread("a"));
+    assert_eq!(drain(&mut session).len(), 2000);
+    let read = steady.entries_read.get();
+    assert!(read < 3 * 2000, "{read}");
+}
+
 /// However far behind one subscription is, the others get their turn each time the queue drains.
 #[test]
 fn subscriptions_that_fell_behind_take_turns() {

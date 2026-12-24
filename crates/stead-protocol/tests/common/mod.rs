@@ -28,6 +28,8 @@ pub struct Steady {
     pub logs: Rc<RefCell<HashMap<ThreadId, Vec<Entry>>>>,
     /// How many times a Thread's log was read.
     pub log_reads: Rc<Cell<usize>>,
+    /// How many entries those reads gave, over all.
+    pub entries_read: Rc<Cell<usize>>,
     pub attached: Rc<RefCell<Vec<TerminalViewId>>>,
     pub detached: Rc<RefCell<Vec<TerminalViewId>>>,
     /// Each View it was asked to resync, with the id it goes by after.
@@ -132,10 +134,13 @@ impl ThreadLogSource for Steady {
         cursor: &Cursor,
         limit: usize,
     ) -> Option<Vec<Entry>> {
-        self.read_log(thread_id, |log| {
+        let entries: Vec<Entry> = self.read_log(thread_id, |log| {
             let after = log.iter().skip(cursor.seq as usize);
             after.take(limit).cloned().collect()
-        })
+        })?;
+        self.entries_read
+            .set(self.entries_read.get() + entries.len());
+        Some(entries)
     }
 
     fn thread_log_snapshot(&mut self, thread_id: &ThreadId) -> Option<ThreadLogSnapshot> {

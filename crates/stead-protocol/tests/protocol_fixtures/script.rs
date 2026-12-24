@@ -42,7 +42,8 @@
 //!   `server` may also set `snapshot_chunk_bytes`, the session's snapshot chunk budget; 1
 //!   puts each item in a chunk of its own. And it may set `outbound_queue_bytes`, how many
 //!   bytes of frames may wait for the client before a subscription falls behind. A frame counts
-//!   for one byte more than its JSON, and a binary one for five more than its bytes.
+//!   for one byte more than its JSON, and a binary one for five more than its bytes, but each
+//!   for at least 256.
 //!
 //!   Apart from the Thread logs and the Terminals, the in-memory storage starts empty. Its
 //!   request handler answers `test_increment` by adding one to a counter, and any other
@@ -109,7 +110,8 @@
 //! The server run skips `client_event` and `client_thread_log` steps and the actions that only
 //! drive the client; the client run skips `append`, `replace_thread_log`, the three
 //! `_environment_index` steps, `terminal_output` and `other_view_resizes`, which only drive
-//! Steady, `client_stops_reading`, since only the server can tell, and `advance_clock`, since the client's clock only paces its reconnects.
+//! Steady, `client_stops_reading`, since only the server can tell, and `advance_clock`, since the
+//! client's clock only paces its reconnects.
 #![allow(
     dead_code,
     reason = "the server run (stead-protocol) and the client run (stead-client) each read only their side's fields"

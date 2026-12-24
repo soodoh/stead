@@ -13,6 +13,8 @@
 //!   arrive.
 //! - It covers the handshake too: a connection on which nothing arrives at all is dead.
 //! - The time is monotonic, so that a change of the system's clock ends no connection.
+//! - A long frame that is still going out counts too, on the client: the server has nothing to
+//!   answer until it has all of it.
 //! - While the server isn't reading, because the session
 //!   [accepts no frames](crate::server::ServerSession::accepts_frames), it can't hear the
 //!   client. What counts then is that the client still takes what it is sent.

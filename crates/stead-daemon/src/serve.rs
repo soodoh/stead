@@ -83,7 +83,8 @@ pub struct Options {
     pub steady_binary: PathBuf,
     /// The Harness profile every Thread runs under.
     pub launch_profile: LaunchProfile,
-    /// How long a client may send nothing before Steady closes its connection.
+    /// How long a client may be [quiet](stead_protocol::keepalive) before Steady closes its
+    /// connection.
     pub dead_after: Duration,
 }
 

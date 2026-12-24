@@ -32,7 +32,7 @@
 //!
 //! A client that reads slowly misses nothing. The server [stops
 //! queueing](crate::server#backpressure) for it, and later carries on from the last cursor it
-//! sent.
+//! sent, or with a snapshot if that can no longer resume.
 //!
 //! An item or entry that is too large for one frame arrives [cut
 //! short](crate::thread_log::limit), and an entry keeps its cursor, so the stream never has a

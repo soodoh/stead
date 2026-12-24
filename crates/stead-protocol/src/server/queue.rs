@@ -10,6 +10,11 @@ use crate::ControlFrame;
 use crate::codec::Frame;
 use crate::stream::SubscriptionId;
 
+/// The least a frame counts for, however short it is. Keeping one takes about this much, so many
+/// tiny ones, such as a Terminal's output byte by byte, can't take far more memory than they
+/// count for.
+const MIN_COUNTED_LEN: usize = 256;
+
 /// What the session has for its client that Steady core hasn't polled yet, in order.
 #[derive(Debug)]
 pub(super) struct OutboundQueue {
@@ -44,16 +49,17 @@ impl OutboundQueue {
 
     /// Queues `frame`, even over the limit.
     pub(super) fn push(&mut self, frame: Frame) {
-        let len = frame.encoded_len();
+        let len = counted_len(&frame);
         self.push_counted(frame, len);
     }
 
-    /// Queues all of `frames` if that keeps to the limit, and otherwise none of them. An empty
-    /// queue takes them however large they are, because it will never have more room.
+    /// Queues all of `frames` if that keeps to the limit, and otherwise none of them. When
+    /// nothing else is waiting but answers, it takes them however large they are, because there
+    /// will never be more room.
     #[must_use]
     pub(super) fn push_if_room(&mut self, frames: Vec<Frame>) -> bool {
-        let lens: Vec<usize> = frames.iter().map(Frame::encoded_len).collect();
-        if !self.is_empty() && self.bytes + lens.iter().sum::<usize>() > self.limit {
+        let lens: Vec<usize> = frames.iter().map(counted_len).collect();
+        if self.bytes > self.answer_bytes && self.bytes + lens.iter().sum::<usize>() > self.limit {
             return false;
         }
         for (frame, len) in frames.into_iter().zip(lens) {
@@ -102,6 +108,11 @@ impl OutboundQueue {
         }
         self.outputs.push_back((output, len));
     }
+}
+
+/// The bytes `frame` counts for.
+fn counted_len(frame: &Frame) -> usize {
+    frame.encoded_len().max(MIN_COUNTED_LEN)
 }
 
 fn is_answer(output: &Output) -> bool {

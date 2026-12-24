@@ -4,7 +4,8 @@
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection, Keepalive};
 use stead_protocol::codec::{Frame, length_prefixed};
@@ -185,6 +186,47 @@ fn a_connection_that_brings_nothing_is_dropped_and_replaced() {
     let mut server = accept(&connections);
     server.shake_hands();
     assert_connected(&client);
+}
+
+/// The server has nothing to say until it has the whole request, however long that takes.
+#[test]
+fn a_connection_that_takes_a_long_request_slowly_is_kept() {
+    let (client, connections) = client(NEVER, DEAD_AFTER);
+    let mut server = accept(&connections);
+    server.shake_hands();
+    const LEN: usize = 8 * 1024 * 1024;
+    let request = client.request(RequestBody::ThreadCreate {
+        cwd: "/".repeat(LEN),
+        title: None,
+    });
+    let mut buf = vec![0; 64 * 1024];
+    let mut taken = 0;
+    let started = Instant::now();
+    let id = loop {
+        if let Some(frame) = server.decoder.next_frame().unwrap() {
+            let Frame::Control(ControlFrame::Request(request)) = frame else {
+                panic!("not a request: {frame:?}");
+            };
+            break request.id;
+        }
+        // At an even pace, whatever the socket's buffers hold.
+        let due = DEAD_AFTER.mul_f64(1.5 * taken as f64 / LEN as f64);
+        thread::sleep(due.saturating_sub(started.elapsed()));
+        let read = server.stream.read(&mut buf).unwrap();
+        assert_ne!(read, 0, "the client closed the connection");
+        taken += read;
+        server.decoder.push(&buf[..read]);
+    };
+    assert!(started.elapsed() > DEAD_AFTER, "it wasn't slow enough");
+    server.pong(id);
+    assert_connected(&client);
+    assert_eq!(
+        next_event(&client),
+        ClientEvent::Response {
+            request_id: request,
+            outcome: Outcome::Result(ResponseBody::Pong),
+        }
+    );
 }
 
 /// The client can be in the middle of sending when the server stops reading.

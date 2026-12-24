@@ -375,19 +375,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Live {
     writer: Box<dyn Write + Send>,
     shutdown: Shutdown,
+    last_alive: LastAlive,
     ping_after: Duration,
     last_sent: Instant,
     /// Ends the connection's [`close_when_dead`] when it is dropped.
     _watched: Sender<()>,
 }
 
+/// How much of a frame the client writes at a time.
+const PIECE_LEN: usize = 64 * 1024;
+
 /// Closes a connection's transport.
 type Shutdown = Arc<Mutex<Box<dyn FnMut() + Send>>>;
 
-/// When a connection last brought something.
-type LastHeard = Arc<Mutex<Instant>>;
+/// When a connection last showed that it isn't dead.
+type LastAlive = Arc<Mutex<Instant>>;
 
 impl Live {
+    /// Writes one frame. Each piece of a long one that goes out shows that the connection is
+    /// alive. The last doesn't, and so a ping doesn't: a dead connection takes that much too.
+    fn write(&mut self, frame: &[u8]) -> io::Result<()> {
+        let mut pieces = frame.chunks(PIECE_LEN).peekable();
+        while let Some(piece) = pieces.next() {
+            self.writer.write_all(piece)?;
+            if pieces.peek().is_some() {
+                *lock(&self.last_alive) = Instant::now();
+            }
+        }
+        self.writer.flush()?;
+        self.last_sent = Instant::now();
+        Ok(())
+    }
+
     fn close(mut self) {
         let _ = self.writer.flush();
         (lock(&self.shutdown))();
@@ -480,8 +499,8 @@ impl Worker {
                 let generation = self.generation;
                 let inputs = self.shared.inputs.clone();
                 let reader = connection.reader;
-                let last_heard: LastHeard = Arc::new(Mutex::new(Instant::now()));
-                let heard = Arc::clone(&last_heard);
+                let last_alive: LastAlive = Arc::new(Mutex::new(Instant::now()));
+                let heard = Arc::clone(&last_alive);
                 thread::Builder::new()
                     .name("stead-client-reader".to_owned())
                     .spawn(move || read_frames(reader, generation, &inputs, &heard))
@@ -492,15 +511,16 @@ impl Worker {
                 } = connection.keepalive;
                 let shutdown: Shutdown = Arc::new(Mutex::new(connection.shutdown));
                 let (watched, ended) = mpsc::channel();
-                let to_shut_down = Arc::clone(&shutdown);
+                let (alive, to_shut_down) = (Arc::clone(&last_alive), Arc::clone(&shutdown));
                 // Not on this thread, which a write to a dead connection can block.
                 thread::Builder::new()
                     .name("stead-client-keepalive".to_owned())
-                    .spawn(move || close_when_dead(&last_heard, dead_after, &ended, &to_shut_down))
+                    .spawn(move || close_when_dead(&alive, dead_after, &ended, &to_shut_down))
                     .expect("the OS can start a thread");
                 self.live = Some(Live {
                     writer: connection.writer,
                     shutdown,
+                    last_alive,
                     ping_after,
                     last_sent: Instant::now(),
                     _watched: watched,
@@ -541,12 +561,7 @@ impl Worker {
                     let Ok(bytes) = length_prefixed::encode(&frame) else {
                         continue;
                     };
-                    let sent = live
-                        .writer
-                        .write_all(&bytes)
-                        .and_then(|()| live.writer.flush());
-                    live.last_sent = Instant::now();
-                    if sent.is_err() {
+                    if live.write(&bytes).is_err() {
                         self.lose_connection();
                     }
                 }
@@ -564,16 +579,16 @@ impl Worker {
     }
 }
 
-/// Shuts a connection down once it has brought nothing for `dead_after`, which makes its reader
+/// Shuts a connection down once it has shown no life for `dead_after`, which makes its reader
 /// report the loss. It returns when the connection has `ended`.
 fn close_when_dead(
-    last_heard: &LastHeard,
+    last_alive: &LastAlive,
     dead_after: Duration,
     ended: &Receiver<()>,
     shutdown: &Shutdown,
 ) {
     loop {
-        let quiet_for = lock(last_heard).elapsed();
+        let quiet_for = lock(last_alive).elapsed();
         if quiet_for >= dead_after {
             return (lock(shutdown))();
         }
@@ -590,7 +605,7 @@ fn read_frames(
     mut reader: Box<dyn Read + Send>,
     generation: u64,
     inputs: &Sender<Input>,
-    last_heard: &LastHeard,
+    last_alive: &LastAlive,
 ) {
     let mut decoder = length_prefixed::Decoder::new();
     let mut buf = vec![0; 64 * 1024];
@@ -602,7 +617,7 @@ fn read_frames(
             }
             Ok(read) => read,
         };
-        *lock(last_heard) = Instant::now();
+        *lock(last_alive) = Instant::now();
         decoder.push(&buf[..read]);
         loop {
             match decoder.next_frame() {

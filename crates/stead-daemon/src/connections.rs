@@ -230,7 +230,7 @@ impl Drop for Sessions {
 struct Activity {
     /// When the client last sent something.
     heard: Mutex<Instant>,
-    /// When the client last took something it was sent.
+    /// When the client last took something it was sent, or was sent something to take.
     taken: Mutex<Instant>,
 }
 
@@ -301,6 +301,7 @@ fn run_session(
             if !batch.is_empty() {
                 // It fails only when the writer has failed, which it has told the inbox.
                 let _ = peer.batches.send(batch);
+                *peer.activity.taken() = Instant::now();
                 writing = true;
             } else if let Some(end) = end {
                 return end;
@@ -316,9 +317,12 @@ fn run_session(
             reader = Reader::Reading;
         }
         let heard = *peer.activity.heard();
+        let taken = *peer.activity.taken();
         let last_active = match reader {
+            // Only taking what is left matters now.
+            _ if end.is_some() => taken,
             Reader::Reading => heard,
-            Reader::Held | Reader::Done => heard.max(*peer.activity.taken()),
+            Reader::Held | Reader::Done => heard.max(taken),
         };
         let Some(left) = peer.dead_after.checked_sub(last_active.elapsed()) else {
             return Err(io::Error::new(

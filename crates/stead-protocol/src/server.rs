@@ -2,9 +2,9 @@
 //! to its listeners and its storage.
 //!
 //! Steady core feeds the session every frame the client sends, through
-//! [`handle_frame`](ServerSession::handle_frame), with the current time, and after each
-//! call drains [`poll_output`](ServerSession::poll_output), sending each frame in order and
-//! closing the connection when told to. The session never touches a socket, a clock or a
+//! [`handle_frame`](ServerSession::handle_frame), with the current time. As fast as the client
+//! takes them, it gets the frames to send from [`poll_output`](ServerSession::poll_output), in
+//! order, and it closes the connection when told to. The session never touches a socket, a clock or a
 //! database: it reaches Steady core only through the traits and hooks it is given, which
 //! one value, the session's `steady`, implements.
 //!
@@ -43,7 +43,8 @@
 //! # Backpressure
 //!
 //! The frames that wait for the client count, by their bytes, towards
-//! [`outbound_queue_bytes`](ServerConfig::outbound_queue_bytes). So Steady core must poll for
+//! [`outbound_queue_bytes`](ServerConfig::outbound_queue_bytes). A very short one counts for 256
+//! bytes, which is about what it takes to keep. So Steady core must poll for
 //! a frame only once the client can take it, and leave the rest with the session. The queue
 //! and its limit are this connection's own, whatever else the same Device has open.
 //!
@@ -62,8 +63,9 @@
 //! Two things may take the queue over the limit:
 //!
 //! - Something larger than the whole limit, such as the snapshot of a long Thread, is queued
-//!   when nothing else is waiting. Otherwise it could never be sent.
-//! - The answer to a request is always queued, and never dropped. When the client sends
+//!   when nothing else is waiting but answers. Otherwise it could never be sent.
+//! - The answer to a request is always queued, and never dropped, like the few frames that open
+//!   and close a connection. When the client sends
 //!   requests without reading the answers,
 //!   [`accepts_frames`](ServerSession::accepts_frames) says to stop reading from it.
 //!
@@ -100,7 +102,7 @@ pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 /// The default for [`ServerConfig::outbound_queue_bytes`]: 4 MiB.
 pub const DEFAULT_OUTBOUND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
-/// How many events the session reads from a cursor source at a time.
+/// The most events the session reads from a cursor source at a time.
 const EVENTS_PER_READ: usize = 256;
 
 /// What the server session needs to know about Steady and about the connection.
@@ -381,7 +383,8 @@ pub trait TerminalSource {
 
     /// Takes a fresh snapshot of the Terminal for the attached `view`, whose output the session
     /// dropped because its client reads too slowly. It isn't activity, so it changes no size.
-    /// `None` when Steady no longer has the Terminal, which ends the subscription.
+    /// `None` when Steady no longer has the Terminal, which ends the subscription. One whose
+    /// program has ended still has its last screen.
     ///
     /// The View goes by the id `renewed` from here on. From exactly where the snapshot was
     /// taken, Steady core passes the Terminal's output to [`ServerSession::terminal_output`]
@@ -448,6 +451,10 @@ struct ResumableSubscription {
     /// The cursor of the last thing sent, a snapshot's end or an event, or `None` when the
     /// subscription needs a snapshot.
     sent: Option<Cursor>,
+    /// How many events to read next, up to [`EVENTS_PER_READ`]. It is less after a read that
+    /// brought more than the queue had room for, so that catching up on large events doesn't
+    /// read each of them again and again.
+    next_read: usize,
 }
 
 /// One connection's server session, which reaches Steady core through `steady`.
@@ -547,8 +554,9 @@ where
 
     /// Tells the session that the log of `thread_id` has changed: entries were appended, or
     /// its storage was replaced. Steady core calls it on every session after committing
-    /// the change, and the session sends each subscriber to that log what it hasn't seen.
-    /// A call with nothing new sends nothing.
+    /// the change, and the session sends each subscriber to that log what it hasn't seen, now or,
+    /// if it is [behind](self#backpressure), when its turn comes. A call with nothing new sends
+    /// nothing.
     pub fn thread_log_changed(&mut self, thread_id: &ThreadId) {
         self.source_changed(
             |source| matches!(source, Source::ThreadLog { thread_id: it, .. } if it == thread_id),
@@ -571,7 +579,8 @@ where
         }
     }
 
-    /// Starts `view` over from `snapshot`, because its Terminal's size changed. The output
+    /// Starts `view` over from `snapshot`. Steady core calls it when the Terminal's size changes;
+    /// the session does the same itself for a View that fell behind. The output
     /// passed to [`terminal_output`](Self::terminal_output) from here on follows it. It does
     /// nothing once the View has detached, or while it is [behind](self#backpressure).
     pub fn terminal_resync(&mut self, view: TerminalViewId, snapshot: &TerminalSnapshot) {
@@ -745,6 +754,7 @@ where
                     source: Source::ThreadLog { thread_id, tail },
                     sent: cursor
                         .filter(|cursor| can_resume(cursor, &head.cursor, head.retained_from_seq)),
+                    next_read: EVENTS_PER_READ,
                 })
                 .ok_or((ErrorCode::UnknownThread, "there is no such Thread")),
             Stream::EnvironmentIndex { cursor } => self
@@ -756,6 +766,7 @@ where
                         can_resume(cursor, &head.cursor, head.retained_from_seq)
                             && self.missed_index_changes_are_recent(cursor, now)
                     }),
+                    next_read: EVENTS_PER_READ,
                 })
                 .ok_or((
                     ErrorCode::UnknownStream,
@@ -823,6 +834,7 @@ where
         let Some(Subscription::Resumable(ResumableSubscription {
             source: Source::ThreadLog { thread_id, .. },
             sent,
+            ..
         })) = self.subscriptions.get(&subscription_id)
         else {
             return request_error(
@@ -988,20 +1000,23 @@ where
                 }
                 continue;
             };
-            let Some(events) = self.read_events_after(subscription_id, source, sent) else {
+            let limit = subscription.next_read;
+            let Some(events) = self.read_events_after(subscription_id, source, sent, limit) else {
                 // The storage was replaced or pruned, so the subscription starts over.
                 subscription.sent = None;
                 continue;
             };
             let count = events.len();
-            for (cursor, event) in events {
+            subscription.next_read = (limit * 2).min(EVENTS_PER_READ);
+            for (index, (cursor, event)) in events.into_iter().enumerate() {
                 has_room = self.queue.push_if_room(vec![Frame::Control(event)]);
                 if !has_room {
+                    subscription.next_read = index + 1;
                     break;
                 }
                 subscription.sent = Some(cursor);
             }
-            if count < EVENTS_PER_READ {
+            if count < limit {
                 break;
             }
         }
@@ -1012,13 +1027,14 @@ where
             .insert(subscription_id, Subscription::Resumable(subscription));
     }
 
-    /// Up to [`EVENTS_PER_READ`] of the events after `sent`, each with its cursor. `None` when
-    /// `sent` can't be resumed from.
+    /// Up to `limit` of the events after `sent`, each with its cursor. `None` when `sent` can't be
+    /// resumed from.
     fn read_events_after(
         &mut self,
         subscription_id: SubscriptionId,
         source: &Source,
         sent: Cursor,
+        limit: usize,
     ) -> Option<Vec<(Cursor, ControlFrame)>> {
         let at = |seq| Cursor {
             epoch: sent.epoch,
@@ -1027,7 +1043,7 @@ where
         Some(match source {
             Source::ThreadLog { thread_id, .. } => self
                 .steady
-                .thread_log_entries_after(thread_id, &sent, EVENTS_PER_READ)?
+                .thread_log_entries_after(thread_id, &sent, limit)?
                 .into_iter()
                 .map(|entry| {
                     let cursor = at(entry.seq);
@@ -1041,7 +1057,7 @@ where
                 .collect(),
             Source::EnvironmentIndex => self
                 .steady
-                .environment_index_changes_after(&sent, EVENTS_PER_READ)?
+                .environment_index_changes_after(&sent, limit)?
                 .into_iter()
                 .map(|RecordedIndexChange { seq, change, .. }| {
                     let cursor = at(seq);
