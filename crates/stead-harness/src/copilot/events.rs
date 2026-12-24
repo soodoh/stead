@@ -17,8 +17,9 @@ use crate::reader::SessionEvent;
 ///
 /// Copilot's `assistant.turn_start` and `turn_end` frame one call of the model. A Turn goes
 /// from a message until the agent stops to wait for the user: it answers without asking for a
-/// tool or autopilot accepts that its task is done, and neither autopilot nor a stop hook sends
-/// it back to work. It can also be cut short. A command the user runs neither starts nor ends one.
+/// tool or autopilot accepts that its task is done, and it doesn't go on by itself, and neither
+/// autopilot nor a stop hook sends it back to work. It can also be cut short. A command the user
+/// runs neither starts nor ends one.
 pub(super) fn map(records: &[Record]) -> Vec<(usize, SessionEvent)> {
     let mut mapper = Mapper {
         user_calls: records
@@ -245,9 +246,10 @@ impl Mapper {
         }
     }
 
-    /// Whether the agent, having stopped, is told to go on before anything else happens: by
-    /// autopilot, as its task isn't finished, or by a stop hook. Copilot ignores a stop hook
-    /// that has blocked too often, so what it said has to follow.
+    /// Whether the agent, having stopped, goes on before anything else happens: by itself, as
+    /// after a reply that the output limit cut off, or because autopilot, as its task isn't
+    /// finished, or a stop hook told it to. Copilot ignores a stop hook that has blocked too
+    /// often, so what it said has to follow.
     fn is_sent_back(&self, later: &[Record]) -> bool {
         let mut reasons: Vec<&str> = self.stop_reasons.iter().map(String::as_str).collect();
         for record in self.top_level(later) {
@@ -271,6 +273,11 @@ impl Mapper {
                         && originating_message.is_some()
                         && originating_message == self.originating_message.as_deref();
                 }
+                // Copilot counts the calls of the model that answer one message from 0, and
+                // starts again when it wakes the agent for background work.
+                "assistant.turn_start" if record.text("turnId").is_some_and(|id| id != "0") => {
+                    return true;
+                }
                 "tool.execution_start" | "abort" | "session.shutdown" | "session.resume" => {
                     return false;
                 }
@@ -287,7 +294,12 @@ impl Mapper {
             .find_map(|record| match record.kind.as_str() {
                 "assistant.message" | "tool.execution_start" => Some(true),
                 "abort" | "session.shutdown" | "session.resume" => Some(false),
-                "user.message" if is_from_user(record) && record.data["delivery"] == "idle" => {
+                // One that steers joins the call that recovers. One that waited for the agent
+                // to stop came after the error ended its work.
+                "user.message"
+                    if is_from_user(record)
+                        && matches!(record.text("delivery"), Some("idle" | "queued")) =>
+                {
                     Some(false)
                 }
                 _ => None,
