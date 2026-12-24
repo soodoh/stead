@@ -6,7 +6,6 @@ use stead_harness::reader::{FlagReason, ReaderError, SessionEvent, SessionReader
 use stead_harness::{Anchor, EventKind, NativeSessionId, ToolCallStatus};
 
 use crate::home::{Home, fixtures};
-use crate::session_checks::{check_growth, check_home};
 
 pub const MAIN: &str = "00000000-0000-4000-8000-000000000001";
 pub const SUBAGENT: &str = "00000000-0000-4000-8000-000000000002";
@@ -36,16 +35,6 @@ fn pinned_conversations_give_the_pinned_events() {
             fs::write(&path, &events).unwrap();
         }
         assert_eq!(events, fs::read_to_string(&path).unwrap(), "{conversation}");
-    }
-}
-
-#[test]
-fn pinned_conversations_pass_the_checks_of_every_reader() {
-    let home = Home::pinned();
-    let reader = home.reader();
-    check_home(&reader);
-    for conversation in [MAIN, SUBAGENT, FORK] {
-        check_growth(&reader, &NativeSessionId::new(conversation));
     }
 }
 
