@@ -311,31 +311,39 @@ impl Teller<'_> {
             // A Turn without a marker ends where the model answered, or opencode died, and the
             // user spoke next. After a call the user turned down, a prompt from before that step
             // ended was sent while opencode worked, so only a later one ends it. A Subagent's
-            // report that came after the model answered starts a Turn of its own. Where the
-            // messages end, only an answer ends it, or for a Subagent the call that waited for it
-            // or a later prompt above it: opencode may still be working on anything else.
+            // report that came after the model answered starts a Turn of its own, while one that
+            // came during a step says nothing about where the Turn ends. Where the messages end,
+            // only an answer ends it, or for a Subagent the call that waited for it or a later
+            // prompt above it: opencode may still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
-                let next_in_turn = messages[index + 1..]
+                let mut later = messages[index + 1..]
                     .iter()
-                    .find(|message| turn_part(message).is_some());
-                let answered = matches!(&message.body, Body::Assistant(step) if is_answer(step));
-                let ends = match next_in_turn {
-                    Some(next) if matches!(next.body, Body::User(_)) => {
-                        match last_step.and_then(|step| step.turned_down_at) {
-                            Some(stopped) => next.created >= stopped,
-                            None => abandoned || answered,
-                        }
-                    }
-                    Some(next) if matches!(next.body, Body::Report) => {
-                        matches!(&message.body, Body::Assistant(step) if is_answer(step)
-                            && step.completed_at.is_some_and(|at| at <= next.created))
-                    }
-                    Some(_) => false,
-                    None => {
-                        self.is_over()
-                            || !self.source.being_written && (answered || self.is_prompted_past())
-                    }
+                    .filter(|message| turn_part(message).is_some())
+                    .peekable();
+                let (answered, answered_at) = match &message.body {
+                    Body::Assistant(step) if is_answer(step) => (true, step.completed_at),
+                    _ => (false, None),
                 };
+                let woken = later.peek().is_some_and(|next| {
+                    matches!(next.body, Body::Report)
+                        && answered_at.is_some_and(|at| at <= next.created)
+                });
+                let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
+                let ends = woken
+                    || match next_in_turn {
+                        Some(next) if matches!(next.body, Body::User(_)) => {
+                            match last_step.and_then(|step| step.turned_down_at) {
+                                Some(stopped) => next.created >= stopped,
+                                None => abandoned || answered,
+                            }
+                        }
+                        Some(_) => false,
+                        None => {
+                            self.is_over()
+                                || !self.source.being_written
+                                    && (answered || self.is_prompted_past())
+                        }
+                    };
                 if ends {
                     ended = Some(outcome_of(last_step));
                 }

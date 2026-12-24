@@ -102,6 +102,8 @@ agy speaks ACP v1 only.
 - The `task` tool runs in the background only with `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`. **[docs]** 1.19.6
 - `opencode run` exits once its session is idle, even with a background Subagent still to report. A run attached to `opencode serve` leaves it running. **[docs]** 1.19.6 for the exit, **[tested]** for the server
 - A background Subagent's report is a user message of synthetic text that begins `<task id=`, and it starts a new Turn in an idle session. **[tested]** 1.19.6
+- A report that arrives during a step is answered by a later step of the same Turn, unless that step stops opencode. **[docs]** 1.19.6
+- A rejected call in a foreground Subagent fails the parent's `task` call, and the parent goes on. A `task` call that opencode was killed in stays `running` for good. **[tested]** 1.19.6
 
 ## Generic ACP
 

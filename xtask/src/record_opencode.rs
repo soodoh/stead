@@ -253,8 +253,9 @@ const JSON_COLUMNS: &[&str] = &[
 pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
     let scenario = find(scenario)?;
     let version = version()?;
-    let layout = if version.starts_with("1.") { &V1 } else { &V2 };
-    if !version.starts_with("1.") && !scenario.records_2x {
+    let is_1x = version.starts_with("1.");
+    let layout = if is_1x { &V1 } else { &V2 };
+    if !is_1x && !scenario.records_2x {
         return Err(format!(
             "{} is recorded from opencode 1.x only, and this is {version}",
             scenario.name
@@ -386,7 +387,11 @@ fn killed(opencode: &Opencode) -> Result<(), String> {
         .stdout(Stdio::null())
         .spawn()
         .map_err(|err| format!("opencode run: {err}"))?;
-    let at_work = opencode.wait_for(SUBAGENT_AT_WORK, &mut running);
+    let at_work = opencode.wait_for(
+        SUBAGENT_AT_WORK,
+        &mut running,
+        "no task call's Subagent got to work",
+    );
     // SIGKILL, so that opencode gets no chance to say how the call ended.
     stop(running);
     at_work?;
@@ -442,7 +447,11 @@ fn report_in_background(
         password,
     ];
     opencode.run(&attach, BACKGROUND_PROMPT)?;
-    opencode.wait_for(BACKGROUND_REPORTED, server)
+    opencode.wait_for(
+        BACKGROUND_REPORTED,
+        server,
+        "no background Subagent reported after the Turn had ended and got an answer",
+    )
 }
 
 /// Kills a process and waits for it to be gone.
@@ -511,8 +520,8 @@ impl Opencode {
             .map_err(|err| format!("{}: {err}", path.display()))
     }
 
-    /// Waits until `query` counts a row, while `process` runs.
-    fn wait_for(&self, query: &str, process: &mut Child) -> Result<(), String> {
+    /// Waits until `query` counts a row, while `process` runs. `missing` says what it didn't.
+    fn wait_for(&self, query: &str, process: &mut Child, missing: &str) -> Result<(), String> {
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
             // opencode may not have made the database or its tables yet.
@@ -526,12 +535,12 @@ impl Opencode {
             }
             if let Ok(Some(status)) = process.try_wait() {
                 return Err(format!(
-                    "opencode exited with {status} before the scenario got there; record again"
+                    "{missing} before opencode exited with {status}; record again"
                 ));
             }
             thread::sleep(Duration::from_millis(100));
         }
-        Err("opencode didn't get there in time; record again".to_owned())
+        Err(format!("{missing} in time; record again"))
     }
 }
 

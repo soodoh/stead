@@ -1730,6 +1730,35 @@ fn a_1x_report_that_came_while_a_step_answered_stays_in_its_turn() {
 }
 
 #[test]
+fn a_1x_report_that_came_during_a_step_that_stopped_opencode_leaves_the_turn_over() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    // The report came while the step waited for the user, who then rejected its call, so
+    // opencode never answered it.
+    fail_a_call_in_1x(
+        &home,
+        &main,
+        "turned_down",
+        time + 1,
+        "tool-calls",
+        REJECTED,
+    );
+    report_in_1x(&home, &main, time + 2);
+    say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 11);
+
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
 fn a_1x_report_that_is_yet_to_be_answered_marks_the_session_as_being_written() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
