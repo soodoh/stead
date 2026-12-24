@@ -175,8 +175,8 @@ pub(crate) fn start(
                 replies: Vec::new(),
                 program_directory: None,
                 bells: 0,
-                // What runs is known even before it writes anything.
-                foreground_due: Some(Instant::now()),
+                // Even a program that writes nothing is reported, once it had time to start.
+                foreground_due: Some(Instant::now() + FOREGROUND_DELAY),
                 foreground_checked: None,
                 last_output: None,
                 compression_due: None,

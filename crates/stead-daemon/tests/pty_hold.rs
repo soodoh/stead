@@ -219,7 +219,7 @@ fn attaching_gives_the_scrollback_and_screen_and_then_the_output() {
     let holder = Holder::run(&format!(
         "i=1; while [ $i -le 60 ]; do echo \"line $i.\"; i=$((i + 1)); done
         printf waiting; mv \"$(mktemp \"$DIR/x.XXXX\")\" \"$DIR/written\"
-        {}; echo; echo 'after the attach'; read -r line; echo \"got $line\"; sleep 60",
+        {}; echo; echo 'after the attach'; read -r line; printf 'got %s' \"$line\"; sleep 60",
         wait_for("go")
     ));
     holder.file("written");
@@ -259,8 +259,10 @@ fn a_resize_and_its_snapshot_are_one_step() {
     client.until_shown("ready");
     assert!(client.text().starts_with("24 80\n"));
     let wide_line = format!("{:090}\n", 7);
-    // It wraps, which vt100 joins again, so count the rows.
-    assert_eq!(client.view.screen().cursor_position().0, 4);
+    // It wraps, which vt100 joins again, so count the rows, up to the empty one after `ready`.
+    client.until("the row after `ready`", |client| {
+        client.view.screen().cursor_position() == (4, 0)
+    });
 
     client.holder.resize(size(100, 30)).unwrap();
     client.until("the snapshot", |client| client.snapshots.len() > 1);
@@ -382,15 +384,16 @@ fn the_foreground_program_is_reported() {
     // With job control, as in an interactive shell, `cat` gets a process group of its own.
     let holder = Holder::run("set -m; cat; set +m; while :; do echo again; sleep 0.05; done");
     let mut client = holder.connect();
-    let in_foreground = |client: &Client, shell: bool| {
-        matches!(
-            client.reports.last(),
-            Some(TerminalReport::ForegroundProgram { is_shell, .. }) if *is_shell == shell
-        )
+    let foreground = |client: &Client| {
+        client.reports.iter().rev().find_map(|report| match report {
+            TerminalReport::ForegroundProgram { name, is_shell } => Some((name.clone(), *is_shell)),
+            _ => None,
+        })
     };
-    // The program is looked up when there is output, which `cat` gives only for input.
+    // The program is looked up when there is output, which `cat` gives only for input. On a busy
+    // machine a lookup can still find the shell's child before it has become `cat`.
     let deadline = Instant::now() + TIMEOUT;
-    while !in_foreground(&client, false) {
+    while foreground(&client) != Some(("cat".to_owned(), false)) {
         assert!(Instant::now() < deadline, "{:?}", client.reports);
         client.type_in("some input\n");
         if let Ok(Some(message)) = client
@@ -400,17 +403,12 @@ fn the_foreground_program_is_reported() {
             client.handle(message);
         }
     }
-    assert_eq!(
-        client.reports.last(),
-        Some(&TerminalReport::ForegroundProgram {
-            name: "cat".to_owned(),
-            is_shell: false
-        })
-    );
 
     // Ctrl-D ends `cat`.
     client.type_in("\x04");
-    client.until("the shell again", |client| in_foreground(client, true));
+    client.until("the shell again", |client| {
+        foreground(client).is_some_and(|(_, is_shell)| is_shell)
+    });
 }
 
 #[test]
