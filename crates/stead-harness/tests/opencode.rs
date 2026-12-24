@@ -16,8 +16,6 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use stead_harness::ContentBlock;
-use stead_harness::Timestamp;
 use stead_harness::event::{
     Anchor, Event, EventKind, NativeSessionId, SubagentOutcome, SubagentScope, ToolCallStatus,
     ToolKind, TurnOutcome,
@@ -25,6 +23,7 @@ use stead_harness::event::{
 use stead_harness::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
 };
+use stead_harness::{ContentBlock, Timestamp};
 
 use crate::opencode_home::{Home, V1, V2, fixture, recordings};
 use crate::session_checks::{check_home, check_session};
@@ -2152,17 +2151,18 @@ fn a_compaction_2x_then_ran_leaves_an_imported_answer_ending_its_turn_as_complet
         add_to_2x(&home, &main, "idle", "idle", time + 100, &marker);
 
         let events = home.read(&main);
-        let ends: Vec<_> = events[before..]
-            .iter()
-            .filter(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
-            .map(|told| (told.event.anchor.clone(), told.timestamp, &told.event.kind))
-            .collect();
-        let completed = EventKind::TurnFinished {
-            outcome: TurnOutcome::Completed,
-        };
         let answer = Some(Anchor::opencode_message_id("msg_answer"));
-        let answered = Some(Timestamp::from_unix_millis(time + 1));
-        assert_eq!(ends, [(answer, answered, &completed)], "{marker}");
+        assert_eq!(
+            turn_ends(&events[before..]),
+            [(answer, TurnOutcome::Completed)],
+            "{marker}"
+        );
+        let ended = events.last().unwrap().timestamp;
+        assert_eq!(
+            ended,
+            Some(Timestamp::from_unix_millis(time + 1)),
+            "{marker}"
+        );
         check_home(&home.reader());
     }
 }

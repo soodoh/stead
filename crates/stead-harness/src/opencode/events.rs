@@ -495,12 +495,12 @@ impl Teller<'_> {
                         // a later run of 2.x's that added no prompt or step, such as a manual
                         // compaction.
                         Some(next) if matches!(next.body, Body::Idle(_)) => {
+                            let imported_stop = matches!(&message.body,
+                                Body::Assistant(step) if step.imported_stop_at().is_some());
                             // 1.x's row tells an imported answer from 2.x's own, which its marker
                             // ends.
-                            let imported = matches!(&message.body, Body::Assistant(step)
-                                if step.imported_stop_at().is_some()
-                                    || is_answer(step) && step.v1_end.is_some());
-                            joined.is_some() || unanswered || imported
+                            let imported_answer = answer.is_some_and(|step| step.v1_end.is_some());
+                            joined.is_some() || unanswered || imported_stop || imported_answer
                         }
                         Some(_) => false,
                         None => {
