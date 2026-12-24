@@ -7,6 +7,8 @@
 
 mod bars;
 pub(crate) mod conversation;
+mod filter_bar;
+mod hyperlink;
 pub mod outline;
 mod popup;
 mod sidebar;
@@ -52,6 +54,8 @@ struct Shell {
     sidebar: Option<Rect>,
     main: Option<MainColumn>,
     panel: Option<Rect>,
+    /// The sheet with the detail of a page's row.
+    sheet: Option<Rect>,
     bar: Rect,
 }
 
@@ -74,7 +78,8 @@ impl Shell {
         let panel_has_focus = has_panel && view.focus == Focus::Panel;
 
         if is_narrow(area.as_size()) {
-            let main = !sidebar_has_focus && !panel_has_focus;
+            let has_sheet = view.sheet().is_some();
+            let main = !sidebar_has_focus && !panel_has_focus && !has_sheet;
             return Self {
                 sidebar: sidebar_has_focus.then_some(area),
                 main: main.then(|| {
@@ -82,6 +87,7 @@ impl Shell {
                     column.with_body(Some(body))
                 }),
                 panel: panel_has_focus.then_some(area),
+                sheet: has_sheet.then_some(area),
                 bar,
             };
         }
@@ -105,6 +111,7 @@ impl Shell {
             sidebar: shows_sidebar.then_some(sidebar),
             main: Some(main.with_body(body)),
             panel,
+            sheet: None,
             bar,
         }
     }
@@ -228,6 +235,10 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     if let Some(area) = shell.sidebar.filter(|area| area.contains(at)) {
         return sidebar::hit(view, area, area.width == size.width, at);
     }
+    if let Some(area) = shell.sheet.filter(|area| area.contains(at)) {
+        let is_back = outline::is_back(&view.sheet()?, page_areas(area).1, at);
+        return is_back.then_some(Hit::CloseSheet);
+    }
     let main = shell.main.as_ref()?;
     if main.header.contains(at) {
         return bars::hit_header(view, &shell, main.header, at);
@@ -244,13 +255,22 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                 None
             }
         }
-        Some(View::NeedsYou) => {
+        Some(_) => {
             let (_, inner) = page_areas(body);
-            let page = view.needs_you();
-            outline::part_at(&page, view.page_selection, inner, at).map(Hit::Page)
+            let page = view.outline(is_narrow(size))?;
+            outline::part_at(&page, view.page_state.selection.as_ref(), inner, at).map(Hit::Page)
         }
-        Some(_) => None,
     }
+}
+
+/// How far the open sheet scrolls on a screen of this size.
+pub(crate) fn sheet_max_scroll(view: &ViewState<'_>, size: Size) -> usize {
+    let area = Shell::new(view, whole(size)).sheet;
+    let scroll = area.zip(view.sheet()).map(|(area, sheet)| {
+        let (_, inner) = page_areas(area);
+        outline::sheet_max_scroll(&sheet, inner)
+    });
+    scroll.unwrap_or(0)
 }
 
 /// How far the help for `of` scrolls on a screen of this size.
@@ -279,12 +299,17 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
         if let Some(body) = main.body {
             match view.view {
                 None | Some(View::Thread { .. }) => draw_thread(frame, view, body),
-                Some(page) => draw_page(frame, view, page, body),
+                Some(_) => draw_page(frame, view, body),
             }
         }
     }
     if let Some(area) = shell.panel {
         draw_panel(frame, view, area);
+    }
+    if let Some((area, sheet)) = shell.sheet.zip(view.sheet()) {
+        let (edge, inner) = page_areas(area);
+        draw_edge(frame, edge, true);
+        outline::draw_sheet(frame, &sheet, inner);
     }
     bars::draw_bottom(frame, view, shell.bar);
     if let Some(tip) = view.tip {
@@ -413,28 +438,12 @@ fn page_areas(area: Rect) -> (Rect, Rect) {
     (edge, inner.inner(Margin::new(1, 0)))
 }
 
-/// A page. Each gets its own content later, so for now all but Needs you only say what they are.
-fn draw_page(frame: &mut Frame<'_>, view: &ViewState<'_>, page: &View, area: Rect) {
+/// A View that isn't a Thread's.
+fn draw_page(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let (edge, inner) = page_areas(area);
     draw_edge(frame, edge, view.focus == Focus::Page);
-    if *page == View::NeedsYou {
-        outline::draw(frame, &view.needs_you(), view.page_selection, inner);
-    } else {
-        let line = Line::from("This page isn't built yet.").dim();
-        frame.render_widget(line, inner);
-    }
-}
-
-/// What a View that isn't a Thread is called.
-fn page_name(page: &View) -> &'static str {
-    match page {
-        View::Thread { .. } => "Thread",
-        View::NeedsYou => "Needs you",
-        View::Workflows => "Workflows",
-        View::PullRequests => "Pull requests",
-        View::Issues => "Issues",
-        View::Usage => "Usage",
-        View::Settings => "Settings",
+    if let Some(page) = view.outline(is_narrow(frame.area().as_size())) {
+        outline::draw(frame, &page, view.page_state.selection.as_ref(), inner);
     }
 }
 

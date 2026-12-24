@@ -88,6 +88,35 @@ command = 'lazygit'
 '' = 'select_next'
 => [keys.sidebar] ``: it names no key
 
+[keys.page]
+'j' = 'select_next'
+'q' = 'frobnicate'
+=> TOML parse error at line 3, column 7
+     |
+   3 | 'q' = 'frobnicate'
+     |       ^^^^^^^^^^^^
+   unknown action `frobnicate`
+
+[keys.page.usage]
+'q' = 'frobnicate'
+=> TOML parse error at line 2, column 7
+     |
+   2 | 'q' = 'frobnicate'
+     |       ^^^^^^^^^^^^
+   unknown action `frobnicate`
+
+[keys.page.projects]
+'j' = 'select_next'
+=> TOML parse error at line 1, column 1
+     |
+   1 | [keys.page.projects]
+     | ^^^^^^^^^^^^^^^^^^^^
+   invalid type: map, expected a string
+
+[keys.page]
+'F F' = 'fold'
+=> [keys.page.workflows] `F`: `F F` starts with it, so only one can be bound; set the other to "none"
+
 [keys.composer.insert]
 'j k' = 'normal_mode'
 => [keys.composer.insert] `j k`: `j` could no longer be typed
