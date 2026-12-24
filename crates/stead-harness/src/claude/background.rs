@@ -30,12 +30,13 @@ pub(super) struct Background {
     monitors: BTreeSet<BackgroundWorkId>,
     /// The entries that ended without Claude having told the model yet.
     ended: Vec<EndedWork>,
-    /// Whether Claude has announced a scheduled wake-up, whose Turn is still to start.
-    is_waking: bool,
+    /// The scheduled wake-ups that Claude has announced and whose Turn may be still to start, by
+    /// uuid.
+    wake_ups: BTreeSet<String>,
     /// Why the Turn starts that the latest `init` began.
     next_cause: Option<TurnCause>,
-    /// Whether an interrupt is aborting the running Turn.
-    interrupting_turn: bool,
+    /// The entries that ran when Claude answered an interrupt, which kills Subagents.
+    interrupted: BTreeSet<BackgroundWorkId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,7 +63,7 @@ impl Background {
                 )
             })
         });
-        if self.is_waking || (self.ended.is_empty() && !reports_while_running) {
+        if !self.wake_ups.is_empty() || (self.ended.is_empty() && !reports_while_running) {
             return TurnCause::Harness;
         }
         // If none has ended, one that still runs had something to report.
@@ -70,13 +71,14 @@ impl Background {
     }
 
     /// Notes that Claude announced a scheduled wake-up.
-    pub(super) fn announce_wake_up(&mut self) {
-        self.is_waking = true;
+    pub(super) fn announce_wake_up(&mut self, uuid: String) {
+        self.wake_ups.insert(uuid);
     }
 
-    /// Notes that a scheduled wake-up was cancelled before its Turn started.
-    pub(super) fn cancel_wake_up(&mut self) {
-        self.is_waking = false;
+    /// Notes that Claude is done with a message, which may be a scheduled wake-up: a running Turn
+    /// took it, or it was cancelled.
+    pub(super) fn end_wake_up(&mut self, uuid: &str) {
+        self.wake_ups.remove(uuid);
     }
 
     /// Notes that an `init` begins a Turn, unless an empty `result` follows. Work that ends from
@@ -109,7 +111,7 @@ impl Background {
     pub(super) fn turn_cause(&mut self) -> TurnCause {
         let cause = self.next_cause.take().unwrap_or_else(|| self.own_cause());
         if cause == TurnCause::Harness {
-            self.is_waking = false;
+            self.wake_ups.clear();
         }
         if let TurnCause::BackgroundWork { finished } = &cause {
             self.ended.retain(|ended| !finished.contains(&ended.work));
@@ -117,16 +119,11 @@ impl Background {
         cause
     }
 
-    /// Notes that an interrupt was sent while `turn_active`.
-    pub(super) fn start_interrupt(&mut self, turn_active: bool) {
-        if turn_active {
-            self.interrupting_turn = true;
-        }
-    }
-
-    /// Clears per-Turn interrupt tracking once the Turn finishes or the interrupt is refused.
-    pub(super) fn finish_turn(&mut self) {
-        self.interrupting_turn = false;
+    /// Notes that Claude answered an interrupt. It may say only afterwards that a Subagent it
+    /// killed has stopped.
+    pub(super) fn note_interrupt(&mut self) {
+        let running = self.entries.iter().flatten();
+        self.interrupted.extend(running.map(|work| work.id.clone()));
     }
 
     /// Notes that Claude told the model about the end of the task run `run_id` during a Turn, so
@@ -138,15 +135,17 @@ impl Background {
 
     /// Notes that a task ended, which comes before the list without it.
     pub(super) fn end_task(&mut self, task: &wire::TaskNotification, is_interrupting: bool) {
+        let id = BackgroundWorkId::new(task.task_id.as_str());
+        let was_interrupted = self.interrupted.remove(&id);
         let mut entries = self.entries.iter().flatten();
-        let Some(work) = entries.find(|work| work.id.as_str() == task.task_id) else {
+        let Some(work) = entries.find(|work| work.id == id) else {
             return;
         };
         // Claude starts no Turn for a command or monitor that was stopped, or for a Subagent that
         // an interrupt killed; it does for a Subagent stopped on its own.
         let is_quiet = task.status == "stopped"
             && (is_interrupting
-                || self.interrupting_turn
+                || was_interrupted
                 || matches!(
                     work.kind,
                     BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
@@ -163,8 +162,10 @@ impl Background {
 impl ClaudeAdapter {
     /// Reports the Background work of a new process, which is none.
     pub(super) fn report_initial_background(&mut self) {
-        let entries = self.background.entries.take().unwrap_or_default();
-        self.report_background(entries);
+        // A list that Claude has already sent stands.
+        if self.background.entries.is_none() {
+            self.report_background(Vec::new());
+        }
     }
 
     pub(super) fn replace_background(&mut self, tasks: Vec<wire::BackgroundTask>) {

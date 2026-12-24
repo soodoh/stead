@@ -98,17 +98,19 @@ All of these are **[docs]**.
 - After an interrupt, a message that was already read gets `cancelled` too. **[tested]** 2.1.348
 - `cancel_async_message` withdraws one unread message, with a `cancelled` frame before the answer. `cancelled: false` doesn't always mean that the message was read: one withdrawn right after it was sent is still dropped, with the `cancelled` frame after the answer. **[tested]** 2.1.348
 - Unread messages that start a Turn together are joined: each is echoed under its own uuid, but the last echo holds the text of them all. **[tested]** 2.1.348
-- `background_tasks_changed` carries the full list of running work, also a Subagent's own (with a `parent_task_id`). Each entry has a `start_time` in milliseconds, which the SDK's types don't name. **[tested]** 2.1.348. Nothing is sent when a process starts. **[docs]** SDK 0.3.348
+- `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353 and 2.1.348. It holds a Subagent's own work too (with a `parent_task_id`). Each entry has a `start_time` in milliseconds, which the SDK's types don't name. **[tested]** 2.1.348. Nothing is sent when a process starts. **[docs]** SDK 0.3.348
 - The list names a monitor's task `local_bash`, like a command. The `task_started` that follows names the call, and so the tool. **[tested]** 2.1.348. The `monitor_mcp` and `monitor_ws` types appear only as strings in that release's binary. **[docs]** 2.1.348
-- An interrupt leaves background commands running, but kills background Subagents, during a Turn or between Turns, and starts no Turn for them (delivering their notification with the next message). With `perTaskStopAffordance: true` in `initialize`, it leaves Subagents running too. **[tested]** 2.1.348
-- `/clear` leaves background commands running inside the new session, and repeats the list. **[tested]** 2.1.348
-- When Background work ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"` and the `run_id` of the task as `origin.runId`. An event of a monitor that goes on starts one too, without a `runId`. **[tested]** 2.1.348
+- An interrupt leaves background commands running. **[tested]** 2.1.353 and 2.1.348. It kills background Subagents, during a Turn or between Turns, and starts no Turn for them (delivering their notification with the next message). With `perTaskStopAffordance: true` in `initialize`, it leaves Subagents running too. **[tested]** 2.1.348
+- An interrupt writes the `task_notification` of each Subagent it kills, and the list without them, before its `control_response`: between Turns, during a Turn and before a Turn's first answer. **[tested]** 2.1.348, against a fake API
+- `/clear` leaves background commands running inside the new session, and repeats the list. **[tested]** 2.1.353 and 2.1.348
+- When Background work ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353 and 2.1.348. It has the `run_id` of the task as `origin.runId`. An event of a monitor that goes on starts one too, without a `runId`. **[tested]** 2.1.348
 - Before a Turn's `result`, only what comes first tells why it started. The `init` of one that takes messages has `user_message_uuids`. A scheduled wake-up (`ScheduleWakeup`, `CronCreate`) has a `command_lifecycle` with `state: "started"` and a `wakeup_source` before its `init`, and no `origin`. Finished work has had its `task_notification`. **[tested]** 2.1.348
 - When a task ends during a Turn, Claude can tell the model there: a replayed `user` message has `origin.kind: "task-notification"` and the `runId`. That task starts no Turn of its own. **[tested]** 2.1.348
 - When tasks finish while Claude starts the Turn for the first of them, the next Turn is for all the others together. Each of them has a `result`, all but the last empty: `num_turns: 0`, right after an `init`. **[tested]** 2.1.348
-- `stop_task` for a command or monitor starts no Turn: Claude tells the model with the next message. For a Subagent it starts one. **[tested]** 2.1.348
+- `stop_task` for a command or monitor starts no Turn: Claude tells the model with the next message. For a Subagent it starts one. **[tested]** 2.1.348. So does the model's own `TaskStop`: none for a command, one for a Subagent. **[tested]** 2.1.348, against a fake API
 - The end of a Subagent's own background command goes to the Subagent (`owned_by_subagent: true`) and starts no Turn. **[tested]** 2.1.348
 - A scheduled wake-up is in no list of running work, only in its own tool result. **[tested]** 2.1.348
+- The `command_lifecycle` of a scheduled wake-up says `completed` after the `result` of its Turn. **[tested]** 2.1.348, against a fake API
 - Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
 
 ## Codex

@@ -67,7 +67,9 @@ pub(super) enum LifecycleState {
     /// Claude is done with it. For one that never started, it dropped it unread.
     #[serde(alias = "discarded", alias = "refused")]
     Cancelled,
-    /// Such as `queued` and `completed`.
+    /// Claude is done with it, after the `result` of the Turn that took it.
+    Completed,
+    /// Such as `queued`.
     #[serde(other)]
     Other,
 }

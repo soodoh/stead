@@ -13,7 +13,7 @@ use common::{
 use serde_json::{Value, json};
 use stead_harness::adapter::Adapter;
 use stead_harness::claude::ClaudeAdapter;
-use stead_harness::command::{Command, CommandBody, CommandId};
+use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, Event, EventKind,
     NoticeLevel, SubagentScope, TurnCause,
@@ -687,6 +687,121 @@ fn a_message_turn_does_not_clear_an_announced_wake_up() {
     );
 
     assert_eq!(causes, [TurnCause::Message, TurnCause::Harness]);
+}
+
+/// A wake-up that joins the Turn a message starts has no Turn of its own.
+#[test]
+fn a_wake_up_that_claude_is_done_with_does_not_hide_finished_work() {
+    let lifecycle =
+        |state: &str| json!({"type": "command_lifecycle", "command_uuid": "w-1", "state": state});
+    let mut started = lifecycle("started");
+    started["wakeup_source"] = json!("loop_wakeup");
+    for done in ["completed", "cancelled"] {
+        let mut adapter = idle_with(&[command_task("a")]);
+
+        let causes = causes(
+            &mut adapter,
+            &[
+                started.clone(),
+                message_init(),
+                reply("for both"),
+                success(),
+                lifecycle(done),
+                task_ended("a", "completed"),
+                running(&[]),
+                init(),
+                reply("noticed"),
+                woken_result("a"),
+            ],
+        );
+
+        assert_eq!(
+            causes,
+            [TurnCause::Message, finished(vec![command_work("a")])],
+            "{done}"
+        );
+    }
+}
+
+/// Interrupts `adapter`, and returns Claude's answer to it.
+fn interrupt(adapter: &mut ClaudeAdapter) -> Value {
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-1")));
+    let (_, request) = written(adapter);
+    json!({"type": "control_response", "response": {"subtype": "success",
+        "request_id": request["request_id"], "response": {"still_queued": []}}})
+}
+
+/// Claude announces a Turn with its `init` well before the model answers.
+#[test]
+fn a_subagent_killed_before_a_turn_shows_activity_does_not_claim_a_later_turn() {
+    let subagent = task("s", "local_agent");
+    for answers_first in [false, true] {
+        let mut adapter = idle_with(&[subagent.clone(), command_task("a"), command_task("b")]);
+        feed(
+            &mut adapter,
+            &[
+                task_ended("a", "completed"),
+                running(&[subagent.clone(), command_task("b")]),
+                init(),
+            ],
+        );
+        adapter.drain_outputs();
+        let answer = interrupt(&mut adapter);
+        let mut killed = vec![task_ended("s", "stopped"), running(&[command_task("b")])];
+        killed.insert(if answers_first { 0 } else { 2 }, answer);
+        let mut aborted = woken_result("a");
+        aborted["terminal_reason"] = json!("aborted_streaming");
+        killed.push(aborted);
+
+        let mut adapter = restart(&adapter);
+        let first = causes(&mut adapter, &killed);
+        let next = causes(
+            &mut adapter,
+            &[
+                task_ended("b", "completed"),
+                running(&[]),
+                init(),
+                reply("noticed"),
+                woken_result("b"),
+            ],
+        );
+
+        assert_eq!(first, [finished(vec![command_work("a")])]);
+        assert_eq!(next, [finished(vec![command_work("b")])], "{answers_first}");
+    }
+}
+
+/// The same between Turns, and for a message that Claude hasn't started on.
+#[test]
+fn a_subagent_killed_after_the_interrupt_answer_with_no_turn_does_not_claim_a_later_turn() {
+    for is_prompted in [false, true] {
+        let mut adapter = idle_with(&[task("s", "local_agent"), command_task("c")]);
+        if is_prompted {
+            let content = vec![ContentBlock::Text {
+                text: "go".to_owned(),
+            }];
+            let body = CommandBody::Prompt { content };
+            adapter.handle_command(Command::new(CommandId::new("cmd-0"), body));
+            adapter.drain_outputs();
+        }
+        let answer = interrupt(&mut adapter);
+
+        let causes = causes(
+            &mut adapter,
+            &[
+                answer,
+                task_ended("s", "stopped"),
+                running(&[command_task("c")]),
+                task_ended("c", "completed"),
+                running(&[]),
+                init(),
+                reply("noticed"),
+                woken_result("c"),
+            ],
+        );
+
+        assert_eq!(causes, [finished(vec![command_work("c")])], "{is_prompted}");
+    }
 }
 
 #[test]

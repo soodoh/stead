@@ -381,14 +381,16 @@ impl ClaudeAdapter {
                 // One that joins a running Turn starts none.
                 wire::LifecycleState::Started if wakeup_source.is_some() => {
                     if !self.turn_active {
-                        self.background.announce_wake_up();
+                        self.background.announce_wake_up(command_uuid);
                     }
                 }
                 wire::LifecycleState::Started => self.mark_read(&command_uuid),
-                wire::LifecycleState::Cancelled if wakeup_source.is_some() => {
-                    self.background.cancel_wake_up();
+                wire::LifecycleState::Completed => self.background.end_wake_up(&command_uuid),
+                // Claude doesn't have to repeat the `wakeup_source`.
+                wire::LifecycleState::Cancelled => {
+                    self.background.end_wake_up(&command_uuid);
+                    self.drop_message(&command_uuid);
                 }
-                wire::LifecycleState::Cancelled => self.drop_message(&command_uuid),
                 wire::LifecycleState::Other => {}
             },
             wire::Message::System(_)
@@ -413,10 +415,10 @@ impl ClaudeAdapter {
             }
         };
         match (self.pending_requests.remove(&request_id), answer) {
+            (Some(ControlRequest::Interrupt), Ok(_)) => return self.background.note_interrupt(),
             (
                 Some(
-                    ControlRequest::Interrupt
-                    | ControlRequest::ApplyFixedSettings
+                    ControlRequest::ApplyFixedSettings
                     | ControlRequest::StopTask
                     | ControlRequest::RenameSession,
                 ),
@@ -485,10 +487,7 @@ impl ClaudeAdapter {
             }
             (None, _) if self.unechoed_answers.remove(&request_id) => return,
             // An answer nobody waits for, or a refusal.
-            (None, _) | (Some(ControlRequest::Initialize), Err(_)) => {}
-            (Some(ControlRequest::Interrupt), Err(_)) => {
-                self.background.finish_turn();
-            }
+            (None, _) | (Some(ControlRequest::Initialize | ControlRequest::Interrupt), Err(_)) => {}
         }
         self.emit_unrecognized(wire::wire_type(&raw), raw);
     }
@@ -820,10 +819,7 @@ impl ClaudeAdapter {
             // would wait for the next one.
             CommandBody::Steer { content } => self.message(command_id, content, Some("next")),
             CommandBody::WithdrawSteer { steer } => return Ok(self.withdraw(steer)),
-            CommandBody::Interrupt => {
-                self.background.start_interrupt(self.turn_active);
-                self.control_request(ControlRequest::Interrupt, json!({}))
-            }
+            CommandBody::Interrupt => self.control_request(ControlRequest::Interrupt, json!({})),
             CommandBody::AnswerApproval {
                 request_id,
                 option_id,
@@ -910,7 +906,6 @@ impl ClaudeAdapter {
         self.fail_open_calls(|call| call.scope.is_none());
         self.report_turn_usage(&result);
         self.turn_active = false;
-        self.background.finish_turn();
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
     }
