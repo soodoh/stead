@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" stead ▾                 ● local │ stead / Fix the build             i   >_   ± "
+" stead ▾                 ● local │ ≡ stead / Fix the build           i   >_   ± "
 "                                 │──────────────────────────────────────────────"
 " ⌕ Command Palette               │ › One                                        "
 " + New thread                A-n │                                              "
@@ -23,5 +23,5 @@ source: crates/stead-cli/tests/tui.rs
 " ⇅ Pull requests                 │                                              "
 " ◎ Issues                        │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ▤ Usage                         │ ›                                            "
-" ⚙ Settings                      │ connected · idle                     C-c quit"
+" ⚙ Settings                      │ connected · idle                     C-d quit"
 " stead  ● local  1/1   1 󰍪   Opened stead, the Project of this directo… F1 keys "
