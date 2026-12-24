@@ -82,6 +82,14 @@ pub(crate) struct Folds {
 }
 
 impl Folds {
+    /// With nothing opened yet, what a View starts with that has seen these Subagents end.
+    pub(crate) fn that_saw_end(ended: HashMap<ItemId, Timestamp>) -> Self {
+        Self {
+            ended,
+            ..Self::default()
+        }
+    }
+
     /// Opens or folds a block, which has these items `inside`. What is in it folds with it.
     pub(crate) fn set(&mut self, block: &BlockId, inside: &[ItemId], open: bool) {
         let opened = &mut self.opened;
@@ -218,6 +226,28 @@ impl<'a> Layout<'a> {
         folds: &'a Folds,
         plan: Option<&'a ItemId>,
     ) -> Self {
+        Self::build(items, settings, folds, plan, None)
+    }
+
+    /// The blocks of the Subagent's View: what it did, with all of it showing whatever the
+    /// settings hide.
+    pub(super) fn of_subagent(
+        items: &'a [Item],
+        settings: &'a Settings,
+        folds: &'a Folds,
+        subagent: &'a SubagentId,
+    ) -> Self {
+        Self::build(items, settings, folds, None, Some(subagent))
+    }
+
+    /// The blocks of the Thread's conversation, or with a `root` of that Subagent's View.
+    fn build(
+        items: &'a [Item],
+        settings: &'a Settings,
+        folds: &'a Folds,
+        plan: Option<&'a ItemId>,
+        root: Option<&'a SubagentId>,
+    ) -> Self {
         let mut scopes: HashMap<&SubagentId, Vec<usize>> = HashMap::new();
         let mut starts: HashMap<&SubagentId, &Item> = HashMap::new();
         for item in items {
@@ -239,7 +269,13 @@ impl<'a> Layout<'a> {
         // it started, there is nothing to show it in.
         let mut main = Vec::new();
         for (at, item) in items.iter().enumerate() {
-            let inside = item.scope.as_ref().and_then(|scope| scopes.get_mut(scope));
+            // In a Subagent's View only what it did shows, whoever in it did that.
+            if root.is_some_and(|root| !is_within(item, root, &starts)) {
+                continue;
+            }
+            let is_own = item.scope.as_ref() == root;
+            let inside = item.scope.as_ref().filter(|_| !is_own);
+            let inside = inside.and_then(|scope| scopes.get_mut(scope));
             match inside {
                 Some(_) if always_shows(item) => main.push(at),
                 Some(inside) => inside.push(at),
@@ -258,7 +294,18 @@ impl<'a> Layout<'a> {
                 scopes,
             },
         };
-        builder.conversation(&main);
+        match root {
+            None => builder.conversation(&main),
+            Some(root) => {
+                let start = starts.get(root);
+                let all = Within {
+                    all: true,
+                    over: start.is_some_and(|start| is_done(start)),
+                    ..Within::default()
+                };
+                builder.body(&main, &all);
+            }
+        }
         builder.layout
     }
 
@@ -296,6 +343,27 @@ impl<'a> Layout<'a> {
             _ => &[],
         }
     }
+}
+
+/// Whether the item is something that the Subagent did, or one that it started, however deep.
+/// `starts` has the items that started them.
+pub(crate) fn is_within(
+    item: &Item,
+    subagent: &SubagentId,
+    starts: &HashMap<&SubagentId, &Item>,
+) -> bool {
+    let mut scope = item.scope.as_ref();
+    // A log in which a Subagent started itself has an end too.
+    let mut seen = HashSet::new();
+    while let Some(it) = scope
+        && seen.insert(it)
+    {
+        if it == subagent {
+            return true;
+        }
+        scope = starts.get(it).and_then(|start| start.scope.as_ref());
+    }
+    false
 }
 
 /// A Turn, as the items of the conversation between its start and its end.

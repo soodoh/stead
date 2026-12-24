@@ -45,6 +45,13 @@ impl App {
         usize::from(self.conversation_size().height).max(1)
     }
 
+    /// How many rows below the top of the screen the block starts, if it is on it.
+    pub(super) fn row_of(&self, block: &BlockId) -> Option<isize> {
+        let screen = self.screen();
+        let placed = screen.blocks.iter().find(|placed| placed.id == *block)?;
+        Some(screen.row_of(placed).max(0))
+    }
+
     fn screen(&self) -> Screen {
         let size = self.conversation_size();
         let view = self.view();
@@ -78,7 +85,7 @@ impl App {
         self.set_cursor(Some(block));
     }
 
-    fn set_cursor(&mut self, block: Option<BlockId>) {
+    pub(super) fn set_cursor(&mut self, block: Option<BlockId>) {
         if let Some(thread) = &mut self.thread {
             thread.reading_mut().folds.cursor = block;
         }
@@ -102,7 +109,9 @@ impl App {
     pub(super) fn load_older_if_wanted(&mut self) -> Option<Effect> {
         let thread = self.thread.as_mut()?;
         let wanted = std::mem::take(&mut thread.older.wanted);
-        if !wanted || !thread.older.possible || thread.older.loading {
+        // All of a Subagent's items come after the one that started it, which is held.
+        let in_thread = thread.subagents.is_empty();
+        if !wanted || !in_thread || !thread.older.possible || thread.older.loading {
             return None;
         }
         let subscription = thread.subscription?;
@@ -216,12 +225,15 @@ impl App {
         self.set_cursor(None);
     }
 
-    /// Opens the block that has the cursor by one level, or folds it. A Subagent opens in place until
-    /// it has a View of its own (#233).
+    /// Opens the block that has the cursor by one level, or folds it. A Subagent opens in its own
+    /// View.
     pub(super) fn open_or_fold_block(&mut self) {
-        if let Some(block) = self.block_at_cursor()
-            && let Some(open) = block.open
-        {
+        let Some(block) = self.block_at_cursor() else {
+            return;
+        };
+        if self.is_subagent(&block.id) {
+            self.open_subagent(block.id);
+        } else if let Some(open) = block.open {
             self.set_open(block.id, !open);
         }
     }
@@ -378,7 +390,7 @@ impl App {
     }
 
     /// Scrolls to where the first of these blocks that is still there has the row it had.
-    fn keep(&mut self, rows: &[(BlockId, isize)]) {
+    pub(super) fn keep(&mut self, rows: &[(BlockId, isize)]) {
         let size = self.conversation_size();
         let view = self.view();
         let mut starts = rows.iter().filter_map(|(block, row)| {

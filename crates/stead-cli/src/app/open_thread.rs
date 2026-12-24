@@ -5,7 +5,7 @@
 
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, Item, ItemKind, Items, Origin, Patch, ThreadId, fold,
+    Entry, EntryBody, Item, ItemId, ItemKind, Items, Origin, Patch, ThreadId, fold,
 };
 
 use super::find::Find;
@@ -31,6 +31,8 @@ pub(super) struct OpenThread {
     pub(super) older: Older,
     /// How the Thread's conversation is read.
     pub(super) main: Reading,
+    /// The Subagent Views that are open over it, each in the one before it. The last one shows.
+    pub(super) subagents: Vec<SubagentReading>,
     /// The seq of the last entry of the log.
     pub(super) head: u64,
     /// The seq that the Thread was last marked as read up to.
@@ -48,6 +50,17 @@ pub(super) struct Reading {
     pub(super) folds: Folds,
     /// What is being looked for in it, if something is.
     pub(super) find: Option<Find>,
+}
+
+/// An open Subagent View.
+#[derive(Debug)]
+pub(super) struct SubagentReading {
+    /// The item that started the Subagent.
+    pub(super) item: ItemId,
+    /// The row that its block had, if the user was reading back in the View that it was opened
+    /// from.
+    pub(super) row: Option<isize>,
+    pub(super) reading: Reading,
 }
 
 /// What is known of the items before the ones held.
@@ -70,6 +83,7 @@ impl OpenThread {
             items: Items::new(),
             older: Older::default(),
             main: Reading::default(),
+            subagents: Vec::new(),
             head: 0,
             marked: 0,
             seen: 0,
@@ -94,11 +108,13 @@ impl OpenThread {
 
     /// How the View that shows is read.
     pub(super) fn reading(&self) -> &Reading {
-        &self.main
+        let subagent = self.subagents.last();
+        subagent.map_or(&self.main, |it| &it.reading)
     }
 
     pub(super) fn reading_mut(&mut self) -> &mut Reading {
-        &mut self.main
+        let subagent = self.subagents.last_mut();
+        subagent.map_or(&mut self.main, |it| &mut it.reading)
     }
 
     /// Takes a whole snapshot of the log's tail, which goes up to `head`.
@@ -114,6 +130,10 @@ impl OpenThread {
         self.items = items;
         self.loaded = true;
         self.stop_seeking();
+        // A Subagent that isn't held any more has nothing to show.
+        let is_held = |it: &SubagentReading| self.items.get(&it.item).is_some();
+        let held = self.subagents.iter().take_while(|it| is_held(it)).count();
+        self.subagents.truncate(held);
     }
 
     /// Gives up loading further back for a match.
@@ -141,8 +161,11 @@ impl OpenThread {
             && matches!(item.kind, ItemKind::SubagentStarted { .. })
             && is_done(item)
         {
-            let ended = &mut self.main.folds.ended;
-            ended.insert(item_id.clone(), entry.timestamp);
+            let subagents = self.subagents.iter_mut().map(|it| &mut it.reading);
+            for reading in std::iter::once(&mut self.main).chain(subagents) {
+                let ended = &mut reading.folds.ended;
+                ended.insert(item_id.clone(), entry.timestamp);
+            }
         }
     }
 

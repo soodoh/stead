@@ -317,10 +317,14 @@ impl<'a> Conversation<'a> {
         let items = view.items.as_slice();
         let plan = view.proposed_plan();
         let settings = &view.loaded.config.conversation;
+        let layout = match view.open_subagent() {
+            Some(subagent) => Layout::of_subagent(items, settings, view.folds, subagent.id),
+            None => Layout::new(items, settings, view.folds, plan),
+        };
         Self {
             view,
             items,
-            layout: Layout::new(items, settings, view.folds, plan),
+            layout,
             plan,
             width: width.into(),
         }

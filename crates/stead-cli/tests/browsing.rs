@@ -11,9 +11,9 @@ use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
 use stead_client::ClientEvent;
-use stead_protocol::request::RequestBody;
+use stead_protocol::request::{ErrorCode, RequestBody};
 use stead_protocol::stream::Stream;
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{SubagentId, ThreadId};
 
 /// How many items `stead` opens a Thread with.
 const TAIL: usize = 200;
@@ -529,4 +529,227 @@ fn o_peeks_at_what_a_subagent_did_last() {
     // `z` folds it too.
     press(&mut driver, "oz");
     assert_hides(&driver, "Line one");
+}
+
+/// A Turn that runs a Subagent, which has started one of its own and asks to run a command.
+fn a_review(status: &str) -> Vec<Value> {
+    let by = |scope: &str, mut body: Value| {
+        body["item"]["scope"] = scope.into();
+        body
+    };
+    let approval = create(
+        "ask",
+        json!({
+            "type": "approval_request", "request_id": "r", "tool_name": "Bash",
+            "tool_kind": "command", "input": { "command": "git push" }, "title": "git push",
+            "can_always_allow": false,
+        }),
+    );
+    vec![
+        user("u", "Review it"),
+        set_turn("u"),
+        started(),
+        text("plan", "assistant_message", "I will have it reviewed."),
+        helper("s", "Review the change", status),
+        by("s", text("s1", "assistant_message", "Reading the change.")),
+        by("s", helper("n", "Check the tests", "completed")),
+        by("n", tool("n1", "cargo test", "completed")),
+        by("s", approval),
+    ]
+}
+
+#[test]
+fn enter_opens_the_subagent_view_and_h_leaves_it() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_on(&steady, &mut log, a_review("in_progress"));
+    // What it asks for shows in the Thread too, after it.
+    press(&mut driver, "kk");
+    assert_eq!(find(&driver, "█").y, find(&driver, "Review the change").y);
+
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "stead / Fix the build / Review the change");
+    assert_shows(&driver, "Reading the change.");
+    assert_shows(&driver, "Check the tests");
+    assert_shows(&driver, "git push");
+    assert_shows(&driver, "── via parent ──");
+    assert_hides(&driver, "I will have it reviewed.");
+    assert!(status(&driver).starts_with("connected · running"));
+    assert!(status(&driver).ends_with("  h back"), "{}", status(&driver));
+    // It streams there too.
+    let more = by_helper(text("s2", "assistant_message", "It looks right."));
+    log.stream(&mut driver, [more]);
+    assert_shows(&driver, "It looks right.");
+
+    // On into the one that it started.
+    press(&mut driver, "gg");
+    press(&mut driver, "j");
+    driver.key(KeyCode::Enter);
+    // The one that it is in gives way to the Thread.
+    assert_shows(&driver, "stead / Fix the build / Check the tests");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "$ cargo test");
+    assert_hides(&driver, "Reading the change.");
+    assert!(status(&driver).starts_with("connected · done"));
+    press(&mut driver, "h");
+    assert_shows(&driver, "Reading the change.");
+    assert_eq!(find(&driver, "█").y, find(&driver, "Check the tests").y);
+    press(&mut driver, "h");
+    assert_shows(&driver, "I will have it reviewed.");
+    assert_hides(&driver, "via parent");
+    assert_eq!(find(&driver, "█").y, find(&driver, "Review the change").y);
+    // There is nothing to leave.
+    press(&mut driver, "h");
+    assert_shows(&driver, "I will have it reviewed.");
+
+    click_on(&mut driver, "Review the change");
+    assert_shows(&driver, "── via parent ──");
+}
+
+/// `body` as something that the Subagent does.
+fn by_helper(mut body: Value) -> Value {
+    body["item"]["scope"] = "s".into();
+    body
+}
+
+#[test]
+fn the_composer_of_the_subagent_view_writes_to_it_via_the_parent() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_on(&steady, &mut log, a_review("completed"));
+    press(&mut driver, "i");
+    type_text(&mut driver, "for the Thread");
+    driver.key(KeyCode::Esc);
+    press(&mut driver, "kk");
+    driver.key(KeyCode::Enter);
+    // Its composer is its own.
+    assert_hides(&driver, "for the Thread");
+    press(&mut driver, "i");
+    type_text(&mut driver, "Look at the docs too");
+    driver.key(KeyCode::Enter);
+    let relayed = send(
+        "Pass this message on to the Subagent \"Review the change\" (agent-7):\n\nLook at the docs \
+         too",
+    );
+    steady.wait_for_request(|body| *body == relayed);
+    assert_shows(&driver, "Sent to the Thread, to pass on");
+    assert_hides(&driver, "Look at the docs too");
+    // What is written there stays there.
+    driver.wait_for(is_response);
+    type_text(&mut driver, "And the tests");
+    driver.key(KeyCode::Esc);
+    press(&mut driver, "h");
+    assert_shows(&driver, "for the Thread");
+    assert_hides(&driver, "And the tests");
+    // The cursor is back on the Subagent.
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "And the tests");
+}
+
+#[test]
+fn a_message_via_the_parent_that_steady_refuses_comes_back() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    refuse(&steady, ErrorCode::InvalidMessage, "no", |body| {
+        matches!(body, RequestBody::ThreadSend { .. })
+    });
+    let mut driver = open_on(&steady, &mut log, a_review("completed"));
+    press(&mut driver, "kk");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "i");
+    type_text(&mut driver, "Again, please");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert_shows(&driver, "› Again, please");
+}
+
+/// The TUI with the Thread open, whose Harness's live capabilities are these.
+fn open_with(steady: &FakeSteady, log: &mut Log<'_>, capabilities: &[&str]) -> AppDriver<SteadTui> {
+    log.append(a_review("in_progress"));
+    let thread = json!({ "cwd": CWD, "title": "Fix the build", "capabilities": capabilities });
+    steady.upsert_index_record("thread", THREAD, thread);
+    answer(steady, Vec::new());
+    let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
+    driver.wait_for(is_snapshot);
+    driver.key(TOGGLE_SIDEBAR);
+    driver.tick();
+    driver.key(KeyCode::Esc);
+    press(&mut driver, "kk");
+    driver.key(KeyCode::Enter);
+    driver
+}
+
+#[test]
+fn the_subagent_view_offers_what_the_live_capabilities_include() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let capabilities = ["stop_subagent", "background_subagent", "steer_subagent"];
+    let mut driver = open_with(&steady, &mut log, &capabilities);
+    assert!(status(&driver).ends_with("x stop · b background · s steer · h back"));
+    assert_shows(&driver, "── steer ──");
+
+    press(&mut driver, "xb");
+    press(&mut driver, "s");
+    type_text(&mut driver, "Faster");
+    driver.key(KeyCode::Enter);
+    let thread_id = ThreadId::new(THREAD);
+    let subagent_id = SubagentId::new("s");
+    let asked_of_it = [
+        RequestBody::SubagentStop {
+            thread_id: thread_id.clone(),
+            subagent_id: subagent_id.clone(),
+        },
+        RequestBody::SubagentBackground {
+            thread_id: thread_id.clone(),
+            subagent_id: subagent_id.clone(),
+        },
+        RequestBody::SubagentSteer {
+            thread_id,
+            subagent_id,
+            text: "Faster".to_owned(),
+        },
+    ];
+    for expected in &asked_of_it {
+        steady.wait_for_request(|body| body == expected);
+    }
+
+    // Once it has ended there is nothing to stop.
+    driver.key(KeyCode::Esc);
+    log.stream(&mut driver, [set_status("start-s", "completed")]);
+    assert!(status(&driver).ends_with("  h back"), "{}", status(&driver));
+    assert_shows(&driver, "── via parent ──");
+    press(&mut driver, "x");
+    assert_shows(&driver, "This Subagent can't be stopped");
+}
+
+#[test]
+fn the_subagent_view_offers_only_what_is_included() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_with(&steady, &mut log, &["stop_subagent"]);
+    assert!(status(&driver).ends_with("x stop · h back"));
+    assert_shows(&driver, "── via parent ──");
+    press(&mut driver, "bs");
+    assert!(!asked(&steady).iter().any(|body| matches!(
+        body,
+        RequestBody::SubagentBackground { .. } | RequestBody::SubagentSteer { .. }
+    )));
+}
+
+#[test]
+fn the_subagent_view_searches_and_reads_only_its_own_items() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_on(&steady, &mut log, a_review("completed"));
+    press(&mut driver, "kk");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "/test");
+    // The one that it started, and its call.
+    assert_eq!(status(&driver), "/test█  2 matches");
+    driver.key(KeyCode::Esc);
+    // The Thread's head isn't what shows.
+    wait_to_read(&mut driver);
+    press(&mut driver, "h");
+    wait_to_read(&mut driver);
+    assert_eq!(marked_up_to(&steady, 9), [9]);
 }

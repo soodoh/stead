@@ -226,6 +226,7 @@ pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
     let conversation = body.map(|body| ThreadAreas::new(view.composer, body).conversation);
     view.popup.is_none()
         && view.open_thread().is_some()
+        && view.open_subagent().is_none()
         && view.scroll == 0
         && conversation.is_some_and(|area| !area.is_empty())
 }
@@ -352,6 +353,22 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     draw_conversation(frame, view, &areas);
     let has_focus = view.focus == Focus::Composer;
     frame.render_widget(horizontal(areas.border, has_focus), areas.border);
+    // Says where what is written in a Subagent View goes.
+    if let Some(subagent) = view.open_subagent() {
+        let how = if subagent.controls.steer {
+            " steer "
+        } else {
+            " via parent "
+        };
+        let area = areas.border.inner(Margin::new(2, 0));
+        frame.render_widget(
+            Line::from(how).style(border(has_focus)),
+            Rect {
+                width: area.width.min(how.len() as u16),
+                ..area
+            },
+        );
+    }
     // Under a popup, the cursor is the popup's.
     let has_cursor = has_focus && view.popup.is_none();
     draw_composer(frame, view.composer, has_cursor, areas.composer);
@@ -438,6 +455,11 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ThreadStatus::Working => format!("{spinner} working"),
         ThreadStatus::Interrupting => format!("{spinner} interrupting"),
     };
+    let subagent = view.open_subagent();
+    let status = match &subagent {
+        Some(subagent) => subagent.status_name().to_owned(),
+        None => status,
+    };
     let mut spans = vec![connection, " · ".dim(), status.into()];
     if let Some(find) = view.find {
         spans = find_status(view, find);
@@ -450,6 +472,8 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     }
     let hint = if view.find.is_some() {
         None
+    } else if let Some(subagent) = &subagent {
+        Some(subagent.hint(view))
     } else if view.scroll > 0 {
         Some("↓ more below".to_owned())
     } else {

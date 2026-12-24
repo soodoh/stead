@@ -23,6 +23,7 @@ mod popup;
 mod quit;
 mod sidebar;
 mod startup;
+mod subagent_view;
 
 use std::collections::BTreeMap;
 
@@ -301,7 +302,12 @@ pub struct ViewState<'a> {
     pub(crate) has_older: bool,
     /// What is being looked for in the conversation, if something is.
     pub(crate) find: Option<&'a Find>,
+    /// The item that started the Subagent whose View shows, if one does.
+    subagent: Option<&'a ItemId>,
+    /// The composer that shows, which in a Subagent View is that View's.
     pub(crate) composer: &'a Composer,
+    /// The open Thread's own composer.
+    thread_composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
     /// How many messages Steady hasn't answered yet.
@@ -337,7 +343,7 @@ impl ViewState<'_> {
     /// Whether a Thread shows as a Draft: it has unsent text, here or at Steady, or no message.
     pub(crate) fn is_draft(&self, id: &ThreadId, thread: &ThreadRecord) -> bool {
         let composer = if self.open_thread() == Some(id) {
-            Some(self.composer)
+            Some(self.thread_composer)
         } else {
             self.composers.get(id)
         };
@@ -388,7 +394,7 @@ impl ViewState<'_> {
     /// Thread's last, as long as no Turn runs, the user has neither said anything nor allowed
     /// anything since, and the agent hasn't gone on to work.
     pub(crate) fn proposed_plan(&self) -> Option<&ItemId> {
-        if self.status != ThreadStatus::Idle {
+        if self.status != ThreadStatus::Idle || self.subagent.is_some() {
             return None;
         }
         let items = self.items.as_slice().iter().rev();
@@ -474,6 +480,14 @@ pub struct App {
     panel: bool,
     /// The open Thread's composer. Text written while there is none goes to the next.
     composer: Composer,
+    /// The composers of the Subagent Views, by their Thread and the item that started the
+    /// Subagent.
+    subagent_composers: BTreeMap<(ThreadId, ItemId), Composer>,
+    /// What shows where nothing has been written.
+    no_composer: Composer,
+    /// The messages written in Subagent Views that Steady hasn't answered, as each was asked and
+    /// as it was written.
+    subagent_messages: Vec<(RequestBody, (ThreadId, ItemId), String)>,
     /// The text left in the composers of other Threads.
     composers: BTreeMap<ThreadId, Composer>,
     /// The text written for new Threads that the user has left before Steady created them.
@@ -524,6 +538,9 @@ impl App {
             details: false,
             panel: false,
             composer: Composer::default(),
+            subagent_composers: BTreeMap::new(),
+            no_composer: Composer::default(),
+            subagent_messages: Vec::new(),
             composers: BTreeMap::new(),
             new_composers: BTreeMap::new(),
             kept: Composer::default(),
@@ -564,9 +581,14 @@ impl App {
             scroll: thread.map_or(0, |thread| thread.reading().scroll),
             folds: thread.map_or(&self.no_folds, |thread| &thread.reading().folds),
             loading_older: thread.is_some_and(|thread| thread.older.loading),
-            has_older: thread.is_some_and(|thread| thread.older.possible),
+            has_older: thread
+                .is_some_and(|thread| thread.older.possible && thread.subagents.is_empty()),
             find: thread.and_then(|thread| thread.reading().find.as_ref()),
-            composer: &self.composer,
+            subagent: thread
+                .and_then(|thread| thread.subagents.last())
+                .map(|it| &it.item),
+            composer: self.shown_composer(),
+            thread_composer: &self.composer,
             composers: &self.composers,
             sending: self.sending(),
             notice: self.notice.as_ref(),
@@ -794,6 +816,21 @@ impl App {
         body: RequestBody,
         outcome: Outcome,
     ) -> Vec<Effect> {
+        let written = self.subagent_messages.iter();
+        let written = written
+            .map(|(sent, ..)| sent)
+            .position(|sent| *sent == body);
+        if let Some(at) = written {
+            let (_, view, text) = self.subagent_messages.remove(at);
+            if let Outcome::Error(error) = outcome {
+                self.subagent_composers
+                    .entry(view)
+                    .or_default()
+                    .restore(&text);
+                self.fail(error.message);
+                return Vec::new();
+            }
+        }
         match (body, outcome) {
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
                 self.index.list(threads);
@@ -986,6 +1023,10 @@ impl App {
     fn go_to(&mut self, view: View) -> Vec<Effect> {
         let mut effects = Vec::new();
         let is_new = self.view.as_ref() != Some(&view);
+        // Asked for the open Thread, the user means its conversation.
+        if let Some(thread) = &mut self.thread {
+            thread.subagents.clear();
+        }
         if is_new {
             effects.extend(self.leave_thread());
             if let Some(id) = self.awaited.take() {
@@ -1048,7 +1089,7 @@ impl App {
                 } else if self.page_state.is_searching {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.focus == Focus::Composer {
-                    self.composer.insert(&text);
+                    self.composer_mut().insert(&text);
                 }
             }
             Event::Mouse(mouse) => return self.mouse(mouse),
@@ -1262,7 +1303,7 @@ impl App {
             Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
             Action::Send => return self.send(),
-            Action::Newline => self.composer.insert("\n"),
+            Action::Newline => self.composer_mut().insert("\n"),
             Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
             | Action::SelectPrevious
@@ -1287,6 +1328,10 @@ impl App {
             Action::FindPrevious => return self.step_find(false).into_iter().collect(),
             Action::OpenAll => self.open_or_fold_turns(),
             Action::Peek => self.peek(),
+            Action::LeaveSubagent => self.leave_subagent(),
+            Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
+                return self.control_subagent(action).into_iter().collect();
+            }
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),
@@ -1317,15 +1362,16 @@ impl App {
         if self.focus != Focus::Composer {
             return;
         }
+        let composer = self.composer_mut();
         match (key.code, key.modifiers) {
             (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                self.composer.insert(typed.encode_utf8(&mut [0; 4]));
+                composer.insert(typed.encode_utf8(&mut [0; 4]));
             }
-            (KeyCode::Backspace, _) => self.composer.backspace(),
-            (KeyCode::Left, _) => self.composer.left(),
-            (KeyCode::Right, _) => self.composer.right(),
-            (KeyCode::Home, _) => self.composer.home(),
-            (KeyCode::End, _) => self.composer.end(),
+            (KeyCode::Backspace, _) => composer.backspace(),
+            (KeyCode::Left, _) => composer.left(),
+            (KeyCode::Right, _) => composer.right(),
+            (KeyCode::Home, _) => composer.home(),
+            (KeyCode::End, _) => composer.end(),
             _ => {}
         }
     }
@@ -1458,10 +1504,13 @@ impl App {
 
     /// Sends the message, unless it is blank or there is no Thread to send it to yet.
     fn send(&mut self) -> Vec<Effect> {
-        if self.thread.is_none() || self.composer.text().trim().is_empty() {
+        if self.thread.is_none() || self.shown_composer().text().trim().is_empty() {
             return Vec::new();
         }
-        let text = self.composer.take();
+        let text = self.composer_mut().take();
+        if self.view().open_subagent().is_some() {
+            return self.send_to_subagent(text).into_iter().collect();
+        }
         self.send_text(text)
     }
 

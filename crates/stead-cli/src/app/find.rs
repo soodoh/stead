@@ -32,7 +32,7 @@ impl ViewState<'_> {
     /// Every match for `query` in what is loaded, from the oldest, each as its item and which of
     /// the matches in that item it is.
     pub(crate) fn matches(&self, query: &str) -> Vec<(ItemId, usize)> {
-        let items = self.items.as_slice().iter();
+        let items = self.view_items();
         let matches = items.flat_map(|item| {
             let text = item_text(item).unwrap_or_default();
             let count = matches_of(&text, query).len();
