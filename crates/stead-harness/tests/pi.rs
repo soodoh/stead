@@ -1340,7 +1340,7 @@ fn an_interrupt_that_comes_before_the_turn_is_repeated_once_pi_has_started_it() 
 }
 
 #[test]
-fn an_interrupt_repeated_for_a_new_turn_takes_back_what_was_sent_behind_its_prompt() {
+fn an_interrupt_that_waits_while_the_turn_starts_takes_back_what_was_sent_behind_its_prompt() {
     let mut adapter = started();
     send(&mut adapter, "cmd-1", prompt("go"));
     send(&mut adapter, "cmd-2", steer("wait"));
@@ -1355,16 +1355,191 @@ fn an_interrupt_repeated_for_a_new_turn_takes_back_what_was_sent_behind_its_prom
     ];
     feed(&mut adapter, &lines);
     let (_, written) = drain(&mut adapter);
-    assert_eq!(
-        written,
-        [(None, clear("stead-2")), (None, abort("stead-3"))]
-    );
+    let stop = Some("stop".to_owned());
+    let expected = [(stop.clone(), clear("stead-2")), (stop, abort("stop"))];
+    assert_eq!(written, expected);
     feed(&mut adapter, &cleared("stead-2", &["wait"], &[]));
     feed(&mut adapter, &[settled(true)]);
     assert_eq!(
         records(&mut adapter),
         [prompt_record("cmd-2", "wait", "steer")]
     );
+}
+
+/// A prompt that pi still prepares, such as by compacting the context, and a steer that is queued
+/// behind it.
+fn steered_before_the_start() -> PiAdapter {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    send(&mut adapter, "cmd-2", steer("wait"));
+    let lines = [queues(&["wait"], &[]), disposition("cmd-2", "queued")];
+    feed(&mut adapter, &lines);
+    assert!(adapter.drain_outputs().is_empty());
+    adapter
+}
+
+/// pi remembers an abort while it prepares a prompt, and carries it out once the run starts. It
+/// would take a queued message before that.
+#[test]
+fn an_interrupt_before_pi_starts_on_a_prompt_takes_back_what_is_queued_behind_it() {
+    let mut adapter = steered_before_the_start();
+    assert_eq!(
+        send(&mut adapter, "stop", CommandBody::Interrupt),
+        [clear("stead-2"), abort("stop")]
+    );
+    assert!(send(&mut adapter, "cmd-3", steer("newer")).is_empty());
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &cleared("stead-2", &["wait"], &[]));
+    assert!(adapter.drain_outputs().is_empty());
+    assert_eq!(adapter.next_tick(), None);
+    let mut adapter = restart(&adapter);
+    // pi forgets an abort that comes even before it prepares the prompt, so it gets another one.
+    feed(&mut adapter, &[disposition("cmd-1", "started")]);
+    assert_eq!(records(&mut adapter), [abort("stead-3")]);
+    let lines = [
+        agent_start(),
+        user_end("go", 1),
+        entry("e1", "user", 1),
+        assistant_end(2, "aborted", json!([])),
+        settled(true),
+    ];
+    feed(&mut adapter, &lines);
+    let (events, written) = drain(&mut adapter);
+    let echoes = events.iter().filter(|event| {
+        matches!(&event.kind, EventKind::UserMessage { command_id, .. }
+            if *command_id != Some(CommandId::new("cmd-1")))
+    });
+    assert_eq!(echoes.count(), 0, "{events:?}");
+    assert_eq!(
+        events.last().map(|event| &event.kind),
+        Some(&finished(TurnOutcome::Interrupted).kind)
+    );
+    let again = [
+        (None, prompt_record("cmd-2", "wait", "steer")),
+        (
+            Some("cmd-3".to_owned()),
+            prompt_record("cmd-3", "newer", "steer"),
+        ),
+    ];
+    assert_eq!(written, again);
+    // The interrupt was for the Turn before.
+    feed(&mut adapter, &[disposition("cmd-2", "started")]);
+    assert!(records(&mut adapter).is_empty());
+}
+
+#[test]
+fn what_an_interrupt_took_back_is_sent_again_if_pi_refuses_the_prompt() {
+    let [emptied, answer] = cleared("stead-2", &["wait"], &[]);
+    let refused = refusal("cmd-1", "compaction cancelled");
+    // The refusal can overtake the answer.
+    for lines in [
+        [emptied.clone(), answer.clone(), refused.clone()],
+        [refused, emptied, answer],
+    ] {
+        let mut adapter = steered_before_the_start();
+        send(&mut adapter, "stop", CommandBody::Interrupt);
+        assert!(send(&mut adapter, "cmd-3", prompt("newer")).is_empty());
+        feed(&mut adapter, &lines[..2]);
+        assert!(records(&mut adapter).is_empty());
+        let mut adapter = restart(&adapter);
+        feed(&mut adapter, &lines[2..]);
+        let again = [
+            prompt_record("cmd-2", "wait", "steer"),
+            prompt_record("cmd-3", "newer", "followUp"),
+        ];
+        assert_eq!(records(&mut adapter), again);
+        // Neither is what was to be interrupted.
+        let lines = [
+            disposition("cmd-2", "started"),
+            agent_start(),
+            settled(false),
+            disposition("cmd-3", "started"),
+        ];
+        feed(&mut adapter, &lines);
+        assert!(records(&mut adapter).is_empty());
+    }
+}
+
+/// An abort lets pi go on to start the run, which takes the steer before a later `clear_queue`.
+#[test]
+fn an_interrupt_before_the_turn_waits_for_a_steer_but_not_for_the_prompt() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    send(&mut adapter, "cmd-2", steer("wait"));
+    assert!(send(&mut adapter, "stop", CommandBody::Interrupt).is_empty());
+    let queued = [queues(&["wait"], &[]), disposition("cmd-2", "queued")];
+    let stop = Some("stop".to_owned());
+    let taken_back = [(stop.clone(), clear("stead-2")), (stop, abort("stop"))];
+
+    let mut acknowledged = restart(&adapter);
+    feed(&mut acknowledged, &queued);
+    assert_eq!(drain(&mut acknowledged).1, taken_back);
+    feed(&mut acknowledged, &cleared("stead-2", &["wait"], &[]));
+    assert!(acknowledged.drain_outputs().is_empty());
+
+    // It doesn't wait long. If pi queues a steer only after that, it is taken back then.
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    send(&mut adapter, "cmd-2", steer("wait"));
+    send(&mut adapter, "cmd-3", steer("me too"));
+    assert!(send(&mut adapter, "stop", CommandBody::Interrupt).is_empty());
+    tick(&mut adapter, 10_000);
+    let deadline = adapter.next_tick().unwrap();
+    adapter.tick(deadline);
+    assert_eq!(drain(&mut adapter).1, taken_back);
+    feed(&mut adapter, &cleared("stead-2", &[], &[]));
+    let mut adapter = restart(&adapter);
+    feed(&mut adapter, &queued);
+    assert_eq!(records(&mut adapter), [clear("stead-3"), abort("stead-4")]);
+    feed(&mut adapter, &cleared("stead-3", &["wait"], &[]));
+    let queued = [queues(&["me too"], &[]), disposition("cmd-3", "queued")];
+    feed(&mut adapter, &queued);
+    assert_eq!(records(&mut adapter), [clear("stead-5"), abort("stead-6")]);
+    feed(&mut adapter, &cleared("stead-5", &["me too"], &[]));
+    let lines = [disposition("cmd-1", "started"), agent_start()];
+    feed(&mut adapter, &lines);
+    assert_eq!(records(&mut adapter), [abort("stead-7")]);
+    feed(&mut adapter, &[settled(true)]);
+    let again = [
+        prompt_record("cmd-2", "wait", "steer"),
+        prompt_record("cmd-3", "me too", "steer"),
+    ];
+    assert_eq!(records(&mut adapter), again);
+}
+
+#[test]
+fn a_message_sent_after_an_interrupt_stays_out_of_the_turn_that_pi_has_yet_to_start() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    send(&mut adapter, "stop", CommandBody::Interrupt);
+    assert_eq!(adapter.next_tick(), None);
+    assert!(send(&mut adapter, "cmd-2", steer("newer")).is_empty());
+    let mut started = restart(&adapter);
+    feed(&mut started, &[disposition("cmd-1", "started")]);
+    assert_eq!(records(&mut started), [abort("stead-2")]);
+    feed(&mut started, &[agent_start(), settled(true)]);
+    let newer = [prompt_record("cmd-2", "newer", "steer")];
+    assert_eq!(records(&mut started), newer);
+
+    // The prompt can also be an extension's command, which can run for long, so this doesn't wait
+    // long either.
+    tick(&mut adapter, 10_000);
+    let deadline = adapter.next_tick().unwrap();
+    adapter.tick(deadline);
+    assert_eq!(records(&mut adapter), newer);
+    // The interrupt wasn't for it, so it isn't stopped if it starts a Turn itself.
+    let mut handled = restart(&adapter);
+    feed(&mut handled, &[disposition("cmd-2", "started")]);
+    assert!(handled.drain_outputs().is_empty());
+    // It is taken back if pi was preparing the prompt after all.
+    let queued = [queues(&["newer"], &[]), disposition("cmd-2", "queued")];
+    feed(&mut adapter, &queued);
+    assert_eq!(records(&mut adapter), [clear("stead-2"), abort("stead-3")]);
+    feed(&mut adapter, &cleared("stead-2", &["newer"], &[]));
+    feed(&mut adapter, &[disposition("cmd-1", "started")]);
+    assert_eq!(records(&mut adapter), [abort("stead-4")]);
+    feed(&mut adapter, &[agent_start(), settled(true)]);
+    assert_eq!(records(&mut adapter), newer);
 }
 
 fn send_ignoring_events(adapter: &mut PiAdapter, id: &str, body: CommandBody) {
@@ -2019,6 +2194,7 @@ fn a_state_saved_before_withdrawals_existed_still_loads() {
         "withdrawals",
         "returned",
         "is_taking",
+        "interrupted",
         "due_abort",
         "answer_deadline",
     ] {

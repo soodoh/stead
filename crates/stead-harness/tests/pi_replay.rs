@@ -16,10 +16,11 @@ use stead_harness::pi::PiAdapter;
 
 use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
 
-const SCENARIOS: [&str; 12] = [
+const SCENARIOS: [&str; 13] = [
     "dialogs",
     "interrupt",
     "interrupt_compacting",
+    "interrupt_starting",
     "interrupt_tool",
     "rewind_and_fork",
     "sessions",
@@ -117,7 +118,12 @@ fn check_events(transcript: &Transcript, events: &[Event]) {
         }
     }
     // In these, a model also answered in the Turn that is interrupted.
-    let interrupts_later = ["dialogs", "interrupt_compacting", "interrupt_tool"];
+    let interrupts_later = [
+        "dialogs",
+        "interrupt_compacting",
+        "interrupt_starting",
+        "interrupt_tool",
+    ];
     if !interrupts_later.contains(&transcript.scenario.as_str()) {
         assert_eq!(usages, answered, "{name}");
     }
@@ -176,6 +182,15 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 let echoes = echoes_by_turn(&events);
                 assert_eq!(echoes, [vec!["cmd-1", "cmd-2"], vec!["cmd-3"]], "{name}");
                 assert_eq!(outcomes(&events), [Interrupted, Completed], "{name}");
+            }
+            "interrupt_starting" => {
+                // pi still compacted for the second prompt when it queued the first steer. Neither
+                // that one nor the one sent after the interrupt is read in the interrupted Turn.
+                let echoes = echoes_by_turn(&events);
+                let expected = [vec!["cmd-1"], vec!["cmd-3"], vec!["cmd-4", "cmd-6"]];
+                assert_eq!(echoes, expected, "{name}");
+                let expected = [Interrupted, Interrupted, Completed];
+                assert_eq!(outcomes(&events), expected, "{name}");
             }
             "withdraw_steer" => {
                 // The others are read once each, in the order they were sent.

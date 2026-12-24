@@ -31,7 +31,8 @@
 //! pi gives the messages it hasn't taken back only all together, with `clear_queue`. To withdraw
 //! one, the adapter has them all given back and sends the others again. An interrupt has them
 //! given back too: pi would otherwise add the next one to the session and stop without answering
-//! it.
+//! it. That goes for one queued behind a prompt that pi still prepares, such as by compacting the
+//! context: pi carries the abort out only once the run starts, and takes the message before.
 //!
 //! Three things keep a message from being lost or read twice:
 //!
@@ -117,10 +118,8 @@ pub struct PiAdapter {
     /// What was used since the last Turn ended. pi can compact the context for a prompt before it
     /// starts on it.
     usage: UsageTotal,
-    /// Whether the running Turn is being interrupted.
+    /// Whether the Turn that pi runs, or is known to prepare, is being interrupted.
     interrupting: bool,
-    /// Whether the next Turn is to be interrupted as soon as pi has started it.
-    interrupt_due: bool,
     message: Option<StreamingMessage>,
     held: Option<HeldMessage>,
     /// The entry of the last assistant message.
@@ -143,7 +142,12 @@ pub struct PiAdapter {
     /// or the end of a step, until the model answers.
     #[serde(default)]
     is_taking: bool,
-    /// An interrupt that waits until pi has acknowledged every message.
+    /// Messages that an interrupt came after, but that pi has yet to say what it does with. A Turn
+    /// that one of them starts is to be interrupted too.
+    #[serde(default)]
+    interrupted: Vec<CommandId>,
+    /// An interrupt that waits until pi has acknowledged the messages it may have to give back, or
+    /// takes too long to.
     #[serde(default)]
     due_abort: Option<Abort>,
     /// When to stop waiting for pi to acknowledge what it was sent. It is set by the first tick
@@ -442,7 +446,6 @@ impl PiAdapter {
             turn: None,
             usage: UsageTotal::default(),
             interrupting: false,
-            interrupt_due: false,
             message: None,
             held: None,
             calls_anchor: None,
@@ -453,6 +456,7 @@ impl PiAdapter {
             withdrawals: Vec::new(),
             returned: Vec::new(),
             is_taking: false,
+            interrupted: Vec::new(),
             due_abort: None,
             answer_deadline: None,
         };
@@ -657,7 +661,10 @@ impl PiAdapter {
         {
             self.prompts[at].answered = true;
             self.handle_prompt_response(at, result);
-            self.interrupt_due &= self.is_turn_due();
+            self.interrupted
+                .retain(|interrupted| interrupted.as_str() != id);
+            self.interrupting &= self.may_be_running();
+            self.interrupt_starting();
             self.reclaim_queued();
         } else if let Some(request) = self.requests.remove(&id) {
             self.handle_request_response(request, result);
@@ -700,10 +707,11 @@ impl PiAdapter {
         match disposition {
             Some("started") => {
                 let command_id = self.prompts[at].command_id.clone();
-                self.next_messages.push_back(Some(command_id));
-                if std::mem::take(&mut self.interrupt_due) {
+                self.next_messages.push_back(Some(command_id.clone()));
+                // The others can only be queued into the Turn that starts now.
+                if std::mem::take(&mut self.interrupted).contains(&command_id) {
                     self.interrupting = true;
-                    self.due_abort = Some(Abort { command_id: None });
+                    self.due_abort.get_or_insert(Abort { command_id: None });
                 }
                 return;
             }
@@ -786,7 +794,7 @@ impl PiAdapter {
                     self.take_back(queues);
                 }
                 // Only the messages that were on their way back made it look busy.
-                self.interrupting &= self.turn.is_some() || !self.next_messages.is_empty();
+                self.interrupting &= self.may_be_running();
             }
             Request::Rewind => match self.exclusive.take() {
                 Some(Exclusive::Rewind { error: failed }) => error = error.or(failed),
@@ -945,7 +953,7 @@ impl PiAdapter {
 
     fn open_dialog(&mut self, id: String, dialog: Dialog) {
         // An aborted tool may go on to its next question, and pi can't stop before it is answered.
-        if self.interrupting || self.interrupt_due {
+        if self.interrupting || !self.interrupted.is_empty() {
             return self.write_own(&wire::cancel_dialog(&id));
         }
         self.emit(None, dialog.question(&id));
@@ -1031,6 +1039,7 @@ impl PiAdapter {
         // Not in `end_turn`, which also ends the Turn of a message that never got to the model. pi
         // can have started on another one by then.
         self.interrupting = false;
+        self.interrupted.clear();
         self.is_taking = false;
         self.due_abort = None;
         self.reclaim_queued();
@@ -1169,7 +1178,7 @@ impl PiAdapter {
         let is_it = |command: &Command| command.id == *steer && is_message(&command.body);
         if let Some(at) = self.deferred.iter().position(is_it) {
             self.deferred.remove(at);
-            self.interrupt_due &= self.is_turn_due();
+            self.interrupted.retain(|interrupted| interrupted != steer);
             return true;
         }
         false
@@ -1375,6 +1384,7 @@ impl PiAdapter {
         let mut withdrawals = self.withdrawals.iter();
         self.exclusive.is_none()
             && !self.interrupting
+            && !self.awaits_interrupted_start()
             && withdrawals.all(|w| w.asked || self.is_overdue(&w.steer))
             && !(self.is_taking && !self.returned.is_empty())
     }
@@ -1384,10 +1394,35 @@ impl PiAdapter {
         self.prompts.iter().all(|prompt| prompt.answered)
     }
 
-    /// Whether a message is still to be acknowledged that is worth waiting for.
-    fn awaits_answers(&self) -> bool {
+    /// Whether a message is still to be acknowledged, other than one that is overdue.
+    fn awaits_timely_answers(&self) -> bool {
         let mut prompts = self.prompts.iter();
         prompts.any(|prompt| !prompt.answered && !prompt.is_overdue)
+    }
+
+    /// The messages that pi can have queued without having said so.
+    fn possibly_queued(&self) -> impl Iterator<Item = &Prompt> {
+        // Without a run, pi prepares the first one. It says so only when it starts on it.
+        let is_starting = self.turn.is_none() && self.next_messages.is_empty();
+        let unanswered = self.prompts.iter().filter(|prompt| !prompt.answered);
+        unanswered.skip(usize::from(is_starting))
+    }
+
+    /// Whether an interrupt has to wait for acknowledgements.
+    fn holds_up_abort(&self) -> bool {
+        self.possibly_queued().any(|prompt| !prompt.is_overdue)
+    }
+
+    /// Whether pi may be about to start a Turn that is to be interrupted. It would add a message
+    /// that comes now to that Turn unanswered.
+    fn awaits_interrupted_start(&self) -> bool {
+        let mut prompts = self.prompts.iter();
+        prompts.any(|p| !p.answered && !p.is_overdue && self.interrupted.contains(&p.command_id))
+    }
+
+    /// Whether pi is running or may be preparing to.
+    fn may_be_running(&self) -> bool {
+        self.turn.is_some() || !self.next_messages.is_empty() || !self.has_answered_all()
     }
 
     fn is_overdue(&self, id: &CommandId) -> bool {
@@ -1395,10 +1430,14 @@ impl PiAdapter {
         prompts.any(|p| p.command_id == *id && !p.answered && p.is_overdue)
     }
 
-    /// Whether an interrupt or a withdrawal waits for pi to acknowledge messages.
+    /// Whether something waits for pi to acknowledge messages.
     fn is_held_up(&self) -> bool {
         let mut withdrawals = self.withdrawals.iter();
-        self.awaits_answers() && (self.due_abort.is_some() || withdrawals.any(|w| !w.asked))
+        let mut deferred = self.deferred.iter();
+        let has_unsent = !self.returned.is_empty() || deferred.any(|c| is_message(&c.body));
+        self.due_abort.is_some() && self.holds_up_abort()
+            || self.awaits_timely_answers() && withdrawals.any(|w| !w.asked)
+            || self.awaits_interrupted_start() && has_unsent && !self.interrupting
     }
 
     /// Whether pi can be sent a command now rather than once it is done with something else.
@@ -1417,7 +1456,7 @@ impl PiAdapter {
 
     /// Sends everything that waited and no longer has to.
     fn send_deferred(&mut self) {
-        if !self.awaits_answers()
+        if !self.holds_up_abort()
             && let Some(abort) = self.due_abort.take()
         {
             self.abort(abort, Vec::new());
@@ -1450,7 +1489,7 @@ impl PiAdapter {
 
     /// Has pi give back the messages it hasn't taken if one of them is to be withdrawn.
     fn clear_for_withdrawals(&mut self) {
-        if self.exclusive.is_some() || self.is_taking || self.awaits_answers() {
+        if self.exclusive.is_some() || self.is_taking || self.awaits_timely_answers() {
             return;
         }
         // It can't give back one that it hasn't acknowledged.
@@ -1530,18 +1569,41 @@ impl PiAdapter {
         self.resend_returned();
     }
 
-    /// Whether a prompt that pi hasn't started on may still start a Turn.
-    fn is_turn_due(&self) -> bool {
-        let starts_turn = |command: &Command| is_message(&command.body);
-        self.turn.is_none() && (!self.has_answered_all() || self.deferred.iter().any(starts_turn))
+    /// Whether pi holds messages behind a prompt that it still prepares. It queues them only while
+    /// it works on another.
+    fn has_queued_before_start(&self) -> bool {
+        self.turn.is_none() && self.has_queued() && !self.has_answered_all()
     }
 
-    /// Aborts whatever pi is doing, once pi has acknowledged the messages sent into the running
-    /// Turn or takes too long to. A Turn that is still to come is aborted again once pi has started it, because pi
-    /// forgets an abort that comes before.
+    fn has_queued(&self) -> bool {
+        !self.steering.0.is_empty() || !self.follow_up.0.is_empty()
+    }
+
+    /// Interrupts the Turn that pi prepares again, if pi has queued a message into it since.
+    fn interrupt_starting(&mut self) {
+        let mut prompts = self.prompts.iter();
+        let is_due = prompts.any(|p| !p.answered && self.interrupted.contains(&p.command_id));
+        if is_due && self.has_queued_before_start() {
+            self.interrupting = true;
+            if self.exclusive.is_none() {
+                self.due_abort.get_or_insert(Abort { command_id: None });
+            }
+        }
+    }
+
+    /// Aborts whatever pi is doing, once pi has acknowledged the messages sent into the Turn or
+    /// takes too long to. A Turn that is still to come is aborted again once pi has started it,
+    /// because pi forgets an abort that comes before it prepares the prompt.
     fn interrupt(&mut self, id: CommandId) {
-        self.interrupting = self.turn.is_some() || !self.next_messages.is_empty();
-        self.interrupt_due = self.is_turn_due();
+        self.interrupting =
+            self.turn.is_some() || !self.next_messages.is_empty() || self.has_queued_before_start();
+        self.interrupted.clear();
+        if self.turn.is_none() {
+            let unanswered = self.prompts.iter().filter(|prompt| !prompt.answered);
+            let deferred = self.deferred.iter().filter(|c| is_message(&c.body));
+            let ids = unanswered.map(|prompt| &prompt.command_id);
+            self.interrupted = ids.chain(deferred.map(|c| &c.id)).cloned().collect();
+        }
         // pi can't stop while a tool waits for an answer, so they are closed with it.
         let mut bytes = Vec::new();
         for open in std::mem::take(&mut self.dialogs) {
@@ -1553,7 +1615,7 @@ impl PiAdapter {
         let abort = Abort {
             command_id: Some(id),
         };
-        if self.interrupting && self.awaits_answers() && !is_repeated {
+        if self.holds_up_abort() && !is_repeated {
             self.due_abort = Some(abort);
             if !bytes.is_empty() {
                 self.outputs.push_back(AdapterOutput::write_protocol(bytes));
@@ -1566,9 +1628,9 @@ impl PiAdapter {
     /// Writes an `abort` behind these `bytes`, after having pi give back the messages it would
     /// add to the session unanswered.
     fn abort(&mut self, Abort { command_id }: Abort, mut bytes: Vec<u8>) {
-        let has_queued = !self.steering.0.is_empty() || !self.follow_up.0.is_empty();
-        if self.interrupting && self.exclusive.is_none() && (has_queued || !self.has_answered_all())
-        {
+        let has_queued =
+            self.interrupting && self.has_queued() || self.possibly_queued().next().is_some();
+        if has_queued && self.exclusive.is_none() {
             let clear_id = self.own_id();
             bytes.extend(jsonl::line(&wire::clear_queue(&clear_id)));
             self.requests.insert(clear_id, Request::ClearQueues);
