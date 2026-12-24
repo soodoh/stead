@@ -2131,10 +2131,15 @@ fn a_1x_report_after_a_stopped_step_starts_a_turn_despite_an_earlier_one_during_
     }
 }
 
-/// Adds a prompt to a 1.x session at `time`, a step made at `time + 1` whose call the user rejects
-/// at `time + 3`, and a second prompt sent at `time + 2`, while the step waited for the user.
-fn prompt_during_a_rejection_in_1x(home: &Home, session: &NativeSessionId, time: i64) {
-    stop_in_1x(home, session, time, &TurnOutcome::Interrupted);
+/// Adds a prompt to a 1.x session at `time`, a step that stops opencode with `outcome`, and a
+/// second prompt sent at `time + 2`, while the step ran.
+fn prompt_during_a_stopped_step_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    time: i64,
+    outcome: &TurnOutcome,
+) {
+    stop_in_1x(home, session, time, outcome);
     say_in_1x(
         home,
         session,
@@ -2144,48 +2149,144 @@ fn prompt_during_a_rejection_in_1x(home: &Home, session: &NativeSessionId, time:
     );
 }
 
+/// The prompts of each Turn of `events`, which start at a Turn.
+fn prompts_by_turn(events: &[SessionEvent]) -> Vec<Vec<&str>> {
+    events
+        .split_inclusive(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
+        .map(prompts)
+        .collect()
+}
+
 #[test]
-fn a_1x_report_after_a_rejection_starts_a_turn_despite_a_prompt_sent_before_it() {
+fn a_1x_prompt_that_nothing_answers_after_a_stopped_step_stays_in_a_finished_turn() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        // The prompt only joined the run that the step then ended.
+        prompt_during_a_stopped_step_in_1x(&home, &main, time, &outcome);
+        set_1x_updated(&home, time);
+
+        let events = home.read(&main);
+        assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
+        assert_eq!(outcomes(&events[before..]), [outcome]);
+        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+        assert!(!is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_prompt_sent_after_a_stopped_step_ended_starts_its_own_turn() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        prompt_during_a_stopped_step_in_1x(&home, &main, time, &outcome);
+        say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+        answer_in_1x(&home, &main, "answer", time + 11);
+
+        let events = home.read(&main);
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [vec!["first", "meanwhile"], vec!["next"]]
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [outcome, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_report_after_a_stopped_step_starts_a_turn_despite_a_prompt_sent_before_it() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        prompt_during_a_stopped_step_in_1x(&home, &main, time, &outcome);
+        report_in_1x(&home, &main, "report", time + 10);
+        set_1x_updated(&home, time);
+
+        // The report woke the session, which has yet to answer it.
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
+        assert!(is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+
+        answer_in_1x(&home, &main, "answer", time + 11);
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [outcome, TurnOutcome::Completed]
+        );
+        // The stopped step ended the run that the second prompt had joined.
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [vec!["first", "meanwhile"], vec![]]
+        );
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_report_during_a_stopped_step_does_not_split_its_turn() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let time = now();
+        prompt_during_a_stopped_step_in_1x(&home, &main, time, &outcome);
+        let unreported = home.read(&main);
+        report_in_1x(&home, &main, "report", time + 2);
+
+        assert_eq!(home.read(&main), unreported);
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_prompt_sent_after_the_rejection_but_before_its_step_ended_joins_its_turn() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
     let time = now();
-    prompt_during_a_rejection_in_1x(&home, &main, time);
-    report_in_1x(&home, &main, "report", time + 10);
+    stop_in_1x(&home, &main, time, &TurnOutcome::Interrupted);
+    // Another call kept the step running after the user turned one down.
+    home.execute(&format!(
+        "UPDATE message SET data = json_set(data, '$.time.completed', {time} + 60) \
+         WHERE id = 'msg_stopped'"
+    ));
+    say_in_1x(
+        &home,
+        &main,
+        "meanwhile",
+        time + 10,
+        &json!({"role": "user"}),
+    );
     set_1x_updated(&home, time);
 
-    // The report woke the session, which has yet to answer it.
     let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
     assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
-    assert!(is_listed_as_being_written(&home, &main));
+    assert!(!is_listed_as_being_written(&home, &main));
     check_home(&home.reader());
 
-    answer_in_1x(&home, &main, "answer", time + 11);
+    // A report that wakes the session starts a Turn without the prompt.
+    report_in_1x(&home, &main, "report", time + 70);
+    answer_in_1x(&home, &main, "answer", time + 71);
     let events = home.read(&main);
+    assert_eq!(
+        prompts_by_turn(&events[before..]),
+        [vec!["first", "meanwhile"], vec![]]
+    );
     assert_eq!(
         outcomes(&events[before..]),
         [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
-    // The rejection ended the run that the second prompt had joined.
-    let told = shape(&events[before..]);
-    let ended = told
-        .iter()
-        .position(|kind| kind == "turn_finished")
-        .unwrap();
-    assert_eq!(prompts(&events[before..][..ended]), ["first", "meanwhile"]);
-    check_home(&home.reader());
-}
-
-#[test]
-fn a_1x_report_during_a_rejected_step_does_not_split_its_turn() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let time = now();
-    prompt_during_a_rejection_in_1x(&home, &main, time);
-    let unreported = home.read(&main);
-    report_in_1x(&home, &main, "report", time + 2);
-
-    assert_eq!(home.read(&main), unreported);
     check_home(&home.reader());
 }
 
