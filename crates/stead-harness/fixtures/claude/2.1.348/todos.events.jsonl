@@ -22,8 +22,8 @@
 {"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"lier ones."}
 {"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000059"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"TaskCreate","tool_kind":"other","input":{"description":"Task named alpha","subject":"alpha"},"title":"Task named alpha"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000071"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"TaskCreate","tool_kind":"other","input":{"description":"Task named beta","subject":"beta"},"title":"Task named beta"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000059"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"TaskCreate","tool_kind":"other","input":{"subject":"alpha","description":"Task named alpha"},"title":"Task named alpha"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000071"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"TaskCreate","tool_kind":"other","input":{"subject":"beta","description":"Task named beta"},"title":"Task named beta"}
 {"type":"context_usage","used_tokens":3925}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000075"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Task #1 created successfully: alpha"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000075"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Task #1 created successfully: alpha"}
@@ -31,17 +31,17 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000076"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"Task #2 created successfully: beta"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000076"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":"Task #2 created successfully: beta"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000076"},"type":"todo_updated","items":[{"text":"alpha","status":"pending"},{"text":"beta","status":"pending"}]}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000087"},"type":"tool_call_started","call_id":"toolu_0003","tool_name":"TaskUpdate","tool_kind":"other","input":{"status":"in_progress","taskId":"1"},"title":"TaskUpdate"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000087"},"type":"tool_call_started","call_id":"toolu_0003","tool_name":"TaskUpdate","tool_kind":"other","input":{"taskId":"1","status":"in_progress"},"title":"TaskUpdate"}
 {"type":"context_usage","used_tokens":4089}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000091"},"type":"tool_output_delta","call_id":"toolu_0003","delta":"Updated task #1 status"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000091"},"type":"tool_call_finished","call_id":"toolu_0003","status":"completed","result":"Updated task #1 status"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000091"},"type":"todo_updated","items":[{"text":"alpha","status":"in_progress"},{"text":"beta","status":"pending"}]}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000102"},"type":"tool_call_started","call_id":"toolu_0004","tool_name":"TaskUpdate","tool_kind":"other","input":{"status":"completed","taskId":"1"},"title":"TaskUpdate"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000102"},"type":"tool_call_started","call_id":"toolu_0004","tool_name":"TaskUpdate","tool_kind":"other","input":{"taskId":"1","status":"completed"},"title":"TaskUpdate"}
 {"type":"context_usage","used_tokens":4177}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000106"},"type":"tool_output_delta","call_id":"toolu_0004","delta":"Updated task #1 status"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000106"},"type":"tool_call_finished","call_id":"toolu_0004","status":"completed","result":"Updated task #1 status"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000106"},"type":"todo_updated","items":[{"text":"alpha","status":"completed"},{"text":"beta","status":"pending"}]}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000116"},"type":"tool_call_started","call_id":"toolu_0005","tool_name":"TaskUpdate","tool_kind":"other","input":{"status":"deleted","taskId":"2"},"title":"TaskUpdate"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000116"},"type":"tool_call_started","call_id":"toolu_0005","tool_name":"TaskUpdate","tool_kind":"other","input":{"taskId":"2","status":"deleted"},"title":"TaskUpdate"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000118"},"type":"tool_output_delta","call_id":"toolu_0005","delta":"Updated task #2 deleted"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000118"},"type":"tool_call_finished","call_id":"toolu_0005","status":"completed","result":"Updated task #2 deleted"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000118"},"type":"todo_updated","items":[{"text":"alpha","status":"completed"}]}

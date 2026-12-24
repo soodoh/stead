@@ -175,7 +175,9 @@ pub enum CommandBody {
     AnswerQuestion {
         /// The request.
         request_id: RequestId,
-        /// One answer per question.
+        /// One answer per question, also to one the user skips. If they don't pass
+        /// [`Adapter::check_answers`](crate::adapter::Adapter::check_answers), the question
+        /// stays open.
         answers: Vec<QuestionAnswer>,
     },
     /// Closes a [`QuestionAsked`](crate::event::EventKind::QuestionAsked) without an answer,

@@ -107,11 +107,16 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
 /// Unlike a Claude transcript, the session files keep their clocks, which the reader reports.
 /// The model provider's request ids and reasoning payloads are blanked. So are the prompts
 /// Copilot wrote for the model, which describe the recording machine and are GitHub's text.
+///
+/// `committed` is the other files of the same home. The new identifiers get the placeholders
+/// that those don't use.
 pub fn copilot_files(
     files: &[(String, String)],
+    committed: &[(String, String)],
     literals: &[Literal],
 ) -> Result<Vec<(String, String)>, String> {
     let mut scrubber = Scrubber::new(literals);
+    scrubber.keep_placeholders(committed);
     let mut scrubbed = Vec::new();
     for (name, text) in files {
         let text = if name.ends_with(".jsonl") {
@@ -171,6 +176,9 @@ fn copilot_blanked(kind: &str, path: &[String], key: &str, value: &str) -> Optio
 /// and the member's name and value.
 type Blank<'a> = dyn Fn(&Value, &[String], &str, &str) -> Option<String> + 'a;
 
+/// What a uuid's placeholder starts with, before its number.
+const UUID_PLACEHOLDER: &str = "00000000-0000-4000-8000-";
+
 struct Scrubber<'a> {
     literals: &'a [Literal],
     kept_uuids: BTreeSet<String>,
@@ -220,6 +228,17 @@ impl<'a> Scrubber<'a> {
             placeholders: BTreeMap::new(),
             counts: BTreeMap::new(),
             fragments: BTreeMap::new(),
+        }
+    }
+
+    /// Keeps the uuid placeholders in `files`, so that no new identifier is given one of them.
+    fn keep_placeholders(&mut self, files: &[(String, String)]) {
+        for text in files.iter().flat_map(|(name, text)| [name, text]) {
+            for (at, _) in text.match_indices(UUID_PLACEHOLDER) {
+                if let Some(found) = uuid_at(text, at) {
+                    self.kept_uuids.insert(text[found].to_owned());
+                }
+            }
         }
     }
 
@@ -401,10 +420,15 @@ impl<'a> Scrubber<'a> {
             return placeholder.clone();
         }
         let count = self.counts.entry(kind).or_default();
-        *count += 1;
-        let placeholder = match kind {
-            "uuid" => format!("00000000-0000-4000-8000-{count:012}"),
-            prefix => format!("{prefix}{count:04}"),
+        let placeholder = loop {
+            *count += 1;
+            let placeholder = match kind {
+                "uuid" => format!("{UUID_PLACEHOLDER}{count:012}"),
+                prefix => format!("{prefix}{count:04}"),
+            };
+            if !self.kept_uuids.contains(&placeholder) {
+                break placeholder;
+            }
         };
         self.placeholders.insert(id.to_owned(), placeholder.clone());
         placeholder
@@ -829,8 +853,8 @@ mod tests {
             ),
         ];
         let literals = [literal("/tmp/rec-1/work", "/work")];
-        let scrubbed = copilot_files(&files, &literals).unwrap();
-        assert_eq!(copilot_files(&scrubbed, &literals).unwrap(), scrubbed);
+        let scrubbed = copilot_files(&files, &[], &literals).unwrap();
+        assert_eq!(copilot_files(&scrubbed, &[], &literals).unwrap(), scrubbed);
         let id = "00000000-0000-4000-8000-000000000001";
         assert_eq!(
             scrubbed,
@@ -853,6 +877,27 @@ mod tests {
                     format!("id: {id}\ncwd: /work\n"),
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn a_new_copilot_session_takes_the_placeholders_the_committed_ones_do_not() {
+        let session = |id: &str| (format!("{id}/workspace.yaml"), format!("id: {id}\n"));
+        let committed = [session("00000000-0000-4000-8000-000000000002")];
+        let new = [
+            session("e5d18f9b-c993-4e60-91b3-803f7b0531cd"),
+            session("f6e29a0c-da04-4f71-a2c4-914a8c1642de"),
+        ];
+        assert_eq!(
+            copilot_files(&new, &committed, &[]).unwrap(),
+            [
+                session("00000000-0000-4000-8000-000000000001"),
+                session("00000000-0000-4000-8000-000000000003"),
+            ]
+        );
+        assert_eq!(
+            copilot_files(&committed, &committed, &[]).unwrap(),
+            committed
         );
     }
 
@@ -879,10 +924,9 @@ mod tests {
                     files.push((name, std::fs::read_to_string(&file).unwrap()));
                 }
             }
-            // The order they were recorded in: session ids are numbered as they appear.
             files.sort();
             assert_eq!(
-                copilot_files(&files, &[]).unwrap(),
+                copilot_files(&files, &files, &[]).unwrap(),
                 files,
                 "{}",
                 sessions.display()

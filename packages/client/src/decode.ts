@@ -13,6 +13,7 @@ import type {
 	Origin,
 	Patch,
 	ProfileSwitch,
+	PromptDefault,
 	QuestionChoice,
 	QuestionPrompt,
 	Resolution,
@@ -155,16 +156,17 @@ export function decodeResolution(value: unknown): Resolution | undefined {
 	if (!isJsonValue(value.answer)) {
 		return undefined;
 	}
-	if (
-		value.device_id !== undefined &&
-		value.device_id !== null &&
-		typeof value.device_id !== "string"
-	) {
+	const deviceId = decodeOptionalString(value.device_id);
+	const threadId = decodeOptionalString(value.thread_id);
+	if (!deviceId.ok || !threadId.ok) {
 		return undefined;
 	}
 	const out: Resolution = { answer: cloneJson(value.answer) };
-	if (typeof value.device_id === "string") {
-		out.device_id = value.device_id;
+	if (deviceId.value !== undefined) {
+		out.device_id = deviceId.value;
+	}
+	if (threadId.value !== undefined) {
+		out.thread_id = threadId.value;
 	}
 	return out;
 }
@@ -205,16 +207,22 @@ function decodeTurnOutcome(value: unknown): TurnOutcome | undefined {
 	}
 }
 
-function decodeOptionalString(
+type DecodedOptional<T> = { ok: true; value: T | undefined } | { ok: false };
+
+/** Decodes a value that may be absent or `null`. */
+function decodeOptional<T>(
 	value: unknown,
-): { ok: true; value: string | undefined } | { ok: false } {
+	decode: (value: unknown) => T | undefined,
+): DecodedOptional<T> {
 	if (value === undefined || value === null) {
 		return { ok: true, value: undefined };
 	}
-	if (typeof value === "string") {
-		return { ok: true, value };
-	}
-	return { ok: false };
+	const decoded = decode(value);
+	return decoded !== undefined ? { ok: true, value: decoded } : { ok: false };
+}
+
+function decodeOptionalString(value: unknown): DecodedOptional<string> {
+	return decodeOptional(value, decodeString);
 }
 
 /** Whether `value` is one of an enum's names. */
@@ -248,6 +256,10 @@ function decodeString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
+function decodeU32(value: unknown): number | undefined {
+	return isU32(value) ? value : undefined;
+}
+
 function decodeTodo(value: unknown): Todo | undefined {
 	return isRecord(value) &&
 		typeof value.text === "string" &&
@@ -257,39 +269,76 @@ function decodeTodo(value: unknown): Todo | undefined {
 }
 
 function decodeQuestionChoice(value: unknown): QuestionChoice | undefined {
-	if (!isRecord(value) || typeof value.label !== "string") {
+	if (
+		!isRecord(value) ||
+		typeof value.id !== "string" ||
+		typeof value.label !== "string"
+	) {
 		return undefined;
 	}
 	const description = decodeOptionalString(value.description);
-	if (!description.ok) {
+	const preview = decodeOptionalString(value.preview);
+	if (!description.ok || !preview.ok) {
 		return undefined;
 	}
 	return {
+		id: value.id,
 		label: value.label,
 		...(description.value !== undefined
 			? { description: description.value }
 			: {}),
+		...(preview.value !== undefined ? { preview: preview.value } : {}),
 	};
+}
+
+function decodePromptDefault(value: unknown): PromptDefault | undefined {
+	if (!isRecord(value)) {
+		return undefined;
+	}
+	switch (value.type) {
+		case "text":
+			return typeof value.text === "string"
+				? { type: "text", text: value.text }
+				: undefined;
+		case "choices": {
+			const choices = decodeArray(value.choices, decodeString);
+			return choices !== undefined ? { type: "choices", choices } : undefined;
+		}
+		default:
+			return undefined;
+	}
 }
 
 function decodeQuestionPrompt(value: unknown): QuestionPrompt | undefined {
 	if (
 		!isRecord(value) ||
+		typeof value.id !== "string" ||
 		typeof value.text !== "string" ||
-		typeof value.multi_select !== "boolean"
+		typeof value.multi_select !== "boolean" ||
+		typeof value.free_text !== "boolean" ||
+		typeof value.required !== "boolean"
 	) {
 		return undefined;
 	}
 	const header = decodeOptionalString(value.header);
 	const choices = decodeArray(value.choices, decodeQuestionChoice);
-	if (!header.ok || choices === undefined) {
+	const preset = decodeOptional(value.default, decodePromptDefault);
+	const min = decodeOptional(value.min_choices, decodeU32);
+	const max = decodeOptional(value.max_choices, decodeU32);
+	if (!header.ok || choices === undefined || !preset.ok || !min.ok || !max.ok) {
 		return undefined;
 	}
 	return {
+		id: value.id,
 		...(header.value !== undefined ? { header: header.value } : {}),
 		text: value.text,
 		choices,
 		multi_select: value.multi_select,
+		free_text: value.free_text,
+		required: value.required,
+		...(preset.value !== undefined ? { default: preset.value } : {}),
+		...(min.value !== undefined ? { min_choices: min.value } : {}),
+		...(max.value !== undefined ? { max_choices: max.value } : {}),
 	};
 }
 
@@ -446,9 +495,22 @@ export function decodeItem(value: unknown): Item | undefined {
 		}
 		case "question": {
 			const prompts = decodeArray(value.prompts, decodeQuestionPrompt);
-			return typeof value.request_id === "string" && prompts !== undefined
-				? { ...common, type: "question", request_id: value.request_id, prompts }
-				: undefined;
+			// A question blocks unless it says otherwise.
+			const { blocking = true } = value;
+			if (
+				typeof value.request_id !== "string" ||
+				prompts === undefined ||
+				typeof blocking !== "boolean"
+			) {
+				return undefined;
+			}
+			return {
+				...common,
+				type: "question",
+				request_id: value.request_id,
+				prompts,
+				blocking,
+			};
 		}
 		case "plan":
 			return typeof value.text === "string"

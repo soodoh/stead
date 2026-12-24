@@ -53,7 +53,10 @@ fn new_session_launches_print_mode_at_full_access_with_its_id_upfront() {
 
     assert_eq!(spec.binary, PathBuf::from("claude"));
     assert_eq!(spec.cwd, PathBuf::from("/work"));
-    assert!(spec.env.is_empty());
+    // Claude isn't told to give options a preview, or in which format, without it.
+    let previews = ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "markdown");
+    let env = spec.env.iter().map(|(name, value)| (&**name, &**value));
+    assert_eq!(env.collect::<Vec<_>>(), [previews]);
     assert!(spec.home_files.is_empty());
     let mut expected = WIRE_FLAGS.to_vec();
     expected.extend(["--permission-mode", "bypassPermissions"]);
@@ -107,16 +110,19 @@ fn launch_applies_the_profile_without_letting_it_override_the_wire_flags() {
         .with_binary("/opt/claude")
         .with_home_dir("/homes/work");
     request.profile.extra_args = vec!["--model".to_owned(), "haiku".to_owned()];
-    request
-        .profile
-        .env
-        .insert("FOO".to_owned(), "bar".to_owned());
+    let previews = "CLAUDE_CODE_QUESTION_PREVIEW_FORMAT";
+    request.profile.env.extend([
+        ("FOO".to_owned(), "bar".to_owned()),
+        (previews.to_owned(), "html".to_owned()),
+    ]);
     let spec = adapter().headless_launch_spec(&request).unwrap();
 
     assert_eq!(spec.binary, PathBuf::from("/opt/claude"));
     // Claude lets the last repeated flag win, so the adapter's own flags come last.
     assert_eq!(spec.args[..3], ["--model", "haiku", "-p"]);
     assert_eq!(spec.env["FOO"], "bar");
+    // The question model holds Markdown.
+    assert_eq!(spec.env[previews], "markdown");
     assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
 }
 

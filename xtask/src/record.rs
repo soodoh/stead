@@ -267,6 +267,28 @@ const SCENARIOS: &[Scenario] = &[
         ]],
         ..BASIC
     },
+    // A question whose options have previews, in the format that the launch asks for.
+    Scenario {
+        name: "question_previews",
+        tools: "AskUserQuestion",
+        processes: &[&[
+            // The model could give previews unasked, so this shows that it was told about them.
+            turn(
+                "Does the description of your question tool say in which format the content of a \
+                 preview is rendered? Reply with the name of that format only, or with the word \
+                 unstated.",
+            ),
+            Turn {
+                answers: &[Answer::Question(&[(&["2"], None)])],
+                ..turn(
+                    "Ask me with your question tool how to print a greeting: Python or Rust, one \
+                     answer. Give each option a preview: a short code snippet that does it. Then \
+                     reply with my answer and nothing else.",
+                )
+            },
+        ]],
+        ..BASIC
+    },
     // A plan that is sent back once and then approved, at a level set while planning.
     Scenario {
         name: "plan_mode",
@@ -587,18 +609,19 @@ impl<'a> Recording<'a> {
             .map_err(|err| err.to_string())?;
 
         let mut command = Process::new(&spec.binary);
+        // A Claude session this runs inside of must not leak into the recorded one. This comes
+        // first, because the launch sets such variables too.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(is_from_a_parent_session) {
+                command.env_remove(name);
+            }
+        }
         command
             .args(&spec.args)
             .envs(&spec.env)
             .current_dir(&spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        // A Claude session this runs inside of must not leak into the recorded one.
-        for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(is_from_a_parent_session) {
-                command.env_remove(name);
-            }
-        }
         let mut child = command
             .spawn()
             .map_err(|err| format!("{}: {err}", spec.binary.display()))?;
