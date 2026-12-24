@@ -3,13 +3,14 @@
 
 mod common;
 
+use std::fs;
 use std::process::Command;
 
 use common::e2e::{E2e, kill};
 use common::pty::Pty;
 use common::wait_for;
 use stead_cli::terminal_io::TerminalIo;
-use stead_fake_harness::{Action, Scenario, TurnSpec};
+use stead_fake_harness::{Action, HoldSpec, Scenario, TurnSpec};
 use vt100::MouseProtocolMode;
 
 const CTRL_C: &str = "\u{3}";
@@ -65,9 +66,17 @@ fn row_of(screen: &vt100::Screen, text: &str) -> u16 {
 fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     const CHUNKS: usize = 60;
     let e2e = E2e::new("tui-kill");
+    // The reply stops partway until Steady has been killed, so a slow machine can't let the
+    // Turn end before that. The fake harness gives up holding it after 30 s.
+    let release = e2e.home().join("release-the-reply");
+    let hold = HoldSpec {
+        before_chunk: 10,
+        until_exists: release.clone(),
+    };
+    let reply = Action::held_text_burst(CHUNKS, "<", true, 50, hold);
     let turn = TurnSpec::new()
         .with_action(Action::thinking(["Let me count."]))
-        .with_action(Action::text_burst(CHUNKS, "<", true, 50));
+        .with_action(reply);
     e2e.script_claude(&Scenario::claude().with_turn(turn));
 
     // Nothing is running, and there is no Thread: `stead` starts Steady and creates one.
@@ -79,11 +88,12 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     pty.wait_until_shown("› Count");
     pty.send("\r");
     pty.wait_until_shown("<5<6");
+    assert!(!pty.screen().contents().contains("Turn completed"));
     let killed = e2e.steady_pid();
     kill(killed);
+    fs::write(&release, "").unwrap();
     let dropped = wait_for(|| pty.has_written("reconnecting").then_some(()));
     assert!(dropped.is_some(), "{}", pty.screen().contents());
-    assert!(!pty.screen().contents().contains("Turn completed"));
 
     pty.wait_until_shown("Turn completed");
     pty.wait_until_shown("connected · idle");
