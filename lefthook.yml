@@ -3,6 +3,16 @@ pre-commit:
     - name: biome check
       run: bunx --bun biome check --write --error-on-warnings --no-errors-on-unmatched --files-ignore-unknown=true {staged_files}
       stage_fixed: true
+    # `mise exec` picks the toolchain pinned in mise.toml, also where mise isn't activated.
+    # Each file goes through stdin: given a path, rustfmt also rewrites the modules it declares.
+    - name: rustfmt
+      glob: "*.rs"
+      run: |
+        for file in {staged_files}; do
+          formatted=$(mise exec -- rustfmt --edition 2024 < "$file") || exit 1
+          printf '%s\n' "$formatted" > "$file"
+        done
+      stage_fixed: true
     - name: check docs
       glob:
         - GLOSSARY.md
