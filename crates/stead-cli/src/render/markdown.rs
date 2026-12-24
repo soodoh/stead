@@ -1,13 +1,15 @@
 //! Markdown in, rows out.
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
+
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::highlight::{Colors, highlight};
-use super::rows::{LINK, Piece, Row, cut, marked, wrapped};
-use crate::text::{is_url, printable};
+use super::rows::{LINK, Piece, Row, cut, linked, marked, wrapped, wrapped_as_is};
+use crate::text::{is_url, printable, urls};
 
 /// Text gets no narrower than this, however deep it is in lists and quotes.
 const NARROWEST: usize = 10;
@@ -18,17 +20,95 @@ const NARROWEST_COLUMN: usize = 10;
 /// What is between two columns of a table.
 const COLUMN_GAP: &str = " │ ";
 
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_STRIKETHROUGH);
+
 /// `text` as rows at most `width` columns wide.
 pub(super) fn render(text: &str, colors: Colors, width: usize) -> Vec<Row> {
-    let text = printable(text);
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+    let text = with_literal_urls(printable(text));
     let mut renderer = Renderer::new(colors, width.max(1));
-    for event in Parser::new_ext(&text, options) {
+    for event in Parser::new_ext(&text, OPTIONS) {
         renderer.event(event);
     }
     renderer.end_text();
     renderer.rows
+}
+
+/// The characters that can begin or end emphasis.
+const MARKERS: [char; 3] = ['_', '*', '~'];
+
+/// `text` with the emphasis markers inside its web addresses escaped. An address that isn't in
+/// `<…>` is only text to the parser, which would take the underscores out of `/__init__.py`.
+fn with_literal_urls(text: String) -> String {
+    if !urls(&text).into_iter().any(|at| text[at].contains(MARKERS)) {
+        return text;
+    }
+    // Where an escape would show, where a table's cells end, and what is emphasized.
+    let mut verbatim: Vec<Range<usize>> = Vec::new();
+    let mut edges = vec![0, text.len()];
+    let mut emphasized: Vec<Range<usize>> = Vec::new();
+    for (event, at) in Parser::new_ext(&text, OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(
+                Tag::CodeBlock(_)
+                | Tag::HtmlBlock
+                | Tag::Link {
+                    link_type: LinkType::Autolink | LinkType::Email,
+                    ..
+                },
+            )
+            | Event::Code(_)
+            | Event::InlineHtml(_) => verbatim.push(at),
+            Event::Start(Tag::TableCell) => edges.extend([at.start, at.end]),
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => emphasized.push(at),
+            _ => {}
+        }
+    }
+    edges.sort_unstable();
+
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut done = 0;
+    for edges in edges.windows(2) {
+        let (from, to) = (edges[0], edges[1]);
+        for url in urls(&text[from..to]) {
+            let (start, end) = (from + url.start, from + url.end);
+            if verbatim.iter().any(|it| it.start < end && start < it.end) {
+                continue;
+            }
+            let end = end_in_emphasis(&text, start..end, &emphasized);
+            for (at, _) in text[start..end].match_indices(MARKERS) {
+                let at = start + at;
+                // One that is escaped already stays so.
+                if !text[..at].ends_with('\\') {
+                    out.push_str(&text[done..at]);
+                    out.push('\\');
+                    done = at;
+                }
+            }
+        }
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+/// Where the address at `url` ends if it is the last thing in emphasized text, whose closing
+/// markers aren't part of it.
+fn end_in_emphasis(text: &str, url: Range<usize>, emphasized: &[Range<usize>]) -> usize {
+    let mut end = url.end;
+    // The innermost ends first.
+    for span in emphasized.iter().rev() {
+        if span.start >= url.start || span.end <= url.start || span.end > end {
+            continue;
+        }
+        let marker = text[..span.end].chars().next_back().unwrap_or_default();
+        // An underscore that closes in the middle of an address is a part of it all the same.
+        if marker != '_' || text[span.end..end].chars().all(|it| it == marker) {
+            let inside = text[..span.end].trim_end_matches(marker).len();
+            end = inside.max(url.start);
+        }
+    }
+    end
 }
 
 /// What every row of a list's item or of a quote starts with.
@@ -223,7 +303,7 @@ impl Renderer {
                 self.styles.pop();
             }
             TagEnd::TableCell => {
-                let cell = std::mem::take(&mut self.text);
+                let cell = linked(std::mem::take(&mut self.text));
                 if let Some(row) = self.table.last_mut() {
                     row.push(cell);
                 }
@@ -301,7 +381,7 @@ impl Renderer {
             last.trim_end();
         }
         if text.iter().any(|piece| !piece.text().is_empty()) {
-            let rows = wrapped(&text, self.room());
+            let rows = wrapped_as_is(&linked(text), self.room());
             self.add(rows);
             self.gap = false;
         }
@@ -407,7 +487,7 @@ fn lay_out(table: &[Vec<Vec<Piece>>], width: usize) -> Vec<Row> {
 fn table_row(cells: &[Vec<Piece>], columns: &[usize]) -> Vec<Row> {
     let cells = columns.iter().enumerate().map(|(at, width)| {
         let cell = cells.get(at).map_or(&[][..], Vec::as_slice);
-        wrapped(cell, *width)
+        wrapped_as_is(cell, *width)
     });
     let cells: Vec<Vec<Row>> = cells.collect();
     let height = cells.iter().map(Vec::len).max().unwrap_or(0);
@@ -431,7 +511,10 @@ fn table_row(cells: &[Vec<Piece>], columns: &[usize]) -> Vec<Row> {
 fn records(table: &[Vec<Vec<Piece>>], width: usize) -> Vec<Row> {
     let (head, body) = table.split_first().expect("a table has a head");
     if body.is_empty() {
-        return head.iter().flat_map(|cell| wrapped(cell, width)).collect();
+        return head
+            .iter()
+            .flat_map(|cell| wrapped_as_is(cell, width))
+            .collect();
     }
     let mut rows = Vec::new();
     for (at, record) in body.iter().enumerate() {
@@ -441,7 +524,7 @@ fn records(table: &[Vec<Vec<Piece>>], width: usize) -> Vec<Row> {
         for (column, (name, cell)) in head.iter().zip(record).enumerate() {
             if column == 0 {
                 let bold = Style::new().bold();
-                let title = wrapped(cell, width).into_iter();
+                let title = wrapped_as_is(cell, width).into_iter();
                 rows.extend(title.map(|row| row.styled(bold)));
                 continue;
             }
@@ -453,7 +536,7 @@ fn records(table: &[Vec<Vec<Piece>>], width: usize) -> Vec<Row> {
                 .chain([separator])
                 .chain(cell.iter().cloned())
                 .collect();
-            let field = wrapped(&pieces, width.saturating_sub(2).max(1));
+            let field = wrapped_as_is(&pieces, width.saturating_sub(2).max(1));
             rows.extend(marked("  ".into(), field));
         }
     }
@@ -527,6 +610,39 @@ mod tests {
         {blue underlined}https://c.dev/x_y_z<https://c.dev/x_y_z>{}. And app.rs, here
         {dim}(docs/x.md){} {blue underlined}shot<https://d.dev/e.png>{} a {blue underlined}https://e.dev<https://e.dev>
         {blue underlined}https://f.dev<https://f.dev>
+        ");
+    }
+
+    #[test]
+    fn a_bare_address_keeps_its_underscores_and_stars() {
+        let text = "See https://a.dev/json/__init__.py, https://a.dev/_next_/x and\n\
+                    https://a.dev/*x*/~y~/z. [https://b.dev/_c_/d](https://b.dev/_c_/d)\n\
+                    <https://b.dev/_e_/f> `https://b.dev/_g_/h` https://b.dev/\\_i_/j _k_\n\n\
+                    ```\nhttps://c.dev/_l_/m\n```\n\n\
+                    |A|B|\n|---|---|\n|https://d.dev/_n_/|*o*|";
+        insta::assert_snapshot!(shown(text, 60), @r"
+        See {blue underlined}https://a.dev/json/__init__.py<https://a.dev/json/__init__.py>{}, {blue underlined}https://a.dev/_next_/x<https://a.dev/_next_/x>
+        and {blue underlined}https://a.dev/*x*/~y~/z<https://a.dev/*x*/~y~/z>{}. {blue underlined}https://b.dev/_c_/d<https://b.dev/_c_/d>
+        {blue underlined}https://b.dev/_e_/f<https://b.dev/_e_/f>{} {blue underlined}https://b.dev/_g_/h<https://b.dev/_g_/h>{} {blue underlined}https://b.dev/_i_/j<https://b.dev/_i_/j>
+        {italic}k
+
+        {dim}│ {blue underlined}https://c.dev/_l_/m<https://c.dev/_l_/m>
+
+        {bold}A{}                 {dim} │ {bold}B{}
+        {dim}───────────────────┼──
+        {blue underlined}https://d.dev/_n_/<https://d.dev/_n_/>{}<https://d.dev/_n_/>{dim} │ {italic}o{}
+        ");
+    }
+
+    #[test]
+    fn an_address_ends_before_the_markers_around_it() {
+        let text = "**https://a.dev/_x_/y** _see https://b.dev/__init__.py_, \
+                    ~~https://c.dev/_z_/~~ **https://d.dev**, not __*https://e.dev/_*__ \
+                    **https://f.dev**foo";
+        insta::assert_snapshot!(shown(text, 60), @r"
+        {blue bold underlined}https://a.dev/_x_/y<https://a.dev/_x_/y>{} {italic}see {blue italic underlined}https://b.dev/__init__.py<https://b.dev/__init__.py>{},
+        {blue underlined struck}https://c.dev/_z_/<https://c.dev/_z_/>{} {blue bold underlined}https://d.dev<https://d.dev>{}, not {blue bold italic underlined}https://e.dev/_<https://e.dev/_>
+        {blue bold underlined}https://f.dev<https://f.dev>{}foo
         ");
     }
 

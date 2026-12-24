@@ -308,6 +308,125 @@ fn tool_calls_show_by_what_sort_of_tool_they_use() {
     assert_pages!(driver, "tool_calls");
 }
 
+/// The titles are the ones that the Harness's adapter gives a call with this input.
+#[test]
+fn the_row_of_a_call_says_what_it_is_about() {
+    let calls = [
+        // Codex
+        (
+            ("exec", "command"),
+            "exec",
+            json!("throw 1\nawait x()"),
+            "$ throw 1 await x()",
+        ),
+        (
+            ("write_stdin", "command"),
+            "write_stdin",
+            json!({ "session_id": 3, "chars": "y\u{3}\n" }),
+            "write_stdin  session_id: 3  chars: y␃",
+        ),
+        (
+            ("write_stdin", "command"),
+            "write_stdin",
+            json!({ "session_id": 3, "chars": "" }),
+            "write_stdin  session_id: 3",
+        ),
+        (
+            ("read_mcp_resource", "read"),
+            "read_mcp_resource",
+            json!({ "server": "a", "uri": "b://c" }),
+            "Read b://c",
+        ),
+        (
+            ("exec_command", "command"),
+            "bash -lc cargo test",
+            json!({ "cmd": ["bash", "-lc", "cargo test"] }),
+            "$ bash -lc 'cargo test'",
+        ),
+        // Copilot
+        (
+            ("read_bash", "command"),
+            "read_bash",
+            json!({ "shellId": "s1" }),
+            "read_bash  shellId: s1",
+        ),
+        (
+            ("write_bash", "command"),
+            "Answer it",
+            json!({ "description": "Answer it" }),
+            "write_bash  Answer it",
+        ),
+        (
+            ("stop_powershell", "command"),
+            "stop_powershell",
+            json!({}),
+            "stop_powershell",
+        ),
+        (
+            ("grep", "search"),
+            "src",
+            json!({ "pattern": "fn main", "path": "src" }),
+            "Search fn main",
+        ),
+        // OpenCode
+        (
+            ("glob", "search"),
+            "src",
+            json!({ "pattern": "**/*.rs", "path": "src" }),
+            "Search **/*.rs",
+        ),
+        (
+            ("list", "search"),
+            "src",
+            json!({ "path": "src" }),
+            "Search src",
+        ),
+        // Claude
+        (
+            ("Grep", "search"),
+            "searchParams",
+            json!({ "pattern": "searchParams" }),
+            "Search searchParams",
+        ),
+        (
+            ("LSP", "search"),
+            "LSP",
+            json!({ "operation": "hover", "filePath": "a.rs" }),
+            "LSP  operation: hover  filePath: a.rs",
+        ),
+        // agy and ACP
+        (
+            ("search_web", "search"),
+            "Search the web",
+            json!({}),
+            "Search the web",
+        ),
+        (
+            ("search", "search"),
+            "searchParams",
+            json!({}),
+            "Search searchParams",
+        ),
+        (
+            ("execute", "command"),
+            "cargo test",
+            json!(null),
+            "execute  cargo test",
+        ),
+    ];
+    let steady = FakeSteady::new();
+    let bodies = calls
+        .iter()
+        .enumerate()
+        .map(|(at, (tool, title, input, _))| {
+            call(&format!("c{at}"), *tool, title, input.clone(), "completed")
+        });
+    let driver = open_log(&steady, bodies.collect::<Vec<_>>());
+    for (.., shown) in &calls {
+        assert_shows(&driver, &format!("│ ✓ {shown} "));
+    }
+}
+
 fn approval(id: &str, (name, kind): (&str, &str), title: &str, input: Value) -> Value {
     let kind = json!({
         "type": "approval_request",
@@ -449,6 +568,78 @@ fn a_request_shows_in_full_until_it_is_answered() {
     ] {
         assert_shows(&driver, text);
     }
+}
+
+#[test]
+fn an_open_approval_hides_nothing_that_would_run() {
+    let title = "\u{1b}]0;";
+    let requests = [
+        // A terminal takes all that follows an unterminated sequence for a part of it.
+        (
+            ("Bash", "command"),
+            title,
+            json!({ "command": "ls \u{1b}]0;\nrm -rf ~" }),
+        ),
+        (
+            ("Bash", "command"),
+            "",
+            json!({ "command": "a \u{1b}]0;hidden one\u{7} b\r", "cwd": "\u{1b}Phidden two" }),
+        ),
+        (
+            ("Bash", "command"),
+            "\u{1b}_hidden three",
+            json!({ "command": ["rm", "/tmp/a b", "it's"] }),
+        ),
+        (("exec", "command"), "exec", json!("\u{1b}^hidden four")),
+        (
+            ("Edit", "edit"),
+            "",
+            json!({ "file_path": "\u{1b}]hidden five", "old_string": "x", "new_string": "\u{1b}]hidden six" }),
+        ),
+        (
+            ("odd\u{1b}]hidden seven", "other"),
+            "",
+            json!({ "\u{1b}]hidden eight": "a\u{202e}b" }),
+        ),
+    ];
+    let steady = FakeSteady::new();
+    let bodies = requests
+        .into_iter()
+        .enumerate()
+        .map(|(at, (tool, title, input))| approval(&format!("q{at}"), tool, title, input));
+    let mut driver = open_log(&steady, bodies.collect::<Vec<_>>());
+    let shown = pages(&mut driver);
+    for text in [
+        "$ ls ␛]0;",
+        "rm -rf ~",
+        "␛]0;hidden one␇ b␍",
+        "cwd: ␛Phidden two",
+        "␛_hidden three",
+        "$ rm '/tmp/a b' 'it'\\''s'",
+        "$ ␛^hidden four",
+        "␛]hidden five",
+        "+ ␛]hidden six",
+        "odd␛]hidden seven",
+        "␛]hidden eight: a\\u{202e}b",
+    ] {
+        assert!(shown.contains(text), "no {text:?} in:\n{shown}");
+    }
+}
+
+#[test]
+fn an_added_line_that_starts_with_pluses_is_no_header() {
+    let steady = FakeSteady::new();
+    let patch = "*** Begin Patch\n*** Add File: a.c\n+int i;\n+++i;\n*** End Patch";
+    let patch = call(
+        "e1",
+        ("apply_patch", "edit"),
+        "apply_patch",
+        json!(patch),
+        "completed",
+    );
+    let driver = open_log(&steady, [patch]);
+    assert_shows(&driver, "apply_patch +2");
+    assert_shows(&driver, "│ + ++i;");
 }
 
 #[test]

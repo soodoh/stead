@@ -1,5 +1,7 @@
 //! Tool calls, by what sort of tool they use.
 
+use std::borrow::Cow;
+
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -8,8 +10,8 @@ use stead_protocol::thread_log::{ItemStatus, ToolKind};
 use unicode_width::UnicodeWidthStr;
 
 use super::gutter;
-use super::rows::{Piece, Row, cut, plain, wrapped};
-use crate::text::{one_line, truncate, truncate_start};
+use super::rows::{Piece, Row, cut, in_full, wrapped};
+use crate::text::{exact, one_line, truncate, truncate_start};
 
 /// How many lines of a call's output show, which are its last.
 const OUTPUT_LINES: usize = 5;
@@ -20,11 +22,14 @@ const EDIT_LINES: usize = 8;
 /// How many lines of each text an edit compares, since a longer one takes too long.
 const COMPARED_LINES: usize = 400;
 
-// What the tools of the Harnesses call a command, a path, the text that an edit replaces, the text
-// that it writes, and a patch. The names are those in the recorded sessions of `stead-harness`, and
-// those of OpenCode's own tools.
+// What the tools of the Harnesses call a command, a path, what they look for or fetch, the text
+// that an edit replaces, the text that it writes, and a patch. `stead-harness` has recorded sessions
+// or readers with only some of these names. The others, such as `file_text` and OpenCode's
+// `oldString`, are assumed. A name that no Harness uses does no harm: the input then shows as it is.
 const COMMAND: &[&str] = &["command", "cmd", "CommandLine"];
 const PATH: &[&str] = &["file_path", "path", "notebook_path", "filePath", "Path"];
+const SOUGHT: &[&str] = &["pattern", "query"];
+const FETCHED: &[&str] = &["url", "uri"];
 const OLD: &[&str] = &[
     "old_string",
     "old_str",
@@ -73,9 +78,10 @@ pub(super) fn tool_call(
     status: ItemStatus,
     width: usize,
 ) -> Vec<Row> {
-    let mut rows = vec![call.summary(width).after(status_mark(status))];
-    if call.tool_kind == ToolKind::Edit {
-        let changes = call.edit().changes;
+    let changes = call.changes();
+    let summary = call.summary_with(&changes, width);
+    let mut rows = vec![summary.after(status_mark(status))];
+    if !changes.is_empty() {
         let hidden = changes.len().saturating_sub(EDIT_LINES);
         let shown = changes.iter().take(EDIT_LINES);
         rows.extend(shown.map(|change| change.row(width.saturating_sub(2)).after(rail())));
@@ -113,16 +119,22 @@ fn more(hidden: usize, which: &str) -> Option<Row> {
 impl Call<'_> {
     /// The call on one row.
     pub(super) fn summary(self, width: usize) -> Row {
+        self.summary_with(&self.changes(), width)
+    }
+
+    /// The call on one row, where `changes` are those of an edit.
+    fn summary_with(self, changes: &[Change], width: usize) -> Row {
         let title = one_line(self.title.trim());
         match self.tool_kind {
-            ToolKind::Command => {
-                let command = self.command().unwrap_or(title);
-                let prompt = "$ ".dim();
-                let room = width.saturating_sub(prompt.width());
-                cut(command.trim(), Style::new(), room).after(prompt)
-            }
+            ToolKind::Command => match self.command() {
+                Some(command) => {
+                    let prompt = "$ ".dim();
+                    let room = width.saturating_sub(prompt.width());
+                    cut(&exact(command.trim()), Style::new(), room).after(prompt)
+                }
+                None => self.named(&self.about_unknown(&title), width),
+            },
             ToolKind::Edit => {
-                let changes = self.edit().changes;
                 let count = |sign| changes.iter().filter(|it| it.sign == sign).count();
                 let counts = [
                     (Sign::Added, "+", Color::Green),
@@ -134,60 +146,109 @@ impl Call<'_> {
                     .map(|(sign, mark, color)| format!(" {mark}{}", count(sign)).fg(color))
                     .collect();
                 let used: usize = counts.iter().map(Span::width).sum();
-                let row = self.about("Edit", &title, width.saturating_sub(used));
+                let room = width.saturating_sub(used);
+                let row = match text_in(self.input, PATH) {
+                    Some(path) => at_path("Edit", &path, room),
+                    // The changes say what it is about.
+                    None if !changes.is_empty() && self.is_name(&title) => self.named("", room),
+                    None => self.titled("Edit", &title, room),
+                };
                 counts.into_iter().fold(row, Row::then)
             }
-            ToolKind::Read => self.about("Read", &title, width),
-            ToolKind::Search => self.about("Search", &title, width),
+            ToolKind::Read => match (text_in(self.input, PATH), text_in(self.input, FETCHED)) {
+                (Some(path), _) => at_path("Read", &path, width),
+                (None, Some(fetched)) => labelled("Read", &fetched, width),
+                (None, None) => self.titled("Read", &title, width),
+            },
+            // A Harness may name a search after where it looks, but what it looks for says more.
+            ToolKind::Search => match text_in(self.input, SOUGHT) {
+                Some(sought) => labelled("Search", &sought, width),
+                None => self.titled("Search", &title, width),
+            },
             ToolKind::Mcp | ToolKind::Other => {
-                let name = truncate(&self.name(), width);
-                // Two spaces go between the name and what the call is about.
-                let room = width.saturating_sub(name.width() + 2);
-                let row = Row::from(Line::from(name));
-                if title.is_empty() || title == self.tool_name || room == 0 {
-                    return row;
-                }
-                row.then("  ".into())
-                    .beside(cut(&title, Style::new().dim(), room))
+                let about = if self.is_name(&title) { "" } else { &title };
+                self.named(about, width)
             }
         }
     }
 
-    /// What was done to what, such as a file. A title that says both already stays as it is.
-    fn about(self, verb: &str, title: &str, width: usize) -> Row {
-        let path = text_in(self.input, PATH).map(|path| one_line(&path));
-        // Harnesses give a search the path as well, but what it looks for says more.
-        let path = path.filter(|_| self.tool_kind != ToolKind::Search);
+    /// Whether a title says no more than the tool's name.
+    fn is_name(self, title: &str) -> bool {
+        title.is_empty() || title == self.tool_name
+    }
+
+    /// The title after a verb, unless it starts with the verb already. If the title says nothing,
+    /// it is the tool's name and its input.
+    fn titled(self, verb: &str, title: &str, width: usize) -> Row {
         let first_word = title.split(' ').next().unwrap_or_default();
-        if path.is_none() && (title.is_empty() || title == self.tool_name) {
-            return cut(self.tool_name, Style::new(), width);
+        if self.is_name(title) {
+            self.named(&self.about_unknown(title), width)
+        } else if first_word.eq_ignore_ascii_case(verb) {
+            cut(title, Style::new(), width)
+        } else {
+            labelled(verb, title, width)
         }
-        if path.is_none() && first_word.to_lowercase().starts_with(&verb.to_lowercase()) {
-            return cut(title, Style::new(), width);
+    }
+
+    /// The tool's name, and what the call is about.
+    fn named(self, about: &str, width: usize) -> Row {
+        let name = truncate(&one_line(&self.name()), width);
+        // Two spaces go between the two.
+        let room = width.saturating_sub(name.width() + 2);
+        let row = Row::from(Line::from(name));
+        if about.is_empty() || room == 0 {
+            return row;
         }
-        let verb = format!("{verb} ").dim();
-        let room = width.saturating_sub(verb.width());
-        match path {
-            Some(path) => Row::from(Line::from(truncate_start(&path, room))),
-            None => cut(title, Style::new(), room),
+        row.then("  ".into())
+            .beside(cut(about, Style::new().dim(), room))
+    }
+
+    /// What a call is about whose input has no field that is known to say so: its title, or else
+    /// every field. A key press, such as `C-c`, can be all there is in one.
+    fn about_unknown(self, title: &str) -> String {
+        if !self.is_name(title) {
+            return title.to_owned();
         }
-        .after(verb)
+        let about = match self.input {
+            Value::Null => String::new(),
+            Value::Object(input) => {
+                let fields = input.iter().map(|(name, value)| (name, shown(value)));
+                let fields = fields.filter(|(_, value)| !value.is_empty());
+                let fields = fields.map(|(name, value)| format!("{name}: {value}"));
+                fields.collect::<Vec<_>>().join("  ")
+            }
+            value => shown(value),
+        };
+        exact(&about)
     }
 
     /// What the tool is called, for one of an MCP server's with the server.
     fn name(self) -> String {
         let mcp = (self.tool_kind == ToolKind::Mcp).then(|| mcp_tool(self.tool_name, self.input));
         match mcp.flatten() {
-            Some((server, tool)) => one_line(&format!("{server} · {tool}")),
-            None => one_line(self.tool_name),
+            Some((server, tool)) => format!("{server} · {tool}"),
+            None => self.tool_name.to_owned(),
         }
     }
 
+    /// The command it runs. A tool that takes nothing else, such as Codex's `exec`, can have it as
+    /// its whole input.
     fn command(self) -> Option<String> {
-        text_in(self.input, COMMAND).filter(|command| !command.trim().is_empty())
+        let whole = self.input.as_str().map(str::to_owned);
+        let command = whole.or_else(|| text_in(self.input, COMMAND));
+        command.filter(|command| !command.trim().is_empty())
     }
 
-    /// Everything the call would do, for the user to decide on. No field of its input is left out.
+    /// The lines that an edit changes. No other tool has any.
+    fn changes(self) -> Vec<Change> {
+        match self.tool_kind {
+            ToolKind::Edit => self.edit().changes,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Everything the call would do, for the user to decide on. No field of its input is left out,
+    /// and neither is anything in one: what a terminal can't show has a stand-in.
     pub(super) fn detail(self, width: usize) -> Vec<Row> {
         let title = self.title.trim();
         let bold = Style::new().bold();
@@ -195,47 +256,48 @@ impl Call<'_> {
         let command = command.filter(|_| self.tool_kind == ToolKind::Command);
         let edit = (self.tool_kind == ToolKind::Edit).then(|| self.edit());
         let edit = edit.filter(|edit| !edit.changes.is_empty());
-        let is_edit = edit.is_some();
+        // A string can be a whole command or patch. Then the rows have all of it.
+        let is_whole = self.input.is_string() && (command.is_some() || edit.is_some());
         // What the rows say already, so that no field has to repeat it.
         let mut told: Vec<&str> = Vec::new();
         let mut rows = Vec::new();
         if let Some(command) = command {
             if !command.starts_with(title) {
-                rows.extend(plain(title, bold, width));
+                rows.extend(in_full(title, bold, width));
             }
             let prompt = Piece::new("$ ", Style::new().dim());
-            let command = Piece::new(command.trim_end(), Style::new());
+            let command = Piece::exact(command.trim_end_matches([' ', '\n']), Style::new());
             rows.extend(wrapped(&[prompt, command], width));
             told.extend(field_in(self.input, COMMAND));
         } else if let Some(edit) = edit {
             let path = text_in(self.input, PATH);
             if path.as_deref() != Some(title) && !title.is_empty() {
-                rows.extend(plain(title, Style::new(), width));
+                rows.extend(in_full(title, Style::new(), width));
             }
-            let path = path.map(|path| plain(&path, bold, width));
+            let path = path.map(|path| in_full(&path, bold, width));
             rows.extend(path.into_iter().flatten());
             rows.extend(edit.changes.iter().flat_map(|it| it.rows(width)));
             told.extend(field_in(self.input, PATH));
             told.extend(edit.told);
         } else {
-            rows.extend(plain(&self.name(), bold, width));
-            if !title.is_empty() && title != self.tool_name {
-                rows.extend(plain(title, Style::new(), width));
+            rows.extend(in_full(&self.name(), bold, width));
+            if !self.is_name(title) {
+                rows.extend(in_full(title, Style::new(), width));
             }
         }
         match self.input {
             Value::Null => {}
-            // An edit's whole input can be its patch.
-            Value::String(_) if is_edit => {}
             Value::Object(input) => {
                 for (name, value) in input {
-                    let is_title = value.as_str().is_some_and(|text| text.trim() == title);
+                    // The title shows, but for one that is only the tool's name.
+                    let is_title = !self.is_name(title) && value.as_str() == Some(title);
                     if !told.contains(&name.as_str()) && !is_title {
                         rows.extend(field(name, value, width));
                     }
                 }
             }
-            value => rows.extend(plain(&shown(value), Style::new(), width)),
+            _ if is_whole => {}
+            value => rows.extend(in_full(&shown(value), Style::new(), width)),
         }
         rows
     }
@@ -306,16 +368,41 @@ fn field_in(input: &Value, names: &[&'static str]) -> Option<&'static str> {
     names.iter().find(has_text).copied()
 }
 
-/// The text in a field. A command can be a list of its words.
+/// The text in a field. A command can be a list of its words, which a shell would read as the same
+/// ones again.
 fn text_of(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
         Value::Array(words) => {
-            let words: Option<Vec<&str>> = words.iter().map(Value::as_str).collect();
-            Some(words?.join(" "))
+            let words = words.iter().map(|word| word.as_str().map(quoted));
+            Some(words.collect::<Option<Vec<_>>>()?.join(" "))
         }
         _ => None,
     }
+}
+
+/// `word` as a shell reads it as one word.
+fn quoted(word: &str) -> Cow<'_, str> {
+    let is_plain = |c: char| c.is_alphanumeric() || "_@%+=:,./-".contains(c);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        return word.into();
+    }
+    format!("'{}'", word.replace('\'', "'\\''")).into()
+}
+
+/// What a call is about, after a verb.
+fn labelled(verb: &str, about: &str, width: usize) -> Row {
+    let verb = format!("{verb} ").dim();
+    let room = width.saturating_sub(verb.width());
+    cut(&exact(about), Style::new(), room).after(verb)
+}
+
+/// The same for a file.
+fn at_path(verb: &str, path: &str, width: usize) -> Row {
+    let verb = format!("{verb} ").dim();
+    let room = width.saturating_sub(verb.width());
+    let path = truncate_start(&one_line(&exact(path)), room);
+    Row::from(Line::from(path)).after(verb)
 }
 
 /// The server and the tool of an MCP call.
@@ -331,8 +418,8 @@ fn mcp_tool<'a>(name: &'a str, input: &'a Value) -> Option<(&'a str, &'a str)> {
 
 /// A field of a tool's input, after its name.
 fn field(name: &str, value: &Value, width: usize) -> Vec<Row> {
-    let name = Piece::new(&format!("{name}: "), Style::new().dim());
-    wrapped(&[name, Piece::new(&shown(value), Style::new())], width)
+    let name = Piece::exact(&format!("{name}: "), Style::new().dim());
+    wrapped(&[name, Piece::exact(&shown(value), Style::new())], width)
 }
 
 fn shown(value: &Value) -> String {
@@ -392,7 +479,7 @@ impl Change {
     /// All of it.
     fn rows(&self, width: usize) -> Vec<Row> {
         let (mark, style) = self.look();
-        let rows = plain(&self.text, style, width.saturating_sub(mark.width()).max(1));
+        let rows = in_full(&self.text, style, width.saturating_sub(mark.width()).max(1));
         let after = |row: Row| row.after(Span::styled(mark, style));
         rows.into_iter().map(after).collect()
     }
@@ -407,9 +494,10 @@ fn is_patch(text: &str) -> bool {
 /// The lines of a patch.
 fn patched(patch: &str) -> Vec<Change> {
     let mut changes = Vec::new();
-    // In a hunk, a line that starts with `---` takes away one that starts with `--`.
+    // In a hunk, a line that starts with `---` takes away one that starts with `--`. The format with
+    // `*** Add File` has no other headers, and doesn't always say where a hunk starts.
     let mut in_hunk = false;
-    for line in patch.trim().lines() {
+    for line in lines(patch.trim_matches('\n')) {
         let starts = |starts: &[&str]| starts.iter().any(|start| line.starts_with(start));
         if matches!(line, "*** Begin Patch" | "*** End Patch") {
             continue;
@@ -417,7 +505,7 @@ fn patched(patch: &str) -> Vec<Change> {
         let is_file = starts(&["***", "diff ", "index "]) || !in_hunk && starts(&["---", "+++"]);
         let is_hunk = starts(&["@@"]);
         if is_file || is_hunk {
-            in_hunk = is_hunk;
+            in_hunk = is_hunk || line.starts_with("***");
             changes.push(Change::new(Sign::Place, line));
             continue;
         }
@@ -435,9 +523,14 @@ fn patched(patch: &str) -> Vec<Change> {
     changes
 }
 
+/// The lines of `text`. Unlike [`str::lines`], it leaves a carriage return in the line it ends.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_terminator('\n')
+}
+
 /// What is different between two texts, with a line around it.
 fn compared(old: &str, new: &str) -> Vec<Change> {
-    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let (old, new): (Vec<&str>, Vec<&str>) = (lines(old).collect(), lines(new).collect());
     let all = |sign, lines: &[&str]| -> Vec<Change> {
         lines.iter().map(|line| Change::new(sign, line)).collect()
     };

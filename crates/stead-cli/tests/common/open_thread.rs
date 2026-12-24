@@ -142,7 +142,8 @@ pub fn append_text(id: &str, text: &str) -> Value {
 }
 
 pub fn tool(id: &str, title: &str, status: &str) -> Value {
-    call(id, ("Bash", "command"), title, json!({}), status)
+    let input = json!({ "command": title });
+    call(id, ("Bash", "command"), title, input, status)
 }
 
 /// A call to the tool with this name and kind.

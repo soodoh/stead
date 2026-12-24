@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use super::gutter;
 use super::hyperlink::{self, Link};
 use crate::app::Hit;
-use crate::text::{TAB, one_line, printable, truncate, urls, wrap_line};
+use crate::text::{TAB, exact, one_line, printable, truncate, urls, wrap_line};
 
 /// How a link looks.
 pub(super) const LINK: Style = Style::new().fg(Color::Blue).underlined();
@@ -101,6 +101,11 @@ impl Piece {
         }
     }
 
+    /// All of `text` stays in it, with stand-ins for what a terminal can't show.
+    pub(super) fn exact(text: &str, style: Style) -> Self {
+        Self::new(&exact(text), style)
+    }
+
     /// The piece as a link to `url`.
     pub(super) fn to(self, url: &str) -> Self {
         Self {
@@ -122,8 +127,49 @@ impl Piece {
 /// `pieces` one after the other, as rows at most `width` columns wide. The web addresses in them
 /// become links.
 pub(super) fn wrapped(pieces: &[Piece], width: usize) -> Vec<Row> {
-    let text: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
+    let text: String = pieces.iter().map(Piece::text).collect();
     let pieces = with_urls(pieces, &text);
+    laid_out(&text, &pieces, width)
+}
+
+/// `pieces` like [`wrapped`] has them, but only what is a link already is one.
+pub(super) fn wrapped_as_is(pieces: &[Piece], width: usize) -> Vec<Row> {
+    let text: String = pieces.iter().map(Piece::text).collect();
+    let mut end = 0;
+    let placed = pieces.iter().map(|piece| {
+        let start = end;
+        end += piece.text.len();
+        (start..end, (piece.style, piece.url.clone()))
+    });
+    let placed: Vec<Placed> = placed.collect();
+    laid_out(&text, &placed, width)
+}
+
+/// `pieces` with the web addresses in them as links of their own. An address ends where the style
+/// changes.
+pub(super) fn linked(pieces: Vec<Piece>) -> Vec<Piece> {
+    let mut joined: Vec<Piece> = Vec::new();
+    for piece in pieces {
+        match joined.last_mut() {
+            Some(last) if last.style == piece.style && last.url == piece.url => {
+                last.text.push_str(&piece.text);
+            }
+            _ => joined.push(piece),
+        }
+    }
+    let linked = joined.iter().flat_map(|piece| {
+        let parts = with_urls(std::slice::from_ref(piece), &piece.text).into_iter();
+        parts.map(|(at, (style, url))| Piece {
+            text: piece.text[at].to_owned(),
+            style,
+            url,
+        })
+    });
+    linked.collect()
+}
+
+/// The rows of `text`, whose styles and links are those of `pieces`.
+fn laid_out(text: &str, pieces: &[Placed], width: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut line_start = 0;
     // The pieces before this one end before the row.
@@ -134,7 +180,7 @@ pub(super) fn wrapped(pieces: &[Piece], width: usize) -> Vec<Row> {
             while pieces.get(first).is_some_and(|(at, _)| at.end <= row.start) {
                 first += 1;
             }
-            rows.push(row_of(&text, &pieces[first..], row));
+            rows.push(row_of(text, &pieces[first..], row));
         }
         line_start += line.len() + 1;
     }
@@ -205,6 +251,11 @@ fn with_urls(pieces: &[Piece], text: &str) -> Vec<Placed> {
 /// `text` in one style, as rows at most `width` columns wide.
 pub(super) fn plain(text: &str, style: Style, width: usize) -> Vec<Row> {
     wrapped(&[Piece::new(text, style)], width)
+}
+
+/// All of `text` like [`plain`], with stand-ins for what a terminal can't show.
+pub(super) fn in_full(text: &str, style: Style, width: usize) -> Vec<Row> {
+    wrapped(&[Piece::exact(text, style)], width)
 }
 
 /// `text` on one row, with what doesn't fit cut off.

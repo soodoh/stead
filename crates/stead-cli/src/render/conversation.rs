@@ -1,7 +1,8 @@
 //! The conversation: Thread log items in, rows out.
 //!
 //! Every item is a block of rows, most with a mark in the first column. A long Thread is drawn
-//! many times a second while a Turn streams, so only the blocks that show are built.
+//! many times a second while a Turn streams, so only the blocks that show, and those below them,
+//! are built.
 
 use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -85,9 +86,14 @@ impl<'a> Conversation<'a> {
                 break;
             }
             let below = count;
-            count += self.height_at(at);
+            // What is wholly below what shows only counts, so it needs no colours.
+            let shows = below >= scroll;
+            let mut block = self.block(at, if shows { Colors::On } else { Colors::Off });
+            count += block.len();
             if count > scroll {
-                let mut block = self.block(at, Colors::On);
+                if !shows {
+                    block = self.block(at, Colors::On);
+                }
                 block.truncate(count - scroll.max(below));
                 blocks.push(block);
             }

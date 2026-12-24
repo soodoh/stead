@@ -76,6 +76,40 @@ pub(crate) fn printable(text: &str) -> String {
     out
 }
 
+/// `text` with a stand-in for every character that a terminal acts on or that can't be seen,
+/// newlines and tabs apart. Unlike [`printable`], it leaves nothing out, for text that the user has
+/// to know all of.
+pub(crate) fn exact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            // Unicode has a picture of each of these, such as `␛`.
+            '\0'..='\u{1f}' => out.extend(char::from_u32(0x2400 + u32::from(c))),
+            '\u{7f}' => out.push('␡'),
+            c if c.is_control() || is_invisible(c) => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether a character takes up no place, or changes the order of those around it.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
 /// [`printable`] text on one line.
 pub(crate) fn one_line(text: &str) -> String {
     printable(text).replace(['\n', '\t'], " ")
@@ -215,7 +249,7 @@ pub(crate) fn urls(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_url, truncate, truncate_start, urls, wrap};
+    use super::{exact, is_url, truncate, truncate_start, urls, wrap};
 
     #[test]
     fn urls_leave_out_the_punctuation_around_them() {
@@ -264,6 +298,13 @@ mod tests {
     #[test]
     fn wrap_leaves_out_escape_sequences_and_control_characters() {
         assert_eq!(wrap("\u{1b}[31mred\u{1b}[0m\u{7}", 10), ["red"]);
+    }
+
+    #[test]
+    fn exact_text_shows_what_a_terminal_would_act_on() {
+        assert_eq!(exact("a\tb\nc"), "a\tb\nc");
+        assert_eq!(exact("\u{1b}]0;x\u{7}\r\u{7f}y"), "␛]0;x␇␍␡y");
+        assert_eq!(exact("\u{9b}1m\u{202e}é"), "\\u{9b}1m\\u{202e}é");
     }
 
     #[test]
