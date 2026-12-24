@@ -69,6 +69,9 @@ pub(super) enum Body {
     /// What 1.x sends a session by itself when a background Subagent is over. It wakes a session
     /// that had stopped.
     Report,
+    /// A 1.x message that holds only a subtask, as a command such as `/review` sends it. The user
+    /// sent it, but it holds no prompt.
+    Subtask,
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -834,6 +837,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             let mut texts = Vec::new();
             let mut files = Vec::new();
             let mut is_report = false;
+            let mut is_subtask = false;
             for part in &parts {
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
@@ -841,11 +845,13 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                     Some("text") if !added => texts.extend(part["text"].as_str()),
                     Some("file") => files.push(part.clone()),
                     Some("text") if part["synthetic"] == true => is_report |= is_task_report(part),
+                    Some("subtask") => is_subtask = true,
                     _ => {}
                 }
             }
             match content(texts.join("\n"), files) {
                 Body::Quiet if is_report => Body::Report,
+                Body::Quiet if is_subtask => Body::Subtask,
                 body => body,
             }
         }
