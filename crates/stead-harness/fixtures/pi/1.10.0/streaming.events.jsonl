@@ -12,9 +12,9 @@
 {"anchor":{"kind":"pi_entry_id","value":"b86d434a"},"type":"tool_call_started","call_id":"call_b","tool_name":"read","tool_kind":"read","input":{"path":"missing.txt"},"title":"missing.txt"}
 {"type":"tool_output_delta","call_id":"call_a","delta":"one\n"}
 {"type":"tool_output_delta","call_id":"call_b","delta":"ENOENT: no such file or directory, access '/work/missing.txt'"}
-{"type":"tool_call_finished","call_id":"call_b","status":"failed","result":{"content":[{"text":"ENOENT: no such file or directory, access '/work/missing.txt'","type":"text"}],"details":{}}}
+{"type":"tool_call_finished","call_id":"call_b","status":"failed","result":{"content":[{"type":"text","text":"ENOENT: no such file or directory, access '/work/missing.txt'"}],"details":{}}}
 {"type":"tool_output_delta","call_id":"call_a","delta":"two\n"}
-{"type":"tool_call_finished","call_id":"call_a","status":"completed","result":{"content":[{"text":"one\ntwo\n","type":"text"}],"structuredContent":{"exit_code":0,"output":"one\ntwo\n","truncated":false,"wall_time_seconds":0.3}}}
+{"type":"tool_call_finished","call_id":"call_a","status":"completed","result":{"content":[{"type":"text","text":"one\ntwo\n"}],"structuredContent":{"output":"one\ntwo\n","truncated":false,"exit_code":0,"wall_time_seconds":0.3}}}
 {"type":"assistant_message_started","message_id":"1798015124830:0"}
 {"type":"assistant_text_delta","message_id":"1798015124830:0","delta":"The tools "}
 {"type":"assistant_text_delta","message_id":"1798015124830:0","delta":"are done."}

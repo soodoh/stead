@@ -57,6 +57,19 @@ pub struct Transcript<L> {
     pub records: Vec<Record<L>>,
 }
 
+impl<L: DeserializeOwned> Transcript<L> {
+    /// Reads the `text` of the transcript at `path`.
+    pub fn new(version: &str, scenario: &str, path: PathBuf, text: &str) -> Self {
+        Self {
+            name: format!("{version}/{scenario}"),
+            version: version.to_owned(),
+            scenario: scenario.to_owned(),
+            path,
+            records: text.lines().map(record).collect(),
+        }
+    }
+}
+
 /// The recorded transcripts of one Harness.
 pub struct Fixtures {
     dir: PathBuf,
@@ -107,13 +120,7 @@ impl Fixtures {
             for scenario in self.scenarios(&version) {
                 let path = self.transcript_path(&version, &scenario);
                 let text = fs::read_to_string(&path).unwrap();
-                transcripts.push(Transcript {
-                    name: format!("{version}/{scenario}"),
-                    version: version.clone(),
-                    scenario,
-                    path,
-                    records: text.lines().map(record).collect(),
-                });
+                transcripts.push(Transcript::new(&version, &scenario, path, &text));
             }
         }
         transcripts

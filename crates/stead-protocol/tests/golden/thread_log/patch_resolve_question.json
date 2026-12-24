@@ -9,6 +9,7 @@
 			"type": "resolve",
 			"resolution": {
 				"answer": {
+					"type": "answered",
 					"answers": [
 						{
 							"choices": ["sqlite", "postgres"],
@@ -19,8 +20,7 @@
 							"other": "stead-log",
 							"prompt_id": "2"
 						}
-					],
-					"type": "answered"
+					]
 				},
 				"device_id": "01KCRT0000DEVC000000000001"
 			}
