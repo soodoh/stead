@@ -373,10 +373,15 @@ impl Teller<'_> {
                     .or_else(stopped_step)
                     .is_some_and(|step| is_woken(step, later.clone()));
                 let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
-                // When the last step ended, if it stopped a 1.x run that prompts can join.
-                let run_end = last_step
-                    .filter(|_| self.source.session.is_v1)
-                    .and_then(stopped_at);
+                // When the last step ended, if it stopped a 1.x run that prompts can join. For
+                // an imported step without 1.x's row, that is when its call was turned down.
+                let run_end = last_step.and_then(|step| {
+                    if self.source.session.is_v1 {
+                        stopped_at(step)
+                    } else {
+                        step.imported_stop_at()
+                    }
+                });
                 let ends = woken
                     || match next_in_turn {
                         Some(next) if matches!(next.body, Body::User(_)) => {
