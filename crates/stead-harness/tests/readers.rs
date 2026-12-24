@@ -8,6 +8,7 @@ mod agy_home;
 #[path = "claude_reader/home.rs"]
 #[allow(dead_code)]
 mod claude_home;
+#[allow(dead_code)]
 mod opencode_home;
 #[path = "pi_reader/home.rs"]
 #[allow(dead_code)]
@@ -50,9 +51,12 @@ fn copilot() -> Checked {
 }
 
 fn opencode() -> Checked {
-    use opencode_home::{Home, V1, V2};
-    check_reader(&Home::recorded(V1).reader());
-    check_reader(&Home::recorded(V2).reader())
+    use opencode_home::{Home, recordings};
+    let mut checked = None;
+    for (version, scenario) in recordings() {
+        checked = Some(check_reader(&Home::scenario(&version, &scenario).reader()));
+    }
+    checked.expect("no recording")
 }
 
 fn pi() -> Checked {

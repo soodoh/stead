@@ -33,11 +33,21 @@ pub(super) struct Record {
 
 /// Whether messages that hold no end-of-Turn marker end in the middle of a Turn.
 pub(super) fn awaits_more(messages: &[Message]) -> bool {
-    match messages.iter().rev().find_map(turn_part) {
-        Some(Body::Assistant(step)) => !is_answer(step),
-        Some(_) => true,
-        None => false,
+    // When the last of the reports that no other part of a Turn follows was made.
+    let mut reported = None;
+    for message in messages.iter().rev() {
+        match turn_part(message) {
+            Some(Body::Report) => reported = reported.max(Some(message.created)),
+            // A report made before a step stopped opencode is never answered.
+            Some(Body::Assistant(step)) => {
+                return !is_answer(step)
+                    || reported.is_some_and(|at| stopped_at(step).is_none_or(|end| at >= end));
+            }
+            Some(_) => return true,
+            None => {}
+        }
     }
+    reported.is_some()
 }
 
 /// When the last prompt among `messages` was sent.
@@ -58,7 +68,7 @@ fn is_in_turn(body: &Body) -> bool {
 fn turn_part(message: &Message) -> Option<&Body> {
     matches!(
         message.body,
-        Body::User(_) | Body::Assistant(_) | Body::Idle(_)
+        Body::User(_) | Body::Report | Body::Assistant(_) | Body::Idle(_)
     )
     .then_some(&message.body)
 }
@@ -71,6 +81,27 @@ fn is_answer(step: &Assistant) -> bool {
             .finish
             .as_deref()
             .is_some_and(|finish| finish != "tool-calls")
+}
+
+/// When a step that stopped opencode ended: one that failed, or whose call the user turned down.
+fn stopped_at(step: &Assistant) -> Option<i64> {
+    step.completed_at
+        .filter(|_| step.error.is_some() || step.turned_down_at.is_some())
+}
+
+/// Whether one of the reports that `later` starts with woke opencode after `step`, an answer.
+fn is_woken<'a>(step: &Assistant, later: impl Iterator<Item = &'a Message>) -> bool {
+    let Some(end) = step.completed_at else {
+        return false;
+    };
+    let mut reports =
+        later.map_while(|next| matches!(next.body, Body::Report).then_some(next.created));
+    if stopped_at(step).is_some() {
+        reports.any(|at| at >= end)
+    } else {
+        // opencode goes on to answer a report that came during the step, and with it any after.
+        reports.next().is_some_and(|at| at >= end)
+    }
 }
 
 /// How a Turn with no end-of-Turn marker ended, going by its last step.
@@ -295,7 +326,7 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
-                Body::Quiet => {}
+                Body::Report | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),
                     raw: raw.clone(),
@@ -310,27 +341,38 @@ impl Teller<'_> {
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the
             // user spoke next. After a call the user turned down, a prompt from before that step
-            // ended was sent while opencode worked, so only a later one ends it. Where the
-            // messages end, only an answer ends it, or for a Subagent the call that waited for it
-            // or a later prompt above it: opencode may still be working on anything else.
+            // ended was sent while opencode worked, so only a later one ends it. A Subagent's
+            // report that woke opencode after the model answered starts a Turn of its own, while
+            // one that came during a step says nothing about where the Turn ends. Where the
+            // messages end,
+            // only an answer ends it, or for a Subagent the call that waited for it or a later
+            // prompt above it: opencode may still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
-                let next_in_turn = messages[index + 1..]
+                let mut later = messages[index + 1..]
                     .iter()
-                    .find(|message| turn_part(message).is_some());
-                let answered = matches!(&message.body, Body::Assistant(step) if is_answer(step));
-                let ends = match next_in_turn {
-                    Some(next) if matches!(next.body, Body::User(_)) => {
-                        match last_step.and_then(|step| step.turned_down_at) {
-                            Some(stopped) => next.created >= stopped,
-                            None => abandoned || answered,
-                        }
-                    }
-                    Some(_) => false,
-                    None => {
-                        self.is_over()
-                            || !self.source.being_written && (answered || self.is_prompted_past())
-                    }
+                    .filter(|message| turn_part(message).is_some());
+                let answer = match &message.body {
+                    Body::Assistant(step) if is_answer(step) => Some(step),
+                    _ => None,
                 };
+                let answered = answer.is_some();
+                let woken = answer.is_some_and(|step| is_woken(step, later.clone()));
+                let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
+                let ends = woken
+                    || match next_in_turn {
+                        Some(next) if matches!(next.body, Body::User(_)) => {
+                            match last_step.and_then(|step| step.turned_down_at) {
+                                Some(stopped) => next.created >= stopped,
+                                None => abandoned || answered,
+                            }
+                        }
+                        Some(_) => false,
+                        None => {
+                            self.is_over()
+                                || !self.source.being_written
+                                    && (answered || self.is_prompted_past())
+                        }
+                    };
                 if ends {
                     ended = Some(outcome_of(last_step));
                 }
@@ -353,7 +395,7 @@ impl Teller<'_> {
     /// Whether opencode's process died during a step, going by when the next one was made. A step
     /// that is still running has no other after it, though it can have a queued prompt.
     fn is_abandoned(&self, step: &Assistant, next_step: Option<i64>) -> bool {
-        !step.completed && (!self.source.being_written || next_step.is_some())
+        step.completed_at.is_none() && (!self.source.being_written || next_step.is_some())
     }
 
     /// Whether it is a Subagent that a tool call showed to be over, and hasn't gone on since.
