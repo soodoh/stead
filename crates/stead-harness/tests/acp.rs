@@ -1934,6 +1934,32 @@ fn an_agents_notice_reaches_the_user() {
     );
 }
 
+/// v1 can't withdraw a steer and never says when it read one. v2 can say both, but the adapter
+/// doesn't steer yet.
+#[test]
+fn no_agent_withdraws_a_steer_or_reports_that_it_read_one() {
+    for agent in [v1_agent(), v2_agent()] {
+        let live = live_capabilities(&agent);
+        assert!(!live.supports(Capability::WithdrawSteer));
+        assert!(!live.supports(Capability::ReportsSteerRead));
+        let mut adapter = ready(&agent);
+        let steer = CommandId::new("cmd-1");
+        let withdraw = CommandBody::WithdrawSteer { steer };
+        adapter.handle_command(Command::new(CommandId::new("cmd-2"), withdraw));
+        let events = events(&mut adapter);
+        assert!(
+            matches!(
+                &events[..],
+                [Event {
+                    kind: EventKind::Notice { .. },
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
+    }
+}
+
 #[test]
 fn a_command_the_adapter_does_not_support_writes_nothing_and_says_so() {
     let mut adapter = ready(&v2_agent());

@@ -12,6 +12,17 @@
 //! its line exists, and streaming events carry throwaway uuids, so for streamed text and
 //! reasoning only the `*_finished` event has an anchor. Tool calls are reported once their
 //! input is complete, with their anchor from the start.
+//!
+//! # Sent messages
+//!
+//! Claude queues a message that is sent while it works, and names it by its uuid from then on. Its
+//! `command_lifecycle` says when it takes the message, and its echo, which has the anchor and
+//! becomes the `user_message` event, comes right before or after that. Those two decide how a
+//! withdrawal ends rather than Claude's answer to it: a message that it says it couldn't cancel
+//! can still be dropped unread.
+//!
+//! The `user_message` has the content that Steady sent. Claude joins messages that start a Turn
+//! together, so the echo of the last one can hold the text of them all.
 
 mod attachments;
 mod launch;
@@ -35,7 +46,7 @@ use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersio
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel,
-    PlanContent, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
+    PlanContent, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
@@ -102,6 +113,20 @@ pub struct ClaudeAdapter {
     identity: Identity,
     #[serde(default)]
     version_notice: SessionVersionNotice,
+    /// What else is known about the `pending_prompts`, by the same uuids.
+    #[serde(default)]
+    sent_messages: BTreeMap<String, SentMessage>,
+}
+
+/// A message Claude hasn't echoed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SentMessage {
+    /// `None` when a Steady that didn't keep it sent the message.
+    content: Option<Vec<ContentBlock>>,
+    /// Whether Claude has taken it, which is too late for a withdrawal.
+    is_read: bool,
+    /// Whether a withdrawal waits for its outcome.
+    is_withdrawing: bool,
 }
 
 /// A control request the adapter sent.
@@ -119,6 +144,7 @@ enum ControlRequest {
     StopTask,
     BackgroundTasks,
     RenameSession,
+    CancelAsyncMessage,
 }
 
 impl ControlRequest {
@@ -133,6 +159,7 @@ impl ControlRequest {
             Self::StopTask => "stop_task",
             Self::BackgroundTasks => "background_tasks",
             Self::RenameSession => "rename_session",
+            Self::CancelAsyncMessage => "cancel_async_message",
         }
     }
 }
@@ -193,6 +220,7 @@ impl ClaudeAdapter {
             usage: Usage::default(),
             identity: Identity::default(),
             version_notice: SessionVersionNotice::default(),
+            sent_messages: BTreeMap::new(),
         };
         let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
         adapter.write_protocol(initialize);
@@ -316,10 +344,17 @@ impl ClaudeAdapter {
             wire::Message::ControlCancelRequest { request_id } => {
                 self.withdraw_request(&RequestId::new(request_id));
             }
+            wire::Message::CommandLifecycle {
+                command_uuid,
+                state,
+            } => match state {
+                wire::LifecycleState::Started => self.mark_read(&command_uuid),
+                wire::LifecycleState::Cancelled => self.drop_message(&command_uuid),
+                wire::LifecycleState::Other => {}
+            },
             wire::Message::System(_)
             | wire::Message::ActiveGoal
             | wire::Message::AuthStatus
-            | wire::Message::CommandLifecycle
             | wire::Message::KeepAlive
             | wire::Message::PromptSuggestion
             | wire::Message::RateLimitEvent
@@ -376,6 +411,15 @@ impl ClaudeAdapter {
                 }
             }
             (Some(ControlRequest::ApplyFlagSettings), Ok(_)) => return self.request_settings(),
+            (Some(ControlRequest::CancelAsyncMessage), Ok(answer)) => {
+                if let Ok(answer) = wire::CancelResponse::deserialize(answer) {
+                    if let Some(uuid) = answer.message_uuid.filter(|_| answer.cancelled) {
+                        self.drop_message(&uuid);
+                    }
+                    // If it wasn't cancelled, its lifecycle says what becomes of it.
+                    return;
+                }
+            }
             (Some(ControlRequest::GetSettings), answer) => {
                 return self.report_settings(answer.ok());
             }
@@ -386,7 +430,8 @@ impl ClaudeAdapter {
                     | ControlRequest::ApplyFixedSettings
                     | ControlRequest::StopTask
                     | ControlRequest::BackgroundTasks
-                    | ControlRequest::RenameSession),
+                    | ControlRequest::RenameSession
+                    | ControlRequest::CancelAsyncMessage),
                 ),
                 Err(error),
             ) => {
@@ -629,18 +674,75 @@ impl ClaudeAdapter {
     fn message(
         &mut self,
         command_id: &CommandId,
-        content: &[ContentBlock],
+        content: Vec<ContentBlock>,
         priority: Option<&str>,
     ) -> Vec<u8> {
         let uuid = wire::prompt_uuid(command_id);
-        let bytes = jsonl::line(&wire::prompt(&uuid, content, priority));
+        let bytes = jsonl::line(&wire::prompt(&uuid, &content, priority));
+        let message = SentMessage {
+            content: Some(content),
+            ..SentMessage::default()
+        };
+        self.sent_messages.insert(uuid.clone(), message);
         self.pending_prompts.insert(uuid, command_id.clone());
         bytes
     }
 
     /// The bytes that send a slash command, which waits for the running Turn to end.
     fn text_prompt(&mut self, command_id: &CommandId, text: String) -> Vec<u8> {
-        self.message(command_id, &[ContentBlock::Text { text }], Some("later"))
+        self.message(command_id, vec![ContentBlock::Text { text }], Some("later"))
+    }
+
+    /// Stops waiting for the echo of a message, if it is one that Steady sent.
+    fn take_message(&mut self, uuid: &str) -> Option<(CommandId, SentMessage)> {
+        let command_id = self.pending_prompts.remove(uuid)?;
+        let message = self.sent_messages.remove(uuid).unwrap_or_default();
+        Some((command_id, message))
+    }
+
+    /// The bytes that ask Claude to drop a message, unless it has read it.
+    fn withdraw(&mut self, steer: CommandId) -> Option<Vec<u8>> {
+        let uuid = wire::prompt_uuid(&steer);
+        if self.pending_prompts.contains_key(&uuid) {
+            let message = self.sent_messages.entry(uuid.clone()).or_default();
+            if !message.is_read {
+                message.is_withdrawing = true;
+                let fields = json!({"message_uuid": uuid});
+                return Some(self.control_request(ControlRequest::CancelAsyncMessage, fields));
+            }
+        }
+        self.finish_withdrawal(steer, WithdrawalOutcome::AlreadyRead);
+        None
+    }
+
+    fn finish_withdrawal(&mut self, steer: CommandId, outcome: WithdrawalOutcome) {
+        let finished = EventKind::SteerWithdrawalFinished { steer, outcome };
+        self.emit(None, None, finished);
+    }
+
+    /// Notes that Claude has taken a message, whose echo may be still to come.
+    fn mark_read(&mut self, uuid: &str) {
+        let Some(command_id) = self.pending_prompts.get(uuid).cloned() else {
+            return;
+        };
+        let message = self.sent_messages.entry(uuid.to_owned()).or_default();
+        message.is_read = true;
+        if std::mem::take(&mut message.is_withdrawing) {
+            self.finish_withdrawal(command_id, WithdrawalOutcome::AlreadyRead);
+        }
+    }
+
+    /// Gives up on a message that Claude dropped. For one it has taken, this is only the end of an
+    /// interrupted Turn.
+    fn drop_message(&mut self, uuid: &str) {
+        let message = self.sent_messages.get(uuid);
+        if message.is_some_and(|message| message.is_read) {
+            return;
+        }
+        if let Some((command_id, _)) = self.take_message(uuid) {
+            self.forget_fresh_session(uuid);
+            self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
+        }
     }
 
     fn apply_settings(&mut self, settings: &Value) -> Vec<u8> {
@@ -658,10 +760,11 @@ impl ClaudeAdapter {
         body: CommandBody,
     ) -> Result<Option<Vec<u8>>, String> {
         Ok(Some(match body {
-            CommandBody::Prompt { content } => self.message(command_id, &content, None),
+            CommandBody::Prompt { content } => self.message(command_id, content, None),
             // `now` would end the Turn, unless the message had a human `origin`, and `later`
             // would wait for the next one.
-            CommandBody::Steer { content } => self.message(command_id, &content, Some("next")),
+            CommandBody::Steer { content } => self.message(command_id, content, Some("next")),
+            CommandBody::WithdrawSteer { steer } => return Ok(self.withdraw(steer)),
             CommandBody::Interrupt => self.control_request(ControlRequest::Interrupt, json!({})),
             CommandBody::AnswerApproval {
                 request_id,
@@ -753,14 +856,21 @@ impl ClaudeAdapter {
         let anchor = anchor.as_ref();
         if is_echo {
             self.ensure_turn(scope);
-            let command_id = user
-                .uuid
-                .and_then(|uuid| self.pending_prompts.remove(&uuid));
+            let sent = user.uuid.and_then(|uuid| self.take_message(&uuid));
+            let (command_id, sent) = sent.unzip();
+            let SentMessage {
+                content,
+                is_withdrawing,
+                ..
+            } = sent.unwrap_or_default();
             let echo = EventKind::UserMessage {
-                command_id,
-                content: wire::echoed_content(user.message.content),
+                command_id: command_id.clone(),
+                content: content.unwrap_or_else(|| wire::echoed_content(user.message.content)),
             };
             self.emit(scope, anchor, echo);
+            if let Some(command_id) = command_id.filter(|_| is_withdrawing) {
+                self.finish_withdrawal(command_id, WithdrawalOutcome::AlreadyRead);
+            }
             if changes_settings {
                 self.request_settings();
             }
@@ -1047,6 +1157,8 @@ impl Adapter for ClaudeAdapter {
             Capability::PathAttachments,
             Capability::NativeAttachments,
             Capability::Steer,
+            Capability::WithdrawSteer,
+            Capability::ReportsSteerRead,
             Capability::Approvals,
             Capability::Questions,
             Capability::SupervisedAccess,
@@ -1141,6 +1253,13 @@ impl Adapter for ClaudeAdapter {
         while let Some(open) = self.open_requests.first() {
             let request_id = open.id.clone();
             self.withdraw_request(&request_id);
+        }
+        // Nothing can read these any more.
+        for uuid in self.pending_prompts.keys().cloned().collect::<Vec<_>>() {
+            let message = self.sent_messages.get(&uuid);
+            if message.is_some_and(|message| message.is_withdrawing) {
+                self.drop_message(&uuid);
+            }
         }
         self.fail_open_calls(|_| true);
         self.fail_subagents();

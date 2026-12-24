@@ -1,4 +1,4 @@
-import type { Frame } from "./codec.ts";
+import { type Frame, MAX_STREAM_BYTES } from "./codec.ts";
 import {
 	applyIndexChange,
 	type IndexRecords,
@@ -25,6 +25,9 @@ import type {
 	Response,
 	ResponseBody,
 	Stream,
+	TerminalId,
+	TerminalResync,
+	TerminalSize,
 	ThreadId,
 	ThreadLogEntry,
 	ThreadLogSnapshotChunk,
@@ -35,6 +38,15 @@ import type {
 
 /** The protocol major this build speaks. Stays 0 until the v1 release. */
 export const PROTOCOL_MAJOR = 0;
+
+/** Keepalive: how long the client sends nothing on an open connection before it pings. */
+export const PING_AFTER_MS = 15_000;
+
+/** Keepalive: how long the client receives nothing before it takes a connection for dead. */
+export const DEAD_AFTER_MS = 45_000;
+
+/** The most columns or rows a Terminal or a View of one can have. */
+const MAX_CELLS = 0xffff;
 
 /** What the client says about itself in every `hello` frame. */
 export interface ClientConfig {
@@ -160,6 +172,34 @@ export type ClientEvent =
 			cursor: Cursor;
 			/** The change. The subscription's records may already hold later ones. */
 			change: IndexChange;
+	  }
+	| {
+			/**
+			 * A View was attached to its Terminal, on this connection. The app builds a new
+			 * mirror of this size from the snapshot, in place of any it has.
+			 */
+			type: "terminal_attached";
+			subscription_id: SubscriptionId;
+			/** The Terminal's size, which isn't always the View's. */
+			size: TerminalSize;
+			snapshot: Uint8Array;
+	  }
+	| {
+			/**
+			 * An attached Terminal's size changed, or the client read too slowly and Steady
+			 * dropped some of its output. The app replaces its mirror with a new one of this
+			 * size, built from the snapshot.
+			 */
+			type: "terminal_resync";
+			subscription_id: SubscriptionId;
+			size: TerminalSize;
+			snapshot: Uint8Array;
+	  }
+	| {
+			/** An attached Terminal's live output, which the app feeds to its mirror. */
+			type: "terminal_output";
+			subscription_id: SubscriptionId;
+			bytes: Uint8Array;
 	  };
 
 /** Exponential reconnect backoff with jitter. */
@@ -241,13 +281,42 @@ interface EnvironmentIndexSubscription {
 	snapshot: IndexRecord[] | undefined;
 }
 
-type Subscription = ThreadLogSubscription | EnvironmentIndexSubscription;
+/** A Terminal's snapshot whose bytes haven't all arrived. */
+interface ArrivingSnapshot {
+	kind: "snapshot";
+	/** Why Steady sent it, which names the event that reports it. */
+	cause: "terminal_attached" | "terminal_resync";
+	size: TerminalSize;
+	length: number;
+	chunks: Uint8Array[];
+	received: number;
+}
+
+/** A View the app has attached to a Terminal. */
+interface TerminalSubscription {
+	type: "terminal";
+	terminalId: TerminalId;
+	/** The View's size, which each new connection attaches it with. */
+	size: TerminalSize;
+	/**
+	 * Where the View is on the current connection: not attached yet, waiting for the rest
+	 * of a snapshot, or past it, so that what arrives is live output.
+	 */
+	state: { kind: "detached" } | ArrivingSnapshot | { kind: "live" };
+}
+
+type Subscription =
+	ThreadLogSubscription | EnvironmentIndexSubscription | TerminalSubscription;
 
 type InFlight =
 	| { kind: "request"; requestId: RequestId }
 	| { kind: "subscribe"; subscriptionId: SubscriptionId }
 	| { kind: "unsubscribe"; subscriptionId: SubscriptionId }
-	| { kind: "page"; subscriptionId: SubscriptionId };
+	| { kind: "page"; subscriptionId: SubscriptionId }
+	// Neither answer is news: a `terminal_resync` says when a Terminal's size changes, and
+	// a `pong` only has to arrive.
+	| { kind: "terminal_resize" }
+	| { kind: "ping" };
 
 class RetrySchedule {
 	private readonly initialMs: number;
@@ -324,13 +393,50 @@ export function isMutatingRequest(body: RequestBody): boolean {
 }
 
 /** Whether a subscription's state already includes the event at `cursor`. */
-function holds(subscription: Subscription, cursor: Cursor): boolean {
-	const { committed } = subscription;
+function holds(
+	{ committed }: ThreadLogSubscription | EnvironmentIndexSubscription,
+	cursor: Cursor,
+): boolean {
 	return (
 		committed !== undefined &&
 		committed.epoch === cursor.epoch &&
 		committed.seq >= cursor.seq
 	);
+}
+
+/**
+ * `size` as a copy in whole cells of 1 to 65535. Steady closes the connection over any other,
+ * and a View's size is sent again on every connection.
+ */
+function cellSize({ columns, rows }: TerminalSize): TerminalSize {
+	const cells = (count: number) =>
+		Math.min(MAX_CELLS, Math.max(1, Math.trunc(count) || 1));
+	return { columns: cells(columns), rows: cells(rows) };
+}
+
+/** The stream a `subscribe` asks for, resuming from the committed cursor when there is one. */
+function streamOf(subscription: Subscription): Stream {
+	if (subscription.type === "terminal") {
+		return {
+			type: "terminal",
+			terminal_id: subscription.terminalId,
+			size: subscription.size,
+		};
+	}
+	const { committed } = subscription;
+	const cursor =
+		committed !== undefined
+			? { cursor: { epoch: committed.epoch, seq: committed.seq } }
+			: {};
+	if (subscription.type === "environment_index") {
+		return { type: "environment_index", ...cursor };
+	}
+	return {
+		type: "thread_log",
+		thread_id: subscription.threadId,
+		...cursor,
+		...(subscription.tail !== undefined ? { tail: subscription.tail } : {}),
+	};
 }
 
 /**
@@ -442,8 +548,10 @@ export class ClientSession {
 
 	/** Feeds one decoded frame from Steady. */
 	handleFrame(frame: Frame): void {
-		if (frame.kind !== "control") {
-			// No M1 stream carries binary frames yet.
+		if (frame.kind === "stream") {
+			if (this.state.kind === "open") {
+				this.handleTerminalBytes(frame.streamId, frame.bytes);
+			}
 			return;
 		}
 		const control = frame.frame;
@@ -490,6 +598,9 @@ export class ClientSession {
 					break;
 				case "environment_index_change":
 					this.handleIndexChange(control);
+					break;
+				case "terminal_resync":
+					this.handleTerminalResync(control);
 					break;
 			}
 		}
@@ -551,11 +662,82 @@ export class ClientSession {
 	}
 
 	/**
+	 * Attaches a View of `size` to a Terminal under the lowest free subscription id, now if
+	 * open or else once connected. The View stays attached across connections until it is
+	 * unsubscribed: each one attaches it again and reports `terminal_attached` with a fresh
+	 * snapshot.
+	 */
+	attachTerminal(terminalId: TerminalId, size: TerminalSize): SubscriptionId {
+		return this.addSubscription({
+			type: "terminal",
+			terminalId,
+			size: cellSize(size),
+			state: { kind: "detached" },
+		});
+	}
+
+	/**
+	 * Sends input to the Terminal attached as `subscriptionId`. It is sent at most once:
+	 * without an open connection it is dropped, so keys pressed while Steady is away don't
+	 * reach the program later. Does nothing when no Terminal is attached under this id.
+	 */
+	terminalInput(subscriptionId: SubscriptionId, bytes: Uint8Array): void {
+		if (
+			this.state.kind !== "open" ||
+			this.terminalSubscription(subscriptionId) === undefined
+		) {
+			return;
+		}
+		for (let at = 0; at < bytes.byteLength; at += MAX_STREAM_BYTES) {
+			this.outputs.push({
+				kind: "send",
+				frame: {
+					kind: "stream",
+					streamId: subscriptionId,
+					// A copy, so the caller can reuse its buffer while the frame waits.
+					bytes: new Uint8Array(bytes.subarray(at, at + MAX_STREAM_BYTES)),
+				},
+			});
+		}
+	}
+
+	/**
+	 * Changes the size of the View attached as `subscriptionId`, now if open or else when it
+	 * is next attached. When that changes the Terminal's own size, Steady follows with a
+	 * `terminal_resync`. Does nothing when no Terminal is attached under this id.
+	 */
+	resizeTerminal(subscriptionId: SubscriptionId, size: TerminalSize): void {
+		const terminal = this.terminalSubscription(subscriptionId);
+		if (terminal === undefined) {
+			return;
+		}
+		terminal.size = cellSize(size);
+		if (this.state.kind === "open") {
+			this.sendWire({ kind: "terminal_resize" }, undefined, {
+				type: "terminal_resize",
+				subscription_id: subscriptionId,
+				size: terminal.size,
+			});
+		}
+	}
+
+	/**
+	 * Pings Steady for keepalive, if open. The app hears nothing of it, and it isn't re-sent.
+	 * The session's owner, which has the clock, decides when.
+	 */
+	ping(): void {
+		if (this.state.kind === "open") {
+			this.sendWire({ kind: "ping" }, undefined, { type: "ping" });
+		}
+	}
+
+	/**
 	 * Loads up to `limit` items from before the oldest that a subscription holds, now if open
 	 * or else once connected. A `thread_log_page` event reports them once the subscription
 	 * holds them, and `thread_log_page_failed` that Steady refused. A `thread_log_snapshot`
 	 * that comes first ends the load, because it replaces the items the page was to join, and
-	 * neither of those events follows. Does nothing when the subscription holds no items yet
+	 * neither of those events follows. Steady can also refuse the load just before such a
+	 * snapshot, while it still has to send it. Does nothing when the subscription holds no items yet
 	 * or is already loading some.
 	 */
 	loadOlder(subscriptionId: SubscriptionId, limit: number): void {
@@ -769,7 +951,14 @@ export class ClientSession {
 			}
 			case "subscribe": {
 				if ("result" in response) {
-					if (
+					if (response.result.type === "terminal_attached") {
+						this.startTerminalSnapshot(
+							tracked.subscriptionId,
+							"terminal_attached",
+							response.result.size,
+							response.result.snapshot_len,
+						);
+					} else if (
 						response.result.type === "subscribed" &&
 						this.subscriptions.has(tracked.subscriptionId)
 					) {
@@ -814,6 +1003,9 @@ export class ClientSession {
 				this.handlePage(tracked.subscriptionId, response);
 				return;
 			}
+			case "terminal_resize":
+			case "ping":
+				return;
 		}
 	}
 
@@ -957,6 +1149,102 @@ export class ClientSession {
 		});
 	}
 
+	private handleTerminalResync(resync: TerminalResync): void {
+		const state = this.terminalSubscription(resync.subscription_id)?.state;
+		if (state === undefined || state.kind === "detached") {
+			return;
+		}
+		this.startTerminalSnapshot(
+			resync.subscription_id,
+			// One that replaces a snapshot the app hasn't seen reports what that one was for.
+			state.kind === "snapshot" ? state.cause : "terminal_resync",
+			resync.size,
+			resync.snapshot_len,
+		);
+	}
+
+	/**
+	 * Steady says that a snapshot of `length` bytes follows for a Terminal, in place of
+	 * anything still arriving for it.
+	 */
+	private startTerminalSnapshot(
+		subscriptionId: SubscriptionId,
+		cause: ArrivingSnapshot["cause"],
+		size: TerminalSize,
+		length: number,
+	): void {
+		const terminal = this.terminalSubscription(subscriptionId);
+		if (terminal === undefined) {
+			return;
+		}
+		terminal.state = {
+			kind: "snapshot",
+			cause,
+			size: { columns: size.columns, rows: size.rows },
+			length,
+			chunks: [],
+			received: 0,
+		};
+		this.finishTerminalSnapshot(subscriptionId, terminal);
+	}
+
+	/** Reports a Terminal's snapshot if all of it has arrived. */
+	private finishTerminalSnapshot(
+		subscriptionId: SubscriptionId,
+		terminal: TerminalSubscription,
+	): void {
+		const { state } = terminal;
+		if (state.kind !== "snapshot" || state.received < state.length) {
+			return;
+		}
+		const snapshot = new Uint8Array(state.received);
+		let at = 0;
+		for (const chunk of state.chunks) {
+			snapshot.set(chunk, at);
+			at += chunk.byteLength;
+		}
+		terminal.state = { kind: "live" };
+		this.emitEvent({
+			type: state.cause,
+			subscription_id: subscriptionId,
+			size: state.size,
+			snapshot,
+		});
+	}
+
+	/**
+	 * Takes a binary frame: some of a Terminal's snapshot, or its live output. Steady never
+	 * puts both in one frame.
+	 */
+	private handleTerminalBytes(
+		subscriptionId: SubscriptionId,
+		bytes: Uint8Array,
+	): void {
+		const terminal = this.terminalSubscription(subscriptionId);
+		if (terminal === undefined) {
+			return;
+		}
+		const { state } = terminal;
+		if (state.kind === "snapshot") {
+			state.chunks.push(bytes);
+			state.received += bytes.byteLength;
+			this.finishTerminalSnapshot(subscriptionId, terminal);
+		} else if (state.kind === "live") {
+			this.emitEvent({
+				type: "terminal_output",
+				subscription_id: subscriptionId,
+				bytes,
+			});
+		}
+	}
+
+	private terminalSubscription(
+		subscriptionId: SubscriptionId,
+	): TerminalSubscription | undefined {
+		const subscription = this.subscriptions.get(subscriptionId);
+		return subscription?.type === "terminal" ? subscription : undefined;
+	}
+
 	private threadLogSubscription(
 		subscriptionId: SubscriptionId,
 	): ThreadLogSubscription | undefined {
@@ -978,26 +1266,10 @@ export class ClientSession {
 		if (subscription === undefined) {
 			return;
 		}
-		const { committed } = subscription;
-		const cursor =
-			committed !== undefined
-				? { cursor: { epoch: committed.epoch, seq: committed.seq } }
-				: {};
-		const stream: Stream =
-			subscription.type === "thread_log"
-				? {
-						type: "thread_log",
-						thread_id: subscription.threadId,
-						...cursor,
-						...(subscription.tail !== undefined
-							? { tail: subscription.tail }
-							: {}),
-					}
-				: { type: "environment_index", ...cursor };
 		this.sendWire({ kind: "subscribe", subscriptionId }, undefined, {
 			type: "subscribe",
 			subscription_id: subscriptionId,
-			stream,
+			stream: streamOf(subscription),
 		});
 	}
 
@@ -1066,6 +1338,10 @@ export class ClientSession {
 			}
 		}
 		for (const subscription of this.subscriptions.values()) {
+			if (subscription.type === "terminal") {
+				subscription.state = { kind: "detached" };
+				continue;
+			}
 			subscription.snapshot = undefined;
 			if (
 				subscription.type === "thread_log" &&

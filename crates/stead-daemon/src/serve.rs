@@ -12,10 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use stead_protocol::Timestamp;
 use stead_protocol::handshake::Build;
+use stead_protocol::keepalive;
 use tracing::level_filters::LevelFilter;
 
 use crate::build;
@@ -82,6 +83,9 @@ pub struct Options {
     pub steady_binary: PathBuf,
     /// The Harness profile every Thread runs under.
     pub launch_profile: LaunchProfile,
+    /// How long a client may be [quiet](stead_protocol::keepalive) before Steady closes its
+    /// connection.
+    pub dead_after: Duration,
 }
 
 impl Default for Options {
@@ -94,6 +98,7 @@ impl Default for Options {
             // It fails only when the system can't say, and then PATH has to do.
             steady_binary: std::env::current_exe().unwrap_or_else(|_| "steady".into()),
             launch_profile: Arc::new(profile::implicit_claude),
+            dead_after: keepalive::DEAD_AFTER,
         }
     }
 }
@@ -301,6 +306,7 @@ impl Recovery for Steady {
                 Arc::clone(database),
                 self.connections.clone(),
                 Arc::clone(&self.upgrader),
+                self.options.dead_after,
             ),
             stopping: Arc::clone(&self.stopping),
         };

@@ -228,8 +228,9 @@ pub enum ClientEvent {
         #[serde(serialize_with = "hex")]
         snapshot: Vec<u8>,
     },
-    /// An attached Terminal's size changed. The app replaces its mirror with a new one of this
-    /// size, built from the snapshot.
+    /// An attached Terminal's size changed, or the client read too slowly and the server dropped
+    /// some of its output. The app replaces its mirror with a new one of this size, built from
+    /// the snapshot.
     TerminalResync {
         /// The subscription.
         subscription_id: SubscriptionId,
@@ -386,6 +387,8 @@ enum InFlight {
     Subscribe(SubscriptionId),
     Unsubscribe(SubscriptionId),
     PageLoad(SubscriptionId),
+    /// A [`ClientSession::ping`].
+    Ping,
     TerminalResize,
 }
 
@@ -572,7 +575,8 @@ impl ClientSession {
     /// server refused.
     ///
     /// A [`ClientEvent::ThreadLogSnapshot`] that comes first ends the load, because the
-    /// snapshot replaces the items it was to join, and neither of those events follows. This
+    /// snapshot replaces the items it was to join, and neither of those events follows. A server
+    /// that still has to send such a snapshot can also refuse the load just before it. This
     /// does nothing when the subscription holds no items yet or is already loading some.
     pub fn load_older(&mut self, subscription_id: SubscriptionId, limit: u32) {
         let open = self.state == State::Open;
@@ -646,6 +650,15 @@ impl ClientSession {
                 size,
             };
             self.send_wire(InFlight::TerminalResize, None, body);
+        }
+    }
+
+    /// Pings the server for [keepalive](crate::keepalive), if the connection is open. The app
+    /// hears nothing of it, and it isn't re-sent. The session's owner, which has the clock,
+    /// decides when.
+    pub fn ping(&mut self) {
+        if self.state == State::Open {
+            self.send_wire(InFlight::Ping, None, RequestBody::Ping);
         }
     }
 
@@ -844,6 +857,8 @@ impl ClientSession {
             // A resync says when the Terminal's size changes. The server refuses a resize only
             // when the attach before it failed, which the app has already heard.
             InFlight::TerminalResize => {}
+            // That it arrived is all it is for.
+            InFlight::Ping => {}
         }
     }
 

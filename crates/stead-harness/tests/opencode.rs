@@ -1560,6 +1560,110 @@ fn an_imported_prompt_sent_before_the_user_rejected_a_call_stays_in_that_turn() 
 }
 
 #[test]
+fn an_imported_prompt_that_nothing_answers_after_a_rejected_step_stays_in_a_finished_turn() {
+    let time = 1_798_100_000_000_i64;
+    for error in [REJECTED, DISMISSED] {
+        // The import dates the step's end from when its row was last written, which can be long
+        // after the call's. 1.x's own row, if there is one, says when the step ended.
+        for (completed, kept) in [(time + 3, false), (time + 60, false), (time + 60, true)] {
+            let home = Home::recorded(V2);
+            let (main, _) = home.main_and_child();
+            let before = home.read(&main).len();
+            if kept {
+                keep_in_1x(
+                    &home,
+                    &main,
+                    "turned_down",
+                    time + 1,
+                    "tool-calls",
+                    time + 3,
+                    completed,
+                );
+            }
+            say_in_2x(&home, &main, "first", time);
+            import_a_failed_call(&home, &main, "turned_down", time + 1, completed, error);
+            // Sent while the call waited for the user until `time + 3`.
+            say_in_2x(&home, &main, "meanwhile", time + 2);
+            let case = format!("{error}, completed at {completed}, kept: {kept}");
+
+            let events = home.read(&main);
+            assert_eq!(
+                prompts_by_turn(&events[before..]),
+                [["first", "meanwhile"]],
+                "{case}"
+            );
+            assert_eq!(
+                outcomes(&events[before..]),
+                [TurnOutcome::Interrupted],
+                "{case}"
+            );
+            assert_eq!(shape(&events).last().unwrap(), "turn_finished", "{case}");
+            assert!(!is_listed_as_being_written(&home, &main), "{case}");
+            check_home(&home.reader());
+
+            say_in_2x(&home, &main, "next", time + 10);
+            answer_in_2x(&home, &main, "answer", time + 11);
+            let events = home.read(&main);
+            assert_eq!(
+                prompts_by_turn(&events[before..]),
+                [vec!["first", "meanwhile"], vec!["next"]],
+                "{case}"
+            );
+            assert_eq!(
+                outcomes(&events[before..]),
+                [TurnOutcome::Interrupted, TurnOutcome::Completed],
+                "{case}"
+            );
+            check_home(&home.reader());
+        }
+    }
+}
+
+#[test]
+fn an_imported_prompt_sent_after_the_rejection_but_before_its_step_ended_joins_its_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    // Another call kept the step running until `time + 60`, after the user turned one down.
+    keep_in_1x(
+        &home,
+        &main,
+        "turned_down",
+        time + 1,
+        "tool-calls",
+        time + 60,
+        time + 90,
+    );
+    say_in_2x(&home, &main, "first", time);
+    import_a_failed_call(&home, &main, "turned_down", time + 1, time + 90, REJECTED);
+    say_in_2x(&home, &main, "meanwhile", time + 10);
+
+    let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+    check_home(&home.reader());
+}
+
+#[test]
+fn an_imported_prompt_sent_during_a_rejected_step_that_a_later_step_answers_stays_in_its_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    say_in_2x(&home, &main, "first", time);
+    import_a_failed_call(&home, &main, "turned_down", time + 1, time + 60, REJECTED);
+    say_in_2x(&home, &main, "meanwhile", time + 2);
+    // opencode went on, as it does with `experimental.continue_loop_on_deny`.
+    answer_in_2x(&home, &main, "answer", time + 10);
+
+    let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    check_home(&home.reader());
+}
+
+#[test]
 fn an_imported_subagent_that_the_user_stopped_and_a_later_call_continued_finishes_twice() {
     let home = Home::recorded(V2);
     let (main, child) = home.main_and_child();
@@ -2437,6 +2541,59 @@ fn a_1x_prompt_sent_while_an_aborted_step_cleaned_up_and_answered_starts_its_own
         outcomes(&events[before..]),
         [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_report_dated_before_a_failed_or_aborted_step_ended_and_answered_starts_its_own_turn() {
+    let error = "Overloaded".to_owned();
+    // opencode is idle before it records that an aborted step ended, and it dates a report before
+    // it saves it, so the run of a failed step can end in between.
+    for (name, outcome, reported, answered) in [
+        ("MessageAbortedError", TurnOutcome::Interrupted, 20, 21),
+        ("APIError", TurnOutcome::Failed { error }, 39, 46),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        let step = json!({
+            "role": "assistant",
+            "error": {"name": name, "data": {"message": "Overloaded"}},
+            "time": {"created": time + 1, "completed": time + 40},
+        });
+        say_in_1x(&home, &main, "stopped", time + 1, &step);
+        report_in_1x(&home, &main, "report", time + reported);
+        set_1x_updated(&home, time);
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
+        assert!(!is_listed_as_being_written(&home, &main));
+
+        answer_in_1x(&home, &main, "answer", time + answered);
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [outcome, TurnOutcome::Completed]
+        );
+        assert_eq!(prompts_by_turn(&events[before..]), [vec!["first"], vec![]]);
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_report_during_a_rejected_step_that_opencode_went_on_after_stays_in_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    stop_in_1x(&home, &main, time, &TurnOutcome::Interrupted);
+    report_in_1x(&home, &main, "report", time + 2);
+    // With `experimental.continue_loop_on_deny`, the same run goes on and answers both.
+    answer_in_1x(&home, &main, "answer", time + 4);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
     check_home(&home.reader());
 }
 

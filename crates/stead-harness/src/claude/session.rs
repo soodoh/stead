@@ -41,6 +41,11 @@ impl ClaudeAdapter {
         self.text_prompt(command_id, CLEAR.to_owned())
     }
 
+    /// Claude dropped the message `uuid` unread, so no reset comes for it.
+    pub(super) fn forget_fresh_session(&mut self, uuid: &str) {
+        self.identity.fresh_prompts.remove(uuid);
+    }
+
     /// Claude discarded the conversation, for the user message `prompt` if one asked for it.
     pub(super) fn reset_conversation(&mut self, prompt: Option<&str>) {
         let ours = prompt.is_some_and(|uuid| self.identity.fresh_prompts.remove(uuid));

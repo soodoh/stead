@@ -340,6 +340,10 @@ pub(super) fn is_image(block: &Value) -> bool {
     block["type"] == "image"
 }
 
+pub(super) fn clear_queue(id: &str) -> Value {
+    json!({"id": id, "type": "clear_queue"})
+}
+
 pub(super) fn rewind(id: &str, entry_id: &str) -> Value {
     json!({"id": id, "type": "prompt", "message": format!("/{REWIND_COMMAND} {entry_id}")})
 }
@@ -351,6 +355,14 @@ pub(super) fn is_rewind_error(extension_path: &str) -> bool {
 
 pub(super) fn cancel_dialog(id: &str) -> Value {
     json!({"type": "extension_ui_response", "id": id, "cancelled": true})
+}
+
+/// The text of a user message, as pi has it in its queue.
+pub(super) fn queued_text(content: &Value) -> String {
+    match content {
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+        content => content.as_str().unwrap_or_default().to_owned(),
+    }
 }
 
 /// Reads a user message back into the blocks a prompt is made of.

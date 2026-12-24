@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/shell.rs
+---
+" stead ▾                                            ● local "
+"                                                            "
+" ⌕ Command Palette                                          "
+" + New thread                                           A-n "
+" ◆ Needs you                                              2 "
+"                                                            "
+"                      ↑ 4 more threads                      "
+"  Harden CI                                             9h "
+"   ◌ Interrupted · local                                    "
+"                                                            "
+"›▾ Archived                                               2 "
+"  Try a spike                                           2w "
+" 󰷉  Sort the notes                                      2w "
+"────────────────────────────────────────────────────────────"
+" ▶ Workflows                                                "
+" ⇅ Pull requests                                            "
+" ◎ Issues                                                   "
+" ▤ Usage                                                    "
+" ⚙ Settings                                                 "
+" stead  ● local  3/5   1 󰍪                     ◆ 2  F1 keys "
