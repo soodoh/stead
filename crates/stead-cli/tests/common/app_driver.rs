@@ -6,15 +6,18 @@
 //! ratatui's `TestBackend`. [`assert_app_snapshots`] then compares the screen with one
 //! committed snapshot per size in [`SIZES`].
 
-use std::fs;
+use std::cell::RefCell;
 use std::time::Instant;
+use std::{fs, io};
 
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{Event, KeyEvent, MouseEvent};
 use ratatui::layout::Size;
 use ratatui::{Frame, Terminal};
-use stead_cli::app::{App, AppInput, Exit};
+use stead_cli::app::outline::Group;
+use stead_cli::app::pages::route::{PageRoute, PageTab};
+use stead_cli::app::{App, AppInput, Effect, Exit};
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use stead_cli::{render, tui};
@@ -47,6 +50,10 @@ pub struct SteadTui {
     config: ConfigFile,
     /// Holds both files.
     _directory: Scratch,
+    /// The web addresses it opened in the browser.
+    pub opened: RefCell<Vec<String>>,
+    /// Why the browser can't be opened, if it can't.
+    pub no_browser: Option<String>,
     pub exit: Option<Exit>,
 }
 
@@ -66,8 +73,25 @@ impl SteadTui {
             client_state,
             config: ConfigFile::open(directory.root.join("config.toml")),
             _directory: directory,
+            opened: RefCell::default(),
+            no_browser: None,
             exit: None,
         }
+    }
+
+    fn carry_out(&mut self, effects: Vec<Effect>, client: &Client) {
+        let outside = tui::Outside {
+            client,
+            client_state: &self.client_state,
+            open_url: &|url| match &self.no_browser {
+                Some(reason) => Err(io::Error::other(reason.clone())),
+                None => {
+                    self.opened.borrow_mut().push(url.to_owned());
+                    Ok(())
+                }
+            },
+        };
+        self.exit = tui::carry_out(&mut self.app, effects, outside);
     }
 
     /// What the Device remembers now.
@@ -79,7 +103,8 @@ impl SteadTui {
 impl HeadlessApp for SteadTui {
     fn handle(&mut self, input: AppInput, client: &Client) {
         assert_eq!(self.exit, None, "nothing happens to an app that is done");
-        self.exit = tui::feed(&mut self.app, input, client, &self.client_state);
+        let effects = self.app.handle(input);
+        self.carry_out(effects, client);
     }
 
     fn render(&self, frame: &mut Frame<'_>) {
@@ -202,9 +227,35 @@ impl<A: HeadlessApp> AppDriver<A> {
         terminal
     }
 
-    /// The screen at the current size, one quoted line per row.
+    /// The screen at the current size, one quoted line per row. What is a link shows as its text:
+    /// [`links`](Self::links) has where it leads.
     pub fn screen(&self) -> String {
-        self.draw().backend().to_string()
+        without_links(&self.draw().backend().to_string())
+    }
+
+    /// The hyperlinks on the screen, from the top: the text of each on one line, and its address.
+    pub fn links(&self) -> Vec<(String, String)> {
+        let buffer = self.buffer();
+        let mut links: Vec<(String, String)> = Vec::new();
+        let mut before = None;
+        for (at, cell) in buffer.content().iter().enumerate() {
+            let Some(sequence) = cell.symbol().strip_prefix("\x1b]8;") else {
+                continue;
+            };
+            let (parameters, rest) = sequence.split_once(';').unwrap();
+            assert!(parameters.starts_with("id="), "{parameters:?}");
+            let (url, rest) = rest.split_once("\x1b\\").unwrap();
+            let text = rest.strip_suffix("\x1b]8;;\x1b\\").unwrap();
+            let is_first = at % usize::from(self.size.width) == 0;
+            match links.last_mut() {
+                Some((shown, to)) if before == Some(at - 1) && !is_first && to == url => {
+                    shown.push_str(text);
+                }
+                _ => links.push((text.to_owned(), url.to_owned())),
+            }
+            before = Some(at);
+        }
+        links
     }
 
     /// The screen at the current size, with its styles.
@@ -227,7 +278,37 @@ impl<A: HeadlessApp> AppDriver<A> {
     }
 }
 
+/// `text` without its OSC 8 sequences.
+pub fn without_links(text: &str) -> String {
+    let mut parts = text.split("\x1b]8;");
+    let first = parts.next().unwrap_or_default().to_owned();
+    parts.fold(first, |text, part| {
+        text + part.split_once("\x1b\\").unwrap().1
+    })
+}
+
 impl AppDriver<SteadTui> {
+    /// Sets what a page's tab lists.
+    pub fn list(&mut self, tab: PageTab, groups: Vec<Group>) {
+        self.app.app.list(tab, groups);
+    }
+
+    /// Follows a link into a page.
+    pub fn open_page(&mut self, route: PageRoute) {
+        let effects = self.app.app.open_page(route);
+        self.app.carry_out(effects, self.connection.client());
+    }
+
+    /// The web addresses that were opened in the browser.
+    pub fn opened(&self) -> Vec<String> {
+        self.app.opened.borrow().clone()
+    }
+
+    /// Has the browser fail to open from here on, for this reason.
+    pub fn lose_the_browser(&mut self, reason: &str) {
+        self.app.no_browser = Some(reason.to_owned());
+    }
+
     /// Saves `text` as the `config.toml`, and has the app take it over.
     pub fn save_config(&mut self, text: &str) {
         let config = &mut self.app.config;

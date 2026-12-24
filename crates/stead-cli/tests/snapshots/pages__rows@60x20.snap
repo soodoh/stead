@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/pages.rs
+---
+" ≡ stead / Pull requests                                    "
+"────────────────────────────────────────────────────────────"
+"┃   ▾ Open                                               2  "
+"┃ ›   ● #57 Cut the first release                       2h  "
+"┃     ● #58 Harden CI                                   1d  "
+"┃                                                           "
+"┃   ▾ Drafts                                             1  "
+"┃     ● #60 Try a spike                                 3d  "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃   Enter details · o open link · / search · F filter       "
+"┃   z fold                                                  "
+" stead  ● local  Opened stead, the Project of this… F1 keys "

@@ -28,7 +28,7 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `doc
 
 ### Harness behaviour
 
-Read `docs/agents/harness-quirks.md` before you write, change or review code that drives a harness. Add what you learn about one there, with how you know it.
+Read `docs/agents/harness-quirks.md` (behaviour) and `docs/agents/harness-sources.md` (where the source is and how to record) before you write, change or review code that drives or reads a harness, or record one. Add what you learn about one's behaviour to the first, with how you know it. For `stead-vt` work, the second also says where libghostty-vt's source is.
 
 ### Automation
 

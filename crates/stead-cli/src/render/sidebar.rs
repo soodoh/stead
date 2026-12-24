@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::thread_log::ThreadId;
 
-use super::{ACCENT, age, draw_vertical, horizontal, page_name, spread};
+use super::{ACCENT, age, draw_vertical, horizontal, spread};
 use crate::app::{
     Activity, Entry, Focus, Hit, PAGES, PullRequestState, Row, Sidebar, ThreadRecord, ViewState,
 };
@@ -159,7 +159,7 @@ impl Painter<'_> {
                 } else {
                     format!("{count} ").magenta().bold()
                 };
-                ("◆".magenta(), page_name(&View::NeedsYou), vec![count])
+                ("◆".magenta(), View::NeedsYou.title(), vec![count])
             }
             Entry::View(page) => {
                 let sign = match page {
@@ -169,7 +169,7 @@ impl Painter<'_> {
                     View::Usage => "▤",
                     _ => "⚙",
                 };
-                (sign.dim(), page_name(page), Vec::new())
+                (sign.dim(), page.title(), Vec::new())
             }
             Entry::Archived => (" ".into(), "Archived", Vec::new()),
         };

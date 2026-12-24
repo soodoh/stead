@@ -65,6 +65,20 @@ k, Up                   Up
 Enter                   Open or choose
 z                       Fold or unfold the group
 
+[page.usage]
+C-x C-c                 Quit; Steady keeps running
+C-x o                   Focus the next region
+Tab, Right              Next tab of the page
+S-Tab, Left             Previous tab of the page
+/                       Search the page
+F                       Filter the page
+o                       Open the link in the browser
+j, Down                 Down
+k, Up                   Up
+Enter                   Open or choose
+z                       Fold or unfold the group
+Esc                     Close
+
 [popup]
 Down                    Down
 Up                      Up

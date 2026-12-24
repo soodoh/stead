@@ -18,11 +18,11 @@ use stead_daemon::database::thread_log::{self, NewEntry};
 use stead_daemon::database::{MIGRATIONS, WriteTx};
 use stead_daemon::mapper::{MappingState, map_event};
 use stead_daemon::serve::{self, Options};
-use stead_daemon::session::Requests;
+use stead_daemon::session::{Requests, SteadyRequests};
 use stead_harness::{Event, EventKind, MessageId, TurnOutcome};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::handshake::{Build, ClientKind, RejectReason, Upgrade};
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{ErrorCode, Outcome, Page, RequestBody, ResponseBody, ViewedObject};
 use stead_protocol::server::Principal;
 use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -473,6 +473,28 @@ fn an_item_too_large_to_send_can_be_paged_back_to_and_past() {
     let (page, has_older) = next_page(&viewer);
     assert_eq!(messages(&page), ["message 1"]);
     assert!(!has_older);
+}
+
+#[test]
+fn a_view_of_a_page_is_noted() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    for object in [
+        ViewedObject::Page { page: Page::Usage },
+        ViewedObject::Unsupported,
+    ] {
+        let request = client.request(RequestBody::ViewActivity {
+            object,
+            focused: true,
+            last_input: Timestamp::from_unix_millis(0).unwrap(),
+        });
+        let noted = Outcome::Result(ResponseBody::ViewActivityNoted);
+        assert_eq!(outcome(&client, request), noted);
+    }
 }
 
 /// Answers `test_increment` by creating the Thread with these entries in its log, and returns
