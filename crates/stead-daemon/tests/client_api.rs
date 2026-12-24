@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::{Home, Say, build, create_thread, next_event, outcome, said, say, thread_id};
 use stead_client::{Client, ClientConfig, ClientEvent};
 use stead_daemon::database::thread_log::{self, NewEntry};
-use stead_daemon::database::{MIGRATIONS, WriteTx};
+use stead_daemon::database::{MIGRATIONS, WriteTx, threads};
 use stead_daemon::mapper::{MappingState, map_event};
 use stead_daemon::serve::{self, Options};
 use stead_daemon::session::{Requests, SteadyRequests};
@@ -473,6 +473,82 @@ fn an_item_too_large_to_send_can_be_paged_back_to_and_past() {
     let (page, has_older) = next_page(&viewer);
     assert_eq!(messages(&page), ["message 1"]);
     assert!(!has_older);
+}
+
+/// [`Say`], and the requests Steady answers itself.
+#[derive(Default)]
+struct SayAndSteady(Say);
+
+impl Requests for SayAndSteady {
+    fn apply(
+        &self,
+        tx: &mut WriteTx<'_>,
+        principal: Principal,
+        body: RequestBody,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        match body {
+            RequestBody::TestIncrement => self.0.apply(tx, principal, body, now),
+            _ => SteadyRequests.apply(tx, principal, body, now),
+        }
+    }
+}
+
+#[test]
+fn a_read_watermark_moves_only_on_and_never_past_the_log() {
+    let home = Home::new();
+    let options = Options {
+        requests: Arc::new(SayAndSteady::default()),
+        ..home.options()
+    };
+    let steady = home.start(options);
+    let (client, _) = home.connect();
+    say(&client);
+    say(&client);
+    let thread_id = thread_id();
+    let mark = |seq| {
+        let request = client.request(RequestBody::ThreadMarkRead {
+            thread_id: thread_id.clone(),
+            seq,
+        });
+        outcome(&client, request)
+    };
+    let marked = Outcome::Result(ResponseBody::ThreadMarkedRead);
+    let watermark = || {
+        let database = rusqlite::Connection::open(home.paths().database()).unwrap();
+        threads::read_watermark(&database, &thread_id).unwrap()
+    };
+
+    assert_eq!(watermark(), Some(0));
+    assert_eq!(mark(1), marked);
+    assert_eq!(watermark(), Some(1));
+    // Another Device may be behind.
+    assert_eq!(mark(2), marked);
+    assert_eq!(mark(1), marked);
+    assert_eq!(watermark(), Some(2));
+    // Past the end of the log would keep what comes next read before it is there.
+    assert_eq!(mark(9), marked);
+    assert_eq!(watermark(), Some(2));
+    drop(steady);
+}
+
+#[test]
+fn a_read_watermark_of_a_thread_steady_lacks_is_refused() {
+    let home = Home::new();
+    let options = Options {
+        requests: Arc::new(SayAndSteady::default()),
+        ..home.options()
+    };
+    let _steady = home.start(options);
+    let (client, _) = home.connect();
+    let request = client.request(RequestBody::ThreadMarkRead {
+        thread_id: ThreadId::new("01KCRT00000000000000000009"),
+        seq: 1,
+    });
+    let Outcome::Error(error) = outcome(&client, request) else {
+        panic!("a Thread that isn't there was marked");
+    };
+    assert_eq!(error.code, ErrorCode::UnknownThread);
 }
 
 #[test]

@@ -137,6 +137,20 @@ pub fn interrupt(
     Ok(Outcome::Result(ResponseBody::ThreadInterruptRequested))
 }
 
+/// Answers `thread_mark_read`: it moves the Thread's read watermark up to `seq`, but not past
+/// the end of its log.
+pub fn mark_read(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    seq: u64,
+) -> rusqlite::Result<Outcome> {
+    let Some(last_seq) = thread_log::last_seq(tx, thread_id)? else {
+        return Ok(unknown_thread());
+    };
+    threads::mark_read(tx, thread_id, seq.min(last_seq))?;
+    Ok(Outcome::Result(ResponseBody::ThreadMarkedRead))
+}
+
 /// Answers `thread_list`.
 pub fn list(connection: &Connection) -> rusqlite::Result<Outcome> {
     let threads = threads::all(connection)?;
