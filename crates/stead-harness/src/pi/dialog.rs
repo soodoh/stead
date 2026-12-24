@@ -27,8 +27,10 @@ impl Dialog {
             id: OptionId::new(id),
             label: label.to_owned(),
             description: None,
+            preview: None,
         };
-        // What the user starts from is part of the question, which has no field for it.
+        // What the user starts from is shown as part of the question. A placeholder is only a
+        // hint, and a prefill doesn't use `default` yet.
         let (title, details, options) = match self {
             Self::Select { title, options, .. } => {
                 let options = options.iter().enumerate();
@@ -48,6 +50,8 @@ impl Dialog {
             Some(details) => format!("{title}\n\n{details}"),
             None => title.clone(),
         };
+        // A select without options takes nothing at all, so the user can only dismiss it.
+        let free_text = matches!(self, Self::Input { .. } | Self::Editor { .. });
         EventKind::QuestionAsked {
             request_id: RequestId::new(id),
             call_id: None,
@@ -55,14 +59,21 @@ impl Dialog {
                 id: QuestionId::new("answer"),
                 header: None,
                 text,
-                free_text: options.is_empty(),
+                free_text,
                 options,
                 multi_select: false,
+                // Every dialog wants an option or a text, which can be empty. A user who gives
+                // neither dismisses it.
+                required: true,
+                default: None,
+                min_selected: None,
+                max_selected: None,
             }],
+            blocking: true,
         }
     }
 
-    /// The record that answers it, or `None` if the answer doesn't fit the question.
+    /// The record that answers it, or `None` if the answer doesn't fit the dialog.
     pub(super) fn answer(&self, id: &str, answers: &[QuestionAnswer]) -> Option<Value> {
         let [answer] = answers else {
             return None;

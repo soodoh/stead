@@ -84,16 +84,36 @@ const M2_KINDS: readonly ItemKind[] = [
 		request_id: "req-2",
 		prompts: [
 			{
+				id: "1",
 				header: "Database",
 				text: "Which database?",
 				choices: [
-					{ label: "SQLite", description: "In memory" },
-					{ label: "Postgres" },
+					{
+						id: "sqlite",
+						label: "SQLite",
+						description: "In memory",
+						preview: "`sqlite::memory:`",
+					},
+					{ id: "postgres", label: "Postgres" },
 				],
 				multi_select: true,
+				free_text: false,
+				required: true,
+				default: { type: "choices", choices: ["sqlite"] },
+				min_choices: 1,
+				max_choices: 2,
 			},
-			{ text: "Which name?", choices: [], multi_select: false },
+			{
+				id: "2",
+				text: "Which name?",
+				choices: [],
+				multi_select: false,
+				free_text: true,
+				required: false,
+				default: { type: "text", text: "stead" },
+			},
 		],
+		blocking: false,
 	},
 	{ type: "plan", text: "1. Fix it" },
 	{ type: "todo_list", todos: [{ text: "Fix it", status: "pending" }] },
@@ -261,6 +281,25 @@ describe("fold (worked examples)", () => {
 		]);
 
 		expect(items).toEqual([started("completed")]);
+	});
+
+	test("a question keeps which Thread answered it", () => {
+		const question = makeItem("ask", {
+			type: "question",
+			request_id: "r",
+			prompts: [],
+			blocking: true,
+		});
+		const resolution: Resolution = {
+			answer: { type: "answered", answers: [] },
+			thread_id: "parent",
+		};
+		const items = foldBodies([
+			createBody(question),
+			patchBody("ask", { type: "resolve", resolution }),
+		]);
+
+		expect(items).toEqual([{ ...question, resolution }]);
 	});
 
 	test("anchor, turn, resolution, and rewind patch any item", () => {
@@ -538,7 +577,10 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 				}
 				const { [field]: _, ...rest } = kind as Record<string, unknown>;
 				const label = `${kind.type}.${field}`;
-				expect(decodeItem({ ...common, ...rest }), label).toBeUndefined();
+				// A question blocks unless it says otherwise.
+				if (field !== "blocking") {
+					expect(decodeItem({ ...common, ...rest }), label).toBeUndefined();
+				}
 				// Any JSON at all is an input.
 				if (field !== "input") {
 					const malformed = { ...common, ...rest, [field]: { not: "it" } };
@@ -548,9 +590,32 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 		}
 	});
 
+	test("a question blocks unless it says otherwise", () => {
+		const question = {
+			id: "a",
+			session_index: 0,
+			origin: "live",
+			type: "question",
+			request_id: "r",
+			prompts: [],
+		};
+		expect(decodeItem(question)).toMatchObject({ blocking: true });
+		expect(decodeItem({ ...question, blocking: false })).toMatchObject({
+			blocking: false,
+		});
+		expect(decodeItem({ ...question, blocking: "no" })).toBeUndefined();
+	});
+
 	test("rejects malformed values nested in questions, todos, and M2 patches", () => {
 		const common = { id: "a", session_index: 0, origin: "live" };
-		const prompt = { text: "?", choices: [], multi_select: false };
+		const prompt = {
+			id: "1",
+			text: "?",
+			choices: [],
+			multi_select: false,
+			free_text: true,
+			required: false,
+		};
 		const question = (value: unknown) =>
 			decodeItem({
 				...common,
@@ -561,9 +626,26 @@ describe("Thread log wire decoding (golden compatibility)", () => {
 		expect(question(prompt)).toBeDefined();
 		expect(question({ ...prompt, header: 1 })).toBeUndefined();
 		expect(question({ ...prompt, choices: [{}] })).toBeUndefined();
-		expect(
-			question({ ...prompt, choices: [{ label: "a", description: 1 }] }),
-		).toBeUndefined();
+		const choice = { id: "a", label: "a" };
+		expect(question({ ...prompt, choices: [choice] })).toBeDefined();
+		for (const malformed of [
+			{ id: undefined },
+			{ free_text: undefined },
+			{ required: undefined },
+			{ default: "a" },
+			{ default: { type: "text" } },
+			{ default: { type: "choices", choices: [1] } },
+			{ min_choices: -1 },
+			{ max_choices: "2" },
+			{ choices: [{ ...choice, id: 1 }] },
+			{ choices: [{ ...choice, description: 1 }] },
+			{ choices: [{ ...choice, preview: 1 }] },
+		]) {
+			expect(
+				question({ ...prompt, ...malformed }),
+				JSON.stringify(malformed),
+			).toBeUndefined();
+		}
 
 		const entry = (patch: unknown) =>
 			decodeEntry({
@@ -793,9 +875,11 @@ const INTERRUPT_REASONS: readonly InterruptReason[] = [
 
 function genResolution(rng: Rng): Resolution {
 	const deviceId = rng.optional(() => rng.text());
+	const threadId = rng.optional(() => rng.text());
 	return {
 		answer: rng.text(),
 		...(deviceId !== undefined ? { device_id: deviceId } : {}),
+		...(threadId !== undefined ? { thread_id: threadId } : {}),
 	};
 }
 

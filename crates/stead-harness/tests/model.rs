@@ -22,8 +22,8 @@ use stead_harness::launch::{
 };
 use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionEvent};
 use stead_harness::request::{
-    ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer, QuestionId,
-    QuestionOption, RequestId,
+    AnswerError, ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer,
+    QuestionDefault, QuestionId, QuestionOption, RequestId, check_answers,
 };
 use stead_harness::time::Timestamp;
 
@@ -532,18 +532,33 @@ fn approval_and_question_events_carry_a_request_id_and_what_can_be_answered() {
         &Event::new(EventKind::QuestionAsked {
             request_id: RequestId::new("req-2"),
             call_id: None,
-            questions: vec![Question {
-                id: QuestionId::new("q-1"),
-                header: Some("Database".to_owned()),
-                text: "Which database?".to_owned(),
-                options: vec![QuestionOption {
-                    id: OptionId::new("sqlite"),
-                    label: "SQLite".to_owned(),
-                    description: Some("One file".to_owned()),
-                }],
-                multi_select: true,
-                free_text: true,
-            }],
+            questions: vec![
+                Question {
+                    header: Some("Database".to_owned()),
+                    options: vec![QuestionOption {
+                        id: OptionId::new("sqlite"),
+                        label: "SQLite".to_owned(),
+                        description: Some("One file".to_owned()),
+                        preview: Some("```sql\nPRAGMA user_version;\n```".to_owned()),
+                    }],
+                    multi_select: true,
+                    required: true,
+                    default: Some(QuestionDefault::Options {
+                        selected: vec![OptionId::new("sqlite")],
+                    }),
+                    min_selected: Some(1),
+                    max_selected: Some(2),
+                    ..question("q-1", "Which database?")
+                },
+                Question {
+                    free_text: true,
+                    default: Some(QuestionDefault::Text {
+                        text: "stead".to_owned(),
+                    }),
+                    ..question("q-2", "Which name?")
+                },
+            ],
+            blocking: false,
         }),
         json!({
             "type": "question_asked",
@@ -552,10 +567,27 @@ fn approval_and_question_events_carry_a_request_id_and_what_can_be_answered() {
                 "id": "q-1",
                 "header": "Database",
                 "text": "Which database?",
-                "options": [{ "id": "sqlite", "label": "SQLite", "description": "One file" }],
+                "options": [{
+                    "id": "sqlite",
+                    "label": "SQLite",
+                    "description": "One file",
+                    "preview": "```sql\nPRAGMA user_version;\n```"
+                }],
                 "multi_select": true,
-                "free_text": true
-            }]
+                "free_text": false,
+                "required": true,
+                "default": { "type": "options", "selected": ["sqlite"] },
+                "min_selected": 1,
+                "max_selected": 2
+            }, {
+                "id": "q-2",
+                "text": "Which name?",
+                "multi_select": false,
+                "free_text": true,
+                "required": false,
+                "default": { "type": "text", "text": "stead" }
+            }],
+            "blocking": false
         }),
     );
 
@@ -565,6 +597,208 @@ fn approval_and_question_events_carry_a_request_id_and_what_can_be_answered() {
         }),
         json!({ "type": "request_withdrawn", "request_id": "req-2" }),
     );
+}
+
+/// A question that offers nothing and takes nothing yet.
+fn question(id: &str, text: &str) -> Question {
+    Question {
+        id: QuestionId::new(id),
+        header: None,
+        text: text.to_owned(),
+        options: Vec::new(),
+        multi_select: false,
+        free_text: false,
+        required: false,
+        default: None,
+        min_selected: None,
+        max_selected: None,
+    }
+}
+
+/// State saved before a question could say so holds only blocking questions.
+#[test]
+fn a_question_blocks_unless_it_says_otherwise() {
+    let asked = json!({
+        "type": "question_asked",
+        "request_id": "req-1",
+        "questions": [{ "id": "q-1", "text": "Which name?", "free_text": true }]
+    });
+    assert_eq!(
+        serde_json::from_value::<Event>(asked).unwrap(),
+        Event::new(EventKind::QuestionAsked {
+            request_id: RequestId::new("req-1"),
+            call_id: None,
+            questions: vec![Question {
+                free_text: true,
+                ..question("q-1", "Which name?")
+            }],
+            blocking: true,
+        })
+    );
+}
+
+fn answer(question: &str, selected: &[&str], text: Option<&str>) -> QuestionAnswer {
+    QuestionAnswer {
+        question_id: QuestionId::new(question),
+        selected: selected.iter().copied().map(OptionId::new).collect(),
+        text: text.map(str::to_owned),
+    }
+}
+
+/// A question with the options `a`, `b` and `c`, which all have the same label.
+fn choice(id: &str) -> Question {
+    let option = |id: &str| QuestionOption {
+        id: OptionId::new(id),
+        label: "Same".to_owned(),
+        description: None,
+        preview: None,
+    };
+    Question {
+        options: ["a", "b", "c"].map(option).to_vec(),
+        ..question(id, "Which?")
+    }
+}
+
+#[test]
+fn an_answer_that_fits_its_question_passes_the_check() {
+    let several = Question {
+        multi_select: true,
+        min_selected: Some(2),
+        max_selected: Some(2),
+        ..choice("q")
+    };
+    let required = Question {
+        required: true,
+        free_text: true,
+        ..choice("q")
+    };
+    let cases = [
+        (choice("q"), answer("q", &["b"], None)),
+        (several.clone(), answer("q", &["c", "a"], None)),
+        // A skipped question selects nothing, whatever its limits are.
+        (choice("q"), answer("q", &[], None)),
+        (several.clone(), answer("q", &[], None)),
+        // Text can take the place of an option or go beside it.
+        (required.clone(), answer("q", &[], Some("mauve"))),
+        (required.clone(), answer("q", &["a"], Some("but darker"))),
+        // Clearing the text a dialog starts with is an answer too.
+        (required, answer("q", &[], Some(""))),
+        (
+            Question {
+                free_text: true,
+                ..several
+            },
+            answer("q", &[], Some("none of them")),
+        ),
+    ];
+    for (question, answer) in cases {
+        let checked = check_answers(
+            std::slice::from_ref(&question),
+            std::slice::from_ref(&answer),
+        );
+        assert_eq!(checked, Ok(()), "{answer:?} to {question:?}");
+    }
+    // The answers may come in any order.
+    let questions = [choice("q-1"), choice("q-2")];
+    let answers = [answer("q-2", &["a"], None), answer("q-1", &[], None)];
+    assert_eq!(check_answers(&questions, &answers), Ok(()));
+}
+
+#[test]
+fn an_answer_that_does_not_fit_its_question_says_why() {
+    let several = Question {
+        multi_select: true,
+        min_selected: Some(2),
+        max_selected: Some(2),
+        ..choice("q")
+    };
+    let required = Question {
+        required: true,
+        ..choice("q")
+    };
+    let question_id = QuestionId::new("q");
+    let cases = [
+        (
+            choice("q"),
+            vec![answer("q", &["Same"], None)],
+            AnswerError::UnknownOption {
+                question_id: question_id.clone(),
+                option_id: OptionId::new("Same"),
+            },
+        ),
+        (
+            several.clone(),
+            vec![answer("q", &["a", "a"], None)],
+            AnswerError::RepeatedOption {
+                question_id: question_id.clone(),
+                option_id: OptionId::new("a"),
+            },
+        ),
+        (
+            required,
+            vec![answer("q", &[], None)],
+            AnswerError::Required {
+                question_id: question_id.clone(),
+            },
+        ),
+        (
+            several.clone(),
+            vec![answer("q", &["a"], None)],
+            AnswerError::TooFewSelected {
+                question_id: question_id.clone(),
+                min: 2,
+            },
+        ),
+        (
+            several,
+            vec![answer("q", &["a", "b", "c"], None)],
+            AnswerError::TooManySelected {
+                question_id: question_id.clone(),
+                max: 2,
+            },
+        ),
+        (
+            choice("q"),
+            vec![answer("q", &["a", "b"], None)],
+            AnswerError::TooManySelected {
+                question_id: question_id.clone(),
+                max: 1,
+            },
+        ),
+        (
+            choice("q"),
+            vec![answer("q", &["a"], Some("but darker"))],
+            AnswerError::FreeTextNotAllowed {
+                question_id: question_id.clone(),
+            },
+        ),
+        (
+            choice("q"),
+            vec![answer("q", &["a"], None), answer("other", &["a"], None)],
+            AnswerError::UnknownQuestion {
+                question_id: QuestionId::new("other"),
+            },
+        ),
+        (
+            choice("q"),
+            vec![answer("q", &["a"], None), answer("q", &["b"], None)],
+            AnswerError::RepeatedAnswer {
+                question_id: question_id.clone(),
+            },
+        ),
+        (
+            choice("q"),
+            vec![],
+            AnswerError::MissingAnswer { question_id },
+        ),
+    ];
+    for (question, answers, error) in cases {
+        assert_eq!(
+            check_answers(std::slice::from_ref(&question), &answers),
+            Err(error),
+            "{answers:?} to {question:?}"
+        );
+    }
 }
 
 #[test]

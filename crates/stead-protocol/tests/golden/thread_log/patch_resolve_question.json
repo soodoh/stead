@@ -12,11 +12,13 @@
 					"type": "answered",
 					"answers": [
 						{
-							"choices": ["SQLite"]
+							"prompt_id": "1",
+							"choices": ["sqlite", "postgres"]
 						},
 						{
+							"prompt_id": "2",
 							"choices": [],
-							"other": "stead-store"
+							"other": "stead-log"
 						}
 					]
 				},

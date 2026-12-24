@@ -152,6 +152,8 @@ pub(super) struct Question {
 pub(super) struct QuestionOption {
     pub(super) label: String,
     pub(super) description: Option<String>,
+    /// Markdown, as the launch asks for.
+    pub(super) preview: Option<String>,
 }
 
 #[derive(Deserialize)]

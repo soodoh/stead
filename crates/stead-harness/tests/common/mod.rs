@@ -11,6 +11,7 @@ use stead_harness::capabilities::{Capabilities, Capability, HarnessVersion, Test
 use stead_harness::command::{Command, CommandBody, ContentBlock};
 use stead_harness::event::{Event, EventKind, MessageId, NativeSessionId, TurnOutcome};
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
+use stead_harness::request::{AnswerError, Question, QuestionAnswer, QuestionId, RequestId};
 
 /// Line-delimited fake adapter exercising the public [`Adapter`] trait end to end.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +20,7 @@ pub struct TestLineAdapter {
     active_turn: bool,
     deadline: Option<ClockTick>,
     pending: VecDeque<AdapterOutput>,
+    open_requests: Vec<Event>,
 }
 
 impl TestLineAdapter {
@@ -30,6 +32,7 @@ impl TestLineAdapter {
             active_turn: false,
             deadline: None,
             pending: VecDeque::new(),
+            open_requests: Vec::new(),
         }
     }
 
@@ -64,6 +67,26 @@ impl TestLineAdapter {
                     delta: text.to_owned(),
                 },
             )));
+        } else if let Some(id) = line.strip_prefix("ASK_NUMBER:") {
+            let asked = Event::new(EventKind::QuestionAsked {
+                request_id: RequestId::new(id),
+                call_id: None,
+                questions: vec![Question {
+                    id: QuestionId::new("count"),
+                    header: None,
+                    text: "How many?".to_owned(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    free_text: true,
+                    required: true,
+                    default: None,
+                    min_selected: None,
+                    max_selected: None,
+                }],
+                blocking: true,
+            });
+            self.open_requests.push(asked.clone());
+            self.pending.push_back(AdapterOutput::event(asked));
         } else if line == "END" {
             self.active_turn = false;
             self.deadline = None;
@@ -124,7 +147,28 @@ impl Adapter for TestLineAdapter {
     }
 
     fn open_requests(&self) -> Vec<Event> {
-        Vec::new()
+        self.open_requests.clone()
+    }
+
+    fn check_own_rules(
+        &self,
+        _request_id: &RequestId,
+        answers: &[QuestionAnswer],
+    ) -> Result<(), AnswerError> {
+        for QuestionAnswer {
+            question_id, text, ..
+        } in answers
+        {
+            if let Some(text) = text
+                && text.parse::<f64>().is_err()
+            {
+                return Err(AnswerError::Refused {
+                    question_id: question_id.clone(),
+                    reason: "it isn't a number".to_owned(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]) {
