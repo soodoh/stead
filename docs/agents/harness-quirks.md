@@ -130,6 +130,11 @@ agy speaks ACP v1 only.
 - **Questions:** forms may never ask for secrets. **[docs]**
 - **Turns:** v2 reports `running`, `idle` and a `background` list, and work can start with no prompt. v1 defines none of this, so output can arrive after the prompt's response. **[docs]**
 - **Usage:** some older agents report totals for the whole session in `PromptResponse.usage`, which inflates each Turn's count. **[T3]**
+- **Usage:** `claude-agent-acp` and `codex-acp` leave cached tokens out of `inputTokens`, though ACP's proposal counts them in. Schema 1.26 drops `PromptResponse.usage` for a `token_usage` update per model call. **[docs]**
+- **Steering:** a v2 agent must take a prompt in any state, and either steers with it or holds it. Its answer only says that the message was added, and can come after the Turn's `idle`. **[docs]**
+- **Interrupts:** in v2, `session/cancel` covers the prompts sent before it that weren't added yet, and refuses them with `-32800`. A v1 agent should answer `cancelled`, but ACP's docs warn that an aborted call can surface as an error. **[docs]**
+- **Sessions:** in v2, a user message that the agent keeps has the same id after a resume. Other messages only should. **[docs]**
+- **Tools:** the input of a `pending` tool call may still be streaming. **[docs]**
 
 ### Particular agents
 

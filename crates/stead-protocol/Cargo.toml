@@ -11,7 +11,9 @@ repository.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 # The layout document and unknown JSON pass through Steady and clients again and again, so a
 # float must decode to exactly the value that was encoded, which takes `float_roundtrip`.
-serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+# `preserve_order` keeps the keys of unknown JSON in the order they came in. Steady's ACP crate
+# turns it on anyway, and without it here a client built alone would encode them differently.
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
 schemars = { version = "1.2.3", optional = true }
 # `no-serde-warnings` quiets ts-rs about `#[serde(transparent)]` and `#[serde(other)]`, which
 # it renders correctly anyway; xtask's gen-ts tests pin the generated shapes.

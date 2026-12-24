@@ -711,6 +711,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
 fn v2_part(part: Value) -> Part {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
+    #[expect(clippy::large_enum_variant, reason = "it is taken apart at once")]
     enum Wire {
         Text {
             text: String,
