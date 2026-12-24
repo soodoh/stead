@@ -313,24 +313,30 @@ fn nothing_folds_while_the_user_reads_back() {
 #[test]
 fn what_opens_while_the_user_reads_back_does_not_fold_either() {
     let steady = FakeSteady::new();
-    let mut driver = open_after(&steady, 45);
+    let mut log = Log::new(&steady);
+    let lines: Vec<String> = (1..=20).map(|line| format!("line {line}.")).collect();
+    let helper = json!({
+        "type": "subagent_started",
+        "subagent_id": "s",
+        "description": "Help",
+        "harness_ids": [],
+        "status": "in_progress",
+    });
+    let mut inside = tool("t1", "ls", "in_progress");
+    inside["item"]["scope"] = json!("s");
+    log.append([
+        started(),
+        create("h1", helper),
+        inside,
+        text("a1", "assistant_message", &lines.join("  \n")),
+    ]);
+    let mut driver = open(&steady);
     driver.resize(SIZES[2]);
-    driver.key(KeyCode::Esc);
-    press(&mut driver, "kk");
-    assert_eq!(
-        cursor(&driver).split("  ").next(),
-        Some("● Review the change")
-    );
-    // The conversation opens over its end, so it is scrolled up.
-    driver.resize(Size::new(60, 10));
-    driver.key(KeyCode::Enter);
-    press(&mut driver, "jj");
-    driver.key(KeyCode::Enter);
-    press(&mut driver, "j");
-    assert_shows(&driver, "more below");
-    assert_shows(&driver, "● $ cargo test archive");
-    stream(&steady, &mut driver, 45..47);
-    assert_shows(&driver, "✓ $ cargo test archive");
+    driver.key(KeyCode::PageUp);
+    click_on(&mut driver, "● Help");
+    assert_shows(&driver, "● $ ls");
+    log.stream(&mut driver, [set_status("t1", "completed")]);
+    assert_shows(&driver, "✓ $ ls");
     assert_hides(&driver, "Ran 1 command");
 }
 
