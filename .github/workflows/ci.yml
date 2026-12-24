@@ -144,7 +144,10 @@ jobs:
         # x86_64 Linux, and arm64 macOS when the scope job asks for it.
         os: ${{ fromJSON(needs.scope.outputs.test-os) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # A change to tests/common/ stress-runs every integration test binary in that crate (20
+    # iterations). On macOS, building, testing and stress-running them runs past 30 minutes (~10m to
+    # build and test, ~25m to stress-run at ~76s per iteration).
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 30 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
