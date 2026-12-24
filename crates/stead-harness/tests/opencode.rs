@@ -3448,7 +3448,7 @@ fn what_was_sent_while_an_interrupted_1x_subtask_command_ran_stays_in_its_turn()
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
         let time = now();
-        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        command_in_1x(&home, &main, "command", time);
         run_a_subtask_in_1x(&home, &main, "stopped", time + 1, CANCELLED);
         // It only joined the run that the interrupt then ended.
         if command {
@@ -3465,6 +3465,8 @@ fn what_was_sent_while_an_interrupted_1x_subtask_command_ran_stays_in_its_turn()
         set_1x_updated(&home, time);
 
         let events = home.read(&main);
+        let sent: &[&str] = if command { &[] } else { &["meanwhile"] };
+        assert_eq!(prompts_by_turn(&events[before..]), [sent]);
         assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
         assert_eq!(shape(&events).last().unwrap(), "turn_finished");
         assert!(!is_listed_as_being_written(&home, &main));
