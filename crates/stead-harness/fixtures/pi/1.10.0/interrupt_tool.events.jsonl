@@ -3,7 +3,7 @@
 {"anchor":{"kind":"pi_entry_id","value":"6c0b1100"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"SLEEP"}]}
 {"anchor":{"kind":"pi_entry_id","value":"99769068"},"type":"tool_call_started","call_id":"call_s","tool_name":"bash","tool_kind":"command","input":{"command":"echo start; sleep 2; echo end"},"title":"echo start; sleep 2; echo end"}
 {"type":"tool_output_delta","call_id":"call_s","delta":"Command aborted"}
-{"type":"tool_call_finished","call_id":"call_s","status":"failed","result":{"content":[{"text":"Command aborted","type":"text"}],"details":{}}}
+{"type":"tool_call_finished","call_id":"call_s","status":"failed","result":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}
 {"anchor":{"kind":"pi_entry_id","value":"1b509f3c"},"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}
 {"anchor":{"kind":"pi_entry_id","value":"1b509f3c"},"type":"turn_finished","outcome":{"type":"interrupted"}}
 {"type":"turn_started"}

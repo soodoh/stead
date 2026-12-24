@@ -4,7 +4,7 @@
 {"anchor":{"kind":"pi_entry_id","value":"0f66ae90"},"type":"tool_call_started","call_id":"call_s","tool_name":"bash","tool_kind":"command","input":{"command":"echo start; sleep 2; echo end"},"title":"echo start; sleep 2; echo end"}
 {"type":"tool_output_delta","call_id":"call_s","delta":"start\n"}
 {"type":"tool_output_delta","call_id":"call_s","delta":"end\n"}
-{"type":"tool_call_finished","call_id":"call_s","status":"completed","result":{"content":[{"text":"start\nend\n","type":"text"}],"structuredContent":{"exit_code":0,"output":"start\nend\n","truncated":false,"wall_time_seconds":2}}}
+{"type":"tool_call_finished","call_id":"call_s","status":"completed","result":{"content":[{"type":"text","text":"start\nend\n"}],"structuredContent":{"output":"start\nend\n","truncated":false,"exit_code":0,"wall_time_seconds":2}}}
 {"anchor":{"kind":"pi_entry_id","value":"a795c2d1"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"heron"}]}
 {"anchor":{"kind":"pi_entry_id","value":"ce855d09"},"type":"turn_usage","input_tokens":194400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":194560000,"currency":"USD"}}
 {"anchor":{"kind":"pi_entry_id","value":"ce855d09"},"type":"turn_finished","outcome":{"type":"interrupted"}}

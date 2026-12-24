@@ -5,7 +5,7 @@
 {"type":"steer_withdrawal_finished","steer":"cmd-3","outcome":"withdrawn"}
 {"type":"tool_output_delta","call_id":"call_s","delta":"start\n"}
 {"type":"tool_output_delta","call_id":"call_s","delta":"end\n"}
-{"type":"tool_call_finished","call_id":"call_s","status":"completed","result":{"content":[{"text":"start\nend\n","type":"text"}],"structuredContent":{"exit_code":0,"output":"start\nend\n","truncated":false,"wall_time_seconds":2}}}
+{"type":"tool_call_finished","call_id":"call_s","status":"completed","result":{"content":[{"type":"text","text":"start\nend\n"}],"structuredContent":{"output":"start\nend\n","truncated":false,"exit_code":0,"wall_time_seconds":2}}}
 {"anchor":{"kind":"pi_entry_id","value":"509113e8"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"heron"}]}
 {"type":"assistant_message_started","message_id":"1798082351447:0"}
 {"type":"assistant_text_delta","message_id":"1798082351447:0","delta":"ok"}
