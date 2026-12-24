@@ -1,0 +1,200 @@
+//! Replays the recorded pi transcripts in `fixtures/pi/<version>/` through the adapter's public
+//! API. [`replay`] describes their format. A `launch` record holds the [`HeadlessSession`].
+//!
+//! They are real `pi --mode rpc` processes with the Stead pi extension, answered by a scripted
+//! model, so every one behaves the same when it is recorded again.
+
+mod replay;
+
+use stead_harness::adapter::Adapter;
+use stead_harness::capabilities::VersionCheck;
+use stead_harness::event::{
+    AnchorKind, Event, EventKind, SwitchCause, ToolCallStatus, TurnOutcome,
+};
+use stead_harness::launch::HeadlessSession;
+use stead_harness::pi::PiAdapter;
+
+use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes};
+
+const SCENARIOS: [&str; 6] = [
+    "dialogs",
+    "interrupt",
+    "rewind_and_fork",
+    "sessions",
+    "steer",
+    "streaming",
+];
+
+type Transcript = replay::Transcript<HeadlessSession>;
+
+fn fixtures() -> Fixtures {
+    Fixtures::of("pi")
+}
+
+fn transcripts() -> Vec<Transcript> {
+    fixtures().transcripts()
+}
+
+fn launch(session: &HeadlessSession) -> PiAdapter {
+    PiAdapter::new(session.clone())
+}
+
+#[test]
+fn every_version_records_every_scenario() {
+    fixtures().assert_every_version_has(&SCENARIOS);
+}
+
+#[test]
+fn recorded_events_and_wire_bytes_match() {
+    replay::assert_pinned_events(transcripts(), launch, Writes::Every);
+}
+
+#[test]
+fn every_record_boundary_resumes_to_the_same_output() {
+    replay::assert_every_cut_resumes(&transcripts(), launch, Writes::Every);
+}
+
+fn notices(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn switches(events: &[Event]) -> Vec<SwitchCause> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::SessionSwitched { cause, .. } => Some(*cause),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What holds for every transcript: pi's version is a tested one, nothing is unrecognized, each
+/// message and tool call of a model has an anchor, and each Turn a model answered in has its
+/// usage.
+fn check_events(transcript: &Transcript, events: &[Event]) {
+    let name = &transcript.name;
+    let version = PiAdapter::new(HeadlessSession::New { session_id: None })
+        .tested_versions()
+        .check_str(&transcript.version);
+    assert_eq!(version, VersionCheck::Tested, "{name}");
+    let mut usages = 0;
+    let mut answered = 0;
+    for event in events {
+        match &event.kind {
+            EventKind::Unrecognized { wire_type, .. } => {
+                panic!("{name}: unrecognized {wire_type:?}")
+            }
+            EventKind::SessionStarted {
+                harness_version, ..
+            } => {
+                let version = harness_version.as_ref();
+                assert_eq!(version, Some(&transcript.version), "{name}");
+            }
+            EventKind::AssistantMessageFinished { .. }
+            | EventKind::ReasoningFinished { .. }
+            | EventKind::ToolCallStarted { .. } => {
+                let anchor = event.anchor.as_ref();
+                assert!(anchor.is_some(), "{name}: no anchor: {event:?}");
+                assert_eq!(anchor.unwrap().kind, AnchorKind::PiEntryId, "{name}");
+            }
+            EventKind::TurnUsage { .. } => usages += 1,
+            EventKind::TurnFinished {
+                outcome: TurnOutcome::Completed,
+            } => answered += 1,
+            _ => {}
+        }
+    }
+    if transcript.scenario != "dialogs" {
+        assert_eq!(usages, answered, "{name}");
+    }
+}
+
+/// What each scenario exists to show, stated apart from the pinned events so that a
+/// re-recording can't quietly drop it.
+#[test]
+fn each_scenario_shows_what_it_was_recorded_for() {
+    use TurnOutcome::{Completed, Interrupted};
+    for transcript in transcripts() {
+        let name = &transcript.name;
+        let events = replay::replayed_events(&transcript, launch, Writes::Every);
+        check_events(&transcript, &events);
+        let has = |matches: fn(&EventKind) -> bool| events.iter().any(|e| matches(&e.kind));
+        let failures = outcomes(&events)
+            .iter()
+            .filter(|outcome| matches!(outcome, TurnOutcome::Failed { .. }))
+            .count();
+
+        match transcript.scenario.as_str() {
+            "streaming" => {
+                assert_eq!(echoes_by_turn(&events), [["cmd-1"], ["cmd-3"]], "{name}");
+                assert_eq!(outcomes(&events), [Completed, Completed], "{name}");
+                assert!(has(|k| matches!(k, EventKind::ReasoningDelta { .. })));
+                assert!(has(|k| matches!(k, EventKind::TitleChanged { .. })));
+                for expected in [ToolCallStatus::Completed, ToolCallStatus::Failed] {
+                    let ended = events.iter().any(|e| {
+                        matches!(&e.kind, EventKind::ToolCallFinished { status, .. }
+                            if *status == expected)
+                    });
+                    assert!(ended, "{name}: no call {expected:?}");
+                }
+            }
+            "steer" => {
+                // One Turn takes the prompt and both messages sent while it ran.
+                let echoes = echoes_by_turn(&events);
+                assert_eq!(echoes, [["cmd-1", "cmd-2", "cmd-3"]], "{name}");
+                assert_eq!(outcomes(&events), [Completed], "{name}");
+            }
+            "interrupt" => {
+                // The message pi hadn't taken starts the next Turn.
+                assert_eq!(echoes_by_turn(&events), [["cmd-1"], ["cmd-2"]], "{name}");
+                assert_eq!(outcomes(&events), [Interrupted, Completed], "{name}");
+            }
+            "dialogs" => {
+                let asked = events
+                    .iter()
+                    .filter(|e| matches!(e.kind, EventKind::QuestionAsked { .. }))
+                    .count();
+                assert_eq!(asked, 5, "{name}");
+                assert!(has(|k| matches!(k, EventKind::RequestWithdrawn { .. })));
+                // What the extension got for its four dialogs.
+                assert!(has(
+                    |k| matches!(k, EventKind::ToolOutputDelta { delta, .. }
+                    if delta == r#"["blue",true,"Bob",null]"#)
+                ));
+                assert_eq!(
+                    outcomes(&events),
+                    [Completed, Interrupted, Completed],
+                    "{name}"
+                );
+                assert_eq!(notices(&events).last(), Some(&"hello!"), "{name}");
+            }
+            "sessions" => {
+                assert_eq!(switches(&events), [SwitchCause::FreshSession], "{name}");
+                // The compaction succeeded and the retry went through.
+                assert_eq!(notices(&events), [] as [&str; 0], "{name}");
+                assert_eq!(outcomes(&events).len(), 4, "{name}");
+                assert_eq!(failures, 1, "{name}");
+            }
+            "rewind_and_fork" => {
+                let launches = transcript
+                    .records
+                    .iter()
+                    .filter(|record| matches!(record, Record::Launch(_)))
+                    .count();
+                assert_eq!(launches, 3, "{name}");
+                assert_eq!(switches(&events), [SwitchCause::Fork], "{name}");
+                assert_eq!(failures, 0, "{name}");
+                assert!(!assistant_text(&events).is_empty(), "{name}");
+                let refused = "pi couldn't rewind the session: this session has no entry 00000000";
+                assert_eq!(notices(&events), [refused], "{name}");
+            }
+            other => panic!("unknown scenario {other}"),
+        }
+    }
+}

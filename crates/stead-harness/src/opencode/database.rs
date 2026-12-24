@@ -91,6 +91,9 @@ pub(super) struct Assistant {
     /// Why the step ended, such as `stop` or `tool-calls`.
     pub(super) finish: Option<String>,
     pub(super) error: Option<Failure>,
+    /// When the last call ended that failed with 1.x's words for one the user turned down.
+    /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
+    pub(super) turned_down_at: Option<i64>,
 }
 
 pub(super) struct Failure {
@@ -114,8 +117,17 @@ pub(super) struct Tool {
     pub(super) name: String,
     pub(super) input: Value,
     pub(super) state: ToolState,
-    /// The Subagent session the call started or continued.
-    pub(super) child: Option<String>,
+    /// When it got its result.
+    pub(super) ended: Option<i64>,
+    pub(super) child: Option<Child>,
+}
+
+/// The Subagent session a call started or continued.
+pub(super) struct Child {
+    pub(super) id: String,
+    /// Whether the call gets its result only once the Subagent is over, rather than while it runs
+    /// in the background.
+    pub(super) waited_for: bool,
 }
 
 pub(super) enum ToolState {
@@ -480,14 +492,19 @@ fn content(text: String, files: Vec<Value>) -> Body {
 }
 
 /// The Subagent session a call of the `subagent` tool (1.x's `task`) names in its metadata.
-fn child(name: &str, metadata: &Value) -> Option<String> {
+fn child(name: &str, metadata: &Value) -> Option<Child> {
     if !["subagent", "task"].contains(&name) {
         return None;
     }
     let id = metadata["sessionID"]
         .as_str()
         .or_else(|| metadata["sessionId"].as_str());
-    id.map(str::to_owned)
+    // 1.x marks a background call, and 2.x says that its Subagent runs.
+    let in_background = metadata["background"] == true || metadata["status"] == "running";
+    id.map(|id| Child {
+        id: id.to_owned(),
+        waited_for: !in_background,
+    })
 }
 
 /// Whether an assistant message, of either layout, records when it ended.
@@ -585,8 +602,13 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
             }
             "assistant" => {
                 let step: Step = decode(&kind, &data)?;
+                let parts: Vec<Part> = parts.into_iter().chain(step.content).map(v2_part).collect();
                 let step = Assistant {
-                    parts: parts.into_iter().chain(step.content).map(v2_part).collect(),
+                    // A step 2.x imported from 1.x keeps its calls' errors, and no marker ends
+                    // its Turn. 2.x keeps 1.x's words for a dismissed question in its own
+                    // steps, which it fails and follows with a marker.
+                    turned_down_at: turned_down_at(&data, &parts),
+                    parts,
                     completed: is_completed(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
@@ -649,6 +671,8 @@ fn v2_part(part: Value) -> Part {
             id: String,
             name: String,
             state: State,
+            #[serde(default)]
+            time: Value,
         },
     }
     #[derive(Deserialize)]
@@ -671,8 +695,14 @@ fn v2_part(part: Value) -> Part {
     match Wire::deserialize(&part) {
         Ok(Wire::Text { text }) => Part::Text(text),
         Ok(Wire::Reasoning { text }) => Part::Reasoning(text),
-        Ok(Wire::Tool { id, name, state }) => Part::Tool(Tool {
+        Ok(Wire::Tool {
+            id,
+            name,
+            state,
+            time,
+        }) => Part::Tool(Tool {
             child: child(&name, &state.metadata),
+            ended: time["completed"].as_i64(),
             call_id: id,
             name,
             state: match state.status.as_str() {
@@ -732,8 +762,10 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
         Some("assistant") => match decode::<Step>("assistant", &data) {
             Ok(Step { summary: true, .. }) => Body::Quiet,
             Ok(step) => {
+                let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
                 let step = Assistant {
-                    parts: parts.into_iter().filter_map(v1_part).collect(),
+                    turned_down_at: turned_down_at(&data, &parts),
+                    parts,
                     completed: is_completed(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
@@ -754,6 +786,30 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
     }
 }
 
+/// When the last call of a step ended that failed because the user rejected its permission
+/// request or dismissed its question, in the words of 1.x. A rejection with feedback has another
+/// error, and opencode goes on after it. A step that hasn't ended has none.
+fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
+    const ERRORS: [&str; 2] = [
+        "The user rejected permission to use this specific tool call.",
+        "The user dismissed this question",
+    ];
+    let completed = data["time"]["completed"].as_i64()?;
+    // 2.x's import dates the step's end from when its row was last written, which can be long
+    // after the call's. So the step's end only stands in for a call that records none.
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Tool(Tool {
+                state: ToolState::Failed(error),
+                ended,
+                ..
+            }) if ERRORS.contains(&error.as_str()) => Some(ended.unwrap_or(completed)),
+            _ => None,
+        })
+        .max()
+}
+
 fn v1_part(part: Value) -> Option<Part> {
     #[derive(Deserialize)]
     struct Call {
@@ -771,6 +827,8 @@ fn v1_part(part: Value) -> Option<Part> {
         error: Option<String>,
         #[serde(default)]
         metadata: Value,
+        #[serde(default)]
+        time: Value,
     }
 
     let unknown = |part: Value| Part::Unknown {
@@ -787,6 +845,7 @@ fn v1_part(part: Value) -> Option<Part> {
                 state,
             }) => Part::Tool(Tool {
                 child: child(&tool, &state.metadata),
+                ended: state.time["end"].as_i64(),
                 name: tool,
                 call_id,
                 state: match state.status.as_str() {

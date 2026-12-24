@@ -24,8 +24,9 @@ use crate::command::{Attachment, Command, CommandId};
 use crate::event::Event;
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
-    ProbeLaunchRequest, ProbeReport, TakeoverLaunchRequest,
+    ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
+use crate::pi::PiEntries;
 
 /// Current outer envelope version of [`StateBlob`].
 pub const STATE_BLOB_ENVELOPE_VERSION: u32 = 1;
@@ -123,6 +124,9 @@ pub enum AdapterOutput {
     WriteBytes(WriteBytes),
     /// Request that Steady (through the holder) terminate the Harness process.
     RequestExit(ExitRequest),
+    /// A running pi's session entries, which
+    /// [`PiAdapter::request_entries`](crate::pi::PiAdapter::request_entries) asked for.
+    Entries(PiEntries),
 }
 
 impl AdapterOutput {
@@ -348,14 +352,13 @@ pub trait Adapter: Sized {
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError>;
 
-    /// Produces the [`LaunchSpec`] of the Harness's own TUI, for a Takeover or a sign-in
-    /// Terminal.
-    fn takeover_launch_spec(
+    /// Produces the [`LaunchSpec`] of the Harness's own TUI, for a sign-in Terminal.
+    fn sign_in_launch_spec(
         &self,
-        request: &TakeoverLaunchRequest,
+        request: &SignInLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         let _ = request;
-        Err(LaunchError::Unsupported("Takeover".to_owned()))
+        Err(LaunchError::Unsupported("sign-in".to_owned()))
     }
 
     /// Produces the [`LaunchSpec`] of a process that generates one text and exits.
@@ -409,6 +412,15 @@ pub trait Adapter: Sized {
     fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
         let _ = (media_type, contents);
         None
+    }
+
+    /// The approval requests and questions still waiting for an answer, oldest first, as the
+    /// events that opened them.
+    ///
+    /// They are part of the [saved state](Self::save_state), so Steady can ask the user again
+    /// after a restart even when the Harness doesn't.
+    fn open_requests(&self) -> Vec<Event> {
+        Vec::new()
     }
 
     /// Feeds raw bytes read from the Harness process's stdout or stderr.

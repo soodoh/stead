@@ -5,5 +5,7 @@ mod discover;
 mod growth;
 mod home;
 mod read;
+#[path = "../session_checks/mod.rs"]
+mod session_checks;
 mod untouched;
 mod variants;

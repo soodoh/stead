@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::{LayoutNode, MAX_SPLIT_DEPTH, TabId, TabKind, TerminalId, TerminalPlace, ThreadLayout};
+use super::{LayoutNode, MAX_SPLIT_DEPTH, TabId, TerminalId, ThreadLayout};
 
 /// A rule a [`ThreadLayout`] breaks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,10 +13,8 @@ pub enum LayoutViolation {
     DuplicateTab(TabId),
     /// The Terminal appears more than once.
     DuplicateTerminal(TerminalId),
-    /// The caller doesn't allow this Terminal where it is.
+    /// The caller doesn't allow this Terminal.
     TerminalNotAllowed(TerminalId),
-    /// There is more than one Takeover Tab.
-    SecondTakeoverTab,
     /// A split in this Tab has fewer than two children.
     TooFewChildren(TabId),
     /// A child of a split in this Tab has a weight that isn't above zero.
@@ -33,9 +31,8 @@ impl fmt::Display for LayoutViolation {
                 write!(f, "Terminal {terminal} appears more than once")
             }
             Self::TerminalNotAllowed(terminal) => {
-                write!(f, "Terminal {terminal} isn't allowed where it is")
+                write!(f, "Terminal {terminal} isn't allowed")
             }
-            Self::SecondTakeoverTab => f.write_str("there is more than one Takeover Tab"),
             Self::TooFewChildren(tab) => {
                 write!(f, "a split in Tab {tab} has fewer than two children")
             }
@@ -55,41 +52,36 @@ impl ThreadLayout {
     /// Checks the rules the document's types don't already keep, and returns the first one it
     /// breaks:
     ///
-    /// - every Tab's id is unique, and at most one Tab is a Takeover Tab;
+    /// - every Tab's id is unique;
     /// - every split has at least two children, each with a weight above zero, and at most
     ///   [`MAX_SPLIT_DEPTH`] splits are nested;
-    /// - every Terminal appears once, and is one that `allowed` accepts there.
+    /// - every Terminal appears once, and is one that `allowed` accepts.
     ///
     /// `allowed` checks what the document can't show: that a Terminal is this Thread's and
-    /// isn't ephemeral, and that the Takeover's Terminal, and no other, is in the Takeover
-    /// Tab. A caller that can't tell passes `|_, _| true`.
+    /// isn't ephemeral. A caller that can't tell passes `|_| true`.
     ///
-    /// The types keep the rest: the conversation Pane holds one Terminal and can't split, a
-    /// terminal Tab has at least one Pane, and no Tab can be a conversation Tab.
+    /// The types keep the rest: the conversation Pane holds one Terminal and can't split, and
+    /// a terminal Tab has at least one Pane. Of a Tab of an unknown kind, only the id is
+    /// checked.
     pub fn validate(
         &self,
-        mut allowed: impl FnMut(&TerminalId, TerminalPlace) -> bool,
+        mut allowed: impl FnMut(&TerminalId) -> bool,
     ) -> Result<(), LayoutViolation> {
         let mut tabs = HashSet::new();
-        let mut has_takeover = false;
         for tab in &self.tabs {
             if !tabs.insert(&tab.id) {
                 return Err(LayoutViolation::DuplicateTab(tab.id.clone()));
             }
-            match &tab.kind {
-                TabKind::Terminal { root, .. } => validate_node(root, &tab.id, 0)?,
-                TabKind::Takeover { .. } if has_takeover => {
-                    return Err(LayoutViolation::SecondTakeoverTab);
-                }
-                TabKind::Takeover { .. } => has_takeover = true,
+            if let Some(root) = tab.root() {
+                validate_node(root, &tab.id, 0)?;
             }
         }
         let mut terminals = HashSet::new();
-        for (terminal, place) in self.placed_terminals() {
+        for terminal in self.terminals() {
             if !terminals.insert(terminal) {
                 return Err(LayoutViolation::DuplicateTerminal(terminal.clone()));
             }
-            if !allowed(terminal, place) {
+            if !allowed(terminal) {
                 return Err(LayoutViolation::TerminalNotAllowed(terminal.clone()));
             }
         }

@@ -18,7 +18,7 @@ use stead_protocol::server::{
 };
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::{Entry, ThreadId};
+use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, thread_log};
 use crate::threads;
@@ -266,5 +266,12 @@ impl ThreadLogSource for SteadyCore {
             cursor: self.cursor(last_seq),
             items,
         })
+    }
+
+    fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items> {
+        if cursor.epoch != self.database.epoch() {
+            return None;
+        }
+        self.read(|connection| thread_log::items_at(connection, thread_id, cursor.seq).map(Some))
     }
 }

@@ -511,11 +511,16 @@ fn show_prints_the_folded_items_as_text_or_as_a_json_array() {
 #[test]
 fn show_names_an_item_it_does_not_show_yet() {
     let world = World::new("thread-show-named");
-    world.append([create(1, None, "n1", json!({ "type": "takeover_started" }))]);
+    world.append([create(
+        1,
+        None,
+        "n1",
+        json!({ "type": "external_catch_up" }),
+    )]);
 
     let output = world.stead(&["thread", "show", "--thread", THREAD]);
     assert_exit(&output, 0);
-    assert_eq!(stdout(&output), "item: takeover started\n");
+    assert_eq!(stdout(&output), "item: external catch up\n");
 }
 
 /// A running `show --follow`, and the standard output it has written so far.

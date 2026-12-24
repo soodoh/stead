@@ -5,6 +5,8 @@ mod support;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -557,6 +559,75 @@ fn executes_timed_delays_and_high_volume_multi_chunk_bursts_without_loss_or_reor
         burst_assistant["message"]["content"][0]["text"],
         expected_full
     );
+}
+
+#[test]
+fn a_held_burst_waits_inside_its_block_until_the_file_exists_even_after_stdin_closes() {
+    let dir = TempDir::new("held-burst");
+    let release = dir.path().join("release");
+    let scenario_json = serde_json::to_string(&json!({
+        "turns": [{
+            "actions": [{
+                "type": "text_burst",
+                "chunk_count": 4,
+                "chunk_text": "chunk-",
+                "indexed": true,
+                "hold": { "before_chunk": 2, "until_exists": release }
+            }]
+        }]
+    }))
+    .unwrap();
+
+    let session_id = "66666666-6666-4666-8666-666666666666";
+    let mut child = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (sender, frames) = mpsc::channel();
+    thread::spawn(move || {
+        for line in stdout.lines() {
+            let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if sender.send(frame).is_err() {
+                return;
+            }
+        }
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "type": "user", "message": { "role": "user", "content": "Count" } })
+    )
+    .unwrap();
+    drop(stdin);
+
+    let mut before = Vec::new();
+    while before.iter().filter_map(text_delta).count() < 2 {
+        before.push(frames.recv_timeout(Duration::from_secs(25)).unwrap());
+    }
+    assert_eq!(
+        frames.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+
+    std::fs::write(&release, "").unwrap();
+    let all: Vec<Value> = before.into_iter().chain(frames.iter()).collect();
+    assert!(child.wait().unwrap().success());
+
+    let deltas: Vec<&str> = all.iter().filter_map(text_delta).collect();
+    assert_eq!(deltas, ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]);
+    let blocks = all
+        .iter()
+        .filter(|frame| frame["event"]["type"] == "content_block_start")
+        .count();
+    assert_eq!(blocks, 1);
+    assert_eq!(all.last().unwrap()["subtype"], "success");
+}
+
+/// The text of a `text_delta` stream event.
+fn text_delta(frame: &Value) -> Option<&str> {
+    (frame["event"]["delta"]["type"] == "text_delta")
+        .then(|| frame["event"]["delta"]["text"].as_str())
+        .flatten()
 }
 
 #[test]

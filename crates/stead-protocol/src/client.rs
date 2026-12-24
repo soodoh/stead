@@ -23,7 +23,9 @@
 //! [items](crate::thread_log::Items) folded so far and the cursor committed with them: a
 //! snapshot's chunks are kept aside until its end frame, and each entry is folded in and its
 //! cursor committed together. On every new connection the session subscribes again from the
-//! last committed cursor, so the server resumes from there or sends a snapshot.
+//! last committed cursor, so the server resumes from there or sends a snapshot. A
+//! subscription to a [tail window](crate::stream#tail-windows) holds only the last items, until
+//! [`load_older`](ClientSession::load_older) puts the ones before them in front.
 //!
 //! A Terminal has no cursor. [`attach_terminal`](ClientSession::attach_terminal) attaches a
 //! View, and every new connection attaches it again, with the size it last had, for a fresh
@@ -160,6 +162,23 @@ pub enum ClientEvent {
         /// The snapshot's items, which the subscription now holds.
         items: Items,
     },
+    /// Older items that [`ClientSession::load_older`] asked for were put before the ones the
+    /// subscription holds.
+    ThreadLogPage {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The older items, in order.
+        items: Items,
+        /// Whether the log has items before these.
+        has_older: bool,
+    },
+    /// The server refused to load older items for a subscription.
+    ThreadLogPageFailed {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// Why the server refused it.
+        error: RequestError,
+    },
     /// A Thread log entry was folded into a subscription's items, and its cursor committed.
     ThreadLogEntry {
         /// The subscription.
@@ -290,11 +309,37 @@ enum SnapshotCause {
 #[derive(Debug)]
 struct ThreadLogSubscription {
     thread_id: ThreadId,
+    /// How many of the last items a snapshot holds, or `None` for all of them.
+    tail: Option<u32>,
     /// The cursor committed with `items`, which the subscription resumes from.
     committed: Option<Cursor>,
     items: Items,
     /// The chunks of a snapshot whose end hasn't arrived yet.
     snapshot: Option<Vec<Item>>,
+    /// The load of older items that hasn't been answered.
+    page: Option<PageLoad>,
+}
+
+impl ThreadLogSubscription {
+    /// A subscription that holds no items yet.
+    fn new(thread_id: ThreadId, cursor: Option<Cursor>, tail: Option<u32>) -> Self {
+        Self {
+            thread_id,
+            tail,
+            committed: cursor,
+            items: Items::new(),
+            snapshot: None,
+            page: None,
+        }
+    }
+}
+
+/// A load of the items before the oldest that a subscription holds.
+#[derive(Debug)]
+struct PageLoad {
+    limit: u32,
+    /// The wire id of its request on the current connection, or `None` while there is none.
+    sent_as: Option<u64>,
 }
 
 /// What a request sent on the current connection was for.
@@ -303,6 +348,7 @@ enum InFlight {
     Request(RequestId),
     Subscribe(SubscriptionId),
     Unsubscribe(SubscriptionId),
+    PageLoad(SubscriptionId),
     TerminalResize,
 }
 
@@ -375,7 +421,12 @@ impl ClientSession {
         }
         for subscription in self.subscriptions.values_mut() {
             match subscription {
-                Subscription::ThreadLog(log) => log.snapshot = None,
+                Subscription::ThreadLog(log) => {
+                    log.snapshot = None;
+                    if let Some(page) = &mut log.page {
+                        page.sent_as = None;
+                    }
+                }
                 Subscription::Terminal(terminal) => terminal.state = TerminalState::Detached,
             }
         }
@@ -427,8 +478,10 @@ impl ClientSession {
     ///
     /// A mutating request needs a `client_request_id`, which it keeps when it is re-sent:
     /// the caller draws a fresh UUIDv7 for each request. Without one the server refuses it.
-    /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log) and
-    /// [`attach_terminal`](Self::attach_terminal), and a View's size through
+    /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log),
+    /// [`subscribe_thread_log_tail`](Self::subscribe_thread_log_tail) and
+    /// [`attach_terminal`](Self::attach_terminal), older items through
+    /// [`load_older`](Self::load_older), and a View's size through
     /// [`resize_terminal`](Self::resize_terminal), not through here.
     pub fn request(&mut self, body: RequestBody, client_request_id: Option<UuidV7>) -> RequestId {
         let request_id = RequestId(self.next_request_id);
@@ -452,12 +505,41 @@ impl ClientSession {
         thread_id: ThreadId,
         cursor: Option<Cursor>,
     ) -> SubscriptionId {
-        self.subscribe(Subscription::ThreadLog(ThreadLogSubscription {
-            thread_id,
-            committed: cursor,
-            items: Items::new(),
-            snapshot: None,
-        }))
+        let log = ThreadLogSubscription::new(thread_id, cursor, None);
+        self.subscribe(Subscription::ThreadLog(log))
+    }
+
+    /// Like [`subscribe_thread_log`](Self::subscribe_thread_log) without a cursor, but for a
+    /// [tail window](crate::stream#tail-windows): each snapshot holds only the last `tail`
+    /// items, and [`load_older`](Self::load_older) gets the ones before them.
+    pub fn subscribe_thread_log_tail(&mut self, thread_id: ThreadId, tail: u32) -> SubscriptionId {
+        let log = ThreadLogSubscription::new(thread_id, None, Some(tail));
+        self.subscribe(Subscription::ThreadLog(log))
+    }
+
+    /// Loads up to `limit` items from before the oldest that a Thread log subscription holds,
+    /// now if the connection is open or else once it is. [`ClientEvent::ThreadLogPage`] reports
+    /// them once the subscription holds them, and [`ClientEvent::ThreadLogPageFailed`] that the
+    /// server refused.
+    ///
+    /// A [`ClientEvent::ThreadLogSnapshot`] that comes first ends the load, because the
+    /// snapshot replaces the items it was to join, and neither of those events follows. This
+    /// does nothing when the subscription holds no items yet or is already loading some.
+    pub fn load_older(&mut self, subscription_id: SubscriptionId, limit: u32) {
+        let open = self.state == State::Open;
+        let Some(log) = self.thread_log_mut(subscription_id) else {
+            return;
+        };
+        if log.items.is_empty() || log.page.is_some() {
+            return;
+        }
+        log.page = Some(PageLoad {
+            limit,
+            sent_as: None,
+        });
+        if open {
+            self.send_page_load(subscription_id);
+        }
     }
 
     /// Attaches a View of `size` to a Terminal, under the lowest subscription id that is free,
@@ -563,6 +645,7 @@ impl ClientSession {
         let subscriptions: Vec<SubscriptionId> = self.subscriptions.keys().copied().collect();
         for subscription_id in subscriptions {
             self.send_subscribe(subscription_id);
+            self.send_page_load(subscription_id);
         }
         let requests = std::mem::take(&mut self.requests);
         for (request_id, request) in &requests {
@@ -644,6 +727,9 @@ impl ClientSession {
                     }
                 }
             }
+            InFlight::PageLoad(subscription_id) => {
+                self.handle_page(subscription_id, response);
+            }
             // A resync says when the Terminal's size changes. The server refuses a resize only
             // when the attach before it failed, which the app has already heard.
             InFlight::TerminalResize => {}
@@ -671,11 +757,42 @@ impl ClientSession {
             .collect();
         subscription.items = items.clone();
         subscription.committed = Some(end.cursor);
+        // A page still on its way was to join the items that are gone.
+        subscription.page = None;
         self.event(ClientEvent::ThreadLogSnapshot {
             subscription_id: end.subscription_id,
             cursor: end.cursor,
             items,
         });
+    }
+
+    /// Puts a page of older items before the ones the subscription holds. The server folded it
+    /// as far as what it had sent by then, which is what the subscription has committed now.
+    fn handle_page(&mut self, subscription_id: SubscriptionId, response: Response) {
+        let Some(subscription) = self.thread_log_mut(subscription_id) else {
+            return;
+        };
+        if subscription.page.as_ref().and_then(|page| page.sent_as) != Some(response.id) {
+            return;
+        }
+        subscription.page = None;
+        let event = match response.outcome {
+            Outcome::Result(ResponseBody::ThreadLogPage { items, has_older }) => {
+                let held = std::mem::take(&mut subscription.items);
+                subscription.items = items.iter().cloned().chain(held).collect();
+                ClientEvent::ThreadLogPage {
+                    subscription_id,
+                    items: items.into_iter().collect(),
+                    has_older,
+                }
+            }
+            Outcome::Result(_) => return,
+            Outcome::Error(error) => ClientEvent::ThreadLogPageFailed {
+                subscription_id,
+                error,
+            },
+        };
+        self.event(event);
     }
 
     fn handle_entry(&mut self, entry: ThreadLogEntry) {
@@ -787,6 +904,7 @@ impl ClientSession {
             Subscription::ThreadLog(log) => Stream::ThreadLog {
                 thread_id: log.thread_id.clone(),
                 cursor: log.committed,
+                tail: log.tail,
             },
             Subscription::Terminal(terminal) => Stream::Terminal {
                 terminal_id: terminal.terminal_id.clone(),
@@ -800,6 +918,27 @@ impl ClientSession {
         self.send_wire(InFlight::Subscribe(subscription_id), None, body);
     }
 
+    /// Asks for the page a subscription is loading, if it is loading one.
+    fn send_page_load(&mut self, subscription_id: SubscriptionId) {
+        let Some(log) = self.thread_log_mut(subscription_id) else {
+            return;
+        };
+        let (Some(page), Some(oldest)) = (&log.page, log.items.as_slice().first()) else {
+            return;
+        };
+        let body = RequestBody::ThreadLogPage {
+            subscription_id,
+            before: oldest.id.clone(),
+            limit: page.limit,
+        };
+        let id = self.send_wire(InFlight::PageLoad(subscription_id), None, body);
+        if let Some(log) = self.thread_log_mut(subscription_id)
+            && let Some(page) = &mut log.page
+        {
+            page.sent_as = Some(id);
+        }
+    }
+
     fn send_request(&mut self, request_id: RequestId, request: &TrackedRequest) {
         self.send_wire(
             InFlight::Request(request_id),
@@ -808,12 +947,13 @@ impl ClientSession {
         );
     }
 
+    /// Sends a request on the current connection, and returns its wire id.
     fn send_wire(
         &mut self,
         in_flight: InFlight,
         client_request_id: Option<UuidV7>,
         body: RequestBody,
-    ) {
+    ) -> u64 {
         let id = self.next_wire_id;
         self.next_wire_id += 1;
         self.in_flight.insert(id, in_flight);
@@ -822,6 +962,7 @@ impl ClientSession {
             client_request_id,
             body,
         }));
+        id
     }
 
     fn send(&mut self, frame: ControlFrame) {

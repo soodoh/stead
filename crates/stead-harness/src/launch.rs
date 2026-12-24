@@ -1,9 +1,9 @@
-//! Plain-data launch specifications (ADR 0014) for headless sessions, native Forks, Takeover
+//! Plain-data launch specifications (ADR 0014) for headless sessions, native Forks, sign-in
 //! TUIs, one-shot text generation and probes.
 //!
 //! `stead-harness` never spawns processes. Adapters return a [`LaunchSpec`] describing the
 //! binary, arguments, environment, working directory, and any files to write into the
-//! Harness profile's home directory; Steady adds its own environment (such as holder socket
+//! Harness profile's home directory or Steady's state directory; Steady adds its own environment (such as holder socket
 //! variables) and spawns the process through `stead-holder`.
 
 use std::collections::BTreeMap;
@@ -72,6 +72,10 @@ pub struct HeadlessLaunchRequest {
     /// What the Harness may do without asking when it starts. An adapter refuses a level that
     /// its static capabilities don't have.
     pub access_level: AccessLevel,
+    /// Steady's state directory, where a Harness that needs files of Stead's own gets them, or
+    /// `None` when the caller has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,
@@ -110,6 +114,7 @@ impl HeadlessLaunchRequest {
             cwd: cwd.into(),
             session,
             access_level: AccessLevel::FullAccess,
+            state_dir: None,
             profile: LaunchProfile::default(),
         }
     }
@@ -141,6 +146,13 @@ impl HeadlessLaunchRequest {
         self
     }
 
+    /// Sets Steady's state directory.
+    #[must_use]
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
     /// Sets the profile home directory.
     #[must_use]
     pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
@@ -149,14 +161,11 @@ impl HeadlessLaunchRequest {
     }
 }
 
-/// Inputs for a [`LaunchSpec`] that opens the Harness's own TUI in a Terminal.
+/// Inputs for a [`LaunchSpec`] that opens the Harness's own TUI in a sign-in Terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TakeoverLaunchRequest {
+pub struct SignInLaunchRequest {
     /// Working directory for the Harness process.
     pub cwd: PathBuf,
-    /// The session to open for a Takeover, or `None` for a sign-in Terminal, which has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<NativeSessionId>,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,
@@ -171,6 +180,10 @@ pub struct OneShotLaunchRequest {
     pub model: String,
     /// What to ask the model.
     pub prompt: String,
+    /// Steady's state directory, where a Harness that needs files of Stead's own gets them, or
+    /// `None` when the caller has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,
@@ -264,6 +277,19 @@ impl HomeFile {
     }
 }
 
+/// A file of Stead's own that an adapter asks Steady to write into its state directory before
+/// spawning the Harness process, such as an extension the arguments name.
+///
+/// Every launch asks for its files again, and a running process may still read the ones before,
+/// so Steady has to replace a file as one step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateFile {
+    /// Path relative to the `state_dir` of the launch request.
+    pub relative_path: PathBuf,
+    /// Exact text to write.
+    pub contents: String,
+}
+
 /// Plain-data specification of a Harness process to launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchSpec {
@@ -280,6 +306,9 @@ pub struct LaunchSpec {
     /// Files to write into the profile's home directory prior to spawning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home_files: Vec<HomeFile>,
+    /// Files to write into Steady's state directory prior to spawning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub state_files: Vec<StateFile>,
 }
 
 impl LaunchSpec {
@@ -291,6 +320,7 @@ impl LaunchSpec {
             env: BTreeMap::new(),
             cwd: cwd.into(),
             home_files: Vec::new(),
+            state_files: Vec::new(),
         }
     }
 }

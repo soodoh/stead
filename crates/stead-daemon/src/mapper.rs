@@ -20,6 +20,7 @@ use stead_harness::{
     NativeSessionId, ReasoningId, SubagentScope, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
 };
 use stead_protocol::Ulid;
+use stead_protocol::thread_log::limit::{TextBudget, cut_new_item};
 use stead_protocol::thread_log::{
     self as log, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus,
     Origin, Patch, SubagentId, TurnId,
@@ -63,6 +64,10 @@ struct OpenText {
     /// Whether the item was created with an anchor. A Harness may only know a streamed
     /// block's anchor once the block finishes.
     anchored: bool,
+    /// How much more text fits in the item. Without one, as an older Steady left it, the item
+    /// counts as empty.
+    #[serde(default)]
+    budget: TextBudget,
 }
 
 /// A tool call that hasn't finished.
@@ -71,6 +76,32 @@ struct OpenToolCall {
     item_id: ItemId,
     /// Whether any output has streamed in.
     has_output: bool,
+    /// How much more output fits in the item, as in [`OpenText::budget`].
+    #[serde(default)]
+    budget: TextBudget,
+}
+
+impl OpenText {
+    /// The change to the item that appends `text`, unless it has been cut short already.
+    fn append(&mut self, text: &str) -> Option<EntryBody> {
+        let text = self.budget.take(text)?.into_owned();
+        Some(EntryBody::Patch {
+            item_id: self.item_id.clone(),
+            patch: Patch::AppendText { text },
+        })
+    }
+}
+
+impl OpenToolCall {
+    /// The change to the item that appends `output`, unless it has been cut short already.
+    fn append(&mut self, output: &str) -> Option<EntryBody> {
+        self.has_output |= !output.is_empty();
+        let output = self.budget.take(output)?.into_owned();
+        Some(EntryBody::Patch {
+            item_id: self.item_id.clone(),
+            patch: Patch::AppendOutput { output },
+        })
+    }
 }
 
 /// A Thread log entry that has no seq or timestamp yet.
@@ -243,8 +274,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 self.state.messages.insert(message_id.clone(), open);
             }
             EventKind::AssistantTextDelta { message_id, delta } => {
-                let open = self.state.messages.get(message_id).cloned();
-                self.append_text(open, delta);
+                let open = self.state.messages.get_mut(message_id);
+                let patch = open.and_then(|open| open.append(delta));
+                self.push_if_any(patch);
             }
             EventKind::AssistantMessageFinished { message_id } => {
                 let open = self.state.messages.remove(message_id);
@@ -260,8 +292,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 reasoning_id,
                 delta,
             } => {
-                let open = self.state.reasoning.get(reasoning_id).cloned();
-                self.append_text(open, delta);
+                let open = self.state.reasoning.get_mut(reasoning_id);
+                let patch = open.and_then(|open| open.append(delta));
+                self.push_if_any(patch);
             }
             EventKind::ReasoningFinished { reasoning_id } => {
                 let open = self.state.reasoning.remove(reasoning_id);
@@ -274,7 +307,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 input,
                 title,
             } => {
-                let item_id = self.create(ItemKind::ToolCall {
+                let (item_id, budget) = self.create_open(ItemKind::ToolCall {
                     call_id: log::ToolCallId::new(call_id.as_str()),
                     tool_name: tool_name.clone(),
                     tool_kind: log_tool_kind(*tool_kind),
@@ -286,34 +319,32 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 let open = OpenToolCall {
                     item_id,
                     has_output: false,
+                    budget,
                 };
                 self.state.tool_calls.insert(call_id.clone(), open);
             }
             EventKind::ToolOutputDelta { call_id, delta } => {
-                if let Some(open) = self.state.tool_calls.get_mut(call_id) {
-                    open.has_output |= !delta.is_empty();
-                    let item_id = open.item_id.clone();
-                    let output = delta.clone();
-                    self.patch(item_id, Patch::AppendOutput { output });
-                }
+                let open = self.state.tool_calls.get_mut(call_id);
+                let patch = open.and_then(|open| open.append(delta));
+                self.push_if_any(patch);
             }
             EventKind::ToolCallFinished {
                 call_id,
                 status,
                 result,
             } => {
-                if let Some(open) = self.state.tool_calls.remove(call_id) {
+                if let Some(mut open) = self.state.tool_calls.remove(call_id) {
                     // The log keeps a call's result as its output, which streaming has
                     // already filled.
                     if !open.has_output
                         && let Some(result) = result
                         && !result.is_null()
                     {
-                        let output = match result {
-                            Value::String(text) => text.clone(),
-                            other => other.to_string(),
+                        let patch = match result {
+                            Value::String(text) => open.append(text),
+                            other => open.append(&other.to_string()),
                         };
-                        self.patch(open.item_id.clone(), Patch::AppendOutput { output });
+                        self.push_if_any(patch);
                     } else if let Some(result) = result
                         && *status != ToolCallStatus::Completed
                     {
@@ -447,6 +478,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
 
     /// Adds a new item of this kind, in the event's scope and with its anchor.
     fn create(&mut self, kind: ItemKind) -> ItemId {
+        self.create_open(kind).0
+    }
+
+    /// Does what [`create`](Self::create) does, for an item that text will stream into, and
+    /// returns how much of it fits.
+    fn create_open(&mut self, kind: ItemKind) -> (ItemId, TextBudget) {
         let scope = self.event.scope.as_ref().map(|scope| self.subagent(scope));
         let item_id = ItemId::new(self.id());
         let item = Item {
@@ -460,8 +497,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             resolution: None,
             kind,
         };
+        let (item, budget) = cut_new_item(item);
         self.push(EntryBody::Create { item });
-        item_id
+        (item_id, budget)
     }
 
     fn patch(&mut self, item_id: ItemId, patch: Patch) {
@@ -470,17 +508,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
 
     /// Adds a new item whose text will stream in.
     fn open_text(&mut self, kind: ItemKind) -> OpenText {
+        let (item_id, budget) = self.create_open(kind);
         OpenText {
-            item_id: self.create(kind),
+            item_id,
             anchored: self.event.anchor.is_some(),
-        }
-    }
-
-    /// Appends streamed text to an item, if it is still open.
-    fn append_text(&mut self, open: Option<OpenText>, delta: &str) {
-        if let Some(open) = open {
-            let text = delta.to_owned();
-            self.patch(open.item_id, Patch::AppendText { text });
+            budget,
         }
     }
 
@@ -511,6 +543,13 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
 
     fn complete(&mut self, item_id: ItemId, status: ItemStatus) {
         self.patch(item_id, Patch::SetStatus { status });
+    }
+
+    /// Adds the entry for a change, if there is one.
+    fn push_if_any(&mut self, body: Option<EntryBody>) {
+        if let Some(body) = body {
+            self.push(body);
+        }
     }
 
     fn push(&mut self, body: EntryBody) {

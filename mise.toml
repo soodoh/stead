@@ -43,6 +43,8 @@ run = [
   # Workspace builds unify features, which turns stead-protocol's `test-support` on. A single-package
   # lib build resolves its features alone, so this lints the shape downstream crates and releases see.
   "cargo clippy -p stead-protocol --lib --locked -- -D warnings",
+  # Fails on broken and private doc links, which neither clippy nor the doc tests report.
+  'RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --keep-going',
   "cargo xtask check-deps",
   "cargo xtask gen-ts --check",
   "bun run typecheck",
