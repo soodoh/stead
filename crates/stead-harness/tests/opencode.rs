@@ -1663,6 +1663,204 @@ fn an_imported_prompt_sent_during_a_rejected_step_that_a_later_step_answers_stay
     check_home(&home.reader());
 }
 
+/// How 2.x's import words the errors of 1.x's aborted and failed steps, with the outcome of each.
+fn imported_errors() -> [(&'static str, TurnOutcome); 2] {
+    let error = "Overloaded".to_owned();
+    [
+        ("aborted", TurnOutcome::Interrupted),
+        ("provider.error", TurnOutcome::Failed { error }),
+    ]
+}
+
+/// Adds a step with an error of `kind`, holding `content`, in the shape that 2.x imports one from
+/// 1.x and also fails one of its own. It was made at `time` and has `completed` for its end.
+fn add_errored_step(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    time: i64,
+    completed: i64,
+    kind: &str,
+    content: &Value,
+) {
+    let step = json!({
+        "time": {"created": time, "completed": completed},
+        "error": {"type": kind, "message": "Overloaded"},
+        "content": content,
+    });
+    add_to_2x(home, session, id, "assistant", time, &step);
+}
+
+#[test]
+fn an_imported_prompt_that_nothing_answers_after_a_failed_or_aborted_step_stays_in_a_finished_turn()
+{
+    let time = 1_798_100_000_000_i64;
+    let rejected = json!([{
+        "type": "tool", "id": "call_stopped", "name": "bash",
+        "state": {
+            "status": "error", "input": {"command": "ls"},
+            "error": {"type": "tool.execution", "message": REJECTED},
+        },
+        "time": {"created": time + 1, "completed": time + 3},
+    }]);
+    for (kind, outcome) in imported_errors() {
+        // A step can also hold a call that the user rejected, here at `time + 3`.
+        for content in [&json!([]), &rejected] {
+            // 1.x saw the step end at `time + 40`. The import's date can be long after that.
+            for (sent, completed) in [(2, time + 40), (10, time + 40), (10, time + 90)] {
+                let home = Home::recorded(V2);
+                let (main, _) = home.main_and_child();
+                let before = home.read(&main).len();
+                keep_in_1x(
+                    &home,
+                    &main,
+                    "stopped",
+                    time + 1,
+                    None,
+                    time + 40,
+                    completed,
+                );
+                say_in_2x(&home, &main, "first", time);
+                add_errored_step(&home, &main, "stopped", time + 1, completed, kind, content);
+                say_in_2x(&home, &main, "meanwhile", time + sent);
+                let case = format!("{kind}, {content}, sent at {sent}, completed at {completed}");
+
+                let events = home.read(&main);
+                assert_eq!(
+                    prompts_by_turn(&events[before..]),
+                    [["first", "meanwhile"]],
+                    "{case}"
+                );
+                assert_eq!(
+                    outcomes(&events[before..]),
+                    std::slice::from_ref(&outcome),
+                    "{case}"
+                );
+                assert_eq!(shape(&events).last().unwrap(), "turn_finished", "{case}");
+                assert!(!is_listed_as_being_written(&home, &main), "{case}");
+                check_home(&home.reader());
+
+                say_in_2x(&home, &main, "next", time + 50);
+                answer_in_2x(&home, &main, "answer", time + 51);
+                let events = home.read(&main);
+                assert_eq!(
+                    prompts_by_turn(&events[before..]),
+                    [vec!["first", "meanwhile"], vec!["next"]],
+                    "{case}"
+                );
+                assert_eq!(
+                    outcomes(&events[before..]),
+                    [outcome.clone(), TurnOutcome::Completed],
+                    "{case}"
+                );
+                check_home(&home.reader());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_imported_prompt_or_report_answered_after_a_failed_or_aborted_step_starts_its_own_turn() {
+    let time = 1_798_100_000_000_i64;
+    for (kind, outcome) in imported_errors() {
+        // Both are dated before 1.x saw the step end, at `time + 40`.
+        for reported in [false, true] {
+            let home = Home::recorded(V2);
+            let (main, _) = home.main_and_child();
+            let before = home.read(&main).len();
+            keep_in_1x(
+                &home,
+                &main,
+                "stopped",
+                time + 1,
+                None,
+                time + 40,
+                time + 90,
+            );
+            say_in_2x(&home, &main, "first", time);
+            let none = json!([]);
+            add_errored_step(&home, &main, "stopped", time + 1, time + 90, kind, &none);
+            if reported {
+                add_synthetic_to_2x(&home, &main, "report", time + 20, REPORT);
+            } else {
+                say_in_2x(&home, &main, "meanwhile", time + 20);
+            }
+            answer_in_2x(&home, &main, "answer", time + 21);
+            let case = format!("{kind}, reported: {reported}");
+
+            let events = home.read(&main);
+            let second = if reported { vec![] } else { vec!["meanwhile"] };
+            assert_eq!(
+                prompts_by_turn(&events[before..]),
+                [vec!["first"], second],
+                "{case}"
+            );
+            assert_eq!(
+                outcomes(&events[before..]),
+                [outcome.clone(), TurnOutcome::Completed],
+                "{case}"
+            );
+            check_home(&home.reader());
+        }
+    }
+}
+
+#[test]
+fn a_failed_or_aborted_step_2x_ran_itself_in_an_imported_session_takes_in_no_prompt() {
+    let time = 1_798_100_000_000_i64;
+    for (kind, outcome) in imported_errors() {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        // Only the earlier step was imported: 1.x has no row for the one that 2.x fails.
+        keep_in_1x(
+            &home,
+            &main,
+            "earlier",
+            time - 9,
+            "stop",
+            time - 8,
+            time - 8,
+        );
+        say_in_2x(&home, &main, "imported", time - 10);
+        answer_in_2x(&home, &main, "earlier", time - 9);
+        say_in_2x(&home, &main, "first", time);
+        add_errored_step(
+            &home,
+            &main,
+            "stopped",
+            time + 1,
+            time + 40,
+            kind,
+            &json!([]),
+        );
+        say_in_2x(&home, &main, "meanwhile", time + 10);
+
+        let events = home.read(&main);
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [["imported"], ["first"], ["meanwhile"]],
+            "{kind}"
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Completed, outcome.clone()],
+            "{kind}"
+        );
+
+        // The marker ends the Turn that the prompt started.
+        let idle = json!({"outcome": "succeeded"});
+        add_to_2x(&home, &main, "idle", "idle", time + 50, &idle);
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Completed, outcome, TurnOutcome::Completed],
+            "{kind}"
+        );
+        check_home(&home.reader());
+    }
+}
+
 #[test]
 fn an_imported_subagent_that_the_user_stopped_and_a_later_call_continued_finishes_twice() {
     let home = Home::recorded(V2);
@@ -1799,10 +1997,11 @@ fn keep_in_1x(
     session: &NativeSessionId,
     id: &str,
     time: i64,
-    finish: &str,
+    finish: impl Into<Option<&'static str>>,
     ended: i64,
     written: i64,
 ) {
+    let finish = finish.into();
     home.load(V1, "session");
     set_import_phase(home, "completed");
     let step = json!({
