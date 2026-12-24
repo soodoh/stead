@@ -3639,7 +3639,14 @@ fn a_1x_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
         assert_eq!(outcomes(&home.read(&main)[before..]), []);
         assert!(is_listed_as_being_written(&home, &main));
 
-        summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, Some("stop"), None);
+        summarize_in_1x(
+            &home,
+            &main,
+            ("summary", "compact"),
+            time + 11,
+            Some("stop"),
+            None,
+        );
         say_in_1x(
             &home,
             &main,
@@ -3725,7 +3732,14 @@ fn a_1x_compaction_that_never_wrote_its_summary_ends_its_turn() {
 
             // 1.x runs the compaction again for the next prompt, with no new request.
             say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
-            summarize_in_1x(&home, &main, ("again", "next"), time + 21, Some("stop"), None);
+            summarize_in_1x(
+                &home,
+                &main,
+                ("again", "next"),
+                time + 21,
+                Some("stop"),
+                None,
+            );
             add_synthetic_to_1x(&home, &main, "continue", time + 23, "Continue");
             answer_in_1x(&home, &main, "answer", time + 24);
             let events = home.read(&main);
@@ -3809,13 +3823,23 @@ fn a_1x_compaction_the_user_asked_for_opens_no_turn_and_leaves_an_earlier_one_as
             let part = json!({"type": "compaction", "auto": false});
             send_part_in_1x(&home, &main, "compact", time + 10, &part);
             if let Some((finish, error)) = summary {
-                summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, finish, error);
+                summarize_in_1x(
+                    &home,
+                    &main,
+                    ("summary", "compact"),
+                    time + 11,
+                    finish,
+                    error,
+                );
             }
             set_1x_updated(&home, time);
 
             let events = home.read(&main);
             let told = shape(&events[before..]);
-            assert_eq!(told.iter().filter(|kind| *kind == "turn_started").count(), 1);
+            assert_eq!(
+                told.iter().filter(|kind| *kind == "turn_started").count(),
+                1
+            );
             assert_eq!(texts(&events[before..]), ["step"]);
             assert_eq!(outcomes(&events[before..]), [outcome.clone()]);
             assert!(!is_listed_as_being_written(&home, &main));
