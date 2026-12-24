@@ -1039,23 +1039,6 @@ fn a_parent_read_goes_on_from_a_finish_that_has_since_moved() {
     check_home(&home.reader());
 }
 
-#[test]
-fn a_1x_prompt_sent_while_a_step_ran_stays_in_its_turn() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    let step = |finish: &str| json!({"role": "assistant", "finish": finish, "time": {"created": time, "completed": time}});
-    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-    say_in_1x(&home, &main, "working", time + 1, &step("tool-calls"));
-    say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
-    say_in_1x(&home, &main, "answer", time + 3, &step("stop"));
-
-    let events = home.read(&main);
-    assert_eq!(prompts(&events[before..]), ["first", "queued"]);
-    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
-}
-
 /// Adds `first` to a 1.x session at `time`, a step that answers it, made at `time + 1` and over at
 /// `completed`, if that was recorded, and `queued`, sent at `sent`.
 fn prompt_after_an_answer_in_1x(
@@ -1100,26 +1083,6 @@ fn a_1x_prompt_sent_while_a_step_answered_stays_in_its_turn() {
         let events = home.read(&main);
         assert_eq!(prompts_by_turn(&events[before..]), [["first", "queued"]]);
         assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
-        check_home(&home.reader());
-    }
-}
-
-#[test]
-fn a_1x_prompt_sent_once_the_answer_step_ended_starts_its_own_turn() {
-    for after in [3, 4] {
-        let home = Home::recorded(V1);
-        let (main, _) = home.main_and_child();
-        let before = home.read(&main).len();
-        let time = now();
-        prompt_after_an_answer_in_1x(&home, &main, time, Some(time + 3), time + after);
-        answer_in_1x(&home, &main, "answer", time + 10);
-
-        let events = home.read(&main);
-        assert_eq!(
-            prompts_by_turn(&events[before..]),
-            [["first"], ["queued"]],
-            "sent at {after}"
-        );
         check_home(&home.reader());
     }
 }
@@ -2291,42 +2254,6 @@ fn keep_in_1x(
 }
 
 #[test]
-fn an_imported_report_is_placed_by_when_1x_saw_the_step_before_it_end() {
-    let time = 1_798_100_000_000_i64;
-    // The step ended at `time + 5`. A 1.x fork writes the rows it copies anew, long after.
-    for (reported, turns) in [(time + 3, 1), (time + 10, 2)] {
-        let home = Home::recorded(V2);
-        let (main, _) = home.main_and_child();
-        let before = home.read(&main).len();
-        keep_in_1x(
-            &home,
-            &main,
-            "started",
-            time + 1,
-            "stop",
-            time + 5,
-            time + 50,
-        );
-        say_in_2x(&home, &main, "first", time);
-        let imported = json!({
-            "finish": "stop", "time": {"created": time + 1, "completed": time + 50},
-            "content": [{"type": "text", "text": "started"}],
-        });
-        add_to_2x(&home, &main, "started", "assistant", time + 1, &imported);
-        add_synthetic_to_2x(&home, &main, "report", reported, REPORT);
-        answer_in_2x(&home, &main, "reported", time + 11);
-
-        let events = home.read(&main);
-        assert_eq!(
-            outcomes(&events[before..]),
-            vec![TurnOutcome::Completed; turns],
-            "reported at {reported}"
-        );
-        check_home(&home.reader());
-    }
-}
-
-#[test]
 fn an_imported_report_after_a_rejection_starts_a_turn_though_the_step_is_dated_later() {
     let time = 1_798_100_000_000_i64;
     // With and without a second prompt, sent while the step waited for the user.
@@ -2458,64 +2385,6 @@ fn a_1x_subtask_command_starts_a_turn_of_its_own_once_2x_has_imported_it() {
         ]
     );
     check_home(&home.reader());
-}
-
-#[test]
-fn an_imported_subtask_command_leaves_a_stopped_turn_its_outcome() {
-    for outcome in stopped_outcomes() {
-        let (home, main) = imported_home();
-        let before = home.read(&main).len();
-        let time = 1_798_100_000_000_i64;
-        stop_in_1x(&home, &main, time, &outcome);
-        say_in_2x(&home, &main, "first", time);
-        if outcome == TurnOutcome::Interrupted {
-            import_a_failed_call(&home, &main, "stopped", time + 1, time + 3, REJECTED);
-        } else {
-            let none = json!([]);
-            let kind = "provider.error";
-            add_errored_step(&home, &main, "stopped", time + 1, time + 3, kind, &none);
-        }
-        command_in_1x(&home, &main, "command", time + 10);
-        run_a_subtask_in_1x(&home, &main, "ran", time + 11, None);
-        summarize_in_both(&home, &main, time + 13);
-        answer_in_both(&home, &main, "reviewed", time + 14);
-
-        let events = home.read(&main);
-        assert_eq!(
-            outcomes(&events[before..]),
-            [outcome, TurnOutcome::Completed]
-        );
-        check_home(&home.reader());
-    }
-}
-
-/// The Summarize row is dated after the step that ran the Subagent, so only 1.x's row says that
-/// the command was sent before the step ahead of it was over.
-#[test]
-fn an_imported_subtask_command_sent_while_a_step_ran_or_answered_stays_in_its_turn() {
-    for finish in ["tool-calls", "stop"] {
-        let (home, main) = imported_home();
-        let before = home.read(&main).len();
-        let time = 1_798_100_000_000_i64;
-        say_in_both(&home, &main, "first", time);
-        let ran = json!({"created": time + 1, "completed": time + 3});
-        let step = json!({"role": "assistant", "finish": finish, "time": ran});
-        say_in_1x(&home, &main, "working", time + 1, &step);
-        let step = json!({"finish": finish, "time": ran, "content": []});
-        add_to_2x(&home, &main, "working", "assistant", time + 1, &step);
-        command_in_1x(&home, &main, "command", time + 2);
-        run_a_subtask_in_1x(&home, &main, "ran", time + 4, None);
-        summarize_in_both(&home, &main, time + 6);
-        answer_in_both(&home, &main, "reviewed", time + 7);
-
-        let events = home.read(&main);
-        assert_eq!(
-            outcomes(&events[before..]),
-            [TurnOutcome::Completed],
-            "{finish}"
-        );
-        check_home(&home.reader());
-    }
 }
 
 /// An interrupted command gets no Summarize message, so the import leaves no trace of it.
@@ -3094,26 +2963,6 @@ fn report_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
 }
 
 #[test]
-fn a_1x_report_that_came_while_a_step_answered_stays_in_its_turn() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-    let step = json!({
-        "role": "assistant", "finish": "stop",
-        "time": {"created": time + 1, "completed": time + 3},
-    });
-    say_in_1x(&home, &main, "working", time + 1, &step);
-    report_in_1x(&home, &main, "report", time + 2);
-    answer_in_1x(&home, &main, "answer", time + 4);
-
-    let events = home.read(&main);
-    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
-    check_home(&home.reader());
-}
-
-#[test]
 fn a_1x_report_that_came_during_a_step_that_stopped_opencode_leaves_the_turn_over() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
@@ -3170,25 +3019,6 @@ fn is_listed_as_being_written(home: &Home, session: &NativeSessionId) -> bool {
 }
 
 #[test]
-fn a_1x_report_that_nothing_answers_after_a_stopped_step_leaves_the_session_idle() {
-    for outcome in stopped_outcomes() {
-        let home = Home::recorded(V1);
-        let (main, _) = home.main_and_child();
-        let before = home.read(&main).len();
-        let time = now();
-        stop_in_1x(&home, &main, time, &outcome);
-        // The report only joined the run that the step then ended.
-        report_in_1x(&home, &main, "report", time + 2);
-        set_1x_updated(&home, time);
-
-        let events = home.read(&main);
-        assert_eq!(outcomes(&events[before..]), [outcome]);
-        assert!(!is_listed_as_being_written(&home, &main));
-        check_home(&home.reader());
-    }
-}
-
-#[test]
 fn a_1x_report_after_a_stopped_step_starts_a_turn_despite_an_earlier_one_during_it() {
     for outcome in stopped_outcomes() {
         let home = Home::recorded(V1);
@@ -3239,26 +3069,6 @@ fn prompts_by_turn(events: &[SessionEvent]) -> Vec<Vec<&str>> {
         .split_inclusive(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
         .map(prompts)
         .collect()
-}
-
-#[test]
-fn a_1x_prompt_that_nothing_answers_after_a_stopped_step_stays_in_a_finished_turn() {
-    for outcome in stopped_outcomes() {
-        let home = Home::recorded(V1);
-        let (main, _) = home.main_and_child();
-        let before = home.read(&main).len();
-        let time = now();
-        // The prompt only joined the run that the step then ended.
-        prompt_during_a_stopped_step_in_1x(&home, &main, time, &outcome);
-        set_1x_updated(&home, time);
-
-        let events = home.read(&main);
-        assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
-        assert_eq!(outcomes(&events[before..]), [outcome]);
-        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
-        assert!(!is_listed_as_being_written(&home, &main));
-        check_home(&home.reader());
-    }
 }
 
 #[test]
@@ -3404,22 +3214,6 @@ fn a_1x_report_dated_before_a_failed_or_aborted_step_ended_and_answered_starts_i
     }
 }
 
-#[test]
-fn a_1x_report_during_a_rejected_step_that_opencode_went_on_after_stays_in_its_turn() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    stop_in_1x(&home, &main, time, &TurnOutcome::Interrupted);
-    report_in_1x(&home, &main, "report", time + 2);
-    // With `experimental.continue_loop_on_deny`, the same run goes on and answers both.
-    answer_in_1x(&home, &main, "answer", time + 4);
-
-    let events = home.read(&main);
-    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
-    check_home(&home.reader());
-}
-
 /// Adds what 1.x stores for a command that runs a Subagent, such as `/review`: a message whose
 /// only part is a `subtask`.
 fn command_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
@@ -3469,26 +3263,6 @@ fn a_1x_subtask_command_starts_a_turn_of_its_own() {
     check_home(&home.reader());
 }
 
-#[test]
-fn a_1x_subtask_command_leaves_a_stopped_turn_its_outcome() {
-    for outcome in stopped_outcomes() {
-        let home = Home::recorded(V1);
-        let (main, _) = home.main_and_child();
-        let before = home.read(&main).len();
-        let time = now();
-        stop_in_1x(&home, &main, time, &outcome);
-        command_in_1x(&home, &main, "command", time + 10);
-        answer_in_1x(&home, &main, "reviewed", time + 11);
-
-        let events = home.read(&main);
-        assert_eq!(
-            outcomes(&events[before..]),
-            [outcome, TurnOutcome::Completed]
-        );
-        check_home(&home.reader());
-    }
-}
-
 /// What opencode 1.19.6 adds after the subtask of a command, to have the model go on.
 const SUMMARIZE: &str = "Summarize the task tool output above and continue with your task.";
 
@@ -3535,26 +3309,6 @@ fn what_opencode_adds_while_it_runs_a_1x_subtask_command_does_not_split_its_turn
         outcomes(&events[before..]),
         [TurnOutcome::Completed, TurnOutcome::Completed]
     );
-    check_home(&home.reader());
-}
-
-#[test]
-fn a_1x_subtask_command_sent_while_a_step_ran_stays_in_its_turn() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-    let step = json!({
-        "role": "assistant", "finish": "tool-calls",
-        "time": {"created": time + 1, "completed": time + 3},
-    });
-    say_in_1x(&home, &main, "working", time + 1, &step);
-    command_in_1x(&home, &main, "command", time + 2);
-    answer_in_1x(&home, &main, "reviewed", time + 4);
-
-    let events = home.read(&main);
-    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
     check_home(&home.reader());
 }
 
@@ -3609,26 +3363,6 @@ fn a_1x_subtask_command_that_opencode_died_before_running_leaves_no_turn_open() 
     assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
     assert_eq!(shape(&events).last().unwrap(), "turn_finished");
     check_home(&home.reader());
-}
-
-#[test]
-fn a_1x_subtask_command_that_nothing_answers_after_a_stopped_step_leaves_no_turn_open() {
-    for outcome in stopped_outcomes() {
-        let home = Home::recorded(V1);
-        let (main, _) = home.main_and_child();
-        let before = home.read(&main).len();
-        let time = now();
-        stop_in_1x(&home, &main, time, &outcome);
-        // The command only joined the run that the step then ended.
-        command_in_1x(&home, &main, "command", time + 2);
-        set_1x_updated(&home, time);
-
-        let events = home.read(&main);
-        assert_eq!(outcomes(&events[before..]), [outcome]);
-        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
-        assert!(!is_listed_as_being_written(&home, &main));
-        check_home(&home.reader());
-    }
 }
 
 #[test]
@@ -3880,55 +3614,6 @@ fn a_1x_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
 }
 
 #[test]
-fn a_1x_prompt_sent_during_a_step_without_a_finish_that_a_later_step_answers_stays_in_its_turn() {
-    // A stream can end without a finish, after which opencode makes another step.
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-    end_without_finish_in_1x(&home, &main, "unfinished", time + 1);
-    say_in_1x(
-        &home,
-        &main,
-        "meanwhile",
-        time + 2,
-        &json!({"role": "user"}),
-    );
-    answer_in_1x(&home, &main, "answer", time + 10);
-
-    let events = home.read(&main);
-    assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
-    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
-    check_home(&home.reader());
-}
-
-#[test]
-fn a_1x_prompt_sent_during_a_retry_wait_that_the_user_stopped_stays_in_a_finished_turn() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-    end_without_finish_in_1x(&home, &main, "stopped", time + 1);
-    // The prompt only joined the run that the stop then ended.
-    say_in_1x(
-        &home,
-        &main,
-        "meanwhile",
-        time + 2,
-        &json!({"role": "user"}),
-    );
-    set_1x_updated(&home, time);
-
-    let events = home.read(&main);
-    assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
-    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
-    assert!(!is_listed_as_being_written(&home, &main));
-    check_home(&home.reader());
-}
-
-#[test]
 fn a_1x_compaction_the_user_asked_for_leaves_a_turn_stopped_during_a_retry_wait_over() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
@@ -3966,8 +3651,20 @@ fn run_a_subtask_in_1x(
     time: i64,
     error: Option<&str>,
 ) {
+    run_subtask_of_command_in_1x(home, session, "command", id, time, error);
+}
+
+/// As `run_a_subtask_in_1x`, for the command `msg_{command}`.
+fn run_subtask_of_command_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    command: &str,
+    id: &str,
+    time: i64,
+    error: Option<&str>,
+) {
     let step = json!({
-        "role": "assistant", "parentID": "msg_command", "finish": "tool-calls",
+        "role": "assistant", "parentID": format!("msg_{command}"), "finish": "tool-calls",
         "time": {"created": time, "completed": time + 2},
     });
     let mut state = json!({
@@ -4019,39 +3716,6 @@ fn a_1x_subtask_command_that_opencode_was_interrupted_in_ends_as_interrupted() {
 }
 
 #[test]
-fn what_was_sent_while_an_interrupted_1x_subtask_command_ran_stays_in_its_turn() {
-    for command in [false, true] {
-        let home = Home::recorded(V1);
-        let (main, _) = home.main_and_child();
-        let before = home.read(&main).len();
-        let time = now();
-        command_in_1x(&home, &main, "command", time);
-        run_a_subtask_in_1x(&home, &main, "stopped", time + 1, Some(CANCELLED));
-        // It only joined the run that the interrupt then ended.
-        if command {
-            command_in_1x(&home, &main, "meanwhile", time + 2);
-        } else {
-            say_in_1x(
-                &home,
-                &main,
-                "meanwhile",
-                time + 2,
-                &json!({"role": "user"}),
-            );
-        }
-        set_1x_updated(&home, time);
-
-        let events = home.read(&main);
-        let sent: &[&str] = if command { &[] } else { &["meanwhile"] };
-        assert_eq!(prompts_by_turn(&events[before..]), [sent]);
-        assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
-        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
-        assert!(!is_listed_as_being_written(&home, &main));
-        check_home(&home.reader());
-    }
-}
-
-#[test]
 fn a_1x_subtask_command_whose_task_failed_does_not_end_its_turn() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
@@ -4072,6 +3736,522 @@ fn a_1x_subtask_command_whose_task_failed_does_not_end_its_turn() {
     let events = home.read(&main);
     assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
     check_home(&home.reader());
+}
+
+/// The last step of the Turn that something is then sent after.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LastStep {
+    /// The model finished its answer.
+    Answered,
+    /// It called a tool and ended, so its run goes on to another step.
+    CalledTool,
+    /// It still runs a tool.
+    RunningTool,
+    /// The model's API failed it.
+    Failed,
+    /// The user stopped it.
+    Aborted,
+    /// The user rejected its call. opencode stops there, unless the user has set
+    /// `experimental.continue_loop_on_deny`, so a later step can only be the same run's if it
+    /// answers what came before the rejection.
+    Rejected,
+    /// It ended with neither a `finish` nor an error: it was stopped during a retry wait or, if a
+    /// later step answers what came before its end, its stream ended without a finish.
+    CutOff,
+    /// It ran a command's Subagent when opencode was interrupted. The command is its Turn's
+    /// prompt, so nothing is told for one.
+    CommandInterrupted,
+    /// opencode died during it. It was last written long ago, as until then it may still run.
+    Died,
+}
+
+/// What is sent after the step was made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Next {
+    Prompt,
+    /// A background Subagent's, for which nothing is told.
+    Report,
+    /// One that runs a Subagent, for which nothing is told either.
+    Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sent {
+    /// Before the step ended.
+    During,
+    /// When the step ended, or later.
+    After,
+}
+
+/// What follows the message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Then {
+    Answer,
+    Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Layout {
+    /// 1.x's own.
+    V1,
+    /// 2.x's, once it has imported the same history from 1.x.
+    Imported,
+}
+
+/// Whether 1.x's session is listed as being written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Listed {
+    Written,
+    Idle,
+}
+
+/// How the history reads once 2.x has imported it. 1.x's runs are over by then and no run of 2.x's
+/// has started, so the session is never listed as being written.
+#[derive(Debug, Clone, Copy)]
+enum Import {
+    /// The Turns are those of the 1.x session.
+    Same,
+    /// The Turns are these.
+    Reads(&'static str),
+    /// The Turns should be those of the 1.x session, but the reader doesn't tell them so yet. The
+    /// issue covers that. Its fix makes this `Same`.
+    KnownDefect(u32),
+    /// There is no such import, for this reason.
+    Impossible(&'static str),
+}
+
+type Combination = (LastStep, Next, Sent, Then);
+
+/// Where a Turn ends, for each combination of its last step, what is sent next, when that was, and
+/// what follows. A row covers both layouts. The expected values come from the opencode section of
+/// `docs/agents/harness-quirks.md` and opencode's source, not from what the reader returns.
+///
+/// Each Turn is given as its prompts and its outcome, with a `|` between Turns. `-` is a Turn
+/// without prompts, and `open` one that isn't told as finished. A `Died` step is only known to be
+/// over by its age, so those rows are never `Written`.
+#[rustfmt::skip]
+const TURN_BOUNDARIES: &[(LastStep, Next, Sent, Then, &str, Listed, Import)] = {
+    use {Import::*, LastStep::*, Listed::*, Next::*, Sent::*, Then::*};
+    &[
+        // The run goes on to what came before the answer's end. If opencode dies first, as it has
+        // by the time of the import, the answer still ends the Turn.
+        (Answered, Prompt, During, Answer, "first next: completed", Idle, Same),
+        (Answered, Prompt, During, Nothing, "first next: open", Written, Reads("first next: completed")),
+        (Answered, Prompt, After, Answer, "first: completed | next: completed", Idle, Same),
+        (Answered, Prompt, After, Nothing, "first: completed | next: open", Written, Same),
+        (Answered, Report, During, Answer, "first: completed", Idle, Same),
+        (Answered, Report, During, Nothing, "first: open", Written, Reads("first: completed")),
+        (Answered, Report, After, Answer, "first: completed | -: completed", Idle, Same),
+        (Answered, Report, After, Nothing, "first: completed", Written, Same),
+        (Answered, Command, During, Answer, "first: completed", Idle, Same),
+        (Answered, Command, During, Nothing, "first: open", Written, Reads("first: completed")),
+        (Answered, Command, After, Answer, "first: completed | -: completed", Idle, Same),
+        (Answered, Command, After, Nothing, "first: completed | -: open", Written, Same),
+        // The run makes another step whatever is sent, and takes that in.
+        (CalledTool, Prompt, During, Answer, "first next: completed", Idle, Same),
+        (CalledTool, Prompt, During, Nothing, "first next: open", Written, Same),
+        (CalledTool, Prompt, After, Answer, "first next: completed", Idle, Same),
+        (CalledTool, Prompt, After, Nothing, "first next: open", Written, Same),
+        (CalledTool, Report, During, Answer, "first: completed", Idle, Same),
+        (CalledTool, Report, During, Nothing, "first: open", Written, Same),
+        (CalledTool, Report, After, Answer, "first: completed", Idle, Same),
+        (CalledTool, Report, After, Nothing, "first: open", Written, Same),
+        (CalledTool, Command, During, Answer, "first: completed", Idle, Same),
+        (CalledTool, Command, During, Nothing, "first: open", Written, Same),
+        (CalledTool, Command, After, Answer, "first: completed", Idle, Same),
+        (CalledTool, Command, After, Nothing, "first: open", Written, Same),
+        // What is sent waits for the step to end.
+        (RunningTool, Prompt, During, Nothing, "first next: open", Written, Impossible(NOT_RUNNING)),
+        (RunningTool, Report, During, Nothing, "first: open", Written, Impossible(NOT_RUNNING)),
+        (RunningTool, Command, During, Nothing, "first: open", Written, Impossible(NOT_RUNNING)),
+        // The step ends its run, and what had joined that is never answered. So an answer is a new
+        // run's, even to what is dated before the step's end.
+        (Failed, Prompt, During, Answer, "first: failed | next: completed", Idle, Same),
+        (Failed, Prompt, During, Nothing, "first next: failed", Idle, Same),
+        (Failed, Prompt, After, Answer, "first: failed | next: completed", Idle, Same),
+        (Failed, Prompt, After, Nothing, "first: failed | next: open", Written, Same),
+        (Failed, Report, During, Answer, "first: failed | -: completed", Idle, Same),
+        (Failed, Report, During, Nothing, "first: failed", Idle, Same),
+        (Failed, Report, After, Answer, "first: failed | -: completed", Idle, Same),
+        (Failed, Report, After, Nothing, "first: failed", Written, Same),
+        (Failed, Command, During, Answer, "first: failed | -: completed", Idle, Same),
+        (Failed, Command, During, Nothing, "first: failed", Idle, Same),
+        (Failed, Command, After, Answer, "first: failed | -: completed", Idle, Same),
+        (Failed, Command, After, Nothing, "first: failed | -: open", Written, Same),
+        (Aborted, Prompt, During, Answer, "first: interrupted | next: completed", Idle, Same),
+        (Aborted, Prompt, During, Nothing, "first next: interrupted", Idle, Same),
+        (Aborted, Prompt, After, Answer, "first: interrupted | next: completed", Idle, Same),
+        (Aborted, Prompt, After, Nothing, "first: interrupted | next: open", Written, Same),
+        (Aborted, Report, During, Answer, "first: interrupted | -: completed", Idle, Same),
+        (Aborted, Report, During, Nothing, "first: interrupted", Idle, Same),
+        (Aborted, Report, After, Answer, "first: interrupted | -: completed", Idle, Same),
+        (Aborted, Report, After, Nothing, "first: interrupted", Written, Same),
+        (Aborted, Command, During, Answer, "first: interrupted | -: completed", Idle, Same),
+        (Aborted, Command, During, Nothing, "first: interrupted", Idle, Same),
+        (Aborted, Command, After, Answer, "first: interrupted | -: completed", Idle, Same),
+        (Aborted, Command, After, Nothing, "first: interrupted | -: open", Written, Same),
+        // An answer to what came before the step's end is the same run's, which went on.
+        (Rejected, Prompt, During, Answer, "first next: completed", Idle, Same),
+        (Rejected, Prompt, During, Nothing, "first next: interrupted", Idle, Same),
+        (Rejected, Prompt, After, Answer, "first: interrupted | next: completed", Idle, Same),
+        (Rejected, Prompt, After, Nothing, "first: interrupted | next: open", Written, Same),
+        (Rejected, Report, During, Answer, "first: completed", Idle, Same),
+        (Rejected, Report, During, Nothing, "first: interrupted", Idle, Same),
+        (Rejected, Report, After, Answer, "first: interrupted | -: completed", Idle, Same),
+        (Rejected, Report, After, Nothing, "first: interrupted", Written, Same),
+        (Rejected, Command, During, Answer, "first: completed", Idle, Same),
+        (Rejected, Command, During, Nothing, "first: interrupted", Idle, Same),
+        (Rejected, Command, After, Answer, "first: interrupted | -: completed", Idle, Same),
+        (Rejected, Command, After, Nothing, "first: interrupted | -: open", Written, Same),
+        (CutOff, Prompt, During, Answer, "first next: completed", Idle, Same),
+        (CutOff, Prompt, During, Nothing, "first next: interrupted", Idle, KnownDefect(565)),
+        (CutOff, Prompt, After, Answer, "first: interrupted | next: completed", Idle, KnownDefect(565)),
+        (CutOff, Prompt, After, Nothing, "first: interrupted | next: open", Written, KnownDefect(565)),
+        (CutOff, Report, During, Answer, "first: completed", Idle, Same),
+        (CutOff, Report, During, Nothing, "first: interrupted", Idle, KnownDefect(565)),
+        (CutOff, Report, After, Answer, "first: interrupted | -: completed", Idle, KnownDefect(565)),
+        (CutOff, Report, After, Nothing, "first: interrupted", Written, KnownDefect(565)),
+        (CutOff, Command, During, Answer, "first: completed", Idle, Same),
+        (CutOff, Command, During, Nothing, "first: interrupted", Idle, KnownDefect(565)),
+        (CutOff, Command, After, Answer, "first: interrupted | -: completed", Idle, KnownDefect(565)),
+        (CutOff, Command, After, Nothing, "first: interrupted | -: open", Written, KnownDefect(565)),
+        // The interrupt ends the run as an abort does.
+        (CommandInterrupted, Prompt, During, Answer, "-: interrupted | next: completed", Idle, Same),
+        (CommandInterrupted, Prompt, During, Nothing, "next: interrupted", Idle, Same),
+        (CommandInterrupted, Prompt, After, Answer, "-: interrupted | next: completed", Idle, Same),
+        (CommandInterrupted, Prompt, After, Nothing, "-: interrupted | next: open", Written, Same),
+        (CommandInterrupted, Report, During, Answer, "-: interrupted | -: completed", Idle, Same),
+        (CommandInterrupted, Report, During, Nothing, "-: interrupted", Idle, Same),
+        (CommandInterrupted, Report, After, Answer, "-: interrupted | -: completed", Idle, Same),
+        (CommandInterrupted, Report, After, Nothing, "-: interrupted", Written, Same),
+        (CommandInterrupted, Command, During, Answer, "-: interrupted | -: completed", Idle, Same),
+        (CommandInterrupted, Command, During, Nothing, "-: interrupted", Idle, Same),
+        (CommandInterrupted, Command, After, Answer, "-: interrupted | -: completed", Idle, Same),
+        (CommandInterrupted, Command, After, Nothing, "-: interrupted | -: open", Written, Same),
+        // What the user sends next went to a new process. A report doesn't show that there is one,
+        // and until something does, the Turn stays open, as the `reader` docs ask.
+        (Died, Prompt, After, Answer, "first: interrupted | next: completed", Idle, Same),
+        (Died, Prompt, After, Nothing, "first: interrupted | next: open", Idle, Same),
+        (Died, Report, After, Nothing, "first: open", Idle, Same),
+        (Died, Command, After, Answer, "first: interrupted | -: completed", Idle, Same),
+        (Died, Command, After, Nothing, "first: interrupted | -: open", Idle, Same),
+    ]
+};
+
+const NOT_RUNNING: &str = "no step of 1.x's runs once 2.x has imported it, so it is a `Died` one";
+const STILL_RUNS: &str = "the step hasn't ended";
+const ONE_BY_ONE: &str = "opencode ends a step before it makes the next";
+const NEVER_ENDED: &str = "the step has no end, so this is stored as what came `After` it is";
+const NOT_RESUMED: &str = "nothing resumes a run that opencode died in, and its background \
+                           Subagents die with it, so no step answers a report";
+
+/// The combinations that no history of either layout can hold, or hold apart from a row's, and why.
+#[rustfmt::skip]
+const IMPOSSIBLE: &[(LastStep, Next, Sent, Then, &str)] = {
+    use {LastStep::*, Next::*, Sent::*, Then::*};
+    &[
+        (RunningTool, Prompt, During, Answer, ONE_BY_ONE),
+        (RunningTool, Prompt, After, Answer, STILL_RUNS),
+        (RunningTool, Prompt, After, Nothing, STILL_RUNS),
+        (RunningTool, Report, During, Answer, ONE_BY_ONE),
+        (RunningTool, Report, After, Answer, STILL_RUNS),
+        (RunningTool, Report, After, Nothing, STILL_RUNS),
+        (RunningTool, Command, During, Answer, ONE_BY_ONE),
+        (RunningTool, Command, After, Answer, STILL_RUNS),
+        (RunningTool, Command, After, Nothing, STILL_RUNS),
+        (Died, Prompt, During, Answer, NEVER_ENDED),
+        (Died, Prompt, During, Nothing, NEVER_ENDED),
+        (Died, Report, During, Answer, NOT_RESUMED),
+        (Died, Report, During, Nothing, NEVER_ENDED),
+        (Died, Report, After, Answer, NOT_RESUMED),
+        (Died, Command, During, Answer, NEVER_ENDED),
+        (Died, Command, During, Nothing, NEVER_ENDED),
+    ]
+};
+
+/// When the step of a `TURN_BOUNDARIES` history ends, after its first prompt.
+const STEP_ENDED: i64 = 3;
+
+/// Stores the history of a `TURN_BOUNDARIES` row, with its next message `sent` after the first
+/// prompt.
+fn turn_boundary_home(
+    last: LastStep,
+    next: Next,
+    sent: i64,
+    then: Then,
+    layout: Layout,
+) -> (Home, NativeSessionId) {
+    let (home, main) = match layout {
+        Layout::V1 => {
+            let home = Home::recorded(V1);
+            let (main, _) = home.main_and_child();
+            (home, main)
+        }
+        Layout::Imported => imported_home(),
+    };
+    let day = 24 * 60 * 60 * 1000;
+    let time = now() - if last == LastStep::Died { day } else { 0 };
+    let say = |id: &str, time: i64| match layout {
+        Layout::V1 => say_in_1x(&home, &main, id, time, &json!({"role": "user"})),
+        Layout::Imported => say_in_both(&home, &main, id, time),
+    };
+
+    // The import drops a command and the step that runs its Subagent.
+    if last == LastStep::CommandInterrupted {
+        command_in_1x(&home, &main, "first", time);
+        run_subtask_of_command_in_1x(&home, &main, "first", "last", time + 1, Some(CANCELLED));
+    } else {
+        say("first", time);
+        add_last_step(&home, &main, last, time + 1, layout);
+    }
+
+    match next {
+        Next::Prompt => say("next", time + sent),
+        Next::Report => {
+            report_in_1x(&home, &main, "next", time + sent);
+            if layout == Layout::Imported {
+                add_synthetic_to_2x(&home, &main, "next", time + sent, REPORT);
+            }
+        }
+        Next::Command => command_in_1x(&home, &main, "next", time + sent),
+    }
+
+    if then == Then::Answer {
+        if next == Next::Command {
+            run_subtask_of_command_in_1x(&home, &main, "next", "ran", time + 20, None);
+        }
+        match layout {
+            Layout::V1 => {
+                if next == Next::Command {
+                    add_synthetic_to_1x(&home, &main, "summarize", time + 23, SUMMARIZE);
+                }
+                answer_in_1x(&home, &main, "answer", time + 24);
+            }
+            Layout::Imported => {
+                if next == Next::Command {
+                    summarize_in_both(&home, &main, time + 23);
+                }
+                answer_in_both(&home, &main, "answer", time + 24);
+            }
+        }
+    }
+    if layout == Layout::V1 {
+        set_1x_updated(&home, time);
+    }
+    (home, main)
+}
+
+/// Adds the last step of a `TURN_BOUNDARIES` history, made at `time`, to 1.x's tables, and for an
+/// import to 2.x's too, as `v1-migration.bun.ts` of 2.6.7 makes it.
+fn add_last_step(
+    home: &Home,
+    session: &NativeSessionId,
+    last: LastStep,
+    time: i64,
+    layout: Layout,
+) {
+    let unfinished = matches!(last, LastStep::RunningTool | LastStep::Died);
+    let ended = (!unfinished).then_some(time - 1 + STEP_ENDED);
+    // The import dates the end from when 1.x last wrote the row, which can be long after.
+    let written = time + 60;
+    let imported_end = (!unfinished).then_some(written);
+
+    let failed = |name: &str, kind: &str| {
+        let error = json!({"name": name, "data": {"message": "Overloaded"}});
+        Some((error, json!({"type": kind, "message": "Overloaded"})))
+    };
+    let failed_call = |kind: &str, message: &str| json!({"status": "error", "error": {"type": kind, "message": message}});
+    // Its finish, and its error and the state of its call, each with what the import makes of it.
+    let (finish, error, call) = match last {
+        LastStep::Answered => (Some("stop"), None, None),
+        LastStep::CalledTool => {
+            let content = json!([{"type": "text", "text": "notes.txt"}]);
+            let state = json!({"status": "completed", "output": "notes.txt"});
+            let import = json!({"status": "completed", "content": content});
+            (Some("tool-calls"), None, Some((state, import)))
+        }
+        LastStep::Rejected => {
+            let state = json!({"status": "error", "error": REJECTED});
+            let import = failed_call("tool.execution", REJECTED);
+            (Some("tool-calls"), None, Some((state, import)))
+        }
+        LastStep::RunningTool | LastStep::Died => {
+            let message = "Tool execution was interrupted before V2 migration";
+            let import = failed_call("tool.interrupted", message);
+            (None, None, Some((json!({"status": "running"}), import)))
+        }
+        LastStep::Failed => (None, failed("APIError", "provider.error"), None),
+        LastStep::Aborted => (None, failed("MessageAbortedError", "aborted"), None),
+        LastStep::CutOff => (None, None, None),
+        LastStep::CommandInterrupted => unreachable!("its step runs a command's Subagent"),
+    };
+    let (error, imported_error) = error.unzip();
+    let step = json!({
+        "role": "assistant", "finish": finish, "error": error,
+        "time": {"created": time, "completed": ended},
+    });
+
+    let mut parts = vec![
+        json!({"type": "step-start"}),
+        json!({"type": "text", "text": "working"}),
+    ];
+    let mut content = vec![json!({"type": "text", "text": "working"})];
+    if let Some((mut state, mut imported_state)) = call {
+        let input = json!({"command": "ls"});
+        state["input"] = input.clone();
+        state["time"] = json!({"start": time, "end": ended});
+        parts.push(json!({"type": "tool", "tool": "bash", "callID": "call_last", "state": state}));
+        imported_state["input"] = input;
+        content.push(json!({
+            "type": "tool", "id": "call_last", "name": "bash", "state": imported_state,
+            "time": {"created": time, "completed": ended},
+        }));
+    }
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_last', '{session}', {time}, {written}, '{step}')"
+    ));
+    for (number, part) in parts.iter().enumerate() {
+        home.execute(&format!(
+            "INSERT INTO part VALUES \
+             ('prt_last_{number}', 'msg_last', '{session}', {time}, {time}, '{part}')"
+        ));
+    }
+
+    if layout == Layout::Imported {
+        let step = json!({
+            "finish": finish, "error": imported_error, "content": content,
+            "time": {"created": time, "completed": imported_end},
+        });
+        add_to_2x(home, session, "last", "assistant", time, &step);
+    }
+}
+
+/// What `events` tell, in the notation of `TURN_BOUNDARIES`.
+fn turns(events: &[SessionEvent]) -> String {
+    let mut turns: Vec<(Vec<&str>, String)> = Vec::new();
+    for told in events {
+        match &told.event.kind {
+            EventKind::TurnStarted => turns.push((Vec::new(), "open".to_owned())),
+            EventKind::UserMessage { .. } => {
+                let prompt = prompts(std::slice::from_ref(told));
+                match turns.last_mut() {
+                    Some((sent, outcome)) if outcome == "open" => sent.extend(prompt),
+                    _ => turns.push((prompt, "outside any Turn".to_owned())),
+                }
+            }
+            EventKind::TurnFinished { outcome } => {
+                turns.last_mut().unwrap().1 = match outcome {
+                    TurnOutcome::Completed => "completed".to_owned(),
+                    TurnOutcome::Interrupted => "interrupted".to_owned(),
+                    TurnOutcome::Failed { error } if error == "Overloaded" => "failed".to_owned(),
+                    other => format!("{other:?}"),
+                }
+            }
+            _ => {}
+        }
+    }
+    let turns: Vec<String> = turns
+        .into_iter()
+        .map(|(sent, outcome)| {
+            let sent = if sent.is_empty() {
+                "-".to_owned()
+            } else {
+                sent.join(" ")
+            };
+            format!("{sent}: {outcome}")
+        })
+        .collect();
+    turns.join(" | ")
+}
+
+#[test]
+fn turns_end_where_opencodes_runs_do() {
+    let mut wrong = Vec::new();
+    for &(last, next, sent, then, expected, listed, import) in TURN_BOUNDARIES {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (expected, listed, known_defect) = match (layout, import) {
+                (Layout::V1, _) => (expected, listed, None),
+                (Layout::Imported, Import::Same) => (expected, Listed::Idle, None),
+                (Layout::Imported, Import::Reads(turns)) => (turns, Listed::Idle, None),
+                (Layout::Imported, Import::KnownDefect(issue)) => {
+                    (expected, Listed::Idle, Some(issue))
+                }
+                (Layout::Imported, Import::Impossible(_)) => continue,
+            };
+            let times = match sent {
+                Sent::During => &[STEP_ENDED - 1][..],
+                Sent::After => &[STEP_ENDED, STEP_ENDED + 7],
+            };
+            for &at in times {
+                let case = format!("{last:?}, {next:?}, {sent:?} (at {at}), {then:?}, {layout:?}");
+                // Names the row that a panic below comes from.
+                println!("{case}");
+                let (home, main) = turn_boundary_home(last, next, at, then, layout);
+                let events = check_session(&home.reader(), &main);
+                // What the recording holds comes before it.
+                let first = Some(Anchor::opencode_message_id("msg_first"));
+                let from = events.iter().position(|told| told.event.anchor == first);
+                let read = turns(&events[from.unwrap_or(events.len())..]);
+                let read_listed = if is_listed_as_being_written(&home, &main) {
+                    Listed::Written
+                } else {
+                    Listed::Idle
+                };
+                let is_right = read == expected && read_listed == listed;
+                match known_defect {
+                    None if !is_right => wrong.push(format!(
+                        "{case}:\n  expected {expected} ({listed:?})\n  read     {read} ({read_listed:?})"
+                    )),
+                    Some(issue) if is_right => wrong.push(format!(
+                        "{case}:\n  reads right now, so it is no known defect of #{issue}"
+                    )),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn every_turn_boundary_is_in_the_table_or_impossible() {
+    use {LastStep::*, Next::*, Sent::*, Then::*};
+    let imports = TURN_BOUNDARIES.iter().filter_map(|row| match row.6 {
+        Import::Impossible(reason) => Some(reason),
+        _ => None,
+    });
+    let mut reasons = imports.chain(IMPOSSIBLE.iter().map(|row| row.4));
+    assert!(reasons.all(|reason| !reason.is_empty() && !reason.contains('\n')));
+    let listed: Vec<Combination> = TURN_BOUNDARIES
+        .iter()
+        .map(|&(last, next, sent, then, ..)| (last, next, sent, then))
+        .chain(
+            IMPOSSIBLE
+                .iter()
+                .map(|&(last, next, sent, then, _)| (last, next, sent, then)),
+        )
+        .collect();
+    for last in [
+        Answered,
+        CalledTool,
+        RunningTool,
+        Failed,
+        Aborted,
+        Rejected,
+        CutOff,
+        CommandInterrupted,
+        Died,
+    ] {
+        for next in [Prompt, Report, Command] {
+            for sent in [During, After] {
+                for then in [Answer, Nothing] {
+                    let combination = (last, next, sent, then);
+                    let found = listed.iter().filter(|&&found| found == combination).count();
+                    assert_eq!(found, 1, "{combination:?} must be listed once");
+                }
+            }
+        }
+    }
 }
 
 fn event_lines(home: &Home) -> String {
