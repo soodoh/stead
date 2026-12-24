@@ -2,9 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
@@ -24,7 +23,7 @@ pub(super) struct Project {
     pub(super) files: Vec<ChatFile>,
 }
 
-/// One chat file, not yet read beyond its first record.
+/// One chat file, not yet read beyond what names its session.
 pub(super) struct ChatFile {
     pub(super) path: PathBuf,
     /// The directory under `chats/` that holds it, for a Subagent's log.
@@ -33,13 +32,54 @@ pub(super) struct ChatFile {
     pub(super) id: String,
 }
 
-/// Where a `$rewindTo` goes that names a message of what replaced a compressed history.
-#[derive(Clone)]
-enum Rewind {
-    /// To the message that the named one is a copy of.
-    Original(String),
-    /// To the conversation as it was when it was compressed, which holds these messages.
-    Compression(Rc<HashSet<String>>),
+impl ChatFile {
+    /// The directory under `chats/` that holds the logs of the Subagents: those of the main
+    /// session that this file logs, or this Subagent and those beside it. A Subagent's own
+    /// Subagents are there too.
+    pub(super) fn subagents_dir(&self) -> String {
+        let own = || events::dir_name(&self.id);
+        self.parent_dir.clone().unwrap_or_else(own)
+    }
+}
+
+/// What Gemini CLI writes in place of an image or another file in the copy of a message.
+const OMITTED_FILE: &str = "[Binary content omitted from previous turn to conserve memory]";
+
+/// Why a session that a version before 0.65.0 wrote, or a part of it, isn't read.
+const UNSUPPORTED: &str = "a Gemini CLI older than 0.65.0 wrote it, which isn't supported";
+
+/// Where a message of the log stands in the conversation.
+#[derive(PartialEq, Eq)]
+enum Place {
+    /// It is part of it, and Gemini CLI knows it.
+    Current,
+    /// It is part of it, but Gemini CLI goes on with a summary or a copy of it.
+    Replaced,
+    /// It is a summary, or a copy of the message with this id, that Gemini CLI wrote in place
+    /// of what was said.
+    Copy(Option<String>),
+    /// Gemini CLI took it back.
+    TakenBack,
+}
+
+struct Entry {
+    message: Value,
+    place: Place,
+}
+
+impl Entry {
+    /// Whether it is part of the conversation.
+    fn is_told(&self) -> bool {
+        matches!(self.place, Place::Current | Place::Replaced)
+    }
+
+    /// Whether Gemini CLI has it in the history that it sends the model. The messages it logs
+    /// only for the user drop out of the log whenever it writes that history again, which says
+    /// nothing about them.
+    fn is_sent(&self) -> bool {
+        matches!(self.place, Place::Current | Place::Copy(_))
+            && !events::is_for_user_only(&self.message)
+    }
 }
 
 /// A session as its log leaves it.
@@ -47,22 +87,12 @@ enum Rewind {
 pub(super) struct Chat {
     /// What the log says about the session, such as `sessionId` and `summary`.
     pub(super) metadata: Map<String, Value>,
-    /// The messages that are still part of the conversation, in order.
+    /// The ids of the messages, in order.
     order: Vec<String>,
-    messages: HashMap<String, Value>,
-    /// The messages added since the last record that wasn't a message.
-    added: Vec<String>,
-    /// The messages that compressions brought and this conversation left out.
-    replaced: HashMap<String, Rewind>,
-    /// The Subagents that calls named before a rewind, which may have removed those calls.
-    rewound: HashSet<String>,
-    /// The times whose conversation a rewind took back.
-    rewound_spans: Vec<Span>,
+    entries: HashMap<String, Entry>,
 }
 
-/// From a message that a rewind removed to the next message after the rewind, which a rewind at
-/// the end of the log doesn't have.
-#[derive(Clone)]
+/// From the first message that Gemini CLI took back to the next one that it logged, if any.
 struct Span {
     from: Timestamp,
     to: Option<Timestamp>,
@@ -74,38 +104,40 @@ pub(super) struct Lineage {
     pub(super) started_at: Option<Timestamp>,
     /// The Subagents that its calls name.
     pub(super) named: HashSet<String>,
-    /// The Subagents named by calls that a rewind removed.
-    unnamed: HashSet<String>,
-    rewound_spans: Vec<Span>,
+    /// The Subagents that no call names but those that were taken back.
+    named_by_removed: HashSet<String>,
+    /// The times whose conversation was taken back.
+    removed_spans: Vec<Span>,
 }
 
-/// The Subagents among `logs` that a rewind of their main session took back, with what they
-/// started. `main` is that session, and `logs` are all the logs in its directory.
+/// The Subagents among `logs` that were taken back, with what they started: a call that started
+/// them was, in any of the logs, or the part of the main session in which they started. `main` is
+/// that session, and `logs` are all the logs in its directory.
 ///
 /// A call that was cancelled or cut short names no Subagent, so the time when one started has to
-/// tell that it belongs to what the rewind removed.
+/// tell that it belongs to what was taken back.
 pub(super) fn taken_back<'a>(
     main: &Lineage,
     logs: &HashMap<&'a str, &Lineage>,
 ) -> HashSet<&'a str> {
-    let was_rewound = |id: &str| {
-        let by_call = main.unnamed.contains(id) || logs.values().any(|it| it.unnamed.contains(id));
-        by_call
+    let was_removed = |id: &str| {
+        let mut lineages = logs.values().copied().chain([main]);
+        lineages.any(|it| it.named_by_removed.contains(id))
             || logs[id].started_at.is_some_and(|at| {
-                let mut spans = main.rewound_spans.iter();
+                let mut spans = main.removed_spans.iter();
                 spans.any(|span| span.from <= at && span.to.is_none_or(|to| at < to))
             })
     };
     let is_named = |id: &str| logs.values().any(|log| log.named.contains(id));
-    let (rewound, others): (Vec<&str>, Vec<&str>) = logs.keys().partition(|id| was_rewound(id));
-    let named_by_main = rewound.iter().filter(|id| main.named.contains(**id));
+    let (removed, others): (Vec<&str>, Vec<&str>) = logs.keys().partition(|id| was_removed(id));
+    let named_by_main = removed.iter().filter(|id| main.named.contains(**id));
     let roots = others
         .iter()
         .filter(|id| main.named.contains(**id) || !is_named(id))
         .chain(named_by_main);
     // What a remaining session names remains.
     let kept = with_started(roots.copied().collect(), logs, &HashSet::new());
-    let gone = rewound.into_iter().filter(|id| !kept.contains(id));
+    let gone = removed.into_iter().filter(|id| !kept.contains(id));
     with_started(gone.collect(), logs, &kept)
 }
 
@@ -126,24 +158,54 @@ fn with_started<'a>(
 }
 
 impl Chat {
-    pub(super) fn messages(&self) -> impl DoubleEndedIterator<Item = &Value> {
-        self.order.iter().filter_map(|id| self.messages.get(id))
+    /// Everything the log says that happened, in order, and whether it was taken back.
+    pub(super) fn log(&self) -> impl DoubleEndedIterator<Item = (&Value, bool)> {
+        self.entries()
+            .filter(|entry| !matches!(entry.place, Place::Copy(_)))
+            .map(|entry| (&entry.message, entry.place == Place::TakenBack))
     }
 
-    /// The Subagents that its calls name.
-    fn subagents(&self) -> impl Iterator<Item = &str> {
-        self.messages()
-            .flat_map(|message| message["toolCalls"].as_array().into_iter().flatten())
-            .filter_map(|call| call["agentId"].as_str())
+    /// The messages that are part of the conversation, in order.
+    pub(super) fn messages(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        self.log()
+            .filter(|(_, is_taken_back)| !is_taken_back)
+            .map(|(message, _)| message)
+    }
+
+    fn entries(&self) -> impl DoubleEndedIterator<Item = &Entry> {
+        self.order.iter().filter_map(|id| self.entries.get(id))
     }
 
     pub(super) fn lineage(&self) -> Lineage {
-        let named: HashSet<String> = self.subagents().map(str::to_owned).collect();
+        let mut named = HashSet::new();
+        let mut named_by_removed = HashSet::new();
+        let mut removed_spans = Vec::new();
+        let mut removed_from = None;
+        for (message, is_taken_back) in self.log() {
+            let calls = message["toolCalls"].as_array().into_iter().flatten();
+            let agents = calls.filter_map(|call| Some(call["agentId"].as_str()?.to_owned()));
+            let at = timestamp(&message["timestamp"]);
+            if is_taken_back {
+                named_by_removed.extend(agents);
+                if !events::is_for_user_only(message) {
+                    removed_from = removed_from.or(at);
+                }
+                continue;
+            }
+            named.extend(agents);
+            if at.is_some()
+                && let Some(from) = removed_from.take()
+            {
+                removed_spans.push(Span { from, to: at });
+            }
+        }
+        removed_spans.extend(removed_from.map(|from| Span { from, to: None }));
+        named_by_removed.retain(|agent| !named.contains(agent));
         Lineage {
             started_at: self.metadata.get("startTime").and_then(timestamp),
-            unnamed: self.rewound.difference(&named).cloned().collect(),
             named,
-            rewound_spans: self.rewound_spans.clone(),
+            named_by_removed,
+            removed_spans,
         }
     }
 
@@ -161,68 +223,33 @@ impl Chat {
         let Value::Object(mut record) = record else {
             return;
         };
-        if record.get("id").is_none_or(|id| !id.is_string()) {
-            // Keeps what was added for the `$patch` that follows it.
-            if !record.contains_key("$patch") {
-                self.added.clear();
-            }
-        }
         if let Some(id) = record.get("$rewindTo").and_then(Value::as_str) {
-            let named: Vec<String> = self.subagents().map(str::to_owned).collect();
-            self.rewound.extend(named);
-            let before: Vec<(String, Option<Timestamp>)> = self
-                .messages()
-                .filter_map(|it| Some((it["id"].as_str()?.to_owned(), timestamp(&it["timestamp"]))))
-                .collect();
-            self.rewind_to(id);
-            let from = before
-                .into_iter()
-                .filter(|(id, _)| !self.messages.contains_key(id))
-                .find_map(|(_, at)| at);
-            self.rewound_spans
-                .extend(from.map(|from| Span { from, to: None }));
+            self.take_back_from(id);
         } else if let Some(patch) = record.get("$patch") {
             self.patch(patch);
-            self.added.clear();
         } else if record.get("id").is_some_and(Value::is_string) {
             self.upsert(Value::Object(record));
-        } else if let Some(Value::Object(mut update)) = record.remove("$set") {
-            // A checkpoint of the whole conversation, which older versions wrote.
-            if update.get("messages").is_some_and(Value::is_array) {
-                self.order.clear();
-                self.messages.clear();
-            }
-            self.merge(&mut update);
+        } else if let Some(Value::Object(update)) = record.get_mut("$set") {
+            self.metadata.append(update);
         } else if record.contains_key("sessionId") {
-            self.merge(&mut record);
+            self.metadata.append(&mut record);
         }
     }
 
-    /// Removes the message `id` and all after it, or everything where the log never held
-    /// such a one.
-    fn rewind_to(&mut self, id: &str) {
-        if self.messages.contains_key(id) {
-            self.remove_from(id);
-            return;
-        }
-        match self.replaced.get(id).cloned() {
-            Some(Rewind::Original(original)) => self.remove_from(&original),
-            Some(Rewind::Compression(kept)) => {
-                self.order.retain(|id| kept.contains(id));
-                self.messages.retain(|id, _| kept.contains(id));
-            }
-            None => {
-                self.order.clear();
-                self.messages.clear();
-            }
-        }
-    }
-
-    /// Removes the message `id` and all after it, if it is still there.
-    fn remove_from(&mut self, id: &str) {
-        if let Some(from) = self.order.iter().position(|known| known == id) {
-            for removed in self.order.split_off(from) {
-                self.messages.remove(&removed);
+    /// Takes back the message `id` and all after it, or everything where the log holds no such
+    /// one. This is the one place that every rewind and rollback comes to.
+    fn take_back_from(&mut self, id: &str) {
+        let from = match self.entries.get(id).map(|entry| &entry.place) {
+            Some(Place::Copy(Some(original))) => original,
+            Some(Place::TakenBack) | None => "",
+            Some(_) => id,
+        };
+        let from = self.order.iter().position(|known| known == from);
+        for id in &self.order[from.unwrap_or_default()..] {
+            if let Some(entry) = self.entries.get_mut(id)
+                && entry.is_told()
+            {
+                entry.place = Place::TakenBack;
             }
         }
     }
@@ -234,79 +261,142 @@ impl Chat {
         for update in list("updates") {
             self.patch_message(update);
         }
-        if list("removeIds").next().is_some() && self.has_added_summary() {
-            self.leave_out_replacement();
-            return;
+        let removed: HashSet<&str> = list("removeIds").filter_map(Value::as_str).collect();
+        if !self.leave_out_copies(&removed) {
+            self.remove(&removed);
         }
-        for id in list("removeIds").filter_map(Value::as_str) {
-            self.remove(id);
+        let named: Vec<&str> = list("orderIds").filter_map(Value::as_str).collect();
+        self.reorder(&named);
+    }
+
+    /// Removes the messages `ids`. Gemini CLI takes messages back from the end of its history
+    /// only. What it removes before others that stay is what it doesn't send again, such as the
+    /// context of an earlier start.
+    fn remove(&mut self, ids: &HashSet<&str>) {
+        let mut taken_back_from = None;
+        let mut unsent = Vec::new();
+        let mut is_end = true;
+        for id in self.order.iter().rev() {
+            let entry = &self.entries[id];
+            if !entry.is_sent() {
+                continue;
+            }
+            if !ids.contains(id.as_str()) {
+                is_end = false;
+            } else if is_end {
+                taken_back_from = Some(id.clone());
+            } else if entry.place == Place::Current {
+                unsent.push(id.clone());
+            }
         }
-        // The messages it names move to the end, in the order it gives.
-        let moved: Vec<String> = list("orderIds")
-            .filter_map(Value::as_str)
-            .filter(|id| self.messages.contains_key(*id))
-            .map(str::to_owned)
+        if let Some(id) = taken_back_from {
+            self.take_back_from(&id);
+        }
+        for id in unsent {
+            if let Some(entry) = self.entries.get_mut(&id)
+                && events::is_left_out_on_resume(&entry.message)
+            {
+                entry.place = Place::Replaced;
+                continue;
+            }
+            self.entries.remove(&id);
+            self.order.retain(|known| *known != id);
+        }
+    }
+
+    /// Moves the messages `ids` to the end, in this order. What Gemini CLI doesn't know keeps
+    /// its place among the others.
+    fn reorder(&mut self, ids: &[&str]) {
+        let is_current = |id: &str| {
+            let entry = self.entries.get(id);
+            entry.is_some_and(|entry| entry.place == Place::Current)
+        };
+        let named: HashSet<&str> = ids.iter().copied().collect();
+        let places: Vec<usize> = (0..self.order.len())
+            .filter(|&at| is_current(&self.order[at]))
             .collect();
-        let named: HashSet<&str> = moved.iter().map(String::as_str).collect();
-        self.order.retain(|id| !named.contains(id.as_str()));
-        self.order.extend(moved);
-    }
-
-    fn remove(&mut self, id: &str) {
-        if self.messages.remove(id).is_some() {
-            self.order.retain(|known| known != id);
+        let others = places.iter().map(|&at| &self.order[at]);
+        let ordered: Vec<String> = others
+            .filter(|id| !named.contains(id.as_str()))
+            .cloned()
+            .chain(
+                ids.iter()
+                    .filter(|id| is_current(id))
+                    .map(ToString::to_string),
+            )
+            .collect();
+        for (at, id) in places.into_iter().zip(ordered) {
+            self.order[at] = id;
         }
     }
 
-    /// Whether the messages just added hold what Gemini CLI puts after a summary.
-    fn has_added_summary(&self) -> bool {
-        self.added
+    /// Leaves out what Gemini CLI wrote in place of the messages `removed`, if it did. What was
+    /// said stays.
+    ///
+    /// Gemini CLI replaces its history with a summary of it and copies of the latest messages.
+    /// It also writes copies of all of it, to shorten what tools returned.
+    fn leave_out_copies(&mut self, removed: &HashSet<&str>) -> bool {
+        let is_sent = |id: &&String| self.entries[*id].is_sent();
+        let is_removed = |id: &String| removed.contains(id.as_str());
+        let Some(last) = self
+            .order
             .iter()
-            .filter_map(|id| self.messages.get(id))
-            .any(is_summary_answer)
-    }
-
-    /// Gemini CLI replaced the history with a summary of it and copies of the latest
-    /// messages. What was said stays, the replacement goes, and each message of it is noted
-    /// for a rewind to it.
-    fn leave_out_replacement(&mut self) {
-        let added = std::mem::take(&mut self.added);
-        let replacement: Vec<(String, Value)> = added
-            .into_iter()
-            .filter_map(|id| {
-                let message = self.messages.remove(&id)?;
-                Some((id, message))
-            })
+            .rposition(|id| is_sent(&id) && is_removed(id))
+        else {
+            return false;
+        };
+        let (before, after) = self.order.split_at(last + 1);
+        let copies: Vec<(&String, Said)> = after
+            .iter()
+            .filter(is_sent)
+            .map(|id| (id, Said::of(&self.entries[id].message)))
             .collect();
-        self.order.retain(|id| self.messages.contains_key(id));
-        let answer = replacement
+        if copies.is_empty() {
+            return false;
+        }
+        let answer = copies
             .iter()
-            .position(|(_, message)| is_summary_answer(message))
-            .unwrap_or_default();
-        let kept = Rc::new(self.order.iter().cloned().collect::<HashSet<_>>());
+            .position(|(id, _)| is_summary_answer(&self.entries[*id].message));
+        let (ids, originals): (Vec<&String>, Vec<Said>) = before
+            .iter()
+            .filter(|id| self.entries[*id].is_told())
+            .map(|id| (id, Said::of(&self.entries[id].message)))
+            .unzip();
         // The copies end the history, so their originals are looked up from its end.
-        let originals: Vec<Said> = self.messages().map(Said::of).collect();
-        let mut before = originals.len();
-        for (index, (id, copy)) in replacement.into_iter().enumerate().rev() {
-            let original = (index > answer)
-                .then(|| find_originals(&Said::of(&copy), &originals[..before]))
+        let mut end = originals.len();
+        let mut places: Vec<(String, Option<String>)> = Vec::new();
+        let mut are_copies = before.iter().filter(is_sent).all(is_removed);
+        for (index, (id, copy)) in copies.iter().enumerate().rev() {
+            let original = answer
+                .is_none_or(|answer| index > answer)
+                .then(|| find_originals(copy, &originals[..end]))
                 .flatten();
-            let rewind = match original {
-                Some(at) => {
-                    before = at;
-                    Rewind::Original(self.order[at].clone())
-                }
-                None => Rewind::Compression(Rc::clone(&kept)),
-            };
-            self.replaced.insert(id, rewind);
+            end = original.unwrap_or(end);
+            are_copies &= original.is_some() || copy.is_left_out();
+            places.push(((*id).clone(), original.map(|at| ids[at].clone())));
         }
+        if answer.is_none() && !are_copies {
+            return false;
+        }
+        for id in before {
+            if let Some(entry) = self.entries.get_mut(id)
+                && entry.is_told()
+            {
+                entry.place = Place::Replaced;
+            }
+        }
+        for (id, original) in places {
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.place = Place::Copy(original);
+            }
+        }
+        true
     }
 
     /// Replaces a message's content, and the results of its tool calls.
     fn patch_message(&mut self, patch: &Value) {
-        let Some(message) = patch["id"]
-            .as_str()
-            .and_then(|id| self.messages.get_mut(id))
+        let Some(Entry { message, .. }) =
+            patch["id"].as_str().and_then(|id| self.entries.get_mut(id))
         else {
             return;
         };
@@ -325,29 +415,21 @@ impl Chat {
         }
     }
 
-    /// Takes the members of a metadata record, and the messages it may hold.
-    fn merge(&mut self, record: &mut Map<String, Value>) {
-        if let Some(Value::Array(messages)) = record.remove("messages") {
-            for message in messages {
-                self.upsert(message);
-            }
-        }
-        self.metadata.append(record);
-    }
-
     /// Adds a message, or replaces the one with its id, which keeps its place.
     fn upsert(&mut self, message: Value) {
         let Some(id) = message["id"].as_str().map(str::to_owned) else {
             return;
         };
-        let at = timestamp(&message["timestamp"]);
-        if self.messages.insert(id.clone(), message).is_none() {
-            for span in &mut self.rewound_spans {
-                span.to = span.to.or(at);
+        if let Some(entry) = self.entries.get_mut(&id) {
+            if entry.place != Place::TakenBack {
+                entry.message = message;
+                return;
             }
-            self.added.push(id.clone());
-            self.order.push(id);
+            self.order.retain(|known| *known != id);
         }
+        self.order.push(id.clone());
+        let place = Place::Current;
+        self.entries.insert(id, Entry { message, place });
     }
 }
 
@@ -372,7 +454,7 @@ impl Said {
             .collect();
         Self {
             kind: message["type"].as_str().unwrap_or_default().to_owned(),
-            text: events::text(&message["content"]),
+            text: events::text(&message["content"]).replace(OMITTED_FILE, ""),
             calls,
         }
     }
@@ -420,28 +502,43 @@ fn find_originals(copy: &Said, originals: &[Said]) -> Option<usize> {
 
 /// Reads and replays a chat file.
 pub(super) fn load(path: &Path) -> Result<Chat, ReaderError> {
-    let bytes = fs::read(path).map_err(|source| ReaderError::io(path, source))?;
-    // A write that was cut off can end inside a character, which costs only its line.
-    let text = String::from_utf8_lossy(&bytes);
     let mut chat = Chat::default();
-    // A `.json` file is one record, which may span lines.
-    if let Some(record) = jsonl::parse(text.as_bytes()) {
-        chat.apply(record);
-    } else {
-        // A line that can't be read is skipped, as Gemini CLI does.
-        for line in text.lines() {
-            if let Some(record) = jsonl::parse(line.as_bytes()) {
-                chat.apply(record);
-            }
+    // A line that can't be read is skipped, as Gemini CLI does.
+    for line in text_of(path)?.lines() {
+        if let Some(record) = jsonl::parse(line.as_bytes()) {
+            chat.apply(record);
         }
     }
     if chat.metadata.get("sessionId").is_some_and(Value::is_string) {
         Ok(chat)
     } else {
-        Err(ReaderError::Flagged(FlagReason::Undecodable {
-            detail: "it names no session".to_owned(),
-        }))
+        Err(undecodable("it names no session"))
     }
+}
+
+fn text_of(path: &Path) -> Result<String, ReaderError> {
+    let bytes = fs::read(path).map_err(|source| ReaderError::io(path, source))?;
+    // A write that was cut off can end inside a character, which costs only its line.
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn undecodable(detail: &str) -> ReaderError {
+    ReaderError::Flagged(FlagReason::Undecodable {
+        detail: detail.to_owned(),
+    })
+}
+
+/// Whether the file is in a form that only versions before 0.65.0 wrote: one record with every
+/// message, at first as a `.json` file and later as a checkpoint in the log.
+fn is_older(file: &ChatFile) -> bool {
+    let has_list = |line: &str| {
+        line.contains("\"messages\"")
+            && jsonl::parse(line.as_bytes()).is_some_and(|record| {
+                record["messages"].is_array() || record["$set"]["messages"].is_array()
+            })
+    };
+    file.path.extension().is_some_and(|it| it == "json")
+        || text_of(&file.path).is_ok_and(|text| text.lines().any(has_list))
 }
 
 /// The projects under `tmp`, each with its chat files, in path order.
@@ -533,18 +630,18 @@ fn chat_file(path: PathBuf, parent_dir: Option<String>) -> Option<ChatFile> {
     })
 }
 
-/// The session id in a file's first record.
+/// The session id that a file's first record names.
 fn header_id(path: &Path) -> Option<String> {
     let mut first = Vec::new();
-    BufReader::new(fs::File::open(path).ok()?)
-        .read_until(b'\n', &mut first)
-        .ok()?;
-    if let Some(record) = jsonl::parse(String::from_utf8_lossy(&first).as_bytes()) {
-        return record["sessionId"].as_str().map(str::to_owned);
+    let mut file = BufReader::new(fs::File::open(path).ok()?);
+    if path.extension()? == "json" {
+        // It is one record, which can span lines.
+        file.read_to_end(&mut first).ok()?;
+    } else {
+        file.read_until(b'\n', &mut first).ok()?;
     }
-    // An older `.json` file can spread its one record over many lines.
-    let chat = load(path).ok()?;
-    chat.metadata["sessionId"].as_str().map(str::to_owned)
+    let record = jsonl::parse(String::from_utf8_lossy(&first).as_bytes())?;
+    record["sessionId"].as_str().map(str::to_owned)
 }
 
 /// One session, with the copy of its log that is read.
@@ -560,42 +657,68 @@ pub(super) struct Session<'a> {
 
 /// The sessions that the projects log, in the order of their ids, each read as it is reached.
 ///
-/// Gemini CLI can leave several copies of a log: it copies a hashed project directory to its
-/// new name, and writes a `.jsonl` beside a `.json` that it resumes. The copy that was added
-/// to last is read.
+/// Of several copies of a log, such as those in a copy of the project's directory, the one that
+/// was added to last is read. Gemini CLI also writes a `.jsonl` beside an older version's `.json`
+/// that it resumes.
+///
+/// A main session and its Subagents are one to Gemini CLI, so if a version that isn't supported
+/// wrote any part of them, none is read.
 pub(super) fn sessions(projects: &[Project]) -> impl Iterator<Item = (&str, Session<'_>)> {
     let mut copies: BTreeMap<&str, Vec<(&Project, &ChatFile)>> = BTreeMap::new();
+    let mut unsupported = HashSet::new();
     for project in projects {
         for file in &project.files {
             copies.entry(&file.id).or_default().push((project, file));
+            if is_older(file) {
+                unsupported.insert(file.subagents_dir());
+            }
         }
     }
-    copies
-        .into_iter()
-        .filter_map(|(id, copies)| Some((id, choose(&copies)?)))
+    copies.into_iter().filter_map(move |(id, copies)| {
+        Some((
+            id,
+            choose(&copies, |file| unsupported.contains(&file.subagents_dir()))?,
+        ))
+    })
 }
 
-/// The session `id`, without reading the other sessions.
+/// The session `id`, without reading what has nothing to do with it.
 pub(super) fn find<'a>(
     projects: &'a [Project],
     session: &NativeSessionId,
 ) -> Result<Session<'a>, ReaderError> {
-    let copies: Vec<(&Project, &ChatFile)> = projects
-        .iter()
-        .flat_map(|project| project.files.iter().map(move |file| (project, file)))
+    let files = || {
+        let project_files =
+            |project: &'a Project| project.files.iter().map(move |it| (project, it));
+        projects.iter().flat_map(project_files)
+    };
+    let copies: Vec<(&Project, &ChatFile)> = files()
         .filter(|(_, file)| file.id == session.as_str())
         .collect();
-    choose(&copies).ok_or_else(|| ReaderError::SessionNotFound(session.clone()))
+    let is_unsupported = |copy: &ChatFile| {
+        let dir = copy.subagents_dir();
+        files().any(|(_, file)| file.subagents_dir() == dir && is_older(file))
+    };
+    choose(&copies, is_unsupported).ok_or_else(|| ReaderError::SessionNotFound(session.clone()))
 }
 
-fn choose<'a>(copies: &[(&'a Project, &'a ChatFile)]) -> Option<Session<'a>> {
+fn choose<'a>(
+    copies: &[(&'a Project, &'a ChatFile)],
+    is_unsupported: impl Fn(&ChatFile) -> bool,
+) -> Option<Session<'a>> {
+    let is_unsupported = copies.iter().any(|(_, file)| is_unsupported(file));
+    let load = |file: &ChatFile| {
+        if is_unsupported {
+            return Err(undecodable(UNSUPPORTED));
+        }
+        load(&file.path)
+    };
     let (project, file, chat) = copies
         .iter()
-        .map(|&(project, file)| (project, file, load(&file.path)))
-        .max_by_key(|(project, file, chat)| {
+        .map(|&(project, file)| (project, file, load(file)))
+        .max_by_key(|(project, _, chat)| {
             let updated = chat.as_ref().ok().and_then(Chat::updated_at);
-            let jsonl = file.path.extension().is_some_and(|it| it == "jsonl");
-            (chat.is_ok(), updated, jsonl, project.root.is_some())
+            (chat.is_ok(), updated, project.root.is_some())
         })?;
     let root = project.root.as_deref().or_else(|| {
         copies

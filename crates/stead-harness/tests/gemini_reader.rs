@@ -5,8 +5,8 @@
 //! beside it pins what a full read of each of its sessions returns, in the order of their ids. After a deliberate change to the events, rewrite
 //! it with `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and review the diff.
 //!
-//! What the recording doesn't hold, such as a rewind or a legacy file, is written out here in
-//! the format Gemini CLI 0.74.1 writes.
+//! What the recording doesn't hold, such as a rewind, is written out here in the format that
+//! Gemini CLI writes since 0.65.0.
 
 mod gemini_home;
 mod session_checks;
@@ -336,17 +336,16 @@ fn what_a_rewind_removed_is_not_read() {
 }
 
 #[test]
-fn patches_and_checkpoints_are_applied_as_gemini_applies_them() {
+fn patches_are_applied_as_gemini_applies_them() {
     let home = Home::new();
     home.log(
         "work/chats/session-a.jsonl",
         &[
             header("a"),
-            user("0", "replaced by the checkpoint"),
-            json!({ "$set": { "messages": [
-                user("1", "first"), gemini("2", "one"), user("3", "drop me"),
-                gemini("4", "two"),
-            ] } }),
+            user("1", "first"),
+            gemini("2", "one"),
+            user("3", "drop me"),
+            gemini("4", "two"),
             json!({ "$patch": {
                 "updates": [{ "id": "2", "content": [{ "text": "edited" }] }],
                 "removeIds": ["3"],
@@ -364,25 +363,70 @@ fn patches_and_checkpoints_are_applied_as_gemini_applies_them() {
 }
 
 #[test]
-fn a_json_file_of_an_older_version_is_read() {
-    let home = Home::new();
-    let mut record = header("a");
-    record["messages"] = json!([user("1", "first"), gemini("2", "one")]);
-    home.write(
-        "work/chats/session-a.json",
-        &serde_json::to_string_pretty(&record).unwrap(),
-    );
+fn a_session_that_a_version_before_0_65_wrote_is_reported_as_unsupported() {
+    let supported = [header("a"), user("1", "first"), gemini("2", "one")];
+    let list = json!([user("1", "first"), gemini("2", "one")]);
+    let mut whole = header("a");
+    whole["messages"] = list.clone();
+    let spread = serde_json::to_string_pretty(&whole).unwrap();
+    let checkpoint = json!({ "$set": { "messages": list } });
+    let logged = |records: &[Value]| -> String {
+        records.iter().map(|record| format!("{record}\n")).collect()
+    };
+    let going_on = logged(&[&supported[..], &[checkpoint.clone(), user("3", "on")]].concat());
+    let subagent = || ("a/b.jsonl", logged(&[header("b"), user("4", "look")]));
+    let older_subagent = logged(&[header("b"), checkpoint]);
+    let cases = [
+        vec![("session-a.json", spread.clone())],
+        // 0.65 resumed it.
+        vec![
+            ("session-a.json", spread),
+            ("session-a.jsonl", logged(&supported)),
+        ],
+        vec![("session-a.jsonl", going_on.clone())],
+        vec![("session-a.jsonl", logged(&[whole]))],
+        // A session and its Subagents are one.
+        vec![("session-a.jsonl", going_on), subagent()],
+        vec![
+            ("session-a.jsonl", logged(&supported)),
+            ("a/b.jsonl", older_subagent),
+        ],
+    ];
+    for files in cases {
+        let home = Home::new();
+        for (name, contents) in &files {
+            home.write(&format!("work/chats/{name}"), contents);
+        }
+        home.log(
+            "work/chats/session-c.jsonl",
+            &[header("c"), user("5", "newer")],
+        );
 
-    assert_eq!(said(&home.read("a")), ["user first", "gemini one"]);
-    assert_eq!(home.reader().discover().unwrap().len(), 1);
+        let found = home.reader().discover().unwrap();
+
+        let (newer, older) = found.split_last().unwrap();
+        assert_eq!(newer.flagged, None);
+        assert_eq!(said(&home.read("c")), ["user newer"]);
+        let has_subagent = files.iter().any(|(name, _)| name.starts_with("a/"));
+        assert_eq!(older.len(), if has_subagent { 2 } else { 1 }, "{files:?}");
+        for session in older {
+            let reason = session.flagged.clone().unwrap();
+            assert!(reason.to_string().contains("older than 0.65.0"), "{reason}");
+            let read = home.reader().read(&session.session_id, None);
+            assert!(
+                matches!(&read, Err(ReaderError::Flagged(why)) if *why == reason),
+                "{read:?}"
+            );
+        }
+    }
 }
 
 #[test]
 fn a_session_with_several_copies_is_discovered_once_and_read_from_the_latest() {
     let home = Home::new();
-    // Gemini CLI copied the hashed directory to its new name and went on there.
+    // A copy of the project's directory, from before the session went on.
     home.log(
-        "0a1b/chats/session-a.jsonl",
+        "copy/chats/session-a.jsonl",
         &[header("a"), user("1", "first")],
     );
     home.log(
@@ -410,10 +454,10 @@ fn a_session_with_several_copies_is_discovered_once_and_read_from_the_latest() {
 }
 
 #[test]
-fn a_hashed_directory_without_a_project_marker_has_no_cwd() {
+fn a_directory_without_a_project_marker_has_no_cwd() {
     let home = Home::new();
     home.log(
-        "0a1b/chats/session-a.jsonl",
+        "work/chats/session-a.jsonl",
         &[header("a"), user("1", "hi")],
     );
 
@@ -718,6 +762,66 @@ fn an_unnamed_subagent_of_what_a_rewind_removed_is_neither_told_nor_listed() {
 }
 
 #[test]
+fn a_subagent_of_a_request_that_was_taken_back_is_neither_told_nor_listed() {
+    // The user stopped the answer after the call had finished, or cancelled the call, which then
+    // names no Subagent.
+    for agent in [json!("b"), Value::Null] {
+        for rollback in rollbacks(&["3", "4", "5"]) {
+            for goes_on in [true, false] {
+                let home = Home::new();
+                let mut call = calling("4", "c1", "success");
+                call["toolCalls"][0]["agentId"] = agent.clone();
+                let result = json!({ "id": "5", "type": "user",
+                    "content": [response("c1", "output", "found")] });
+                let mut log = vec![
+                    header("a"),
+                    user("1", "go"),
+                    gemini("2", "done"),
+                    at("10:01:00", user("3", "research X")),
+                    at("10:01:02", call),
+                    at("10:01:10", result),
+                    rollback.clone(),
+                ];
+                if goes_on {
+                    log.push(at("10:05:00", user("6", "next")));
+                }
+                home.log("work/chats/session-a.jsonl", &log);
+                let mut child = header("b");
+                child["startTime"] = json!("2026-12-23T10:01:03.000Z");
+                home.log("work/chats/a/b.jsonl", &[child, user("7", "look")]);
+
+                assert_eq!(told(&home.read("a")), [""; 0], "{agent} {rollback}");
+                let found = home.reader().discover().unwrap();
+                let ids: Vec<&str> = found.iter().map(|it| it.session_id.as_str()).collect();
+                assert_eq!(ids, ["a"], "{agent} {rollback}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_subagent_that_took_back_all_it_was_told_is_still_told() {
+    let home = Home::new();
+    let mut child = header("b");
+    child["startTime"] = json!("2026-12-23T10:00:03.000Z");
+    let mut mixed = calling("2", "c", "cancelled");
+    let done = json!({ "id": "d", "name": "glob", "args": {}, "status": "success" });
+    mixed["toolCalls"].as_array_mut().unwrap().push(done);
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[header("a"), user("1", "go"), mixed],
+    );
+    home.log(
+        "work/chats/a/b.jsonl",
+        &[child, user("3", "look"), json!({ "$rewindTo": "3" })],
+    );
+
+    // This also checks that whatever discovery links to a session is told there.
+    assert_eq!(told(&home.read("a")), ["subagent b ?"]);
+    assert_eq!(home.read("b"), []);
+}
+
+#[test]
 fn a_named_subagent_keeps_what_it_started_whatever_the_time() {
     let home = Home::new();
     let naming = |id: &str, agent: &str| {
@@ -762,7 +866,7 @@ fn shown_line(id: &str, kind: &str, text: &str) -> Value {
 
 #[test]
 fn what_a_slash_command_shows_leaves_the_turn_as_it_ended() {
-    let ends: [(&str, Vec<Value>, TurnOutcome); 6] = [
+    let ends: [(&str, Vec<Value>, TurnOutcome); 7] = [
         (
             "answered",
             vec![gemini("2", "done")],
@@ -793,15 +897,23 @@ fn what_a_slash_command_shows_leaves_the_turn_as_it_ended() {
                 error: "[API Error: quota]".to_owned(),
             },
         ),
+        // Gemini CLI takes back a reply once the user declined all that it wanted to do.
         (
-            "answer that was cut off",
+            "declined calls",
             vec![
-                gemini("2", "do"),
-                shown_line("2b", "error", "[API Error: no finish reason]"),
+                calling("2", "c", "cancelled"),
+                shown_line("2b", "info", "Request cancelled."),
+                json!({ "$rewindTo": "2" }),
             ],
-            TurnOutcome::Failed {
-                error: "[API Error: no finish reason]".to_owned(),
-            },
+            TurnOutcome::Interrupted,
+        ),
+        (
+            "declined calls, without a notice",
+            vec![
+                calling("2", "c", "cancelled"),
+                json!({ "$patch": { "removeIds": ["2"] } }),
+            ],
+            TurnOutcome::Interrupted,
         ),
     ];
     for (name, end, outcome) in ends {
@@ -821,6 +933,173 @@ fn what_a_slash_command_shows_leaves_the_turn_as_it_ended() {
             }
         }
     }
+}
+
+/// The two ways in which Gemini CLI logs that it took back the messages `ids`, which end its
+/// history: alone, or with a change to a message that stays.
+fn rollbacks(ids: &[&str]) -> [Value; 2] {
+    let synced = json!([{ "id": "2", "content": [{ "text": "done" }] }]);
+    [
+        json!({ "$rewindTo": ids[0] }),
+        json!({ "$patch": { "updates": synced, "removeIds": ids } }),
+    ]
+}
+
+#[test]
+fn a_request_that_failed_and_was_taken_back_leaves_the_turn_before_it_as_it_ended() {
+    let ends = [
+        (gemini("2", "done"), TurnOutcome::Completed),
+        // Gemini CLI died while it worked on this one.
+        (calling("2", "c", "success"), TurnOutcome::Interrupted),
+    ];
+    for (end, outcome) in ends {
+        for rollback in rollbacks(&["3"]) {
+            for next in [None, Some(user("5", "next"))] {
+                let home = Home::new();
+                let mut log = vec![header("a"), user("1", "go"), end.clone()];
+                log.extend([user("3", "more"), rollback.clone()]);
+                log.push(shown_line("4", "error", "[API Error: quota]"));
+                log.extend(next.clone());
+                home.log("work/chats/session-a.jsonl", &log);
+
+                let events = home.read("a");
+
+                let case = format!("{outcome:?}, {rollback}, {next:?}");
+                assert_eq!(outcomes(&events), std::slice::from_ref(&outcome), "{case}");
+                assert!(!said(&events).contains(&"user more".to_owned()), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_turn_whose_next_request_failed_and_was_taken_back_failed() {
+    // What an `AfterAgent` hook sent, and what Gemini CLI sends after an empty response.
+    let nudge = "[System: You successfully executed a tool but returned an empty response.";
+    let cases = [
+        (
+            gemini("2", "done"),
+            shown_as("3", "tests still fail", json!({ "text": "go" })),
+        ),
+        (calling("2", "c", "success"), user("3", nudge)),
+    ];
+    for (reply, request) in cases {
+        let home = Home::new();
+        home.log(
+            "work/chats/session-a.jsonl",
+            &[
+                header("a"),
+                user("1", "go"),
+                reply,
+                request,
+                json!({ "$rewindTo": "3" }),
+                shown_line("4", "error", "[API Error: quota]"),
+                user("5", "next"),
+            ],
+        );
+
+        let failed = TurnOutcome::Failed {
+            error: "[API Error: quota]".to_owned(),
+        };
+        assert_eq!(outcomes(&home.read("a")), [failed]);
+    }
+}
+
+#[test]
+fn a_turn_after_one_that_was_taken_back_ends_as_its_own_records_say() {
+    let home = Home::new();
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "go"),
+            json!({ "$rewindTo": "1" }),
+            shown_line("2", "error", "[API Error: quota]"),
+            user("3", "again"),
+            calling("4", "c", "success"),
+            shown_line("5", "error", "[API Error: offline]"),
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(said(&events), ["user again"]);
+    let failed = TurnOutcome::Failed {
+        error: "[API Error: offline]".to_owned(),
+    };
+    assert_eq!(outcomes(&events), [failed]);
+}
+
+#[test]
+fn what_gemini_shows_survives_that_it_writes_its_history_again() {
+    let home = Home::new();
+    let mut own = at("10:05:01", gemini("4", ""));
+    own["toolCalls"] = json!([slash_command_call("save_memory", json!({}))]);
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("0", "<session_context>\nToday"),
+            user("1", "go"),
+            calling("2", "c", "success"),
+            shown_line("3", "error", "[API Error: offline]"),
+            own,
+            user("5", "? means what"),
+            gemini("6", "a question"),
+            // The model never saw the error, nor the command's call. A resumed session also
+            // leaves out its old context, and what looks like a command.
+            json!({ "$patch": { "removeIds": ["0", "3", "4", "5"] } }),
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(
+        said(&events),
+        ["user go", "user ? means what", "gemini a question"]
+    );
+    let failed = TurnOutcome::Failed {
+        error: "[API Error: offline]".to_owned(),
+    };
+    assert_eq!(outcomes(&events), [failed, TurnOutcome::Completed]);
+    let found = lines(&events);
+    assert!(
+        found.contains(&r#"call save_memory Other "save_memory""#.to_owned()),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn a_new_order_leaves_what_was_taken_back_where_it_was() {
+    let home = Home::new();
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "go"),
+            gemini("2", "done"),
+            user("3", "failed"),
+            json!({ "$rewindTo": "3" }),
+            shown_line("4", "error", "[API Error: quota]"),
+            user("5", "next"),
+            gemini("6", "ok"),
+            user("7", "why"),
+            json!({ "$patch": { "orderIds": ["1", "2", "7", "6"] } }),
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(
+        said(&events),
+        [
+            "user next",
+            "user go",
+            "gemini done",
+            "user why",
+            "gemini ok"
+        ]
+    );
 }
 
 #[test]
@@ -1367,31 +1646,6 @@ fn a_command_that_runs_after_a_notice_leaves_the_turn_as_it_ended() {
 }
 
 #[test]
-fn the_models_call_that_follows_a_notice_in_an_older_session_is_its_own() {
-    // A notice came while the tool ran, so the call that the reply made at 10:00:01.9 got a
-    // message of its own.
-    let mut own = at("10:00:05", gemini("4", ""));
-    own["toolCalls"] = json!([older_call("run_shell_command", 1_900, "success")]);
-    let notice = shown_line("3", "info", "Model set to pro");
-    let mut messages = vec![
-        user("1", "run the tests"),
-        gemini("2", "Let me run them."),
-        notice,
-        own,
-    ];
-    let home = Home::new();
-    older_log(&home, json!(messages));
-    assert_eq!(outcomes(&home.read("a")), []);
-
-    messages.push(at("10:06:00", user("5", "next")));
-    older_log(&home, json!(messages));
-    let events = home.read("a");
-    assert_eq!(outcomes(&events), [TurnOutcome::Interrupted]);
-    let call = r#"call run_shell_command Command "run_shell_command""#;
-    assert_eq!(anchor_of(&events, call).value, "4");
-}
-
-#[test]
 fn a_skill_whose_prompt_was_never_logged_stays_in_the_last_turn() {
     let home = Home::new();
     let mut answer = gemini("2", "done");
@@ -1408,109 +1662,6 @@ fn a_skill_whose_prompt_was_never_logged_stays_in_the_last_turn() {
             r#"called Completed "ok""#,
             r#"turn_finished {"type":"completed"}"#,
         ]
-    );
-}
-
-/// A session as versions before 0.29 wrote it: one record with every message.
-fn older_log(home: &Home, messages: Value) {
-    let mut record = header("a");
-    record["messages"] = messages;
-    let record = serde_json::to_string_pretty(&record).unwrap();
-    home.write("work/chats/session-a.json", &record);
-}
-
-/// A call of the model that has no id from the API, as versions before 0.29 named it. It was
-/// made `millis` after 10:00:00, while the reply of [`gemini`] at 10:00:02 streamed in.
-fn older_call(name: &str, millis: i64, status: &str) -> Value {
-    let id = format!("{name}-{}-9f3b1c2d4e5a6", 1_798_020_000_000 + millis);
-    json!({ "id": id, "name": name, "args": {}, "status": status })
-}
-
-#[test]
-fn the_models_calls_in_an_older_session_are_its_own() {
-    let mut reply = gemini("2", "Let me run them.");
-    reply["thoughts"] = json!([{ "subject": "Plan", "description": "run them" }]);
-    let first = [
-        "turn_started",
-        r#"user [{"type":"text","text":"run the tests"}]"#,
-        "reasoning_started",
-        r#"reasoning "**Plan** run them""#,
-        "reasoning_finished",
-        "assistant_started",
-        r#"text "Let me run them.""#,
-        "assistant_finished",
-        r#"call run_shell_command Command "run_shell_command""#,
-    ];
-
-    // The user cancelled the call, which ended the Turn.
-    let home = Home::new();
-    reply["toolCalls"] = json!([older_call("run_shell_command", 1_900, "cancelled")]);
-    older_log(&home, json!([user("1", "run the tests"), reply]));
-    let found = lines(&home.read("a"));
-    assert_eq!(found[..9], first);
-    assert_eq!(
-        found[9..],
-        ["called Failed ", r#"turn_finished {"type":"interrupted"}"#]
-    );
-
-    // Gemini CLI exited before the next reply.
-    reply["toolCalls"] = json!([older_call("run_shell_command", 1_900, "success")]);
-    older_log(
-        &home,
-        json!([user("1", "run the tests"), reply, user("3", "next")]),
-    );
-    let events = home.read("a");
-    assert_eq!(lines(&events)[..9], first);
-    assert_eq!(outcomes(&events), [TurnOutcome::Interrupted]);
-
-    // The call of a later reply without text is added to the same message, and was made after
-    // that was logged.
-    reply["toolCalls"] = json!([
-        older_call("run_shell_command", 1_900, "success"),
-        older_call("activate_skill", 60_000, "success"),
-    ]);
-    older_log(
-        &home,
-        json!([
-            user("1", "run the tests"),
-            reply,
-            gemini("3", "done"),
-            user("4", "next")
-        ]),
-    );
-    let events = home.read("a");
-    let found = lines(&events);
-    assert_eq!(found[..9], first);
-    assert_eq!(found[10], r#"call activate_skill Other "activate_skill""#);
-    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
-}
-
-#[test]
-fn a_skill_that_the_model_loaded_in_an_older_session_stays_in_its_turn() {
-    let home = Home::new();
-    let mut loading = gemini("2", "");
-    loading["toolCalls"] = json!([older_call("activate_skill", 1_900, "success")]);
-    let turn = [
-        "turn_started",
-        r#"user [{"type":"text","text":"refactor"}]"#,
-        r#"call activate_skill Other "activate_skill""#,
-        "called Completed ",
-        "assistant_started",
-        r#"text "done""#,
-        "assistant_finished",
-        r#"turn_finished {"type":"completed"}"#,
-    ];
-    let mut messages = vec![user("1", "refactor"), loading, gemini("3", "done")];
-    older_log(&home, json!(messages));
-    assert_eq!(lines(&home.read("a")), turn);
-
-    messages.push(user("4", "next"));
-    older_log(&home, json!(messages));
-    let found = lines(&home.read("a"));
-    assert_eq!(found[..8], turn);
-    assert_eq!(
-        found[8..],
-        ["turn_started", r#"user [{"type":"text","text":"next"}]"#]
     );
 }
 
@@ -1821,6 +1972,126 @@ fn a_rewind_to_a_copy_of_merged_messages_goes_back_to_the_first_of_them() {
             ["user first", "gemini one", "user second", "user again"]
         );
     }
+}
+
+/// What Gemini CLI logs when it writes its whole history again, message by message, to shorten
+/// what tools returned: the messages `copies` in place of `removed`.
+fn rewritten(copies: &[Value], removed: &[&str]) -> Vec<Value> {
+    let noted = json!({ "$set": { "lastUpdated": "2026-12-23T10:30:00.000Z" } });
+    let mut records: Vec<Value> = copies
+        .iter()
+        .flat_map(|copy| [at("10:30:00", copy.clone()), noted.clone()])
+        .collect();
+    records.push(json!({ "$patch": { "removeIds": removed } }));
+    records
+}
+
+#[test]
+fn a_history_that_gemini_wrote_again_keeps_what_was_said() {
+    let result = |id: &str, text: &str| {
+        json!({ "id": id, "timestamp": "2026-12-23T10:00:03.000Z", "type": "user",
+            "content": [response("c", "output", text)] })
+    };
+    let call = json!({ "functionCall": { "id": "c", "name": "run_shell_command", "args": {} } });
+    let mut calls = rebuilt("2b", "gemini", "");
+    calls["content"] = json!([call]);
+    let mut log = vec![
+        header("a"),
+        shown_as("1", "expanded", json!({ "text": "/review" })),
+        calling("2", "c", "success"),
+        result("3", "a long output"),
+        gemini("4", "done"),
+    ];
+    let home = Home::new();
+    home.log("work/chats/session-a.jsonl", &log);
+    let before = home.read("a");
+
+    log.extend(rewritten(
+        &[
+            rebuilt("1b", "user", "expanded"),
+            calls,
+            result("3b", "masked"),
+            rebuilt("4b", "gemini", "done"),
+        ],
+        &["1", "2", "3", "4"],
+    ));
+    home.log("work/chats/session-a.jsonl", &log);
+    assert_eq!(home.read("a"), before);
+
+    // A copy that is taken back takes back its original.
+    log.push(json!({ "$rewindTo": "4b" }));
+    home.log("work/chats/session-a.jsonl", &log);
+    assert_eq!(home.read("a"), before[..before.len() - 4]);
+}
+
+#[test]
+fn a_compressed_history_that_gemini_wrote_again_stays_as_it_was() {
+    let mut log = compressed();
+    let home = Home::new();
+    home.log("work/chats/session-a.jsonl", &log);
+    let before = home.read("a");
+
+    let summary = "<state_snapshot>what happened</state_snapshot>";
+    let copy = log.iter().find(|record| record["id"] == "4b");
+    let mut call = copy.unwrap().clone();
+    call["id"] = json!("4c");
+    log.extend(rewritten(
+        &[
+            rebuilt("sc", "user", summary),
+            rebuilt("kc", "gemini", "Got it. Thanks for the additional context!"),
+            rebuilt("3c", "user", "second"),
+            call,
+            rebuilt("5c", "user", "third"),
+            rebuilt("6c", "gemini", "three"),
+        ],
+        &["s", "s-ack", "3b", "4b", "5", "6"],
+    ));
+    home.log("work/chats/session-a.jsonl", &log);
+
+    assert_eq!(home.read("a"), before);
+}
+
+#[test]
+fn a_copy_without_its_image_still_stands_for_its_original() {
+    let image = json!({ "inlineData": { "mimeType": "image/png", "data": "AA==" } });
+    let omitted = "[Binary content omitted from previous turn to conserve memory]";
+    let with = |id: &str, part: Value| {
+        let mut message = user(id, "look");
+        message["content"].as_array_mut().unwrap().push(part);
+        message
+    };
+    let mut log = vec![header("a"), user("1", "first"), gemini("2", "one")];
+    log.extend([with("3", image), gemini("4", "a cat")]);
+    log.extend(compression(
+        "s",
+        &[with("3b", json!({ "text": omitted }))],
+        &["1", "2", "3", "4"],
+    ));
+    log.extend([json!({ "$rewindTo": "3b" }), user("5", "again")]);
+    let home = Home::new();
+    home.log("work/chats/session-a.jsonl", &log);
+
+    assert_eq!(
+        said(&home.read("a")),
+        ["user first", "gemini one", "user again"]
+    );
+}
+
+#[test]
+fn a_rollback_after_a_compression_takes_back_the_original_of_a_copy() {
+    let home = Home::new();
+    let mut log = compressed();
+    log.push(json!({ "$patch": { "removeIds": ["4b", "5", "6"] } }));
+    log.push(user("7", "again"));
+    home.log("work/chats/session-a.jsonl", &log);
+
+    let events = home.read("a");
+
+    assert_eq!(
+        said(&events),
+        ["user first", "gemini one", "user second", "user again"]
+    );
+    assert!(lines(&events).iter().all(|line| !line.starts_with("call ")));
 }
 
 #[test]

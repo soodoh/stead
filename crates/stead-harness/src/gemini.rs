@@ -1,31 +1,39 @@
 //! The reader of Gemini CLI's sessions, which serves Migration.
 //!
+//! **Supported versions:** Gemini CLI 0.65.0 and newer. Older ones log rewinds, compressions and
+//! tool calls in other ways, so a session that one of them wrote is flagged as unsupported, with
+//! its Subagents, and never read. What tells is its form: a whole session in one `.json` file, or
+//! a list of `messages` in the log. It counts wherever it is found, also when a newer version went
+//! on with the session. A log that has neither says nothing about its version and is read.
+//!
 //! A Gemini home is what Gemini CLI gets as `GEMINI_CLI_HOME`: the directory that holds
 //! `.gemini`. Each project has a directory under `.gemini/tmp/` (`.cache/.gemini/tmp/` under
-//! the macOS sandbox), named after it or, by older versions, after a hash of its path, with:
+//! the macOS sandbox), with:
 //!
-//! - `.project_root`, the project's path, which the hashed directories lack;
-//! - `chats/session-<time>-<id>.jsonl`, one log per session, or `.json` with the whole
-//!   session, as older versions wrote it;
+//! - `.project_root`, the project's path;
+//! - `chats/session-<time>-<id>.jsonl`, one log per session;
 //! - `chats/<session id>/<agent id>.jsonl`, the logs of the Subagents that the session ran.
 //!
 //! The files are only ever read.
 //!
+//! - **What Gemini CLI took back** is left out: what the user rewound, a request that failed or
+//!   that the user stopped with everything it had led to, and a reply whose calls the user all
+//!   declined. It still tells how the Turn before it ended.
 //! - **Compression.** Gemini CLI compresses a long history into a summary and removes what it
-//!   summarized. The reader keeps the conversation and leaves the summary out.
+//!   summarized. The reader keeps the conversation and leaves the summary out. It also keeps it
+//!   where Gemini CLI writes the whole history again to shorten what tools returned.
 //! - **Subagents** are sessions of their own. Reading one gives its task and conversation, with
 //!   its session id as the scope and no Turns. Reading the session that started it tells only
 //!   that it started and finished. A call that was cut short doesn't name its Subagent, which
-//!   is then told where it started. A Subagent whose call a rewind removed is neither told nor
+//!   is then told where it started. A Subagent whose call was taken back is neither told nor
 //!   listed, and neither is what it started. One that no call names was taken back when it
-//!   started between what the rewind removed and what came after the rewind.
+//!   started between what was taken back and what came after that.
 //! - **A Turn** ends when the model answers without calling a tool, when a request fails, or
 //!   when Gemini CLI stops, for example because the user cancelled. One that was cut short ends
 //!   as interrupted at the next prompt. Until then it stays open, as while Gemini CLI is working.
 //! - **A slash command** can call a tool and show notices and errors, which Gemini CLI logs like
 //!   the model's calls and its own errors. That leaves the Turn as it ended, and starts none. A
-//!   skill belongs to the Turn of the prompt that follows it. In some older sessions such a call
-//!   looks like one of the model's, and is read as that.
+//!   skill belongs to the Turn of the prompt that follows it.
 //! - A shell command that the user ran with `!` is left out.
 
 mod chat;

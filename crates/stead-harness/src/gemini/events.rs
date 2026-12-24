@@ -29,9 +29,6 @@ const STOPPED: &[&str] = &[
     "Sending this message (",
 ];
 
-/// How the errors of requests to the model start.
-const API_ERROR: &str = "[API Error:";
-
 /// The tool that loads a skill.
 const ACTIVATE_SKILL: &str = "activate_skill";
 
@@ -51,8 +48,6 @@ const INJECTED: &[&str] = &[
     "- **Workspace Directories:**",
     // A shell command that the user ran with `!`, and what it printed.
     "I ran the following shell command:\n```sh\n",
-    // The model answered with nothing that older versions could use.
-    "System: Please continue.",
 ];
 
 /// The events of the session that `file` logs as `chat`. Of the Subagents it started, they only
@@ -64,16 +59,12 @@ pub(super) fn map(project: &Project, file: &ChatFile, chat: &Chat) -> Vec<Sessio
             .parent_dir
             .is_some()
             .then(|| SubagentScope::new(&file.id)),
-        // A Subagent's own Subagents are logged beside it, under the main session's id.
-        subagents_dir: file
-            .parent_dir
-            .clone()
-            .unwrap_or_else(|| dir_name(&file.id)),
+        subagents_dir: file.subagents_dir(),
         told: HashSet::new(),
         events: Vec::new(),
         turn: None,
         prompt: None,
-        by_slash_commands: HashSet::new(),
+        is_prompt_taken_back: false,
         for_next_turn: Vec::new(),
     };
     mapper.chat(chat);
@@ -143,27 +134,72 @@ struct Mapper<'a> {
     turn: Option<Turn>,
     /// The last message that the user sent.
     prompt: Option<Value>,
-    /// The ids of the calls that slash commands made.
-    by_slash_commands: HashSet<String>,
-    /// Those of them that the next Turn reports, with where they were logged.
+    /// Whether Gemini CLI took back a prompt since, so that what it shows is about that one.
+    is_prompt_taken_back: bool,
+    /// The calls of slash commands that the next Turn reports, with where they were logged.
     for_next_turn: Vec<(Source, Value)>,
 }
 
 impl Mapper<'_> {
     fn chat(&mut self, chat: &Chat) {
-        let messages: Vec<&Value> = chat.messages().collect();
-        for (index, message) in messages.iter().enumerate() {
+        // Gemini CLI takes back what it sent the model. What it showed the user happened anyway.
+        let is_gone = |message: &Value, is_taken_back: bool| {
+            is_taken_back && matches!(message["type"].as_str(), Some("user" | "gemini"))
+        };
+        let messages: Vec<&Value> = chat
+            .log()
+            .filter(|&(message, is_taken_back)| !is_gone(message, is_taken_back))
+            .map(|(message, _)| message)
+            .collect();
+        let mut later = &messages[..];
+        for (message, is_taken_back) in chat.log() {
+            if is_gone(message, is_taken_back) {
+                self.taken_back(message);
+                continue;
+            }
+            later = &later[1..];
             let Some(source) = Source::of(message) else {
                 continue;
             };
             match message["type"].as_str() {
                 Some("user") if self.scope.is_some() => self.task(&source, message),
                 Some("user") => self.user_message(&source, message),
-                Some("gemini") => self.reply(&source, message, &messages[index + 1..]),
+                Some("gemini") => self.reply(&source, message, later),
                 Some("error") => self.error(&source, text(&message["content"])),
                 Some("info") => self.notice(&source, &text(&message["content"])),
                 _ => {}
             }
+        }
+    }
+
+    /// Notes what a message that Gemini CLI took back says about the Turn, which is all that is
+    /// told of it.
+    fn taken_back(&mut self, message: &Value) {
+        if self.scope.is_some() || self.is_prompt_taken_back {
+            return;
+        }
+        let outcome = if message["type"] == "gemini" {
+            // The user declined what the model wanted to do.
+            if !are_cancelled(&calls(message)) {
+                return;
+            }
+            Some(TurnOutcome::Interrupted)
+        } else if !responses(&message["content"]).is_empty() {
+            return;
+        } else if continues(message, self.prompt.as_ref()) {
+            // The Turn went on until then.
+            None
+        } else if user_content(message).is_empty() {
+            return;
+        } else {
+            self.is_prompt_taken_back = true;
+            self.prompt = None;
+            self.for_next_turn
+                .retain(|(_, call)| call["name"] != ACTIVATE_SKILL);
+            Some(TurnOutcome::Interrupted)
+        };
+        if let Some(turn) = &mut self.turn {
+            turn.outcome = outcome.map(|outcome| turn.outcome.take().unwrap_or(outcome));
         }
     }
 
@@ -179,6 +215,7 @@ impl Mapper<'_> {
     /// Notes that the Turn now goes to `source`, starting one if none is open. `outcome` is how
     /// it ended if nothing more comes, or `None` while Gemini CLI has more to do.
     fn turn_goes_on(&mut self, source: &Source, outcome: Option<TurnOutcome>) {
+        self.is_prompt_taken_back = false;
         if self.turn.is_none() {
             self.emit(source, EventKind::TurnStarted);
         }
@@ -188,27 +225,23 @@ impl Mapper<'_> {
         });
     }
 
-    /// Maps an error that Gemini CLI showed. It logs those of slash commands too, which say
-    /// nothing about a Turn that is over.
+    /// Whether what Gemini CLI shows now can be about the Turn. It logs what slash commands show
+    /// too, which says nothing about a Turn that is over.
+    fn is_working(&self) -> bool {
+        let turn = self.turn.as_ref();
+        !self.is_prompt_taken_back && turn.is_some_and(|turn| turn.outcome.is_none())
+    }
+
+    /// Maps an error that Gemini CLI showed.
     fn error(&mut self, source: &Source, error: String) {
-        let ends_turn = self.turn.as_ref().is_some_and(|turn| match turn.outcome {
-            None => true,
-            Some(TurnOutcome::Interrupted) => false,
-            // Older versions log a reply before they find out that it was cut off.
-            Some(_) => error.starts_with(API_ERROR),
-        });
-        if ends_turn {
+        if self.is_working() {
             self.turn_goes_on(source, Some(TurnOutcome::Failed { error }));
         }
     }
 
     /// Maps a notice that Gemini CLI showed. Most say nothing about the Turn.
     fn notice(&mut self, source: &Source, notice: &str) {
-        let is_open = self
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.outcome.is_none());
-        if is_open && says_stopped(notice) {
+        if self.is_working() && says_stopped(notice) {
             self.turn_goes_on(source, Some(TurnOutcome::Interrupted));
         }
     }
@@ -257,10 +290,7 @@ impl Mapper<'_> {
         let responses = responses(&message["content"]);
         if !responses.is_empty() {
             if let Some(turn) = &mut self.turn
-                && !responses.iter().all(|response| {
-                    let id = response["id"].as_str();
-                    id.is_some_and(|id| self.by_slash_commands.contains(id))
-                })
+                && !responses.iter().all(is_by_slash_command)
             {
                 turn.last_source = source.clone();
             }
@@ -297,12 +327,9 @@ impl Mapper<'_> {
         let thoughts = thoughts(message);
         let calls = calls(message);
         let is_silent = text.is_empty() && thoughts.is_empty();
-        let by_commands = self.slash_command_calls(source, is_silent, &calls, later);
-        let is_by_command = |call: &Value| {
-            call["id"]
-                .as_str()
-                .is_some_and(|id| by_commands.contains(id))
-        };
+        // A Subagent gets no commands.
+        let is_main = self.scope.is_none();
+        let is_by_command = |call: &Value| is_main && is_by_slash_command(call);
         // A skill is activated for the prompt that follows, but logged with the reply before it.
         let (for_next_turn, calls): (Vec<_>, Vec<_>) = calls.into_iter().partition(|call| {
             is_by_command(call) && (self.turn.is_none() || call["name"] == ACTIVATE_SKILL)
@@ -318,10 +345,7 @@ impl Mapper<'_> {
                 (!text.is_empty()).then_some(TurnOutcome::Completed)
             } else {
                 // Gemini CLI stops once the user cancelled every call.
-                own_calls
-                    .iter()
-                    .all(|call| call["status"] == "cancelled")
-                    .then_some(TurnOutcome::Interrupted)
+                are_cancelled(own_calls).then_some(TurnOutcome::Interrupted)
             };
             self.turn_goes_on(source, outcome);
         }
@@ -334,7 +358,6 @@ impl Mapper<'_> {
                 (ended_at.unwrap_or_else(|| source.clone()), call)
             })
             .collect();
-        self.by_slash_commands.extend(by_commands);
         for (number, thought) in thoughts.into_iter().enumerate() {
             let reasoning_id = ReasoningId::new(format!("{id}:{number}"));
             let started = EventKind::ReasoningStarted {
@@ -365,58 +388,6 @@ impl Mapper<'_> {
         for (source, call) in calls {
             self.tool_call(&source, &call, later);
         }
-    }
-
-    /// The ids of the calls of one reply that a slash command such as `/my-skill` or
-    /// `/setup-github` made, and not the model.
-    ///
-    /// Gemini CLI gives such a call the id `<tool>-<ms>-<random hex>` and adds it to the reply
-    /// before it, or to an empty one of its own when it logged a notice since. Versions before
-    /// 0.29 gave the model's calls ids like that too, where the API sent none, so something else
-    /// has to show that a command made it. Without that it counts as the model's. `is_silent`
-    /// tells that the reply has no text and no thoughts.
-    fn slash_command_calls(
-        &self,
-        source: &Source,
-        is_silent: bool,
-        calls: &[Value],
-        later: &[&Value],
-    ) -> HashSet<String> {
-        // A Subagent gets no commands.
-        if self.scope.is_some() {
-            return HashSet::new();
-        }
-        let candidates: Vec<(&str, i64, &Value)> = calls
-            .iter()
-            .filter_map(|call| {
-                let id = call["id"].as_str()?;
-                Some((id, made_at(id, call["name"].as_str()?)?, call))
-            })
-            .collect();
-        // The model calls a tool while its reply streams in, before the reply is logged. Older
-        // versions add the calls of the replies after it to the same message, so only the
-        // first call tells.
-        let is_after = |source: &Source| {
-            candidates
-                .first()
-                .zip(source.timestamp)
-                .is_some_and(|((_, made_at, _), logged)| *made_at > logged.unix_millis())
-        };
-        let after_reply = is_after(source);
-        // Nor does it call one after the Turn ended.
-        let after_turn = is_silent
-            && self
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn.outcome.is_some() && is_after(&turn.last_source));
-        candidates
-            .into_iter()
-            .filter(|(_, _, call)| {
-                // The model only acts in a Turn.
-                self.turn.is_none() || after_reply || after_turn || has_stand_in(call, later)
-            })
-            .map(|(id, _, _)| id.to_owned())
-            .collect()
     }
 
     fn tool_call(&mut self, source: &Source, call: &Value, later: &[&Value]) {
@@ -565,13 +536,12 @@ impl Mapper<'_> {
             .collect();
         unnamed.sort_by_key(|&(started, id, _)| (started, id));
         for (started, agent, chat) in unnamed {
-            let (Some(first), Some(last)) = (chat.messages().next(), chat.messages().next_back())
-            else {
+            // One that was cancelled can have taken back all it was told.
+            let mut log = chat.log().filter_map(|(message, _)| Source::of(message));
+            let Some(first) = log.next() else {
                 continue;
             };
-            let (Some(first), Some(last)) = (Source::of(first), Source::of(last)) else {
-                continue;
-            };
+            let last = log.next_back().unwrap_or_else(|| first.clone());
             if !self.told.insert(agent.to_owned()) {
                 continue;
             }
@@ -641,27 +611,51 @@ fn parts(content: &Value) -> Vec<Value> {
     }
 }
 
-/// When a call was made, in Unix milliseconds, if its id is `<tool>-<ms>-<random hex>`. A
-/// cancelled call of the model can have `<tool>-<ms>-<index>`.
-fn made_at(id: &str, tool: &str) -> Option<i64> {
-    let (millis, random) = id.strip_prefix(tool)?.strip_prefix('-')?.split_once('-')?;
-    let is_random = random.len() > 3 && random.bytes().all(|byte| byte.is_ascii_hexdigit());
-    millis.parse().ok().filter(|_| is_random)
+/// Whether a slash command such as `/my-skill` or `/setup-github` made a call, and not the
+/// model. `call` can also be the response to one.
+///
+/// Gemini CLI gives such a call the id `<tool>-<ms>-<random hex>` and adds it to the reply before
+/// it, or to an empty one of its own when it logged a notice since. A cancelled call of the model
+/// can have `<tool>-<ms>-<index>`.
+fn is_by_slash_command(call: &Value) -> bool {
+    let (Some(id), Some(name)) = (call["id"].as_str(), call["name"].as_str()) else {
+        return false;
+    };
+    let rest = id
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-'));
+    rest.and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(millis, random)| {
+            millis.parse::<u64>().is_ok()
+                && random.len() > 3
+                && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
-/// Whether a message after the call `call` holds what Gemini CLI shows the model in its place,
-/// which it only does for a skill that a slash command activated.
-fn has_stand_in(call: &Value, later: &[&Value]) -> bool {
-    call["name"] == ACTIVATE_SKILL
-        && later
-            .iter()
-            // Up to the user's next message.
-            .take_while(|it| it["type"] != "user" || !responses(&it["content"]).is_empty())
-            .flat_map(|message| parts(&message["content"]))
-            .any(|part| {
-                let shown = &part["functionCall"];
-                is_stand_in(shown) && shown["name"] == call["name"] && shown["args"] == call["args"]
-            })
+/// Whether the user cancelled every call of a reply, after which Gemini CLI stops.
+fn are_cancelled<'a>(calls: impl IntoIterator<Item = &'a Value>) -> bool {
+    let mut calls = calls.into_iter().peekable();
+    calls.peek().is_some() && calls.all(|call| call["status"] == "cancelled")
+}
+
+/// Whether Gemini CLI logs a message for the user alone and never sends it to the model: a
+/// notice or error, or the empty reply that holds a slash command's call.
+pub(super) fn is_for_user_only(message: &Value) -> bool {
+    match message["type"].as_str() {
+        Some("user") => false,
+        Some("gemini") => {
+            let calls = message["toolCalls"].as_array();
+            calls.is_some_and(|calls| !calls.is_empty() && calls.iter().all(is_by_slash_command))
+                && text(&message["content"]).is_empty()
+        }
+        _ => true,
+    }
+}
+
+/// Whether a message is a prompt that Gemini CLI takes for a command when it resumes the session,
+/// and so leaves out of its history.
+pub(super) fn is_left_out_on_resume(message: &Value) -> bool {
+    message["type"] == "user" && text(&message["content"]).trim().starts_with(['/', '?'])
 }
 
 /// Whether a `functionCall` stands for a call that is logged under another id. It has no id, or
