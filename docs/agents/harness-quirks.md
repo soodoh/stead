@@ -81,6 +81,24 @@ All of these are **[docs]**.
 - A scheduled wake-up is in no list of running work, only in its own tool result. **[T3]**
 - Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
 
+## Codex
+
+These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agent is under [Particular agents](#particular-agents).
+
+- **Sessions:** a revert starts a new rollout, `rollout-<time>-<session>_<rollout>.jsonl`, and leaves the old one as it is. It numbers its records from the cut, so the ordinals of what it discarded are used again, and it is dated from the revert, not from the session's start. A revert to before the session's first Turn doesn't name the old rollout at all. **[docs]** 0.180.0, `thread-store/src/local/revert_thread.rs` and `paginated_fork.rs`
+- **Sessions:** the process that writes a session holds a lock on `thread-writer-locks/<session>.lock`. **[tested]** 0.180.0
+- **Sessions:** `codex migrate-rollouts --apply` rewrites older rollouts with numbered records. A Subagent without a compaction gets a `subagent_history_start_ordinal` past its last record, so Codex and stead's reader show nothing of it. A fork of a Subagent gets no `history_base`, so stead's reader also shows what it copied from the Subagent's parent. **[docs]** 0.180.0, `thread-store/src/local/rollout_migration.rs`, `rollout_migration/canonicalizer.rs` and `publish.rs`
+- **Turns:** Codex before 0.100 stores no start or end of a Turn, only `turn_aborted`. **[docs]** `core/src/rollout/policy.rs` at 0.98.0 and 0.100.0
+- **Turns:** a `!` command in an idle session is stored with the start and end of a Turn. **[docs]** 0.180.0, `core/src/tasks/user_shell.rs`
+- **Turns:** `thread_rolled_back.num_turns` counts the user's messages. Compactions and `!` commands after the last of them go with it. **[docs]** 0.110.0 and 0.180.0, `tui/src/app_backtrack.rs` and `core/src/context_manager/history.rs`
+- **Turns:** the TUI counts only the prompts it shows. Core and app-server also count a `/review`, which leaves a `user` message for the model and no `user_message` event. **[docs]** 0.110.0, `core/src/tasks/review.rs` and `app-server-protocol/src/protocol/thread_history.rs`
+- **Tools:** up to 0.140, a rollout by default says only in the output the model gets that a command failed. The part before `Output:` has a line `Process exited with code N` for `exec_command` and `Exit code: N` for `shell_command`. `shell` gives JSON with `metadata.exit_code`. A call that was rejected, aborted or never started gets a fixed text instead. **[docs]** 0.80.0, 0.110.0 and 0.140.0, `core/src/tools/` (`mod.rs`, `events.rs`, `parallel.rs`, `handlers/`) and `rollout/policy.rs`
+- **Subagents:** an older Subagent's rollout starts with a copy of its parent's history, up to its own first Turn. **[tested]** 0.110.0
+- **Subagents:** the reviewer of `/review` is a session with a `parent_thread_id`, but no record of the parent names it. **[docs]** 0.180.0, `core/src/codex_delegate.rs`
+- **Subagents:** in multi-agent v2, a task is a `response_item` of type `agent_message` whose text starts with `Message Type: NEW_TASK`. Its payload is readable if the parent called the tool from Code Mode, or directly with an empty `encrypted_function_args`. Other direct calls encrypt it. **[docs]** 0.180.0, `protocol/src/protocol.rs`, `core/src/context/inter_agent_message.rs`, `core/src/tools/router.rs` and `core/src/tools/handlers/multi_agents_v2.rs`
+- **Subagents:** older versions store a v2 task differently: 0.130 as an `assistant` message whose text is JSON with `author`, `recipient`, `content` and `trigger_turn`, and 0.140 as an `inter_agent_communication` record with those fields. **[docs]** 0.130.0 and 0.140.0, `protocol/src/protocol.rs` and `core/src/session/mod.rs`
+- **Subagents:** a v2 Subagent's rollout can start with records copied from its parent. Its own start at `subagent_history_start_ordinal`, and Codex doesn't show the ones before. A fork of the Subagent continues that rollout without repeating the ordinal. **[docs]** 0.180.0, `core/src/agent/history.rs` and `thread-store/src/local/thread_history_materialization.rs`
+
 ## pi
 
 - **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**

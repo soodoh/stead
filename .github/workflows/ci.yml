@@ -70,7 +70,9 @@ jobs:
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-harness/src/codex/store.rs
             crates/stead-harness/src/copilot.rs
+            crates/stead-harness/tests/codex_reader.rs
             crates/stead-harness/tests/copilot_reader.rs
             crates/stead-holder
             crates/stead-vt # native code
