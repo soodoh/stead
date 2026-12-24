@@ -2,13 +2,16 @@
 
 use serde_json::{Value, json};
 use stead_harness::claude::ClaudeReader;
-use stead_harness::event::{Anchor, EventKind, NativeSessionId, PlanContent, ToolKind};
+use stead_harness::event::{
+    Anchor, EventKind, NativeSessionId, PlanContent, SubagentOutcome, ToolKind,
+};
 use stead_harness::reader::{FlagReason, GrowthCheck, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
     Home, SESSION, after, agent_result, agent_session, assistant, command_output, launched, meta,
-    millis, outline, prompt, queued, subagent_record, summary, text, tool_result, tool_use,
+    millis, outline, over_sdk, prompt, queued, subagent_record, summary, text, tool_result,
+    tool_use, written_by,
 };
 use crate::session_checks::{check_growth, check_home};
 
@@ -397,11 +400,11 @@ fn a_notification_that_names_no_call_ends_the_subagent_it_names() {
                 "<task-notification>\n<task-id>{task}</task-id>\n<status>completed</status>\n<summary>Agent \"Bg\" completed</summary>\n<result>All good</result>\n</task-notification>"
             );
             if !while_working {
-                return prompt(uuid, second, &note);
+                return written_by("2.1.45", prompt(uuid, second, &note));
             }
             let mut record = queued(uuid, "", second, &note);
             record["attachment"]["commandMode"] = json!("task-notification");
-            record
+            written_by("2.1.45", record)
         };
         let home = Home::new();
         let resume = json!({"description": "Bg", "resume": "abc"});
@@ -477,9 +480,12 @@ fn the_notifications_of_older_versions_are_not_the_users_message() {
     let note = agent_notification("abc", "completed");
     assert_eq!(
         read_after_background_work(vec![
-            prompt("n1", 6, &note),
-            prompt("n2", 7, BASH_NOTIFICATION),
-            prompt("n3", 8, &agent_notification("def", "failed")),
+            written_by("2.0.76", prompt("n1", 6, &note)),
+            written_by("2.0.76", prompt("n2", 7, BASH_NOTIFICATION)),
+            written_by(
+                "2.0.76",
+                prompt("n3", 8, &agent_notification("def", "failed"))
+            ),
         ]),
         ["ended toolu_1 completed @n1", "ended toolu_2 failed @n3"]
     );
@@ -497,9 +503,10 @@ fn notifications_that_share_a_record_each_end_their_subagent() {
         "<task-notification>\n<task-id>b0123</task-id>\n<output-file>/tmp/b0123.output</output-file>\n<status>completed</status>\n<summary>Background command \"ls\" completed</summary>\n</task-notification>\nRead the output file to retrieve the result: /tmp/b0123.output".to_owned(),
         task_notification("def", "killed", "Half"),
     ];
-    for notes in [old, newer] {
+    for (version, notes) in [("2.0.76", old), ("2.1.10", newer)] {
+        let record = prompt("n1", 6, &notes.join("\n"));
         assert_eq!(
-            read_after_background_work(vec![prompt("n1", 6, &notes.join("\n"))]),
+            read_after_background_work(vec![written_by(version, record)]),
             ["ended toolu_1 completed @n1", "ended toolu_2 stopped @n1"]
         );
     }
@@ -515,15 +522,17 @@ fn what_the_user_typed_beside_a_notification_is_their_message() {
         format!("Look\n{note}\nhere"),
     ] {
         assert_eq!(
-            read_after_background_work(vec![prompt("n1", 6, &joined)]),
+            read_after_background_work(vec![written_by("2.1.10", prompt("n1", 6, &joined))]),
             [ended, "turn_started @n1", "user Look\nhere @n1"],
             "{joined}"
         );
-        // The user took the queue back into the input and sent it while Claude was working.
+        // The user took the queue back into the input and sent it while Claude was working. Old
+        // versions didn't record the mode.
         let mut sent = queued("n1", "", 6, &joined);
         sent["attachment"]["source_uuid"] = json!(null);
+        sent["attachment"]["commandMode"] = json!(null);
         assert_eq!(
-            read_after_background_work(vec![sent]),
+            read_after_background_work(vec![written_by("2.0.76", sent)]),
             [ended, "turn_started @n1", "user Look\nhere @n1"],
             "{joined}"
         );
@@ -533,19 +542,61 @@ fn what_the_user_typed_beside_a_notification_is_their_message() {
     let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ""}});
     with_image["message"]["content"] = json!([{"type": "text", "text": note}, image]);
     assert_eq!(
-        read_after_background_work(vec![with_image]),
+        read_after_background_work(vec![written_by("2.1.10", with_image)]),
         [ended, "turn_started @n1", "user ? @n1"]
     );
 }
 
 #[test]
 fn a_notification_the_user_quotes_stays_in_their_message() {
-    let quoted = task_notification("abc", "completed", "Good");
-    let mut message = prompt("u2", 6, &format!("What is this?\n{quoted}"));
-    message["origin"] = json!({"kind": "human"});
-    let lines = read_after_background_work(vec![message]);
-    assert_eq!(lines[0], "turn_started @u2");
-    assert!(lines[1].contains(&quoted), "{lines:?}");
+    let note = task_notification("abc", "completed", "Good");
+    let turn = |text: &str| vec!["turn_started @u2".to_owned(), format!("user {text} @u2")];
+    for text in [
+        format!("What is this?\n{note}"),
+        format!("{note}\nWhat is this?"),
+        note.clone(),
+    ] {
+        let mut typed = prompt("u2", 6, &text);
+        typed["origin"] = json!({"kind": "human"});
+        // Claude Code names no origin for what comes over the SDK or while it is working.
+        for message in [
+            typed,
+            written_by("2.1.353", prompt("u2", 6, &text)),
+            written_by("2.1.353", over_sdk(prompt("u2", 6, &text))),
+            written_by("2.1.353", queued("x1", "u2", 6, &text)),
+            written_by("2.1.100", queued("x1", "u2", 6, &text)),
+        ] {
+            assert_eq!(
+                read_after_background_work(vec![message.clone()]),
+                turn(&text),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_prompt_over_the_sdk_that_looks_like_claude_codes_own_record_is_the_users() {
+    for text in [
+        "<bash-input>ls</bash-input>",
+        "<user-memory-input>Use tabs</user-memory-input>",
+        "(no content)",
+        "[Request interrupted by user] Why does it say this?",
+        "<local-command-stdout>hi</local-command-stdout>",
+        "<command-name>/x</command-name>",
+    ] {
+        assert_eq!(
+            read_after_background_work(vec![over_sdk(prompt("u2", 6, text))]),
+            ["turn_started @u2".to_owned(), format!("user {text} @u2")]
+        );
+    }
+    // It is also a prompt that a rewind can lead to.
+    let text = "[Request interrupted by user] Why?";
+    let lines = read_after_a_rewind(vec![after(Some("a1"), over_sdk(prompt("u3", 4, text)))]);
+    assert_eq!(
+        lines,
+        ["turn_started @u3".to_owned(), format!("user {text} @u3")]
+    );
 }
 
 #[test]
@@ -554,9 +605,98 @@ fn a_result_that_quotes_a_notification_does_not_change_how_its_subagent_ended() 
     let result = format!("It wrote </status> and:\n{quoted}\nThat is all.");
     let note = task_notification("abc", "completed", &result);
     assert_eq!(
-        read_after_background_work(vec![prompt("n1", 6, &note)]),
+        read_after_background_work(vec![written_by("2.1.10", prompt("n1", 6, &note))]),
         ["ended toolu_1 completed @n1"]
     );
+}
+
+#[test]
+fn a_notification_that_an_sdk_session_stored_without_an_origin_ends_its_subagent() {
+    // Claude Code 2.1.83 to 2.1.109 recorded the origin only in the TUI.
+    let note = task_notification("abc", "completed", "Good");
+    let stuck = "<task-notification>\n<task-id>b0123</task-id>\n<summary>Background command \"ls\" appears to be waiting for interactive input</summary>\n</task-notification>\nLast output:\nContinue? [y/n]\n\nThe command is likely blocked on an interactive prompt.";
+    for version in ["2.1.14", "2.1.83", "2.1.109"] {
+        assert_eq!(
+            read_after_background_work(vec![
+                written_by(version, prompt("n1", 6, &note)),
+                written_by(version, prompt("n2", 7, stuck)),
+            ]),
+            ["ended toolu_1 completed @n1"],
+            "{version}"
+        );
+        // It is stored alone, so what is beside it says that the user quoted it.
+        let question = format!("What is this?\n{note}");
+        let lines =
+            read_after_background_work(vec![written_by(version, prompt("u2", 6, &question))]);
+        assert_eq!(lines[1], format!("user {question} @u2"), "{version}");
+    }
+}
+
+/// How the two Subagents ended, the second as failed, when Claude Code `version` wrote `written`
+/// as the result and in the summary.
+fn told_by(version: &str, written: &str, while_working: bool) -> (Option<String>, Option<String>) {
+    let home = Home::new();
+    let notification = |uuid: &str, second, call: &str, status: &str| {
+        let note = format!(
+            "<task-notification>\n<tool-use-id>{call}</tool-use-id>\n<status>{status}</status>\n<summary>Agent \"Bg\" failed: {written}</summary>\n<result>{written}</result>\n<usage><tool_uses>0</tool_uses></usage>\n</task-notification>"
+        );
+        let record = if while_working {
+            let mut record = queued(uuid, "", second, &note);
+            record["attachment"]["commandMode"] = json!("task-notification");
+            record
+        } else {
+            let mut record = prompt(uuid, second, &note);
+            record["origin"] = json!({"kind": "task-notification"});
+            record
+        };
+        written_by(version, record)
+    };
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Go"),
+            tool_use("a1", 1, "toolu_1", "Agent", json!({"description": "One"})),
+            launched("r1", 2, "toolu_1", "abc"),
+            tool_use("a2", 3, "toolu_2", "Agent", json!({"description": "Two"})),
+            launched("r2", 4, "toolu_2", "def"),
+            notification("n1", 5, "toolu_1", "completed"),
+            notification("n2", 6, "toolu_2", "failed"),
+        ],
+    );
+    let mut told = (None, None);
+    for event in home.read(None) {
+        if let EventKind::SubagentFinished {
+            outcome, result, ..
+        } = event.event.kind
+        {
+            match outcome {
+                SubagentOutcome::Failed { error } => told.1 = Some(error),
+                _ => told.0 = result,
+            }
+        }
+    }
+    told
+}
+
+#[test]
+fn what_a_notification_tells_is_what_the_subagent_wrote() {
+    let answer = "Use Vec<String> && return, not &lt;b&gt;";
+    let error = format!("Agent \"Bg\" failed: {answer}");
+    let escaped = "Use Vec&lt;String&gt; &amp;&amp; return, not &amp;lt;b&amp;gt;";
+    // Claude Code escapes them since 2.1.90.
+    for (version, written) in [
+        ("2.1.89", answer),
+        ("2.1.90", escaped),
+        ("2.1.353", escaped),
+    ] {
+        for while_working in [false, true] {
+            assert_eq!(
+                told_by(version, written, while_working),
+                (Some(answer.to_owned()), Some(error.clone())),
+                "{version}"
+            );
+        }
+    }
 }
 
 #[test]

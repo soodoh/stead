@@ -137,6 +137,18 @@ fn record(kind: &str, uuid: &str, second: u32) -> Value {
     })
 }
 
+/// Gives `record` the version of Claude Code that wrote it.
+pub fn written_by(version: &str, mut record: Value) -> Value {
+    record["version"] = json!(version);
+    record
+}
+
+/// Marks `record` as a prompt that came over the SDK.
+pub fn over_sdk(mut record: Value) -> Value {
+    record["promptSource"] = json!("sdk");
+    record
+}
+
 pub fn prompt(uuid: &str, second: u32, text: &str) -> Value {
     let mut record = record("user", uuid, second);
     record["message"] = json!({"role": "user", "content": text});

@@ -171,8 +171,9 @@ fn is_prompt(value: &Value) -> bool {
         Some("user") => {
             !holds_tool_result(value)
                 && !is_added_by_claude(value)
-                && !output_text(&value["message"]["content"])
-                    .starts_with("[Request interrupted by user")
+                && (is_sent_over_sdk(value)
+                    || !output_text(&value["message"]["content"])
+                        .starts_with("[Request interrupted by user"))
         }
         Some("system") => value["subtype"] == "local_command",
         _ => false,
@@ -433,6 +434,12 @@ pub(super) fn is_added_by_claude(value: &Value) -> bool {
     ]
     .iter()
     .any(|flag| value[*flag] == true)
+}
+
+/// Whether the record is a prompt that came over the SDK, stored as it was sent. A slash command
+/// has no such mark, because Claude Code stores it with tags.
+pub(super) fn is_sent_over_sdk(value: &Value) -> bool {
+    value["promptSource"] == "sdk"
 }
 
 /// Whether the record is Claude Code saying that there is nothing to say.

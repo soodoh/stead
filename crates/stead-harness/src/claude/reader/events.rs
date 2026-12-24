@@ -16,7 +16,7 @@ use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 use crate::tool_output::output_text;
 
-use super::notification::{self, Notification};
+use super::notification::{Format, Notification};
 use super::store::Agent;
 use super::transcript::{self, Record};
 
@@ -46,6 +46,9 @@ const ASIDES: &[&str] = &[
 
 /// The origin of a message that is a notification.
 const NOTIFICATION: &str = "task-notification";
+
+/// The origin of a message that is the user's.
+const HUMAN: &str = "human";
 
 /// What Claude Code writes when there is nothing to say, as after a `#` line.
 const NO_CONTENT: &str = "(no content)";
@@ -199,7 +202,7 @@ impl Mapper<'_> {
                 if is_command_output(content) {
                     self.command_output(&at, content);
                 } else {
-                    self.prompt(&at, None, &Value::String(content.to_owned()));
+                    self.prompt(&at, None, typed_content(&Value::from(content)));
                 }
             }
             Some("attachment" | "system" | "progress") => {}
@@ -289,8 +292,11 @@ impl Mapper<'_> {
             }
             return;
         }
+        // Whatever it looks like, what came over the SDK is what the user sent.
+        let over_sdk = transcript::is_sent_over_sdk(value);
         let origin = value["origin"]["kind"].as_str();
-        let (notifications, typed) = self.take_notifications(origin, content);
+        let origin = origin.or(over_sdk.then_some(HUMAN));
+        let (notifications, typed) = self.take_notifications(value, origin, content);
         if !notifications.is_empty() || origin == Some(NOTIFICATION) {
             self.settle(at);
             for notification in &notifications {
@@ -301,10 +307,10 @@ impl Mapper<'_> {
             return;
         };
         let text = text_of(content);
-        if text == NO_CONTENT || ASIDES.iter().any(|start| text.starts_with(start)) {
+        if !over_sdk && (text == NO_CONTENT || ASIDES.iter().any(|start| text.starts_with(start))) {
             return;
         }
-        let interrupted = text.starts_with("[Request interrupted by user");
+        let interrupted = !over_sdk && text.starts_with("[Request interrupted by user");
         if !self.has_turns() {
             // Whoever wrote it, what a Subagent is told is its task.
             if !interrupted {
@@ -313,36 +319,41 @@ impl Mapper<'_> {
             return;
         }
         // Messages from other agents are not the user's.
-        if origin.is_some_and(|origin| origin != "human") {
+        if origin.is_some_and(|origin| origin != HUMAN) {
             return;
         }
         if interrupted {
             return self.cut_off(at, TurnOutcome::Interrupted);
         }
+        let prompt_id = value["promptId"].as_str().map(str::to_owned);
+        if over_sdk {
+            return self.prompt(at, prompt_id, wire::echoed_content(content.clone()));
+        }
         if is_command_output(&text) {
             return self.command_output(at, &text);
         }
-        let prompt_id = value["promptId"].as_str().map(str::to_owned);
-        self.prompt(at, prompt_id, content);
+        self.prompt(at, prompt_id, typed_content(content));
     }
 
-    /// Splits a message's content into the notifications in it and what the user typed, if
-    /// anything. `origin` says who wrote the message, where Claude Code recorded that.
+    /// Splits the content of the message in `record` into the notifications in it and what the
+    /// user typed, if anything. `origin` says who wrote the message, where that is known.
     fn take_notifications<'v>(
         &self,
+        record: &Value,
         origin: Option<&str>,
         content: &'v Value,
     ) -> (Vec<Notification<'v>>, Option<Value>) {
+        let format = Format::of(record);
         match origin {
-            Some(NOTIFICATION) => (notification::take(content).0, None),
-            // Versions that joined them recorded no origin, and never sent one to a Subagent.
-            None if self.has_turns() => notification::take(content),
+            Some(NOTIFICATION) => (format.notes(content), None),
+            // Versions that recorded no origin never sent one to a Subagent.
+            None if self.has_turns() => format.take(content),
             _ => (Vec::new(), Some(content.clone())),
         }
     }
 
     /// What the user sent, which starts a Turn unless it is part of the running one.
-    fn prompt(&mut self, at: &At, prompt_id: Option<String>, content: &Value) {
+    fn prompt(&mut self, at: &At, prompt_id: Option<String>, content: Vec<ContentBlock>) {
         self.settle(at);
         let same_prompt = self
             .turn
@@ -353,10 +364,6 @@ impl Mapper<'_> {
             self.cut_off(at, TurnOutcome::Interrupted);
         }
         self.start_turn(at, prompt_id);
-        let content = match typed_command(&text_of(content)) {
-            Some(typed) => vec![ContentBlock::text(typed)],
-            None => wire::echoed_content(content.clone()),
-        };
         self.user_message(at, content);
     }
 
@@ -371,12 +378,15 @@ impl Mapper<'_> {
     /// A message or notification that arrived while Claude was working.
     fn queued(&mut self, at: &At, value: &Value) {
         let attachment = &value["attachment"];
-        let origin = if attachment["commandMode"] == NOTIFICATION {
-            Some(NOTIFICATION)
-        } else {
-            attachment["origin"]["kind"].as_str()
+        // Versions that record the mode have one of its own for notifications.
+        let origin = match attachment["commandMode"].as_str() {
+            Some(NOTIFICATION) => Some(NOTIFICATION),
+            mode => {
+                let origin = attachment["origin"]["kind"].as_str();
+                origin.or(mode.map(|_| HUMAN))
+            }
         };
-        let (notifications, typed) = self.take_notifications(origin, &attachment["prompt"]);
+        let (notifications, typed) = self.take_notifications(value, origin, &attachment["prompt"]);
         for notification in &notifications {
             self.notification(at, notification);
         }
@@ -622,11 +632,11 @@ impl Mapper<'_> {
         let outcome = match notification.status() {
             Some("completed") => SubagentOutcome::Completed,
             Some("failed") => SubagentOutcome::Failed {
-                error: notification.summary().unwrap_or_default().to_owned(),
+                error: notification.summary().unwrap_or_default(),
             },
             _ => SubagentOutcome::Stopped,
         };
-        let result = notification.result().map(str::to_owned);
+        let result = notification.result();
         let mut ended = vec![call_scope(&call)];
         if let Some(run) = self.runs.get(&call) {
             ended.extend(self.run_agents.get(run).into_iter().flatten().cloned());
@@ -676,6 +686,14 @@ fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let (_, rest) = text.split_once(&format!("<{tag}>"))?;
     let (inner, _) = rest.rsplit_once(&format!("</{tag}>"))?;
     Some(inner.trim())
+}
+
+/// What the user typed, given the content of the record that Claude Code made of it.
+fn typed_content(content: &Value) -> Vec<ContentBlock> {
+    match typed_command(&text_of(content)) {
+        Some(typed) => vec![ContentBlock::text(typed)],
+        None => wire::echoed_content(content.clone()),
+    }
 }
 
 /// What the user typed for a slash command, which Claude records with tags.

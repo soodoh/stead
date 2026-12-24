@@ -5,6 +5,19 @@
 
 use serde_json::Value;
 
+use crate::capabilities::HarnessVersion;
+use crate::tool_output::output_text;
+
+/// The first version that stores each note in a record of its own.
+const APART: HarnessVersion = HarnessVersion::new(2, 1, 14);
+
+/// The first version whose results and summaries have `&`, `<` and `>` escaped.
+const ESCAPED: HarnessVersion = HarnessVersion::new(2, 1, 90);
+
+/// The first version that names the origin of every note it stores. The TUI's have had one since
+/// 2.1.83, but those of a session driven over the SDK have not.
+const NAMED: HarnessVersion = HarnessVersion::new(2, 1, 110);
+
 /// The tag around a note: for anything in the background, or in Claude Code 2.0.60 to 2.0.76, for
 /// a Subagent and for a command.
 const TAGS: [&str; 3] = [
@@ -19,8 +32,20 @@ const POINTERS: [&str; 2] = [
     "Full transcript available at: ",
 ];
 
-/// One note, without the tag around it.
-pub(super) struct Notification<'a>(&'a str);
+/// How what can follow a note, up to the end of the record, begins.
+const ENDINGS: [&str; 3] = [
+    "Last output:\n",
+    "The remote review produced the following findings:",
+    "Remote review did not produce output",
+];
+
+/// One note.
+pub(super) struct Notification<'a> {
+    /// Without the tag around it.
+    text: &'a str,
+    /// Whether its result and summary are escaped.
+    escaped: bool,
+}
 
 impl<'a> Notification<'a> {
     /// The tool call that started what ended. Older versions don't name it.
@@ -38,24 +63,36 @@ impl<'a> Notification<'a> {
         self.field("status")
     }
 
-    pub(super) fn summary(&self) -> Option<&'a str> {
+    pub(super) fn summary(&self) -> Option<String> {
         self.field("summary")
+            .map(|summary| self.as_written(summary))
     }
 
     /// What the Subagent answered.
-    pub(super) fn result(&self) -> Option<&'a str> {
-        let (_, result) = self.0.split_once(RESULT)?;
+    pub(super) fn result(&self) -> Option<String> {
+        let (_, result) = self.text.split_once(RESULT)?;
         // The answer can quote the closing tag.
         let (result, _) = result.rsplit_once("</result>")?;
-        Some(result.trim()).filter(|result| !result.is_empty())
+        let result = result.trim();
+        (!result.is_empty()).then(|| self.as_written(result))
+    }
+
+    fn as_written(&self, text: &str) -> String {
+        if !self.escaped {
+            return text.to_owned();
+        }
+        // `&` comes last, so that an entity in the text itself stays one.
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
     }
 
     fn field(&self, tag: &str) -> Option<&'a str> {
         // The result comes after the fields and can quote any of them.
         let fields = self
-            .0
+            .text
             .split_once(RESULT)
-            .map_or(self.0, |(fields, _)| fields);
+            .map_or(self.text, |(fields, _)| fields);
         let (_, rest) = fields.split_once(&format!("<{tag}>"))?;
         let (value, _) = rest.split_once(&format!("</{tag}>"))?;
         Some(value.trim())
@@ -64,57 +101,103 @@ impl<'a> Notification<'a> {
 
 const RESULT: &str = "\n<result>";
 
-/// Takes the notes out of a message's content, which is a string or an array of blocks. Returns
-/// them and the content that is left, or `None` when nothing is.
-pub(super) fn take(content: &Value) -> (Vec<Notification<'_>>, Option<Value>) {
-    match content {
-        Value::String(text) => {
-            let (notes, left) = split(text);
-            (notes, left.map(Value::String))
-        }
-        Value::Array(blocks) => {
-            let mut notes = Vec::new();
-            let mut left = Vec::new();
-            for block in blocks {
-                let mut block_left = block.clone();
-                if let Some(text) = block["text"].as_str() {
-                    let (found, text_left) = split(text);
-                    notes.extend(found);
-                    let Some(text_left) = text_left else {
-                        continue;
-                    };
-                    block_left["text"] = Value::String(text_left);
-                }
-                left.push(block_left);
-            }
-            let left = (notes.is_empty() || !left.is_empty()).then_some(Value::Array(left));
-            (notes, left)
-        }
-        _ => (Vec::new(), Some(content.clone())),
-    }
+/// How the version that wrote a record stored notes. A record that names no version counts as a
+/// new one's.
+pub(super) struct Format {
+    version: Option<HarnessVersion>,
 }
 
-/// The notes in `text`, and what the user typed around them, if anything.
-fn split(text: &str) -> (Vec<Notification<'_>>, Option<String>) {
-    let mut notes = Vec::new();
-    let mut typed = Vec::new();
-    let mut rest = text;
-    while let Some((before, note, after)) = next(rest) {
-        typed.push(before);
-        notes.push(Notification(note));
-        rest = without_pointer(after);
+impl Format {
+    pub(super) fn of(record: &Value) -> Self {
+        let version = record["version"].as_str();
+        Self {
+            version: version.and_then(|version| HarnessVersion::parse(version).ok()),
+        }
     }
-    if notes.is_empty() {
-        return (notes, Some(text.to_owned()));
+
+    fn is_before(&self, version: &HarnessVersion) -> bool {
+        self.version.as_ref().is_some_and(|own| own < version)
     }
-    typed.push(rest);
-    let typed: Vec<&str> = typed
-        .into_iter()
-        .map(|part| part.trim_matches('\n'))
-        .filter(|part| !part.trim().is_empty())
-        .collect();
-    let left = (!typed.is_empty()).then(|| typed.join("\n"));
-    (notes, left)
+
+    /// The notes in the content of a record that is known to hold only them.
+    pub(super) fn notes<'a>(&self, content: &'a Value) -> Vec<Notification<'a>> {
+        self.split(content).0
+    }
+
+    /// Takes the notes out of the content of a record that doesn't say whose it is. Returns them
+    /// and what the user said, or `None` when they said nothing.
+    pub(super) fn take<'a>(&self, content: &'a Value) -> (Vec<Notification<'a>>, Option<Value>) {
+        let users = || (Vec::new(), Some(content.clone()));
+        if !self.is_before(&NAMED) {
+            return users();
+        }
+        let (notes, left) = self.split(content);
+        if notes.is_empty() || self.is_before(&APART) {
+            return (notes, left);
+        }
+        // Someone who quotes a note says something about it.
+        let is_note = left.is_none_or(|left| {
+            let left = output_text(&left);
+            ENDINGS.iter().any(|ending| left.starts_with(ending))
+        });
+        if is_note { (notes, None) } else { users() }
+    }
+
+    /// Splits a message's content, which is a string or an array of blocks, into the notes in it
+    /// and the content that is left, or `None` when nothing is.
+    fn split<'a>(&self, content: &'a Value) -> (Vec<Notification<'a>>, Option<Value>) {
+        match content {
+            Value::String(text) => {
+                let (notes, left) = self.split_text(text);
+                (notes, left.map(Value::String))
+            }
+            Value::Array(blocks) => {
+                let mut notes = Vec::new();
+                let mut left = Vec::new();
+                for block in blocks {
+                    let mut block_left = block.clone();
+                    if let Some(text) = block["text"].as_str() {
+                        let (found, text_left) = self.split_text(text);
+                        notes.extend(found);
+                        let Some(text_left) = text_left else {
+                            continue;
+                        };
+                        block_left["text"] = Value::String(text_left);
+                    }
+                    left.push(block_left);
+                }
+                let left = (notes.is_empty() || !left.is_empty()).then_some(Value::Array(left));
+                (notes, left)
+            }
+            _ => (Vec::new(), Some(content.clone())),
+        }
+    }
+
+    /// The notes in `text`, and the text around them, if any.
+    fn split_text<'a>(&self, text: &'a str) -> (Vec<Notification<'a>>, Option<String>) {
+        let mut notes = Vec::new();
+        let mut around = Vec::new();
+        let mut rest = text;
+        while let Some((before, note, after)) = next(rest) {
+            around.push(before);
+            notes.push(Notification {
+                text: note,
+                escaped: !self.is_before(&ESCAPED),
+            });
+            rest = without_pointer(after);
+        }
+        if notes.is_empty() {
+            return (notes, Some(text.to_owned()));
+        }
+        around.push(rest);
+        let around: Vec<&str> = around
+            .into_iter()
+            .map(|part| part.trim_matches('\n'))
+            .filter(|part| !part.trim().is_empty())
+            .collect();
+        let left = (!around.is_empty()).then(|| around.join("\n"));
+        (notes, left)
+    }
 }
 
 /// The text before the first note, the note, and the text after it.
@@ -130,7 +213,8 @@ fn next(text: &str) -> Option<(&str, &str, &str)> {
             .map(|tag| (start, format!("<{tag}>"), format!("</{tag}>")))
             .find(|(_, open, _)| line.starts_with(open))
     })?;
-    // A result can quote whole notes. If it quotes a tag alone, the last closing one ends it.
+    // An unescaped result can quote whole notes, so the tags are counted. One that quotes a tag
+    // alone at the start of a line throws the count off, and the note ends too early or too late.
     let mut depth = 1;
     let mut end = None;
     for (place, line) in lines {
