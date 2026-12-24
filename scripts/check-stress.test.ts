@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { selectTestBinaries, type TestBinary } from "./check-stress.ts";
+import {
+	selectTestBinaries,
+	stressFilterset,
+	type TestBinary,
+} from "./check-stress.ts";
 
 const binary = (crate: string, name: string, root = `${name}.rs`) => ({
 	package: crate,
@@ -73,4 +77,22 @@ test("a file included by #[path] also selects the binaries including it", () => 
 	expect(
 		select(["crates/protocol/tests/protocol_fixtures/script.rs"], sources),
 	).toEqual([serverFixtures, clientFixtures]);
+});
+
+test("the filterset names each binary with its crate", () => {
+	expect(stressFilterset([serverFixtures, clientFixtures, hold])).toBe(
+		"(binary_id(protocol::protocol_fixtures) + binary_id(client::protocol_fixtures) + binary_id(daemon::hold))",
+	);
+});
+
+test("the filterset leaves a pure test out of the binary listed for it", () => {
+	const replay = binary("harness", "replay");
+	const pure = [
+		{ package: "harness", binary: "replay", test: "every_cut_resumes" },
+		{ package: "daemon", binary: "serve", test: "parses" },
+	];
+	expect(stressFilterset([hold, replay], pure)).toBe(
+		"(binary_id(daemon::hold) + binary_id(harness::replay))" +
+			" - (binary_id(harness::replay) & test(=every_cut_resumes))",
+	);
 });
