@@ -1130,3 +1130,94 @@ fn an_untested_version_is_noticed_once_and_still_runs() {
     command(&mut adapter, "cmd-1", CommandBody::Interrupt);
     assert_eq!(written(&mut adapter).1["request"]["subtype"], "interrupt");
 }
+
+// --- Mid-stream resume ---------------------------------------------------------------------
+
+#[test]
+fn resuming_mid_stream_across_subagent_usage_limit_and_reset_matches() {
+    let mut start = costing(0.5);
+    command(&mut start, "cmd-1", CommandBody::FreshSession);
+    let (_, clear_line) = written(&mut start);
+    let lines = [
+        agent_call("toolu_a"),
+        task_started("task-a", "toolu_a"),
+        from_subagent(
+            "task-a",
+            "toolu_a",
+            "00000000-0000-4000-8000-000000000011",
+            json!({"type": "text", "text": "49 — done"}),
+        ),
+        task_notification("task-a", "toolu_a", "completed", "49"),
+        message_start("claude-haiku-5-5"),
+        message_delta([2, 1100, 451, 4]),
+        refusal("0bec21ec-3f29-48aa-a83a-b73e82f7eb7e"),
+        result([2, 1100, 451, 4], 0.75),
+        title_changed("Heron notes"),
+        conversation_reset(&clear_line["uuid"]),
+        init_of(NEW_SESSION),
+    ];
+    let records: Vec<Vec<u8>> = lines
+        .iter()
+        .map(|line| format!("{line}\n").into_bytes())
+        .collect();
+    let bytes = records.concat();
+
+    let mut uninterrupted = start.clone();
+    uninterrupted.feed_output(OutputStream::Stdout, &bytes);
+    let expected = uninterrupted.drain_outputs();
+    assert!(
+        expected.iter().any(|out| matches!(
+            out,
+            stead_harness::adapter::AdapterOutput::Event {
+                event: Event {
+                    kind: EventKind::UsageLimit { .. },
+                    ..
+                }
+            }
+        )),
+        "{expected:?}"
+    );
+    assert!(
+        expected.iter().any(|out| matches!(
+            out,
+            stead_harness::adapter::AdapterOutput::Event {
+                event: Event {
+                    kind: EventKind::SessionSwitched {
+                        cause: SwitchCause::FreshSession,
+                        ..
+                    },
+                    ..
+                }
+            }
+        )),
+        "{expected:?}"
+    );
+
+    for split in 0..=records.len() {
+        let mut adapter = start.clone();
+        for record in &records[..split] {
+            adapter.feed_output(OutputStream::Stdout, record);
+        }
+        let mut actual = adapter.drain_outputs();
+        let mut restored = restart(&adapter);
+        for record in &records[split..] {
+            restored.feed_output(OutputStream::Stdout, record);
+        }
+        actual.extend(restored.drain_outputs());
+        assert_eq!(actual, expected, "resuming at record {split}");
+    }
+
+    let inside_character = |split: &usize| bytes[*split] & 0b1100_0000 == 0b1000_0000;
+    let splits = (0..bytes.len()).filter(|split| split % 17 == 0 || inside_character(split));
+    for split in splits {
+        let mut adapter = start.clone();
+        adapter.feed_output(OutputStream::Stdout, &bytes[..split]);
+        let mut restored = restart(&adapter);
+        restored.feed_output(OutputStream::Stdout, &bytes[split..]);
+        assert_eq!(
+            restored.drain_outputs(),
+            expected,
+            "resuming at byte {split}"
+        );
+    }
+}

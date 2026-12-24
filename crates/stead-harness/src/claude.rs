@@ -54,7 +54,8 @@ use usage::Usage;
 /// Drives one Claude Code process.
 ///
 /// Create a new adapter for every process, including one that resumes a session. It opens
-/// with the control protocol's `initialize` request, ready to be written.
+/// with `initialize`, `apply_flag_settings` (turning off `autoContinueAtUsageLimit`), and
+/// `get_usage`, ready to be written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaudeAdapter {
     session_id: NativeSessionId,
@@ -779,16 +780,10 @@ impl ClaudeAdapter {
                         ToolCallStatus::Completed
                     };
                     let call_id = ToolCallId::new(tool_use_id);
-                    let todo = self
-                        .open_calls
-                        .iter()
-                        .find(|call| call.call_id == call_id)
-                        .and_then(|call| call.todo.clone())
-                        .filter(|_| status == ToolCallStatus::Completed);
-                    let output = content.as_ref().map(tools::output_text);
-                    self.finish_call(call_id, status, content, scope, anchor);
-                    if let Some(todo) = todo {
-                        let output = output.unwrap_or_default();
+                    let (todo, output) = self.finish_call(call_id, status, content, scope, anchor);
+                    if status == ToolCallStatus::Completed
+                        && let Some(todo) = todo
+                    {
                         let result = user.tool_use_result.as_ref();
                         self.report_todos(todo, &output, result, scope, anchor);
                     }
@@ -806,12 +801,21 @@ impl ClaudeAdapter {
         result: Option<Value>,
         scope: Option<&SubagentScope>,
         anchor: Option<&Anchor>,
-    ) {
-        self.open_calls.retain(|call| call.call_id != call_id);
+    ) -> (Option<TodoCall>, String) {
+        let mut todo = None;
+        self.open_calls.retain(|call| {
+            if call.call_id == call_id {
+                todo = todo.take().or_else(|| call.todo.clone());
+                false
+            } else {
+                true
+            }
+        });
         // Claude reports a tool's output only once the tool is done.
         let delta = result.as_ref().map(tools::output_text).unwrap_or_default();
         if !delta.is_empty() {
             let call_id = call_id.clone();
+            let delta = delta.clone();
             self.emit(scope, anchor, EventKind::ToolOutputDelta { call_id, delta });
         }
         let finished = EventKind::ToolCallFinished {
@@ -820,6 +824,7 @@ impl ClaudeAdapter {
             result,
         };
         self.emit(scope, anchor, finished);
+        (todo, delta)
     }
 
     /// Fails the open calls that `ended` selects, which will never get a result.
