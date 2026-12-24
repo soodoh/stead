@@ -18,6 +18,6 @@ uuid = { version = "1.29.3", default-features = false, features = ["std", "v5"] 
 
 [dev-dependencies]
 # `tests/readers.rs` finds the reader impls in `src`.
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "rt"] }
