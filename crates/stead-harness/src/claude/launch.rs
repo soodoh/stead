@@ -28,8 +28,7 @@ const WIRE_FLAGS: &[&str] = &[
 ];
 
 /// The variable that makes the ask tool tell the model when to give options a preview, and in
-/// which format. Without it the tool still takes previews, but says nothing about them. It has
-/// no flag. The Agent SDK sets it from its `toolConfig.askUserQuestion.previewFormat`.
+/// which format. Without it the tool still takes previews, but says nothing about them.
 const QUESTION_PREVIEWS: (&str, &str) = ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "markdown");
 
 /// Builds the launch spec for the session `own_id` that the adapter was created for.

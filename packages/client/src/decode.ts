@@ -322,10 +322,10 @@ function decodeQuestionPrompt(value: unknown): QuestionPrompt | undefined {
 	}
 	const header = decodeOptionalString(value.header);
 	const choices = decodeArray(value.choices, decodeQuestionChoice);
-	const start = decodeOptional(value.default, decodePromptDefault);
+	const preset = decodeOptional(value.default, decodePromptDefault);
 	const min = decodeOptional(value.min_choices, decodeU32);
 	const max = decodeOptional(value.max_choices, decodeU32);
-	if (!header.ok || choices === undefined || !start.ok || !min.ok || !max.ok) {
+	if (!header.ok || choices === undefined || !preset.ok || !min.ok || !max.ok) {
 		return undefined;
 	}
 	return {
@@ -336,7 +336,7 @@ function decodeQuestionPrompt(value: unknown): QuestionPrompt | undefined {
 		multi_select: value.multi_select,
 		free_text: value.free_text,
 		required: value.required,
-		...(start.value !== undefined ? { default: start.value } : {}),
+		...(preset.value !== undefined ? { default: preset.value } : {}),
 		...(min.value !== undefined ? { min_choices: min.value } : {}),
 		...(max.value !== undefined ? { max_choices: max.value } : {}),
 	};

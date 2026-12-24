@@ -141,8 +141,9 @@ pub struct QuestionAnswer {
     /// The options the user selected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected: Vec<OptionId>,
-    /// The user's own text, where [`Question::free_text`] allows it. An empty text is still an
-    /// answer.
+    /// The user's own text, where [`Question::free_text`] allows it. The check takes an empty
+    /// text for an answer, because clearing what a dialog starts with is one. A Harness that
+    /// has no use for blank text may take it for a skipped question, as Claude does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
@@ -231,7 +232,7 @@ impl Question {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnswerError {
-    /// The Harness doesn't wait for an answer to a question with that request id.
+    /// The Harness has no open question with that request id.
     NotOpen,
     /// An answer is to a question that the request doesn't have.
     UnknownQuestion {

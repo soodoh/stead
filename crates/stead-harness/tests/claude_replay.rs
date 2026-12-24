@@ -297,7 +297,9 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     // Claude writes HTML instead when the launch asks for that.
                     assert!(!preview.contains("<pre"), "{name}: {option:?}");
                 }
+                // It names the format that only the launch could have told it.
                 let reply = assistant_text(&events).to_lowercase();
+                assert!(reply.contains("markdown"), "{name}: {reply:?}");
                 assert!(reply.contains("rust"), "{name}: {reply:?}");
             }
             "plan_mode" => {

@@ -567,7 +567,7 @@ impl ClaudeAdapter {
             } => {
                 let ask = self.ask(&request_id)?;
                 self.check_answers(&request_id, &answers)
-                    .map_err(|error| format!("Claude's question is still open: {error}"))?;
+                    .map_err(|error| format!("Claude didn't get that answer: {error}"))?;
                 let answer = ask
                     .answered(&answers, self.marks_unanswered)
                     .ok_or("That doesn't answer what Claude asked")?;
