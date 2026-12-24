@@ -96,6 +96,13 @@ agy speaks ACP v1 only.
 - **Background work:** cancelling a prompt also stops its Subagents and background tasks. **[docs]**
 - **Background work:** agy sometimes loses the wake for a finished command. T3 gives up after 30 minutes. **[T3]**
 
+## OpenCode 1.x
+
+- `opencode run` without `--auto` rejects every permission request. **[tested]** 1.19.6
+- The `task` tool runs in the background only with `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`. **[docs]** 1.19.6
+- `opencode run` exits once its session is idle, even with a background Subagent still to report. A run attached to `opencode serve` leaves it running. **[docs]** 1.19.6 for the exit, **[tested]** for the server
+- A background Subagent's report is a user message of synthetic text that begins `<task id=`, and it starts a new Turn in an idle session. **[tested]** 1.19.6
+
 ## Generic ACP
 
 - **Instructions:** `systemPrompt: {mode: "append", …}` is standard, but allowed only where the agent advertises `sessionCapabilities.systemPrompt`. `claude-agent-acp` and `codex-acp` do. OpenCode and Gemini CLI don't. **[docs]**

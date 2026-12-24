@@ -58,7 +58,7 @@ fn is_in_turn(body: &Body) -> bool {
 fn turn_part(message: &Message) -> Option<&Body> {
     matches!(
         message.body,
-        Body::User(_) | Body::Assistant(_) | Body::Idle(_)
+        Body::User(_) | Body::Report | Body::Assistant(_) | Body::Idle(_)
     )
     .then_some(&message.body)
 }
@@ -295,7 +295,7 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
-                Body::Quiet => {}
+                Body::Report | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),
                     raw: raw.clone(),
@@ -310,7 +310,8 @@ impl Teller<'_> {
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the
             // user spoke next. After a call the user turned down, a prompt from before that step
-            // ended was sent while opencode worked, so only a later one ends it. Where the
+            // ended was sent while opencode worked, so only a later one ends it. A Subagent's
+            // report that came after the model answered starts a Turn of its own. Where the
             // messages end, only an answer ends it, or for a Subagent the call that waited for it
             // or a later prompt above it: opencode may still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
@@ -324,6 +325,10 @@ impl Teller<'_> {
                             Some(stopped) => next.created >= stopped,
                             None => abandoned || answered,
                         }
+                    }
+                    Some(next) if matches!(next.body, Body::Report) => {
+                        matches!(&message.body, Body::Assistant(step) if is_answer(step)
+                            && step.completed_at.is_some_and(|at| at <= next.created))
                     }
                     Some(_) => false,
                     None => {
@@ -353,7 +358,7 @@ impl Teller<'_> {
     /// Whether opencode's process died during a step, going by when the next one was made. A step
     /// that is still running has no other after it, though it can have a queued prompt.
     fn is_abandoned(&self, step: &Assistant, next_step: Option<i64>) -> bool {
-        !step.completed && (!self.source.being_written || next_step.is_some())
+        step.completed_at.is_none() && (!self.source.being_written || next_step.is_some())
     }
 
     /// Whether it is a Subagent that a tool call showed to be over, and hasn't gone on since.

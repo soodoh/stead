@@ -1,10 +1,10 @@
 //! The opencode session reader, over databases rebuilt from the sessions recorded in
-//! `fixtures/opencode/<version>/`. `cargo xtask record-harness opencode session` records them,
-//! with the opencode on `PATH`.
+//! `fixtures/opencode/<version>/`. `cargo xtask record-harness opencode <scenario>` records
+//! them, with the opencode on `PATH`.
 //!
 //! A fixture has one record per line: `{"schema":…}` creates a table and `{"<table>":{…}}` is
-//! one row of it. `session.events.jsonl` beside it pins what every session reads as. After a
-//! deliberate change to them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/session` and
+//! one row of it. `<scenario>.events.jsonl` beside it pins what every session reads as. After a
+//! deliberate change to them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and
 //! review the diff.
 
 mod opencode_home;
@@ -25,7 +25,7 @@ use stead_harness::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
 };
 
-use crate::opencode_home::{Home, V1, V2, fixture};
+use crate::opencode_home::{Home, V1, V2, fixture, recordings};
 use crate::session_checks::{check_home, check_session};
 
 impl Home {
@@ -1385,7 +1385,7 @@ fn a_fork_point_names_a_message_the_original_reads_as_events() {
 #[test]
 fn sessions_2x_has_not_brought_over_yet_are_read_from_1x() {
     let home = Home::recorded(V2);
-    home.load(V1);
+    home.load(V1, "session");
     home.execute(
         "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
          INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"sessions\"}')",
@@ -1589,6 +1589,159 @@ fn reading_a_log_that_lost_its_shm_file_leaves_the_home_as_it_was() {
     assert_eq!(left.files(), before);
 }
 
+/// The 1.x home of `scenario`, and its top-level session. Every session in it passes the shared
+/// checks.
+fn recorded_1x(scenario: &str) -> (Home, NativeSessionId) {
+    let home = Home::scenario(V1, scenario);
+    check_home(&home.reader());
+    let main = home
+        .discover()
+        .into_iter()
+        .find(|session| session.parent.is_none())
+        .unwrap();
+    (home, main.session_id)
+}
+
+/// How each Subagent that a read of `session` tells of finished.
+fn subagent_outcomes(home: &Home, session: &NativeSessionId) -> Vec<SubagentOutcome> {
+    finished(home, session)
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect()
+}
+
+fn failed_calls(events: &[SessionEvent]) -> Vec<Option<Value>> {
+    events
+        .iter()
+        .filter_map(|SessionEvent { event, .. }| match &event.kind {
+            EventKind::ToolCallFinished {
+                status: ToolCallStatus::Failed,
+                result,
+                ..
+            } => Some(result.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_recorded_1x_rejection_ends_its_turn_as_interrupted() {
+    let (home, main) = recorded_1x("rejected");
+    let events = home.read(&main);
+
+    assert_eq!(
+        outcomes(&events),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    assert_eq!(failed_calls(&events), [Some(json!(REJECTED))]);
+    let told = shape(&events);
+    let ended = told
+        .iter()
+        .position(|kind| kind == "turn_finished")
+        .unwrap();
+    assert_eq!(told[ended - 1], "tool_call_finished");
+    assert_eq!(told[ended + 1], "turn_started");
+}
+
+#[test]
+fn a_recorded_1x_rejection_stops_the_subagent_and_its_parent_goes_on() {
+    let (home, main) = recorded_1x("rejected-subagent");
+    let events = home.read(&main);
+
+    assert_eq!(subagent_outcomes(&home, &main), [SubagentOutcome::Stopped]);
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+    let (_, child) = home.main_and_child();
+    assert_eq!(failed_calls(&home.read(&child)), [Some(json!(REJECTED))]);
+}
+
+#[test]
+fn a_recorded_1x_kill_stops_the_subagent_and_interrupts_the_turn() {
+    let (home, main) = recorded_1x("killed");
+    let events = home.read(&main);
+
+    assert_eq!(
+        outcomes(&events),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    assert_eq!(subagent_outcomes(&home, &main), [SubagentOutcome::Stopped]);
+    // The call that opencode died in never got a result.
+    assert_eq!(failed_calls(&events), [None]);
+}
+
+#[test]
+fn a_recorded_1x_background_subagents_report_starts_another_turn() {
+    let (home, main) = recorded_1x("background");
+    let events = home.read(&main);
+
+    assert_eq!(
+        outcomes(&events),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    assert_eq!(
+        subagent_outcomes(&home, &main),
+        [SubagentOutcome::Completed]
+    );
+    // The report is opencode's own, not a prompt.
+    assert_eq!(prompts(&events).len(), 1);
+    let told = shape(&events);
+    let ended = told
+        .iter()
+        .position(|kind| kind == "turn_finished")
+        .unwrap();
+    let next = told
+        .iter()
+        .rposition(|kind| kind == "turn_started")
+        .unwrap();
+    assert!(ended < next, "{told:?}");
+}
+
+/// Adds the report of a background Subagent to a 1.x session, as opencode 1.19.6 words it.
+fn report_in_1x(home: &Home, session: &NativeSessionId, time: i64) {
+    let message = json!({"role": "user", "time": {"created": time}});
+    let part = json!({
+        "type": "text", "synthetic": true,
+        "text": "<task id=\"ses_child\" state=\"completed\">\n</task>",
+    });
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_report', '{session}', {time}, {time}, '{message}'); \
+         INSERT INTO part VALUES \
+         ('prt_report', 'msg_report', '{session}', {time}, {time}, '{part}')"
+    ));
+}
+
+#[test]
+fn a_1x_report_that_came_while_a_step_answered_stays_in_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    let step = json!({
+        "role": "assistant", "finish": "stop",
+        "time": {"created": time + 1, "completed": time + 3},
+    });
+    say_in_1x(&home, &main, "working", time + 1, &step);
+    report_in_1x(&home, &main, time + 2);
+    answer_in_1x(&home, &main, "answer", time + 4);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_report_that_is_yet_to_be_answered_marks_the_session_as_being_written() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let time = now();
+    report_in_1x(&home, &main, time);
+    set_1x_updated(&home, time);
+
+    let sessions = home.discover();
+    let found = sessions.iter().find(|session| session.session_id == main);
+    assert!(found.unwrap().being_written);
+}
+
 fn event_lines(home: &Home) -> String {
     let mut lines = String::new();
     let mut sessions = home.discover();
@@ -1604,22 +1757,22 @@ fn event_lines(home: &Home) -> String {
 
 #[test]
 fn recorded_events_match() {
-    let mut versions = vec![V1.to_owned(), V2.to_owned()];
+    let mut recordings = recordings();
     // Rewriting one fixture's events leaves the others alone, stale or not.
     if let Ok(name) = std::env::var("UPDATE_HARNESS_EVENTS") {
-        let version = name.strip_suffix("/session").unwrap().to_owned();
-        let pinned = fixture(&version).with_extension("events.jsonl");
-        fs::write(pinned, event_lines(&Home::recorded(&version))).unwrap();
-        versions = vec![version];
+        let (version, scenario) = name.split_once('/').unwrap();
+        let pinned = fixture(version, scenario).with_extension("events.jsonl");
+        fs::write(pinned, event_lines(&Home::scenario(version, scenario))).unwrap();
+        recordings = vec![(version.to_owned(), scenario.to_owned())];
     }
-    for version in versions {
-        let pinned = fixture(&version).with_extension("events.jsonl");
+    for (version, scenario) in recordings {
+        let pinned = fixture(&version, &scenario).with_extension("events.jsonl");
         let expected =
             fs::read_to_string(&pinned).unwrap_or_else(|err| panic!("{}: {err}", pinned.display()));
         assert_eq!(
-            event_lines(&Home::recorded(&version)),
+            event_lines(&Home::scenario(&version, &scenario)),
             expected,
-            "{version}"
+            "{version}/{scenario}"
         );
     }
 }
