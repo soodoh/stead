@@ -10,8 +10,8 @@ use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLin
 use stead_harness::time::Timestamp;
 
 use crate::home::{
-    Home, SESSION, after, age, agent_result, agent_session, millis, outline, prompt,
-    subagent_record, summary, text, tool_use,
+    Home, SESSION, after, age, agent_result, agent_session, command_output, millis, outline,
+    prompt, subagent_record, summary, text, tool_use,
 };
 
 const FORK: &str = "33333333-3333-4333-8333-333333333333";
@@ -344,48 +344,25 @@ fn a_subagent_of_a_call_that_was_rewound_is_not_listed() {
 #[test]
 fn a_subagent_from_before_a_compaction_is_still_listed() {
     let home = Home::new();
+    let mut boundary = after(None, command_output("b1", 4, ""));
+    boundary["subtype"] = json!("compact_boundary");
+    boundary["logicalParentUuid"] = json!("r1");
     home.session(
         SESSION,
         &[
             after(None, prompt("u1", 0, "One")),
             after(Some("u1"), tool_use("a1", 1, "toolu_1", "Agent", json!({}))),
             after(Some("a1"), agent_result("r1", 3, "toolu_1", "abc")),
-            // Older versions wrote no boundary before the summary.
-            after(None, summary("m1", 5, "What was said")),
+            boundary,
+            after(Some("b1"), summary("m1", 5, "What was said")),
             after(Some("m1"), prompt("u2", 6, "Go on")),
         ],
     );
     home.subagent(
         None,
         "abc",
-        &json!(null),
+        &json!({"toolUseId": "toolu_1"}),
         &[subagent_record("abc", text("s1", 2, "msg_s", "Fine"))],
     );
     assert_eq!(discover(&home).len(), 2);
-}
-
-#[test]
-fn a_subagent_whose_metadata_names_no_call_is_linked_by_its_call() {
-    let home = Home::new();
-    let mut records = vec![
-        after(None, prompt("u1", 0, "One")),
-        after(Some("u1"), tool_use("a1", 1, "toolu_1", "Agent", json!({}))),
-        after(Some("a1"), agent_result("r1", 3, "toolu_1", "abc")),
-    ];
-    home.session(SESSION, &records);
-    home.subagent(
-        None,
-        "abc",
-        &json!(null),
-        &[subagent_record("abc", text("s1", 2, "msg_s", "Fine"))],
-    );
-    let link = ParentLink {
-        session_id: NativeSessionId::new(SESSION),
-        subagent: Some(SubagentScope::new("toolu_1")),
-    };
-    assert_eq!(discover(&home)[1].parent, Some(link));
-    // A rewind takes it back with its call.
-    records.push(after(None, prompt("u2", 5, "Again")));
-    home.session(SESSION, &records);
-    assert_eq!(discover(&home).len(), 1);
 }

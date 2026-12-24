@@ -230,6 +230,43 @@ pub fn launched(uuid: &str, second: u32, call: &str, agent: &str) -> Value {
     record
 }
 
+/// The result of a call that failed with `output`. Claude Code stores what it has of the error
+/// beside it.
+pub fn failed_result(uuid: &str, second: u32, call: &str, output: &str) -> Value {
+    let mut record = tool_result(uuid, second, call, output);
+    record["message"]["content"][0]["is_error"] = json!(true);
+    record["toolUseResult"] = json!(format!("Error: {output}"));
+    record
+}
+
+/// What Claude Code gives as the result of a call that was refused.
+pub const REJECTED: &str = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.";
+
+/// The result of a call that was running when the user interrupted the Turn.
+pub fn interrupted_result(uuid: &str, second: u32, call: &str) -> Value {
+    let output = format!(
+        "{REJECTED} Correction to the text above: this call was stopped while running, not refused before it ran."
+    );
+    let mut record = failed_result(uuid, second, call, &output);
+    record["toolUseResult"] = json!("User rejected tool use");
+    record
+}
+
+/// Marks `record` as one that holds only notifications.
+pub fn notifying(mut record: Value) -> Value {
+    record["origin"] = json!({"kind": "task-notification"});
+    record["promptSource"] = json!("system");
+    record
+}
+
+/// Notifications that came while Claude was working.
+pub fn queued_notification(uuid: &str, second: u32, text: &str) -> Value {
+    let mut record = queued(uuid, "", second, text);
+    record["attachment"]["commandMode"] = json!("task-notification");
+    record["attachment"]["origin"] = json!({"kind": "task-notification"});
+    record
+}
+
 /// The summary that a compacted conversation goes on from.
 pub fn summary(uuid: &str, second: u32, text: &str) -> Value {
     let mut record = prompt(uuid, second, text);

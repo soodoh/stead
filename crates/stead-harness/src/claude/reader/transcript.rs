@@ -6,16 +6,88 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::capabilities::HarnessVersion;
 use crate::jsonl;
 use crate::time::Timestamp;
 use crate::tool_output::output_text;
 
+use super::notification::{self, Note};
+
 /// How much of a file the growth check reads at first.
 const CHUNK: u64 = 64 * 1024;
+
+/// The oldest Claude Code whose sessions are read.
+const OLDEST: HarnessVersion = HarnessVersion::new(2, 1, 346);
+
+/// Whose conversation a transcript holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owner {
+    Session,
+    Subagent,
+}
+
+/// What tells that a Claude Code older than [`OLDEST`] wrote any record of the transcript, or
+/// `None` when nothing does. That counts for every record, also for one that a rewind took back or
+/// that a Fork copied.
+pub(super) fn outdated(path: &Path, owner: Owner) -> io::Result<Option<String>> {
+    /// The parts of a line that tell its version. The rest is skipped, which is much faster than
+    /// parsing it.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stamp {
+        uuid: Option<Value>,
+        version: Option<Value>,
+        is_sidechain: Option<Value>,
+    }
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || line.pop() != Some(b'\n') {
+            return Ok(None);
+        }
+        let Ok(stamp) = serde_json::from_slice::<Stamp>(without_nuls(&line)) else {
+            continue;
+        };
+        if stamp.uuid.is_none() {
+            continue;
+        }
+        if let Some(detail) = stamp.version.as_ref().and_then(older_version) {
+            return Ok(Some(detail));
+        }
+        if owner == Owner::Session && stamp.is_sidechain == Some(Value::Bool(true)) {
+            return Ok(Some(inline_subagent_reason()));
+        }
+    }
+}
+
+/// [`outdated`] for one record.
+pub(super) fn outdated_record(value: &Value, owner: Owner) -> Option<String> {
+    older_version(&value["version"]).or_else(|| {
+        (owner == Owner::Session && value["isSidechain"] == true).then(inline_subagent_reason)
+    })
+}
+
+fn older_version(version: &Value) -> Option<String> {
+    let version = HarnessVersion::parse(version.as_str()?).ok()?;
+    (version < OLDEST).then(|| {
+        format!(
+            "Claude Code {version} wrote part of it, and {OLDEST} is the oldest supported version"
+        )
+    })
+}
+
+fn inline_subagent_reason() -> String {
+    format!(
+        "it holds the records of Subagents, as Claude Code wrote them long before {OLDEST}, \
+         the oldest supported version"
+    )
+}
 
 /// One record of a conversation: a line with a uuid.
 pub(super) struct Record {
@@ -31,6 +103,17 @@ impl Record {
     /// The uuid that the record's events are anchored to.
     pub(super) fn anchor(&self) -> &str {
         anchor(&self.value).unwrap_or(&self.uuid)
+    }
+
+    /// The record that a line is, on its own.
+    fn of(value: Value) -> Option<Self> {
+        let timestamp = timestamp(&value);
+        Some(Self {
+            uuid: uuid(&value)?,
+            timestamp,
+            order: timestamp.map_or(i64::MIN, Timestamp::unix_millis),
+            value,
+        })
     }
 }
 
@@ -137,17 +220,14 @@ pub(super) fn rewound(records: &[Record]) -> Vec<bool> {
             }
         })
         .collect();
-    // Old versions wrote each Subagent's records into the session's transcript, as another chain
-    // with a first record. Such a chain and the session's own take nothing back from each other.
-    let branch = |place: usize, parent| (parent, records[place].value["isSidechain"] == true);
     // The last child of each record that is a prompt or leads in to one.
-    let mut last_branches: HashMap<(Option<usize>, bool), usize> = HashMap::new();
+    let mut last_branches: HashMap<Option<usize>, usize> = HashMap::new();
     let mut leads_to_prompt = vec![false; records.len()];
     for (place, record) in records.iter().enumerate().rev() {
         if let Some(parent) = parents[place]
             && (leads_to_prompt[place] || is_prompt(&record.value))
         {
-            last_branches.entry(branch(place, parent)).or_insert(place);
+            last_branches.entry(parent).or_insert(place);
             if let Some(parent) = parent {
                 leads_to_prompt[parent] |= leads_in(&records[parent].value);
             }
@@ -156,7 +236,7 @@ pub(super) fn rewound(records: &[Record]) -> Vec<bool> {
     let mut rewound = vec![false; records.len()];
     for (place, parent) in parents.into_iter().enumerate() {
         if let Some(parent) = parent {
-            let last = last_branches.get(&branch(place, parent));
+            let last = last_branches.get(&parent);
             rewound[place] = last.is_some_and(|&last| last > place)
                 || parent.is_some_and(|parent| rewound[parent]);
         }
@@ -185,47 +265,43 @@ fn is_prompt(value: &Value) -> bool {
 ///
 /// The start of a compaction doesn't count, because a compaction takes nothing back. It is a
 /// boundary, which names the message it follows or, when the user had Claude summarize from a
-/// message on, the last one before that message. Before Claude Code wrote boundaries, it was the
-/// summary, as another first record.
+/// message on, the last one before that message.
 fn leads_in(value: &Value) -> bool {
     match value["type"].as_str() {
-        Some("user") => is_added_by_claude(value) && value["isCompactSummary"] != true,
+        Some("user") => is_added_by_claude(value),
         Some("attachment") => true,
         Some("system") => value["subtype"] != "compact_boundary",
         _ => false,
     }
 }
 
-/// The tool call that started each Subagent, by the Subagent's id, as the conversation that
-/// started them tells it.
-///
-/// A call's result names the Subagent. While it runs, and when it never got that far, older
-/// versions also name it in the call's progress. A Subagent that a later call goes on with
-/// belongs to the first one.
-pub(super) fn subagent_calls(path: &Path) -> io::Result<HashMap<String, String>> {
-    let mut calls = HashMap::new();
+/// The records with a notification that names one of `ids`, which are calls and Subagents.
+pub(super) fn endings(path: &Path, ids: &BTreeSet<&str>) -> io::Result<Vec<Record>> {
+    let mut endings = Vec::new();
     lines(path, |line| {
-        let Some(value) = parse(line) else {
+        // Parsing is the expensive part, so only lines that can be one are parsed.
+        if !contains(line, b"<task-notification>") {
+            return;
+        }
+        let Some(value) = parse(line).filter(is_notification) else {
             return;
         };
-        let (agent, call) = if value["type"] == "progress" {
-            (&value["data"]["agentId"], &value["parentToolUseID"])
-        } else {
-            let blocks = value["message"]["content"].as_array();
-            let result = blocks
+        let content = match value["type"].as_str() {
+            Some("attachment") => &value["attachment"]["prompt"],
+            _ => &value["message"]["content"],
+        };
+        let is_wanted = notification::notes(content).iter().any(|note| match note {
+            Note::Ended(note) => [note.call(), note.task()]
                 .into_iter()
                 .flatten()
-                .find(|block| block["type"] == "tool_result");
-            let call = result.map_or(&Value::Null, |result| &result["tool_use_id"]);
-            (&value["toolUseResult"]["agentId"], call)
-        };
-        if let (Some(agent), Some(call)) = (agent.as_str(), call.as_str()) {
-            calls
-                .entry(agent.to_owned())
-                .or_insert_with(|| call.to_owned());
+                .any(|id| ids.contains(id)),
+            Note::Stopped(_) => false,
+        });
+        if is_wanted {
+            endings.extend(Record::of(value));
         }
     })?;
-    Ok(calls)
+    Ok(endings)
 }
 
 /// The last item that a Fork copied from the session it was forked from and still holds, as it
@@ -266,22 +342,14 @@ pub(super) fn first(path: &Path) -> io::Result<Option<Record>> {
         if reader.read_until(b'\n', &mut line)? == 0 || line.pop() != Some(b'\n') {
             return Ok(None);
         }
-        if let Some(value) = parse(&line)
-            && let Some(uuid) = uuid(&value)
-        {
-            let timestamp = timestamp(&value);
-            return Ok(Some(Record {
-                uuid,
-                timestamp,
-                order: timestamp.map_or(i64::MIN, Timestamp::unix_millis),
-                value,
-            }));
+        if let Some(record) = parse(&line).and_then(Record::of) {
+            return Ok(Some(record));
         }
     }
 }
 
-/// Whether a Subagent's record at `order` comes before the session's own `record`. At the same
-/// time, the call that starts a Subagent comes first and the result that ends it last.
+/// Whether a record of another transcript at `order` comes before the conversation's own `record`.
+/// At the same time, the call that starts a Subagent comes first and the result that ends it last.
 pub(super) fn precedes(order: i64, record: &Record) -> bool {
     order < record.order || (order == record.order && holds_tool_result(&record.value))
 }
@@ -291,10 +359,18 @@ fn uuid(value: &Value) -> Option<String> {
     value.get("uuid")?.as_str().map(str::to_owned)
 }
 
-/// Parses a line. A file truncated in place and written on can hold NULs before a record.
 fn parse(line: &[u8]) -> Option<Value> {
-    let start = line.iter().position(|&byte| byte != 0)?;
-    jsonl::parse(line[start..].trim_ascii())
+    jsonl::parse(without_nuls(line))
+}
+
+/// The record in a line. A file truncated in place and written on can hold NULs before it.
+fn without_nuls(line: &[u8]) -> &[u8] {
+    let start = line.iter().position(|&byte| byte != 0);
+    line[start.unwrap_or(line.len())..].trim_ascii()
+}
+
+fn contains(line: &[u8], part: &[u8]) -> bool {
+    line.windows(part.len().max(1)).any(|at| at == part)
 }
 
 fn timestamp(value: &Value) -> Option<Timestamp> {
@@ -331,21 +407,15 @@ pub(super) fn records(path: &Path) -> io::Result<Records> {
     let (mut any_line, mut any_json) = (false, false);
     lines(path, |line| {
         any_line |= !line.trim_ascii().is_empty();
+        // Large lines without a uuid, such as `api-request`, are no records of the conversation.
+        if any_json && !contains(line, b"\"uuid\"") {
+            return;
+        }
         let Some(value) = parse(line) else {
             return;
         };
         any_json = true;
-        for value in separated(value) {
-            if let Some(uuid) = uuid(&value) {
-                let timestamp = timestamp(&value);
-                records.push(Record {
-                    uuid,
-                    timestamp,
-                    order: i64::MIN,
-                    value,
-                });
-            }
-        }
+        records.extend(separated(value).into_iter().filter_map(Record::of));
     })?;
     // The growth check looks for an anchor from the end, so the last copy is the one that counts.
     let mut seen = BTreeSet::new();
@@ -354,7 +424,7 @@ pub(super) fn records(path: &Path) -> io::Result<Records> {
     records.reverse();
     let mut order = i64::MIN;
     for record in &mut records {
-        order = order.max(record.timestamp.map_or(i64::MIN, Timestamp::unix_millis));
+        order = order.max(record.order);
         record.order = order;
     }
     Ok(Records {
@@ -442,12 +512,13 @@ pub(super) fn is_sent_over_sdk(value: &Value) -> bool {
     value["promptSource"] == "sdk"
 }
 
-/// Whether the record says where the user sent the prompt from. Versions before about 2.1.170 never
-/// say it.
-pub(super) fn is_sent_by_user(value: &Value) -> bool {
-    value["promptSource"]
-        .as_str()
-        .is_some_and(|source| source != "system")
+/// Whether the record holds only Claude Code's notes about work in the background.
+pub(super) fn is_notification(value: &Value) -> bool {
+    const NOTIFICATION: &str = "task-notification";
+    let attachment = &value["attachment"];
+    value["origin"]["kind"] == NOTIFICATION
+        || attachment["commandMode"] == NOTIFICATION
+        || attachment["origin"]["kind"] == NOTIFICATION
 }
 
 /// Whether the record is Claude Code saying that there is nothing to say.
@@ -465,8 +536,8 @@ pub(super) fn holds_items(value: &Value) -> bool {
         Some("assistant") => !is_placeholder_reply(value),
         Some("attachment") => matches!(
             value["attachment"]["type"].as_str(),
-            // The last two tell how something in the background ended.
-            Some("queued_command" | "async_agent_status" | "task_status")
+            // The last one tells how something in the background ended.
+            Some("queued_command" | "task_status")
         ),
         Some("system") => value["subtype"] == "local_command" && value["content"].is_string(),
         Some("progress") => false,
@@ -474,23 +545,18 @@ pub(super) fn holds_items(value: &Value) -> bool {
     }
 }
 
-/// When the record that `uuid` anchors was written, looking from the end of the file. The outer
-/// value is `None` when the file holds no such record.
-pub(super) fn find(path: &Path, uuid: &str) -> io::Result<Option<Option<Timestamp>>> {
+/// The record that `uuid` anchors, looking from the end of the file.
+pub(super) fn find(path: &Path, uuid: &str) -> io::Result<Option<Record>> {
     for line in Backwards::open(path)? {
         let line = line?;
         // Parsing is the expensive part, so only lines that can be it are parsed.
-        if !line
-            .windows(uuid.len().max(1))
-            .any(|part| part == uuid.as_bytes())
-        {
+        if !contains(&line, uuid.as_bytes()) {
             continue;
         }
-        if let Some(value) = parse(&line)
-            && self::uuid(&value).is_some()
-            && (self::anchor(&value) == Some(uuid) || joined(&value).any(|sent| sent == uuid))
+        if let Some(record) = parse(&line).and_then(Record::of)
+            && (record.anchor() == uuid || joined(&record.value).any(|sent| sent == uuid))
         {
-            return Ok(Some(timestamp(&value)));
+            return Ok(Some(record));
         }
     }
     Ok(None)
@@ -503,7 +569,12 @@ const SKEW_MILLIS: i64 = 10 * 60 * 1000;
 /// Whether the end of the file may hold something after the anchor. In the anchor's own file,
 /// that is what follows the record `after` anchors. In another file, it is what is not older
 /// than `since`.
-pub(super) fn may_have_grown(path: &Path, after: Option<&str>, since: i64) -> io::Result<bool> {
+pub(super) fn may_have_grown(
+    path: &Path,
+    owner: Owner,
+    after: Option<&str>,
+    since: i64,
+) -> io::Result<bool> {
     let (mut items, mut newer) = (false, after.is_some());
     for line in Backwards::open(path)? {
         let Some(value) = parse(&line?) else {
@@ -514,6 +585,10 @@ pub(super) fn may_have_grown(path: &Path, after: Option<&str>, since: i64) -> io
         }
         if after.is_some() && self::anchor(&value) == after {
             break;
+        }
+        // An unsupported record appended after the anchor still has to flag the session.
+        if outdated_record(&value, owner).is_some() {
+            return Ok(true);
         }
         // The message that it was joined with follows it.
         if after.is_some_and(|after| joined(&value).any(|sent| sent == after)) {

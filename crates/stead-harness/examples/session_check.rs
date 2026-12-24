@@ -500,6 +500,7 @@ fn flag_kind(reason: &FlagReason) -> &'static str {
     match reason {
         FlagReason::MissingTranscript => "no transcript",
         FlagReason::Undecodable { .. } => "can't be decoded",
+        FlagReason::Unsupported { .. } => "unsupported version",
         _ => "another reason",
     }
 }
