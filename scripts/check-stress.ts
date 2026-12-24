@@ -1,8 +1,9 @@
 // Stress-runs the integration test binaries whose sources changed since the base commit, so
 // that a racy test fails before it merges instead of passing its one CI run.
 //
-// The base is $STRESS_BASE when set (CI passes the PR's base commit), otherwise the merge
-// base with origin/main. With no base to compare against, every binary is stress-run.
+// The base is $STRESS_BASE when set (for a PR, CI passes the first parent of the merge commit
+// it checks out), otherwise the merge base with origin/main. With no base to compare against,
+// every binary is stress-run.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path/posix";
 
