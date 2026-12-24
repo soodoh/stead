@@ -46,3 +46,5 @@ stead-client = { path = "../stead-client" }
 stead-fake-harness = { path = "../stead-fake-harness" }
 # `test_increment` lets tests of the database and the session do without a feature's requests.
 stead-protocol = { path = "../stead-protocol", features = ["test-support"] }
+# Shows what a PTY holder's snapshots and output look like, independently of `stead-vt`.
+vt100 = "0.18.1"

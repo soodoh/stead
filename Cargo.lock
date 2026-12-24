@@ -2081,6 +2081,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vt100",
 ]
 
 [[package]]
@@ -2120,6 +2121,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "stead-vt",
 ]
 
 [[package]]

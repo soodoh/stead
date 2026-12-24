@@ -1,11 +1,34 @@
 //! Holder protocol v0 through its public codec: messages to bytes and back, however the
 //! socket's reads split or coalesce them.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+
 use stead_holder::protocol::{
-    ClientMessage, Decoder, HolderMessage, MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, Role,
-    Signal, encode,
+    ClientMessage, ColourScheme, Decoder, HolderMessage, MAX_FRAME_LEN, PROTOCOL_VERSION, Palette,
+    ProtocolError, PtySize, Rgb, Role, Signal, TerminalReport, encode,
 };
 use stead_holder::spool::{CommandId, ExitStatus, OutputStream, Record, SpooledRecord};
+
+fn size(columns: u16, rows: u16) -> PtySize {
+    PtySize::new(columns, rows).unwrap()
+}
+
+fn light_palette() -> Palette {
+    let mut palette = Palette {
+        foreground: Rgb { r: 1, g: 2, b: 3 },
+        background: Rgb { r: 4, g: 5, b: 6 },
+        cursor: Some(Rgb { r: 7, g: 8, b: 9 }),
+        scheme: ColourScheme::Light,
+        ..Palette::default()
+    };
+    palette.colours[255] = Rgb {
+        r: 10,
+        g: 11,
+        b: 12,
+    };
+    palette
+}
 
 fn client_messages() -> Vec<ClientMessage> {
     vec![
@@ -46,6 +69,16 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::LinkReply {
             link: 3,
             bytes: Vec::new(),
+        },
+        ClientMessage::Attach,
+        ClientMessage::Resize {
+            size: size(300, 24),
+        },
+        ClientMessage::SetPalette {
+            palette: Box::default(),
+        },
+        ClientMessage::SetPalette {
+            palette: Box::new(light_palette()),
         },
     ]
 }
@@ -109,6 +142,31 @@ fn holder_messages() -> Vec<HolderMessage> {
         HolderMessage::LinkReply {
             bytes: b"reply".to_vec(),
         },
+        HolderMessage::Snapshot {
+            size: size(80, 24),
+            resync: true,
+            more: true,
+            bytes: b"\x1b[Hscre".to_vec(),
+        },
+        HolderMessage::Snapshot {
+            size: size(80, 24),
+            resync: false,
+            more: false,
+            bytes: b"en".to_vec(),
+        },
+        HolderMessage::TerminalOutput {
+            bytes: b"\x1b[31m\xff".to_vec(),
+        },
+        HolderMessage::TerminalReport(TerminalReport::Title(String::new())),
+        HolderMessage::TerminalReport(TerminalReport::Title("vim — notes".to_owned())),
+        HolderMessage::TerminalReport(TerminalReport::WorkingDirectory(
+            OsStr::from_bytes(b"/srv/\xff").into(),
+        )),
+        HolderMessage::TerminalReport(TerminalReport::Bell { count: 300 }),
+        HolderMessage::TerminalReport(TerminalReport::ForegroundProgram {
+            name: "fish".to_owned(),
+            is_shell: true,
+        }),
     ]
 }
 
@@ -160,6 +218,47 @@ fn a_record_has_a_fixed_layout() {
     .unwrap();
     // Length 11, tag 2, seq 7, the spool's kind 2 (stderr), then the payload.
     assert_eq!(bytes, [0, 0, 0, 11, 2, 0, 0, 0, 0, 0, 0, 0, 7, 2, b'e']);
+}
+
+#[test]
+fn pty_messages_have_a_fixed_layout() {
+    let resize = encode(&ClientMessage::Resize {
+        size: size(300, 24),
+    });
+    // Length 5, tag 8, 300 columns, 24 rows.
+    assert_eq!(resize.unwrap(), [0, 0, 0, 5, 8, 1, 44, 0, 24]);
+
+    let palette = encode(&ClientMessage::SetPalette {
+        palette: Box::new(light_palette()),
+    })
+    .unwrap();
+    // Length 780, tag 9, light, the foreground, the background, a cursor colour and it.
+    let start = [0, 0, 3, 12, 9, 1, 1, 2, 3, 4, 5, 6, 1, 7, 8, 9];
+    assert_eq!(palette[..start.len()], start);
+    // Then the table.
+    assert_eq!(palette.len(), start.len() + 256 * 3);
+    assert!(palette.ends_with(&[10, 11, 12]));
+
+    let snapshot = encode(&HolderMessage::Snapshot {
+        size: size(80, 24),
+        resync: true,
+        more: false,
+        bytes: b"hi".to_vec(),
+    });
+    // Length 9, tag 6, 80 columns, 24 rows, resync, no more parts, then the bytes.
+    assert_eq!(
+        snapshot.unwrap(),
+        [0, 0, 0, 9, 6, 0, 80, 0, 24, 1, 0, b'h', b'i']
+    );
+
+    let report = encode(&HolderMessage::TerminalReport(
+        TerminalReport::ForegroundProgram {
+            name: "sh".to_owned(),
+            is_shell: true,
+        },
+    ));
+    // Length 5, tag 8, kind 4, the shell, then its name.
+    assert_eq!(report.unwrap(), [0, 0, 0, 5, 8, 4, 1, b's', b'h']);
 }
 
 #[test]
@@ -263,6 +362,10 @@ fn malformed_bodies_are_refused() {
         &[0, 0, 0, 6, 3, 0, 0, 0, 1, 0xff],
         // A signal that doesn't exist.
         &[0, 0, 0, 2, 4, 0],
+        // A resize to 0 rows.
+        &[0, 0, 0, 5, 8, 0, 80, 0, 0],
+        // A palette of a scheme that doesn't exist.
+        &[0, 0, 0, 2, 9, 2],
     ];
     for bytes in cases {
         let mut decoder = Decoder::<ClientMessage>::new();
