@@ -58,6 +58,8 @@ r                       Rewind to the item
 [page]
 C-x C-c                 Quit; Steady keeps running
 C-x o                   Focus the next region
+Tab, Right              Next tab of the page
+S-Tab, Left             Previous tab of the page
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
@@ -76,5 +78,5 @@ C-x o                   Focus the next region
 Enter                   Send the message
 C-j, S-Enter            New line
 S-Tab                   Cycle supervised, accept edits and plan
-C-d                     Quit, if the composer is empty
+C-d                     Quit if empty, else delete forward
 C-c C-s                 Stop the Turn

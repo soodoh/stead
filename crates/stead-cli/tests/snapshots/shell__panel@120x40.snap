@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/shell.rs
 ---
-" stead ▾                 ● local │ stead / Harden CI / Fix the build                          details   terminal   diff "
+" stead ▾                 ● local │ ≡ stead / Harden CI / Fix the build                        details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │ Directory        /work/stead                                                         "
 " + New thread                A-n │ Environment      local                                                               "
@@ -40,4 +40,4 @@ source: crates/stead-cli/tests/shell.rs
 " ◎ Issues                        │───────────────────────────────────────────────┃                                      "
 " ▤ Usage                         │ ›                                             ┃                                      "
 " ⚙ Settings                      │ connected · idle                      C-c quit┃                                      "
-" stead  ● local  3/5   1 󰍪   Opened stead, the Project of this directory                                   ◆ 2  F1 keys "
+" stead  ● local  3/5   1 󰍪                                                                                 ◆ 2  F1 keys "

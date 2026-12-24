@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/shell.rs
+---
+" ≡ stead / Harden CI / Fix the build             i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"╭ Tip ─────────────────────────────────────────────────────╮"
+"│ Your terminal typed `∆` for Option, so A-j didn't        │"
+"│ arrive. Press C-Space Down instead, or set your terminal │"
+"│ to send Option as Alt (Meta): "Use Option as Meta Key"   │"
+"│ in Terminal.app, "Esc+" in iTerm2, `macos-option-as-alt` │"
+"│ in Ghostty.                                              │"
+"╰ click to dismiss ────────────────────────────────────────╯"
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" › ∆ab                                                      "
+" connected · idle                             C-Space d quit"
+" stead  ● local  3/5   1 󰍪                     ◆ 2  F1 keys "
