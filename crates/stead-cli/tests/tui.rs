@@ -1,5 +1,5 @@
-//! `stead`'s TUI against the scripted fake Steady: what the screen shows, and which requests
-//! go out.
+//! A Thread's View in `stead`'s TUI against the scripted fake Steady: what the screen shows, and
+//! which requests go out. Its Environment index is empty, as a Steady without Projects has it.
 
 mod common;
 
@@ -253,7 +253,8 @@ fn it_opens_the_newest_thread_of_the_current_directory() {
     assert_shows(&driver, "connecting · opening");
     driver.wait_for(is_snapshot);
     assert_shows(&driver, "› Hello");
-    assert_shows(&driver, "connected · idle · Fix the build");
+    assert_shows(&driver, "connected · idle");
+    assert_shows(&driver, " stead / Fix the build ");
     assert_eq!(asked(&steady), [RequestBody::ThreadList]);
 }
 
@@ -273,7 +274,8 @@ fn it_creates_a_thread_when_the_current_directory_has_none() {
 
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
     driver.wait_for(is_snapshot);
-    assert_shows(&driver, "connected · idle · /work/stead");
+    assert_shows(&driver, "connected · idle");
+    assert_shows(&driver, " stead / New thread ");
     assert_eq!(asked(&steady), [RequestBody::ThreadList, create]);
 
     // A reconnect opens nothing again.
@@ -384,7 +386,8 @@ fn a_message_steady_refuses_goes_back_into_the_composer() {
     driver.wait_for(is_response);
     assert_shows(&driver, "› Long");
     assert_shows(&driver, "  More");
-    assert_shows(&driver, "connected · idle · too long");
+    assert_shows(&driver, "connected · idle");
+    assert_shows(&driver, "too long");
     type_text(&mut driver, "!");
     assert_hides(&driver, "too long");
 }
@@ -501,7 +504,7 @@ fn a_change_above_a_scrolled_conversation_does_not_move_it() {
         text("a1", "assistant_message", "1.\n2.\n3.\n4.\n5.\n6.\n7.\n8."),
     ]);
     let mut driver = open(&steady);
-    driver.resize(Size::new(40, 8));
+    driver.resize(Size::new(41, 11));
     driver.mouse(wheel(MouseEventKind::ScrollUp));
     assert_shows(&driver, "5.");
     assert_hides(&driver, "6.");
@@ -522,7 +525,7 @@ fn a_turn_that_ends_before_the_interrupt_arrives_leaves_the_thread_idle() {
     driver.key(control('c'));
     driver.wait_for(is_response);
     log.stream(&mut driver, [completed("f1")]);
-    assert_shows(&driver, "connected · idle · Fix the build");
+    assert_shows(&driver, "connected · idle");
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
     assert_eq!(asked(&steady), [RequestBody::ThreadList, interrupt()]);
@@ -567,7 +570,7 @@ fn without_a_steady_that_answers_a_second_c_c_quits() {
 }
 
 #[test]
-fn a_thread_that_cannot_be_opened_or_a_refused_client_ends_the_app() {
+fn a_thread_that_cannot_be_opened_leaves_needs_you() {
     let steady = FakeSteady::new();
     refuse(
         &steady,
@@ -579,16 +582,20 @@ fn a_thread_that_cannot_be_opened_or_a_refused_client_ends_the_app() {
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
     driver.wait_for(is_response);
     driver.wait_for(is_response);
-    let failed = Exit::Failed("no such directory".to_owned());
-    assert_eq!(driver.app().exit, Some(failed));
+    assert_shows(&driver, " stead / Needs you ");
+    assert_shows(&driver, "no such directory");
 
     // The list names a Thread whose log is gone.
     let steady = FakeSteady::new();
     answer(&steady, vec![a_thread(THREAD, CWD, None)]);
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
     driver.wait_for(|event| matches!(event, ClientEvent::SubscribeFailed { .. }));
-    assert!(matches!(driver.app().exit, Some(Exit::Failed(_))));
+    assert_shows(&driver, " stead / Needs you ");
+    assert_eq!(driver.app().exit, None);
+}
 
+#[test]
+fn a_refused_client_ends_the_app() {
     let steady = FakeSteady::new();
     let mut driver = AppDriver::new(SteadTui::new(CWD), steady.client());
     let reason = RejectReason::AuthFailed;
@@ -610,8 +617,9 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
         text("a1", "assistant_message", &lines.join("\n")),
     ]);
     let mut driver = open(&steady);
-    driver.resize(Size::new(40, 13));
-    // Ten lines of conversation, then the rule, the composer and the status.
+    driver.resize(Size::new(41, 16));
+    // The header and its rule, ten lines of conversation, then the composer with its border, the
+    // status and the bottom bar.
     assert_shows(&driver, "line 50.");
     assert_shows(&driver, "line 41.");
     assert_hides(&driver, "line 40.");

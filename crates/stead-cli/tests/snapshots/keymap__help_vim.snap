@@ -30,6 +30,7 @@ A-8, C-Space ' 8        Go to Thread 8
 A-9, C-Space ' 9        Go to Thread 9
 
 [sidebar]
+C-w w                   Focus the next region
 C-c                     Stop the Turn, or clear the composer, or quit
 j, Down                 Down
 k, Up                   Up
@@ -39,6 +40,7 @@ D                       Archive or delete the Thread
 
 [conversation]
 C-o                     Thread options
+C-w w                   Focus the next region
 S-Tab                   Cycle supervised, accept edits and plan
 C-c                     Stop the Turn, or clear the composer, or quit
 j, Down                 Down
@@ -53,6 +55,7 @@ f                       Fork from the item
 r                       Rewind to the item
 
 [page]
+C-w w                   Focus the next region
 C-c                     Stop the Turn, or clear the composer, or quit
 j, Down                 Down
 k, Up                   Up
@@ -76,6 +79,7 @@ C-c                     Stop the Turn, or clear the composer, or quit
 
 [composer.normal]
 C-o                     Thread options
+C-w w                   Focus the next region
 Enter                   Send the message
 Esc                     Focus the conversation
 S-Tab                   Cycle supervised, accept edits and plan

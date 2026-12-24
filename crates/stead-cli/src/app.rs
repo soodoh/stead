@@ -1,30 +1,40 @@
-//! The TUI as a state machine: one Thread's conversation over a composer.
+//! The TUI as a state machine: the shell, and the View that is open in it.
 //!
-//! [`App::handle`] takes what happens (client state events, terminal events and ticks) and
-//! returns the [`Effect`]s to carry out. [`App::view`] is the state to draw. Nothing here
-//! touches a socket or a terminal, so tests drive it directly.
+//! [`App::handle`] takes what happens (client state events, terminal events, new settings and
+//! ticks) and returns the [`Effect`]s to carry out. [`App::view`] is the state to draw. Nothing
+//! here touches a socket, a file or a terminal, so tests drive it directly.
 //!
-//! The Thread's state isn't sent live yet, so the app reads it off the Thread log, which says
-//! when each Turn starts and ends and which one takes each message.
+//! The shell shows what the Environment index says. The app keeps its own copy, which it updates
+//! from the client's events in the order they come. A Steady that refuses the index, or whose
+//! index has no Threads and Projects, is asked for a `thread_list` instead, and each Thread's
+//! directory stands in for its Project.
+
+mod index;
+mod open_thread;
+mod sidebar;
+mod startup;
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use ratatui::crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Size;
+use ratatui::layout::{Position, Size};
 use stead_client::{ClientEvent, RequestId};
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
-use stead_protocol::thread::Thread;
-use stead_protocol::thread_log::{
-    Entry, Item, ItemKind, Items, Origin, ThreadId, changed_item, fold,
-};
+use stead_protocol::stream::SubscriptionId;
+use stead_protocol::thread_log::{Entry as LogEntry, Items, ThreadId, changed_item};
+use stead_protocol::{Timestamp, Ulid};
 
 use crate::composer::Composer;
-use crate::connect::EnvironmentEvent;
+use crate::config::{ClientState, LoadedConfig, ProjectKey, View};
+use crate::connect::{EnvironmentEvent, EnvironmentName};
+use crate::keymap::{Action, ComposerMode, Context, Pending, Preset, Resolution};
 use crate::render::{self, conversation};
+pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
+use open_thread::OpenThread;
+pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 
 /// How many lines one step of the mouse wheel scrolls.
 const WHEEL_LINES: usize = 3;
@@ -36,8 +46,15 @@ pub enum AppInput {
     Environment(EnvironmentEvent),
     /// An event from the terminal `stead` itself runs in.
     Tty(Event),
-    /// Time passed.
-    Tick,
+    /// `config.toml` was loaded, or has changed.
+    Config {
+        /// Its last good version.
+        loaded: Box<LoadedConfig>,
+        /// What is wrong with the version on disk, on one line.
+        error: Option<String>,
+    },
+    /// Time passed, and it is now this late.
+    Tick(Timestamp),
 }
 
 /// Something the app wants done.
@@ -45,10 +62,60 @@ pub enum AppInput {
 pub enum Effect {
     /// Send this request, then tell the app its id with [`App::requested`].
     Request(RequestBody),
-    /// Subscribe to this Thread's log, from its start.
-    Subscribe(ThreadId),
+    /// Subscribe to this, from its start, then tell the app the id with [`App::subscribed`].
+    Subscribe(Topic),
+    /// End this subscription.
+    Unsubscribe(SubscriptionId),
+    /// Make this change to the client state on disk.
+    Remember(Memory),
     /// Leave the TUI.
     Exit(Exit),
+}
+
+/// What the app subscribes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Topic {
+    /// The Environment index.
+    EnvironmentIndex,
+    /// This Thread's log.
+    ThreadLog(ThreadId),
+}
+
+/// A change to what `stead` remembers on this Device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Memory {
+    /// This View was opened in this Project.
+    Opened {
+        /// The Project.
+        project: ProjectKey,
+        /// The View.
+        view: View,
+    },
+    /// The group with this name was folded or unfolded.
+    Folded {
+        /// The group.
+        group: String,
+        /// Whether it is folded now.
+        folded: bool,
+    },
+    /// The sidebar was hidden or shown.
+    SidebarHidden(bool),
+}
+
+impl Memory {
+    /// Makes the change.
+    pub fn apply(&self, state: &mut ClientState) {
+        match self {
+            Self::Opened { project, view } => {
+                state.last_project = Some(project.clone());
+                state.last_views.insert(project.clone(), view.clone());
+            }
+            Self::Folded { group, folded } => {
+                state.folds.insert(group.clone(), *folded);
+            }
+            Self::SidebarHidden(hidden) => state.sidebar_hidden = *hidden,
+        }
+    }
 }
 
 /// Why the app is done.
@@ -58,8 +125,6 @@ pub enum Exit {
     Quit,
     /// Steady refused this client, so nothing more will arrive.
     Rejected(RejectReason),
-    /// Steady refused to open a Thread, for this reason.
-    Failed(String),
 }
 
 /// Where the connection to Steady is.
@@ -83,23 +148,133 @@ pub(crate) enum ThreadStatus {
     Interrupting,
 }
 
+/// The region that has the focus. Where there isn't room for every region, it is also the one
+/// that shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Sidebar,
+    Conversation,
+    Composer,
+    /// A page, such as Needs you.
+    Page,
+    /// The right panel.
+    Panel,
+}
+
+/// Something that the open Thread's header shows or hides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Toggle {
+    Details,
+    /// The conversation's terminal Pane.
+    Terminal,
+    /// The diff, in the right panel.
+    Diff,
+}
+
+/// A message in the bottom bar, until the next key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub(crate) text: String,
+    pub(crate) is_error: bool,
+}
+
 /// Everything there is to draw, which [`render::draw`] takes.
 #[derive(Clone, Copy, Debug)]
 pub struct ViewState<'a> {
     pub(crate) connection: ConnectionState,
+    pub(crate) environment: &'a EnvironmentName,
+    pub(crate) environment_id: Option<Ulid>,
+    pub(crate) loaded: &'a LoadedConfig,
+    /// What is wrong with the `config.toml` on disk.
+    pub(crate) config_error: Option<&'a str>,
+    pub(crate) index: &'a Index,
+    /// The open Project, once there is one.
+    pub(crate) project: Option<&'a ProjectKey>,
+    /// The open View, once there is one.
+    pub(crate) view: Option<&'a View>,
+    pub(crate) focus: Focus,
+    /// What was selected in the sidebar, if anything was.
+    selection: Option<&'a Entry>,
+    /// Whether the sidebar is hidden where there is room for it.
+    pub(crate) sidebar_hidden: bool,
+    archived_folded: bool,
+    pub(crate) details: bool,
+    /// Whether the right panel is open.
+    pub(crate) panel: bool,
     pub(crate) status: ThreadStatus,
-    /// The Thread's title, or else its directory.
-    pub(crate) name: &'a str,
     pub(crate) items: &'a Items,
     /// How many lines the conversation is scrolled up from its end.
     pub(crate) scroll: usize,
     pub(crate) composer: &'a Composer,
+    /// The composers of the Threads that aren't open.
+    composers: &'a BTreeMap<ThreadId, Composer>,
     /// How many messages Steady hasn't answered yet.
     pub(crate) sending: usize,
-    /// What went wrong with the last request.
-    pub(crate) notice: Option<&'a str>,
+    pub(crate) notice: Option<&'a Notice>,
+    /// Whether the prefix key was pressed.
+    pub(crate) after_prefix: bool,
+    pub(crate) now: Option<Timestamp>,
     /// Counts up as time passes.
     pub(crate) ticks: usize,
+}
+
+impl ViewState<'_> {
+    /// What the sidebar lists.
+    pub(crate) fn sidebar(&self) -> Sidebar {
+        Sidebar::new(
+            self.index,
+            self.project,
+            &self.loaded.config.sidebar,
+            self.archived_folded,
+            |id, thread| self.is_draft(id, thread),
+        )
+    }
+
+    /// The open Thread's id.
+    pub(crate) fn open_thread(&self) -> Option<&ThreadId> {
+        match self.view? {
+            View::Thread { thread_id, .. } => Some(thread_id),
+            _ => None,
+        }
+    }
+
+    /// Whether a Thread shows as a Draft: it has unsent text, here or at Steady, or no message.
+    pub(crate) fn is_draft(&self, id: &ThreadId, thread: &ThreadRecord) -> bool {
+        let composer = if self.open_thread() == Some(id) {
+            Some(self.composer)
+        } else {
+            self.composers.get(id)
+        };
+        thread.is_draft() || composer.is_some_and(|it| !it.text().trim().is_empty())
+    }
+
+    /// The View of a Thread.
+    pub(crate) fn view_of(&self, id: &ThreadId) -> View {
+        View::Thread {
+            environment_id: self.environment_id.unwrap_or(Ulid::from_u128(0)),
+            thread_id: id.clone(),
+        }
+    }
+
+    /// The entry of `sidebar` that is selected: the one the user went to, or else the open View's.
+    pub(crate) fn selected(&self, sidebar: &Sidebar) -> Option<Entry> {
+        let entries = sidebar.entries(|id| self.view_of(id));
+        let open = self.view.cloned().map(Entry::View);
+        [self.selection, open.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|entry| entries.contains(entry))
+            .or(entries.first())
+            .cloned()
+    }
+
+    /// What the open Project is called.
+    pub(crate) fn project_name(&self) -> Option<String> {
+        Some(match self.project? {
+            ProjectKey::All => "All Projects".to_owned(),
+            ProjectKey::One { project_id, .. } => self.index.project_name(project_id),
+        })
+    }
 }
 
 /// The TUI's state.
@@ -107,50 +282,102 @@ pub struct ViewState<'a> {
 pub struct App {
     cwd: String,
     size: Size,
+    environment: EnvironmentName,
+    environment_id: Option<Ulid>,
     connection: ConnectionState,
-    /// The open Thread, once Steady has said which it is.
-    thread: Option<Thread>,
-    /// Whether the Thread's log has arrived.
-    loaded: bool,
-    items: Items,
+    loaded: LoadedConfig,
+    config_error: Option<String>,
+    /// What this Device remembers, as of the start and the changes made since.
+    state: ClientState,
+    index: Index,
+    index_subscription: Option<SubscriptionId>,
+    /// Whether Steady refused to stream its Environment index.
+    index_refused: bool,
     /// The requests Steady hasn't answered.
     unanswered: BTreeMap<RequestId, RequestBody>,
+    /// The open Project, which is chosen once the Threads are known.
+    project: Option<ProjectKey>,
+    view: Option<View>,
+    /// The open Thread, if the View is one.
+    thread: Option<OpenThread>,
+    focus: Focus,
+    selection: Option<Entry>,
+    /// The keys of a sequence that isn't complete.
+    pending: Pending,
+    details: bool,
+    panel: bool,
+    /// The open Thread's composer. Text written before there is one goes to the first.
     composer: Composer,
-    scroll: usize,
-    notice: Option<String>,
+    /// The text left in the composers of other Threads.
+    composers: BTreeMap<ThreadId, Composer>,
+    notice: Option<Notice>,
+    now: Option<Timestamp>,
     ticks: usize,
+    /// What a View that isn't a Thread has for items.
+    no_items: Items,
 }
 
 impl App {
-    /// An app that will open the newest Thread in `cwd`, an absolute path, or create one.
-    pub fn new(cwd: String) -> Self {
+    /// An app started in `cwd`, an absolute path, on a Device that remembers `state`. It opens
+    /// the Project of `cwd`, or else the last one.
+    pub fn new(cwd: String, state: ClientState) -> Self {
         Self {
             cwd,
             size: Size::default(),
+            environment: EnvironmentName::Local,
+            environment_id: None,
             connection: ConnectionState::Connecting,
-            thread: None,
-            loaded: false,
-            items: Items::new(),
+            loaded: LoadedConfig::default(),
+            config_error: None,
+            state,
+            index: Index::default(),
+            index_subscription: None,
+            index_refused: false,
             unanswered: BTreeMap::new(),
+            project: None,
+            view: None,
+            thread: None,
+            focus: Focus::Composer,
+            selection: None,
+            pending: Pending::default(),
+            details: false,
+            panel: false,
             composer: Composer::default(),
-            scroll: 0,
+            composers: BTreeMap::new(),
             notice: None,
+            now: None,
             ticks: 0,
+            no_items: Items::new(),
         }
     }
 
     /// What to draw now.
     pub fn view(&self) -> ViewState<'_> {
-        let title = self.thread.as_ref().and_then(|it| it.title.as_deref());
+        let thread = self.thread.as_ref();
         ViewState {
             connection: self.connection,
+            environment: &self.environment,
+            environment_id: self.environment_id,
+            loaded: &self.loaded,
+            config_error: self.config_error.as_deref(),
+            index: &self.index,
+            project: self.project.as_ref(),
+            view: self.view.as_ref(),
+            focus: self.focus,
+            selection: self.selection.as_ref(),
+            sidebar_hidden: self.state.sidebar_hidden,
+            archived_folded: self.is_folded(sidebar::ARCHIVED),
+            details: self.details,
+            panel: self.panel,
             status: self.status(),
-            name: title.unwrap_or(&self.cwd),
-            items: &self.items,
-            scroll: self.scroll,
+            items: thread.map_or(&self.no_items, |thread| &thread.items),
+            scroll: thread.map_or(0, |thread| thread.scroll),
             composer: &self.composer,
+            composers: &self.composers,
             sending: self.sending(),
-            notice: self.notice.as_deref(),
+            notice: self.notice.as_ref(),
+            after_prefix: self.pending.after_prefix(),
+            now: self.now,
             ticks: self.ticks,
         }
     }
@@ -158,9 +385,25 @@ impl App {
     /// Handles one input, and returns what to do about it, in order.
     pub fn handle(&mut self, input: AppInput) -> Vec<Effect> {
         match input {
-            AppInput::Environment(event) => self.client_event(event.event),
-            AppInput::Tty(event) => self.tty_event(event),
-            AppInput::Tick => {
+            AppInput::Environment(event) => {
+                self.environment = event.environment;
+                self.client_event(event.event)
+            }
+            AppInput::Tty(event) => {
+                let effects = self.tty_event(event);
+                // Any of them may have changed how much of the conversation shows.
+                self.clamp_scroll();
+                effects
+            }
+            AppInput::Config { loaded, error } => {
+                // The keys pressed so far may mean something else now.
+                self.pending = Pending::default();
+                self.loaded = *loaded;
+                self.config_error = error;
+                Vec::new()
+            }
+            AppInput::Tick(now) => {
+                self.now = Some(now);
                 self.ticks = self.ticks.wrapping_add(1);
                 Vec::new()
             }
@@ -172,13 +415,34 @@ impl App {
         self.unanswered.insert(id, body);
     }
 
+    /// Records the id of the subscription that an [`Effect::Subscribe`] asked for.
+    pub fn subscribed(&mut self, topic: &Topic, id: SubscriptionId) {
+        match topic {
+            Topic::EnvironmentIndex => self.index_subscription = Some(id),
+            Topic::ThreadLog(thread_id) => {
+                if let Some(thread) = &mut self.thread
+                    && thread.id == *thread_id
+                {
+                    thread.subscription = Some(id);
+                }
+            }
+        }
+    }
+
+    /// Tells the app that an [`Effect::Remember`] couldn't be carried out, for this reason.
+    pub fn not_remembered(&mut self, reason: &str) {
+        self.fail(format!("client-state.json can't be written: {reason}"));
+    }
+
     fn client_event(&mut self, event: ClientEvent) -> Vec<Effect> {
         match event {
-            ClientEvent::Connected { .. } => {
+            ClientEvent::Connected { environment_id } => {
                 let first = self.connection == ConnectionState::Connecting;
                 self.connection = ConnectionState::Connected;
-                if first {
-                    return vec![Effect::Request(RequestBody::ThreadList)];
+                self.environment_id = Some(environment_id);
+                // The Steady that answers now may be a newer one, which has an index.
+                if first || std::mem::take(&mut self.index_refused) {
+                    return vec![Effect::Subscribe(Topic::EnvironmentIndex)];
                 }
             }
             ClientEvent::Disconnected => self.connection = ConnectionState::Reconnecting,
@@ -191,111 +455,434 @@ impl App {
                     return self.answered(body, outcome);
                 }
             }
-            // The app only ever subscribes to its one Thread.
-            ClientEvent::ThreadLogSnapshot { items, .. } => {
-                self.items = items;
-                self.loaded = true;
-                self.clamp_scroll();
+            ClientEvent::EnvironmentIndexSnapshot { records, .. } => {
+                if self.index.replace(&records) {
+                    return vec![Effect::Request(RequestBody::ThreadList)];
+                }
+                return self.index_changed();
             }
-            ClientEvent::ThreadLogEntry { entry, .. } => self.fold_entry(&entry),
-            ClientEvent::SubscribeFailed { error, .. } => {
-                return vec![Effect::Exit(Exit::Failed(error.message))];
+            ClientEvent::EnvironmentIndexChange { change, .. } => {
+                self.index.apply(&change);
+                // Until the first `thread_list` is answered, there is nothing to choose from.
+                if self.project.is_some() {
+                    return self.index_changed();
+                }
+            }
+            ClientEvent::ThreadLogSnapshot {
+                subscription_id,
+                items,
+                ..
+            } => {
+                if let Some(thread) = self.subscriber(subscription_id) {
+                    thread.items = items;
+                    thread.loaded = true;
+                    self.clamp_scroll();
+                }
+            }
+            ClientEvent::ThreadLogEntry {
+                subscription_id,
+                entry,
+                ..
+            } => {
+                if self.subscriber(subscription_id).is_some() {
+                    self.fold_entry(&entry);
+                }
+            }
+            ClientEvent::SubscribeFailed {
+                subscription_id,
+                error,
+            } => {
+                if self.index_subscription == Some(subscription_id) {
+                    self.index_subscription = None;
+                    self.index_refused = true;
+                    return vec![Effect::Request(RequestBody::ThreadList)];
+                }
+                if self.subscriber(subscription_id).is_some() {
+                    if let Some(thread) = &mut self.thread {
+                        thread.subscription = None;
+                    }
+                    let effects = self.show(View::NeedsYou);
+                    self.fail(error.message);
+                    return effects;
+                }
             }
             _ => {}
         }
         Vec::new()
+    }
+
+    /// The open Thread, if this is the subscription to its log.
+    fn subscriber(&mut self, id: SubscriptionId) -> Option<&mut OpenThread> {
+        let thread = self.thread.as_mut()?;
+        (thread.subscription == Some(id)).then_some(thread)
     }
 
     /// Takes Steady's answer to the request with this body.
     fn answered(&mut self, body: RequestBody, outcome: Outcome) -> Vec<Effect> {
         match (body, outcome) {
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
-                // Steady lists Threads oldest first.
-                let newest = threads
-                    .into_iter()
-                    .rfind(|thread| Path::new(&thread.cwd) == Path::new(&self.cwd));
-                match newest {
-                    Some(thread) => self.open(thread),
-                    None => vec![Effect::Request(RequestBody::ThreadCreate {
-                        cwd: self.cwd.clone(),
-                        title: None,
-                    })],
-                }
+                self.index.list(threads);
+                self.index_changed()
             }
-            (_, Outcome::Result(ResponseBody::ThreadCreated { thread })) => self.open(thread),
+            (
+                RequestBody::ThreadCreate { .. },
+                Outcome::Result(ResponseBody::ThreadCreated { thread }),
+            ) => {
+                let id = thread.id.clone();
+                self.index.created(thread, self.project.as_ref());
+                let view = self.view().view_of(&id);
+                self.show(view)
+            }
+            (RequestBody::ThreadSend { thread_id, .. }, Outcome::Result(_)) => {
+                self.index.sent(&thread_id);
+                Vec::new()
+            }
             (_, Outcome::Result(_)) => Vec::new(),
-            (RequestBody::ThreadSend { text, .. }, Outcome::Error(error)) => {
-                self.composer.restore(&text);
-                self.fail(error);
-                Vec::new()
-            }
-            (RequestBody::ThreadInterrupt { .. }, Outcome::Error(error)) => {
-                // A Turn that has ended meanwhile is what the user wanted, and the log says that
-                // it has.
-                if error.code != ErrorCode::ThreadNotWorking {
-                    self.fail(error);
+            (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
+                if self.view().open_thread() == Some(&thread_id) {
+                    self.composer.restore(&text);
+                } else {
+                    self.composers.entry(thread_id).or_default().restore(&text);
                 }
+                self.fail(error.message);
                 Vec::new()
             }
-            (_, Outcome::Error(error)) if self.thread.is_some() => {
-                self.fail(error);
-                Vec::new()
+            // A Turn that has ended meanwhile is what the user wanted, and the log says that it
+            // has.
+            (
+                RequestBody::ThreadInterrupt { .. },
+                Outcome::Error(RequestError {
+                    code: ErrorCode::ThreadNotWorking,
+                    ..
+                }),
+            ) => Vec::new(),
+            (_, Outcome::Error(error)) => {
+                // Without a Thread to open, the shell still opens somewhere.
+                let effects = if self.view.is_none() {
+                    self.project.get_or_insert(ProjectKey::All);
+                    self.show(View::NeedsYou)
+                } else {
+                    Vec::new()
+                };
+                self.fail(error.message);
+                effects
             }
-            (_, Outcome::Error(error)) => vec![Effect::Exit(Exit::Failed(error.message))],
         }
     }
 
-    fn open(&mut self, thread: Thread) -> Vec<Effect> {
-        let id = thread.id.clone();
-        self.thread = Some(thread);
-        vec![Effect::Subscribe(id)]
+    fn fail(&mut self, text: String) {
+        self.notice = Some(Notice {
+            text,
+            is_error: true,
+        });
     }
 
-    fn fail(&mut self, error: RequestError) {
-        self.notice = Some(error.message);
+    fn inform(&mut self, text: String) {
+        self.notice = Some(Notice {
+            text,
+            is_error: false,
+        });
+    }
+
+    /// Opens a Project once the Threads are known, and afterwards leaves what is gone.
+    fn index_changed(&mut self) -> Vec<Effect> {
+        let Some(project) = &self.project else {
+            return self.start();
+        };
+        if let ProjectKey::One { project_id, .. } = project
+            && !self.index.has_project(project_id)
+        {
+            self.project = Some(self.project_of_open_thread());
+        }
+        let is_gone = |id| self.index.thread(id).is_none();
+        if self.view().open_thread().is_some_and(is_gone) {
+            let effects = self.show_newest();
+            self.inform("The Thread was deleted".to_owned());
+            return effects;
+        }
+        Vec::new()
+    }
+
+    /// The Project of the open Thread, or All Projects.
+    fn project_of_open_thread(&self) -> ProjectKey {
+        let open = self.view().open_thread().and_then(|id| {
+            let project_id = self.index.project_id(self.index.thread(id)?)?;
+            self.index
+                .has_project(project_id)
+                .then_some(ProjectKey::One {
+                    environment_id: self.environment_id?,
+                    project_id: project_id.to_owned(),
+                })
+        });
+        open.unwrap_or(ProjectKey::All)
+    }
+
+    /// Opens what `stead` starts on.
+    fn start(&mut self) -> Vec<Effect> {
+        let Some(environment_id) = self.environment_id else {
+            return Vec::new();
+        };
+        let start = startup::choose(
+            &self.index,
+            environment_id,
+            &self.cwd,
+            &self.state,
+            &self.loaded.config.sidebar,
+        );
+        self.project = Some(start.project);
+        let effects = match start.open {
+            startup::Open::View(view) => self.show(view),
+            startup::Open::NewDraft(cwd) => vec![create_thread(cwd)],
+        };
+        self.inform(start.announcement);
+        effects
+    }
+
+    /// Opens the newest active Thread of the open Project, or Needs you.
+    fn show_newest(&mut self) -> Vec<Effect> {
+        let settings = &self.loaded.config.sidebar;
+        let project = self.project.as_ref();
+        let newest = project.and_then(|it| startup::newest(&self.index, it, settings));
+        let view = newest.map_or(View::NeedsYou, |id| self.view().view_of(&id));
+        self.show(view)
+    }
+
+    /// Opens a View, which gets the focus: a Thread in its composer.
+    fn show(&mut self, view: View) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.view.as_ref() != Some(&view) {
+            effects.extend(self.leave_thread());
+            if let View::Thread { thread_id, .. } = &view {
+                if let Some(composer) = self.composers.remove(thread_id) {
+                    self.composer = composer;
+                }
+                self.thread = Some(OpenThread::new(thread_id.clone()));
+                effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
+            }
+            self.view = Some(view.clone());
+            if let Some(project) = self.project.clone() {
+                effects.push(self.remember(Memory::Opened { project, view }));
+            }
+        }
+        self.selection = None;
+        self.set_focus(self.main_region());
+        effects
+    }
+
+    /// Closes the open Thread's View, and puts the text in its composer aside.
+    fn leave_thread(&mut self) -> Option<Effect> {
+        let thread = self.thread.take()?;
+        let composer = std::mem::take(&mut self.composer);
+        if !composer.text().is_empty() {
+            self.composers.insert(thread.id, composer);
+        }
+        thread.subscription.map(Effect::Unsubscribe)
+    }
+
+    fn remember(&mut self, memory: Memory) -> Effect {
+        memory.apply(&mut self.state);
+        Effect::Remember(memory)
+    }
+
+    fn is_folded(&self, group: &str) -> bool {
+        // The Archived group comes folded, and is the only one.
+        self.state.folds.get(group).copied().unwrap_or(true)
     }
 
     /// Folds an entry in. A conversation that is scrolled up stays where it is when something
     /// below what it shows changes height.
-    fn fold_entry(&mut self, entry: &Entry) {
+    fn fold_entry(&mut self, entry: &LogEntry) {
         let id = changed_item(entry);
         let width = self.conversation_size().width;
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
         let height = |items: &Items| conversation::height_of(items, &id, width);
-        let is_below = conversation::lines_after(&self.items, &id, width) < self.scroll;
-        let before = is_below.then(|| height(&self.items));
-        self.items = fold(std::mem::take(&mut self.items), entry);
+        let is_below = conversation::lines_after(&thread.items, &id, width) < thread.scroll;
+        let before = is_below.then(|| height(&thread.items));
+        thread.fold(entry);
         if let Some(before) = before {
-            self.scroll = (self.scroll + height(&self.items)).saturating_sub(before);
+            thread.scroll = (thread.scroll + height(&thread.items)).saturating_sub(before);
         }
     }
 
     fn tty_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
-            Event::Paste(text) => self.composer.insert(&text),
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.scroll_up(WHEEL_LINES),
-                MouseEventKind::ScrollDown => self.scroll_down(WHEEL_LINES),
-                _ => {}
-            },
-            Event::Resize(width, height) => {
-                self.size = Size::new(width, height);
-                self.clamp_scroll();
-            }
+            Event::Paste(text) if self.focus == Focus::Composer => self.composer.insert(&text),
+            Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Resize(width, height) => self.size = Size::new(width, height),
             _ => {}
         }
         Vec::new()
     }
 
+    fn mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_up(WHEEL_LINES),
+            MouseEventKind::ScrollDown => self.scroll_down(WHEEL_LINES),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let at = Position::new(mouse.column, mouse.row);
+                if let Some(toggle) = render::toggle_at(&self.view(), self.size, at) {
+                    self.toggle(toggle);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle(&mut self, toggle: Toggle) {
+        match toggle {
+            Toggle::Details => self.details = !self.details,
+            Toggle::Terminal => self.not_yet("The terminal Pane"),
+            Toggle::Diff => {
+                // An open panel may be hidden behind the conversation. Then this brings it back.
+                self.panel = !render::shows_panel(&self.view(), self.size);
+                self.set_focus(if self.panel {
+                    Focus::Panel
+                } else {
+                    self.main_region()
+                });
+            }
+        }
+    }
+
+    fn set_focus(&mut self, focus: Focus) {
+        if self.focus != focus {
+            self.focus = focus;
+            self.pending = Pending::default();
+        }
+    }
+
+    /// The region of the main column that a View opens in.
+    fn main_region(&self) -> Focus {
+        match self.view {
+            None | Some(View::Thread { .. }) => Focus::Composer,
+            Some(_) => Focus::Page,
+        }
+    }
+
+    /// Moves the focus on. In vim's INSERT the key is text, so what comes after the conversation,
+    /// which Esc leads to, has to be the sidebar rather than the composer.
+    fn next_region(&mut self) {
+        let is_thread = self.main_region() == Focus::Composer;
+        let has_sidebar = !self.state.sidebar_hidden || render::is_narrow(self.size);
+        let regions = [
+            (Focus::Composer, is_thread),
+            (Focus::Conversation, is_thread),
+            (Focus::Page, !is_thread),
+            (Focus::Panel, is_thread && self.panel),
+            (Focus::Sidebar, has_sidebar),
+        ];
+        let at = regions.iter().position(|(it, _)| *it == self.focus);
+        let after = regions.iter().cycle().skip(at.unwrap_or(0) + 1);
+        let mut there = after.filter(|(_, is_there)| *is_there);
+        if let Some((next, _)) = there.next() {
+            self.set_focus(*next);
+        }
+    }
+
+    /// Hides or shows the sidebar. Where there is only room for one region, it is a sheet over
+    /// the others instead, which lasts as long as it has the focus.
+    fn toggle_sidebar(&mut self) -> Vec<Effect> {
+        let has_focus = self.focus == Focus::Sidebar;
+        if render::is_narrow(self.size) {
+            self.set_focus(if has_focus {
+                self.main_region()
+            } else {
+                Focus::Sidebar
+            });
+            return Vec::new();
+        }
+        let hidden = !self.state.sidebar_hidden || has_focus;
+        if has_focus {
+            self.set_focus(self.main_region());
+        }
+        vec![self.remember(Memory::SidebarHidden(hidden))]
+    }
+
+    /// Where the focused region's keys are looked up.
+    fn context(&self) -> Context {
+        match self.focus {
+            Focus::Sidebar => Context::Sidebar,
+            Focus::Conversation => Context::Conversation,
+            Focus::Composer => Context::Composer(match self.loaded.keymap.preset() {
+                Preset::Vim => ComposerMode::Insert,
+                Preset::Emacs => ComposerMode::Emacs,
+            }),
+            Focus::Page | Focus::Panel => Context::Page,
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.notice = None;
+        let context = self.context();
+        let keymap = &self.loaded.keymap;
+        match keymap.resolve(&mut self.pending, context, key) {
+            Resolution::Action(action) => self.act(action),
+            Resolution::Command(command) => {
+                self.not_yet(&format!("Running `{}`", command.command));
+                Vec::new()
+            }
+            Resolution::Pending | Resolution::Unbound => Vec::new(),
+            Resolution::PassThrough { keys, .. } => {
+                for key in keys {
+                    self.plain_key(key);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn act(&mut self, action: Action) -> Vec<Effect> {
+        match action {
+            Action::ToggleSidebar => return self.toggle_sidebar(),
+            Action::NextRegion => self.next_region(),
+            // The composer has no NORMAL mode yet (#234).
+            Action::NormalMode | Action::FocusConversation => self.set_focus(Focus::Conversation),
+            Action::NewThread => return self.new_thread(),
+            Action::Quit => return vec![Effect::Exit(Exit::Quit)],
+            Action::QuitIfEmpty if self.composer.text().is_empty() => {
+                return vec![Effect::Exit(Exit::Quit)];
+            }
+            Action::QuitIfEmpty => {}
+            Action::Cancel => return self.interrupt_or_quit(),
+            Action::StopTurn => return self.interrupt().into_iter().collect(),
+            Action::Send => return self.send(),
+            Action::Newline => self.composer.insert("\n"),
+            Action::SelectNext
+            | Action::SelectPrevious
+            | Action::SelectFirst
+            | Action::SelectLast => self.move_to(action),
+            Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
+            Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
+            Action::Open | Action::Fold => {}
+            action => self.not_yet(&action.description()),
+        }
+        Vec::new()
+    }
+
+    /// Says that something the shell has a place for doesn't exist yet.
+    fn not_yet(&mut self, what: &str) {
+        self.inform(format!("{what}: not built yet"));
+    }
+
+    /// A key that isn't bound.
+    fn plain_key(&mut self, key: KeyEvent) {
         let page = usize::from(self.conversation_size().height).max(1);
+        match key.code {
+            KeyCode::PageUp => return self.scroll_up(page),
+            KeyCode::PageDown => return self.scroll_down(page),
+            KeyCode::Esc if self.focus == Focus::Panel => {
+                self.panel = false;
+                return self.set_focus(self.main_region());
+            }
+            _ => {}
+        }
+        if self.focus != Focus::Composer {
+            return;
+        }
         match (key.code, key.modifiers) {
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => return self.interrupt_or_quit(),
-            (KeyCode::Char('j'), KeyModifiers::CONTROL)
-            // Few terminals tell Shift-Enter from Enter.
-            | (KeyCode::Enter, KeyModifiers::SHIFT) => self.composer.insert("\n"),
-            (KeyCode::Enter, _) => return self.send(),
             (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 self.composer.insert(typed.encode_utf8(&mut [0; 4]));
             }
@@ -304,22 +891,104 @@ impl App {
             (KeyCode::Right, _) => self.composer.right(),
             (KeyCode::Home, _) => self.composer.home(),
             (KeyCode::End, _) => self.composer.end(),
-            (KeyCode::PageUp, _) => self.scroll_up(page),
-            (KeyCode::PageDown, _) => self.scroll_down(page),
             _ => {}
         }
-        Vec::new()
+    }
+
+    /// Moves through the sidebar's entries, or scrolls the conversation.
+    fn move_to(&mut self, action: Action) {
+        match (self.focus, action) {
+            (Focus::Sidebar, _) => {
+                let view = self.view();
+                let sidebar = view.sidebar();
+                let entries = sidebar.entries(|id| view.view_of(id));
+                let selected = view.selected(&sidebar);
+                let at = entries.iter().position(|it| Some(it) == selected.as_ref());
+                let last = entries.len().saturating_sub(1);
+                let to = match (action, at) {
+                    (Action::SelectNext, Some(at)) => (at + 1).min(last),
+                    (Action::SelectPrevious, Some(at)) => at.saturating_sub(1),
+                    (Action::SelectLast, _) => last,
+                    _ => 0,
+                };
+                self.selection = entries.get(to).cloned();
+            }
+            (Focus::Conversation, Action::SelectNext) => self.scroll_down(1),
+            (Focus::Conversation, Action::SelectPrevious) => self.scroll_up(1),
+            (Focus::Conversation, Action::SelectFirst) => self.scroll_up(usize::MAX),
+            (Focus::Conversation, Action::SelectLast) => self.scroll_down(usize::MAX),
+            _ => {}
+        }
+    }
+
+    fn selected(&self) -> Option<Entry> {
+        let view = self.view();
+        view.selected(&view.sidebar())
+    }
+
+    fn open_selected(&mut self) -> Vec<Effect> {
+        match self.selected() {
+            Some(Entry::View(view)) => self.show(view),
+            Some(Entry::NewThread) => self.new_thread(),
+            Some(Entry::Palette) => {
+                self.not_yet("The Command Palette");
+                Vec::new()
+            }
+            Some(Entry::Archived) => self.fold_archived(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Folds or unfolds the group that the selection is in.
+    fn fold_selected(&mut self) -> Vec<Effect> {
+        let in_archived = match self.selected() {
+            Some(Entry::Archived) => true,
+            Some(Entry::View(View::Thread { thread_id, .. })) => {
+                let thread = self.index.thread(&thread_id);
+                thread.is_some_and(|thread| thread.archived)
+            }
+            _ => false,
+        };
+        if in_archived {
+            self.fold_archived()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn fold_archived(&mut self) -> Vec<Effect> {
+        self.selection = Some(Entry::Archived);
+        vec![self.remember(Memory::Folded {
+            group: sidebar::ARCHIVED.to_owned(),
+            folded: !self.is_folded(sidebar::ARCHIVED),
+        })]
+    }
+
+    /// Creates a new Draft in the open Project, which opens once Steady has answered.
+    fn new_thread(&mut self) -> Vec<Effect> {
+        let path = match &self.project {
+            None => return Vec::new(),
+            Some(ProjectKey::All) => None,
+            Some(ProjectKey::One { project_id, .. }) => self.index.project_path(project_id),
+        };
+        match path {
+            Some(path) => vec![create_thread(path)],
+            None => {
+                self.not_yet("A new Thread in All Projects");
+                Vec::new()
+            }
+        }
     }
 
     /// Sends the message, unless it is blank or there is no Thread to send it to yet.
     fn send(&mut self) -> Vec<Effect> {
-        let Some(thread) = &self.thread else {
+        let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
         if self.composer.text().trim().is_empty() {
             return Vec::new();
         }
-        self.scroll = 0;
+        thread.scroll = 0;
         vec![Effect::Request(RequestBody::ThreadSend {
             thread_id: thread.id.clone(),
             text: self.composer.take(),
@@ -330,77 +999,74 @@ impl App {
     /// Steady hasn't answered an earlier interrupt, so that a Steady that is gone doesn't
     /// keep the user here.
     fn interrupt_or_quit(&self) -> Vec<Effect> {
-        match (&self.thread, self.status()) {
-            (Some(thread), ThreadStatus::Working) => {
-                vec![Effect::Request(RequestBody::ThreadInterrupt {
-                    thread_id: thread.id.clone(),
-                })]
-            }
-            _ => vec![Effect::Exit(Exit::Quit)],
-        }
+        vec![self.interrupt().unwrap_or(Effect::Exit(Exit::Quit))]
+    }
+
+    /// The request that interrupts the open Thread's Turn, if one is running or due.
+    fn interrupt(&self) -> Option<Effect> {
+        let thread = self.thread.as_ref()?;
+        (self.status() == ThreadStatus::Working).then(|| {
+            Effect::Request(RequestBody::ThreadInterrupt {
+                thread_id: thread.id.clone(),
+            })
+        })
     }
 
     fn status(&self) -> ThreadStatus {
-        let is_interrupt = |body: &RequestBody| matches!(body, RequestBody::ThreadInterrupt { .. });
-        let items = self.items.as_slice();
-        if !self.loaded {
-            ThreadStatus::Opening
-        } else if self.unanswered.values().any(is_interrupt) {
+        let Some(thread) = self.thread.as_ref().filter(|thread| thread.loaded) else {
+            return ThreadStatus::Opening;
+        };
+        let is_interrupt = |body: &RequestBody| matches!(body, RequestBody::ThreadInterrupt { thread_id } if *thread_id == thread.id);
+        if self.unanswered.values().any(is_interrupt) {
             ThreadStatus::Interrupting
-        } else if self.sending() > 0 || is_turn_running(items) || is_message_waiting(items) {
+        } else if self.sending() > 0 || thread.is_working() {
             ThreadStatus::Working
         } else {
             ThreadStatus::Idle
         }
     }
 
-    /// How many messages Steady hasn't answered yet.
+    /// How many messages to the open Thread Steady hasn't answered yet.
     fn sending(&self) -> usize {
-        let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { .. });
+        let Some(thread) = &self.thread else {
+            return 0;
+        };
+        let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
     }
 
     fn conversation_size(&self) -> Size {
-        render::conversation_size(&self.composer, self.size)
+        render::conversation_size(&self.view(), self.size)
     }
 
     fn scroll_up(&mut self, lines: usize) {
-        self.scroll += lines;
+        if let Some(thread) = &mut self.thread {
+            thread.scroll = thread.scroll.saturating_add(lines);
+        }
         self.clamp_scroll();
     }
 
     fn scroll_down(&mut self, lines: usize) {
-        self.scroll = self.scroll.saturating_sub(lines);
+        if let Some(thread) = &mut self.thread {
+            thread.scroll = thread.scroll.saturating_sub(lines);
+        }
     }
 
     /// Keeps the conversation from scrolling past its first line.
     fn clamp_scroll(&mut self) {
-        if self.scroll > 0 {
-            let size = self.conversation_size();
-            let height = usize::from(size.height);
-            let lines = conversation::tail(&self.items, size.width, self.scroll + height).len();
-            self.scroll = self.scroll.min(lines.saturating_sub(height));
+        if self.thread.as_ref().is_none_or(|thread| thread.scroll == 0) {
+            return;
+        }
+        let size = self.conversation_size();
+        let height = usize::from(size.height);
+        if let Some(thread) = &mut self.thread {
+            let wanted = thread.scroll.saturating_add(height);
+            let lines = conversation::tail(&thread.items, size.width, wanted).len();
+            thread.scroll = thread.scroll.min(lines.saturating_sub(height));
         }
     }
 }
 
-fn is_turn_running(items: &[Item]) -> bool {
-    let is_end = |item: &Item| matches!(item.kind, ItemKind::TurnFinished { .. });
-    // A Subagent's items say nothing about the Thread's Turn.
-    let last_boundary = items
-        .iter()
-        .rev()
-        .find(|item| item.scope.is_none() && (item.kind == ItemKind::TurnStarted || is_end(item)));
-    last_boundary.is_some_and(|item| item.kind == ItemKind::TurnStarted)
-}
-
-/// Whether a message to the Thread itself has no Turn yet. Only a message Steady recorded as
-/// it was sent waits for one.
-fn is_message_waiting(items: &[Item]) -> bool {
-    items.iter().any(|item| {
-        matches!(item.kind, ItemKind::UserMessage { .. })
-            && item.turn_id.is_none()
-            && item.scope.is_none()
-            && item.origin == Origin::Live
-    })
+fn create_thread(cwd: String) -> Effect {
+    Effect::Request(RequestBody::ThreadCreate { cwd, title: None })
 }

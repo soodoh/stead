@@ -330,6 +330,16 @@ impl Keymap {
         self.preset
     }
 
+    /// The first keys that do `action` whatever has the focus, such as `F1`, if there are any.
+    pub fn global_key(&self, action: Action) -> Option<String> {
+        let mut global = self
+            .bindings
+            .iter()
+            .filter(|it| it.context == Context::Global);
+        let binding = global.find(|it| it.target == Target::Action(action))?;
+        Some(shown(&binding.keys))
+    }
+
     /// Takes a key press while `focus` has the focus. `pending` holds what came before it.
     pub fn resolve(&self, pending: &mut Pending, focus: Context, event: KeyEvent) -> Resolution {
         let mut events = pending.take();
