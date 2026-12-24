@@ -88,6 +88,18 @@ All of these are **[docs]**.
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
 - **Compaction:** pi refuses a prompt while it compacts. Keep the message and send it again. **[T3]** 1.4.0
 
+## Copilot
+
+Seen in the session files of Copilot CLI 1.0.129, with a scripted model. `cargo xtask record-harness copilot <scenario>` records them again.
+
+- **Offline:** `COPILOT_OFFLINE=true` with `COPILOT_PROVIDER_BASE_URL` needs no login. A session of the `--headless` server ignores the latter and takes its provider from `session.create`'s `inference`. **[tested]** 1.0.129
+- **Turns:** `assistant.turn_start` and `turn_end` frame one call of the model. `turnId` counts them from `"0"` for each message, and from `"0"` again when Copilot wakes the agent for finished background work, after a `system.notification`. **[tested]** 1.0.129
+- **Turns:** after a reply that the output limit cuts off, Copilot calls the model again with the next `turnId`, and logs no `user.message` for its request to continue. A cut-off call of only reasoning logs no `assistant.message`. It gave up after three such calls, with no `session.error`. **[tested]** 1.0.129
+- **Turns:** a reply of only reasoning that wasn't cut off ends the Turn. **[tested]** 1.0.129
+- **Steering:** a queued message is still delivered after a model call fails for good, with `delivery: "queued"`. So is one sent to steer that call (`mode: "immediate"`), whose reply's `originatingMessageId` then names the failed message. **[tested]** 1.0.129
+- **Hooks:** an `agentStop` hook that blocks has its reason logged as a `user.message` with that `content` and `delivery: "queued"`. It doesn't run after a fatal `session.error`. **[tested]** 1.0.129
+- **Hooks:** a `subagentStop` hook that blocks has its reason logged as a `user.message` of the Subagent with `source: "system"` and empty `content`; the reason is in `transformedContent`. Its `hook.start` and `hook.end` carry no `agentId`. **[tested]** 1.0.129
+
 ## agy (Antigravity)
 
 agy speaks ACP v1 only.

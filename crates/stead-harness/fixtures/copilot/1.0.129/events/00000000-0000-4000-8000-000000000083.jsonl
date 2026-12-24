@@ -1,0 +1,15 @@
+{"timestamp":1798084937942,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000090"},"type":"turn_started"}}
+{"timestamp":1798084937942,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000090"},"type":"user_message","content":[{"type":"text","text":"Count to six."}]}}
+{"timestamp":1798084937963,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000099"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000098"}}
+{"timestamp":1798084937963,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000099"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000098","delta":"One, two, three,"}}
+{"timestamp":1798084937963,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000099"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000098"}}
+{"timestamp":1798084937968,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000104"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000103"}}
+{"timestamp":1798084937968,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000104"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000103","delta":"four, five, six."}}
+{"timestamp":1798084937968,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000104"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000103"}}
+{"timestamp":1798084937969,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000105"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798084938684,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000112"},"type":"turn_started"}}
+{"timestamp":1798084938684,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000112"},"type":"user_message","content":[{"type":"text","text":"Say nothing."}]}}
+{"timestamp":1798084938694,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000116"},"type":"reasoning_started","reasoning_id":"00000000-0000-4000-8000-000000000115"}}
+{"timestamp":1798084938694,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000116"},"type":"reasoning_delta","reasoning_id":"00000000-0000-4000-8000-000000000115","delta":"There is nothing to say."}}
+{"timestamp":1798084938694,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000116"},"type":"reasoning_finished","reasoning_id":"00000000-0000-4000-8000-000000000115"}}
+{"timestamp":1798084938695,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000117"},"type":"turn_finished","outcome":{"type":"completed"}}}

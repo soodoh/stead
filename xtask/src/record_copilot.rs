@@ -1,21 +1,38 @@
-//! `cargo xtask record-harness copilot session`: runs one short real Copilot CLI session, forks
-//! it, and commits the scrubbed session files under
+//! `cargo xtask record-harness copilot <scenario>`: runs a short real Copilot CLI session and
+//! commits its scrubbed session files under
 //! `crates/stead-harness/fixtures/copilot/<version>/session-state/`, which is the layout of a
-//! Copilot home.
+//! Copilot home. A scenario replaces only the sessions it recorded before.
 //!
-//! Recording spends real tokens, with the user's own login or, when
-//! `COPILOT_PROVIDER_BASE_URL` is set, with that model provider and `COPILOT_MODEL`.
+//! - `session`: a Subagent, a resume and a fork. It spends real tokens, with the user's own
+//!   login or, when `COPILOT_PROVIDER_BASE_URL` is set, with that model provider and
+//!   `COPILOT_MODEL`.
+//! - `queued-after-error`: a message queued while a call of the model fails for good.
+//! - `cut-off-reply`: replies that the output limit cuts off, and one that is only reasoning.
+//! - `subagent-stop-hook`: a `subagentStop` hook that blocks once.
+//!
+//! All but `session` need no login and spend nothing: a scripted model on localhost
+//! (`scripted_model.rs`) answers Copilot, which runs offline with a throwaway `HOME` and
+//! `COPILOT_HOME`. Each runs in a directory of its own name, which is how the reader's tests
+//! and a later recording find its sessions.
+//!
+//! The `copilot` on `PATH` is recorded. To record a version that isn't installed:
+//!
+//! ```text
+//! npm install --prefix /tmp/copilot @github/copilot@<version>
+//! PATH=/tmp/copilot/node_modules/.bin:$PATH cargo xtask record-harness copilot <scenario>
+//! ```
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Process, Stdio};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::process::{Child, ChildStdin, Command as Process, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::record::{SILENCE_LIMIT, environment, literals, pin_events};
+use crate::scripted_model::{Reply, ScriptedModel};
 use crate::scrub::{self, Literal};
 
 const FIXTURES: &str = "crates/stead-harness/fixtures/copilot";
@@ -31,13 +48,35 @@ const PROMPTS: &[&str] = &[
     "Which three numbers were in the file? Answer from memory, in one short line.",
 ];
 
+/// The scripted model's name, which the recordings carry.
+const SCRIPTED: &str = "scripted";
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Session,
+    QueuedAfterError,
+    CutOffReply,
+    SubagentStopHook,
+}
+
+const SCENARIOS: &[(&str, Scenario)] = &[
+    ("session", Scenario::Session),
+    ("queued-after-error", Scenario::QueuedAfterError),
+    ("cut-off-reply", Scenario::CutOffReply),
+    ("subagent-stop-hook", Scenario::SubagentStopHook),
+];
+
 pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
-    if scenario != "session" {
-        return Err(format!("unknown scenario {scenario:?}; known: session"));
-    }
+    let Some(&(name, kind)) = SCENARIOS.iter().find(|(name, _)| *name == scenario) else {
+        let known: Vec<&str> = SCENARIOS.iter().map(|(name, _)| *name).collect();
+        return Err(format!(
+            "unknown scenario {scenario:?}; known: {}",
+            known.join(", ")
+        ));
+    };
     let version = version()?;
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
-    let recorded = record(root, &scratch, &version);
+    let recorded = record(root, &scratch, &version, name, kind);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     recorded?;
@@ -71,11 +110,24 @@ struct Scratch {
     home: PathBuf,
     /// `HOME` when the recording needs no login, to keep the user's own setup off the wire.
     user_home: Option<PathBuf>,
+    /// The scripted model's base URL, when it answers instead of a real one.
+    scripted: Option<String>,
 }
 
 impl Scratch {
     fn copilot(&self) -> Process {
         let mut command = Process::new("copilot");
+        if let Some(url) = &self.scripted {
+            // Nothing of the user's own setup: no login, provider, proxy or settings.
+            command.env_clear();
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
+            command
+                .env("COPILOT_OFFLINE", "true")
+                .env("COPILOT_PROVIDER_BASE_URL", url)
+                .env("COPILOT_MODEL", SCRIPTED);
+        }
         command
             .current_dir(&self.work)
             .env("COPILOT_HOME", &self.home)
@@ -91,47 +143,67 @@ impl Scratch {
     }
 }
 
-fn record(root: &Path, scratch: &Path, version: &str) -> Result<(), String> {
+fn record(
+    root: &Path,
+    scratch: &Path,
+    version: &str,
+    name: &str,
+    scenario: Scenario,
+) -> Result<(), String> {
     let io = |err: std::io::Error| format!("{}: {err}", scratch.display());
-    for dir in ["work", "home", "user"] {
+    for dir in ["work", "copilot", "user"] {
         std::fs::create_dir_all(scratch.join(dir)).map_err(io)?;
     }
     // Copilot reports the resolved path, which differs where the temporary directory is a link.
     let scratch = scratch.canonicalize().map_err(io)?;
-    let provider = std::env::var("COPILOT_PROVIDER_BASE_URL").ok();
-    let dirs = Scratch {
+    let real_provider = std::env::var("COPILOT_PROVIDER_BASE_URL").ok();
+    let mut dirs = Scratch {
         work: scratch.join("work"),
-        home: scratch.join("home"),
-        user_home: provider.as_ref().map(|_| scratch.join("user")),
+        // Not `home`: the scrubber takes what follows `/home/` for a user's name.
+        home: scratch.join("copilot"),
+        user_home: real_provider.as_ref().map(|_| scratch.join("user")),
+        scripted: None,
     };
-    std::fs::write(dirs.work.join("notes.txt"), "12\n7\n30\n").map_err(io)?;
-
-    let session = Uuid::new_v4().to_string();
-    for (number, prompt) in PROMPTS.iter().enumerate() {
-        let flag = if number == 0 {
-            "--session-id"
-        } else {
-            "--resume"
-        };
-        prompt_once(&dirs, &format!("{flag}={session}"), prompt)?;
+    // Where the scrubbed sessions say they ran, which is what tells a scenario's from another's.
+    let mut cwd = "/work".to_owned();
+    if !matches!(scenario, Scenario::Session) {
+        dirs.work = dirs.work.join(name);
+        dirs.user_home = Some(scratch.join("user"));
+        std::fs::create_dir_all(&dirs.work).map_err(io)?;
+        cwd = format!("/work/{name}");
     }
-    let fork = fork(&dirs, &session)?;
+
+    let (sessions, provider) = match scenario {
+        Scenario::Session => (session(&mut dirs)?, real_provider),
+        Scenario::QueuedAfterError => queued_after_error(&mut dirs)?,
+        Scenario::CutOffReply => cut_off_reply(&mut dirs)?,
+        Scenario::SubagentStopHook => subagent_stop_hook(&mut dirs)?,
+    };
 
     let mut files = Vec::new();
-    for id in [&session, &fork] {
-        for name in ["events.jsonl", "workspace.yaml"] {
-            let path = dirs.home.join("session-state").join(id).join(name);
+    for id in &sessions {
+        for file in ["events.jsonl", "workspace.yaml"] {
+            let path = dirs.home.join("session-state").join(id).join(file);
             let text = std::fs::read_to_string(&path)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
-            files.push((format!("{id}/{name}"), text));
+            files.push((format!("{id}/{file}"), text));
         }
     }
-    if !files[0].1.contains(r#""type":"subagent.started""#) {
-        return Err("the model used no sub-agent; record again".to_owned());
+    let shown = match scenario {
+        Scenario::Session => (
+            r#""type":"subagent.started""#,
+            "the model used no sub-agent",
+        ),
+        Scenario::QueuedAfterError => (r#""delivery":"queued""#, "no message was queued"),
+        Scenario::CutOffReply => (r#""finishReason":"length""#, "no reply was cut off"),
+        Scenario::SubagentStopHook => (r#""decision":"block""#, "no hook blocked"),
+    };
+    if !files[0].1.contains(shown.0) {
+        return Err(format!("{}; record again", shown.1));
     }
 
     let mut private = literals(
-        &dirs.work,
+        &scratch.join("work"),
         std::env::home_dir().as_deref(),
         None,
         environment(),
@@ -155,33 +227,201 @@ fn record(root: &Path, scratch: &Path, version: &str) -> Result<(), String> {
         let host = host.split(['/', ':']).next().unwrap_or(host);
         add(host, "api.example.com", false);
     }
-    let scrubbed = scrub::copilot_files(&files, &private)?;
+    write_sessions(&root.join(FIXTURES).join(version), &cwd, &files, &private)
+}
 
-    let dir = root.join(FIXTURES).join(version);
-    // A recording replaces the version's sessions, whose ids are new each time.
-    match std::fs::remove_dir_all(&dir) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("{}: {err}", dir.display()));
+/// Puts the new sessions in the version's home, in place of those that ran in `cwd` before.
+/// Every other session keeps its files.
+fn write_sessions(
+    dir: &Path,
+    cwd: &str,
+    files: &[(String, String)],
+    private: &[Literal],
+) -> Result<(), String> {
+    let io = |path: &Path, err: std::io::Error| format!("{}: {err}", path.display());
+    let sessions = dir.join("session-state");
+    let mut kept = Vec::new();
+    let mut replaced = Vec::new();
+    let entries = match std::fs::read_dir(&sessions) {
+        Ok(entries) => entries.collect::<Result<Vec<_>, _>>(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+    .map_err(|err| io(&sessions, err))?;
+    for entry in entries {
+        let session = entry.path();
+        let mut own = false;
+        let mut theirs = Vec::new();
+        for file in ["events.jsonl", "workspace.yaml"] {
+            let path = session.join(file);
+            let text = std::fs::read_to_string(&path).map_err(|err| io(&path, err))?;
+            own |= file == "workspace.yaml"
+                && text
+                    .lines()
+                    .any(|line| line.strip_prefix("cwd:").map(str::trim) == Some(cwd));
+            let name = format!("{}/{file}", entry.file_name().to_string_lossy());
+            theirs.push((name, text));
         }
-        _ => {}
+        if own {
+            replaced.push(session);
+        } else {
+            kept.extend(theirs);
+        }
+    }
+    // Scrubbed first, so that a failure leaves the old recording.
+    let scrubbed = scrub::copilot_files(files, &kept, private)?;
+    for session in replaced {
+        std::fs::remove_dir_all(&session).map_err(|err| io(&session, err))?;
     }
     for (name, text) in scrubbed {
-        let path = dir.join("session-state").join(name);
-        let io = |err: std::io::Error| format!("{}: {err}", path.display());
-        std::fs::create_dir_all(path.parent().expect("a file in a session")).map_err(io)?;
-        std::fs::write(&path, text).map_err(io)?;
+        let path = sessions.join(name);
+        std::fs::create_dir_all(path.parent().expect("a file in a session"))
+            .map_err(|err| io(&path, err))?;
+        std::fs::write(&path, text).map_err(|err| io(&path, err))?;
         println!("Wrote {}", path.display());
     }
     Ok(())
 }
 
-/// Sends one prompt to a new Copilot process and waits for it to finish.
-fn prompt_once(dirs: &Scratch, session: &str, prompt: &str) -> Result<(), String> {
-    let mut command = dirs.copilot();
-    command.args(["-p", prompt, session, "--silent"]);
-    if std::env::var_os("COPILOT_MODEL").is_none() {
-        command.args(["--model", MODEL]);
+/// A run with a real model, then a resume and a fork. Returns both sessions.
+fn session(dirs: &mut Scratch) -> Result<Vec<String>, String> {
+    let notes = dirs.work.join("notes.txt");
+    std::fs::write(&notes, "12\n7\n30\n").map_err(|err| format!("{}: {err}", notes.display()))?;
+    let session = Uuid::new_v4().to_string();
+    for (number, prompt) in PROMPTS.iter().enumerate() {
+        let flag = if number == 0 {
+            "--session-id"
+        } else {
+            "--resume"
+        };
+        let mut args = Vec::new();
+        if std::env::var_os("COPILOT_MODEL").is_none() {
+            args.extend(["--model", MODEL]);
+        }
+        prompt_once(dirs, &format!("{flag}={session}"), prompt, &args)?;
     }
+    let fork = fork(dirs, &session)?;
+    Ok(vec![session, fork])
+}
+
+/// The sessions of a scripted scenario, and the scripted model's URL, to scrub.
+type Scripted = (Vec<String>, Option<String>);
+
+fn start_model(dirs: &mut Scratch, replies: Vec<Reply>) -> Result<ScriptedModel, String> {
+    let model = ScriptedModel::start(replies).map_err(|err| format!("scripted model: {err}"))?;
+    dirs.scripted = Some(model.url.clone());
+    Ok(model)
+}
+
+/// Queues a message while the model holds the call that it is about to refuse. `copilot -p`
+/// takes one prompt, so this drives the JSON-RPC server.
+fn queued_after_error(dirs: &mut Scratch) -> Result<Scripted, String> {
+    let (release, held): (Sender<()>, Receiver<()>) = channel();
+    let model = start_model(
+        dirs,
+        vec![
+            Reply::refusal("The scripted model refused the request.", held),
+            Reply::text("Goodbye."),
+        ],
+    )?;
+    let session = Uuid::new_v4().to_string();
+    let mut server = Server::start(dirs)?;
+    // The server takes its provider with the session, not from the environment.
+    server.call(
+        "session.create",
+        json!({
+            "sessionId": session,
+            "model": format!("stead/{SCRIPTED}"),
+            "inference": {
+                "providers": [{"name": "stead", "type": "openai", "baseUrl": model.url}],
+                "models": [{"id": SCRIPTED, "provider": "stead"}],
+            },
+            "availableTools": ["view"],
+        }),
+    )?;
+    server.call(
+        "session.send",
+        json!({"sessionId": session, "prompt": "Say hello."}),
+    )?;
+    server.call(
+        "session.send",
+        json!({"sessionId": session, "prompt": "Say goodbye instead.", "mode": "enqueue"}),
+    )?;
+    release
+        .send(())
+        .map_err(|_| "Copilot didn't call the model".to_owned())?;
+    server.wait_for_event("session.idle")?;
+    // Writes the session's shutdown.
+    server.call("session.destroy", json!({"sessionId": session}))?;
+    drop(server);
+    model.finish()?;
+    Ok((vec![session], Some(model.url)))
+}
+
+/// One Turn in which the output limit cuts off reasoning and then a reply, and one whose reply
+/// is only reasoning.
+fn cut_off_reply(dirs: &mut Scratch) -> Result<Scripted, String> {
+    let model = start_model(
+        dirs,
+        vec![
+            Reply::reasoning("Counting takes some thought.").cut_off(),
+            Reply::text("One, two, three,").cut_off(),
+            Reply::text("four, five, six."),
+            Reply::reasoning("There is nothing to say."),
+        ],
+    )?;
+    let session = Uuid::new_v4().to_string();
+    let flag = format!("--session-id={session}");
+    prompt_once(dirs, &flag, "Count to six.", &["--stream", "off"])?;
+    let flag = format!("--resume={session}");
+    prompt_once(dirs, &flag, "Say nothing.", &["--stream", "off"])?;
+    model.finish()?;
+    Ok((vec![session], Some(model.url)))
+}
+
+/// A Subagent whose first stop a hook blocks.
+fn subagent_stop_hook(dirs: &mut Scratch) -> Result<Scripted, String> {
+    let task = json!({
+        "description": "Add two numbers",
+        "prompt": "Add 12 and 7.",
+        "agent_type": "general-purpose",
+        "name": "adder",
+        "mode": "sync",
+    });
+    let model = start_model(
+        dirs,
+        vec![
+            Reply::tool_call("task", task),
+            Reply::text("The sum is 19."),
+            Reply::text("The larger number is 12."),
+            Reply::text("19"),
+        ],
+    )?;
+    // Blocks while there is no `blocked` file, so only once.
+    let script = concat!(
+        "cat > /dev/null; if [ ! -e blocked ]; then : > blocked; ",
+        r#"echo '{"decision":"block","reason":"Also name the larger number."}'; fi"#,
+    );
+    let hooks = json!({
+        "version": 1,
+        "hooks": {"subagentStop": [{"type": "command", "bash": script}]},
+    });
+    let dir = dirs.home.join("hooks");
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join("stead.json"), hooks.to_string()))
+        .map_err(|err| format!("{}: {err}", dir.display()))?;
+    let session = Uuid::new_v4().to_string();
+    let flag = format!("--session-id={session}");
+    let prompt = "Have a sub-agent add 12 and 7.";
+    prompt_once(dirs, &flag, prompt, &["--stream", "off"])?;
+    model.finish()?;
+    Ok((vec![session], Some(model.url)))
+}
+
+/// Sends one prompt to a new Copilot process and waits for it to finish.
+fn prompt_once(dirs: &Scratch, session: &str, prompt: &str, args: &[&str]) -> Result<(), String> {
+    let mut command = dirs.copilot();
+    command.args(["-p", prompt, session, "--silent"]).args(args);
     command.args([
         "--no-custom-instructions",
         "--disable-builtin-mcps",
@@ -233,50 +473,95 @@ fn stop(child: &mut Child) {
 /// Forks `session` through Copilot's JSON-RPC server, which `copilot -p` can't do, and returns
 /// the new session's id.
 fn fork(dirs: &Scratch, session: &str) -> Result<String, String> {
-    let mut command = dirs.copilot();
-    command
-        .args(["--headless", "--stdio", "--no-auto-update"])
-        .stdin(Stdio::piped());
-    let mut child = command.spawn().map_err(|err| format!("copilot: {err}"))?;
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "sessions.fork",
-        "params": {"sessionId": session},
-    })
-    .to_string();
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let sent = write!(stdin, "Content-Length: {}\r\n\r\n{request}", request.len())
-        .and_then(|()| stdin.flush());
-    let output = child.stdout.take().expect("stdout is piped");
-    let (sender, response) = channel();
-    std::thread::spawn(move || {
-        let mut output = BufReader::new(output);
-        loop {
-            let message = read_message(&mut output);
-            let ended = message.is_err();
-            if sender.send(message).is_err() || ended {
-                break;
-            }
-        }
-    });
-    let answer = loop {
-        match response.recv_timeout(SILENCE_LIMIT) {
-            Ok(Ok(message)) if message["id"] == 1 => break Ok(message),
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => break Err(format!("reading from copilot: {err}")),
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                break Err("copilot didn't answer the fork request".to_owned());
-            }
-        }
-    };
-    stop(&mut child);
-    sent.map_err(|err| format!("writing to copilot: {err}"))?;
-    let answer = answer?;
-    answer["result"]["sessionId"]
+    let result = Server::start(dirs)?.call("sessions.fork", json!({"sessionId": session}))?;
+    result["sessionId"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| format!("copilot couldn't fork the session: {answer}"))
+        .ok_or_else(|| format!("copilot couldn't fork the session: {result}"))
+}
+
+/// Copilot's JSON-RPC server, stopped when dropped.
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    messages: Receiver<std::io::Result<Value>>,
+    requests: u64,
+}
+
+impl Server {
+    fn start(dirs: &Scratch) -> Result<Self, String> {
+        let mut command = dirs.copilot();
+        command
+            .args(["--headless", "--stdio", "--no-auto-update"])
+            .stdin(Stdio::piped());
+        let mut child = command.spawn().map_err(|err| format!("copilot: {err}"))?;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let output = child.stdout.take().expect("stdout is piped");
+        let (sender, messages) = channel();
+        std::thread::spawn(move || {
+            let mut output = BufReader::new(output);
+            loop {
+                let message = read_message(&mut output);
+                let ended = message.is_err();
+                if sender.send(message).is_err() || ended {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            messages,
+            requests: 0,
+        })
+    }
+
+    /// The result of one request. Notifications that come before the answer are dropped.
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.requests += 1;
+        let id = self.requests;
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let request = request.to_string();
+        write!(
+            self.stdin,
+            "Content-Length: {}\r\n\r\n{request}",
+            request.len()
+        )
+        .and_then(|()| self.stdin.flush())
+        .map_err(|err| format!("writing to copilot: {err}"))?;
+        let mut answer = self.receive(method, |message| message["id"] == id)?;
+        match answer.get_mut("result") {
+            Some(result) => Ok(result.take()),
+            None => Err(format!("copilot refused {method}: {answer}")),
+        }
+    }
+
+    /// Waits for a session event of `kind`.
+    fn wait_for_event(&mut self, kind: &str) -> Result<(), String> {
+        self.receive(kind, |message| {
+            message["method"] == "session.event" && message["params"]["event"]["type"] == kind
+        })
+        .map(drop)
+    }
+
+    fn receive(&mut self, awaited: &str, wanted: impl Fn(&Value) -> bool) -> Result<Value, String> {
+        loop {
+            match self.messages.recv_timeout(SILENCE_LIMIT) {
+                Ok(Ok(message)) if wanted(&message) => return Ok(message),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return Err(format!("reading from copilot: {err}")),
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    return Err(format!("copilot didn't answer with {awaited}"));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        stop(&mut self.child);
+    }
 }
 
 /// One `Content-Length` framed JSON-RPC message.
