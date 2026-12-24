@@ -1229,6 +1229,36 @@ fn a_1x_prompt_sent_before_the_user_rejected_a_call_stays_in_that_turn() {
 }
 
 #[test]
+fn a_1x_prompt_sent_after_a_rejected_call_ended_starts_a_turn_before_its_step_ends() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    fail_a_call_in_1x(
+        &home,
+        &main,
+        "turned_down",
+        time + 1,
+        "tool-calls",
+        REJECTED,
+    );
+    home.execute(&format!(
+        "UPDATE message SET data = json_set(data, '$.time.completed', {time} + 60) \
+         WHERE id = 'msg_turned_down'"
+    ));
+    say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 61);
+
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
 fn a_1x_turn_whose_last_step_the_user_turned_down_is_over() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
@@ -1544,8 +1574,10 @@ fn an_imported_subagent_that_the_user_stopped_and_a_later_call_continued_finishe
     import_a_failed_call(&home, &child, "turned_down", time, time + 2, REJECTED);
     say_in_2x(&home, &child, "more", time + 10);
     answer_in_2x(&home, &child, "found", time + 11);
-    for (id, at) in [("calls", time - 1), ("again", time + 9)] {
-        let ended = if id == "calls" { time + 3 } else { time + 12 };
+    for (id, at, ended) in [
+        ("calls", time - 1, time + 3),
+        ("again", time + 9, time + 12),
+    ] {
         let step = json!({
             "finish": "tool-calls", "time": {"created": at, "completed": ended},
             "content": [{

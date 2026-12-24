@@ -794,9 +794,9 @@ fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
         "The user rejected permission to use this specific tool call.",
         "The user dismissed this question",
     ];
-    // 2.x's import dates the step's end from when its row was last written, which can be long
-    // after the call's.
     let completed = data["time"]["completed"].as_i64()?;
+    // 2.x's import dates the step's end from when its row was last written, which can be long
+    // after the call's. So the step's end only stands in for a call that records none.
     parts
         .iter()
         .filter_map(|part| match part {
