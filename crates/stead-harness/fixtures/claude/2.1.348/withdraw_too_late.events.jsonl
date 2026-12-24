@@ -1,0 +1,45 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Count from 1 to 40 in words, one number per line, without using tools."}]}
+{"type":"assistant_message_started","message_id":"msg_0001"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"One"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nTwo\nThree\nFour"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nFive\nSix\nSe"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ven\nEight\nN"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ine\nTen\nE"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"leven\nTwelve"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nThirteen\nF"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ourteen\nFifte"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"en\nSixteen"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nSeventeen\nE"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ighteen\nNinete"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"en\nTwenty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nTwenty-one"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nTwenty-two"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nTwenty-three"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nTwenty-four\nTw"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"enty-five\nTwen"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-six\nTwenty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-seven\nTwenty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-eight\nTwenty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-nine\nTh"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"irty\nThirty-"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"one\nThirty-two"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nThirty-three"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nThirty-four"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nThirty-five\nTh"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"irty-six\nThir"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-seven\nThir"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-eight\nThir"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-nine\nForty"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000041"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Word: heron"}]}
+{"type":"steer_withdrawal_finished","steer":"cmd-3","outcome":"already_read"}
+{"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Word: maple. Reply with every word I gave you."}]}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"heron\nmaple"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000054"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"turn_finished","outcome":{"type":"completed"}}

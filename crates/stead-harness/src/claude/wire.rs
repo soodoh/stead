@@ -35,16 +35,33 @@ pub(super) enum Message {
     ControlCancelRequest {
         request_id: String,
     },
+    /// Says what became of a message that was sent with this uuid.
+    CommandLifecycle {
+        command_uuid: String,
+        state: LifecycleState,
+    },
     // Known, with no event yet. `conversation_reset` is left out on purpose: following Claude
     // to another session is M2, and until then the log has to show that it happened.
     ActiveGoal,
     AuthStatus,
-    CommandLifecycle,
     KeepAlive,
     PromptSuggestion,
     RateLimitEvent,
     ToolProgress,
     ToolUseSummary,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LifecycleState {
+    /// Claude took it out of its queue for the model's next request.
+    Started,
+    /// Claude is done with it. For one that never started, it dropped it unread.
+    #[serde(alias = "discarded", alias = "refused")]
+    Cancelled,
+    /// Such as `queued` and `completed`.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -347,6 +364,14 @@ pub(super) struct Model {
     pub(super) supports_effort: bool,
     #[serde(default, rename = "supportsAutoMode")]
     pub(super) supports_auto_mode: bool,
+}
+
+/// The answer to `cancel_async_message`.
+#[derive(Deserialize)]
+pub(super) struct CancelResponse {
+    pub(super) cancelled: bool,
+    /// Left out when nothing was cancelled.
+    pub(super) message_uuid: Option<String>,
 }
 
 /// What the adapter reads from the answer to `get_settings`. The rest is the user's settings.
