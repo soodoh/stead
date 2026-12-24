@@ -555,7 +555,8 @@ export class ClientSession {
 	 * or else once connected. A `thread_log_page` event reports them once the subscription
 	 * holds them, and `thread_log_page_failed` that Steady refused. A `thread_log_snapshot`
 	 * that comes first ends the load, because it replaces the items the page was to join, and
-	 * neither of those events follows. Does nothing when the subscription holds no items yet
+	 * neither of those events follows. Steady can also refuse the load just before such a
+	 * snapshot, while it still has to send it. Does nothing when the subscription holds no items yet
 	 * or is already loading some.
 	 */
 	loadOlder(subscriptionId: SubscriptionId, limit: number): void {

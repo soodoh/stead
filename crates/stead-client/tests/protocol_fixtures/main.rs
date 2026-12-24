@@ -106,8 +106,11 @@ fn the_client_run_skips_no_required_fixture() {
             "backpressure",
             &[
                 "terminal_resync",
+                "resync_in_place_of_an_attach_snapshot",
                 "lagging_thread_log",
                 "lagging_environment_index",
+                "lagging_past_pruned_changes",
+                "page_while_lagging",
             ],
         ),
     ];

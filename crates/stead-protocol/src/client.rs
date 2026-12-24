@@ -575,7 +575,8 @@ impl ClientSession {
     /// server refused.
     ///
     /// A [`ClientEvent::ThreadLogSnapshot`] that comes first ends the load, because the
-    /// snapshot replaces the items it was to join, and neither of those events follows. This
+    /// snapshot replaces the items it was to join, and neither of those events follows. A server
+    /// that still has to send such a snapshot can also refuse the load just before it. This
     /// does nothing when the subscription holds no items yet or is already loading some.
     pub fn load_older(&mut self, subscription_id: SubscriptionId, limit: u32) {
         let open = self.state == State::Open;

@@ -6,11 +6,13 @@ mod common;
 use common::{Steady, attach, drain, open_session, request, send};
 use stead_protocol::ControlFrame;
 use stead_protocol::codec::{Frame, ProtocolError};
-use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, RequestBody, RequestError, Response, ResponseBody,
+};
 use stead_protocol::server::{Output, ServerSession, TerminalSnapshot};
 use stead_protocol::stream::{Stream, SubscriptionId};
 use stead_protocol::terminal::TerminalSize;
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{ItemId, ThreadId};
 
 /// Room for a few of [`Steady::grow_log`]'s entries, which take about 300 bytes each.
 const LIMIT: usize = 1000;
@@ -148,6 +150,51 @@ fn a_snapshot_over_the_limit_is_sent_once_nothing_else_waits() {
         panic!("expected the answer and a snapshot, not {outputs:?}");
     };
     assert_eq!((chunk.items.len(), end.cursor.seq), (50, 50));
+}
+
+/// There is nothing sent yet that a page could join on to. The snapshot replaces what the client
+/// holds anyway.
+#[test]
+fn a_page_asked_for_before_a_waiting_snapshot_is_refused_and_the_snapshot_follows() {
+    let steady = Steady::default();
+    for name in ["a", "b"] {
+        steady.grow_log(&thread(name), 0);
+    }
+    let mut session = open_session(steady.clone(), LIMIT);
+    subscribe(&mut session, 1, "a");
+    drain(&mut session);
+    steady.grow_log(&thread("a"), 3);
+    session.thread_log_changed(&thread("a"));
+    steady.grow_log(&thread("b"), 5);
+    subscribe(&mut session, 2, "b");
+    let page = RequestBody::ThreadLogPage {
+        subscription_id: 2,
+        before: ItemId::new("01KCRT0000ITEM000000000005"),
+        limit: 5,
+    };
+    request(&mut session, 3, page);
+
+    let outputs = drain(&mut session);
+    let refused = outputs.iter().position(|output| {
+        matches!(
+            output,
+            Output::Send(Frame::Control(ControlFrame::Response(Response {
+                id: 3,
+                outcome: Outcome::Error(RequestError {
+                    code: ErrorCode::UnknownItem,
+                    ..
+                }),
+            })))
+        )
+    });
+    let snapshot = outputs.iter().position(|output| {
+        matches!(
+            output,
+            Output::Send(Frame::Control(ControlFrame::ThreadLogSnapshotEnd(end)))
+                if end.subscription_id == 2 && end.cursor.seq == 5
+        )
+    });
+    assert!(refused.is_some() && refused < snapshot, "{outputs:?}");
 }
 
 #[test]

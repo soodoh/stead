@@ -280,7 +280,8 @@ impl Client {
     /// Loads up to `limit` items from before the oldest that a Thread log subscription holds,
     /// now or on the next connection. [`ClientEvent::ThreadLogPage`] reports them once the
     /// subscription holds them, and [`ClientEvent::ThreadLogPageFailed`] that Steady refused. A
-    /// [`ClientEvent::ThreadLogSnapshot`] that comes first ends the load instead.
+    /// [`ClientEvent::ThreadLogSnapshot`] that comes first ends the load instead, and one that
+    /// Steady still has to send can make it refuse the load just before.
     ///
     /// It does nothing when the subscription holds no items yet or is already loading some.
     pub fn load_older(&self, subscription_id: SubscriptionId, limit: u32) {
