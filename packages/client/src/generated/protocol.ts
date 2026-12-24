@@ -874,7 +874,7 @@ text: string, } | { "type": "thread_interrupt",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "steady_restart", 
+thread_id: ThreadId, } | { "type": "settings_schema" } | { "type": "steady_restart", 
 /**
  * The `steady` to run: an absolute path on the Environment.
  */
@@ -960,7 +960,18 @@ threads: Array<Thread>, } | { "type": "thread_sent",
 /**
  * The `user_message` item the message became.
  */
-item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "steady_restarted" };
+item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "settings_schema", 
+/**
+ * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
+ *
+ * - `x-project`: `"overridable"` when a Project can override the setting, and `"only"`
+ *   when only a Project has it. Without this, only the Environment has it. The settings
+ *   that a Project can have are in the schema of `projects`, under
+ *   `additionalProperties`;
+ * - `x-sensitive`: `true` when its value, or each value in its table, is a secret, to
+ *   mask.
+ */
+schema: JsonValue, } | { "type": "steady_restarted" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
@@ -991,6 +1002,25 @@ capabilities: Array<string>,
  * A fresh nonce for this connection, which network auth signs (M3).
  */
 nonce: Nonce, };
+
+/**
+ * The value of the [`SETTINGS_STATUS_KIND`] record. The Environment index has it only while
+ * `steady.toml` is refused. Steady goes on with the settings from before then, or with the
+ * defaults if it started with the file like that.
+ */
+export type SettingsStatus = { 
+/**
+ * The file's path on the Environment.
+ */
+file: string, 
+/**
+ * The line the mistake is on, from 1, when it is on one.
+ */
+line?: number | null, 
+/**
+ * What is wrong, on one line, for people rather than programs.
+ */
+message: string, };
 
 /**
  * One part of a split.

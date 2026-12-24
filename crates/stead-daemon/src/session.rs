@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rusqlite::Connection;
 use stead_protocol::Timestamp;
 use stead_protocol::handshake::Build;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError};
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, EnvironmentIndexHead,
     EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal, RecordedIndexChange,
@@ -22,6 +22,7 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
+use crate::settings;
 use crate::threads;
 use crate::upgrade::{self, Upgrader};
 
@@ -88,6 +89,9 @@ impl Requests for SteadyRequests {
     ) -> rusqlite::Result<Outcome> {
         match body {
             RequestBody::ThreadList => threads::list(connection),
+            RequestBody::SettingsSchema => Ok(Outcome::Result(ResponseBody::SettingsSchema {
+                schema: settings::registry().schema().clone(),
+            })),
             _ => Ok(unknown_request()),
         }
     }

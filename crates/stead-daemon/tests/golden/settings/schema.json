@@ -1,0 +1,1010 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"title": "Steady's steady.toml",
+	"type": "object",
+	"properties": {
+		"environment": {
+			"description": "What this Environment is called.",
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": ["string", "null"],
+					"description": "The Environment's name.",
+					"default": null
+				},
+				"icon": {
+					"type": ["string", "null"],
+					"description": "Its icon: any glyph or text.",
+					"default": null
+				}
+			}
+		},
+		"listen": {
+			"anyOf": [
+				{
+					"type": "string"
+				},
+				{
+					"$ref": "#/$defs/Listener"
+				}
+			],
+			"description": "Where Steady listens for paired Devices: an address such as `\"127.0.0.1:7333\"`, or a\ntable with that and more. Without an address, Steady doesn't listen on the network."
+		},
+		"web": {
+			"description": "The web UI and other browser clients.",
+			"type": "object",
+			"properties": {
+				"allowed_origins": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "The origins whose pages may connect to Steady, besides Steady's own.",
+					"default": []
+				}
+			}
+		},
+		"log": {
+			"description": "Steady's log.",
+			"type": "object",
+			"properties": {
+				"level": {
+					"$ref": "#/$defs/LogLevel",
+					"description": "The least severe events that are logged.",
+					"default": "info"
+				}
+			}
+		},
+		"keep_awake": {
+			"type": ["boolean", "null"],
+			"description": "Keep the machine awake while a Turn runs. On by default on macOS, and off elsewhere.",
+			"default": null
+		},
+		"terminal": {
+			"description": "Terminals.",
+			"type": "object",
+			"properties": {
+				"shell": {
+					"type": ["string", "null"],
+					"description": "The shell that a Terminal runs, instead of the user's own.",
+					"default": null
+				}
+			}
+		},
+		"project": {
+			"description": "Adding a Project.",
+			"type": "object",
+			"properties": {
+				"clone_dir": {
+					"type": ["string", "null"],
+					"description": "The directory that Steady clones repositories into.",
+					"default": null
+				}
+			}
+		},
+		"projects": {
+			"description": "Where Projects are found, and the settings that a Project overrides, under the absolute path of its repository.",
+			"type": "object",
+			"properties": {
+				"roots": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ProjectRoot"
+					},
+					"description": "The Project roots: directories whose git repositories become Projects by themselves.",
+					"default": []
+				}
+			},
+			"additionalProperties": {
+				"description": "One Project's own settings.",
+				"type": "object",
+				"properties": {
+					"threads": {
+						"description": "Threads.",
+						"type": "object",
+						"properties": {
+							"default_model": {
+								"anyOf": [
+									{
+										"$ref": "#/$defs/DefaultModel"
+									},
+									{
+										"type": "null"
+									}
+								],
+								"description": "The Harness profile and model of a new Thread.",
+								"x-project": "overridable"
+							},
+							"default_access": {
+								"type": "string",
+								"enum": [
+									"supervised",
+									"auto_accept_edits",
+									"auto",
+									"full_access"
+								],
+								"description": "How much a new Thread's agent may do without asking.",
+								"x-project": "overridable"
+							},
+							"default_workspace": {
+								"$ref": "#/$defs/NewWorkspace",
+								"description": "Where a new Thread works.",
+								"x-project": "overridable"
+							},
+							"continue_after_interruption": {
+								"type": "boolean",
+								"description": "Go on by itself with a Turn that was cut off, such as by a restart of the machine.",
+								"x-project": "overridable"
+							}
+						}
+					},
+					"text_generation": {
+						"anyOf": [
+							{
+								"$ref": "#/$defs/TextModel"
+							},
+							{
+								"type": "null"
+							}
+						],
+						"description": "The Harness profile and model that write text for Steady, such as the titles of Threads.\nWithout this, Steady picks a small model.",
+						"x-project": "overridable"
+					},
+					"archive": {
+						"description": "Archiving Threads by themselves.",
+						"type": "object",
+						"properties": {
+							"after_days": {
+								"type": "integer",
+								"format": "uint32",
+								"minimum": 0,
+								"description": "Archive a Thread after this many days without activity.",
+								"x-project": "overridable"
+							},
+							"on_pr_close": {
+								"type": "boolean",
+								"description": "Archive a Thread when its pull request merges or closes.",
+								"x-project": "overridable"
+							}
+						}
+					},
+					"worktree": {
+						"description": "Worktrees.",
+						"type": "object",
+						"properties": {
+							"branch_prefix": {
+								"type": "string",
+								"description": "What the names of new branches start with, before a `/`.",
+								"x-project": "overridable"
+							},
+							"fetch_base": {
+								"type": "boolean",
+								"description": "Fetch the base branch before making a Worktree from it.",
+								"x-project": "overridable"
+							},
+							"cleanup": {
+								"type": "boolean",
+								"description": "Remove a Worktree once its Threads are done with it.",
+								"x-project": "overridable"
+							},
+							"cleanup_after_days": {
+								"type": "integer",
+								"format": "uint32",
+								"minimum": 0,
+								"description": "Remove a Worktree this many days after its Threads were archived.",
+								"x-project": "overridable"
+							},
+							"setup_command": {
+								"type": ["string", "null"],
+								"description": "The command that prepares a new Worktree, before the first Turn.",
+								"x-project": "only"
+							}
+						}
+					}
+				}
+			}
+		},
+		"git": {
+			"description": "Git.",
+			"type": "object",
+			"properties": {
+				"fetch_interval": {
+					"$ref": "#/$defs/Span",
+					"description": "How often to fetch a repository while someone looks at its Project or a Thread in it.",
+					"default": "1m"
+				}
+			}
+		},
+		"threads": {
+			"description": "Threads.",
+			"type": "object",
+			"properties": {
+				"follow_up": {
+					"$ref": "#/$defs/FollowUp",
+					"description": "What becomes of a message that is sent while a Turn runs.",
+					"default": "steer"
+				},
+				"default_model": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/DefaultModel"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "The Harness profile and model of a new Thread.",
+					"default": null,
+					"x-project": "overridable"
+				},
+				"default_access": {
+					"type": "string",
+					"enum": ["supervised", "auto_accept_edits", "auto", "full_access"],
+					"description": "How much a new Thread's agent may do without asking.",
+					"default": "full_access",
+					"x-project": "overridable"
+				},
+				"default_workspace": {
+					"$ref": "#/$defs/NewWorkspace",
+					"description": "Where a new Thread works.",
+					"default": "checkout",
+					"x-project": "overridable"
+				},
+				"continue_after_interruption": {
+					"type": "boolean",
+					"description": "Go on by itself with a Turn that was cut off, such as by a restart of the machine.",
+					"default": true,
+					"x-project": "overridable"
+				}
+			}
+		},
+		"text_generation": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/TextModel"
+				},
+				{
+					"type": "null"
+				}
+			],
+			"description": "The Harness profile and model that write text for Steady, such as the titles of Threads.\nWithout this, Steady picks a small model.",
+			"default": null,
+			"x-project": "overridable"
+		},
+		"titles": {
+			"description": "The titles of Threads.",
+			"type": "object",
+			"properties": {
+				"auto": {
+					"type": "boolean",
+					"description": "Give a Thread a title after its first Turn.",
+					"default": true
+				},
+				"refine": {
+					"$ref": "#/$defs/Refine",
+					"description": "Whether such a title may change later.",
+					"default": "once"
+				}
+			}
+		},
+		"archive": {
+			"description": "Archiving Threads by themselves.",
+			"type": "object",
+			"properties": {
+				"after_days": {
+					"type": "integer",
+					"format": "uint32",
+					"minimum": 0,
+					"description": "Archive a Thread after this many days without activity.",
+					"default": 7,
+					"x-project": "overridable"
+				},
+				"on_pr_close": {
+					"type": "boolean",
+					"description": "Archive a Thread when its pull request merges or closes.",
+					"default": true,
+					"x-project": "overridable"
+				}
+			}
+		},
+		"worktree": {
+			"description": "Worktrees.",
+			"type": "object",
+			"properties": {
+				"dir": {
+					"type": ["string", "null"],
+					"description": "The directory that Worktrees go in, instead of Steady's own.",
+					"default": null
+				},
+				"branch_prefix": {
+					"type": "string",
+					"description": "What the names of new branches start with, before a `/`.",
+					"default": "stead",
+					"x-project": "overridable"
+				},
+				"fetch_base": {
+					"type": "boolean",
+					"description": "Fetch the base branch before making a Worktree from it.",
+					"default": true,
+					"x-project": "overridable"
+				},
+				"cleanup": {
+					"type": "boolean",
+					"description": "Remove a Worktree once its Threads are done with it.",
+					"default": true,
+					"x-project": "overridable"
+				},
+				"cleanup_after_days": {
+					"type": "integer",
+					"format": "uint32",
+					"minimum": 0,
+					"description": "Remove a Worktree this many days after its Threads were archived.",
+					"default": 7,
+					"x-project": "overridable"
+				}
+			}
+		},
+		"usage": {
+			"description": "Usage and quota.",
+			"type": "object",
+			"properties": {
+				"sources": {
+					"type": "object",
+					"additionalProperties": {
+						"$ref": "#/$defs/UsageSource"
+					},
+					"description": "Where else to ask for quota, under names of your own."
+				}
+			}
+		},
+		"notifications": {
+			"description": "Notifications, a switch for each kind.",
+			"type": "object",
+			"properties": {
+				"needs_you": {
+					"type": "boolean",
+					"description": "Something waits for you.",
+					"default": true
+				},
+				"turn_finished": {
+					"type": "boolean",
+					"description": "A Turn finished.",
+					"default": true
+				},
+				"thread_failed": {
+					"type": "boolean",
+					"description": "A Thread failed.",
+					"default": true
+				},
+				"resumed_at_reset": {
+					"type": "boolean",
+					"description": "A Thread went on after its usage limit reset.",
+					"default": false
+				},
+				"run_failed": {
+					"type": "boolean",
+					"description": "A workflow Run failed.",
+					"default": true
+				},
+				"run_finished": {
+					"type": "boolean",
+					"description": "A workflow Run finished.",
+					"default": false
+				},
+				"webhook": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/Webhook"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Also send notifications to a web address."
+				}
+			}
+		},
+		"profiles": {
+			"description": "The Harness profiles, by their slugs.",
+			"type": "object",
+			"additionalProperties": {
+				"type": "object",
+				"properties": {
+					"harness": {
+						"type": ["string", "null"],
+						"description": "The Harness it runs. Without this, the slug names it.",
+						"default": null
+					},
+					"name": {
+						"type": ["string", "null"],
+						"description": "Its name, instead of the slug.",
+						"default": null
+					},
+					"color": {
+						"anyOf": [
+							{
+								"$ref": "#/$defs/AnsiColor"
+							},
+							{
+								"type": "null"
+							}
+						],
+						"description": "Its color, one of the terminal's own.",
+						"default": null
+					},
+					"enabled": {
+						"type": "boolean",
+						"description": "Offer it for Threads.",
+						"default": true
+					},
+					"binary_path": {
+						"type": ["string", "null"],
+						"description": "The Harness's binary, instead of the one on PATH.",
+						"default": null
+					},
+					"args": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "Arguments to add.",
+						"default": []
+					},
+					"env": {
+						"type": "object",
+						"additionalProperties": {
+							"$ref": "#/$defs/SecretValue"
+						},
+						"description": "Environment variables to set."
+					},
+					"home": {
+						"type": ["string", "null"],
+						"description": "The Harness's home directory, instead of its own default.",
+						"default": null
+					},
+					"custom_models": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "Models to offer besides the ones the Harness lists.",
+						"default": []
+					},
+					"hidden_models": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "Models not to offer.",
+						"default": []
+					},
+					"model_order": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "The models that come first, in this order.",
+						"default": []
+					},
+					"favorite_models": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "The favorite models.",
+						"default": []
+					},
+					"auth_method": {
+						"anyOf": [
+							{
+								"$ref": "#/$defs/AgyAuth"
+							},
+							{
+								"type": "null"
+							}
+						],
+						"description": "How Antigravity signs in.",
+						"default": null
+					},
+					"gcp_project": {
+						"type": ["string", "null"],
+						"description": "The Google Cloud project that Antigravity uses.",
+						"default": null
+					},
+					"gcp_location": {
+						"type": ["string", "null"],
+						"description": "The Google Cloud location that Antigravity uses.",
+						"default": null
+					},
+					"api_key": {
+						"anyOf": [
+							{
+								"$ref": "#/$defs/SecretValue"
+							},
+							{
+								"type": "null"
+							}
+						],
+						"description": "Antigravity's API key.",
+						"x-sensitive": true
+					},
+					"auth_method_id": {
+						"type": ["string", "null"],
+						"description": "The id of the sign-in method that an ACP agent is asked for.",
+						"default": null
+					},
+					"usage": {
+						"$ref": "#/$defs/ProfileUsage",
+						"description": "Whose usage it counts as.",
+						"default": {
+							"account": null
+						}
+					}
+				},
+				"description": "`[profiles.<slug>]`: a Harness profile."
+			}
+		}
+	},
+	"$defs": {
+		"Listener": {
+			"type": "object",
+			"properties": {
+				"address": {
+					"type": ["string", "null"],
+					"description": "The IP address and port to listen on.",
+					"default": null
+				},
+				"public_url": {
+					"type": ["string", "null"],
+					"description": "The URL that Devices reach Steady at, such as an HTTPS proxy's. Pairing links have it.",
+					"default": null
+				}
+			},
+			"description": "`listen = \"<address>\"`, or `[listen]`."
+		},
+		"LogLevel": {
+			"oneOf": [
+				{
+					"type": "string",
+					"const": "error",
+					"description": "Something failed."
+				},
+				{
+					"type": "string",
+					"const": "warn",
+					"description": "Something is wrong, and Steady goes on."
+				},
+				{
+					"type": "string",
+					"const": "info",
+					"description": "What Steady does."
+				},
+				{
+					"type": "string",
+					"const": "debug",
+					"description": "How it does it."
+				},
+				{
+					"type": "string",
+					"const": "trace",
+					"description": "Every detail."
+				}
+			],
+			"description": "How severe an event is."
+		},
+		"ProjectRoot": {
+			"type": "object",
+			"properties": {
+				"path": {
+					"type": "string",
+					"description": "The directory."
+				},
+				"depth": {
+					"type": "integer",
+					"format": "uint8",
+					"minimum": 1,
+					"maximum": 3,
+					"description": "How many levels down to look for repositories.",
+					"default": 1
+				},
+				"exclude": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "What to leave out: paths from the directory, or glob patterns.",
+					"default": []
+				}
+			},
+			"required": ["path"],
+			"description": "`[[projects.roots]]`: a Project root."
+		},
+		"Span": {
+			"type": "string",
+			"description": "A length of time: a whole number and a unit, such as \"60s\", \"5m\", \"1h\" or \"7d\".",
+			"pattern": "^[0-9]+[smhd]$"
+		},
+		"FollowUp": {
+			"oneOf": [
+				{
+					"type": "string",
+					"const": "steer",
+					"description": "The agent gets it at once, where its Harness can do that."
+				},
+				{
+					"type": "string",
+					"const": "queue",
+					"description": "It waits until the Turn ends."
+				}
+			],
+			"description": "What becomes of a message that is sent while a Turn runs."
+		},
+		"DefaultModel": {
+			"type": "object",
+			"properties": {
+				"profile": {
+					"type": "string",
+					"description": "The Harness profile's slug."
+				},
+				"model": {
+					"type": ["string", "null"],
+					"description": "The model, instead of the profile's own default.",
+					"default": null
+				},
+				"options": {
+					"type": "object",
+					"additionalProperties": {
+						"$ref": "#/$defs/OptionValue"
+					},
+					"description": "The model's options, such as `effort`.",
+					"default": {}
+				}
+			},
+			"required": ["profile"],
+			"description": "`threads.default_model`: what a new Thread runs on."
+		},
+		"OptionValue": {
+			"anyOf": [
+				{
+					"type": "boolean",
+					"description": "On or off."
+				},
+				{
+					"type": "string",
+					"description": "One of the option's own values."
+				}
+			],
+			"description": "The value of a model's option."
+		},
+		"NewWorkspace": {
+			"oneOf": [
+				{
+					"type": "string",
+					"const": "checkout",
+					"description": "In the Project's own checkout."
+				},
+				{
+					"type": "string",
+					"const": "worktree",
+					"description": "In a new Worktree."
+				}
+			],
+			"description": "Where a new Thread works."
+		},
+		"TextModel": {
+			"type": "object",
+			"properties": {
+				"profile": {
+					"type": "string",
+					"description": "The Harness profile's slug."
+				},
+				"model": {
+					"type": ["string", "null"],
+					"description": "The model, instead of the one Steady would pick.",
+					"default": null
+				}
+			},
+			"required": ["profile"],
+			"description": "`text_generation`: what writes text for Steady."
+		},
+		"Refine": {
+			"oneOf": [
+				{
+					"type": "string",
+					"const": "once",
+					"description": "Once, when it no longer fits."
+				},
+				{
+					"type": "string",
+					"const": "off",
+					"description": "Never."
+				}
+			],
+			"description": "Whether a title that Steady gave a Thread may change later."
+		},
+		"UsageSource": {
+			"type": "object",
+			"properties": {
+				"url": {
+					"type": "string",
+					"description": "The address."
+				},
+				"headers": {
+					"type": "object",
+					"additionalProperties": {
+						"$ref": "#/$defs/SecretValue"
+					},
+					"description": "Headers to send.",
+					"x-sensitive": true
+				},
+				"interval": {
+					"$ref": "#/$defs/Span",
+					"description": "How often to ask.",
+					"default": "5m"
+				}
+			},
+			"required": ["url"],
+			"description": "`[usage.sources.<id>]`: a web address that reports quota."
+		},
+		"SecretValue": {
+			"anyOf": [
+				{
+					"type": "string",
+					"description": "The value itself."
+				},
+				{
+					"$ref": "#/$defs/SecretReference",
+					"description": "Where to find it."
+				}
+			],
+			"description": "A credential, or anything else that may be one: the value itself, or where to find it."
+		},
+		"SecretReference": {
+			"oneOf": [
+				{
+					"type": "object",
+					"properties": {
+						"env": {
+							"type": "string"
+						}
+					},
+					"required": ["env"],
+					"additionalProperties": false,
+					"description": "`{ env = \"VARIABLE\" }`: in this variable of Steady's own environment."
+				},
+				{
+					"type": "object",
+					"properties": {
+						"secret": {
+							"type": "string"
+						}
+					},
+					"required": ["secret"],
+					"additionalProperties": false,
+					"description": "`{ secret = \"name\" }`: in Steady's secret store, under this name."
+				}
+			],
+			"description": "Where to find a credential."
+		},
+		"Webhook": {
+			"type": "object",
+			"properties": {
+				"url": {
+					"type": "string",
+					"description": "The address."
+				},
+				"format": {
+					"$ref": "#/$defs/WebhookFormat",
+					"description": "What to send it.",
+					"default": "json"
+				},
+				"headers": {
+					"type": "object",
+					"additionalProperties": {
+						"$ref": "#/$defs/SecretValue"
+					},
+					"description": "Headers to send.",
+					"x-sensitive": true
+				},
+				"kinds": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/NotificationKind"
+					},
+					"description": "The kinds of notification to send, whatever the switches for the kinds say.",
+					"default": ["needs_you", "run_failed"]
+				},
+				"delay": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/Span"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Send only what still waits for you after this long.",
+					"default": null
+				},
+				"include_snippet": {
+					"type": "boolean",
+					"description": "Include the start of the agent's last message.",
+					"default": false
+				}
+			},
+			"required": ["url"],
+			"description": "`[notifications.webhook]`: a web address that gets notifications too."
+		},
+		"WebhookFormat": {
+			"oneOf": [
+				{
+					"type": "string",
+					"const": "json",
+					"description": "Stead's own JSON."
+				},
+				{
+					"type": "string",
+					"const": "ntfy",
+					"description": "What ntfy takes."
+				}
+			],
+			"description": "What a webhook is sent."
+		},
+		"NotificationKind": {
+			"oneOf": [
+				{
+					"type": "string",
+					"const": "needs_you",
+					"description": "Something waits for you."
+				},
+				{
+					"type": "string",
+					"const": "turn_finished",
+					"description": "A Turn finished."
+				},
+				{
+					"type": "string",
+					"const": "thread_failed",
+					"description": "A Thread failed."
+				},
+				{
+					"type": "string",
+					"const": "resumed_at_reset",
+					"description": "A Thread went on after its usage limit reset."
+				},
+				{
+					"type": "string",
+					"const": "run_failed",
+					"description": "A workflow Run failed."
+				},
+				{
+					"type": "string",
+					"const": "run_finished",
+					"description": "A workflow Run finished."
+				}
+			],
+			"description": "A kind of notification."
+		},
+		"AnsiColor": {
+			"oneOf": [
+				{
+					"type": "string",
+					"const": "black",
+					"description": "Black."
+				},
+				{
+					"type": "string",
+					"const": "red",
+					"description": "Red."
+				},
+				{
+					"type": "string",
+					"const": "green",
+					"description": "Green."
+				},
+				{
+					"type": "string",
+					"const": "yellow",
+					"description": "Yellow."
+				},
+				{
+					"type": "string",
+					"const": "blue",
+					"description": "Blue."
+				},
+				{
+					"type": "string",
+					"const": "magenta",
+					"description": "Magenta."
+				},
+				{
+					"type": "string",
+					"const": "cyan",
+					"description": "Cyan."
+				},
+				{
+					"type": "string",
+					"const": "white",
+					"description": "White."
+				},
+				{
+					"type": "string",
+					"const": "bright_black",
+					"description": "Bright black."
+				},
+				{
+					"type": "string",
+					"const": "bright_red",
+					"description": "Bright red."
+				},
+				{
+					"type": "string",
+					"const": "bright_green",
+					"description": "Bright green."
+				},
+				{
+					"type": "string",
+					"const": "bright_yellow",
+					"description": "Bright yellow."
+				},
+				{
+					"type": "string",
+					"const": "bright_blue",
+					"description": "Bright blue."
+				},
+				{
+					"type": "string",
+					"const": "bright_magenta",
+					"description": "Bright magenta."
+				},
+				{
+					"type": "string",
+					"const": "bright_cyan",
+					"description": "Bright cyan."
+				},
+				{
+					"type": "string",
+					"const": "bright_white",
+					"description": "Bright white."
+				}
+			],
+			"description": "One of the terminal's own 16 colors."
+		},
+		"AgyAuth": {
+			"oneOf": [
+				{
+					"type": "string",
+					"const": "personal",
+					"description": "With a personal Google account."
+				},
+				{
+					"type": "string",
+					"const": "business",
+					"description": "With a business account."
+				},
+				{
+					"type": "string",
+					"const": "api_key",
+					"description": "With an API key."
+				},
+				{
+					"type": "string",
+					"const": "agent_platform",
+					"description": "Through Google Cloud's agent platform."
+				}
+			],
+			"description": "How Antigravity signs in."
+		},
+		"ProfileUsage": {
+			"type": "object",
+			"properties": {
+				"account": {
+					"type": ["string", "null"],
+					"description": "The billing account. Without this, profiles with the same Harness and home share one.",
+					"default": null
+				}
+			},
+			"description": "`[profiles.<slug>.usage]`: whose usage a Harness profile counts as."
+		}
+	}
+}

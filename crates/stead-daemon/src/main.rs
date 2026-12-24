@@ -1,17 +1,20 @@
 //! `steady`, Stead's headless daemon. It owns Threads, Terminals, Projects, workflows and settings.
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use stead_daemon::paths::Paths;
 use stead_daemon::start::Started;
 use stead_daemon::upgrade::descriptors::Inherited;
-use stead_daemon::{build, hold, serve, start};
+use stead_daemon::{build, hold, serve, settings, start};
 
-const USAGE: &str = "usage: steady <serve | start | hold | --build | --version>
+const USAGE: &str = "usage: steady <serve | start | hold | config schema | --build | --version>
 
   serve      run Steady in the foreground
   start      start a detached Steady, and wait until its socket accepts
   hold       start a detached holder process for one child
+  config schema
+             print the JSON Schema of steady.toml
   --build    print this build's identity as JSON
   --version  print the version
 
@@ -32,6 +35,7 @@ fn main() -> ExitCode {
             println!("{}", build::line());
             ExitCode::SUCCESS
         }
+        ["config", "schema"] => run_config_schema(),
         ["serve"] => run_serve(),
         ["start"] => run_start(),
         ["--help" | "-h"] => {
@@ -74,6 +78,18 @@ fn paths() -> Result<Paths, ExitCode> {
         eprintln!("steady: cannot find Steady's directories: {error}");
         ExitCode::FAILURE
     })
+}
+
+fn run_config_schema() -> ExitCode {
+    // It is long enough that a reader such as `head` may close the pipe first.
+    match writeln!(io::stdout(), "{:#}", settings::registry().schema()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("steady: cannot print the schema: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_serve() -> ExitCode {

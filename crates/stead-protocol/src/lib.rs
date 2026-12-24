@@ -15,8 +15,8 @@
 //!
 //! [`handshake`] holds the messages that open a connection, [`request`] holds the request
 //! envelope the client uses once it is open, [`stream`] holds the subscriptions it streams
-//! through, [`environment_index`] holds the Environment index's records, [`thread`] holds a
-//! Thread's metadata, [`terminal`] holds what names and measures a Terminal, and [`server`]
+//! through, [`environment_index`] holds the Environment index's records, [`settings`] holds the
+//! one about Steady's settings, [`thread`] holds a Thread's metadata, [`terminal`] holds what names and measures a Terminal, and [`server`]
 //! holds the server session, the sans-IO state machine that Steady core runs for each
 //! connection. [`client`] holds its counterpart, the client session core that `stead-client`
 //! wraps. [`keepalive`] says how both ends notice a dead connection.
@@ -41,6 +41,7 @@ pub mod keepalive;
 pub mod layout;
 pub mod request;
 pub mod server;
+pub mod settings;
 pub mod stream;
 mod string_id;
 pub mod terminal;
