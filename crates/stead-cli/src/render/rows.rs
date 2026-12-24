@@ -20,11 +20,38 @@ pub(crate) struct Row {
     pub(super) line: Line<'static>,
     pub(super) links: Vec<Link>,
     pub(super) click: Option<(Range<usize>, Hit)>,
+    /// What of it says something of its item, as opposed to marks, borders and labels, from the
+    /// left. It is what find looks through.
+    said: Vec<Said>,
+}
+
+/// A stretch of a row's text.
+#[derive(Clone, Debug)]
+struct Said {
+    /// The bytes of the row's line that it has.
+    bytes: Range<usize>,
+    /// How it follows what is above it.
+    after: Break,
+}
+
+/// How a stretch of text follows the one above it, which starts in the same column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Break {
+    /// It is a line of its own.
+    Line,
+    /// It goes on after a space that wrapping left out.
+    Space,
+    /// It goes on in the middle of a word.
+    Word,
 }
 
 impl Row {
     /// The row with `prefix` before it.
     pub(super) fn after(mut self, prefix: Span<'static>) -> Self {
+        for said in &mut self.said {
+            said.bytes.start += prefix.content.len();
+            said.bytes.end += prefix.content.len();
+        }
         let by = prefix.width();
         self.line.spans.insert(0, prefix);
         let shifted = self.links.into_iter().map(|link| link.shifted(by));
@@ -43,6 +70,11 @@ impl Row {
 
     /// The row with `other` after it, on the same line.
     pub(super) fn beside(mut self, other: Self) -> Self {
+        let bytes: usize = self.line.spans.iter().map(|span| span.content.len()).sum();
+        self.said.extend(other.said.into_iter().map(|said| Said {
+            bytes: said.bytes.start + bytes..said.bytes.end + bytes,
+            ..said
+        }));
         let by = self.line.width();
         self.line.spans.extend(other.line.spans);
         let links = other.links.into_iter().map(|link| link.shifted(by));
@@ -67,28 +99,54 @@ impl Row {
         self
     }
 
-    /// The row with `style` over its matches for `query`.
-    pub(super) fn highlighted(mut self, query: &str, style: Style) -> Self {
-        let text: String = self.line.spans.iter().map(|span| &*span.content).collect();
-        let found = matches_of(&text, query);
+    /// The row with all of its line as what it says.
+    pub(super) fn all_said(mut self) -> Self {
+        let bytes = 0..self.line.spans.iter().map(|span| span.content.len()).sum();
+        let after = Break::Line;
+        self.said = vec![Said { bytes, after }];
+        self
+    }
+
+    /// The row with this span, and only it, as what it says.
+    pub(super) fn saying(mut self, span: usize) -> Self {
+        let length = |spans: &[Span<'_>]| spans.iter().map(|span| span.content.len()).sum();
+        if span < self.line.spans.len() {
+            let bytes = length(&self.line.spans[..span])..length(&self.line.spans[..=span]);
+            let after = Break::Line;
+            self.said = vec![Said { bytes, after }];
+        }
+        self
+    }
+
+    /// The row as one that says nothing of its item.
+    pub(super) fn label(mut self) -> Self {
+        self.said.clear();
+        self
+    }
+
+    /// Puts `style` over these bytes of its line, which are in order.
+    pub(super) fn highlight(&mut self, found: &[(Range<usize>, Style)]) {
         if found.is_empty() {
-            return self;
+            return;
         }
         let mut spans = Vec::new();
         let mut start = 0;
-        for span in self.line.spans {
+        for span in std::mem::take(&mut self.line.spans) {
             let end = start + span.content.len();
             let mut at = start;
             let part = |range: Range<usize>, style| {
                 let text = span.content[range.start - start..range.end - start].to_owned();
                 Span::styled(text, style)
             };
-            for found in found.iter().filter(|it| it.start < end && it.end > start) {
+            for (found, style) in found {
+                if found.start >= end || found.end <= start {
+                    continue;
+                }
                 let (from, to) = (found.start.max(at), found.end.min(end));
                 if from > at {
                     spans.push(part(at..from, span.style));
                 }
-                spans.push(part(from..to, span.style.patch(style)));
+                spans.push(part(from..to, span.style.patch(*style)));
                 at = to;
             }
             if at < end {
@@ -97,7 +155,6 @@ impl Row {
             start = end;
         }
         self.line.spans = spans;
-        self
     }
 
     /// What a click in this column does.
@@ -224,12 +281,22 @@ fn laid_out(text: &str, pieces: &[Placed], width: usize) -> Vec<Row> {
     // The pieces before this one end before the row.
     let mut first = 0;
     for line in text.split('\n') {
+        // Where the row above ended, if it is of the same line.
+        let mut ended = None;
         for row in wrap_line(line, width) {
+            let after = match ended {
+                None => Break::Line,
+                Some(ended) if ended < row.start => Break::Space,
+                Some(_) => Break::Word,
+            };
+            ended = Some(row.end);
             let row = line_start + row.start..line_start + row.end;
             while pieces.get(first).is_some_and(|(at, _)| at.end <= row.start) {
                 first += 1;
             }
-            rows.push(row_of(text, &pieces[first..], row));
+            let mut shown = row_of(text, &pieces[first..], row).all_said();
+            shown.said[0].after = after;
+            rows.push(shown);
         }
         line_start += line.len() + 1;
     }
@@ -333,6 +400,59 @@ pub(super) fn cut_linked(text: &str, links: Vec<Link>, style: Style, width: usiz
         links: links.collect(),
         ..Row::from(Line::from(Span::styled(shown, style)))
     }
+    .all_said()
+}
+
+/// Where a part of a match is: the row, and the bytes of its line.
+pub(super) type Part = (usize, Range<usize>);
+
+/// The matches for `query` in what `rows` say, as the parts that each has. A match can go on where
+/// a line wraps.
+pub(super) fn matches_in(rows: &[Row], query: &str) -> Vec<Vec<Part>> {
+    /// A line as it was before it wrapped.
+    struct Whole {
+        /// The column that it starts in, which tells apart the cells of a table.
+        column: usize,
+        text: String,
+        /// Where each of its parts is in `text`, and where on the screen.
+        parts: Vec<(usize, Part)>,
+    }
+    let mut lines: Vec<Whole> = Vec::new();
+    for (at, row) in rows.iter().enumerate() {
+        let shown: String = row.line.spans.iter().map(|span| &*span.content).collect();
+        for said in &row.said {
+            let column = shown[..said.bytes.start].width();
+            let goes_on = (said.after != Break::Line)
+                .then(|| lines.iter().rposition(|line| line.column == column))
+                .flatten();
+            let line = goes_on.unwrap_or_else(|| {
+                lines.push(Whole {
+                    column,
+                    text: String::new(),
+                    parts: Vec::new(),
+                });
+                lines.len() - 1
+            });
+            let line = &mut lines[line];
+            if said.after == Break::Space && goes_on.is_some() {
+                line.text.push(' ');
+            }
+            line.parts.push((line.text.len(), (at, said.bytes.clone())));
+            line.text.push_str(&shown[said.bytes.clone()]);
+        }
+    }
+    let matches = lines.iter().flat_map(|line| {
+        matches_of(&line.text, query).into_iter().map(|found| {
+            let parts = line.parts.iter().filter_map(|(start, (row, bytes))| {
+                let from = found.start.max(*start);
+                let to = found.end.min(start + bytes.len());
+                let within = |at: usize| bytes.start + at - start;
+                (from < to).then(|| (*row, within(from)..within(to)))
+            });
+            parts.collect()
+        })
+    });
+    matches.collect()
 }
 
 /// `mark` as wide as the gutter.

@@ -178,6 +178,21 @@ impl App {
         self.set_focus(Focus::Conversation);
     }
 
+    /// How many Subagent Views are open over the conversation.
+    pub(super) fn subagent_views(&self) -> usize {
+        let thread = self.thread.as_ref();
+        thread.map_or(0, |thread| thread.subagents.len())
+    }
+
+    /// Says that a Subagent View closed by itself. What is typed next mustn't go on into the
+    /// composer that shows now, which is another's.
+    pub(super) fn lose_subagent_view(&mut self) {
+        if self.focus == Focus::Composer {
+            self.set_focus(Focus::Conversation);
+        }
+        self.inform("The Subagent View closed: its Subagent isn't loaded any more".to_owned());
+    }
+
     /// Stops the Subagent, moves it to the background or writes to it, if that is offered.
     pub(super) fn control_subagent(&mut self, action: Action) -> Option<Effect> {
         let thread_id = self.thread.as_ref()?.id.clone();

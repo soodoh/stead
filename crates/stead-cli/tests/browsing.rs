@@ -379,9 +379,9 @@ fn find_opens_whatever_hides_a_match() {
     press(&mut driver, "/needle");
     assert_eq!(status(&driver), "/needle█  3 matches");
     driver.key(KeyCode::Enter);
-    // The newest is in the Subagent, whose row has it too.
+    // The newest is in the Subagent. Its row repeats it, which isn't a match of its own.
     assert_shows(&driver, "The needle is in the hay.");
-    assert_eq!(highlighted(&driver), ["needle", "needle"]);
+    assert_eq!(highlighted(&driver), ["needle"]);
     assert_app_snapshots!(driver, "find_opened");
     press(&mut driver, "n");
     assert_shows(&driver, "needle in the output");
@@ -880,4 +880,181 @@ fn peek_shows_that_a_subagent_started_another() {
     press(&mut driver, "o");
     assert_shows(&driver, "│ ✓ Check the tests");
     assert_hides(&driver, "Nothing yet");
+}
+
+/// Looks for `query`, which is in the conversation `count` times, and goes to the newest.
+#[track_caller]
+fn find_on_screen(driver: &mut AppDriver<SteadTui>, query: &str, count: usize) {
+    driver.key(KeyCode::Esc);
+    press(driver, "/");
+    press(driver, query);
+    driver.key(KeyCode::Enter);
+    let told = match count {
+        0 => format!("/{query}  no matches"),
+        count => format!("/{query}  1 of {count} ·"),
+    };
+    let shown = status(driver);
+    assert!(shown.starts_with(&told), "{shown}\n{}", driver.screen());
+}
+
+#[test]
+fn find_looks_through_the_text_as_it_shows() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let reply =
+        "Run the **release** build with `cargo`.\nThen read [the docs](https://a.dev/hidden).";
+    let bodies = vec![
+        text("a", "assistant_message", reply),
+        text("p", "plan", "- Ship the *first* cut"),
+        tool("c", "make check", "completed"),
+        append_output("c", "\u{1b}[31merror\u{1b}[0m: missing\n\tindented"),
+        user("u", "say \u{1b}[1mbold\u{1b}[0m words"),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+
+    // Across emphasis, code and a line break of the source.
+    for (query, shown) in [
+        ("release build", "release build"),
+        ("with cargo", "with cargo"),
+        ("cargo. Then", "cargo. Then"),
+        ("first cut", "first cut"),
+        ("bold words", "bold words"),
+        ("error: missing", "error: missing"),
+    ] {
+        find_on_screen(&mut driver, query, 1);
+        assert_eq!(highlighted(&driver), [shown], "{query}");
+    }
+    // What doesn't show doesn't count.
+    find_on_screen(&mut driver, "hidden", 0);
+    find_on_screen(&mut driver, "**", 0);
+    find_on_screen(&mut driver, "31m", 0);
+}
+
+#[test]
+fn find_looks_through_all_of_an_answered_question() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let question = json!({
+        "type": "question",
+        "request_id": "q",
+        "prompts": [{
+            "id": "1",
+            "header": "Storage",
+            "text": "Which one?",
+            "choices": [
+                { "id": "a", "label": "Files", "description": "one for each Thread" },
+                { "id": "b", "label": "Rows" },
+            ],
+            "multi_select": false,
+            "free_text": true,
+            "required": true,
+        }],
+    });
+    let answer = json!({
+        "answer": {
+            "type": "answered",
+            "answers": [{ "prompt_id": "1", "choices": ["b"], "other": "with an index" }],
+        },
+    });
+    let bodies = vec![
+        create("q", question),
+        patch("q", json!({ "type": "resolve", "resolution": answer })),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+    assert_hides(&driver, "one for each");
+
+    for query in ["with an index", "Storage", "one for each"] {
+        find_on_screen(&mut driver, query, 1);
+        assert_eq!(highlighted(&driver), [query], "{query}");
+    }
+}
+
+#[test]
+fn a_match_that_wraps_is_brought_on_the_screen_and_highlighted() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let filler = |from: usize| {
+        let lines = (from..from + 30).map(|line| format!("line {line}"));
+        lines.collect::<Vec<_>>().join("\n\n")
+    };
+    // At 119 columns `read` ends a row, and `watermark` starts the next one.
+    let wrapping = format!("{}read watermark", "aaaa ".repeat(22));
+    let reply = format!(
+        "{}\n\n{wrapping}\n\n{}\n\nThe read watermark again.\n\n{}",
+        filler(100),
+        filler(200),
+        filler(300),
+    );
+    let mut driver = open_on(
+        &steady,
+        &mut log,
+        vec![text("a", "assistant_message", &reply)],
+    );
+
+    find_on_screen(&mut driver, "read watermark", 2);
+    assert_eq!(highlighted(&driver), ["read watermark"]);
+    press(&mut driver, "n");
+    assert!(status(&driver).starts_with("/read watermark  2 of 2"));
+    assert_eq!(highlighted(&driver), ["read", "watermark"]);
+    let ends_a_row = |row: &str| row.trim_matches('"').trim_end().ends_with("aaaa read");
+    assert!(
+        driver.screen().lines().any(ends_a_row),
+        "{}",
+        driver.screen()
+    );
+}
+
+#[test]
+fn a_match_that_wraps_in_a_cell_of_a_table_is_found() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let cell = format!("{}read watermark", "aaaa ".repeat(21));
+    let table = format!("| Name | What it does |\n|-|-|\n| head | {cell} |");
+    let mut driver = open_on(
+        &steady,
+        &mut log,
+        vec![text("a", "assistant_message", &table)],
+    );
+
+    find_on_screen(&mut driver, "read watermark", 1);
+    assert_eq!(highlighted(&driver), ["read", "watermark"]);
+}
+
+#[test]
+fn the_keys_of_a_subagent_show_only_while_the_conversation_has_the_focus() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_with(&steady, &mut log, &["stop_subagent", "steer_subagent"]);
+    assert!(status(&driver).ends_with("x stop · s steer · h back"));
+    press(&mut driver, "s");
+    assert!(!status(&driver).contains("stop"), "{}", status(&driver));
+    // The Thread's Turn is what `C-c` interrupts.
+    assert!(
+        status(&driver).ends_with("interrupt"),
+        "{}",
+        status(&driver)
+    );
+}
+
+#[test]
+fn a_snapshot_that_closes_the_subagent_view_takes_the_focus_off_the_composer() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_on(&steady, &mut log, a_review("in_progress"));
+    press(&mut driver, "kk");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "i");
+    type_text(&mut driver, "for the Subagent");
+
+    // A Steady on another database sends a new snapshot, without the Subagent.
+    let thread = ThreadId::new(THREAD);
+    steady.remove_thread_log(&thread);
+    Log::new(&steady).append(messages(2));
+    steady.disconnect_clients();
+    driver.wait_for(is_snapshot);
+    assert_shows(&driver, "The Subagent View closed");
+    // What is typed on goes nowhere, not to the Thread.
+    driver.key(KeyCode::Enter);
+    type_text(&mut driver, "xyz");
+    assert_hides(&driver, "› xyz");
 }

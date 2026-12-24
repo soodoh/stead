@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::folding::has_ended;
 use super::gutter;
-use super::rows::{Piece, Row, cut, cut_address, in_full, marked, wrapped};
+use super::rows::{Piece, Row, cut, cut_address, in_full, marked, plain, wrapped};
 use crate::text::{counted, exact, one_line, truncate, truncate_start};
 
 /// How many lines of an edit show once the call is open, which are its first, unless find went to
@@ -149,7 +149,7 @@ pub(super) fn tool_call(
             let shown = shown.flat_map(|change| {
                 let width = width.saturating_sub(2);
                 if in_full_lines {
-                    change.rows(width)
+                    change.wrapped(width)
                 } else {
                     vec![change.row(width)]
                 }
@@ -159,7 +159,7 @@ pub(super) fn tool_call(
             let is_done = has_ended(status);
             if output.trim_start().is_empty() && changes.is_empty() && is_done {
                 let nothing = cut("No output", Style::new().dim(), width.saturating_sub(2));
-                rows.push(nothing.after(rail()));
+                rows.push(nothing.label().after(rail()));
             }
             lines.max(OPENED_OUTPUT_LINES)
         }
@@ -171,7 +171,7 @@ pub(super) fn tool_call(
         let lines = lines.into_iter().rev().flat_map(|line| {
             let (style, width) = (Style::new().dim(), width.saturating_sub(2));
             if in_full_lines {
-                in_full(line, style, width.max(1))
+                plain(line, style, width.max(1))
             } else {
                 vec![cut(line, style, width)]
             }
@@ -293,7 +293,8 @@ impl Call<'_> {
                 Some(command) => {
                     let prompt = "$ ".dim();
                     let room = width.saturating_sub(prompt.width());
-                    cut(&exact(command.trim()), Style::new(), room).after(prompt)
+                    let row = cut(&exact(command.trim()), Style::new(), room);
+                    row.after(prompt).all_said()
                 }
                 None => self.named(&self.about_unknown(&title), width),
             },
@@ -358,7 +359,7 @@ impl Call<'_> {
         let name = truncate(&one_line(&self.name()), width);
         // Two spaces go between the two.
         let room = width.saturating_sub(name.width() + 2);
-        let row = Row::from(Line::from(name));
+        let row = Row::from(Line::from(name)).all_said();
         if about.is_empty() || room == 0 {
             return row;
         }
@@ -369,6 +370,7 @@ impl Call<'_> {
         };
         row.then("  ".into())
             .beside(cut(about, Style::new().dim(), room))
+            .all_said()
     }
 
     /// Whether `text` is the whole of a field that has what the call fetches or looks for. The call
@@ -575,7 +577,9 @@ fn labelled(verb: &str, about: &str, is_given: bool, width: usize) -> Row {
     let verb = format!("{verb} ").dim();
     let room = width.saturating_sub(verb.width());
     let cut = if is_given { cut_address } else { cut };
-    cut(&exact(about), Style::new(), room).after(verb)
+    cut(&exact(about), Style::new(), room)
+        .after(verb)
+        .all_said()
 }
 
 /// The same for a file.
@@ -583,7 +587,7 @@ fn at_path(verb: &str, path: &str, width: usize) -> Row {
     let verb = format!("{verb} ").dim();
     let room = width.saturating_sub(verb.width());
     let path = truncate_start(&one_line(&exact(path)), room);
-    Row::from(Line::from(path)).after(verb)
+    Row::from(Line::from(path)).after(verb).all_said()
 }
 
 /// The server and the tool of an MCP call.
@@ -672,6 +676,15 @@ impl Change {
         let text = self.text.replace('\t', "  ");
         let mark = Span::styled(mark, style);
         cut(&text, style, width.saturating_sub(mark.width())).after(mark)
+    }
+
+    /// It on as many rows as it takes, with what a terminal can show of it.
+    fn wrapped(&self, width: usize) -> Vec<Row> {
+        let (mark, style) = self.look();
+        let room = width.saturating_sub(mark.width()).max(1);
+        let rows = plain(&self.text, style, room);
+        let after = |row: Row| row.after(Span::styled(mark, style));
+        rows.into_iter().map(after).collect()
     }
 
     /// All of it.

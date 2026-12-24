@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, Item, ItemId, ItemKind, Items, Origin, Patch, SubagentId, ThreadId, fold,
+    Entry, EntryBody, Item, ItemId, ItemKind, Items, Origin, Patch, SubagentId, ThreadId,
+    changed_item, fold,
 };
 
 use super::find::Find;
@@ -132,10 +133,22 @@ impl OpenThread {
         self.items = items;
         self.loaded = true;
         self.stop_seeking();
+        // Any of the items may say something else now.
+        for reading in self.readings() {
+            if let Some(find) = &mut reading.find {
+                find.counted.get_mut().clear();
+            }
+        }
         // A Subagent that isn't held any more has nothing to show.
         let is_held = |it: &SubagentReading| self.items.get(&it.item).is_some();
         let held = self.subagents.iter().take_while(|it| is_held(it)).count();
         self.subagents.truncate(held);
+    }
+
+    /// How each View of the log is read.
+    fn readings(&mut self) -> impl Iterator<Item = &mut Reading> {
+        let subagents = self.subagents.iter_mut().map(|it| &mut it.reading);
+        std::iter::once(&mut self.main).chain(subagents)
     }
 
     /// Whether what is held has items of a Subagent without the item that started it, which they
@@ -172,6 +185,12 @@ impl OpenThread {
     }
 
     pub(super) fn fold(&mut self, entry: &Entry) {
+        let changed = changed_item(entry);
+        for reading in self.readings() {
+            if let Some(find) = &mut reading.find {
+                find.counted.get_mut().remove(&changed);
+            }
+        }
         self.items = fold(std::mem::take(&mut self.items), entry);
         if let EntryBody::Patch {
             item_id,
@@ -181,8 +200,7 @@ impl OpenThread {
             && matches!(item.kind, ItemKind::SubagentStarted { .. })
             && is_done(item)
         {
-            let subagents = self.subagents.iter_mut().map(|it| &mut it.reading);
-            for reading in std::iter::once(&mut self.main).chain(subagents) {
+            for reading in self.readings() {
                 let ended = &mut reading.folds.ended;
                 ended.insert(item_id.clone(), entry.timestamp);
             }

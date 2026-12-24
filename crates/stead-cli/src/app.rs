@@ -739,11 +739,15 @@ impl App {
                 cursor,
             } => {
                 if self.subscriber(subscription_id).is_some() {
+                    let views = self.subagent_views();
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
                             thread.replace(items, cursor.seq);
                         }
                     });
+                    if self.subagent_views() < views {
+                        self.lose_subagent_view();
+                    }
                     return self.load_missing_starts().into_iter().collect();
                 }
             }

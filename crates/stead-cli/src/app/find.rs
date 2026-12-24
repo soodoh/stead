@@ -1,15 +1,16 @@
 //! Find-in-Thread: what is typed after `/`, its matches in what the View has loaded, and going to
 //! them. Matches that are further back than that are loaded as the user steps up to them.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::thread_log::{ItemId, ItemKind, SubagentId};
 
-use super::{App, Effect, ViewState};
+use super::{App, Effect};
 use crate::keymap::Action;
-use crate::render::conversation;
+use crate::render::conversation::{self, Match};
 use crate::render::folding::BlockId;
-use crate::render::item_text::item_text;
-use crate::text::matches_of;
 
 /// How many folded blocks one match can be in, which no log comes near to.
 const DEEPEST: usize = 64;
@@ -22,10 +23,13 @@ pub(crate) struct Find {
     pub(crate) typing: bool,
     /// The match that was gone to: the item, and which of the matches in it.
     pub(crate) at: Option<(ItemId, usize)>,
-    /// The block that has that match, and which of its rows.
-    pub(crate) row: Option<(BlockId, usize)>,
+    /// The block that has that match, and which of the block's matches it is.
+    pub(crate) current: Option<(BlockId, usize)>,
     /// Whether an older match is being looked for in what is still to load.
     pub(super) seeking: bool,
+    /// How many matches each item has, at the width that they were counted at. Counting draws the
+    /// item, so it is done once.
+    pub(crate) counted: RefCell<HashMap<ItemId, (u16, usize)>>,
 }
 
 impl Find {
@@ -33,20 +37,6 @@ impl Find {
     pub(crate) fn place_in(&self, matches: &[(ItemId, usize)]) -> Option<usize> {
         let at = self.at.as_ref()?;
         matches.iter().position(|it| it == at)
-    }
-}
-
-impl ViewState<'_> {
-    /// Every match for `query` in what is loaded, from the oldest, each as its item and which of
-    /// the matches in that item it is.
-    pub(crate) fn matches(&self, query: &str) -> Vec<(ItemId, usize)> {
-        let items = self.view_items();
-        let matches = items.flat_map(|item| {
-            let text = item_text(item).unwrap_or_default();
-            let count = matches_of(&text, query).len();
-            (0..count).map(|nth| (item.id.clone(), nth))
-        });
-        matches.collect()
     }
 }
 
@@ -90,8 +80,9 @@ impl App {
             write(&mut find.query);
             // Another query has other matches, so none of them has been gone to.
             find.at = None;
-            find.row = None;
+            find.current = None;
             find.seeking = false;
+            find.counted.get_mut().clear();
         }
     }
 
@@ -134,9 +125,10 @@ impl App {
     pub(super) fn step_find(&mut self, up: bool) -> Option<Effect> {
         // Stepping on gives up a match that was still being looked for.
         self.find()?.seeking = false;
+        let width = self.conversation_size().width;
         let view = self.view();
         let find = view.find.filter(|find| !find.query.is_empty())?;
-        let matches = view.matches(&find.query);
+        let matches = conversation::matches(&view, width, &find.query);
         let has_older = view.has_older;
         let at = find.place_in(&matches);
         let count = matches.len();
@@ -162,9 +154,10 @@ impl App {
 
     /// Goes to the match that was looked for once a page has it, or loads the next one.
     pub(super) fn go_on_seeking(&mut self) -> Option<Effect> {
+        let width = self.conversation_size().width;
         let view = self.view();
         let find = view.find.filter(|find| find.seeking)?;
-        let matches = view.matches(&find.query);
+        let matches = conversation::matches(&view, width, &find.query);
         let has_older = view.has_older;
         let at = find.place_in(&matches);
         let older = at.unwrap_or(matches.len()).checked_sub(1);
@@ -203,12 +196,12 @@ impl App {
             }
         }
         let width = self.conversation_size().width;
-        let row = conversation::match_row(&self.view(), width, &item, &query, nth);
-        let Some((placed, row)) = row else {
+        let found = conversation::match_of(&self.view(), width, &item, &query, nth);
+        let Some(Match { placed, row, nth }) = found else {
             return;
         };
         if let Some(find) = self.find() {
-            find.row = Some((placed.id.clone(), row));
+            find.current = Some((placed.id.clone(), nth));
         }
         self.put_cursor_on(placed.id);
         self.bring_on_screen(placed.start.saturating_sub(row));

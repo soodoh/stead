@@ -5,6 +5,7 @@
 //! streams, so only the blocks that show, and those below them, are drawn.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -20,14 +21,14 @@ use super::folding::{
 };
 use super::highlight::Colors;
 use super::item_text::item_text;
-use super::rows::{LINK, Row, cut, divider, gutter_of, marked, plain};
+use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, plain};
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown};
 use crate::app::{Hit, ViewState};
 use crate::config::{CommandOutput, Conversation as Settings};
 use crate::keymap::{Action, Context};
-use crate::text::{counted, duration, matches_of, one_line, outcome_name};
+use crate::text::{counted, duration, one_line, outcome_name};
 
 /// How far what is in an open block is from its left.
 const INDENT: usize = 2;
@@ -39,8 +40,6 @@ const LIVE_THOUGHT_LINES: usize = 3;
 pub(crate) struct Shown {
     pub(crate) row: Row,
     pub(crate) block: Option<BlockId>,
-    /// Which of its block's rows it is.
-    pub(crate) nth: usize,
 }
 
 /// Where a block is, counted in rows from the end of the conversation.
@@ -218,14 +217,23 @@ pub(crate) fn hiding(view: &ViewState<'_>, item: &ItemId) -> Option<(BlockId, Ve
     Some((id, layout.inside(block, items)))
 }
 
-/// The block of `item`, and which of its rows has the `nth` match for `query` in it.
-pub(crate) fn match_row(
+/// Where a match is in the block of its item.
+pub(crate) struct Match {
+    pub(crate) placed: Placed,
+    /// The row that it starts in.
+    pub(crate) row: usize,
+    /// Which of the block's matches it is.
+    pub(crate) nth: usize,
+}
+
+/// Where the `nth` match for `query` in the block of `item` is, if the block shows.
+pub(crate) fn match_of(
     view: &ViewState<'_>,
     width: u16,
     item: &ItemId,
     query: &str,
     nth: usize,
-) -> Option<(Placed, usize)> {
+) -> Option<Match> {
     let (blocks, _) = placed(view, width, usize::MAX);
     let level = Level::Item;
     let item = item.clone();
@@ -233,18 +241,52 @@ pub(crate) fn match_row(
     let placed = blocks.into_iter().find(|placed| placed.id == id)?;
     let conversation = Conversation::new(view, width);
     let (_, rows) = conversation.block(conversation.find(&id)?, Colors::Off);
-    let counts: Vec<usize> = rows
-        .iter()
-        .map(|row| matches_of(&row.line.to_string(), query).len())
-        .collect();
-    let mut before = 0;
-    let row = counts.iter().position(|count| {
-        before += count;
-        before > nth
+    let matches = matches_in(&rows, query);
+    // Cut off at this width, there may be fewer than were counted.
+    let nth = nth.min(matches.len().saturating_sub(1));
+    let row = matches.get(nth).and_then(|parts| parts.first());
+    let row = row.map_or(0, |(row, _)| *row);
+    Some(Match { placed, row, nth })
+}
+
+/// Whether find looks through this item.
+fn is_searched(item: &Item) -> bool {
+    matches!(
+        item.kind,
+        ItemKind::UserMessage { .. }
+            | ItemKind::AssistantMessage { .. }
+            | ItemKind::Reasoning { .. }
+            | ItemKind::Plan { .. }
+            | ItemKind::Notice { .. }
+            | ItemKind::ToolCall { .. }
+            | ItemKind::ApprovalRequest { .. }
+            | ItemKind::Question { .. }
+            | ItemKind::TodoList { .. }
+            | ItemKind::SubagentStarted { .. }
+    )
+}
+
+/// Every match for `query` in what the View has loaded, from the oldest, each as its item and
+/// which of the matches in that item it is. They are counted in what the items show once find
+/// goes to them, so that markers and escapes don't count and wrapped lines do.
+pub(crate) fn matches(view: &ViewState<'_>, width: u16, query: &str) -> Vec<(ItemId, usize)> {
+    let Some(find) = view.find.filter(|_| !query.is_empty()) else {
+        return Vec::new();
+    };
+    let conversation = Conversation::new(view, width);
+    let mut counted = find.counted.borrow_mut();
+    let items = view.view_items().filter(|item| is_searched(item));
+    let matches = items.flat_map(|item| {
+        let known = counted.get(&item.id).filter(|(at, _)| *at == width);
+        let count = known.map(|(_, count)| *count).unwrap_or_else(|| {
+            let rows = conversation.all_of(item);
+            let count = matches_in(&rows, query).len();
+            counted.insert(item.id.clone(), (width, count));
+            count
+        });
+        (0..count).map(|nth| (item.id.clone(), nth))
     });
-    // What it says may show differently from how it is written.
-    let row = row.or_else(|| counts.iter().position(|count| *count > 0));
-    Some((placed, row.unwrap_or(0)))
+    matches.collect()
 }
 
 /// The finished Turns that fold, each with whether it is open and the items in it.
@@ -364,15 +406,11 @@ impl<'a> Conversation<'a> {
                 }
                 let block = &self.layout.blocks[at];
                 let id = self.id(block.level, block.at);
-                let blank = blank.into_iter().map(|row| Shown {
-                    row,
-                    block: None,
-                    nth: 0,
-                });
-                let rows = rows.into_iter().enumerate().map(|(nth, row)| Shown {
+                self.highlight(block, &id, &mut rows);
+                let blank = blank.into_iter().map(|row| Shown { row, block: None });
+                let rows = rows.into_iter().map(|row| Shown {
                     row,
                     block: Some(id.clone()),
-                    nth,
                 });
                 let mut shown: Vec<Shown> = blank.chain(rows).collect();
                 shown.truncate(count - scroll.max(below));
@@ -382,6 +420,64 @@ impl<'a> Conversation<'a> {
         let mut rows: Vec<Shown> = blocks.into_iter().rev().flatten().collect();
         rows.drain(..rows.len().saturating_sub(height));
         (rows, count)
+    }
+
+    /// Marks what find looks for in the rows of a block of one item.
+    fn highlight(&self, block: &Block, id: &BlockId, rows: &mut [Row]) {
+        let Some(find) = self.view.find.filter(|find| !find.query.is_empty()) else {
+            return;
+        };
+        if block.level != Level::Item || !is_searched(&self.items[block.at]) {
+            return;
+        }
+        let style = Style::new().fg(Color::Yellow).reversed();
+        let current = find.current.as_ref().filter(|(block, _)| block == id);
+        let mut found: Vec<Vec<(Range<usize>, Style)>> = vec![Vec::new(); rows.len()];
+        for (nth, parts) in matches_in(rows, &find.query).into_iter().enumerate() {
+            let is_current = current.is_some_and(|(_, current)| *current == nth);
+            let style = if is_current {
+                style.bold().underlined()
+            } else {
+                style
+            };
+            for (row, bytes) in parts {
+                found[row].push((bytes, style));
+            }
+        }
+        for (row, found) in rows.iter_mut().zip(found) {
+            row.highlight(&found);
+        }
+    }
+
+    /// The rows of `item` with all that it says, as they are when find has gone to it, whatever
+    /// folds or hides it now.
+    fn all_of(&self, item: &Item) -> Vec<Row> {
+        let width = match origin_name(item.origin) {
+            Some(_) => self.width.saturating_sub(origin_bar().width()),
+            None => self.width,
+        };
+        let text_width = width.saturating_sub(GUTTER.into());
+        match &item.kind {
+            ItemKind::Reasoning { .. } => {
+                let at = self.items.iter().rposition(|it| it.id == item.id);
+                at.map_or_else(Vec::new, |at| self.thought(at, false, true, text_width))
+            }
+            ItemKind::ToolCall { output, status, .. } => {
+                let call = Call::of(item);
+                call.map_or_else(Vec::new, |call| {
+                    let detail = Detail::Open(usize::MAX);
+                    tool_call(call, output, *status, detail, text_width)
+                })
+            }
+            ItemKind::SubagentStarted { .. } => {
+                let subagent = Subagent::new(item, self.items, &self.layout, None, None);
+                subagent
+                    .map(|subagent| subagent.row(width))
+                    .into_iter()
+                    .collect()
+            }
+            _ => self.item(item, Colors::Off, width, true),
+        }
     }
 
     /// The rows of the block at `at`, with the marks of where it came from and what became of it,
@@ -432,7 +528,7 @@ impl<'a> Conversation<'a> {
                 blank.push(Row::from(Line::from(bar.clone())));
             }
             if !goes_on {
-                rows.insert(0, cut(origin, Style::new().magenta(), width));
+                rows.insert(0, cut(origin, Style::new().magenta(), width).label());
             }
             rows = rows.into_iter().map(|row| row.after(bar.clone())).collect();
         } else if goes_on && is_apart {
@@ -450,7 +546,11 @@ impl<'a> Conversation<'a> {
         let text_width = width.saturating_sub(GUTTER.into());
         let in_gutter = |rows| marked(gutter(""), rows);
         match &block.kind {
-            BlockKind::Plain => self.item(item, colors, width),
+            BlockKind::Plain => {
+                let found = self.view.folds.found.contains(&item.id);
+                let all = found || self.view.folds.is_held(&item.id);
+                self.item(item, colors, width, all)
+            }
             BlockKind::Thought { live, open } => {
                 in_gutter(self.thought(block.at, *live, *open, text_width))
             }
@@ -563,10 +663,10 @@ impl<'a> Conversation<'a> {
     }
 
     /// The rows of an item that doesn't fold.
-    fn item(&self, item: &Item, colors: Colors, width: usize) -> Vec<Row> {
+    /// With `all`, what was asked shows although it has been answered.
+    fn item(&self, item: &Item, colors: Colors, width: usize, all: bool) -> Vec<Row> {
         let text_width = width.saturating_sub(GUTTER.into());
         let in_gutter = |mark: Span<'static>, rows| marked(gutter_of(mark), rows);
-        let held = self.view.folds.is_held(&item.id);
         let dim = Style::new().dim();
         match &item.kind {
             // The statusline has the place for the context window, and the others have blocks of
@@ -591,14 +691,14 @@ impl<'a> Conversation<'a> {
             }
             ItemKind::ApprovalRequest { .. } => {
                 let resolution = item.resolution.as_ref();
-                let approval = |call| cards::approval(call, resolution, held, width);
+                let approval = |call| cards::approval(call, resolution, all, width);
                 Call::of(item).map_or_else(Vec::new, approval)
             }
             ItemKind::Question { prompts, .. } => {
                 let resolution = item.resolution.as_ref();
                 let by = resolution.and_then(|resolution| resolution.thread_id.as_ref());
                 let by = by.map(|id| self.thread_name(id));
-                cards::question(prompts, resolution, by.as_deref(), held, width)
+                cards::question(prompts, resolution, by.as_deref(), all, width)
             }
             ItemKind::Plan { text } => {
                 let is_open = self.plan == Some(&item.id);
@@ -693,7 +793,7 @@ impl<'a> Conversation<'a> {
 /// The one line that something folds to. What is at its `ends` shows whole.
 fn folded(text: &str, ends: Vec<Span<'static>>, width: usize) -> Row {
     let used: usize = ends.iter().map(Span::width).sum();
-    let start = cut(text, Style::new().dim(), width.saturating_sub(used));
+    let start = cut(text, Style::new().dim(), width.saturating_sub(used)).label();
     ends.into_iter().fold(start, Row::then)
 }
 

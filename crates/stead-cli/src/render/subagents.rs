@@ -140,7 +140,13 @@ impl Subagent {
         let (style, links) = (Style::new().dim(), self.links.clone());
         let activity = cut_linked(&self.activity, links, style, width.saturating_sub(4));
         let border = Style::new().fg(Color::Yellow);
-        boxed(name, label, vec![activity], border, width)
+        // What it does is said by the items in it.
+        let mut rows = boxed(name, label, vec![activity.label()], border, width);
+        // The name is after the corner and a dash.
+        if let Some(top) = rows.first_mut() {
+            *top = std::mem::take(top).saying(2);
+        }
+        rows
     }
 }
 
@@ -202,7 +208,8 @@ pub(super) fn peek_at(
     let hidden = lines.len().saturating_sub(shown);
     lines.drain(..hidden);
     let lines = more(hidden, "earlier").into_iter().chain(lines);
-    lines.map(|row| row.after(rail())).collect()
+    // All of it is said by the items themselves.
+    lines.map(|row| row.after(rail()).label()).collect()
 }
 
 /// `text`, and the links to the web addresses that it says.

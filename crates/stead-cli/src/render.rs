@@ -389,22 +389,7 @@ fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, areas: &Thread
             }
         }
     }
-    let rows = shown.into_iter().map(|shown| {
-        let Some(find) = view.find else {
-            return shown.row;
-        };
-        let style = Style::new().fg(Color::Yellow).reversed();
-        let is_current = find
-            .row
-            .as_ref()
-            .is_some_and(|(block, nth)| shown.block.as_ref() == Some(block) && shown.nth == *nth);
-        let style = if is_current {
-            style.bold().underlined()
-        } else {
-            style
-        };
-        shown.row.highlighted(&find.query, style)
-    });
+    let rows = shown.into_iter().map(|shown| shown.row);
     hyperlink::draw_lines(frame, rows.map(|row| (row.line, row.links)), area);
 }
 
@@ -463,7 +448,7 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     };
     let mut spans = vec![connection.clone(), " · ".dim(), status.into()];
     if let Some(find) = view.find {
-        spans = find_status(view, find);
+        spans = find_status(view, find, area.width);
         // That Steady can't be reached matters more than what is looked for.
         if view.connection != ConnectionState::Connected {
             spans.splice(..0, [connection, " · ".dim()]);
@@ -477,7 +462,7 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     }
     let hint = if view.find.is_some() {
         None
-    } else if let Some(subagent) = &subagent {
+    } else if let Some(subagent) = subagent.filter(|_| view.focus == Focus::Conversation) {
         // At least two spaces go between the two sides.
         let room = usize::from(area.width).saturating_sub(width_of(&spans) + 2);
         let hint = subagent.hint(view, false);
@@ -496,8 +481,9 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
 }
 
 /// What is being looked for, and how far along its matches that is.
-fn find_status(view: &ViewState<'_>, find: &Find) -> Vec<Span<'static>> {
-    let matches = view.matches(&find.query);
+fn find_status(view: &ViewState<'_>, find: &Find, width: u16) -> Vec<Span<'static>> {
+    // The status line is as wide as the conversation.
+    let matches = conversation::matches(view, width, &find.query);
     let cursor = if find.typing { "█" } else { "" };
     let mut spans = vec![format!("/{}{cursor}", find.query).into()];
     if find.query.is_empty() {

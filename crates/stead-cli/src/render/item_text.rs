@@ -1,4 +1,5 @@
-//! What an item says in plain text, which is what copying it gives and find looks through.
+//! What an item says, as it was written, which is what copying it gives. Find looks through what
+//! shows of it instead.
 
 use stead_protocol::thread_log::{Item, ItemKind, TodoStatus};
 
