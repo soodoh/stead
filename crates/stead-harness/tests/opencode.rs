@@ -1660,6 +1660,102 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
     }
 }
 
+/// A `synthetic` row that 2.x imported from 1.x: text that opencode added by itself.
+fn add_synthetic_to_2x(home: &Home, session: &NativeSessionId, id: &str, time: i64, text: &str) {
+    let row = json!({"text": text, "time": {"created": time}});
+    add_to_2x(home, session, id, "synthetic", time, &row);
+}
+
+/// How opencode 1.19.6 words the report of a background Subagent.
+const REPORT: &str = "<task id=\"ses_child\" state=\"completed\">\n</task>";
+
+#[test]
+fn an_imported_background_subagents_report_starts_another_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    say_in_2x(&home, &main, "first", time);
+    answer_in_2x(&home, &main, "started", time + 1);
+    add_synthetic_to_2x(&home, &main, "report", time + 10, REPORT);
+    answer_in_2x(&home, &main, "reported", time + 11);
+
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    // The report is opencode's own, not a prompt.
+    assert_eq!(prompts(&events[before..]), ["first"]);
+    check_home(&home.reader());
+}
+
+#[test]
+fn an_imported_report_is_placed_by_when_1x_saw_the_step_before_it_end() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    // The import keeps 1.x's tables, and dates a step's end from when its row was last written.
+    // A 1.x fork writes the rows it copies anew, long after their steps ended.
+    home.load(V1, "session");
+    home.execute(
+        "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+         INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}')",
+    );
+    let step = json!({
+        "role": "assistant", "finish": "stop",
+        "time": {"created": time + 1, "completed": time + 2},
+    });
+    say_in_1x(&home, &main, "started", time + 1, &step);
+
+    say_in_2x(&home, &main, "first", time);
+    let imported = json!({
+        "finish": "stop", "time": {"created": time + 1, "completed": time + 50},
+        "content": [{"type": "text", "text": "started"}],
+    });
+    add_to_2x(&home, &main, "started", "assistant", time + 1, &imported);
+    add_synthetic_to_2x(&home, &main, "report", time + 10, REPORT);
+    answer_in_2x(&home, &main, "reported", time + 11);
+
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+/// Only a report splits a Turn: not other text that opencode added, and not what a prompt held
+/// beside the user's own text, which the import makes a row of its own.
+#[test]
+fn an_imported_synthetic_row_that_is_no_report_splits_no_turn() {
+    let time = 1_798_100_000_000_i64;
+    let shell = "The following tool was executed by the user";
+    for (beside_a_prompt, text) in [(false, shell), (true, shell), (true, REPORT)] {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        say_in_2x(&home, &main, "first", time);
+        answer_in_2x(&home, &main, "started", time + 1);
+        if beside_a_prompt {
+            say_in_2x(&home, &main, "next", time + 10);
+        }
+        add_synthetic_to_2x(&home, &main, "added", time + 10, text);
+        answer_in_2x(&home, &main, "more", time + 11);
+
+        let events = home.read(&main);
+        // Each prompt starts a Turn, and nothing else does.
+        let turns = if beside_a_prompt { 2 } else { 1 };
+        assert_eq!(
+            outcomes(&events[before..]),
+            vec![TurnOutcome::Completed; turns],
+            "{beside_a_prompt}, {text}"
+        );
+        check_home(&home.reader());
+    }
+}
+
 #[test]
 fn a_fork_point_names_a_message_the_original_reads_as_events() {
     let home = Home::recorded(V2);
