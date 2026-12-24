@@ -44,7 +44,7 @@ const rustfmt = (source: Buffer): Buffer | undefined => {
 
 const isRust = (file: string): boolean => file.endsWith(".rs");
 
-const wouldChange = (file: string): boolean => {
+const failsCheck = (file: string): boolean => {
 	if (!isRust(file)) return !biome([file]);
 	const source = readFileSync(file);
 	return !rustfmt(source)?.equals(source);
@@ -66,18 +66,20 @@ const format = (files: string[]): boolean => {
 };
 
 const args = process.argv.slice(2);
-const record = git("rev-parse", "--git-path", "stead-unstaged-files").trimEnd();
+const unstagedList = git(
+	"rev-parse",
+	"--git-path",
+	"stead-unstaged-files",
+).trimEnd();
 
 if (args[0] === "--record") {
 	// Removed first, so that a failure leaves no earlier commit's list behind.
-	rmSync(record, { force: true });
-	writeFileSync(record, git("diff", "--name-only", "-z"));
+	rmSync(unstagedList, { force: true });
+	writeFileSync(unstagedList, git("diff", "--name-only", "-z"));
 } else {
-	const unstaged = new Set(readFileSync(record, "utf8").split("\0"));
+	const unstaged = new Set(readFileSync(unstagedList, "utf8").split("\0"));
 	// These are checked first, so that a refused commit leaves every file as it was.
-	const refused = args.filter(
-		(file) => unstaged.has(file) && wouldChange(file),
-	);
+	const refused = args.filter((file) => unstaged.has(file) && failsCheck(file));
 	if (refused.length > 0) {
 		console.error(
 			[
@@ -89,5 +91,12 @@ if (args[0] === "--record") {
 		);
 		process.exit(1);
 	}
-	if (!format(args.filter((file) => !unstaged.has(file)))) process.exit(1);
+	const fullyStaged = args.filter((file) => !unstaged.has(file));
+	if (fullyStaged.length > 0) {
+		const ok = format(fullyStaged);
+		// Staged also when a formatter failed: formatting left unstaged would get these files
+		// refused at the next commit.
+		git("update-index", "--", ...fullyStaged);
+		if (!ok) process.exit(1);
+	}
 }

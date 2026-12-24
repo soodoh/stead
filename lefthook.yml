@@ -1,12 +1,12 @@
 pre-commit:
   # lefthook hides unstaged changes after this and before the jobs, so only here can they be seen.
   setup:
-    - run: bun scripts/pre-commit-format.ts --record
+    - run: cd "$(git rev-parse --show-toplevel)" && bun scripts/pre-commit-format.ts --record
   jobs:
-    # One job for Biome and rustfmt, so that a refused commit stages no file.
+    # One job for Biome and rustfmt, so that a refused commit stages no file. The script stages
+    # what it formats itself, because `stage_fixed` stages nothing when the job fails.
     - name: format
       run: bun scripts/pre-commit-format.ts {staged_files}
-      stage_fixed: true
     - name: check docs
       glob:
         - GLOSSARY.md

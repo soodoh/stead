@@ -57,6 +57,9 @@ const read = (file: string): string => readFileSync(join(repo, file), "utf8");
 const staged = (file: string): string => git("show", `:${file}`);
 const committed = (file: string): string => git("show", `HEAD:${file}`);
 const commit = () => run("git", "commit", "-m", "test: probe");
+// Gives lefthook the `HEAD` it needs to hide unstaged changes.
+const commitBase = () =>
+	git("commit", "--quiet", "--no-verify", "-m", "test: base");
 
 beforeEach(() => {
 	repo = realpathSync(mkdtempSync(join(tmpdir(), "stead-pre-commit-")));
@@ -129,7 +132,7 @@ for (const { file, lines, badly, formatted, unstaged, broken } of probes) {
 	test(`${file}: a partly staged file that needs formatting is refused and left alone`, () => {
 		write(file, text(first, second));
 		git("add", file);
-		git("commit", "--quiet", "--no-verify", "-m", "test: base");
+		commitBase();
 		const index = text(first, "", "", "", second);
 		const worktree = text(first, "", "", "", second, unstaged);
 		write(file, index);
@@ -148,7 +151,7 @@ for (const { file, lines, badly, formatted, unstaged, broken } of probes) {
 	test(`${file}: a formatted partly staged file is committed without its unstaged change`, () => {
 		write(file, text(first, second));
 		git("add", file);
-		git("commit", "--quiet", "--no-verify", "-m", "test: base");
+		commitBase();
 		write(file, text(first, second, formatted));
 		git("add", file);
 		write(file, text(first, unstaged, second, formatted));
@@ -163,7 +166,7 @@ test("a refused commit rewrites and stages no other file either", () => {
 	const fullyStaged = "export const c   =   3;\n";
 	write("partly.rs", "pub const A: u8 = 1;\n");
 	git("add", "partly.rs");
-	git("commit", "--quiet", "--no-verify", "-m", "test: base");
+	commitBase();
 	write("full.ts", fullyStaged);
 	write("partly.rs", "pub const A  :  u8 = 1;\n");
 	git("add", "full.ts", "partly.rs");
@@ -172,4 +175,41 @@ test("a refused commit rewrites and stages no other file either", () => {
 	expect(commit().code).not.toBe(0);
 	expect(staged("full.ts")).toBe(fullyStaged);
 	expect(read("full.ts")).toBe(fullyStaged);
+});
+
+// The hook would otherwise leave its own formatting unstaged, and refuse those files next time.
+test("a blocked commit leaves no formatting of its own unstaged", () => {
+	write("full.ts", "export const c   =   3;\n");
+	write("broken.rs", "pub const = ;\n");
+	git("add", "full.ts", "broken.rs");
+	expect(commit().code).not.toBe(0);
+
+	write("broken.rs", "pub const A: u8 = 1;\n");
+	git("add", "broken.rs");
+
+	expect(commit()).toMatchObject({ code: 0 });
+	expect(committed("full.ts")).toBe("export const c = 3;\n");
+});
+
+test("`lefthook run` from a subdirectory sees the current unstaged changes", () => {
+	write("partly.rs", "pub const A: u8 = 1;\n");
+	git("add", "partly.rs");
+	commitBase();
+	// Leaves behind a list without `partly.rs`.
+	expect(run(process.execPath, "x", "lefthook", "run", "pre-commit").code).toBe(
+		0,
+	);
+	const worktree = "pub const B  :  u8 = 2;\npub const C: u8 = 3;\n";
+	write("partly.rs", "pub const B  :  u8 = 2;\n");
+	git("add", "partly.rs");
+	write("partly.rs", worktree);
+
+	const result = Bun.spawnSync(
+		[process.execPath, "x", "lefthook", "run", "pre-commit"],
+		{ cwd: join(repo, "scripts"), env: env() },
+	);
+
+	expect(result.exitCode).not.toBe(0);
+	expect(staged("partly.rs")).toBe("pub const B  :  u8 = 2;\n");
+	expect(read("partly.rs")).toBe(worktree);
 });
