@@ -49,7 +49,7 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
                 };
             }
             // Its run ended with it, so only what came after it still waits.
-            Some(Body::RedoneCompaction { .. }) => break,
+            Some(Body::RedoneCompaction) => break,
             Some(_) => return true,
             None => {}
         }
@@ -80,7 +80,7 @@ fn is_in_turn(body: &Body) -> bool {
 /// The body of a message that belongs to a Turn, or says where one ends.
 fn turn_part(message: &Message) -> Option<&Body> {
     let body = &message.body;
-    let ends_a_run = matches!(body, Body::Idle(_) | Body::RedoneCompaction { .. });
+    let ends_a_run = matches!(body, Body::Idle(_) | Body::RedoneCompaction);
     (is_in_turn(body) || matches!(body, Body::Report) || ends_a_run).then_some(body)
 }
 
@@ -342,12 +342,7 @@ impl Teller<'_> {
             let next_step = messages[index + 1..]
                 .iter()
                 // A redone compaction is a step that opencode made too.
-                .find(|message| {
-                    matches!(
-                        message.body,
-                        Body::Assistant(_) | Body::RedoneCompaction { .. }
-                    )
-                })
+                .find(|message| matches!(message.body, Body::Assistant(_) | Body::RedoneCompaction))
                 .map(|message| message.created);
             let abandoned = matches!(&message.body, Body::Assistant(step)
                 if self.is_abandoned(step, next_step));
@@ -406,7 +401,7 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
-                Body::RedoneCompaction { .. } => ended = open.then(|| outcome_of(last_step)),
+                Body::RedoneCompaction => ended = open.then(|| outcome_of(last_step)),
                 Body::Report | Body::Subtask | Body::OverflowCompaction | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),

@@ -76,6 +76,40 @@ impl MessageRow {
     }
 }
 
+/// One of 1.x's user messages, whatever it reads as.
+struct V1UserMessage {
+    id: String,
+    created: i64,
+    /// Its index among the session's messages.
+    index: usize,
+    /// Whether it requests a compaction.
+    is_request: bool,
+}
+
+/// A 1.x summary step that redid a compaction and ended, by its index among the messages.
+struct Redone {
+    index: usize,
+    /// The message its run took it on.
+    parent: String,
+    ended_at: i64,
+}
+
+impl Redone {
+    /// Whether its run went on. opencode ends one only after a step whose parent is the last user
+    /// message of any kind, so it goes on if it got another before the step ended. Not if the
+    /// last of them requests a compaction and was made after the step: the run does that one
+    /// next, and ends with it.
+    fn went_on(&self, users: &[V1UserMessage]) -> bool {
+        users
+            .iter()
+            .skip_while(|user| user.id != self.parent)
+            .skip(1)
+            .take_while(|user| user.created < self.ended_at)
+            .last()
+            .is_some_and(|last| !(last.is_request && last.index > self.index))
+    }
+}
+
 /// The parts of one message: when the last of them changed, and each one's data.
 type Parts = (i64, Vec<String>);
 
@@ -107,13 +141,9 @@ pub(super) enum Body {
     /// its run goes on. It has no event.
     OverflowCompaction,
     /// The summary step of a 1.x compaction that the user asked for, done again in the run of a
-    /// later prompt or report. That run ends with it, without answering. It tells nothing of its
-    /// own.
-    RedoneCompaction {
-        /// The message its run took it on.
-        parent: String,
-        ended_at: i64,
-    },
+    /// later prompt or report, which ends with it, without answering. It tells nothing of its
+    /// own. One whose run went on reads as `Quiet`.
+    RedoneCompaction,
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -522,7 +552,9 @@ impl<'a> Database<'a> {
         // takes such a message does that compaction again, if it wrote no summary.
         let mut asked_compactions = BTreeSet::new();
         let mut sent_after_asked = BTreeSet::new();
-        let mut latest_is_asked = false;
+        let mut latest_request_is_asked = false;
+        let mut v1_users = Vec::new();
+        let mut redone = Vec::new();
         for (index, row) in rows.into_iter().enumerate() {
             let MessageRow {
                 id,
@@ -559,13 +591,22 @@ impl<'a> Database<'a> {
             let (seq, body) = match kind {
                 Some(kind) => (seq, v2_body(kind, data, parts, v1_row.as_ref())),
                 None if session.is_v1 => {
-                    if let Some(request) = parts.iter().find(|part| part["type"] == "compaction") {
-                        latest_is_asked = is_asked_compaction(request);
-                        if latest_is_asked {
-                            asked_compactions.insert(id.clone());
+                    if data["role"] == "user" {
+                        let request = parts.iter().find(|part| part["type"] == "compaction");
+                        if let Some(request) = request {
+                            latest_request_is_asked = is_asked_compaction(request);
+                            if latest_request_is_asked {
+                                asked_compactions.insert(id.clone());
+                            }
+                        } else if latest_request_is_asked {
+                            sent_after_asked.insert(id.clone());
                         }
-                    } else if latest_is_asked {
-                        sent_after_asked.insert(id.clone());
+                        v1_users.push(V1UserMessage {
+                            id: id.clone(),
+                            created,
+                            index: messages.len(),
+                            is_request: request.is_some(),
+                        });
                     }
                     let parent = data["parentID"]
                         .as_str()
@@ -578,7 +619,12 @@ impl<'a> Database<'a> {
                             if sent_after_asked.contains(&parent)
                                 && let Some(ended_at) = run_end_after_summary(&data) =>
                         {
-                            Body::RedoneCompaction { parent, ended_at }
+                            redone.push(Redone {
+                                index: messages.len(),
+                                parent,
+                                ended_at,
+                            });
+                            Body::RedoneCompaction
                         }
                         _ => v1_body(data, parts),
                     };
@@ -608,7 +654,9 @@ impl<'a> Database<'a> {
         }
         if session.is_v1 {
             mark_cut_off(&mut messages);
-            quiet_redone_compactions_that_went_on(&mut messages);
+            for step in redone.iter().filter(|step| step.went_on(&v1_users)) {
+                messages[step.index].body = Body::Quiet;
+            }
         }
         Ok(messages)
     }
@@ -954,27 +1002,6 @@ fn run_end_after_summary(data: &Value) -> Option<i64> {
     let finish = data["finish"].as_str()?;
     let stops = data["error"].is_null() && !["tool-calls", "unknown"].contains(&finish);
     completed_at(data).filter(|_| stops)
-}
-
-/// Leaves no trace of a redone compaction whose run went on: to a prompt or report that 1.x got
-/// after the one it took the compaction on, and before the summary step ended.
-fn quiet_redone_compactions_that_went_on(messages: &mut [Message]) {
-    for index in 0..messages.len() {
-        let Body::RedoneCompaction { parent, ended_at } = &messages[index].body else {
-            continue;
-        };
-        let went_on = messages
-            .iter()
-            .skip_while(|message| message.id != *parent)
-            .skip(1)
-            .any(|message| {
-                matches!(message.body, Body::User(_) | Body::Subtask | Body::Report)
-                    && message.created < *ended_at
-            });
-        if went_on {
-            messages[index].body = Body::Quiet;
-        }
-    }
 }
 
 /// Marks the steps of a 1.x session that were cut off. A step that overflowed the context is
