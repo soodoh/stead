@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use serde_json::Value;
 use stead_protocol::thread_log::{InterruptReason, ItemKind, ItemStatus, TurnOutcome};
+use stead_protocol::{Timestamp, Ulid};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -32,6 +33,29 @@ pub(crate) fn wire_name(value: &impl serde::Serialize) -> String {
         Ok(Value::String(name)) => name,
         _ => "unknown".to_owned(),
     }
+}
+
+/// When something was created, which its id says if it is a ULID.
+pub(crate) fn created_at(id: &str) -> Option<Timestamp> {
+    let id: Ulid = id.parse().ok()?;
+    // The first 48 of a ULID's 128 bits are the time.
+    Timestamp::from_unix_millis(i64::try_from(id.to_u128() >> 80).ok()?)
+}
+
+/// A time in milliseconds as people say it, such as `7s` or `1m 05s`.
+pub(crate) fn duration(millis: i64) -> String {
+    let seconds = millis.max(0) / 1000;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds:02}s"),
+        (hours, minutes, _) => format!("{hours}h {minutes:02}m"),
+    }
+}
+
+/// `count` of something, such as `1 file` or `2 files`.
+pub(crate) fn counted(count: usize, one: &str) -> String {
+    let ending = if count == 1 { "" } else { "s" };
+    format!("{count} {one}{ending}")
 }
 
 /// The name of an item's kind, in words.
@@ -258,7 +282,7 @@ pub(crate) fn urls(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact, is_url, truncate, truncate_start, urls, wrap};
+    use super::{duration, exact, is_url, truncate, truncate_start, urls, wrap};
 
     #[test]
     fn urls_leave_out_the_punctuation_around_them() {
@@ -315,6 +339,15 @@ mod tests {
         assert_eq!(exact("\u{1b}]0;x\u{7}\r\u{7f}y"), "␛]0;x␇␍␡y");
         assert_eq!(exact("\u{9b}1m\u{202e}é"), "\\u{9b}1m\\u{202e}é");
         assert_eq!(exact("a\u{3164}\u{fe0f}"), "a\\u{3164}\\u{fe0f}");
+    }
+
+    #[test]
+    fn a_duration_has_at_most_two_units() {
+        assert_eq!(duration(-5), "0s");
+        assert_eq!(duration(59_999), "59s");
+        assert_eq!(duration(65_000), "1m 05s");
+        assert_eq!(duration(3_600_000), "1h 00m");
+        assert_eq!(duration(90_061_000), "25h 01m");
     }
 
     #[test]

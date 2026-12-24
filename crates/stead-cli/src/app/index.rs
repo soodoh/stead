@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use stead_protocol::Timestamp;
 use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
-use stead_protocol::{Timestamp, Ulid};
 
 use crate::config::ProjectKey;
+use crate::text::created_at;
 
 /// A `thread` record, whose key is the Thread's id.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -258,7 +259,7 @@ impl Index {
             },
             project_id,
             empty,
-            updated_at: created_at(&thread.id),
+            updated_at: created_at(thread.id.as_str()),
             ..ThreadRecord::default()
         };
         self.threads.insert(thread.id, record);
@@ -397,11 +398,4 @@ impl Index {
 
 fn read<T: DeserializeOwned>(value: &Value) -> Option<T> {
     T::deserialize(value).ok()
-}
-
-/// When a Thread was created, which its id says if it is a ULID.
-fn created_at(id: &ThreadId) -> Option<Timestamp> {
-    let id: Ulid = id.as_str().parse().ok()?;
-    // The first 48 of a ULID's 128 bits are the time.
-    Timestamp::from_unix_millis(i64::try_from(id.to_u128() >> 80).ok()?)
 }

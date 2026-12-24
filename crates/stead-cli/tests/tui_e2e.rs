@@ -95,24 +95,26 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     pty.wait_until_shown("› Count");
     pty.send("\r");
     pty.wait_until_shown("<5<6");
-    assert!(!pty.screen().contents().contains("Turn completed"));
+    assert!(!pty.screen().contents().contains("Worked"));
     let killed = e2e.steady_pid();
     kill(killed);
     fs::write(&release, "").unwrap();
     let dropped = wait_for(|| pty.has_written("reconnecting").then_some(()));
     assert!(dropped.is_some(), "{}", pty.screen().contents());
 
-    pty.wait_until_shown("Turn completed");
+    pty.wait_until_shown("Worked for ");
     pty.wait_until_shown("connected · idle");
     assert_ne!(e2e.steady_pid(), killed, "stead started Steady again");
     let screen = pty.screen();
     let (_, columns) = screen.size();
-    let reasoning = row_of(&screen, "· Reasoning: Let me count.");
-    assert!(screen.cell(reasoning, 3).unwrap().dim());
+    // The thought folded with the Turn.
+    assert!(!screen.contents().contains("Let me count."));
+    let worked = row_of(&screen, "Worked for ");
+    assert!(screen.cell(worked, 3).unwrap().dim());
     // The reply is one long word, which fills its rows.
     let reply: String = screen
         .rows(0, columns.get())
-        .skip(usize::from(reasoning) + 2)
+        .skip(usize::from(worked) + 2)
         .take_while(|row| !row.trim().is_empty())
         .map(|row| row.trim().to_owned())
         .collect();
@@ -125,7 +127,7 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
 
     // The next `stead` here opens the same Thread, in a terminal without the flags.
     let mut again = Pty::spawn(stead(&e2e), false);
-    again.wait_until_shown("Turn completed");
+    again.wait_until_shown("Worked for ");
     again.wait_until_shown("│ Count │");
     // The sidebar is as it was left.
     assert!(!again.screen().contents().contains("Command Palette"));

@@ -471,6 +471,10 @@ description: string,
  */
 harness_ids: Array<HarnessSubagentId>, 
 /**
+ * The Harness's name for the model it runs on, if the Harness says.
+ */
+model?: string | null, 
+/**
  * Where its work has got to.
  */
 status: ItemStatus, } | { "type": "handoff", 

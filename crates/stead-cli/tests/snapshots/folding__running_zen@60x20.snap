@@ -1,0 +1,32 @@
+---
+source: crates/stead-cli/tests/folding.rs
+---
+                       ╭───────────────────────────────────╮
+                       │ Where does the archive code live? │
+                       ╰───────────────────────────────────╯
+
+   Worked for 12s ›
+
+   It lives in archive.rs.
+
+                ╭──────────────────────────────────────────╮
+                │ The archive test fails now and then. Fix │
+                │ it.                                      │
+                ╰──────────────────────────────────────────╯
+
+   The test passes now.
+~~~ next page ~~~
+
+   It lives in archive.rs.
+
+                ╭──────────────────────────────────────────╮
+                │ The archive test fails now and then. Fix │
+                │ it.                                      │
+                ╰──────────────────────────────────────────╯
+
+   The test passes now.
+
+               ╭───────────────────────────────────────────╮
+               │ Also have the change reviewed, and commit │
+               │ it.                                       │
+               ╰───────────────────────────────────────────╯

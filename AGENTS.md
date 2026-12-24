@@ -4,7 +4,7 @@
 
 - Run `mise install` and then `bun install` once after cloning. `mise.toml` pins rust, zig and bun, and bun's `prepare` script installs the lefthook git hooks.
 - Write Conventional Commits (`<type>(<optional-scope>): <description>`) with `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, or `revert`, and optional lowercase kebab-case scopes (e.g. `research`, `vendor-t3`). `commitlint.config.ts` enforces this in the `commit-msg` hook and, for PR titles, in the `PR title` check; squash merges use the PR title as the commit subject. The header is capped at 100 characters; body and footer lines have no limit.
-- The `pre-commit` hook runs Biome on staged files and rustfmt on staged `.rs` files, and stages what they reformat. Run `mise run check` before opening a PR. It runs everything Linux PR CI runs.
+- The `pre-commit` hook runs Biome on staged files and rustfmt on staged `.rs` files, and stages what they reformat. It never rewrites a file that also has unstaged changes: if one needs formatting, it refuses the commit. Run `mise run check` before opening a PR. It runs everything Linux PR CI runs.
 - To test one crate, run `mise run test -- -p <crate>`; it first rebuilds the binaries that the `stead-daemon` and `stead-cli` tests launch.
 - Before the first release (root `package.json` still at `0.0.0`), no change gets a changeset, including Rust crates and generated or protocol-only edits to `packages/client`.
 - `main` requires the `CI gate` and `PR title` checks.

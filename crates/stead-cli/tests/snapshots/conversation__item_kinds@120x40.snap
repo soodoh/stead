@@ -25,17 +25,20 @@ source: crates/stead-cli/tests/conversation.rs
  │ ○ Fix it                                                                                                            │
  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
- ● Subagent  Review the diff
- ● Subagent  Review the tests
- ● Subagent  Run the tests
-
-   They pass.
-
+ ● Review the diff  Waiting for Review the tests
+   ● Review the tests  Waiting for Run the tests
+     ● Run the tests  Writing its reply
  ⇢ Delegated to Review the diff
  ± Changes of this Turn
  ! Couldn't fetch origin/main.
 
+ ── Another program wrote to the Harness session ───────────────────────────────────────────────────────────────────────
+
+ ┆ External: from another program
 ~~~ next page ~~~
+ │ Which name?                                                                                                         │
+ │ Answer in your own words                                                                                            │
+ ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  ╭─ Plan ──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
  │ 1. Fix it                                                                                                           │
@@ -46,12 +49,9 @@ source: crates/stead-cli/tests/conversation.rs
  │ ○ Fix it                                                                                                            │
  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
- ● Subagent  Review the diff
- ● Subagent  Review the tests
- ● Subagent  Run the tests
-
-   They pass.
-
+ ● Review the diff  Waiting for Review the tests
+   ● Review the tests  Waiting for Run the tests
+     ● Run the tests  Writing its reply
  ⇢ Delegated to Review the diff
  ± Changes of this Turn
  ! Couldn't fetch origin/main.
