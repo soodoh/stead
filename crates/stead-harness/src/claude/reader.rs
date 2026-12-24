@@ -15,6 +15,12 @@
 //! `<session>/agent-<id>`, which holds that Subagent's conversation under its scope. The session
 //! that started it only tells that it did and how it ended.
 //!
+//! The scope of a Subagent is the tool call that started it. Where its metadata doesn't name the
+//! call, as in older versions, the conversation that started it does. If neither does, as for one
+//! that a slash command started, its [`ParentLink`] has no scope and no other session tells of
+//! it. Even older versions wrote Subagents' records into the session's own transcript. Those are
+//! left out, because nothing there tells the Subagents apart.
+//!
 //! # Anchors
 //!
 //! A `claude_uuid` anchor names a record of the session that is read, or the first record of a
@@ -30,8 +36,9 @@
 //! Claude goes on with by itself, as after the output token limit, doesn't end it. A Turn whose
 //! process died is interrupted at the next prompt, and the last one stays open.
 //!
-//! What a rewind took back is left out. Reading after an anchor that was taken back gives what
-//! was added after it. Lines the user ran with `!` are left out, as the adapter never sees one.
+//! What a rewind took back is left out, once something new follows the rewind. Reading after an
+//! anchor that was taken back gives what was added after it. Lines the user ran with `!` are left
+//! out, as the adapter never sees one.
 
 mod events;
 mod store;
@@ -100,9 +107,13 @@ impl ClaudeReader {
         root.title = store::custom_title(files)
             .or(summary.custom_title)
             .or(summary.ai_title);
-        root.fork = summary.forked_from.map(|(parent, at)| ForkOrigin {
+        root.fork = summary.forked_from.map(|parent| ForkOrigin {
             session_id: NativeSessionId::new(parent),
-            at: at.map(Anchor::claude_uuid),
+            // The transcript was read a moment ago. If it can't be now, the point isn't known.
+            at: transcript::fork_point(&files.transcript)
+                .ok()
+                .flatten()
+                .map(Anchor::claude_uuid),
         });
         if let Some(error) = &files.unlisted {
             root.flagged = Some(FlagReason::Undecodable {
@@ -128,7 +139,7 @@ impl ClaudeReader {
             };
             session.parent = Some(ParentLink {
                 session_id: NativeSessionId::new(parent),
-                subagent: Some(agent.scope()),
+                subagent: agent.is_told_of().then(|| agent.scope()),
             });
             session.being_written =
                 store::recently_changed(&agent.path) || (running && !agent.meta.finished);
@@ -252,10 +263,11 @@ impl Target {
         agents.filter(move |agent| agent.meta.parent_agent_id.as_deref() == own)
     }
 
-    /// The Subagents that no tool call started, whose first records show that they did.
-    fn uncalled_children(&self) -> impl Iterator<Item = &Agent> {
+    /// The agents of its Workflow runs that no tool call started, whose first records show that
+    /// they did.
+    fn run_agents(&self) -> impl Iterator<Item = &Agent> {
         self.children()
-            .filter(|agent| agent.meta.tool_use_id.is_none())
+            .filter(|agent| agent.run.is_some() && agent.meta.tool_use_id.is_none())
     }
 }
 
@@ -265,7 +277,8 @@ impl SessionReader for ClaudeReader {
         session: &NativeSessionId,
         after: Option<&Anchor>,
     ) -> Result<Vec<SessionEvent>, ReaderError> {
-        let target = self.find(session)?;
+        let mut target = self.find(session)?;
+        target.files.find_calls()?;
         let path = target.transcript();
         let main = transcript::records(path).map_err(|source| io_error(path, source))?;
         if main.undecodable {
@@ -275,14 +288,10 @@ impl SessionReader for ClaudeReader {
         let rewound = transcript::rewound(&main);
         let taken_back = TakenBack::of(&main, &rewound);
         let mut starts: Vec<(Record, &Agent)> = Vec::new();
-        for agent in target.uncalled_children() {
+        for agent in target.run_agents() {
             let first =
                 transcript::first(&agent.path).map_err(|source| io_error(&agent.path, source))?;
-            if let Some(first) = first
-                && !taken_back.holds(agent)
-            {
-                starts.push((first, agent));
-            }
+            starts.extend(first.map(|first| (first, agent)));
         }
         starts.sort_by_key(|(record, _)| record.order);
 
@@ -290,7 +299,7 @@ impl SessionReader for ClaudeReader {
         let mut starts = starts.into_iter().peekable();
         let start_of = |(record, agent)| Source {
             record,
-            rewound: false,
+            rewound: taken_back.holds(agent),
             starts: Some(agent),
         };
         for (record, rewound) in main.into_iter().zip(rewound) {
@@ -331,8 +340,12 @@ impl SessionReader for ClaudeReader {
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {
         let live = store::live_sessions(&self.home);
         Ok(store::sessions(&self.home)?
-            .iter()
-            .flat_map(|files| self.describe(files, &live))
+            .into_iter()
+            .flat_map(|mut files| {
+                // This only fails for a transcript that can't be read, which is flagged below.
+                let _ = files.find_calls();
+                self.describe(&files, &live)
+            })
             .collect())
     }
 }
@@ -348,7 +361,7 @@ impl GrowthCheck for ClaudeReader {
             return Err(not_found());
         }
         let mut starts = Vec::new();
-        for agent in target.uncalled_children() {
+        for agent in target.run_agents() {
             let first =
                 transcript::first(&agent.path).map_err(|source| io_error(&agent.path, source))?;
             starts.extend(first);
@@ -383,8 +396,13 @@ fn io_error(path: &Path, source: io::Error) -> ReaderError {
 }
 
 impl Agent {
+    /// Whether the conversation that started the Subagent tells that it did, under its scope.
+    fn is_told_of(&self) -> bool {
+        self.meta.tool_use_id.is_some() || self.run.is_some()
+    }
+
     /// The scope the Subagent's events carry: the tool call that started it, as on the live
-    /// wire, or its own id when no one call did, as for a Workflow's agents.
+    /// wire, or its own id when no one call did, as for a Workflow's agents, or none is known.
     fn scope(&self) -> SubagentScope {
         match &self.meta.tool_use_id {
             Some(call) => SubagentScope::new(call.as_str()),

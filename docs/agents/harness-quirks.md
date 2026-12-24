@@ -67,6 +67,18 @@ All of these are **[docs]**.
 - A scheduled wake-up is in no list of running work, only in its own tool result. **[T3]**
 - Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
 
+### Stored transcripts
+
+"Read in" a version means read in that published release's code, not run.
+
+- A rewind deletes nothing. What comes next gets the record that was rewound to as its parent, or none, so it is a sibling of what was taken back. It can be a caveat or an attachment ahead of the prompt. **[docs]** read in 2.1.100
+- "Summarize from here" writes a `compact_boundary` whose `logicalParentUuid` is the last message before the chosen one. It looks like a rewind but takes nothing back. **[docs]** read in 2.1.100
+- No record ends a Turn. **[tested]** 2.1.348
+- A message sent while Claude works is stored under a new uuid. The one it was sent with is in `attachment.source_uuid`. **[tested]** 2.1.348
+- `/branch` copies the records with their uuids and adds `forkedFrom`. **[docs]** read in 2.1.100. `--fork-session` records no origin. **[tested]** 2.1.348
+- Older versions kept a Subagent's records in the session's own transcript, as a chain with `isSidechain: true` and no first parent. **[docs]** read in 1.0.60 and 2.0.0
+- Later ones gave it a transcript of its own, first without `.meta.json` (2.0.58 to 2.1.62), then with one that lacks `toolUseId` (2.1.100, 2.1.121). The call's result names the Subagent in `toolUseResult.agentId`, unless the call failed. **[docs]** read in those releases; 2.1.200 has `toolUseId`
+
 ## pi
 
 - **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**

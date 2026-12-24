@@ -25,6 +25,7 @@ const CONTINUATIONS: &[&str] = &[
     "Output token limit hit",
     "Your response was cut off",
     "Your response above was cut off mid-stream",
+    "Your response above was stopped by a safety classifier",
     "[Your previous response",
 ];
 

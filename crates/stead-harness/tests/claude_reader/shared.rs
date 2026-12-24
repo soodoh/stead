@@ -5,7 +5,7 @@ use serde_json::json;
 use stead_harness::reader::SessionReader;
 
 use crate::home::{
-    Home, SESSION, after, command_output, meta, prompt, queued, sidechain, text, tool_result,
+    Home, SESSION, after, command_output, meta, prompt, queued, subagent_record, text, tool_result,
     tool_use,
 };
 use crate::session_checks::{check_growth, check_home};
@@ -45,24 +45,24 @@ fn a_handwritten_home_passes_the_checks_of_every_reader() {
         "abc",
         &json!({"toolUseId": "toolu_agent"}),
         &[
-            sidechain("abc", prompt("s1", 2, "Add them")),
-            sidechain("abc", tool_use("s2", 2, "toolu_deep", "Agent", json!({}))),
-            sidechain("abc", tool_result("s3", 3, "toolu_deep", "1")),
+            subagent_record("abc", prompt("s1", 2, "Add them")),
+            subagent_record("abc", tool_use("s2", 2, "toolu_deep", "Agent", json!({}))),
+            subagent_record("abc", tool_result("s3", 3, "toolu_deep", "1")),
         ],
     );
     home.subagent(
         None,
         "def",
         &json!({"toolUseId": "toolu_deep", "parentAgentId": "abc", "spawnDepth": 2}),
-        &[sidechain("def", text("s4", 2, "msg_d", "One"))],
+        &[subagent_record("def", text("s4", 2, "msg_d", "One"))],
     );
     home.subagent(
         Some("wf_1"),
         "w1",
         &json!({}),
         &[
-            sidechain("w1", prompt("s5", 9, "Scout around")),
-            sidechain("w1", text("s6", 20, "msg_w", "Found")),
+            subagent_record("w1", prompt("s5", 9, "Scout around")),
+            subagent_record("w1", text("s6", 20, "msg_w", "Found")),
         ],
     );
     let rewound = "22222222-2222-4222-8222-222222222222";

@@ -10,7 +10,8 @@ use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLin
 use stead_harness::time::Timestamp;
 
 use crate::home::{
-    Home, SESSION, after, age, agent_session, millis, outline, prompt, sidechain, text, tool_use,
+    Home, SESSION, after, age, agent_result, agent_session, millis, outline, prompt,
+    subagent_record, text, tool_use,
 };
 
 const FORK: &str = "33333333-3333-4333-8333-333333333333";
@@ -118,6 +119,35 @@ fn a_fork_records_the_session_and_item_it_was_forked_from() {
 }
 
 #[test]
+fn a_fork_that_was_rewound_was_forked_from_the_last_item_it_kept() {
+    let home = Home::new();
+    let copied = |mut record: Value| {
+        record["forkedFrom"] = json!({"sessionId": SESSION, "messageUuid": record["uuid"]});
+        record
+    };
+    let mut records = vec![
+        copied(after(None, prompt("u1", 0, "One"))),
+        copied(after(Some("u1"), text("a1", 1, "msg_1", "First"))),
+        copied(after(Some("a1"), prompt("u2", 2, "Two"))),
+        copied(after(Some("u2"), text("a2", 3, "msg_2", "Second"))),
+    ];
+    let forked_at = |records: &[Value]| {
+        home.session(FORK, records);
+        discover(&home).pop().unwrap().fork.unwrap().at
+    };
+    assert_eq!(forked_at(&records), Some(Anchor::claude_uuid("a2")));
+    records.push(after(Some("a1"), prompt("u3", 9, "Three")));
+    assert_eq!(forked_at(&records), Some(Anchor::claude_uuid("a1")));
+    assert_eq!(
+        outline(&home.read_of(FORK, Some("a1"))),
+        ["turn_started @u3", "user Three @u3"]
+    );
+    // Rewound to before everything it copied.
+    records.push(after(None, prompt("u4", 10, "Four")));
+    assert_eq!(forked_at(&records), None);
+}
+
+#[test]
 fn subagents_are_sessions_linked_to_the_one_that_started_them() {
     let home = Home::new();
     home.session(SESSION, &[prompt("u1", 0, "Go")]);
@@ -126,21 +156,21 @@ fn subagents_are_sessions_linked_to_the_one_that_started_them() {
         "abc",
         &json!({"toolUseId": "toolu_1", "description": "Reviews it"}),
         &[
-            sidechain("abc", text("s1", 2, "msg_s", "Fine")),
-            sidechain("abc", tool_use("s1b", 2, "toolu_2", "Agent", json!({}))),
+            subagent_record("abc", text("s1", 2, "msg_s", "Fine")),
+            subagent_record("abc", tool_use("s1b", 2, "toolu_2", "Agent", json!({}))),
         ],
     );
     home.subagent(
         None,
         "def",
         &json!({"toolUseId": "toolu_2", "parentAgentId": "abc"}),
-        &[sidechain("def", text("s2", 3, "msg_t", "Nested"))],
+        &[subagent_record("def", text("s2", 3, "msg_t", "Nested"))],
     );
     home.subagent(
         Some("wf_1"),
         "ghi",
         &json!({"agentType": "workflow-subagent"}),
-        &[sidechain("ghi", text("s3", 4, "msg_u", "Step"))],
+        &[subagent_record("ghi", text("s3", 4, "msg_u", "Step"))],
     );
     let sessions = discover(&home);
     let id = |agent: &str| NativeSessionId::new(format!("{SESSION}/agent-{agent}"));
@@ -248,7 +278,7 @@ fn reading_and_discovering_change_nothing_in_the_home() {
         None,
         "abc",
         &json!({"toolUseId": "toolu_1"}),
-        &[sidechain("abc", text("s1", 2, "msg_s", "Fine"))],
+        &[subagent_record("abc", text("s1", 2, "msg_s", "Fine"))],
     );
     let before = snapshot(home.path().to_path_buf());
     home.reader().discover().unwrap();
@@ -306,7 +336,33 @@ fn a_subagent_of_a_call_that_was_rewound_is_not_listed() {
         None,
         "abc",
         &json!({"toolUseId": "toolu_1"}),
-        &[sidechain("abc", text("s1", 2, "msg_s", "Fine"))],
+        &[subagent_record("abc", text("s1", 2, "msg_s", "Fine"))],
     );
+    assert_eq!(discover(&home).len(), 1);
+}
+
+#[test]
+fn a_subagent_whose_metadata_names_no_call_is_linked_by_its_call() {
+    let home = Home::new();
+    let mut records = vec![
+        after(None, prompt("u1", 0, "One")),
+        after(Some("u1"), tool_use("a1", 1, "toolu_1", "Agent", json!({}))),
+        after(Some("a1"), agent_result("r1", 3, "toolu_1", "abc")),
+    ];
+    home.session(SESSION, &records);
+    home.subagent(
+        None,
+        "abc",
+        &json!(null),
+        &[subagent_record("abc", text("s1", 2, "msg_s", "Fine"))],
+    );
+    let link = ParentLink {
+        session_id: NativeSessionId::new(SESSION),
+        subagent: Some(SubagentScope::new("toolu_1")),
+    };
+    assert_eq!(discover(&home)[1].parent, Some(link));
+    // A rewind takes it back with its call.
+    records.push(after(None, prompt("u2", 5, "Again")));
+    home.session(SESSION, &records);
     assert_eq!(discover(&home).len(), 1);
 }

@@ -57,10 +57,11 @@ pub(super) fn is_queued_prompt(value: &Value) -> bool {
 
 /// Which records a rewind took back.
 ///
-/// Claude keeps them: it writes the next prompt as another child of the record it went back to,
-/// or as another first record. So a record is taken back when a later prompt has the same
-/// parent, or when its parent was. A call's result can share its parent with the next call,
-/// which takes nothing back.
+/// Claude keeps them: it writes what comes next as another child of the record it went back to,
+/// or as another first record. That is a prompt or something that [leads in](leads_in) to one.
+/// So a record is taken back when it has the same parent as such a later record, or when its
+/// parent was taken back. A call's result can share its parent with the next call, which takes
+/// nothing back.
 pub(super) fn rewound(records: &[Record]) -> Vec<bool> {
     let places: HashMap<&str, usize> = records
         .iter()
@@ -86,31 +87,121 @@ pub(super) fn rewound(records: &[Record]) -> Vec<bool> {
             }
         })
         .collect();
-    let last_prompts: HashMap<Option<usize>, usize> = records
-        .iter()
-        .zip(&parents)
-        .enumerate()
-        .filter(|(_, (record, _))| is_prompt(&record.value))
-        .filter_map(|(place, (_, parent))| Some(((*parent)?, place)))
-        .collect();
+    // Old versions wrote each Subagent's records into the session's transcript, as another chain
+    // with a first record. Such a chain and the session's own take nothing back from each other.
+    let branch = |place: usize, parent| (parent, records[place].value["isSidechain"] == true);
+    // The last child of each record that is a prompt or leads in to one.
+    let mut last_branches: HashMap<(Option<usize>, bool), usize> = HashMap::new();
+    let mut leads_to_prompt = vec![false; records.len()];
+    for (place, record) in records.iter().enumerate().rev() {
+        if let Some(parent) = parents[place]
+            && (leads_to_prompt[place] || is_prompt(&record.value))
+        {
+            last_branches.entry(branch(place, parent)).or_insert(place);
+            if let Some(parent) = parent {
+                leads_to_prompt[parent] |= leads_in(&records[parent].value);
+            }
+        }
+    }
     let mut rewound = vec![false; records.len()];
     for (place, parent) in parents.into_iter().enumerate() {
         if let Some(parent) = parent {
-            rewound[place] = last_prompts.get(&parent).is_some_and(|&last| last > place)
+            let last = last_branches.get(&branch(place, parent));
+            rewound[place] = last.is_some_and(|&last| last > place)
                 || parent.is_some_and(|parent| rewound[parent]);
         }
     }
     rewound
 }
 
-/// Whether the record is a message that the user started something new with.
+/// Whether the record is a message that something new started with: the user's, a command's, or
+/// a notification's.
 fn is_prompt(value: &Value) -> bool {
-    value["type"] == "user"
-        && !holds_tool_result(value)
-        && !is_added_by_claude(value)
-        && matches!(value["origin"]["kind"].as_str(), None | Some("human"))
-        && !tools::output_text(&value["message"]["content"])
-            .starts_with("[Request interrupted by user")
+    match value["type"].as_str() {
+        Some("user") => {
+            !holds_tool_result(value)
+                && !is_added_by_claude(value)
+                && !tools::output_text(&value["message"]["content"])
+                    .starts_with("[Request interrupted by user")
+        }
+        Some("system") => value["subtype"] == "local_command",
+        _ => false,
+    }
+}
+
+/// Whether Claude Code may have written the record ahead of a prompt, which then has it as its
+/// parent: a caveat before a slash command, a reminder, an attachment, or a note of its own.
+///
+/// The start of a compaction doesn't count. When the user has Claude summarize from a message
+/// on, it names the last message before that one, but takes nothing back.
+fn leads_in(value: &Value) -> bool {
+    match value["type"].as_str() {
+        Some("user") => is_added_by_claude(value),
+        Some("attachment") => true,
+        Some("system") => value["subtype"] != "compact_boundary",
+        _ => false,
+    }
+}
+
+/// The tool call that started each Subagent, by the Subagent's id, as the conversation that
+/// started them tells it.
+///
+/// A call's result names the Subagent. While it runs, and when it never got that far, older
+/// versions also name it in the call's progress. A Subagent that a later call goes on with
+/// belongs to the first one.
+pub(super) fn subagent_calls(path: &Path) -> io::Result<HashMap<String, String>> {
+    let mut calls = HashMap::new();
+    lines(path, |line| {
+        let Some(value) = parse(line) else {
+            return;
+        };
+        let (agent, call) = if value["type"] == "progress" {
+            (&value["data"]["agentId"], &value["parentToolUseID"])
+        } else {
+            let blocks = value["message"]["content"].as_array();
+            let result = blocks
+                .into_iter()
+                .flatten()
+                .find(|block| block["type"] == "tool_result");
+            let call = result.map_or(&Value::Null, |result| &result["tool_use_id"]);
+            (&value["toolUseResult"]["agentId"], call)
+        };
+        if let (Some(agent), Some(call)) = (agent.as_str(), call.as_str()) {
+            calls
+                .entry(agent.to_owned())
+                .or_insert_with(|| call.to_owned());
+        }
+    })?;
+    Ok(calls)
+}
+
+/// The last item that a Fork copied from the session it was forked from and still holds, as it
+/// is named there.
+pub(super) fn fork_point(path: &Path) -> io::Result<Option<String>> {
+    let records = records(path)?.records;
+    let rewound = rewound(&records);
+    let mut held = records
+        .iter()
+        .zip(rewound)
+        .filter(|(_, rewound)| !rewound)
+        .map(|(record, _)| record);
+    // Claude copies records that are no part of the conversation too.
+    let last = held.rfind(|Record { value, .. }| {
+        value.get("forkedFrom").is_some()
+            && matches!(
+                value["type"].as_str(),
+                Some("user" | "assistant" | "attachment" | "system")
+            )
+            && holds_items(value)
+    });
+    Ok(last.and_then(|record| {
+        let copied = if is_queued_prompt(&record.value) {
+            Some(record.anchor())
+        } else {
+            record.value["forkedFrom"]["messageUuid"].as_str()
+        };
+        copied.map(str::to_owned)
+    }))
 }
 
 /// The first record of a transcript's conversation.
@@ -225,8 +316,8 @@ pub(super) struct Summary {
     pub(super) updated_at: Option<Timestamp>,
     pub(super) custom_title: Option<String>,
     pub(super) ai_title: Option<String>,
-    /// The session this one was forked from, and the last item it copied from there.
-    pub(super) forked_from: Option<(String, Option<String>)>,
+    /// The session this one was forked from.
+    pub(super) forked_from: Option<String>,
     /// It has lines, and none of them can be read.
     pub(super) undecodable: bool,
 }
@@ -260,25 +351,9 @@ pub(super) fn summary(path: &Path) -> io::Result<Summary> {
                 own_since = Some(own_since.map_or(at, |first| first.min(at)));
             }
         }
-        if let Some(origin) = value.get("forkedFrom")
-            && let Some(session) = origin.get("sessionId").and_then(Value::as_str)
-        {
-            let (_, last) = summary
-                .forked_from
-                .get_or_insert_with(|| (session.to_owned(), None));
-            // Claude copies records that are no part of the conversation too.
-            let items = matches!(
-                text("type"),
-                Some("user" | "assistant" | "attachment" | "system")
-            ) && holds_items(&value);
-            if items {
-                let copied = if is_queued_prompt(&value) {
-                    anchor(&value)
-                } else {
-                    origin.get("messageUuid").and_then(Value::as_str)
-                };
-                *last = copied.map(str::to_owned);
-            }
+        if summary.forked_from.is_none() {
+            let origin = value["forkedFrom"]["sessionId"].as_str();
+            summary.forked_from = origin.map(str::to_owned);
         }
     })?;
     // The records a Fork copied keep their times, from before it started.

@@ -62,6 +62,8 @@ jobs:
             crates/stead-daemon/tests/hold.rs
             crates/stead-daemon/tests/serve.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-harness/src/claude/reader/store.rs
+            crates/stead-harness/tests/claude_reader/discover.rs
             crates/stead-holder
             crates/stead-vt # native code
           )

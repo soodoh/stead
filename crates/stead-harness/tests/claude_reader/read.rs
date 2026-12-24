@@ -1,15 +1,16 @@
 //! Catching a session up from an anchor.
 
-use serde_json::json;
+use serde_json::{Value, json};
 use stead_harness::claude::ClaudeReader;
 use stead_harness::event::{Anchor, EventKind, NativeSessionId, ToolKind};
 use stead_harness::reader::{FlagReason, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
-    Home, SESSION, after, agent_session, assistant, command_output, meta, millis, outline, prompt,
-    queued, sidechain, text, tool_result, tool_use,
+    Home, SESSION, after, agent_result, agent_session, assistant, command_output, meta, millis,
+    outline, prompt, queued, subagent_record, text, tool_result, tool_use,
 };
+use crate::session_checks::{check_growth, check_home};
 
 fn two_turns(home: &Home) {
     home.session(
@@ -316,10 +317,10 @@ fn a_subagents_conversation_is_in_its_own_session_and_its_parent_tells_it_ran() 
         "abc",
         &json!({"toolUseId": "toolu_agent", "agentType": "Explore", "description": "Sum"}),
         &[
-            sidechain("abc", prompt("s1", 2, "Add them")),
-            sidechain("abc", tool_use("s2", 3, "toolu_read", "Read", json!({}))),
-            sidechain("abc", tool_result("s3", 4, "toolu_read", "1")),
-            sidechain("abc", text("s4", 5, "msg_s", "49")),
+            subagent_record("abc", prompt("s1", 2, "Add them")),
+            subagent_record("abc", tool_use("s2", 3, "toolu_read", "Read", json!({}))),
+            subagent_record("abc", tool_result("s3", 4, "toolu_read", "1")),
+            subagent_record("abc", text("s4", 5, "msg_s", "49")),
         ],
     );
     assert_eq!(
@@ -415,8 +416,8 @@ fn workflow_agents_start_with_their_run_and_end_with_it() {
         "w1",
         &json!({"agentType": "workflow-subagent", "description": "Scout"}),
         &[
-            sidechain("w1", prompt("s0", 9, "Scout around")),
-            sidechain("w1", text("s1", 10, "msg_s", "Found")),
+            subagent_record("w1", prompt("s0", 9, "Scout around")),
+            subagent_record("w1", text("s1", 10, "msg_s", "Found")),
         ],
     );
     assert_eq!(
@@ -502,19 +503,130 @@ fn a_transcript_with_no_readable_line_is_flagged() {
 }
 
 #[test]
-fn a_subagents_record_inside_the_sessions_transcript_is_not_the_users() {
+fn a_subagents_records_inside_the_sessions_transcript_leave_its_own_conversation_whole() {
     let home = Home::new();
+    // Each Subagent's chain starts without a parent, as the session's own does.
     home.session(
         SESSION,
         &[
-            prompt("u1", 0, "Real"),
-            sidechain("old", prompt("s1", 1, "A task for a Subagent")),
+            after(None, prompt("u1", 0, "Real")),
+            after(Some("u1"), tool_use("a1", 1, "toolu_1", "Task", json!({}))),
+            subagent_record("old", after(None, prompt("s1", 2, "A task"))),
+            subagent_record("old", after(Some("s1"), text("s2", 3, "msg_s", "Found"))),
+            after(Some("a1"), tool_result("r1", 4, "toolu_1", "Found")),
+            after(Some("r1"), text("a2", 5, "msg_2", "It is there.")),
         ],
     );
     assert_eq!(
         outline(&home.read(None)),
-        ["turn_started @u1", "user Real @u1"]
+        [
+            "turn_started @u1",
+            "user Real @u1",
+            "call toolu_1 @a1",
+            "spawned toolu_1 @a1",
+            "output Found @r1",
+            "done toolu_1 Completed @r1",
+            "ended toolu_1 completed @r1",
+            "text It is there. @a2",
+            "turn_finished completed @a2",
+        ]
     );
+}
+
+#[test]
+fn a_subagent_whose_metadata_names_no_call_has_the_scope_of_its_call() {
+    // Claude Code 2.1.100 wrote metadata without the call, and 2.1.62 wrote none.
+    for metadata in [json!({"agentType": "Explore"}), json!(null)] {
+        let home = Home::new();
+        home.session(
+            SESSION,
+            &[
+                after(None, prompt("u1", 0, "Look")),
+                after(Some("u1"), tool_use("a1", 1, "toolu_1", "Agent", json!({}))),
+                after(Some("a1"), agent_result("r1", 5, "toolu_1", "abc")),
+            ],
+        );
+        home.subagent(
+            None,
+            "abc",
+            &metadata,
+            &[subagent_record("abc", text("s1", 2, "msg_s", "Found"))],
+        );
+        assert_eq!(
+            outline(&home.read(None))[2..],
+            [
+                "call toolu_1 @a1",
+                "spawned toolu_1 @a1",
+                "output Done @r1",
+                "done toolu_1 Completed @r1",
+                "ended toolu_1 completed @r1",
+            ],
+            "{metadata}"
+        );
+        assert_eq!(
+            outline(&home.read_of(&agent_session("abc"), None)),
+            ["[toolu_1] text Found @s1"],
+            "{metadata}"
+        );
+        check_home(&home.reader());
+        check_growth(&home.reader(), &NativeSessionId::new(SESSION));
+    }
+}
+
+#[test]
+fn the_progress_of_a_call_names_the_subagent_of_one_that_has_no_result() {
+    let home = Home::new();
+    let progress = json!({"type": "progress", "uuid": "p1", "timestamp": crate::home::at(2),
+        "toolUseID": "agent_msg_1", "parentToolUseID": "toolu_1",
+        "data": {"type": "agent_progress", "agentId": "abc"}});
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Look"),
+            tool_use("a1", 1, "toolu_1", "Agent", json!({})),
+            progress,
+        ],
+    );
+    let records = [subagent_record("abc", text("s1", 2, "msg_s", "Looking"))];
+    home.subagent(None, "abc", &json!(null), &records);
+    assert_eq!(
+        outline(&home.read_of(&agent_session("abc"), None)),
+        ["[toolu_1] text Looking @s1"]
+    );
+}
+
+#[test]
+fn a_subagent_without_a_known_call_is_only_in_its_own_session() {
+    let home = Home::new();
+    // The call failed, so its result names no Subagent.
+    let mut failed = tool_result("r1", 5, "toolu_1", "Error");
+    failed["message"]["content"][0]["is_error"] = json!(true);
+    failed["toolUseResult"] = json!("Error: aborted");
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Look"),
+            tool_use("a1", 1, "toolu_1", "Agent", json!({})),
+            failed,
+        ],
+    );
+    let records = [subagent_record("abc", text("s1", 2, "msg_s", "Looking"))];
+    home.subagent(None, "abc", &json!({"agentType": "Explore"}), &records);
+    let started: Vec<String> = outline(&home.read(None))
+        .into_iter()
+        .filter(|line| line.starts_with("spawned") || line.starts_with("ended"))
+        .collect();
+    assert_eq!(started, ["spawned toolu_1 @a1", "ended toolu_1 failed @r1"]);
+    assert_eq!(
+        outline(&home.read_of(&agent_session("abc"), None)),
+        ["[agent-abc] text Looking @s1"]
+    );
+    let sessions = home.reader().discover().unwrap();
+    let link = sessions[1].parent.as_ref().unwrap();
+    assert_eq!(link.session_id.as_str(), SESSION);
+    assert_eq!(link.subagent, None);
+    check_home(&home.reader());
+    check_growth(&home.reader(), &NativeSessionId::new(SESSION));
 }
 
 #[test]
@@ -547,6 +659,10 @@ fn a_reply_that_claude_goes_on_with_by_itself_does_not_end_the_turn() {
         (
             "end_turn",
             "Your response above was cut off mid-stream. Resume directly",
+        ),
+        (
+            "refusal",
+            "Your response above was stopped by a safety classifier",
         ),
         (
             "end_turn",
@@ -605,7 +721,7 @@ fn a_turn_ends_before_what_starts_after_it() {
         Some("wf_1"),
         "w1",
         &json!({}),
-        &[sidechain("w1", prompt("s1", 10, "Scout"))],
+        &[subagent_record("w1", prompt("s1", 10, "Scout"))],
     );
     let events = home.read(None);
     assert_eq!(
@@ -674,6 +790,117 @@ fn a_rewind_to_before_the_first_prompt_leaves_only_what_followed() {
         outline(&home.read(None)),
         ["turn_started @u2", "user Again @u2"]
     );
+}
+
+/// The records that follow the first answer `a1` of a conversation that was rewound to it.
+fn read_after_a_rewind(records: Vec<Value>) -> Vec<String> {
+    let home = Home::new();
+    let mut session = vec![
+        after(None, prompt("u1", 0, "One")),
+        after(Some("u1"), text("a1", 1, "msg_1", "First")),
+        after(Some("a1"), prompt("u2", 2, "Two")),
+        after(Some("u2"), text("a2", 3, "msg_2", "Second")),
+    ];
+    session.extend(records);
+    home.session(SESSION, &session);
+    check_growth(&home.reader(), &NativeSessionId::new(SESSION));
+    let lines = outline(&home.read(None));
+    assert_eq!(lines[3], "turn_finished completed @a1");
+    lines[4..].to_vec()
+}
+
+#[test]
+fn a_rewind_is_noticed_whatever_claude_writes_first_after_it() {
+    let command = "<command-name>/context</command-name>";
+    let typed = |uuid: &str| {
+        [
+            format!("turn_started @{uuid}"),
+            format!("user /context @{uuid}"),
+        ]
+    };
+    let printed = ["text Fine @o1", "turn_finished completed @o1"];
+
+    let caveat = "<local-command-caveat>Not for you</local-command-caveat>";
+    let lines = read_after_a_rewind(vec![
+        after(Some("a1"), meta("c1", 4, caveat)),
+        after(Some("c1"), prompt("k1", 5, command)),
+        after(Some("k1"), command_output("o1", 6, "Fine")),
+        after(Some("o1"), prompt("u3", 7, "Three")),
+    ]);
+    assert_eq!(lines[..2], typed("k1"));
+    assert_eq!(lines[2..4], printed);
+    assert_eq!(lines[4..], ["turn_started @u3", "user Three @u3"]);
+
+    let mut local = command_output("k1", 4, "");
+    local["content"] = json!(command);
+    let lines = read_after_a_rewind(vec![
+        after(Some("a1"), local),
+        after(Some("k1"), command_output("o1", 5, "Fine")),
+    ]);
+    assert_eq!(lines[..2], typed("k1"));
+    assert_eq!(lines[2..], printed);
+
+    let mut attachment = queued("x1", "", 4, "");
+    attachment["attachment"] = json!({"type": "model"});
+    let lines = read_after_a_rewind(vec![
+        after(Some("a1"), attachment),
+        after(Some("x1"), prompt("u3", 5, "Three")),
+    ]);
+    assert_eq!(lines, ["turn_started @u3", "user Three @u3"]);
+
+    // Something in the background ended after the rewind.
+    let mut notification = prompt("n1", 4, "<task-notification></task-notification>");
+    notification["origin"] = json!({"kind": "task-notification"});
+    let lines = read_after_a_rewind(vec![
+        after(Some("a1"), notification),
+        after(Some("n1"), text("a3", 5, "msg_3", "It ended.")),
+    ]);
+    assert_eq!(lines[..2], ["turn_started @a3", "text It ended. @a3"]);
+}
+
+#[test]
+fn what_claude_summarized_from_a_message_on_stays() {
+    // The compaction names the last message before the one the user picked.
+    let mut boundary = after(None, command_output("b1", 4, ""));
+    boundary["subtype"] = json!("compact_boundary");
+    boundary["logicalParentUuid"] = json!("a1");
+    let mut summary = after(Some("b1"), prompt("m1", 5, "What was said"));
+    summary["isCompactSummary"] = json!(true);
+    let lines = read_after_a_rewind(vec![
+        boundary,
+        summary,
+        after(Some("m1"), prompt("u3", 6, "Three")),
+    ]);
+    assert_eq!(lines[2], "text Second @a2");
+    assert_eq!(lines[4..], ["turn_started @u3", "user Three @u3"]);
+}
+
+#[test]
+fn a_workflow_agent_that_was_taken_back_is_still_an_anchor() {
+    let home = Home::new();
+    let mut launched = tool_result("r1", 2, "toolu_wf", "Running");
+    launched["toolUseResult"] = json!({"status": "async_launched", "runId": "wf_1"});
+    let mut records = vec![
+        after(None, prompt("u1", 0, "Go")),
+        after(
+            Some("u1"),
+            tool_use("a1", 1, "toolu_wf", "Workflow", json!({})),
+        ),
+        after(Some("a1"), launched),
+    ];
+    home.session(SESSION, &records);
+    home.subagent(
+        Some("wf_1"),
+        "w1",
+        &json!({}),
+        &[subagent_record("w1", prompt("s1", 3, "Scout"))],
+    );
+    assert_eq!(outline(&home.read(Some("r1"))), ["spawned agent-w1 @s1"]);
+    records.push(after(None, prompt("u2", 5, "Again")));
+    home.session(SESSION, &records);
+    let added = ["turn_started @u2", "user Again @u2"];
+    assert_eq!(outline(&home.read(None)), added);
+    assert_eq!(outline(&home.read(Some("s1"))), added);
 }
 
 #[test]

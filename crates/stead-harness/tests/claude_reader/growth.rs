@@ -4,7 +4,7 @@ use serde_json::json;
 use stead_harness::event::{Anchor, NativeSessionId};
 use stead_harness::reader::{GrowthCheck, ReaderError};
 
-use crate::home::{Home, SESSION, agent_session, prompt, queued, sidechain, text, tool_use};
+use crate::home::{Home, SESSION, agent_session, prompt, queued, subagent_record, text, tool_use};
 
 /// Asks the growth check, and holds it to what `read` returns.
 fn grown_in(home: &Home, session: &str, after: &str) -> Result<bool, ReaderError> {
@@ -93,8 +93,8 @@ fn a_subagent_writing_grows_its_own_session_and_not_its_parents() {
         "abc",
         &json!({"toolUseId": "toolu_bg"}),
         &[
-            sidechain("abc", text("s1", 2, "msg_s", "Working")),
-            sidechain("abc", text("s2", 40, "msg_s2", "Finished")),
+            subagent_record("abc", text("s1", 2, "msg_s", "Working")),
+            subagent_record("abc", text("s2", 40, "msg_s2", "Finished")),
         ],
     );
     assert!(!grown(&home, "a2").unwrap());
@@ -112,8 +112,8 @@ fn what_gives_no_event_in_a_subagent_is_not_growth() {
         "abc",
         &json!({"toolUseId": "toolu_1"}),
         &[
-            sidechain("abc", text("s1", 2, "msg_s", "Working")),
-            sidechain("abc", prompt("s2", 3, "[Request interrupted by user]")),
+            subagent_record("abc", text("s1", 2, "msg_s", "Working")),
+            subagent_record("abc", prompt("s2", 3, "[Request interrupted by user]")),
         ],
     );
     assert!(!grown_in(&home, &agent_session("abc"), "s1").unwrap());
@@ -127,7 +127,7 @@ fn a_workflow_agent_stamped_before_the_anchor_is_not_growth() {
         Some("wf_1"),
         "w1",
         &json!({}),
-        &[sidechain("w1", prompt("s1", 5, "Scout"))],
+        &[subagent_record("w1", prompt("s1", 5, "Scout"))],
     );
     assert!(!grown(&home, "a1").unwrap());
 }
@@ -141,7 +141,7 @@ fn another_workflow_agent_of_the_same_millisecond_is_growth() {
             Some("wf_1"),
             agent,
             &json!({}),
-            &[sidechain(agent, prompt(uuid, 20, "Scout"))],
+            &[subagent_record(agent, prompt(uuid, 20, "Scout"))],
         );
     }
     assert!(grown(&home, "s1").unwrap());
@@ -156,7 +156,7 @@ fn a_workflow_agent_that_has_only_its_task_is_growth() {
         Some("wf_1"),
         "w1",
         &json!({}),
-        &[sidechain("w1", prompt("s1", 2, "Scout around"))],
+        &[subagent_record("w1", prompt("s1", 2, "Scout around"))],
     );
     assert!(grown(&home, "a1").unwrap());
 }

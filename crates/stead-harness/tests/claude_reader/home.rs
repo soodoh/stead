@@ -45,13 +45,17 @@ impl Home {
         write_records(&self.transcript(session), records);
     }
 
-    /// Writes a Subagent's transcript and its metadata. `run` is its Workflow run, if any.
+    /// Writes a Subagent's transcript and its metadata, or none for `null`. `run` is its
+    /// Workflow run, if any.
     pub fn subagent(&self, run: Option<&str>, agent: &str, meta: &Value, records: &[Value]) {
         let mut dir = self.project().join(SESSION).join("subagents");
         if let Some(run) = run {
             dir = dir.join("workflows").join(run);
         }
         write_records(&dir.join(format!("agent-{agent}.jsonl")), records);
+        if meta.is_null() {
+            return;
+        }
         let meta_path = dir.join(format!("agent-{agent}.meta.json"));
         fs::write(&meta_path, meta.to_string()).unwrap();
         age(&meta_path);
@@ -199,8 +203,15 @@ pub fn meta(uuid: &str, second: u32, text: &str) -> Value {
     record
 }
 
+/// The result of a call that started the Subagent `agent`, which it names.
+pub fn agent_result(uuid: &str, second: u32, call: &str, agent: &str) -> Value {
+    let mut record = tool_result(uuid, second, call, "Done");
+    record["toolUseResult"] = json!({"status": "completed", "agentId": agent});
+    record
+}
+
 /// Marks `record` as one of a Subagent's.
-pub fn sidechain(agent: &str, mut record: Value) -> Value {
+pub fn subagent_record(agent: &str, mut record: Value) -> Value {
     record["isSidechain"] = json!(true);
     record["agentId"] = json!(agent);
     record

@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::reader::{ReaderError, changed_within};
 
-use super::io_error;
+use super::{io_error, transcript};
 
 /// How recently a transcript must have changed for it to count as being written.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(60);
@@ -40,10 +40,43 @@ pub(super) struct Agent {
 pub(super) struct Meta {
     pub(super) agent_type: Option<String>,
     pub(super) description: Option<String>,
+    /// The call that started it. [`SessionFiles::find_calls`] fills it in where it is missing.
     pub(super) tool_use_id: Option<String>,
     pub(super) parent_agent_id: Option<String>,
     spawn_depth: u32,
     pub(super) finished: bool,
+}
+
+impl SessionFiles {
+    /// Fills in the calls that started the Subagents whose metadata names none, from the
+    /// conversations that started them. Older versions wrote metadata without the call, or none
+    /// at all. No call started a Workflow's agents.
+    pub(super) fn find_calls(&mut self) -> Result<(), ReaderError> {
+        let lacks_call = |agent: &Agent| agent.run.is_none() && agent.meta.tool_use_id.is_none();
+        let lacking = self.agents.iter().filter(|agent| lacks_call(agent));
+        let parents: BTreeSet<Option<String>> = lacking
+            .map(|agent| agent.meta.parent_agent_id.clone())
+            .collect();
+        for parent in parents {
+            let path = match &parent {
+                Some(id) => {
+                    let agent = self.agents.iter().find(|agent| agent.id == *id);
+                    agent.map(|agent| &agent.path)
+                }
+                None => Some(&self.transcript),
+            };
+            let Some(path) = path else {
+                continue;
+            };
+            let mut calls = transcript::subagent_calls(path).map_err(|err| io_error(path, err))?;
+            for agent in &mut self.agents {
+                if lacks_call(agent) && agent.meta.parent_agent_id == parent {
+                    agent.meta.tool_use_id = calls.remove(&agent.id);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The session `id`, or `None` when the home holds no such session.
