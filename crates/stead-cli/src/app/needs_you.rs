@@ -3,7 +3,7 @@
 use ratatui::style::Stylize;
 
 use super::ViewState;
-use super::outline::{Group, Hint, Outline, Row};
+use super::outline::{Group, Outline, Row};
 use crate::keymap::{Action, Context};
 use crate::render::age;
 use crate::text::one_line;
@@ -25,13 +25,7 @@ fn group_name(kind: &str) -> String {
 impl ViewState<'_> {
     /// The Needs you page as it is now.
     pub(crate) fn needs_you(&self) -> Outline {
-        let hint = |action, label: &str| {
-            let key = self.loaded.keymap.key_for(Context::Page, action)?;
-            Some(Hint {
-                key,
-                label: label.to_owned(),
-            })
-        };
+        let hint = |action, label| self.hint(Context::Page, action, label);
         let groups = GROUPS.into_iter().filter_map(|(kind, title)| {
             let is_known = |kind: &str| GROUPS.iter().any(|(it, _)| *it == kind);
             let records = self.index.needs_you().into_iter();
@@ -52,12 +46,13 @@ impl ViewState<'_> {
                             .into_iter()
                             .collect(),
                         hints: open.flatten().into_iter().collect(),
+                        ..Row::default()
                     }
                 })
                 .collect();
             let name = group_name(kind);
             (!rows.is_empty()).then(|| Group {
-                folded: self.folds.get(&name).copied().unwrap_or(false),
+                folded: self.is_folded(&name, false),
                 name,
                 title: title.to_owned(),
                 rows,

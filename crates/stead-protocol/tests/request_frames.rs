@@ -4,7 +4,8 @@
 use serde_json::{Value, json};
 use stead_protocol::ControlFrame;
 use stead_protocol::request::{
-    ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
+    ErrorCode, Outcome, Page, Request, RequestBody, RequestError, Response, ResponseBody,
+    ViewedObject,
 };
 use stead_protocol::settings::SettingsStatus;
 
@@ -120,6 +121,56 @@ fn a_settings_schema_request_is_answered_with_the_schema() {
             "result": { "type": "settings_schema", "schema": schema },
         }),
     );
+}
+
+#[test]
+fn a_view_activity_names_the_object_that_a_view_shows() {
+    for (page, name) in [
+        (Page::Workflows, "workflows"),
+        (Page::PullRequests, "pull_requests"),
+        (Page::Issues, "issues"),
+        (Page::Usage, "usage"),
+    ] {
+        let body = RequestBody::ViewActivity {
+            object: ViewedObject::Page { page },
+            focused: true,
+            last_input: "2026-12-24T12:00:00.000Z".parse().unwrap(),
+        };
+        assert!(!body.mutates());
+        assert_golden(
+            ControlFrame::Request(Request {
+                id: 7,
+                client_request_id: None,
+                body,
+            }),
+            json!({
+                "type": "request",
+                "id": 7,
+                "body": {
+                    "type": "view_activity",
+                    "object": { "type": "page", "page": name },
+                    "focused": true,
+                    "last_input": "2026-12-24T12:00:00.000Z",
+                },
+            }),
+        );
+    }
+    assert_golden(
+        ControlFrame::Response(Response {
+            id: 7,
+            outcome: Outcome::Result(ResponseBody::ViewActivityNoted),
+        }),
+        json!({ "type": "response", "id": 7, "result": { "type": "view_activity_noted" } }),
+    );
+
+    // A newer client's object doesn't end the connection.
+    for object in [
+        json!({ "type": "hologram", "id": 3 }),
+        json!({ "type": "page", "page": "holograms" }),
+    ] {
+        let object: ViewedObject = serde_json::from_value(object).unwrap();
+        assert_eq!(object, ViewedObject::Unsupported);
+    }
 }
 
 #[test]

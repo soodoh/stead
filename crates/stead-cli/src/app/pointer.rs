@@ -34,8 +34,12 @@ pub(crate) enum Hit {
     Composer,
     /// A part of the outline page.
     Page(super::outline::Part),
+    /// The line that closes a page's sheet.
+    CloseSheet,
     /// A row of the open picker.
     Choice(Choice),
+    /// The option at this place in the filters popup.
+    FilterOption(usize),
     /// The open popup, but none of its rows.
     Popup,
     /// Anywhere else while a popup is open.
@@ -51,7 +55,10 @@ impl App {
                 self.notice = None;
                 self.quit_asked = None;
                 let at = Position::new(mouse.column, mouse.row);
-                if let Some(hit) = render::hit(&self.view(), self.size, at) {
+                let hit = render::hit(&self.view(), self.size, at);
+                // Only now, since what is under the search moves up when that goes.
+                self.page_state.is_searching = false;
+                if let Some(hit) = hit {
                     return self.click(hit);
                 }
             }
@@ -63,6 +70,9 @@ impl App {
     fn wheel(&mut self, up: bool) {
         if self.popup.is_some() {
             self.move_in_popup(if up { -1 } else { 1 });
+        } else if self.shows_sheet() {
+            let lines = WHEEL_LINES as isize;
+            self.scroll_sheet(if up { -lines } else { lines });
         } else if self.focus == Focus::Page {
             let to = if up { Move::Previous } else { Move::Next };
             self.move_on_page(to);
@@ -85,7 +95,9 @@ impl App {
             Hit::Conversation => self.set_focus(Focus::Conversation),
             Hit::Composer => self.set_focus(Focus::Composer),
             Hit::Page(part) => return self.click_page(part),
+            Hit::CloseSheet => self.page_state.sheet = None,
             Hit::Choice(choice) => return self.choose(choice),
+            Hit::FilterOption(at) => return self.toggle_filter(at).into_iter().collect(),
             Hit::Popup => {}
             Hit::OutsidePopup => self.close_popup(),
         }

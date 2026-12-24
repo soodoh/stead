@@ -9,6 +9,7 @@ use std::str::FromStr;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use stead_protocol::request::Page;
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, Ulid};
 
@@ -21,6 +22,11 @@ pub struct ClientState {
     /// Whether each group of rows is folded, by a name that the View with the group gives it. A
     /// group that isn't here is as it comes.
     pub folds: BTreeMap<String, bool>,
+    /// The tab that was open last on each page, both by their names.
+    pub page_tabs: BTreeMap<String, String>,
+    /// What each page's tab is filtered by, by the tab's name. A tab that isn't here isn't
+    /// filtered.
+    pub page_filters: BTreeMap<String, Filters>,
     /// The Project that was open last.
     pub last_project: Option<ProjectKey>,
     /// The View that was open last in each Project.
@@ -37,6 +43,24 @@ pub struct ClientState {
     /// one knows but can't read isn't among them.
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
+}
+
+/// What a list is filtered by.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Filters {
+    /// The text that is searched for.
+    pub text: String,
+    /// The options that are chosen of each filter, both by their names. A filter without any
+    /// isn't here.
+    pub chosen: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Filters {
+    /// Whether nothing is filtered.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.chosen.is_empty()
+    }
 }
 
 /// A Project on one Environment, or all of them. In the file it is `all` or
@@ -126,6 +150,42 @@ pub enum View {
     Settings,
 }
 
+impl View {
+    /// The View of `page`.
+    pub fn of_page(page: Page) -> Self {
+        match page {
+            Page::Workflows => Self::Workflows,
+            Page::PullRequests => Self::PullRequests,
+            Page::Issues => Self::Issues,
+            Page::Usage => Self::Usage,
+        }
+    }
+
+    /// The page it shows, if it is one that a page route leads to.
+    pub fn page(&self) -> Option<Page> {
+        match self {
+            Self::Workflows => Some(Page::Workflows),
+            Self::PullRequests => Some(Page::PullRequests),
+            Self::Issues => Some(Page::Issues),
+            Self::Usage => Some(Page::Usage),
+            Self::Thread { .. } | Self::NeedsYou | Self::Settings => None,
+        }
+    }
+
+    /// What a View of its kind is called.
+    pub(crate) fn title(&self) -> &'static str {
+        match self {
+            Self::Thread { .. } => "Thread",
+            Self::NeedsYou => "Needs you",
+            Self::Workflows => "Workflows",
+            Self::PullRequests => "Pull requests",
+            Self::Issues => "Issues",
+            Self::Usage => "Usage",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
 /// A click on a notification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingClick {
@@ -186,6 +246,8 @@ fn parse(read: io::Result<Option<String>>) -> io::Result<ClientState> {
     let views: BTreeMap<String, Value> = take(&mut fields, "last_views");
     Ok(ClientState {
         folds: take(&mut fields, "folds"),
+        page_tabs: take(&mut fields, "page_tabs"),
+        page_filters: take(&mut fields, "page_filters"),
         last_project: take(&mut fields, "last_project"),
         // Another version of `stead` may have Views that this one doesn't.
         last_views: views

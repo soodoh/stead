@@ -83,6 +83,9 @@ actions! {
         NextRegion "next_region" "Focus the next region",
         NextPageTab "next_page_tab" "Next tab of the page",
         PreviousPageTab "previous_page_tab" "Previous tab of the page",
+        SearchPage "search_page" "Search the page",
+        FilterPage "filter_page" "Filter the page",
+        OpenLink "open_link" "Open the link in the browser",
 
         // The composer
         Send "send" "Send the message",

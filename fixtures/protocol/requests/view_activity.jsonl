@@ -1,0 +1,9 @@
+{"step":"setup","about":"A client tells Steady that a View of it shows the Usage page. The request holds for the connection only, so it goes without a client_request_id.","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","listener":"local"},"now":"2026-01-01T00:00:00.000Z","outcomes":[{"result":{"type":"view_activity_noted"}}]}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"local"}}}
+{"step":"server","frame":{"type":"welcome"}}
+{"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
+{"step":"action","action":{"type":"request","body":{"type":"view_activity","object":{"type":"page","page":"usage"},"focused":true,"last_input":"2025-12-31T23:59:58.000Z"}}}
+{"step":"client","frame":{"type":"request","id":1,"body":{"type":"view_activity","object":{"type":"page","page":"usage"},"focused":true,"last_input":"2025-12-31T23:59:58.000Z"}}}
+{"step":"server","frame":{"type":"response","id":1,"result":{"type":"view_activity_noted"}}}
+{"step":"client_event","event":{"type":"response","request_id":1,"result":{"type":"view_activity_noted"}}}

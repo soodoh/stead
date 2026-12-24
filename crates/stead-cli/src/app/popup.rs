@@ -1,9 +1,11 @@
-//! What opens over the shell: the help, and the Thread and Project pickers. A popup takes every
-//! key but the global layer's, and a click outside it closes it.
+//! What opens over the shell: the help, the Thread and Project pickers, the Command Palette and a
+//! page's filters. A popup takes every key but the global layer's, and a click outside it closes
+//! it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::thread_log::ThreadId;
 
+use super::pages::{self, route::PageRoute};
 use super::{App, Effect, Sidebar, ViewState};
 use crate::config::ProjectKey;
 use crate::keymap::{Action, Context};
@@ -25,6 +27,8 @@ pub(crate) enum Popup {
         /// The row the user moved to, or else the first one is selected.
         selected: Option<Choice>,
     },
+    /// The open page's filters, with the option at this place selected.
+    Filters { at: usize },
 }
 
 /// What a picker lists.
@@ -32,6 +36,8 @@ pub(crate) enum Popup {
 pub(crate) enum PickerKind {
     Threads,
     Projects,
+    /// What the Command Palette can do. Threads and the other commands are #240's.
+    Commands,
 }
 
 /// A row of a picker.
@@ -40,6 +46,8 @@ pub(crate) enum Choice {
     Thread(ThreadId),
     /// The Project with this id.
     Project(String),
+    /// A page, or a tab of it.
+    Page(PageRoute),
 }
 
 /// How well `name` answers `query`, where less is better: it has the query in one piece, or else
@@ -96,6 +104,13 @@ impl ViewState<'_> {
                     (Choice::Project(id), name)
                 })
                 .collect(),
+            PickerKind::Commands => PageRoute::all()
+                .into_iter()
+                .map(|route| {
+                    let name = route.title();
+                    (Choice::Page(route), name)
+                })
+                .collect(),
         };
         matching(choices, query)
     }
@@ -118,6 +133,7 @@ impl App {
                 }
                 _ => None,
             },
+            PickerKind::Commands => None,
         };
         self.open_popup(Popup::Picker {
             kind,
@@ -135,8 +151,9 @@ impl App {
         self.open_popup(Popup::Help { of, scroll: 0 });
     }
 
-    fn open_popup(&mut self, popup: Popup) {
+    pub(super) fn open_popup(&mut self, popup: Popup) {
         self.popup = Some(popup);
+        self.page_state.is_searching = false;
         self.pending = Default::default();
     }
 
@@ -163,7 +180,7 @@ impl App {
     }
 
     /// Takes a key that isn't bound while a popup is open.
-    pub(super) fn popup_key(&mut self, key: KeyEvent) {
+    pub(super) fn popup_key(&mut self, key: KeyEvent) -> Option<Effect> {
         let control = key.modifiers == KeyModifiers::CONTROL;
         let typed = match key.code {
             KeyCode::Char(typed)
@@ -198,8 +215,19 @@ impl App {
                 }
                 _ => {}
             },
+            Some(Popup::Filters { at }) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (_, Some('j')) => self.move_in_popup(1),
+                (_, Some('k')) => self.move_in_popup(-1),
+                (_, Some(' ')) => {
+                    let at = *at;
+                    return self.toggle_filter(at);
+                }
+                _ => {}
+            },
             None => {}
         }
+        None
     }
 
     /// Adds pasted text to a picker's query.
@@ -235,12 +263,22 @@ impl App {
                     *selected = now;
                 }
             }
+            Some(Popup::Filters { at }) => {
+                let (offered, _) = self.view().offered_filters();
+                let last = pages::filter_options(&offered).count().saturating_sub(1);
+                let at = moved(*at, last);
+                self.popup = Some(Popup::Filters { at });
+            }
             None => {}
         }
     }
 
-    /// Opens the selected row of a picker. The help has none, so Enter closes it.
+    /// Opens the selected row of a picker, or toggles the selected filter. The help has none, so
+    /// Enter closes it.
     fn choose_selected(&mut self) -> Vec<Effect> {
+        if let Some(Popup::Filters { at }) = self.popup {
+            return self.toggle_filter(at).into_iter().collect();
+        }
         let Some(Popup::Picker {
             kind,
             query,
@@ -266,6 +304,7 @@ impl App {
         match choice {
             Choice::Thread(id) => self.open_thread_anywhere(&id),
             Choice::Project(id) => self.switch_project(&id),
+            Choice::Page(route) => self.open_page(route),
         }
     }
 }

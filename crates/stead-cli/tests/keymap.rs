@@ -6,12 +6,20 @@ use stead_cli::keymap::{
     Action, ComposerMode, Context, KeyCommand, Keymap, KeysConfig, OnExit, OptionHint, Pending,
     Preset, Resolution, RunIn,
 };
+use stead_protocol::request::Page;
 
 const INSERT: Context = Context::Composer(ComposerMode::Insert);
 const NORMAL: Context = Context::Composer(ComposerMode::Normal);
 const EMACS: Context = Context::Composer(ComposerMode::Emacs);
 
-const CONTEXTS: [Context; 9] = [
+const PAGES: [Context; 4] = [
+    Context::OnPage(Page::Workflows),
+    Context::OnPage(Page::PullRequests),
+    Context::OnPage(Page::Issues),
+    Context::OnPage(Page::Usage),
+];
+
+const CONTEXTS: [Context; 13] = [
     Context::Global,
     Context::Sidebar,
     Context::Conversation,
@@ -19,6 +27,10 @@ const CONTEXTS: [Context; 9] = [
     NORMAL,
     EMACS,
     Context::Page,
+    PAGES[0],
+    PAGES[1],
+    PAGES[2],
+    PAGES[3],
     Context::Popup,
     Context::Terminal,
 ];
@@ -450,6 +462,56 @@ fn the_file_remaps_per_context_over_the_preset() {
 }
 
 #[test]
+fn a_page_has_the_keys_of_every_page_and_its_own() {
+    let vim = vim();
+    for page in PAGES {
+        for (key, action) in [
+            ("j", Action::SelectNext),
+            ("Tab", Action::NextPageTab),
+            ("/", Action::SearchPage),
+            ("F", Action::FilterPage),
+            ("o", Action::OpenLink),
+            ("Esc", Action::Close),
+        ] {
+            let resolution = resolve(&vim, page, key);
+            assert_eq!(resolution, Resolution::Action(action), "{key} in {page}");
+        }
+    }
+    // Needs you and Settings have nothing to filter.
+    assert_eq!(resolve(&vim, Context::Page, "/"), passed("/"));
+}
+
+#[test]
+fn the_file_remaps_every_page_or_one() {
+    let keymap = keymap(
+        "[keys.page.usage]\n's' = 'search_page'\n'/' = 'none'\n'x' = 'open_link'\n\
+         [keys.page]\n'x' = 'fold'\n'o' = 'none'\n'j' = 'none'",
+    );
+    let [workflows, _, _, usage] = PAGES;
+    let action = |focus, key| match resolve(&keymap, focus, key) {
+        Resolution::Action(action) => Some(action),
+        _ => None,
+    };
+    // Every page has what `[keys.page]` says, unless its own table says something else.
+    assert_eq!(action(Context::Page, "x"), Some(Action::Fold));
+    assert_eq!(action(workflows, "x"), Some(Action::Fold));
+    assert_eq!(action(usage, "x"), Some(Action::OpenLink));
+    for focus in [Context::Page, workflows, usage] {
+        assert_eq!(action(focus, "o"), None, "{focus}");
+        assert_eq!(action(focus, "j"), None, "{focus}");
+    }
+    // Its own keys are nobody else's.
+    assert_eq!(action(usage, "s"), Some(Action::SearchPage));
+    assert_eq!(action(usage, "/"), None);
+    assert_eq!(action(workflows, "s"), None);
+    assert_eq!(action(workflows, "/"), Some(Action::SearchPage));
+    assert_eq!(
+        keymap.key_for(usage, Action::SearchPage).as_deref(),
+        Some("s")
+    );
+}
+
+#[test]
 fn every_action_can_be_bound_by_its_name() {
     for action in Action::all().filter(|it| *it != Action::SendPrefix) {
         let keymap = keymap(&format!("[keys.page]\n'F5' = '{}'", action.name()));
@@ -508,6 +570,10 @@ fn a_file_with_anything_wrong_is_refused_whole() {
         "[keys.sidebar]\n'S-j' = 'select_next'",
         "[keys.sidebar]\n'C-' = 'select_next'",
         "[keys.sidebar]\n'' = 'select_next'",
+        "[keys.page]\n'j' = 'select_next'\n'q' = 'frobnicate'",
+        "[keys.page.usage]\n'q' = 'frobnicate'",
+        "[keys.page.projects]\n'j' = 'select_next'",
+        "[keys.page]\n'F F' = 'fold'",
         "[keys.composer.insert]\n'j k' = 'normal_mode'",
         "[keys.global]\n'x' = 'close_pane'",
         "[keys.terminal]\n'q' = 'leave_terminal'",
@@ -554,6 +620,7 @@ fn the_help_lists_what_each_focus_can_do() {
             Context::Sidebar,
             Context::Conversation,
             Context::Page,
+            PAGES[3],
             Context::Popup,
         ];
         for focus in regions.iter().chain(composers) {
@@ -671,5 +738,13 @@ fn the_schema_describes_the_keys() {
         "command",
     ] {
         assert!(schema["properties"][table].is_object(), "{table}");
+    }
+    let page = &schema["$defs"]["PageBindings"];
+    assert_eq!(
+        page["additionalProperties"],
+        serde_json::json!({ "$ref": "#/$defs/Action" })
+    );
+    for own in ["workflows", "pull_requests", "issues", "usage"] {
+        assert!(page["properties"][own].is_object(), "{own}");
     }
 }
