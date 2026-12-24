@@ -1063,6 +1063,8 @@ fn another_request_that_fails_leaves_a_new_thread_waiting() {
     steady.append_thread_log(&ThreadId::new("t1"), [started]);
     let mut driver = open(&steady);
 
+    // Out of INSERT, then to the Turn.
+    driver.key(control('c'));
     driver.key(control('c'));
     driver.key(alt('n'));
     press(&mut driver, "New");
@@ -1102,7 +1104,9 @@ fn a_page_opens_from_the_sidebar_and_is_remembered() {
     driver.key(KeyCode::Enter);
     assert!(header(&driver).contains("stead / Usage"));
     assert_eq!(driver.app().remembered(), last(stead(), Some(View::Usage)));
-    // Without a Thread, there is no Turn to stop.
+    // Without a Thread, there is no Turn to stop, so C-c only asks before it quits.
+    driver.key(control('c'));
+    assert!(bottom_bar(&driver).contains("Press C-c again to quit"));
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
 }
@@ -1198,7 +1202,14 @@ fn the_status_line_names_the_keys_that_work() {
             .then_some(Outcome::Result(ResponseBody::ThreadInterruptRequested))
     });
     let mut driver = open(&steady);
+    // In INSERT, C-c only leaves it.
+    assert_shows(&driver, " C-d quit");
+    press(&mut driver, "x");
+    assert_shows(&driver, " C-Space d quit");
+    driver.key(KeyCode::Backspace);
+    driver.key(KeyCode::Esc);
     assert_shows(&driver, " C-c quit");
+    press(&mut driver, "i");
     driver.save_config("keys.composer.insert.C-c = 'none'");
     assert_shows(&driver, " C-Space d quit");
     driver.save_config("keys.preset = 'emacs'");
@@ -1216,6 +1227,10 @@ fn the_status_line_names_the_keys_that_work() {
     driver.key(KeyCode::Char('o'));
     assert_hides(&driver, " interrupt");
     driver.save_config("");
+    // Back in the composer, the first press leaves INSERT and the next one interrupts.
+    next_region(&mut driver);
+    assert_shows(&driver, " C-c C-c interrupt");
+    driver.key(KeyCode::Esc);
     assert_shows(&driver, " C-c interrupt");
 }
 
@@ -1235,4 +1250,631 @@ fn the_smallest_shells_draw() {
         }
         driver.key(KeyCode::Esc);
     }
+    // With each popup, the hint and a page.
+    type_with_option(&mut driver, '∆');
+    for key in [KeyCode::F(1).into(), alt('w'), alt('5')] {
+        driver.key(key);
+        for width in [1, 2, 5, 20, 60, 80] {
+            for height in [0, 1, 2, 3, 6, 10] {
+                driver.resize(Size::new(width, height));
+                driver.screen();
+                for at in [(0, 0), (width / 2, height / 2)] {
+                    mouse_at(&mut driver, MouseEventKind::Moved, at);
+                }
+            }
+        }
+        driver.key(KeyCode::Esc);
+    }
+    driver.resize(Size::new(120, 40));
+    click_on(&mut driver, "◆ 2  F1");
+    for width in [1, 2, 5, 20, 80] {
+        for height in [0, 1, 2, 3, 6] {
+            driver.resize(Size::new(width, height));
+            driver.screen();
+        }
+    }
+}
+
+/// Presses the prefix key and then `key`.
+fn prefixed(driver: &mut Driver, key: char) {
+    driver.key(control(' '));
+    driver.key(KeyCode::Char(key));
+}
+
+/// Whose View is open, as the header names it.
+#[track_caller]
+fn assert_open(driver: &Driver, names: &str) {
+    let header = header(driver);
+    assert!(header.contains(names), "no {names:?} in {header}");
+}
+
+#[test]
+fn global_keys_walk_the_threads_even_mid_sentence() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    press(&mut driver, "Half a");
+    // The sidebar's order: the Draft, the pinned one, then the newest first.
+    driver.key(alt('J'));
+    assert_open(&driver, "Write the docs");
+    assert_hides(&driver, "Half a");
+    driver.key(alt('K'));
+    assert_open(&driver, "Fix the build");
+    assert_shows(&driver, "› Half a ");
+    for title in ["Cut the first", "New thread", "Harden CI"] {
+        driver.key(alt('K'));
+        assert_open(&driver, title);
+    }
+    driver.key(alt('J'));
+    assert_open(&driver, "New thread");
+
+    driver.key(alt('2'));
+    assert_open(&driver, "Cut the first");
+    prefixed(&mut driver, 'j');
+    assert_open(&driver, "Fix the build");
+    driver.key(alt('9'));
+    assert_open(&driver, "Fix the build");
+    assert!(bottom_bar(&driver).contains("There is no Thread 9"));
+}
+
+#[test]
+fn the_prefix_and_l_goes_back_to_the_last_thread() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    prefixed(&mut driver, 'l');
+    assert!(bottom_bar(&driver).contains("No last Thread"));
+    driver.key(alt('5'));
+    assert_open(&driver, "Harden CI");
+    for title in ["Fix the build", "Harden CI", "Fix the build"] {
+        prefixed(&mut driver, 'l');
+        assert_open(&driver, title);
+    }
+    // From a page, it is the Thread that was left for it.
+    focus_sidebar(&mut driver);
+    select(&mut driver, "Usage");
+    driver.key(KeyCode::Enter);
+    prefixed(&mut driver, 'l');
+    assert_open(&driver, "Fix the build");
+}
+
+#[test]
+fn the_needs_you_keys_go_to_the_threads_that_wait_wherever_they_are() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(alt('a'));
+    assert_open(&driver, "Cut the first");
+    driver.key(alt('a'));
+    assert!(bottom_bar(&driver).contains("No other Thread needs you"));
+
+    steady.upsert_index_record("needs_you", "n3", json!({ "thread_id": "post" }));
+    driver.wait_for(is_index_change);
+    driver.key(alt('a'));
+    assert_open(&driver, "blog / Post the news");
+    assert_shows(&driver, "blog ▾");
+    assert!(bottom_bar(&driver).contains("Switched to blog"));
+    driver.key(alt('A'));
+    assert_open(&driver, "Cut the first");
+    assert_shows(&driver, "stead ▾");
+}
+
+#[test]
+fn the_project_keys_step_through_the_projects_from_any_region() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(alt('5'));
+    press(&mut driver, "Half a");
+    // Alphabetically: blog, then stead.
+    driver.key(alt('L'));
+    assert_open(&driver, "blog / Post the news");
+    assert!(bottom_bar(&driver).contains("Switched to blog"));
+    assert_eq!(driver.app().remembered().last_project, Some(one("blog")));
+    // From the sidebar, back to the View last used there.
+    focus_sidebar(&mut driver);
+    driver.key(alt('H'));
+    assert_open(&driver, "stead / Harden CI");
+    assert_shows(&driver, "› Half a ");
+    // From the conversation.
+    driver.key(KeyCode::Esc);
+    prefixed(&mut driver, ')');
+    assert_open(&driver, "blog / Post the news");
+    prefixed(&mut driver, '(');
+    assert_open(&driver, "stead / Harden CI");
+
+    // A Project with nothing to open shows Needs you, and creates nothing.
+    add_project(&steady, "empty");
+    driver.wait_for(is_index_change);
+    driver.key(alt('L'));
+    driver.key(alt('L'));
+    assert_open(&driver, "empty / Needs you");
+    assert_eq!(asked(&steady), []);
+}
+
+#[test]
+fn a_thread_created_after_a_switch_of_project_stays_in_its_own() {
+    let steady = a_busy_steady();
+    answer_create(&steady);
+    let mut driver = open(&steady);
+    driver.key(alt('n'));
+    driver.key(alt('L'));
+    driver.wait_for(is_response);
+    assert_open(&driver, "blog / Post the news");
+    assert_hides(&driver, DRAFT);
+    driver.key(alt('H'));
+    assert!(row_of(&driver, "New thread").contains("New thread"));
+}
+
+#[test]
+fn the_thread_picker_filters_the_projects_threads() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    press(&mut driver, "Half a");
+    driver.key(alt('w'));
+    assert_app_snapshots!(driver, "thread_picker");
+    // Keys are the popup's: they don't reach the composer.
+    press(&mut driver, "hci");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Harden CI");
+    assert_hides(&driver, "hci");
+
+    // Archived Threads are found by name.
+    prefixed(&mut driver, 'w');
+    assert_hides(&driver, "Try a spike");
+    press(&mut driver, "spikx");
+    assert_shows(&driver, "No match");
+    driver.key(KeyCode::Backspace);
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Try a spike");
+
+    driver.key(alt('w'));
+    driver.key(KeyCode::Down);
+    driver.key(KeyCode::Esc);
+    assert_open(&driver, "Try a spike");
+    assert_hides(&driver, "Threads ─");
+    driver.key(alt('w'));
+    driver.key(control('c'));
+    assert_hides(&driver, "Threads ─");
+    assert_eq!(driver.app().exit, None);
+    // A global key closes it and acts.
+    driver.key(alt('w'));
+    driver.key(alt('1'));
+    assert_hides(&driver, "Threads ─");
+    assert_open(&driver, "New thread");
+}
+
+#[test]
+fn the_project_picker_lists_the_projects_alphabetically() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    prefixed(&mut driver, 's');
+    assert_app_snapshots!(driver, "project_picker");
+    driver.key(KeyCode::Up);
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "blog / Post the news");
+    assert_hides(&driver, "Projects ─");
+}
+
+/// A Turn that is running in the Thread `fix`.
+fn start_a_turn(steady: &FakeSteady) {
+    let started = json!({
+        "seq": 1,
+        "timestamp": "2026-12-24T11:00:00.000Z",
+        "turn_id": "turn",
+        "body": { "type": "create", "item": {
+            "id": "started", "session_index": 0, "origin": "live", "type": "turn_started",
+        } },
+    });
+    let started: Entry = serde_json::from_value(started).unwrap();
+    steady.append_thread_log(&ThreadId::new("fix"), [started]);
+}
+
+fn interrupt_fix() -> RequestBody {
+    RequestBody::ThreadInterrupt {
+        thread_id: ThreadId::new("fix"),
+    }
+}
+
+#[test]
+fn c_c_leaves_insert_then_clears_then_asks_before_it_quits() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    press(&mut driver, "Half a");
+
+    // Out of INSERT, with the text kept.
+    driver.key(control('c'));
+    assert_shows(&driver, "› Half a ");
+    press(&mut driver, "x");
+    assert_hides(&driver, "Half ax");
+    // Then the composer is cleared.
+    driver.key(control('c'));
+    assert_hides(&driver, "Half a");
+    // Then it asks, and another key takes the question back.
+    driver.key(control('c'));
+    assert!(bottom_bar(&driver).contains("Press C-c again to quit"));
+    press(&mut driver, "j");
+    assert!(!bottom_bar(&driver).contains("again to quit"));
+    driver.key(control('c'));
+    assert_eq!(driver.app().exit, None);
+    assert_app_snapshots!(driver, "quit_prompt");
+    driver.key(control('c'));
+    assert_eq!(driver.app().exit, Some(Exit::Quit));
+    assert_eq!(asked(&steady), []);
+}
+
+#[test]
+fn c_c_interrupts_a_running_turn_before_it_clears_the_composer() {
+    let steady = a_busy_steady();
+    start_a_turn(&steady);
+    let mut driver = open(&steady);
+    press(&mut driver, "Next");
+    driver.key(control('c'));
+    driver.key(control('c'));
+    assert_shows(&driver, "interrupting");
+    assert_shows(&driver, "› Next ");
+    steady.wait_for_request(|body| *body == interrupt_fix());
+    // While the interrupt is on its way, the composer is next.
+    driver.key(control('c'));
+    assert_hides(&driver, "› Next");
+    assert_eq!(driver.app().exit, None);
+}
+
+#[test]
+fn c_d_on_an_empty_composer_asks_and_otherwise_deletes_forward() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    press(&mut driver, "abc");
+    driver.key(KeyCode::Home);
+    driver.key(control('d'));
+    assert_shows(&driver, "› bc ");
+    driver.key(KeyCode::End);
+    driver.key(control('d'));
+    assert_shows(&driver, "› bc ");
+    assert!(!bottom_bar(&driver).contains("again to quit"));
+
+    driver.key(KeyCode::Backspace);
+    driver.key(KeyCode::Backspace);
+    driver.key(control('d'));
+    assert!(bottom_bar(&driver).contains("Press C-d again to quit"));
+    // C-c doesn't answer what C-d asked.
+    driver.key(control('c'));
+    driver.key(control('c'));
+    assert_eq!(driver.app().exit, None);
+    press(&mut driver, "i");
+    driver.key(control('d'));
+    driver.key(control('d'));
+    assert_eq!(driver.app().exit, Some(Exit::Quit));
+}
+
+#[test]
+fn quitting_leaves_a_running_turn_alone() {
+    let steady = a_busy_steady();
+    start_a_turn(&steady);
+    let mut driver = open(&steady);
+    prefixed(&mut driver, 'd');
+    assert_eq!(driver.app().exit, Some(Exit::Quit));
+    assert_eq!(asked(&steady), []);
+
+    // As do the two presses of C-d.
+    let mut driver = open(&steady);
+    driver.key(control('d'));
+    driver.key(control('d'));
+    assert_eq!(driver.app().exit, Some(Exit::Quit));
+    assert_eq!(asked(&steady), []);
+}
+
+#[test]
+fn the_emacs_preset_quits_with_c_d_and_with_c_x_c_c() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.save_config("keys.preset = 'emacs'");
+    press(&mut driver, "a");
+    driver.key(KeyCode::Home);
+    driver.key(control('d'));
+    assert_hides(&driver, "› a");
+    driver.key(control('d'));
+    assert!(bottom_bar(&driver).contains("Press C-d again to quit"));
+    driver.key(control('d'));
+    assert_eq!(driver.app().exit, Some(Exit::Quit));
+
+    let mut driver = open(&steady);
+    driver.save_config("keys.preset = 'emacs'");
+    driver.key(control('x'));
+    driver.key(control('c'));
+    assert_eq!(driver.app().exit, Some(Exit::Quit));
+}
+
+/// The column and row of the first place on the screen that has `text`.
+#[track_caller]
+fn place_of(driver: &Driver, text: &str) -> (u16, u16) {
+    let screen = driver.screen();
+    let found = screen.lines().enumerate().find_map(|(row, line)| {
+        let line = line.trim_start_matches('"');
+        let column = line[..line.find(text)?].chars().count();
+        Some((u16::try_from(column).unwrap(), u16::try_from(row).unwrap()))
+    });
+    found.unwrap_or_else(|| panic!("no {text:?} in:\n{screen}"))
+}
+
+#[track_caller]
+fn mouse_at(driver: &mut Driver, kind: MouseEventKind, (column, row): (u16, u16)) {
+    driver.mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// Clicks the first place on the screen that has `text`.
+#[track_caller]
+fn click_on(driver: &mut Driver, text: &str) {
+    let (column, row) = place_of(driver, text);
+    mouse_at(
+        driver,
+        MouseEventKind::Down(MouseButton::Left),
+        (column, row),
+    );
+}
+
+#[test]
+fn a_click_on_a_sidebar_row_opens_or_folds_it() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Harden CI  ");
+    driver.wait_for(is_log);
+    assert_open(&driver, "Harden CI");
+    // A card's second line is the same row.
+    click_on(&mut driver, "Needs you · local");
+    assert_open(&driver, "Cut the first");
+    click_on(&mut driver, "▸ Archived");
+    assert_shows(&driver, "Try a spike");
+    click_on(&mut driver, "Try a spike");
+    assert_open(&driver, "Try a spike");
+    click_on(&mut driver, "▾ Archived");
+    assert_shows(&driver, "▸ Archived");
+    click_on(&mut driver, "⚙ Settings");
+    assert_open(&driver, "Settings");
+    click_on(&mut driver, "◆ Needs you");
+    assert_open(&driver, "Needs you");
+    // A blank line between rows is no row.
+    let (column, row) = place_of(&driver, "Harden CI  ");
+    mouse_at(
+        &mut driver,
+        MouseEventKind::Down(MouseButton::Left),
+        (column, row - 1),
+    );
+    assert_open(&driver, "Needs you");
+    click_on(&mut driver, "+ New thread");
+    steady.wait_for_request(|body| *body == create(STEAD));
+}
+
+#[test]
+fn the_button_hides_and_shows_the_sidebar() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    click_on(&mut driver, "≡");
+    assert_hides(&driver, "Command Palette");
+    assert!(driver.app().remembered().sidebar_hidden);
+    click_on(&mut driver, "≡");
+    assert_shows(&driver, "Command Palette");
+    assert!(!driver.app().remembered().sidebar_hidden);
+
+    // Where it is a sheet, it has the button itself.
+    driver.resize(Size::new(60, 20));
+    click_on(&mut driver, "≡");
+    assert_shows(&driver, "Command Palette");
+    click_on(&mut driver, "≡");
+    assert_hides(&driver, "Command Palette");
+    assert!(!driver.app().remembered().sidebar_hidden);
+}
+
+#[test]
+fn the_chips_and_the_regions_take_clicks() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    click_on(&mut driver, "stead ▾");
+    assert_shows(&driver, "Projects ─");
+    click_on(&mut driver, "/work/blog");
+    assert_open(&driver, "blog / Post the news");
+    // The bottom bar's: the Project, what needs the user and the help.
+    click_on(&mut driver, " blog  ●");
+    assert_shows(&driver, "Projects ─");
+    driver.key(KeyCode::Esc);
+    click_on(&mut driver, "F1 keys");
+    assert_shows(&driver, "Keys ─");
+    driver.key(KeyCode::Esc);
+    click_on(&mut driver, "◆ 2  F1");
+    assert_open(&driver, "Needs you");
+    click_on(&mut driver, "⚙ Settings");
+    assert_open(&driver, "Settings");
+
+    click_on(&mut driver, "Post the news");
+    // A click puts the focus on the conversation, and on the composer again.
+    mouse_at(
+        &mut driver,
+        MouseEventKind::Down(MouseButton::Left),
+        (60, 10),
+    );
+    press(&mut driver, "x");
+    assert_hides(&driver, "› x");
+    click_on(&mut driver, "› ");
+    press(&mut driver, "y");
+    assert_shows(&driver, "› y");
+}
+
+#[test]
+fn a_popups_rows_take_clicks_and_a_click_outside_closes_it() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(alt('w'));
+    // Inside it, but on no row.
+    click_on(&mut driver, "Threads ─");
+    assert_shows(&driver, "Threads ─");
+    // The wheel moves through it.
+    mouse_at(&mut driver, MouseEventKind::ScrollDown, (60, 10));
+    mouse_at(&mut driver, MouseEventKind::ScrollUp, (60, 10));
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Fix the build");
+
+    driver.key(alt('w'));
+    // The sidebar's row of this Thread is under the popup, or beside it.
+    mouse_at(
+        &mut driver,
+        MouseEventKind::Down(MouseButton::Left),
+        (2, 16),
+    );
+    assert_hides(&driver, "Threads ─");
+    assert_open(&driver, "Fix the build");
+
+    driver.key(alt('w'));
+    let (column, row) = place_of(&driver, "Enter opens");
+    // The last row is just over the popup's foot.
+    mouse_at(
+        &mut driver,
+        MouseEventKind::Down(MouseButton::Left),
+        (column, row - 1),
+    );
+    assert_hides(&driver, "Threads ─");
+    assert_open(&driver, "Harden CI");
+}
+
+/// Types the character that a Mac's Option composes.
+fn type_with_option(driver: &mut Driver, typed: char) {
+    driver.key(KeyCode::Char(typed));
+}
+
+#[test]
+fn a_character_that_option_composed_brings_the_hint_once_on_this_device() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    type_with_option(&mut driver, '∆');
+    // The character still goes where it was going.
+    assert_shows(&driver, "› ∆ ");
+    assert!(
+        driver
+            .app()
+            .remembered()
+            .hints_shown
+            .contains("option_as_alt")
+    );
+    // It stays while the user types on.
+    press(&mut driver, "ab");
+    assert_shows(&driver, "Tip ─");
+    assert_app_snapshots!(driver, "option_hint");
+    click_on(&mut driver, "Tip ─");
+    assert_hides(&driver, "Tip ─");
+    type_with_option(&mut driver, '∆');
+    assert_hides(&driver, "Tip ─");
+
+    // Nor again after a restart.
+    let remembered = driver.app().remembered();
+    let mut driver = start(&steady, STEAD, remembered);
+    driver.wait_for(is_log);
+    type_with_option(&mut driver, '˚');
+    assert_hides(&driver, "Tip ─");
+}
+
+#[test]
+fn the_option_hint_goes_after_a_while() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    // A letter that some keyboard types is text, and brings no hint.
+    type_with_option(&mut driver, 'Ô');
+    assert_hides(&driver, "Tip ─");
+    type_with_option(&mut driver, '∆');
+    assert_shows(&driver, "so A-j didn't");
+    assert_shows(&driver, "C-Space Down instead");
+    for _ in 0..199 {
+        driver.tick();
+    }
+    assert_shows(&driver, "Tip ─");
+    driver.tick();
+    assert_hides(&driver, "Tip ─");
+}
+
+#[test]
+fn the_help_lists_the_keys_of_what_has_the_focus() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(KeyCode::F(1));
+    assert_shows(&driver, " composer.insert");
+    assert_shows(&driver, "Send the message");
+    assert_app_snapshots!(driver, "help");
+    // It scrolls on to the global keys, and stops at their end.
+    driver.resize(Size::new(80, 24));
+    assert_hides(&driver, "Go to Thread 9");
+    for _ in 0..60 {
+        driver.key(KeyCode::Down);
+    }
+    assert_shows(&driver, "Go to Thread 9");
+    assert_hides(&driver, "Send the message");
+    driver.key(KeyCode::Char('k'));
+    assert_hides(&driver, "Go to Thread 9");
+    mouse_at(&mut driver, MouseEventKind::ScrollDown, (60, 10));
+    assert_shows(&driver, "Go to Thread 9");
+    // Any other key closes it, and goes nowhere else.
+    driver.key(KeyCode::Char('x'));
+    assert_hides(&driver, "Keys ─");
+    assert_hides(&driver, "› x");
+
+    // What has the focus has its own keys, and the file's.
+    driver.key(KeyCode::Esc);
+    driver.save_config("keys.conversation.Q = 'next_thread'");
+    prefixed(&mut driver, '?');
+    assert_shows(&driver, " conversation");
+    assert_shows(&driver, "Fork from the item");
+    assert_shows(&driver, "Q");
+    assert_hides(&driver, "composer.insert");
+    prefixed(&mut driver, '?');
+    assert_hides(&driver, "Keys ─");
+}
+
+#[test]
+fn the_needs_you_page_folds_its_groups_and_opens_a_thread() {
+    let steady = a_busy_steady();
+    let mut driver = start(&steady, STEAD, ClientState::default());
+    driver.wait_for(is_log);
+    click_on(&mut driver, "◆ Needs you");
+    assert_shows(&driver, "›   ◆ Run `git push --tags`?");
+    assert_shows(&driver, "Enter open its Thread");
+
+    // A row without a Thread has nothing to open, and no detail.
+    driver.key(KeyCode::Down);
+    driver.key(KeyCode::Down);
+    assert_shows(&driver, "›   ◆ steady.toml is broken");
+    assert_hides(&driver, "open its Thread");
+    assert_hides(
+        &driver,
+        "Cut the first release and write its notes for everyone ",
+    );
+    driver.key(KeyCode::Char('z'));
+    assert_shows(&driver, "› ▸ Settings errors");
+    assert_shows(&driver, "z fold or unfold");
+    assert_hides(&driver, "steady.toml is broken");
+    assert_eq!(
+        driver
+            .app()
+            .remembered()
+            .folds
+            .get("needs_you.settings_error"),
+        Some(&true)
+    );
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "steady.toml is broken");
+
+    // The mouse folds as well, and a second click on a row opens its Thread.
+    click_on(&mut driver, "▾ Approvals");
+    assert_hides(&driver, "git push");
+    click_on(&mut driver, "▸ Approvals");
+    click_on(&mut driver, "steady.toml is broken");
+    assert_shows(&driver, "›   ◆ steady.toml is broken");
+    click_on(&mut driver, "git push");
+    assert_open(&driver, "Needs you");
+    click_on(&mut driver, "git push");
+    assert_open(&driver, "Cut the first release");
+
+    // By key, too.
+    click_on(&mut driver, "◆ Needs you   ");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Cut the first release");
+    // Nothing was answered.
+    assert_eq!(asked(&steady), []);
 }

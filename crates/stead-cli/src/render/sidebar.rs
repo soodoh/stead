@@ -1,7 +1,7 @@
 //! The sidebar: the entries on top, the Threads in the middle and the pages at the bottom.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -9,8 +9,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::{ACCENT, age, draw_vertical, horizontal, page_name, spread};
 use crate::app::{
-    Activity, Entry, Focus, PAGES, PullRequestState, Row, Sidebar, ThreadRecord, ThreadStatus,
-    ViewState,
+    Activity, Entry, Focus, Hit, PAGES, PullRequestState, Row, Sidebar, ThreadRecord, ViewState,
 };
 use crate::config::{ProjectKey, View};
 use crate::keymap::Action;
@@ -21,15 +20,26 @@ const PIN: &str = "\u{f0403}";
 /// nf-md-file_document_edit_outline.
 const DRAFT: &str = "\u{f0dc9}";
 
-/// Draws the sidebar in `area`. Its border is the area's last column, unless it takes up the whole
-/// width.
-pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
-    let is_sheet = area.width == frame.area().width;
+/// The button that closes the sidebar where it is a sheet, with no header to have it.
+const BUTTON: &str = " ≡";
+
+/// A line of the sidebar, and what a click on it is on.
+type Shown = (Line<'static>, Option<Hit>);
+
+/// Where the sidebar's parts go, with their lines.
+struct Parts {
+    edge: Rect,
+    rule: Rect,
+    parts: Vec<(Rect, Vec<Shown>)>,
+}
+
+/// The sidebar in `area`. Its border is the area's last column, unless it is a sheet, which takes
+/// up the whole width.
+fn parts(view: &ViewState<'_>, area: Rect, is_sheet: bool) -> Parts {
     let border = u16::from(!is_sheet);
     let [area, edge] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(border)]).areas(area);
     let has_focus = view.focus == Focus::Sidebar;
-    draw_vertical(frame, edge, has_focus);
 
     let sidebar = view.sidebar();
     let selected = has_focus.then(|| view.selected(&sidebar)).flatten();
@@ -47,20 +57,52 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         Constraint::Length(PAGES.len() as u16),
     ])
     .areas(area);
-    frame.render_widget(
-        painter.pill(),
-        Rect {
-            height: 1.min(pill.height),
-            ..pill
-        },
-    );
-    let lines: Vec<_> = sidebar.top.iter().map(|it| painter.entry(it)).collect();
-    frame.render_widget(Paragraph::new(lines), entries);
-    let lines = painter.list(&sidebar, list.height.into());
-    frame.render_widget(Paragraph::new(lines), list);
-    frame.render_widget(horizontal(rule, false), rule);
-    let lines: Vec<_> = PAGES.map(|page| painter.entry(&Entry::View(page))).into();
-    frame.render_widget(Paragraph::new(lines), pages);
+    let entry = |entry: &Entry| (painter.entry(entry), Some(Hit::Sidebar(entry.clone())));
+    let parts = vec![
+        (
+            Rect {
+                height: 1.min(pill.height),
+                ..pill
+            },
+            vec![(painter.pill(is_sheet), Some(Hit::ProjectPill))],
+        ),
+        (entries, sidebar.top.iter().map(entry).collect()),
+        (list, painter.list(&sidebar, list.height.into())),
+        (pages, PAGES.map(|page| entry(&Entry::View(page))).into()),
+    ];
+    Parts { edge, rule, parts }
+}
+
+/// Draws the sidebar in `area`.
+pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+    let parts = parts(view, area, area.width == frame.area().width);
+    draw_vertical(frame, parts.edge, view.focus == Focus::Sidebar);
+    frame.render_widget(horizontal(parts.rule, false), parts.rule);
+    for (area, lines) in parts.parts {
+        let lines: Vec<_> = lines.into_iter().map(|(line, _)| line).collect();
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+/// What a click at `at` is on, in the sidebar in `area`.
+pub(super) fn hit(view: &ViewState<'_>, area: Rect, is_sheet: bool, at: Position) -> Option<Hit> {
+    let parts = parts(view, area, is_sheet).parts.into_iter();
+    let (area, lines) = parts.into_iter().find(|(area, _)| area.contains(at))?;
+    let (line, hit) = lines.into_iter().nth(usize::from(at.y - area.y))?;
+    // The Project's pill is only as wide as its name, after the button where there is one.
+    if hit != Some(Hit::ProjectPill) {
+        return hit;
+    }
+    let mut x = area.x;
+    let column = line.spans.iter().position(|span| {
+        x = x.saturating_add(u16::try_from(span.width()).unwrap_or(u16::MAX));
+        at.x < x
+    })?;
+    match (is_sheet, column) {
+        (true, 0) => Some(Hit::SidebarButton),
+        (true, 1) | (false, 0) => hit,
+        _ => None,
+    }
 }
 
 struct Painter<'a> {
@@ -86,14 +128,17 @@ impl Block {
 }
 
 impl Painter<'_> {
-    /// The open Project and its Environment.
-    fn pill(&self) -> Line<'static> {
+    /// The open Project and its Environment, after the button where there is one.
+    fn pill(&self, has_button: bool) -> Line<'static> {
         let environment = format!(" ● {} ", self.view.environment);
-        let room = usize::from(self.width).saturating_sub(environment.chars().count() + 4);
+        let button = has_button.then(|| Span::raw(BUTTON).dim());
+        let taken = environment.chars().count() + button.as_ref().map_or(0, Span::width);
+        let room = usize::from(self.width).saturating_sub(taken + 4);
         let name = self.view.project_name().unwrap_or_default();
         let name = truncate(&one_line(&name), room);
+        let pill = format!(" {name} ▾ ").reversed().bold();
         spread(
-            vec![format!(" {name} ▾ ").reversed().bold()],
+            button.into_iter().chain([pill]).collect(),
             vec![environment.dim()],
             self.width,
         )
@@ -153,13 +198,13 @@ impl Painter<'_> {
 
     /// The rows of Threads that fit in `height` lines, whole. They are the first ones, or the ones
     /// up to the selected Thread, or else the open one. What is left out is counted.
-    fn list(&self, sidebar: &Sidebar, height: usize) -> Vec<Line<'static>> {
+    fn list(&self, sidebar: &Sidebar, height: usize) -> Vec<Shown> {
         if sidebar.rows.is_empty() {
             // The Threads may not be known yet, or the settings may leave them out.
             let project = self.view.project;
             let has_none = project.is_some_and(|it| self.view.index.threads_of(it).is_empty());
             let line = Line::from("  No threads yet").dim();
-            return has_none.then_some(line).into_iter().collect();
+            return has_none.then_some((line, None)).into_iter().collect();
         }
         let blocks: Vec<Block> = sidebar
             .rows
@@ -183,9 +228,8 @@ impl Painter<'_> {
                 1 => format!("{arrow} 1 more thread"),
                 count => format!("{arrow} {count} more threads"),
             };
-            Line::from(truncate(&text, self.width.into()))
-                .dim()
-                .centered()
+            let line = Line::from(truncate(&text, self.width.into()));
+            (line.dim().centered(), None)
         };
         let (above, below) = (&blocks[..shown.start], &blocks[shown.end..]);
         let mut lines = Vec::new();
@@ -194,13 +238,15 @@ impl Painter<'_> {
         }
         for (at, block) in blocks[shown.clone()].iter().enumerate() {
             if block.is_apart && at > 0 {
-                lines.push(Line::default());
+                lines.push((Line::default(), None));
             }
-            lines.extend(block.lines.iter().cloned());
+            let hit = Some(Hit::Sidebar(entry_of(&sidebar.rows[shown.start + at])));
+            lines.extend(block.lines.iter().map(|line| (line.clone(), hit.clone())));
         }
         if !below.is_empty() {
             // It stays at the bottom, whatever the rows leave over.
-            lines.resize(height.saturating_sub(1).max(lines.len()), Line::default());
+            let filled = height.saturating_sub(1).max(lines.len());
+            lines.resize(filled, (Line::default(), None));
             lines.push(more("↓", below));
         }
         lines
@@ -284,7 +330,7 @@ impl Painter<'_> {
         let (sign, word, color) = if self.view.is_draft(id, thread) {
             (DRAFT, "Draft", Color::Yellow)
         } else {
-            status(self.activity(id, thread))
+            status(self.view.activity(id, thread))
         };
         let mut left = vec![
             self.mark(&entry),
@@ -304,18 +350,6 @@ impl Painter<'_> {
             .into_iter()
             .map(|line| self.select(&entry, line))
             .collect()
-    }
-
-    /// What the open Thread's log says is newer than its record.
-    fn activity(&self, id: &ThreadId, thread: &ThreadRecord) -> Activity {
-        let is_open = self.view.open_thread() == Some(id);
-        match (thread.state, self.view.status) {
-            (Activity::Idle, ThreadStatus::Working | ThreadStatus::Interrupting) if is_open => {
-                Activity::Working
-            }
-            (Activity::Working, ThreadStatus::Idle) if is_open => Activity::Idle,
-            (state, _) => state,
-        }
     }
 
     fn badges(&self, id: &ThreadId) -> Vec<Span<'static>> {
@@ -357,7 +391,7 @@ impl Painter<'_> {
 }
 
 /// What a Thread's status shows as.
-fn status(activity: Activity) -> (&'static str, &'static str, Color) {
+pub(super) fn status(activity: Activity) -> (&'static str, &'static str, Color) {
     match activity {
         Activity::Idle => ("○", "Idle", Color::DarkGray),
         Activity::Working => ("●", "Working", Color::Yellow),

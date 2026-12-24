@@ -10,16 +10,20 @@
 //! directory stands in for its Project.
 
 mod index;
+mod navigation;
+mod needs_you;
 mod open_thread;
+pub mod outline;
+mod pointer;
+mod popup;
+mod quit;
 mod sidebar;
 mod startup;
 
 use std::collections::BTreeMap;
 
-use ratatui::crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
-use ratatui::layout::{Position, Size};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Size;
 use stead_client::{ClientEvent, RequestId};
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
@@ -30,14 +34,21 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::composer::Composer;
 use crate::config::{ClientState, LoadedConfig, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
-use crate::keymap::{Action, ComposerMode, Context, Pending, Preset, Resolution};
+use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
 use crate::render::{self, conversation};
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
+use outline::{Move, Outcome as PageOutcome, Part, Target};
+pub(crate) use pointer::Hit;
+pub(crate) use popup::{Choice, PickerKind, Popup};
+pub(crate) use quit::CancelStep;
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
 
-/// How many lines one step of the mouse wheel scrolls.
-const WHEEL_LINES: usize = 3;
+/// The one-time hint about Option-composed characters, by its name in the client state.
+const OPTION_HINT: &str = "option_as_alt";
+
+/// How many ticks the hint stays, which is 20 seconds.
+const TIP_TICKS: usize = 200;
 
 /// Something that happens to the app.
 #[derive(Clone, Debug)]
@@ -100,6 +111,8 @@ pub enum Memory {
     },
     /// The sidebar was hidden or shown.
     SidebarHidden(bool),
+    /// The one-time hint with this name was shown.
+    HintShown(String),
 }
 
 impl Memory {
@@ -114,6 +127,9 @@ impl Memory {
                 state.folds.insert(group.clone(), *folded);
             }
             Self::SidebarHidden(hidden) => state.sidebar_hidden = *hidden,
+            Self::HintShown(name) => {
+                state.hints_shown.insert(name.clone());
+            }
         }
     }
 }
@@ -175,7 +191,24 @@ pub(crate) enum Toggle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
     pub(crate) text: String,
-    pub(crate) is_error: bool,
+    pub(crate) kind: NoticeKind,
+}
+
+/// How much a [`Notice`] matters. An error and a prompt have to be read, so where the bottom bar
+/// is tight, its other parts give way to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Info,
+    /// What the next key would do.
+    Prompt,
+    Error,
+}
+
+/// A note over the View that a key doesn't take away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tip {
+    text: String,
+    ticks_left: usize,
 }
 
 /// Everything there is to draw, which [`render::draw`] takes.
@@ -200,6 +233,13 @@ pub struct ViewState<'a> {
     /// Whether the sidebar is hidden where there is room for it.
     pub(crate) sidebar_hidden: bool,
     archived_folded: bool,
+    /// The folds the client state has, by the groups' names.
+    folds: &'a BTreeMap<String, bool>,
+    pub(crate) popup: Option<&'a Popup>,
+    /// The note that shows over the View, if one does.
+    pub(crate) tip: Option<&'a str>,
+    /// What the user moved to on the outline page.
+    pub(crate) page_selection: Option<&'a Target>,
     pub(crate) details: bool,
     /// Whether the right panel is open.
     pub(crate) panel: bool,
@@ -248,6 +288,19 @@ impl ViewState<'_> {
             self.composers.get(id)
         };
         thread.is_draft() || composer.is_some_and(|it| !it.text().trim().is_empty())
+    }
+
+    /// What a Thread is doing: what its record says, or for the open one what its log says,
+    /// which is newer.
+    pub(crate) fn activity(&self, id: &ThreadId, thread: &ThreadRecord) -> Activity {
+        let is_open = self.open_thread() == Some(id);
+        match (thread.state, self.status) {
+            (Activity::Idle, ThreadStatus::Working | ThreadStatus::Interrupting) if is_open => {
+                Activity::Working
+            }
+            (Activity::Working, ThreadStatus::Idle) if is_open => Activity::Idle,
+            (state, _) => state,
+        }
     }
 
     /// Whether the main column has a Thread's View, or keeps its place for one that is opening.
@@ -319,6 +372,14 @@ pub struct App {
     selection: Option<Entry>,
     /// The keys of a sequence that isn't complete.
     pending: Pending,
+    popup: Option<Popup>,
+    tip: Option<Tip>,
+    /// The key that asked, just before, to be pressed again to quit.
+    quit_asked: Option<Action>,
+    /// The Thread opened last, and the one opened before it.
+    recent: [Option<ThreadId>; 2],
+    /// What the user moved to on the outline page.
+    page_selection: Option<Target>,
     details: bool,
     panel: bool,
     /// The open Thread's composer. Text written while there is none goes to the next.
@@ -361,6 +422,11 @@ impl App {
             focus: Focus::Composer,
             selection: None,
             pending: Pending::default(),
+            popup: None,
+            tip: None,
+            quit_asked: None,
+            recent: [None, None],
+            page_selection: None,
             details: false,
             panel: false,
             composer: Composer::default(),
@@ -390,7 +456,11 @@ impl App {
             context: self.context(),
             selection: self.selection.as_ref(),
             sidebar_hidden: self.state.sidebar_hidden,
-            archived_folded: self.is_folded(sidebar::ARCHIVED),
+            archived_folded: self.is_folded(sidebar::ARCHIVED, true),
+            folds: &self.state.folds,
+            popup: self.popup.as_ref(),
+            tip: self.tip.as_ref().map(|tip| tip.text.as_str()),
+            page_selection: self.page_selection.as_ref(),
             details: self.details,
             panel: self.panel,
             status: self.status(),
@@ -429,6 +499,12 @@ impl App {
             AppInput::Tick(now) => {
                 self.now = Some(now);
                 self.ticks = self.ticks.wrapping_add(1);
+                if let Some(tip) = &mut self.tip {
+                    tip.ticks_left = tip.ticks_left.saturating_sub(1);
+                    if tip.ticks_left == 0 {
+                        self.tip = None;
+                    }
+                }
                 Vec::new()
             }
         }
@@ -558,11 +634,14 @@ impl App {
                 self.index_changed()
             }
             (
-                RequestBody::ThreadCreate { .. },
+                RequestBody::ThreadCreate { cwd, .. },
                 Outcome::Result(ResponseBody::ThreadCreated { thread }),
             ) => {
                 let id = thread.id.clone();
-                self.index.created(thread, self.project.as_ref());
+                // The user may have gone to another Project since it was asked for.
+                let project_id = self.index.project_at(&cwd).map(|(id, _)| id);
+                let project = self.project_with(project_id);
+                self.index.created(thread, Some(&project));
                 if self.awaited != Some(request_id) {
                     // The user has gone somewhere else meanwhile, and may be typing there.
                     if let Some(written) = self.new_composers.remove(&request_id) {
@@ -643,17 +722,23 @@ impl App {
     }
 
     fn fail(&mut self, text: String) {
-        self.notice = Some(Notice {
-            text,
-            is_error: true,
-        });
+        self.notify(NoticeKind::Error, text);
     }
 
     fn inform(&mut self, text: String) {
-        self.notice = Some(Notice {
-            text,
-            is_error: false,
-        });
+        self.notify(NoticeKind::Info, text);
+    }
+
+    fn ask(&mut self, text: String) {
+        self.notify(NoticeKind::Prompt, text);
+    }
+
+    fn notify(&mut self, kind: NoticeKind, text: String) {
+        // Once another message takes a question's place, the next press doesn't answer it.
+        if kind != NoticeKind::Prompt {
+            self.quit_asked = None;
+        }
+        self.notice = Some(Notice { text, kind });
     }
 
     /// Opens a Project once the Threads are known, and afterwards leaves what is gone.
@@ -740,7 +825,11 @@ impl App {
                     self.new_composers.insert(id, composer);
                 }
             }
+            self.page_selection = None;
             if let View::Thread { thread_id, .. } = &view {
+                if self.recent[0].as_ref() != Some(thread_id) {
+                    self.recent = [Some(thread_id.clone()), self.recent[0].take()];
+                }
                 if let Some(composer) = self.composers.remove(thread_id) {
                     add_before(&mut self.composer, composer);
                 }
@@ -770,9 +859,9 @@ impl App {
         Effect::Remember(memory)
     }
 
-    fn is_folded(&self, group: &str) -> bool {
-        // The Archived group comes folded, and is the only one.
-        self.state.folds.get(group).copied().unwrap_or(true)
+    /// Whether the group is folded, which without a choice of the user's is as it comes.
+    fn is_folded(&self, group: &str, comes_folded: bool) -> bool {
+        self.state.folds.get(group).copied().unwrap_or(comes_folded)
     }
 
     /// Folds an entry in. A conversation that is scrolled up stays where it is when something
@@ -795,26 +884,19 @@ impl App {
     fn tty_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
-            Event::Paste(text) if self.focus == Focus::Composer => self.composer.insert(&text),
-            Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Paste(text) => {
+                self.quit_asked = None;
+                if self.popup.is_some() {
+                    self.paste_in_popup(&text);
+                } else if self.focus == Focus::Composer {
+                    self.composer.insert(&text);
+                }
+            }
+            Event::Mouse(mouse) => return self.mouse(mouse),
             Event::Resize(width, height) => self.size = Size::new(width, height),
             _ => {}
         }
         Vec::new()
-    }
-
-    fn mouse(&mut self, mouse: MouseEvent) {
-        match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_up(WHEEL_LINES),
-            MouseEventKind::ScrollDown => self.scroll_down(WHEEL_LINES),
-            MouseEventKind::Down(MouseButton::Left) => {
-                let at = Position::new(mouse.column, mouse.row);
-                if let Some(toggle) = render::toggle_at(&self.view(), self.size, at) {
-                    self.toggle(toggle);
-                }
-            }
-            _ => {}
-        }
     }
 
     fn toggle(&mut self, toggle: Toggle) {
@@ -888,8 +970,11 @@ impl App {
         vec![self.remember(Memory::SidebarHidden(hidden))]
     }
 
-    /// Where the focused region's keys are looked up.
+    /// Where the keys of the popup, or else of the focused region, are looked up.
     fn context(&self) -> Context {
+        if self.popup.is_some() {
+            return Context::Popup;
+        }
         match self.focus {
             Focus::Sidebar => Context::Sidebar,
             Focus::Conversation => Context::Conversation,
@@ -903,37 +988,82 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.notice = None;
+        // Only the very next key can be the second press.
+        let asked = self.quit_asked.take();
         let context = self.context();
         let keymap = &self.loaded.keymap;
         match keymap.resolve(&mut self.pending, context, key) {
-            Resolution::Action(action) => self.act(action),
+            Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
+            Resolution::Action(action) => self.act(action, asked),
             Resolution::Command(command) => {
+                self.close_popup();
                 self.not_yet(&format!("Running `{}`", command.command));
                 Vec::new()
             }
             Resolution::Pending | Resolution::Unbound => Vec::new(),
-            Resolution::PassThrough { keys, .. } => {
+            Resolution::PassThrough { keys, option_hint } => {
                 for key in keys {
-                    self.plain_key(key);
+                    if self.popup.is_some() {
+                        self.popup_key(key);
+                    } else {
+                        self.plain_key(key);
+                    }
                 }
-                Vec::new()
+                let hint = option_hint.and_then(|hint| self.hint_at_option(&hint));
+                hint.into_iter().collect()
             }
         }
     }
 
-    fn act(&mut self, action: Action) -> Vec<Effect> {
+    /// Says once, on this Device, how to get an Alt chord that arrived as a character.
+    fn hint_at_option(&mut self, hint: &OptionHint) -> Option<Effect> {
+        if self.state.hints_shown.contains(OPTION_HINT) {
+            return None;
+        }
+        let OptionHint {
+            typed,
+            chord,
+            prefix_form,
+        } = hint;
+        let instead = prefix_form.as_ref();
+        let instead = instead.map(|keys| format!("Press {keys} instead, or set"));
+        let instead = instead.unwrap_or_else(|| "Set".to_owned());
+        self.tip = Some(Tip {
+            text: format!(
+                "Your terminal typed `{typed}` for Option, so {chord} didn't arrive. {instead} \
+                 your terminal to send Option as Alt (Meta): \"Use Option as Meta Key\" in \
+                 Terminal.app, \"Esc+\" in iTerm2, `macos-option-as-alt` in Ghostty."
+            ),
+            ticks_left: TIP_TICKS,
+        });
+        Some(self.remember(Memory::HintShown(OPTION_HINT.to_owned())))
+    }
+
+    /// Carries out an action, where `asked` is the key that asked to be pressed again just
+    /// before.
+    fn act(&mut self, action: Action, asked: Option<Action>) -> Vec<Effect> {
         match action {
             Action::ToggleSidebar => return self.toggle_sidebar(),
             Action::NextRegion => self.next_region(),
             // The composer has no NORMAL mode yet (#234).
             Action::NormalMode | Action::FocusConversation => self.set_focus(Focus::Conversation),
+            Action::FocusComposer if self.view().is_thread() => self.set_focus(Focus::Composer),
+            Action::FocusComposer => {}
+            Action::NextThread => return self.step_thread(false),
+            Action::PreviousThread => return self.step_thread(true),
+            Action::NextNeedsYou => return self.step_needs_you(false),
+            Action::PreviousNeedsYou => return self.step_needs_you(true),
+            Action::OpenThread(number) => return self.open_thread_number(number),
+            Action::LastThread => return self.open_last_thread(),
+            Action::PickThread => self.open_picker(PickerKind::Threads),
+            Action::NextProject => return self.step_project(false),
+            Action::PreviousProject => return self.step_project(true),
+            Action::PickProject => self.open_picker(PickerKind::Projects),
+            Action::Help => self.toggle_help(),
             Action::NewThread => return self.new_thread(),
             Action::Quit => return vec![Effect::Exit(Exit::Quit)],
-            Action::QuitIfEmpty if self.composer.text().is_empty() => {
-                return vec![Effect::Exit(Exit::Quit)];
-            }
-            Action::QuitIfEmpty => {}
-            Action::Cancel => return self.interrupt_or_quit(),
+            Action::QuitIfEmpty => return self.quit_if_empty(asked),
+            Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
             Action::Send => return self.send(),
             Action::Newline => self.composer.insert("\n"),
@@ -943,10 +1073,63 @@ impl App {
             | Action::SelectLast => self.move_to(action),
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
-            Action::Open | Action::Fold => {}
+            Action::Open => return self.on_page(outline::Outline::open),
+            Action::Fold => return self.on_page(outline::Outline::fold),
+            Action::NextPageTab => return self.turn_page(1),
+            Action::PreviousPageTab => return self.turn_page(-1),
             action => self.not_yet(&action.description()),
         }
         Vec::new()
+    }
+
+    /// The outline page that is open, if the View is one.
+    fn page(&self) -> Option<outline::Outline> {
+        (self.view == Some(View::NeedsYou)).then(|| self.view().needs_you())
+    }
+
+    /// Has the outline page that has the focus act on its selection.
+    fn on_page(
+        &mut self,
+        act: impl Fn(&outline::Outline, &mut Option<Target>) -> Option<PageOutcome>,
+    ) -> Vec<Effect> {
+        let Some(page) = self.page().filter(|_| self.focus == Focus::Page) else {
+            return Vec::new();
+        };
+        match act(&page, &mut self.page_selection) {
+            Some(outcome) => self.page_outcome(outcome),
+            None => Vec::new(),
+        }
+    }
+
+    fn turn_page(&mut self, by: isize) -> Vec<Effect> {
+        self.on_page(|page, _| page.turn(by))
+    }
+
+    fn move_on_page(&mut self, to: Move) {
+        if let Some(page) = self.page() {
+            page.go(&mut self.page_selection, to);
+        }
+    }
+
+    fn click_page(&mut self, part: Part) -> Vec<Effect> {
+        self.set_focus(Focus::Page);
+        self.on_page(|page, selection| page.click(selection, part.clone()))
+    }
+
+    fn page_outcome(&mut self, outcome: PageOutcome) -> Vec<Effect> {
+        match outcome {
+            // Opening never answers anything.
+            PageOutcome::Open(id) => match self.index.needs_you_thread(&id).cloned() {
+                Some(thread) => self.open_thread_anywhere(&thread),
+                None => Vec::new(),
+            },
+            PageOutcome::Fold(group) => {
+                let folded = !self.is_folded(&group, false);
+                vec![self.remember(Memory::Folded { group, folded })]
+            }
+            // Needs you has no tabs, and is the only outline page so far.
+            PageOutcome::Tab(_) => Vec::new(),
+        }
     }
 
     /// Says that something the shell has a place for doesn't exist yet.
@@ -985,6 +1168,12 @@ impl App {
     /// Moves through the sidebar's entries, or scrolls the conversation.
     fn move_to(&mut self, action: Action) {
         match (self.focus, action) {
+            (Focus::Page, _) => self.move_on_page(match action {
+                Action::SelectNext => Move::Next,
+                Action::SelectPrevious => Move::Previous,
+                Action::SelectFirst => Move::First,
+                _ => Move::Last,
+            }),
             (Focus::Sidebar, _) => {
                 let view = self.view();
                 let sidebar = view.sidebar();
@@ -1015,14 +1204,21 @@ impl App {
 
     fn open_selected(&mut self) -> Vec<Effect> {
         match self.selected() {
-            Some(Entry::View(view)) => self.show(view),
-            Some(Entry::NewThread) => self.new_thread(),
-            Some(Entry::Palette) => {
+            Some(entry) => self.open_entry(entry),
+            None => Vec::new(),
+        }
+    }
+
+    /// Opens an entry of the sidebar, which for the Archived group folds or unfolds it.
+    fn open_entry(&mut self, entry: Entry) -> Vec<Effect> {
+        match entry {
+            Entry::View(view) => self.show(view),
+            Entry::NewThread => self.new_thread(),
+            Entry::Palette => {
                 self.not_yet("The Command Palette");
                 Vec::new()
             }
-            Some(Entry::Archived) => self.fold_archived(),
-            None => Vec::new(),
+            Entry::Archived => self.fold_archived(),
         }
     }
 
@@ -1047,7 +1243,7 @@ impl App {
         self.selection = Some(Entry::Archived);
         vec![self.remember(Memory::Folded {
             group: sidebar::ARCHIVED.to_owned(),
-            folded: !self.is_folded(sidebar::ARCHIVED),
+            folded: !self.is_folded(sidebar::ARCHIVED, true),
         })]
     }
 
@@ -1099,13 +1295,6 @@ impl App {
             thread_id: thread.id.clone(),
             text: self.composer.take(),
         })]
-    }
-
-    /// Interrupts the Turn if one is running or due, and quits otherwise. It also quits when
-    /// Steady hasn't answered an earlier interrupt, so that a Steady that is gone doesn't
-    /// keep the user here.
-    fn interrupt_or_quit(&self) -> Vec<Effect> {
-        vec![self.interrupt().unwrap_or(Effect::Exit(Exit::Quit))]
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.

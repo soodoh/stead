@@ -399,7 +399,11 @@ fn c_c_interrupts_a_turn_and_quits_when_none_runs() {
     log.append([user("m1", "Go"), started(), set_turn("m1")]);
     let mut driver = open(&steady);
     assert_shows(&driver, "working");
+    // The first press leaves INSERT, and the next one interrupts.
+    assert_shows(&driver, "C-c C-c interrupt");
+    driver.key(control('c'));
     assert_shows(&driver, "C-c interrupt");
+    assert_hides(&driver, "interrupting");
     driver.key(control('c'));
     assert_shows(&driver, "interrupting");
     driver.wait_for(is_response);
@@ -410,6 +414,8 @@ fn c_c_interrupts_a_turn_and_quits_when_none_runs() {
     log.stream(&mut driver, [finished("f1", by_user)]);
     assert_shows(&driver, "Turn interrupted (user)");
     assert_shows(&driver, "connected · idle");
+    driver.key(control('c'));
+    assert_eq!(driver.app().exit, None);
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
     assert_eq!(asked(&steady).len(), 2);
@@ -523,9 +529,11 @@ fn a_turn_that_ends_before_the_interrupt_arrives_leaves_the_thread_idle() {
     });
     let mut driver = open(&steady);
     driver.key(control('c'));
+    driver.key(control('c'));
     driver.wait_for(is_response);
     log.stream(&mut driver, [completed("f1")]);
     assert_shows(&driver, "connected · idle");
+    driver.key(control('c'));
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
     assert_eq!(asked(&steady), [RequestBody::ThreadList, interrupt()]);
@@ -558,13 +566,16 @@ fn a_dropped_connection_shows_and_the_turn_goes_on_after_it() {
 }
 
 #[test]
-fn without_a_steady_that_answers_a_second_c_c_quits() {
+fn without_a_steady_that_answers_c_c_still_quits() {
     let steady = FakeSteady::new();
     Log::new(&steady).append([user("m1", "Go"), started()]);
     let mut driver = open(&steady);
     driver.client_event(ClientEvent::Disconnected);
     driver.key(control('c'));
+    driver.key(control('c'));
     assert_shows(&driver, "reconnecting · ⠋ interrupting");
+    // The interrupt that isn't answered doesn't keep the user here.
+    driver.key(control('c'));
     driver.key(control('c'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
 }

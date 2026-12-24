@@ -50,6 +50,11 @@ impl Row {
         }
     }
 
+    /// Whether it is in the Archived group.
+    pub(crate) fn is_archived(&self) -> bool {
+        !matches!(self, Self::Card(_))
+    }
+
     /// What selecting it selects. `view_of` gives the View of a Thread.
     pub(crate) fn entry(&self, view_of: impl Fn(&ThreadId) -> View) -> Entry {
         self.thread()
@@ -127,7 +132,7 @@ impl Sidebar {
 
     /// The place of a Thread among the ones that aren't archived, from 1, and how many there are.
     pub(crate) fn position(&self, id: &ThreadId) -> Option<(usize, usize)> {
-        let cards = || self.rows.iter().filter(|row| matches!(row, Row::Card(_)));
+        let cards = || self.rows.iter().filter(|row| !row.is_archived());
         let at = cards().position(|row| row.thread() == Some(id))?;
         Some((at + 1, cards().count()))
     }
