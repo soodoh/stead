@@ -6,6 +6,7 @@ mod impl_scan;
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
+use stead_harness::acp::AcpAdapter;
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
 use stead_harness::capabilities::{AccessLevel, Capability};
 use stead_harness::claude::ClaudeAdapter;
@@ -19,7 +20,16 @@ use crate::impl_scan::{implementors, name_of};
 ///
 /// The Harness output in the entries is trimmed from what `claude -p` 2.1.348 and
 /// `pi --mode rpc` 1.10.0 write.
-const ADAPTERS: &[fn() -> String] = &[claude, pi];
+const ADAPTERS: &[fn() -> String] = &[acp, claude, pi];
+
+fn acp() -> String {
+    let launch = HeadlessLaunchRequest::new_session("/work").with_binary("some-agent");
+    check_adapter(Entry {
+        adapter: AcpAdapter::new("/work", launch.session.clone()).unwrap(),
+        launch,
+        opening: &[],
+    })
+}
 
 fn claude() -> String {
     let session_id = NativeSessionId::new("92f49b02-96ed-4b03-bedf-f4a0a01f89ec");
