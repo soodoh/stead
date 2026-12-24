@@ -8,6 +8,12 @@
 //! queries, so reading it fails.
 //!
 //! - Anchors are message ids. All events from one message share its id.
+//! - In 1.x, rejecting a permission request without a message, or dismissing a question, stops
+//!   opencode. A step with a call that failed so counts as an answer, and its Turn ends as
+//!   interrupted. A prompt sent before that step ended stays in the Turn. With
+//!   `experimental.continue_loop_on_deny`, opencode makes another step instead, and the Turn
+//!   goes on. The database doesn't record that setting, so a read made before the next step is
+//!   stored tells the Turn as ended.
 //! - A session's Subagents are sessions of their own. Reading one gives its conversation, with
 //!   its session id as the scope. Reading the session that started it tells only that it started
 //!   and finished, in the same scope. The finish has the anchor of the Subagent's message that

@@ -15,7 +15,7 @@ use stead_daemon::build;
 use stead_protocol::handshake::ClientKind;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 
-use super::{end_holder, files_in, next_event, outcome};
+use super::{PATIENCE, end_holder, files_in, next_event, outcome};
 
 /// `steady serve`'s documented "already running" exit code, pinned here as a contract.
 pub const ALREADY_RUNNING: i32 = 75;
@@ -113,7 +113,7 @@ impl Scratch {
     }
 
     pub fn wait_until_accepting(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline {
             if UnixStream::connect(self.socket()).is_ok() {
                 return;

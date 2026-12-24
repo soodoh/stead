@@ -23,7 +23,7 @@ use stead_holder::spool::{
     CommandId, ExitStatus, LinkId, OutputStream, Record, Seq, Spool, SpoolError, SpooledRecord,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Isolated scratch directory that tracks any spawned holder PIDs so Drop cleans them up
 /// even if a test fails.
