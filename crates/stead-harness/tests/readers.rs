@@ -5,22 +5,22 @@
 #[path = "agy_reader/home.rs"]
 #[allow(dead_code)]
 mod agy_home;
+mod impl_scan;
+#[allow(dead_code)]
 mod opencode_home;
 #[path = "pi_reader/home.rs"]
 #[allow(dead_code)]
 mod pi_home;
 mod session_checks;
 
-use std::any::type_name;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 use stead_harness::NativeSessionId;
 use stead_harness::copilot::CopilotReader;
 use stead_harness::reader::{GrowthCheck, SessionReader};
-use syn::visit::{self, Visit};
 
+use crate::impl_scan::{implementors, name_of};
 use crate::session_checks::{check_growth, check_home};
 
 /// One entry per reader, which runs the checks on its pinned sessions. Add a new reader here,
@@ -38,9 +38,12 @@ fn copilot() -> Checked {
 }
 
 fn opencode() -> Checked {
-    use opencode_home::{Home, V1, V2};
-    check_reader(&Home::recorded(V1).reader());
-    check_reader(&Home::recorded(V2).reader())
+    use opencode_home::{Home, recordings};
+    let mut checked = None;
+    for (version, scenario) in recordings() {
+        checked = Some(check_reader(&Home::scenario(&version, &scenario).reader()));
+    }
+    checked.expect("no recording")
 }
 
 fn pi() -> Checked {
@@ -55,9 +58,7 @@ struct Checked {
 
 /// Runs `check_home`.
 fn check_reader<R: SessionReader>(reader: &R) -> Checked {
-    // The name without its modules and type parameters.
-    let name = type_name::<R>().split('<').next().unwrap();
-    let name = name.rsplit("::").next().unwrap().to_owned();
+    let name = name_of::<R>();
     assert!(!readable(reader).is_empty(), "{name}: no pinned session");
     check_home(reader);
     Checked {
@@ -97,8 +98,8 @@ fn every_reader_runs_through_the_checks_of_every_reader() {
         listed.readers.insert(checked.reader);
     }
 
-    let mut found = Impls::default();
-    found.scan(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    let [readers, growth] = implementors(["SessionReader", "GrowthCheck"], "tests/readers.rs");
+    let found = Impls { readers, growth };
     for name in &found.readers {
         assert!(
             listed.readers.contains(name),
@@ -121,66 +122,4 @@ fn every_reader_runs_through_the_checks_of_every_reader() {
 struct Impls {
     readers: BTreeSet<String>,
     growth: BTreeSet<String>,
-}
-
-const TRAITS: [&str; 2] = ["SessionReader", "GrowthCheck"];
-
-impl Impls {
-    fn scan(&mut self, dir: &Path) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                self.scan(&path);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                let text = fs::read_to_string(&path).unwrap();
-                let file = syn::parse_file(&text)
-                    .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
-                self.visit_file(&file);
-            }
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for Impls {
-    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if let Some((implemented, _)) = &node.trait_ {
-            let implemented = &implemented.segments.last().unwrap().ident;
-            let set = if implemented == "SessionReader" {
-                Some(&mut self.readers)
-            } else if implemented == "GrowthCheck" {
-                Some(&mut self.growth)
-            } else {
-                None
-            };
-            if let Some(set) = set {
-                let syn::Type::Path(of) = &*node.self_ty else {
-                    panic!("{implemented} is implemented for a type without a name");
-                };
-                let name = of.path.segments.last().unwrap().ident.to_string();
-                // `READERS` tells readers apart by their names alone.
-                assert!(
-                    set.insert(name.clone()),
-                    "{implemented} is implemented for two types named {name}: rename one"
-                );
-            }
-        }
-        visit::visit_item_impl(self, node);
-    }
-
-    // The scan can't see into macros, or follow a trait that was renamed.
-    fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        let tokens = node.tokens.to_string();
-        assert!(
-            !(tokens.contains("impl") && TRAITS.iter().any(|name| tokens.contains(name))),
-            "write reader impls outside macros, so that tests/readers.rs finds them: {tokens}"
-        );
-    }
-
-    fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
-        assert!(
-            node.rename == "_" || !TRAITS.iter().any(|name| node.ident == name),
-            "don't rename {}, so that tests/readers.rs finds its impls",
-            node.ident
-        );
-    }
 }

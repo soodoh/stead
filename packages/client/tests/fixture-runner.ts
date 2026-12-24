@@ -338,7 +338,8 @@ export function playScriptAgainstClient(
 							break;
 						}
 						case "subscribe_environment_index": {
-							return `line ${line}: the client can't subscribe to the Environment index yet`;
+							client.subscribeEnvironmentIndex();
+							break;
 						}
 						case "unsubscribe": {
 							client.unsubscribe(step.action.subscription_id);
