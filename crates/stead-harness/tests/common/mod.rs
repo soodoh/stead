@@ -123,6 +123,10 @@ impl Adapter for TestLineAdapter {
         Ok(spec)
     }
 
+    fn open_requests(&self) -> Vec<Event> {
+        Vec::new()
+    }
+
     fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]) {
         if stream != OutputStream::Stdout {
             return;

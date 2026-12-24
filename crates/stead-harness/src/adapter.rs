@@ -418,10 +418,9 @@ pub trait Adapter: Sized {
     /// events that opened them.
     ///
     /// They are part of the [saved state](Self::save_state), so Steady can ask the user again
-    /// after a restart even when the Harness doesn't.
-    fn open_requests(&self) -> Vec<Event> {
-        Vec::new()
-    }
+    /// after a restart even when the Harness doesn't. An adapter without approvals or questions
+    /// returns an empty list.
+    fn open_requests(&self) -> Vec<Event>;
 
     /// Feeds raw bytes read from the Harness process's stdout or stderr.
     fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]);
