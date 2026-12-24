@@ -11,9 +11,10 @@
 //! # What every reader has to get right
 //!
 //! Harnesses store more than one plain conversation, and each of these cases has been read
-//! wrongly before. `tests/session_checks` checks what holds for any session. The tests of each
-//! reader should call it on their pinned sessions and on handwritten ones, and cover each case
-//! below that the reader's Harness can write.
+//! wrongly before. `tests/session_checks` checks what holds for any session. Register a new
+//! reader in the `READERS` list of `tests/readers.rs`, which runs those checks on its pinned
+//! sessions and fails while a reader is missing. The tests of each reader should also call them
+//! on handwritten sessions, and cover each case below that the reader's Harness can write.
 //!
 //! ## Turns
 //!

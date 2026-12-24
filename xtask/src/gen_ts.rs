@@ -187,7 +187,7 @@ mod tests {
     fn fields_the_wire_omits_when_empty_are_optional() {
         assert_eq!(
             declaration("Stream"),
-            r#"export type Stream = { "type": "thread_log", thread_id: ThreadId, cursor?: Cursor | null, } | { "type": "terminal", terminal_id: TerminalId, size: TerminalSize, } | { "type": "unsupported" };"#
+            r#"export type Stream = { "type": "thread_log", thread_id: ThreadId, cursor?: Cursor | null, tail?: number | null, } | { "type": "terminal", terminal_id: TerminalId, size: TerminalSize, } | { "type": "unsupported" };"#
         );
     }
 
@@ -228,7 +228,7 @@ mod tests {
             ("LayoutVersion", "1"),
             (
                 "Tab",
-                r#"{ id: TabId, } & ({ "kind": "terminal", name: string | null, root: LayoutNode, })"#,
+                r#"{ id: TabId, } & ({ "kind": "terminal", name: string | null, root: LayoutNode, } | { kind: string, [key: string]: JsonValue, })"#,
             ),
             ("LayoutNode", "PaneNode | SplitNode"),
         ] {

@@ -1,14 +1,15 @@
 //! The protocol client shared by `stead` and any later app. It never links Steady's internals (ADR 0014).
 //!
 //! A [`Client`] keeps one Steady connection up on its own. It wraps the sans-IO
-//! [`ClientSession`](stead_protocol::client::ClientSession) with a transport and a
+//! [`ClientSession`] with a transport and a
 //! background thread: it connects, reconnects with backoff whenever the connection drops,
 //! and on each new connection resubscribes from every subscription's last committed cursor
 //! and re-sends every unanswered request. A mutating request keeps its `client_request_id`,
 //! so Steady applies it once however many times it is sent.
 //!
 //! The app talks to it through a small interface: [`Client::request`],
-//! [`Client::subscribe_thread_log`], [`Client::attach_terminal`],
+//! [`Client::subscribe_thread_log`], [`Client::subscribe_thread_log_tail`],
+//! [`Client::load_older`], [`Client::attach_terminal`],
 //! [`Client::resize_terminal`] and [`Client::unsubscribe`] go out now or on the next
 //! connection, [`Client::terminal_input`] goes out now or never, and everything that happens
 //! comes back as [`ClientEvent`]s on [`Client::events`].
@@ -226,6 +227,24 @@ impl Client {
         cursor: Option<Cursor>,
     ) -> SubscriptionId {
         self.with_session(|session| session.subscribe_thread_log(thread_id, cursor))
+    }
+
+    /// Subscribes to a tail window of the log of `thread_id`: the snapshot holds only the last
+    /// `tail` items, so that a long Thread opens quickly, and [`load_older`](Self::load_older)
+    /// gets the ones before them. The subscription survives reconnects like any other, and keeps
+    /// the older items it has loaded, unless Steady has to send a new snapshot.
+    pub fn subscribe_thread_log_tail(&self, thread_id: ThreadId, tail: u32) -> SubscriptionId {
+        self.with_session(|session| session.subscribe_thread_log_tail(thread_id, tail))
+    }
+
+    /// Loads up to `limit` items from before the oldest that a Thread log subscription holds,
+    /// now or on the next connection. [`ClientEvent::ThreadLogPage`] reports them once the
+    /// subscription holds them, and [`ClientEvent::ThreadLogPageFailed`] that Steady refused. A
+    /// [`ClientEvent::ThreadLogSnapshot`] that comes first ends the load instead.
+    ///
+    /// It does nothing when the subscription holds no items yet or is already loading some.
+    pub fn load_older(&self, subscription_id: SubscriptionId, limit: u32) {
+        self.with_session(|session| session.load_older(subscription_id, limit));
     }
 
     /// Attaches a View of `size` to a Terminal. [`ClientEvent::TerminalAttached`] brings its

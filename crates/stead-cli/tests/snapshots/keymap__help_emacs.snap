@@ -1,0 +1,80 @@
+---
+source: crates/stead-cli/tests/keymap.rs
+expression: listing
+---
+[global]
+C-z j                   Next Thread
+C-z k                   Previous Thread
+C-z a                   Next Thread that needs you
+C-z A                   Previous Thread that needs you
+C-z l                   Back to the last Thread
+C-z w                   Pick a Thread
+C-z N                   New Thread
+C-z )                   Next Project
+C-z (                   Previous Project
+C-z s                   Pick a Project
+C-z b                   Show or hide the sidebar
+C-z O                   Thread options
+C-z F                   Pick a file to edit
+F1, C-z ?               Show the keys
+C-z C-z                 Send the prefix key itself
+C-z d                   Quit; Steady keeps running
+C-z ' 1                 Go to Thread 1
+C-z ' 2                 Go to Thread 2
+C-z ' 3                 Go to Thread 3
+C-z ' 4                 Go to Thread 4
+C-z ' 5                 Go to Thread 5
+C-z ' 6                 Go to Thread 6
+C-z ' 7                 Go to Thread 7
+C-z ' 8                 Go to Thread 8
+C-z ' 9                 Go to Thread 9
+
+[sidebar]
+C-x C-c                 Quit; Steady keeps running
+C-x o                   Focus the next region
+j, Down                 Down
+k, Up                   Up
+Enter                   Open or choose
+z                       Fold or unfold the group
+D                       Archive or delete the Thread
+
+[conversation]
+C-o                     Thread options
+C-x C-c                 Quit; Steady keeps running
+C-x o                   Focus the next region
+S-Tab                   Cycle supervised, accept edits and plan
+C-c C-s                 Stop the Turn
+j, Down                 Down
+k, Up                   Up
+g g                     To the top
+G                       To the bottom
+Enter                   Open or choose
+/                       Find in the Thread
+y                       Copy the item
+Y                       Copy the Thread id
+f                       Fork from the item
+r                       Rewind to the item
+
+[page]
+C-x C-c                 Quit; Steady keeps running
+C-x o                   Focus the next region
+j, Down                 Down
+k, Up                   Up
+Enter                   Open or choose
+z                       Fold or unfold the group
+
+[popup]
+Down                    Down
+Up                      Up
+Enter                   Open or choose
+Esc                     Close
+
+[composer.emacs]
+C-o                     Thread options
+C-x C-c                 Quit; Steady keeps running
+C-x o                   Focus the next region
+Enter                   Send the message
+C-j, S-Enter            New line
+S-Tab                   Cycle supervised, accept edits and plan
+C-d                     Quit, if the composer is empty
+C-c C-s                 Stop the Turn

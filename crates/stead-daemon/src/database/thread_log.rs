@@ -82,13 +82,23 @@ pub fn snapshot(
     let Some(last_seq) = last_seq(connection, thread_id)? else {
         return Ok(None);
     };
+    Ok(Some((last_seq, items_at(connection, thread_id, last_seq)?)))
+}
+
+/// A Thread's log up to and including the entry `seq`, folded into items.
+pub fn items_at(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    seq: u64,
+) -> rusqlite::Result<Items> {
     let mut items = Items::new();
-    let mut statement = connection
-        .prepare_cached("SELECT entry FROM thread_log WHERE thread_id = ?1 ORDER BY seq")?;
-    for entry in statement.query_map([thread_id.as_str()], decode_entry)? {
+    let mut statement = connection.prepare_cached(
+        "SELECT entry FROM thread_log WHERE thread_id = ?1 AND seq <= ?2 ORDER BY seq",
+    )?;
+    for entry in statement.query_map(params![thread_id.as_str(), to_sql(seq)], decode_entry)? {
         items = fold(items, &entry?);
     }
-    Ok(Some((last_seq, items)))
+    Ok(items)
 }
 
 fn decode_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {

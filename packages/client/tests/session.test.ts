@@ -3,6 +3,7 @@ import type { Frame } from "../src/codec.ts";
 import type {
 	Build,
 	ControlFrame,
+	Item,
 	RequestBody,
 } from "../src/generated/protocol.ts";
 import {
@@ -382,6 +383,7 @@ describe("ClientSession (sans-IO core)", () => {
 			cursor: undefined,
 			items: [],
 			hasSnapshotBase: false,
+			isTailWindow: false,
 		});
 
 		session.start();
@@ -539,6 +541,7 @@ describe("ClientSession (sans-IO core)", () => {
 				},
 			],
 			hasSnapshotBase: true,
+			isTailWindow: false,
 		});
 
 		// Partial snapshot chunk arrives, then connection drops before snapshot_end.
@@ -703,5 +706,215 @@ describe("ClientSession (sans-IO core)", () => {
 		const state = session.threadLog(subId);
 		expect(state?.items.length).toBe(COUNT);
 		expect(state?.cursor).toEqual({ epoch: EPOCH, seq: COUNT });
+	});
+});
+
+describe("ClientSession tail windows", () => {
+	const THREAD_ID = "01KCRT0000THREAD0000000001";
+	const EPOCH = "01KCRT0000EP0CH00000000001";
+
+	function items(...ids: string[]): Item[] {
+		return ids.map((id) => ({
+			id,
+			session_index: 0,
+			origin: "live",
+			type: "turn_started",
+		}));
+	}
+
+	function snapshot(
+		session: ClientSession,
+		subscriptionId: number,
+		...ids: string[]
+	): void {
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_chunk",
+				subscription_id: subscriptionId,
+				items: items(...ids),
+			}),
+		);
+		session.handleFrame(
+			control({
+				type: "thread_log_snapshot_end",
+				subscription_id: subscriptionId,
+				cursor: { epoch: EPOCH, seq: 9 },
+			}),
+		);
+	}
+
+	function answerPage(
+		session: ClientSession,
+		wireId: number,
+		...ids: string[]
+	): void {
+		session.handleFrame(
+			control({
+				type: "response",
+				id: wireId,
+				result: {
+					type: "thread_log_page",
+					items: items(...ids),
+					has_older: true,
+				},
+			}),
+		);
+	}
+
+	/** An open session holding `c` and `d`. Its next request has the wire id 2. */
+	function holdingATail(): { session: ClientSession; subscriptionId: number } {
+		const session = new ClientSession({
+			build: BUILD,
+			clientKind: "stead",
+			auth: { type: "local" },
+		});
+		openSession(session);
+		const subscriptionId = session.subscribeThreadLogTail(THREAD_ID, 2);
+		snapshot(session, subscriptionId, "c", "d");
+		session.drainOutputs();
+		return { session, subscriptionId };
+	}
+
+	function heldIds(session: ClientSession, subscriptionId: number) {
+		return session.threadLog(subscriptionId)?.items.map((item) => item.id);
+	}
+
+	test("a page overtaken by a snapshot is dropped even when another is on its way", () => {
+		const { session, subscriptionId } = holdingATail();
+		session.loadOlder(subscriptionId, 1);
+		snapshot(session, subscriptionId, "y", "z");
+		session.loadOlder(subscriptionId, 1);
+		session.drainOutputs();
+
+		answerPage(session, 2, "b");
+		expect(session.drainOutputs()).toEqual([]);
+		expect(heldIds(session, subscriptionId)).toEqual(["y", "z"]);
+
+		answerPage(session, 3, "x");
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "thread_log_page",
+					subscription_id: subscriptionId,
+					items: items("x"),
+					has_older: true,
+				},
+			},
+		]);
+		expect(heldIds(session, subscriptionId)).toEqual(["x", "y", "z"]);
+	});
+
+	test("loads one page at a time, keeping the held items and cursor", () => {
+		const { session, subscriptionId } = holdingATail();
+		const before = session.threadLog(subscriptionId);
+		session.loadOlder(subscriptionId, 1);
+		session.loadOlder(subscriptionId, 1);
+		expect(session.drainOutputs()).toHaveLength(1);
+
+		answerPage(session, 2, "b");
+		const after = session.threadLog(subscriptionId);
+		expect(after?.cursor).toEqual({ epoch: EPOCH, seq: 9 });
+		// Held items stay the same objects, so a view can skip re-rendering them.
+		expect(after?.items[1]).toBe(before?.items[0] as Item);
+		expect(after?.items[2]).toBe(before?.items[1] as Item);
+
+		session.loadOlder(subscriptionId, 1);
+		answerPage(session, 3, "a");
+		expect(heldIds(session, subscriptionId)).toEqual(["a", "b", "c", "d"]);
+	});
+
+	test("moves an item created again from before the window back to its place", () => {
+		const { session, subscriptionId } = holdingATail();
+		session.handleFrame(
+			control({
+				type: "thread_log_entry",
+				subscription_id: subscriptionId,
+				cursor: { epoch: EPOCH, seq: 10 },
+				entry: {
+					seq: 10,
+					timestamp: "2026-12-18T09:30:00.000Z",
+					body: {
+						type: "create",
+						item: {
+							id: "a",
+							session_index: 0,
+							origin: "live",
+							type: "fresh_session",
+						},
+					},
+				},
+			}),
+		);
+		expect(heldIds(session, subscriptionId)).toEqual(["c", "d", "a"]);
+
+		session.loadOlder(subscriptionId, 2);
+		answerPage(session, 2, "a", "b");
+		expect(heldIds(session, subscriptionId)).toEqual(["a", "b", "c", "d"]);
+		// The held copy wins: it is at least as new as the page's.
+		expect(session.threadLog(subscriptionId)?.items[0]?.type).toBe(
+			"fresh_session",
+		);
+	});
+
+	test("reports a refused page, which can be asked for again", () => {
+		const { session, subscriptionId } = holdingATail();
+		session.loadOlder(subscriptionId, 1);
+		session.drainOutputs();
+		const error = { code: "unknown_item", message: "why" } as const;
+		session.handleFrame(control({ type: "response", id: 2, error }));
+		expect(session.drainOutputs()).toEqual([
+			{
+				kind: "event",
+				event: {
+					type: "thread_log_page_failed",
+					subscription_id: subscriptionId,
+					error,
+				},
+			},
+		]);
+
+		session.loadOlder(subscriptionId, 1);
+		answerPage(session, 3, "b");
+		expect(heldIds(session, subscriptionId)).toEqual(["b", "c", "d"]);
+	});
+
+	test("has nothing to load before the first snapshot", () => {
+		const session = new ClientSession({
+			build: BUILD,
+			clientKind: "stead",
+			auth: { type: "local" },
+		});
+		const subscriptionId = session.subscribeThreadLogTail(THREAD_ID, 2);
+		session.loadOlder(subscriptionId, 1);
+		openSession(session);
+		session.loadOlder(subscriptionId, 1);
+		expect(session.drainOutputs()).toEqual([]);
+	});
+
+	test("sends a load asked for while disconnected after the resubscribe", () => {
+		const { session, subscriptionId } = holdingATail();
+		session.transportDisconnected(0);
+		session.loadOlder(subscriptionId, 5);
+		session.tick(session.nextTickAt() as number);
+		session.drainOutputs();
+		session.transportConnected();
+		session.handleFrame(serverHello());
+		session.drainOutputs();
+		session.handleFrame(control({ type: "welcome" }));
+		const sent = session
+			.drainOutputs()
+			.flatMap((output) =>
+				output.kind === "send" && output.frame.kind === "control"
+					? [output.frame.frame]
+					: [],
+			);
+		expect(sent).toMatchObject([
+			{ id: 1, body: { type: "subscribe", stream: { tail: 2 } } },
+			{
+				id: 2,
+				body: { type: "thread_log_page", before: "c", limit: 5 },
+			},
+		]);
 	});
 });

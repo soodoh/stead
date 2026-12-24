@@ -23,4 +23,6 @@ yaml-rust2 = { version = "0.13.2", default-features = false }
 libc = "0.2.192"
 
 [dev-dependencies]
+# `tests/readers.rs` finds the reader impls in `src`.
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "rt"] }
