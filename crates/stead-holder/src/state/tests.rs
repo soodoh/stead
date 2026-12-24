@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 
+use super::terminal::{MAX_WAITING_OUTPUT, SNAPSHOT_PART_LEN};
 use super::*;
-use crate::protocol::{PROTOCOL_VERSION, Role};
+use crate::protocol::{PROTOCOL_VERSION, PtySize, Role, TerminalReport};
 use crate::spool::SpooledRecord;
 use crate::support::TempDir;
 
@@ -15,10 +16,19 @@ struct Holder {
 
 impl Holder {
     fn new() -> Self {
+        Self::with(HolderState::new)
+    }
+
+    /// A PTY holder.
+    fn pty() -> Self {
+        Self::with(HolderState::with_terminal)
+    }
+
+    fn with(state: fn(Spool) -> HolderState<&'static str>) -> Self {
         let dir = TempDir::new("state");
         let spool = Spool::create(dir.path().join("h.spool")).unwrap();
         Self {
-            state: HolderState::new(spool),
+            state: state(spool),
             dir,
         }
     }
@@ -784,4 +794,343 @@ fn a_link_that_closed_is_sent_nothing_more() {
     );
     // Its id is not used again.
     assert_ne!(state.link_connected("next"), Some(link));
+}
+
+fn size(columns: u16, rows: u16) -> PtySize {
+    PtySize::new(columns, rows).unwrap()
+}
+
+fn snapshot(size: PtySize, resync: bool, bytes: &[u8]) -> HolderMessage {
+    HolderMessage::Snapshot {
+        size,
+        resync,
+        more: false,
+        bytes: bytes.to_vec(),
+    }
+}
+
+fn wrote(bytes: &[u8]) -> HolderMessage {
+    HolderMessage::TerminalOutput {
+        bytes: bytes.to_vec(),
+    }
+}
+
+/// Does the work there is, as the terminal's thread does, and returns whether that includes
+/// `bytes` as the snapshot.
+fn work(state: &mut HolderState<&'static str>, bytes: &[u8]) -> bool {
+    let Step::Ready(work) = state.terminal_work() else {
+        panic!("the holder ended");
+    };
+    if work.snapshot {
+        let size = work.resize.unwrap_or(size(80, 24));
+        state.snapshot_taken(size, work.resize.is_some(), bytes.to_vec());
+    }
+    work.snapshot
+}
+
+/// A PTY holder with Steady attached to an empty screen.
+fn attached() -> (Holder, SteadyConn) {
+    let mut holder = Holder::pty();
+    let conn = holder.steady();
+    let state = &mut holder.state;
+    assert_eq!(
+        state.steady_message(conn, ClientMessage::Attach),
+        Received::Continue
+    );
+    assert!(work(state, b""));
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![snapshot(size(80, 24), true, b"")])
+    );
+    (holder, conn)
+}
+
+#[test]
+fn a_pipe_holder_refuses_what_only_a_pty_holder_takes() {
+    for message in [
+        ClientMessage::Attach,
+        ClientMessage::Resize { size: size(80, 24) },
+        ClientMessage::SetPalette {
+            palette: Box::default(),
+        },
+    ] {
+        let mut holder = Holder::new();
+        let conn = holder.steady();
+        assert_eq!(holder.state.steady_message(conn, message), Received::Close);
+        assert_eq!(holder.state.next_for_steady(conn), Step::Stop);
+    }
+}
+
+#[test]
+fn steady_gets_the_output_that_follows_its_snapshot() {
+    let mut holder = Holder::pty();
+    let conn = holder.steady();
+    let state = &mut holder.state;
+    state.terminal_output(b"before");
+    assert_eq!(state.next_for_steady(conn), Step::Wait);
+
+    state.steady_message(conn, ClientMessage::Attach);
+    assert!(work(state, b"screen"));
+    assert!(!work(state, b""), "one snapshot is enough");
+    state.terminal_output(b"af");
+    state.terminal_output(b"ter");
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![
+            snapshot(size(80, 24), true, b"screen"),
+            wrote(b"after")
+        ])
+    );
+    assert_eq!(state.next_for_steady(conn), Step::Wait);
+}
+
+#[test]
+fn attaching_again_leaves_no_gap_in_the_output() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    state.terminal_output(b"one");
+    state.steady_message(conn, ClientMessage::Attach);
+    assert!(work(state, b"one"));
+    state.terminal_output(b"two");
+    // The snapshot that still waits answers this one too.
+    state.steady_message(conn, ClientMessage::Attach);
+    assert!(!work(state, b""));
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![
+            wrote(b"one"),
+            snapshot(size(80, 24), false, b"one"),
+            wrote(b"two"),
+        ])
+    );
+}
+
+#[test]
+fn a_resize_replaces_what_steady_has_not_read_yet() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    state.steady_message(conn, ClientMessage::Attach);
+    assert!(work(state, b"80 wide"));
+    state.terminal_output(b"80 wide");
+    for columns in [100, 120] {
+        let size = size(columns, 24);
+        state.steady_message(conn, ClientMessage::Resize { size });
+    }
+    assert!(work(state, b"120 wide"));
+    state.terminal_output(b"more");
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![
+            snapshot(size(120, 24), true, b"120 wide"),
+            wrote(b"more")
+        ])
+    );
+}
+
+#[test]
+fn a_resize_during_a_snapshot_gets_a_snapshot_of_its_own() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    let resize = |columns| ClientMessage::Resize {
+        size: size(columns, 24),
+    };
+    state.steady_message(conn, resize(100));
+    let Step::Ready(first) = state.terminal_work() else {
+        panic!("the holder ended");
+    };
+    assert_eq!((first.resize, first.snapshot), (Some(size(100, 24)), true));
+    state.steady_message(conn, resize(120));
+    state.snapshot_taken(size(100, 24), true, b"100 wide".to_vec());
+
+    assert!(work(state, b"120 wide"));
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![snapshot(size(120, 24), true, b"120 wide")])
+    );
+}
+
+#[test]
+fn snapshots_of_the_same_size_dont_pile_up() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    for _ in 0..3 {
+        state.steady_message(conn, ClientMessage::Resize { size: size(80, 24) });
+        let Step::Ready(TerminalWork { snapshot: true, .. }) = state.terminal_work() else {
+            panic!("no snapshot wanted");
+        };
+        state.snapshot_taken(size(80, 24), false, b"screen".to_vec());
+        state.terminal_output(b".");
+    }
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![
+            snapshot(size(80, 24), false, b"screen"),
+            wrote(b"...")
+        ])
+    );
+}
+
+#[test]
+fn a_pty_holder_forgets_an_input_once_steady_has_committed_that_it_was_written() {
+    let mut holder = Holder::pty();
+    let conn = holder.steady();
+    let state = &mut holder.state;
+    for id in ["1", "2"] {
+        state.steady_message(conn, write_input(id));
+        assert_eq!(state.next_input(), input(id));
+        state.input_written(CommandId::new(id));
+    }
+    state.steady_message(conn, ClientMessage::Acknowledge { seq: 1 });
+    state.steady_message(conn, write_input("2"));
+    assert_eq!(state.next_input(), Step::Wait, "a resend");
+    // Steady never resends the first one, so this only shows that its id takes up no memory.
+    state.steady_message(conn, write_input("1"));
+    assert_eq!(state.next_input(), input("1"));
+}
+
+#[test]
+fn a_steady_that_falls_behind_gets_a_snapshot_once_it_has_caught_up() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    let half = vec![b'x'; MAX_WAITING_OUTPUT / 2];
+    state.terminal_output(&half);
+    state.terminal_output(&half);
+    state.terminal_output(b"too much");
+    state.terminal_output(b"even more");
+    assert!(!work(state, b""), "it hasn't caught up yet");
+
+    // Nothing to send, but now the terminal's thread has a snapshot to take.
+    assert_eq!(state.next_for_steady(conn), Step::Ready(vec![]));
+    assert!(work(state, b"screen"));
+    state.terminal_output(b"after");
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![
+            snapshot(size(80, 24), true, b"screen"),
+            wrote(b"after")
+        ])
+    );
+}
+
+#[test]
+fn a_snapshot_goes_only_to_the_connection_that_asked() {
+    let mut holder = Holder::pty();
+    let old = holder.steady();
+    holder.state.steady_message(old, ClientMessage::Attach);
+    let new = holder.steady();
+    let state = &mut holder.state;
+    assert!(!work(state, b""));
+    state.snapshot_taken(size(80, 24), false, b"late".to_vec());
+    state.terminal_output(b"output");
+    assert_eq!(state.next_for_steady(new), Step::Wait);
+}
+
+#[test]
+fn a_large_snapshot_is_sent_in_parts() {
+    let mut holder = Holder::pty();
+    let conn = holder.steady();
+    let state = &mut holder.state;
+    state.steady_message(conn, ClientMessage::Attach);
+    assert!(work(state, &vec![b'x'; 2 * SNAPSHOT_PART_LEN + 1]));
+    let Step::Ready(parts) = state.next_for_steady(conn) else {
+        panic!("no snapshot");
+    };
+    let parts: Vec<_> = parts
+        .iter()
+        .map(|part| match part {
+            HolderMessage::Snapshot { more, bytes, .. } => (*more, bytes.len()),
+            other => panic!("not a snapshot: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            (true, SNAPSHOT_PART_LEN),
+            (true, SNAPSHOT_PART_LEN),
+            (false, 1)
+        ]
+    );
+}
+
+#[test]
+fn a_snapshot_that_cant_be_taken_closes_the_connection() {
+    let mut holder = Holder::pty();
+    let conn = holder.steady();
+    let state = &mut holder.state;
+    state.steady_message(conn, ClientMessage::Attach);
+    state.snapshot_failed();
+    assert_eq!(state.next_for_steady(conn), Step::Close);
+}
+
+#[test]
+fn every_connection_gets_the_latest_report_of_each_kind_and_then_the_changes() {
+    let title = |title: &str| TerminalReport::Title(title.to_owned());
+    let mut holder = Holder::pty();
+    holder.state.terminal_report(title("old"));
+    holder
+        .state
+        .terminal_report(TerminalReport::Bell { count: 1 });
+    holder.state.terminal_report(title("new"));
+    let expected = Step::Ready(vec![
+        HolderMessage::TerminalReport(TerminalReport::Bell { count: 1 }),
+        HolderMessage::TerminalReport(title("new")),
+    ]);
+
+    let first = holder.steady();
+    assert_eq!(holder.state.next_for_steady(first), expected);
+    holder.state.terminal_report(title("new"));
+    assert_eq!(holder.state.next_for_steady(first), Step::Wait);
+    holder
+        .state
+        .terminal_report(TerminalReport::Bell { count: 2 });
+    assert_eq!(
+        holder.state.next_for_steady(first),
+        Step::Ready(vec![HolderMessage::TerminalReport(TerminalReport::Bell {
+            count: 2
+        })])
+    );
+
+    let second = holder.steady();
+    assert_eq!(
+        holder.state.next_for_steady(second),
+        Step::Ready(vec![
+            HolderMessage::TerminalReport(title("new")),
+            HolderMessage::TerminalReport(TerminalReport::Bell { count: 2 }),
+        ])
+    );
+}
+
+#[test]
+fn the_exit_comes_after_everything_the_program_wrote() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    state.steady_message(conn, ClientMessage::ReadFrom { cursor: 0 });
+    let exit = HolderMessage::Record(SpooledRecord {
+        seq: 1,
+        record: Record::Exit {
+            status: ExitStatus::Code(0),
+        },
+    });
+    state.terminal_output(&vec![b'x'; MAX_WAITING_OUTPUT]);
+    state.terminal_output(b"the last of it");
+    state.child_ended();
+    state.exited(ExitStatus::Code(0));
+
+    // Steady fell behind, so it is to get the last output as a snapshot first.
+    assert_eq!(state.next_for_steady(conn), Step::Ready(vec![]));
+    assert_eq!(state.next_for_steady(conn), Step::Wait);
+    assert!(work(state, b"last screen"));
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![snapshot(size(80, 24), true, b"last screen"), exit])
+    );
+
+    // The last screen stays until the exit is acknowledged.
+    state.steady_message(conn, ClientMessage::Attach);
+    assert!(work(state, b"last screen"));
+    assert_eq!(
+        state.steady_message(conn, ClientMessage::Acknowledge { seq: 1 }),
+        Received::End
+    );
+    assert_eq!(state.terminal_work(), Step::Stop);
 }

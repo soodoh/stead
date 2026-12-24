@@ -1,6 +1,11 @@
 //! Public client for spawning, reconnecting to, reading from, acknowledging, writing to,
-//! and signaling a pipe holder over holder protocol v0, and for link shims to exchange
-//! frames with Steady through it.
+//! and signaling a holder over holder protocol v0, for attaching to and resizing a PTY
+//! holder's Terminal, and for link shims to exchange frames with Steady through a holder.
+//!
+//! A PTY holder is one spawned with [`SpawnSpec::pty`]. After [`HolderClient::attach`] its
+//! screen arrives as a [`HolderMessage::Snapshot`] and what follows it as
+//! [`HolderMessage::TerminalOutput`]. The [`protocol`] module says how they fit
+//! together.
 //!
 //! A link shim's frames reach [`HolderClient`] as [`Record::LinkFrame`] records, which
 //! Steady answers with [`HolderClient::reply_link`].
@@ -23,7 +28,8 @@ use std::time::{Duration, Instant};
 use crate::paths::{HolderId, HolderPaths};
 use crate::pipe::{HoldConfig, HoldStarted};
 use crate::protocol::{
-    self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, ProtocolError, Role, Signal,
+    self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, Palette, ProtocolError, PtySize,
+    Role, Signal,
 };
 use crate::spool::{CommandId, LinkId, MAX_LINK_FRAME_LEN, Seq};
 
@@ -38,7 +44,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a holder may take to queue a link shim's frame.
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Inputs to spawn a detached pipe holder via `steady hold`.
+/// Inputs to spawn a detached holder via `steady hold`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HolderSpawnRequest {
     /// Path to the `steady` binary to invoke as `steady hold`.
@@ -52,7 +58,7 @@ pub struct HolderSpawnRequest {
 }
 
 impl HolderSpawnRequest {
-    /// Creates a spawn request for a detached pipe holder.
+    /// Creates a spawn request for a detached holder.
     pub fn new(
         steady_binary: impl Into<PathBuf>,
         id: HolderId,
@@ -68,7 +74,7 @@ impl HolderSpawnRequest {
     }
 }
 
-/// Information about a detached pipe holder that just started.
+/// Information about a detached holder that just started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnedHolder {
     /// The holder's id.
@@ -156,7 +162,7 @@ impl From<ProtocolError> for ClientError {
     }
 }
 
-/// Spawns a detached pipe holder via `steady hold --spec-stdin` without opening a client
+/// Spawns a detached holder via `steady hold --spec-stdin` without opening a client
 /// connection yet.
 ///
 /// When this returns `Ok`, the detached holder has already created its spool, bound its
@@ -228,6 +234,8 @@ pub struct HolderReader {
     decoder: Decoder<HolderMessage>,
     buf: Vec<u8>,
     last_timeout: Option<Duration>,
+    /// The parts of a snapshot that arrived so far.
+    snapshot: Vec<u8>,
 }
 
 /// The writing half of a [`HolderClient`], created by [`HolderClient::split`].
@@ -240,7 +248,7 @@ pub struct HolderWriter {
 }
 
 impl HolderClient {
-    /// Spawns a detached pipe holder and immediately connects to its Unix socket.
+    /// Spawns a detached holder and immediately connects to its Unix socket.
     pub fn spawn(request: &HolderSpawnRequest) -> Result<(Self, SpawnedHolder), ClientError> {
         let spawned = spawn_detached(request)?;
         let client = Self::connect(&spawned.paths.socket)?;
@@ -276,7 +284,7 @@ impl HolderClient {
         self.writer.acknowledge(seq)
     }
 
-    /// Sends input bytes for `command_id` to the child's stdin (written at most once by the
+    /// Sends input bytes for `command_id` to the child (written at most once by the
     /// holder regardless of retries).
     pub fn write_input(&self, command_id: CommandId, bytes: &[u8]) -> Result<(), ClientError> {
         self.writer.write_input(command_id, bytes)
@@ -293,6 +301,23 @@ impl HolderClient {
     /// [`Record::LinkFrame`]: crate::spool::Record::LinkFrame
     pub fn reply_link(&self, link: LinkId, bytes: &[u8]) -> Result<(), ClientError> {
         self.writer.reply_link(link, bytes)
+    }
+
+    /// Asks a PTY holder for a [`HolderMessage::Snapshot`] of its Terminal, and for the output
+    /// from there on.
+    pub fn attach(&self) -> Result<(), ClientError> {
+        self.writer.attach()
+    }
+
+    /// Resizes a PTY holder's Terminal and asks for a [`HolderMessage::Snapshot`] taken right
+    /// after that, as one step, and for the output from there on.
+    pub fn resize(&self, size: PtySize) -> Result<(), ClientError> {
+        self.writer.resize(size)
+    }
+
+    /// Sets the colours a PTY holder answers its program's queries with.
+    pub fn set_palette(&self, palette: &Palette) -> Result<(), ClientError> {
+        self.writer.set_palette(palette)
     }
 
     /// Blocks until the next message arrives from the holder, or returns `Ok(None)` when the
@@ -332,7 +357,7 @@ impl HolderWriter {
         self.send(&ClientMessage::Acknowledge { seq })
     }
 
-    /// Sends input bytes for `command_id` to the child's stdin (written at most once by the
+    /// Sends input bytes for `command_id` to the child (written at most once by the
     /// holder regardless of retries).
     pub fn write_input(&self, command_id: CommandId, bytes: &[u8]) -> Result<(), ClientError> {
         self.send(&ClientMessage::WriteInput {
@@ -354,6 +379,25 @@ impl HolderWriter {
         self.send(&ClientMessage::LinkReply {
             link,
             bytes: bytes.to_vec(),
+        })
+    }
+
+    /// Asks a PTY holder for a [`HolderMessage::Snapshot`] of its Terminal, and for the output
+    /// from there on.
+    pub fn attach(&self) -> Result<(), ClientError> {
+        self.send(&ClientMessage::Attach)
+    }
+
+    /// Resizes a PTY holder's Terminal and asks for a [`HolderMessage::Snapshot`] taken right
+    /// after that, as one step, and for the output from there on.
+    pub fn resize(&self, size: PtySize) -> Result<(), ClientError> {
+        self.send(&ClientMessage::Resize { size })
+    }
+
+    /// Sets the colours a PTY holder answers its program's queries with.
+    pub fn set_palette(&self, palette: &Palette) -> Result<(), ClientError> {
+        self.send(&ClientMessage::SetPalette {
+            palette: Box::new(palette.clone()),
         })
     }
 
@@ -397,7 +441,7 @@ impl HolderReader {
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<Option<HolderMessage>, ClientError> {
-        if let Some(msg) = self.decoder.next_message()? {
+        if let Some(msg) = self.next_decoded()? {
             return Ok(Some(msg));
         }
         loop {
@@ -417,7 +461,7 @@ impl HolderReader {
                 Ok(0) => return Ok(None),
                 Ok(n) => {
                     self.decoder.push(&self.buf[..n]);
-                    if let Some(msg) = self.decoder.next_message()? {
+                    if let Some(msg) = self.next_decoded()? {
                         return Ok(Some(msg));
                     }
                 }
@@ -436,6 +480,31 @@ impl HolderReader {
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+
+    /// The next message that has arrived, with the parts of a snapshot joined.
+    fn next_decoded(&mut self) -> Result<Option<HolderMessage>, ClientError> {
+        while let Some(message) = self.decoder.next_message()? {
+            let HolderMessage::Snapshot {
+                size,
+                resync,
+                more,
+                bytes: part,
+            } = message
+            else {
+                return Ok(Some(message));
+            };
+            self.snapshot.extend_from_slice(&part);
+            if !more {
+                return Ok(Some(HolderMessage::Snapshot {
+                    size,
+                    resync,
+                    more,
+                    bytes: std::mem::take(&mut self.snapshot),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
@@ -528,6 +597,7 @@ fn handshake(
         decoder: Decoder::new(),
         buf: vec![0u8; READ_BUF_LEN],
         last_timeout: None,
+        snapshot: Vec::new(),
     };
 
     writer.send(&ClientMessage::Hello {
@@ -561,6 +631,49 @@ fn unexpected(message: &HolderMessage, expected: &str) -> ClientError {
 mod tests {
     use super::*;
 
+    fn reader(stream: UnixStream) -> HolderReader {
+        HolderReader {
+            stream,
+            decoder: Decoder::new(),
+            buf: vec![0u8; READ_BUF_LEN],
+            last_timeout: None,
+            snapshot: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_parts_of_a_snapshot_arrive_as_one() {
+        let part = |more, bytes: &[u8]| HolderMessage::Snapshot {
+            size: PtySize::new(80, 24).unwrap(),
+            resync: true,
+            more,
+            bytes: bytes.to_vec(),
+        };
+        let (stream, mut holder) = UnixStream::pair().unwrap();
+        let mut reader = reader(stream);
+        let mut send = |message| {
+            holder
+                .write_all(&protocol::encode(&message).unwrap())
+                .unwrap();
+        };
+        send(part(true, b"first, "));
+        // Running out of time in between loses nothing.
+        assert!(matches!(
+            reader.next_message_timeout(Duration::from_millis(10)),
+            Err(ClientError::TimedOut)
+        ));
+        send(part(true, b"second, "));
+        send(part(false, b"third"));
+        send(part(false, b"another"));
+        let timeout = Duration::from_secs(10);
+        for expected in [&b"first, second, third"[..], b"another"] {
+            assert_eq!(
+                reader.next_message_timeout(timeout).unwrap(),
+                Some(part(false, expected))
+            );
+        }
+    }
+
     #[test]
     fn timed_reads_drain_buffered_messages_then_eof_after_the_holder_closes() {
         let (stream, mut holder) = UnixStream::pair().unwrap();
@@ -572,12 +685,7 @@ mod tests {
             .unwrap();
         drop(holder);
 
-        let mut reader = HolderReader {
-            stream,
-            decoder: Decoder::new(),
-            buf: vec![0u8; READ_BUF_LEN],
-            last_timeout: None,
-        };
+        let mut reader = reader(stream);
         let timeout = Duration::from_secs(10);
         assert_eq!(reader.next_message_timeout(timeout).unwrap(), Some(message));
         assert_eq!(reader.next_message_timeout(timeout).unwrap(), None);

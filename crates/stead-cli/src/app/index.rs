@@ -47,6 +47,9 @@ pub(crate) struct ThreadRecord {
     /// The text in its composer.
     pub(crate) draft: Option<String>,
     pub(crate) tags: Vec<String>,
+    /// What its Harness session can do now, by the names of `stead-harness`'s capabilities, as
+    /// far as Steady says.
+    pub(crate) capabilities: Vec<String>,
     /// When something last happened in it.
     pub(crate) updated_at: Option<Timestamp>,
 }

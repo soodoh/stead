@@ -11,6 +11,7 @@
 
 mod conversation;
 pub mod filter_bar;
+mod find;
 mod index;
 mod navigation;
 mod needs_you;
@@ -22,6 +23,7 @@ mod popup;
 mod quit;
 mod sidebar;
 mod startup;
+mod subagent_view;
 
 use std::collections::BTreeMap;
 
@@ -32,7 +34,7 @@ use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, ItemId, ItemKind, Items, ThreadId,
+    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -43,8 +45,10 @@ use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, 
 use crate::render;
 use crate::render::folding::Folds;
 use crate::text::one_line;
+pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
+pub(crate) use open_thread::TAIL;
 use outline::{Group, Move};
 use pages::PageState;
 use pages::route::{PageRoute, PageTab};
@@ -52,6 +56,7 @@ pub(crate) use pointer::Hit;
 pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
+use subagent_view::ComposerKey;
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -88,14 +93,19 @@ pub enum AppInput {
 pub enum Effect {
     /// Send this request, then tell the app its id with [`App::requested`].
     Request(RequestBody),
-    /// Subscribe to this, from its start, then tell the app the id with [`App::subscribed`].
+    /// Subscribe to this, then tell the app the id with [`App::subscribed`]. A Thread log starts
+    /// at a tail window of its latest items.
     Subscribe(Topic),
+    /// Load a page of the items before the ones that this subscription holds.
+    LoadOlder(SubscriptionId),
     /// End this subscription.
     Unsubscribe(SubscriptionId),
     /// Make this change to the client state on disk.
     Remember(Memory),
     /// Open this web address in the user's browser.
     OpenUrl(String),
+    /// Put this on the user's clipboard.
+    Copy(String),
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -287,7 +297,18 @@ pub struct ViewState<'a> {
     /// How many lines the conversation is scrolled up from its end.
     pub(crate) scroll: usize,
     pub(crate) folds: &'a Folds,
+    /// Whether a page of older items is on its way.
+    pub(crate) loading_older: bool,
+    /// Whether there may be items before the ones held.
+    pub(crate) has_older: bool,
+    /// What is being looked for in the conversation, if something is.
+    pub(crate) find: Option<&'a Find>,
+    /// The item that started the Subagent whose View shows, if one does.
+    subagent: Option<&'a ItemId>,
+    /// The composer that shows, which in a Subagent View is that View's.
     pub(crate) composer: &'a Composer,
+    /// The open Thread's own composer.
+    thread_composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
     /// How many messages Steady hasn't answered yet.
@@ -323,7 +344,7 @@ impl ViewState<'_> {
     /// Whether a Thread shows as a Draft: it has unsent text, here or at Steady, or no message.
     pub(crate) fn is_draft(&self, id: &ThreadId, thread: &ThreadRecord) -> bool {
         let composer = if self.open_thread() == Some(id) {
-            Some(self.composer)
+            Some(self.thread_composer)
         } else {
             self.composers.get(id)
         };
@@ -374,7 +395,7 @@ impl ViewState<'_> {
     /// Thread's last, as long as no Turn runs, the user has neither said anything nor allowed
     /// anything since, and the agent hasn't gone on to work.
     pub(crate) fn proposed_plan(&self) -> Option<&ItemId> {
-        if self.status != ThreadStatus::Idle {
+        if self.status != ThreadStatus::Idle || self.subagent.is_some() {
             return None;
         }
         let items = self.items.as_slice().iter().rev();
@@ -460,6 +481,14 @@ pub struct App {
     panel: bool,
     /// The open Thread's composer. Text written while there is none goes to the next.
     composer: Composer,
+    /// The composers of the Subagent Views, by their Thread and the item that started the
+    /// Subagent.
+    subagent_composers: BTreeMap<ComposerKey, Composer>,
+    /// What shows where nothing has been written.
+    no_composer: Composer,
+    /// The messages written in Subagent Views that Steady hasn't answered, as each was asked and
+    /// as it was written.
+    subagent_messages: Vec<(RequestBody, ComposerKey, String)>,
     /// The text left in the composers of other Threads.
     composers: BTreeMap<ThreadId, Composer>,
     /// The text written for new Threads that the user has left before Steady created them.
@@ -510,6 +539,9 @@ impl App {
             details: false,
             panel: false,
             composer: Composer::default(),
+            subagent_composers: BTreeMap::new(),
+            no_composer: Composer::default(),
+            subagent_messages: Vec::new(),
             composers: BTreeMap::new(),
             new_composers: BTreeMap::new(),
             kept: Composer::default(),
@@ -547,9 +579,17 @@ impl App {
             panel: self.panel,
             status: self.status(),
             items: thread.map_or(&self.no_items, |thread| &thread.items),
-            scroll: thread.map_or(0, |thread| thread.scroll),
-            folds: thread.map_or(&self.no_folds, |thread| &thread.folds),
-            composer: &self.composer,
+            scroll: thread.map_or(0, |thread| thread.reading().scroll),
+            folds: thread.map_or(&self.no_folds, |thread| &thread.reading().folds),
+            loading_older: thread.is_some_and(|thread| thread.older.loading),
+            has_older: thread
+                .is_some_and(|thread| thread.older.possible && thread.subagents.is_empty()),
+            find: thread.and_then(|thread| thread.reading().find.as_ref()),
+            subagent: thread
+                .and_then(|thread| thread.subagents.last())
+                .map(|it| &it.item),
+            composer: self.shown_composer(),
+            thread_composer: &self.composer,
             composers: &self.composers,
             sending: self.sending(),
             notice: self.notice.as_ref(),
@@ -570,10 +610,11 @@ impl App {
                 if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
                     self.last_input = self.now;
                 }
-                let effects = self.tty_event(event);
+                let mut effects = self.tty_event(event);
                 // Any of them may have changed how much of the conversation shows.
                 self.clamp_scroll();
                 self.hold_or_let_go();
+                effects.extend(self.load_older_if_wanted());
                 effects
             }
             AppInput::Config { loaded, error } => {
@@ -595,13 +636,27 @@ impl App {
                         self.tip = None;
                     }
                 }
-                Vec::new()
+                self.mark_read().into_iter().collect()
             }
         };
         self.check_quit_question();
         // First, since nothing after an exit is carried out.
         effects.splice(..0, self.save_search());
         effects
+    }
+
+    /// Marks the open Thread as read, once the head of its log has been on the screen for a
+    /// moment, so that it reads as read on every Device.
+    fn mark_read(&mut self) -> Option<Effect> {
+        // A request made now would only be sent later.
+        let is_connected = self.connection == ConnectionState::Connected;
+        let shows_head = is_connected && render::shows_head(&self.view(), self.size);
+        let thread = self.thread.as_mut()?;
+        let seq = thread.tick_read(shows_head)?;
+        Some(Effect::Request(RequestBody::ThreadMarkRead {
+            thread_id: thread.id.clone(),
+            seq,
+        }))
     }
 
     /// Records the id that the request of an [`Effect::Request`] was sent under.
@@ -629,6 +684,11 @@ impl App {
     /// Tells the app that an [`Effect::Remember`] couldn't be carried out, for this reason.
     pub fn not_remembered(&mut self, reason: &str) {
         self.fail(format!("client-state.json can't be written: {reason}"));
+    }
+
+    /// Tells the app that an [`Effect::Copy`] couldn't be carried out, for this reason.
+    pub fn not_copied(&mut self, reason: &str) {
+        self.fail(format!("The clipboard can't be written: {reason}"));
     }
 
     /// Tells the app that an [`Effect::OpenUrl`] couldn't be carried out, for this reason.
@@ -676,28 +736,63 @@ impl App {
             ClientEvent::ThreadLogSnapshot {
                 subscription_id,
                 items,
-                ..
+                cursor,
             } => {
                 if self.subscriber(subscription_id).is_some() {
+                    let views = self.subagent_views();
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
-                            thread.items = items;
-                            thread.loaded = true;
+                            thread.replace(items, cursor.seq);
                         }
                     });
+                    if self.subagent_views() < views {
+                        self.lose_subagent_view();
+                    }
+                    return self.load_missing_starts().into_iter().collect();
+                }
+            }
+            ClientEvent::ThreadLogPage {
+                subscription_id,
+                items,
+                has_older,
+            } => {
+                if self.subscriber(subscription_id).is_some() {
+                    self.in_place(|app| app.put_before(items, has_older));
+                    self.keep_cursor_on_screen();
+                    let mut effects: Vec<_> = self.go_on_seeking().into_iter().collect();
+                    effects.extend(self.load_missing_starts());
+                    return effects;
+                }
+            }
+            ClientEvent::ThreadLogPageFailed {
+                subscription_id,
+                error,
+            } => {
+                if let Some(thread) = self.subscriber(subscription_id) {
+                    thread.older.loading = false;
+                    thread.stop_seeking();
+                    self.fail(format!("Earlier items can't be loaded: {}", error.message));
                 }
             }
             ClientEvent::ThreadLogEntry {
                 subscription_id,
                 entry,
-                ..
+                cursor,
             } => {
                 if self.subscriber(subscription_id).is_some() {
+                    // Only a new item of a Subagent's can have a start that isn't held, and
+                    // text streams in too fast to look on every entry.
+                    let is_scoped =
+                        matches!(&entry.body, EntryBody::Create { item } if item.scope.is_some());
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
+                            thread.head = cursor.seq;
                             thread.fold(&entry);
                         }
                     });
+                    if is_scoped {
+                        return self.load_missing_starts().into_iter().collect();
+                    }
                 }
             }
             ClientEvent::SubscribeFailed {
@@ -736,6 +831,21 @@ impl App {
         body: RequestBody,
         outcome: Outcome,
     ) -> Vec<Effect> {
+        let written = self.subagent_messages.iter();
+        let written = written
+            .map(|(sent, ..)| sent)
+            .position(|sent| *sent == body);
+        if let Some(at) = written {
+            let (_, view, text) = self.subagent_messages.remove(at);
+            if let Outcome::Error(error) = outcome {
+                self.subagent_composers
+                    .entry(view)
+                    .or_default()
+                    .restore(&text);
+                self.fail(error.message);
+                return Vec::new();
+            }
+        }
         match (body, outcome) {
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
                 self.index.list(threads);
@@ -766,8 +876,9 @@ impl App {
                 self.index.sent(&thread_id);
                 Vec::new()
             }
-            // What Steady makes of it is nothing to tell the user.
-            (RequestBody::ViewActivity { .. }, _) | (_, Outcome::Result(_)) => Vec::new(),
+            // What Steady makes of these is nothing to tell the user.
+            (RequestBody::ViewActivity { .. } | RequestBody::ThreadMarkRead { .. }, _)
+            | (_, Outcome::Result(_)) => Vec::new(),
             (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
                 self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
@@ -927,6 +1038,10 @@ impl App {
     fn go_to(&mut self, view: View) -> Vec<Effect> {
         let mut effects = Vec::new();
         let is_new = self.view.as_ref() != Some(&view);
+        // Asked for the open Thread, the user means its conversation.
+        if let Some(thread) = &mut self.thread {
+            thread.subagents.clear();
+        }
         if is_new {
             effects.extend(self.leave_thread());
             if let Some(id) = self.awaited.take() {
@@ -984,10 +1099,12 @@ impl App {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
                     self.paste_in_popup(&text);
+                } else if self.is_typing_find() {
+                    self.write_find(|query| query.push_str(one_line(&text).trim()));
                 } else if self.page_state.is_searching {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.focus == Focus::Composer {
-                    self.composer.insert(&text);
+                    self.composer_mut().insert(&text);
                 }
             }
             Event::Mouse(mouse) => return self.mouse(mouse),
@@ -1015,6 +1132,10 @@ impl App {
 
     fn set_focus(&mut self, focus: Focus) {
         if self.focus != focus {
+            // Find belongs to the conversation, and takes the status line while it is open.
+            if self.focus == Focus::Conversation {
+                self.close_find();
+            }
             self.focus = focus;
             self.page_state.is_searching = false;
             self.pending = Pending::default();
@@ -1069,10 +1190,10 @@ impl App {
         vec![self.remember(Memory::SidebarHidden(hidden))]
     }
 
-    /// Where the keys of the popup or the page's search, or else of the focused region, are looked
-    /// up.
+    /// Where the keys of the popup, the page's search or a query being typed for find, or else of
+    /// the focused region, are looked up.
     fn context(&self) -> Context {
-        if self.popup.is_some() || self.page_state.is_searching {
+        if self.popup.is_some() || self.page_state.is_searching || self.is_typing_find() {
             return Context::Popup;
         }
         match self.focus {
@@ -1098,6 +1219,15 @@ impl App {
             self.write_search(|search| search.push(typed));
             return Vec::new();
         }
+        if self.popup.is_none()
+            && self.is_typing_find()
+            && self.pending == Pending::default()
+            && let (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) =
+                (key.code, key.modifiers)
+        {
+            self.write_find(|query| query.push(typed));
+            return Vec::new();
+        }
         let context = self.context();
         let keymap = &self.loaded.keymap;
         let resolution = keymap.resolve(&mut self.pending, context, key);
@@ -1111,6 +1241,7 @@ impl App {
             Resolution::Action(action) if self.page_state.is_searching => {
                 self.search_action(action)
             }
+            Resolution::Action(action) if self.is_typing_find() => self.find_action(action),
             Resolution::Action(action) => self.act(action, asked),
             Resolution::Command(command) => {
                 self.close_popup();
@@ -1126,6 +1257,8 @@ impl App {
                         effects.extend(self.popup_key(key));
                     } else if self.page_state.is_searching {
                         self.search_key(key);
+                    } else if self.is_typing_find() {
+                        self.find_key(key);
                     } else {
                         self.plain_key(key);
                     }
@@ -1188,7 +1321,7 @@ impl App {
             Action::Cancel => return self.cancel(asked),
             Action::StopTurn => return self.interrupt().into_iter().collect(),
             Action::Send => return self.send(),
-            Action::Newline => self.composer.insert("\n"),
+            Action::Newline => self.composer_mut().insert("\n"),
             Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
             | Action::SelectPrevious
@@ -1208,6 +1341,17 @@ impl App {
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),
+            Action::Find if self.focus == Focus::Conversation => self.start_find(),
+            Action::FindNext => return self.step_find(true).into_iter().collect(),
+            Action::FindPrevious => return self.step_find(false).into_iter().collect(),
+            Action::OpenAll => self.open_or_fold_turns(),
+            Action::Peek => self.peek(),
+            Action::LeaveSubagent => self.leave_subagent(),
+            Action::StopSubagent | Action::BackgroundSubagent | Action::SteerSubagent => {
+                return self.control_subagent(action).into_iter().collect();
+            }
+            Action::CopyItem => return self.copy_item().into_iter().collect(),
+            Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),
         }
         Vec::new()
@@ -1230,20 +1374,22 @@ impl App {
                 self.panel = false;
                 return self.set_focus(self.main_region());
             }
+            KeyCode::Esc if self.focus == Focus::Conversation => return self.close_find(),
             _ => {}
         }
         if self.focus != Focus::Composer {
             return;
         }
+        let composer = self.composer_mut();
         match (key.code, key.modifiers) {
             (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                self.composer.insert(typed.encode_utf8(&mut [0; 4]));
+                composer.insert(typed.encode_utf8(&mut [0; 4]));
             }
-            (KeyCode::Backspace, _) => self.composer.backspace(),
-            (KeyCode::Left, _) => self.composer.left(),
-            (KeyCode::Right, _) => self.composer.right(),
-            (KeyCode::Home, _) => self.composer.home(),
-            (KeyCode::End, _) => self.composer.end(),
+            (KeyCode::Backspace, _) => composer.backspace(),
+            (KeyCode::Left, _) => composer.left(),
+            (KeyCode::Right, _) => composer.right(),
+            (KeyCode::Home, _) => composer.home(),
+            (KeyCode::End, _) => composer.end(),
             _ => {}
         }
     }
@@ -1376,10 +1522,13 @@ impl App {
 
     /// Sends the message, unless it is blank or there is no Thread to send it to yet.
     fn send(&mut self) -> Vec<Effect> {
-        if self.thread.is_none() || self.composer.text().trim().is_empty() {
+        if self.thread.is_none() || self.shown_composer().text().trim().is_empty() {
             return Vec::new();
         }
-        let text = self.composer.take();
+        let text = self.composer_mut().take();
+        if self.view().open_subagent().is_some() {
+            return self.send_to_subagent(text).into_iter().collect();
+        }
         self.send_text(text)
     }
 
@@ -1388,7 +1537,7 @@ impl App {
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
-        thread.scroll = 0;
+        thread.main.scroll = 0;
         vec![Effect::Request(RequestBody::ThreadSend {
             thread_id: thread.id.clone(),
             text,

@@ -656,6 +656,22 @@ fn resizing_with_autowrap_off_still_reflows_the_primary_screen() {
 }
 
 #[test]
+fn a_program_cant_change_the_width() {
+    let mut emulator = emulator(20, 3, b"text\x1b[?40h\x1b[?3h");
+    // The second row holds what doesn't fit in the first, until it is written over.
+    emulator.feed(b"a line of 21 columns.\x1b[2Hx");
+    let replayed = replay(&mut emulator, 20, 3);
+    assert_eq!(text(&replayed), "a line of 21 columns\nx");
+
+    // Nor after its owner changed it.
+    emulator.resize(10, 3).unwrap();
+    emulator.feed(b"\x1b[?3l");
+    emulator.feed(b"11 columns.\x1b[2Hx");
+    let replayed = replay(&mut emulator, 10, 3);
+    assert_eq!(text(&replayed), "11 columns\nx");
+}
+
+#[test]
 fn a_size_without_cells_is_an_error_and_changes_nothing() {
     assert!(Emulator::new(0, 24).is_err());
     let mut emulator = emulator(20, 3, b"text\x1b[?7l");

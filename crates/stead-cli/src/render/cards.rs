@@ -154,7 +154,7 @@ fn choices(prompt: &QuestionPrompt, width: usize) -> Vec<Row> {
         } else {
             "Or answer in your own words"
         };
-        rows.push(cut(hint, Style::new().dim(), width));
+        rows.push(cut(hint, Style::new().dim(), width).label());
     }
     rows
 }
@@ -172,7 +172,7 @@ fn answered(prompt: &QuestionPrompt, answer: Option<&PromptAnswer>, width: usize
         .filter(|answer| !answer.is_empty())
         .collect();
     if answers.is_empty() {
-        return vec![cut("skipped", Style::new().dim(), width)];
+        return vec![cut("skipped", Style::new().dim(), width).label()];
     }
     let row = |answer: &&str| in_list("→".cyan(), &[Piece::new(answer, Style::new())], width);
     answers.iter().flat_map(row).collect()

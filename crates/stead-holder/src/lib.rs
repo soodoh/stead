@@ -5,20 +5,24 @@
 //!   format frozen from M1.
 //! - [`protocol`] is holder protocol v0: the messages Steady and link shims exchange with a
 //!   holder over its socket, and their framing. It is versioned apart from the spool.
-//! - [`pipe`] runs the detached pipe holder process that owns a headless child's stdio pipes.
+//! - [`pipe`] runs the detached holder process. A pipe holder owns a headless child's stdio
+//!   pipes. A PTY holder owns a Terminal's PTY, and feeds a `stead-vt` emulator.
 //! - [`client`] is the public holder client for spawning, reconnecting to, reading from,
-//!   acknowledging, writing input to, and signaling a pipe holder, and the link shims'
-//!   client, whose frames the holder relays to Steady.
+//!   acknowledging, writing input to, and signaling a holder, for attaching to and resizing a
+//!   PTY holder's Terminal, and the link shims' client, whose frames the holder relays to
+//!   Steady.
 //!
-//! This crate depends on no other workspace crate, and in particular not on `stead-harness`:
-//! the holder client takes its own spawn spec (spec #95). `cargo xtask check-deps` enforces
-//! the edges ADR 0014 sets out.
+//! Of the other workspace crates this one depends only on `stead-vt`, and in particular not on
+//! `stead-harness`: the holder client takes its own spawn spec (spec #95). `cargo xtask
+//! check-deps` enforces the edges.
 #![deny(missing_docs)]
 
 pub mod client;
 pub mod paths;
 pub mod pipe;
+mod process;
 pub mod protocol;
+mod pty;
 pub mod spool;
 mod state;
 

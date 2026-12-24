@@ -70,6 +70,7 @@ jobs:
             crates/stead-daemon/tests/common/process.rs
             crates/stead-daemon/tests/durability.rs
             crates/stead-daemon/tests/hold.rs
+            crates/stead-daemon/tests/pty_hold.rs
             crates/stead-daemon/tests/serve.rs
             crates/stead-daemon/tests/settings_edit.rs
             crates/stead-daemon/tests/settings_reload.rs

@@ -3,12 +3,23 @@
 //! The Thread log says when each Turn starts and ends and which one takes each message, which is
 //! sooner than the Thread's record does.
 
+use std::collections::HashSet;
+
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, Item, ItemKind, Items, Origin, Patch, ThreadId, fold,
+    Entry, EntryBody, Item, ItemId, ItemKind, Items, Origin, Patch, SubagentId, ThreadId,
+    changed_item, fold,
 };
 
+use super::find::Find;
 use crate::render::folding::{Folds, is_done};
+
+/// How many items a Thread opens with, and how many one page back loads.
+pub(crate) const TAIL: u32 = 200;
+
+/// How many ticks after a new head of the log has shown the Thread is marked as read up to the
+/// head of that moment, which is half a second. So a log that streams is marked no more often.
+const READ_TICKS: usize = 5;
 
 /// The Thread whose conversation shows.
 #[derive(Debug)]
@@ -19,10 +30,51 @@ pub(super) struct OpenThread {
     /// Whether its log has arrived.
     pub(super) loaded: bool,
     pub(super) items: Items,
+    /// The items that aren't loaded, which are older than the ones held.
+    pub(super) older: Older,
+    /// How the Thread's conversation is read.
+    pub(super) main: Reading,
+    /// The Subagent Views that are open over it, each in the one before it. The last one shows.
+    pub(super) subagents: Vec<SubagentReading>,
+    /// The seq of the last entry of the log.
+    pub(super) head: u64,
+    /// The seq that the Thread was last marked as read up to.
+    marked: u64,
+    /// How many ticks a newer head than that has been on the screen.
+    seen: usize,
+}
+
+/// How one View of a Thread log is read.
+#[derive(Debug, Default)]
+pub(super) struct Reading {
     /// How many lines the conversation is scrolled up from its end.
     pub(super) scroll: usize,
     /// What of the conversation the user has opened, and what it holds for them.
     pub(super) folds: Folds,
+    /// What is being looked for in it, if something is.
+    pub(super) find: Option<Find>,
+}
+
+/// An open Subagent View.
+#[derive(Debug)]
+pub(super) struct SubagentReading {
+    /// The item that started the Subagent.
+    pub(super) item: ItemId,
+    /// The row that its block had, if the user was reading back in the View that it was opened
+    /// from.
+    pub(super) row: Option<isize>,
+    pub(super) reading: Reading,
+}
+
+/// What is known of the items before the ones held.
+#[derive(Debug, Default)]
+pub(super) struct Older {
+    /// Whether there may be any.
+    pub(super) possible: bool,
+    /// Whether a page of them is on its way.
+    pub(super) loading: bool,
+    /// Whether the user has just scrolled up, which asks for them once it shows the first item.
+    pub(super) wanted: bool,
 }
 
 impl OpenThread {
@@ -32,12 +84,113 @@ impl OpenThread {
             subscription: None,
             loaded: false,
             items: Items::new(),
-            scroll: 0,
-            folds: Folds::default(),
+            older: Older::default(),
+            main: Reading::default(),
+            subagents: Vec::new(),
+            head: 0,
+            marked: 0,
+            seen: 0,
         }
     }
 
+    /// Takes a tick, during which the head was on the screen or wasn't. Returns the seq to mark
+    /// the Thread as read up to, once it has been there for long enough.
+    pub(super) fn tick_read(&mut self, shows_head: bool) -> Option<u64> {
+        if !shows_head || !self.loaded || self.head <= self.marked {
+            self.seen = 0;
+            return None;
+        }
+        self.seen += 1;
+        if self.seen < READ_TICKS {
+            return None;
+        }
+        self.seen = 0;
+        self.marked = self.head;
+        Some(self.head)
+    }
+
+    /// How the View that shows is read.
+    pub(super) fn reading(&self) -> &Reading {
+        let subagent = self.subagents.last();
+        subagent.map_or(&self.main, |it| &it.reading)
+    }
+
+    pub(super) fn reading_mut(&mut self) -> &mut Reading {
+        let subagent = self.subagents.last_mut();
+        subagent.map_or(&mut self.main, |it| &mut it.reading)
+    }
+
+    /// Takes a whole snapshot of the log's tail, which goes up to `head`.
+    pub(super) fn replace(&mut self, items: Items, head: u64) {
+        // A log that was restored may end earlier, and what follows there is unread.
+        if head < self.marked {
+            self.marked = 0;
+        }
+        self.head = head;
+        // With fewer than were asked for, these are all there are.
+        self.older.possible = items.len() >= TAIL as usize;
+        self.older.loading = false;
+        self.items = items;
+        self.loaded = true;
+        self.stop_seeking();
+        // Any of the items may say something else now.
+        for reading in self.readings() {
+            if let Some(find) = &mut reading.find {
+                find.counted.get_mut().clear();
+            }
+        }
+        // A Subagent that isn't held any more has nothing to show.
+        let is_held = |it: &SubagentReading| self.items.get(&it.item).is_some();
+        let held = self.subagents.iter().take_while(|it| is_held(it)).count();
+        self.subagents.truncate(held);
+    }
+
+    /// How each View of the log is read.
+    fn readings(&mut self) -> impl Iterator<Item = &mut Reading> {
+        let subagents = self.subagents.iter_mut().map(|it| &mut it.reading);
+        std::iter::once(&mut self.main).chain(subagents)
+    }
+
+    /// Whether what is held has items of a Subagent without the item that started it, which they
+    /// show under, and older items may have it.
+    pub(super) fn lacks_a_start(&self) -> bool {
+        if !self.older.possible {
+            return false;
+        }
+        let items = self.items.as_slice();
+        let started: HashSet<&SubagentId> = items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::SubagentStarted { subagent_id, .. } => Some(subagent_id),
+                _ => None,
+            })
+            .collect();
+        let mut scopes = items.iter().filter_map(|item| item.scope.as_ref());
+        scopes.any(|scope| !started.contains(scope))
+    }
+
+    /// Gives up loading further back for a match.
+    pub(super) fn stop_seeking(&mut self) {
+        if let Some(find) = &mut self.reading_mut().find {
+            find.seeking = false;
+        }
+    }
+
+    /// Puts a page of older items before the ones held.
+    pub(super) fn put_before(&mut self, items: Items, has_older: bool) {
+        self.older.possible = has_older;
+        self.older.loading = false;
+        let held = std::mem::take(&mut self.items);
+        self.items = items.into_iter().chain(held).collect();
+    }
+
     pub(super) fn fold(&mut self, entry: &Entry) {
+        let changed = changed_item(entry);
+        for reading in self.readings() {
+            if let Some(find) = &mut reading.find {
+                find.counted.get_mut().remove(&changed);
+            }
+        }
         self.items = fold(std::mem::take(&mut self.items), entry);
         if let EntryBody::Patch {
             item_id,
@@ -47,26 +200,33 @@ impl OpenThread {
             && matches!(item.kind, ItemKind::SubagentStarted { .. })
             && is_done(item)
         {
-            let ended = &mut self.folds.ended;
-            ended.insert(item_id.clone(), entry.timestamp);
+            for reading in self.readings() {
+                let ended = &mut reading.folds.ended;
+                ended.insert(item_id.clone(), entry.timestamp);
+            }
         }
     }
 
     /// Whether a Turn is running, or is about to.
     pub(super) fn is_working(&self) -> bool {
         let items = self.items.as_slice();
-        is_turn_running(items) || is_message_waiting(items)
+        is_turn_running(items, self.older.possible) || is_message_waiting(items)
     }
 }
 
-fn is_turn_running(items: &[Item]) -> bool {
+/// Whether a Turn of the Thread is running. `is_cut` says that items before these may be missing.
+fn is_turn_running(items: &[Item], is_cut: bool) -> bool {
     let is_end = |item: &Item| matches!(item.kind, ItemKind::TurnFinished { .. });
     // A Subagent's items say nothing about the Thread's Turn.
     let last_boundary = items
         .iter()
         .rev()
         .find(|item| item.scope.is_none() && (item.kind == ItemKind::TurnStarted || is_end(item)));
-    last_boundary.is_some_and(|item| item.kind == ItemKind::TurnStarted)
+    match last_boundary {
+        Some(item) => item.kind == ItemKind::TurnStarted,
+        // It began before what is held, and nothing here has ended it.
+        None => is_cut && items.iter().any(|item| item.turn_id.is_some()),
+    }
 }
 
 /// Whether a message to the Thread itself has no Turn yet. Only a message Steady recorded as
