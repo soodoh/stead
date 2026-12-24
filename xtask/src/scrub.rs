@@ -9,7 +9,8 @@
 //! - **Paths, email addresses, secrets and AWS resource names** get placeholders, including
 //!   ones that Claude split across streamed fragments.
 //! - **What describes the recording machine** (command, skill, plugin and model catalogues,
-//!   the account, clocks, thinking signatures and encrypted reasoning) is blanked.
+//!   the user's settings, the account, clocks, thinking signatures and encrypted reasoning) is
+//!   blanked.
 //!
 //! A line that can't be read is an error, so nothing is written unscrubbed.
 //!
@@ -34,20 +35,23 @@ pub struct Literal {
     pub is_path: bool,
 }
 
-/// Members of Claude's `init` message and `initialize` answer that list what is installed or
-/// who is signed in.
+/// Members of Claude's `init` message and of its answers to `initialize` and `get_settings` that
+/// list what is installed, what the user set or who is signed in.
 const CATALOGUES: &[&str] = &[
     "account",
     "agents",
     "apiKeySource",
     "available_output_styles",
     "commands",
+    "effective",
+    "errors",
     "mcp_servers",
     "memory_paths",
     "messaging_socket_path",
     "plugins",
     "skills",
     "slash_commands",
+    "sources",
     "terminal_slash_commands",
 ];
 
@@ -127,14 +131,10 @@ enum Clocks {
 }
 
 fn scrub(raw: &str, literals: &[Literal], clocks: Clocks) -> Result<String, String> {
-    let mut scrubber = Scrubber {
-        literals,
-        clocks,
-        kept_uuids: BTreeSet::new(),
-        placeholders: BTreeMap::new(),
-        counts: BTreeMap::new(),
-        fragments: BTreeMap::new(),
+    let blank = |object: &Value, path: &[String], key: &str, value: &str| {
+        blanked(object, path, key, value, clocks)
     };
+    let mut scrubber = Scrubber::new(literals);
     let mut records = Vec::new();
     for (number, line) in raw.lines().enumerate() {
         let unreadable = |err: serde_json::Error| format!("transcript line {}: {err}", number + 1);
@@ -154,7 +154,7 @@ fn scrub(raw: &str, literals: &[Literal], clocks: Clocks) -> Result<String, Stri
     let mut scrubbed = String::new();
     for (number, (record, _)) in records.iter().enumerate() {
         let line = scrubber
-            .rewrite(record, &mut Vec::new(), number)
+            .rewrite(record, &mut Vec::new(), number, &blank)
             .map_err(|err| format!("transcript line {}: {err}", number + 1))?;
         scrubbed.push_str(&line);
         scrubbed.push('\n');
@@ -162,9 +162,79 @@ fn scrub(raw: &str, literals: &[Literal], clocks: Clocks) -> Result<String, Stri
     Ok(scrubbed)
 }
 
+/// Scrubs the files of Copilot sessions together, so that an identifier gets the same
+/// placeholder in all of them. Each file is given and returned as its path inside
+/// `session-state/`, which is scrubbed too, and its text.
+///
+/// Unlike a Claude transcript, the session files keep their clocks, which the reader reports.
+/// The model provider's request ids and reasoning payloads are blanked. So are the prompts
+/// Copilot wrote for the model, which describe the recording machine and are GitHub's text.
+pub fn copilot_files(
+    files: &[(String, String)],
+    literals: &[Literal],
+) -> Result<Vec<(String, String)>, String> {
+    let mut scrubber = Scrubber::new(literals);
+    let mut scrubbed = Vec::new();
+    for (name, text) in files {
+        let text = if name.ends_with(".jsonl") {
+            let mut lines = String::new();
+            for (number, line) in text.lines().enumerate() {
+                let unreadable =
+                    |err: serde_json::Error| format!("{name} line {}: {err}", number + 1);
+                let record: &RawValue = serde_json::from_str(line).map_err(unreadable)?;
+                let value: Value = serde_json::from_str(line).map_err(unreadable)?;
+                let kind = value["type"].as_str().unwrap_or_default();
+                let blank = |_: &Value, path: &[String], key: &str, value: &str| {
+                    copilot_blanked(kind, path, key, value)
+                };
+                lines += &scrubber
+                    .rewrite(record, &mut Vec::new(), number, &blank)
+                    .map_err(unreadable)?;
+                lines.push('\n');
+            }
+            lines
+        } else {
+            scrubber.redacted(text)
+        };
+        scrubbed.push((scrubber.redacted(name), text));
+    }
+    Ok(scrubbed)
+}
+
+/// The blank for a member of a Copilot event, if it gets one. `kind` is the event's type and
+/// `path` leads to the object that holds the member.
+fn copilot_blanked(kind: &str, path: &[String], key: &str, value: &str) -> Option<String> {
+    let in_data = matches!(path, [data] if data == "data");
+    let blank = match (kind, key) {
+        ("system.message" | "instruction.update", "content") if in_data => "\"\"",
+        ("system.message", "contentBlocks") if in_data => "[]",
+        ("system.message", "metadata") if in_data => "{}",
+        ("user.message", "transformedContent") if in_data => "\"\"",
+        ("session.usage_checkpoint", "modelCacheState" | "promptCacheBreakState") if in_data => {
+            "[]"
+        }
+        // Ids that the model provider gave the account's requests.
+        (
+            _,
+            "apiCallId" | "clientRequestId" | "providerCallId" | "requestId" | "serviceRequestId"
+            | "usageId",
+        ) if value.starts_with('"') => "\"redacted\"",
+        (_, "reasoningBlocks" | "serverTools") if value.starts_with('{') => "{}",
+        // The account's usage limits and the user's GitHub login.
+        (_, "quotaSnapshots") => "{}",
+        (_, "actorLogin") if value.starts_with('"') => "\"\"",
+        (_, "reasoningOpaque" | "encryptedContent") if value.starts_with('"') => "\"redacted\"",
+        _ => return None,
+    };
+    Some(blank.to_owned())
+}
+
+/// Decides whether a member is blanked, from the object that holds it, the path to that object,
+/// and the member's name and value.
+type Blank<'a> = dyn Fn(&Value, &[String], &str, &str) -> Option<String> + 'a;
+
 struct Scrubber<'a> {
     literals: &'a [Literal],
-    clocks: Clocks,
     kept_uuids: BTreeSet<String>,
     /// Placeholders already given out, by the identifier they replace.
     placeholders: BTreeMap<String, String>,
@@ -204,7 +274,17 @@ impl<'de> Deserialize<'de> for Members<'de> {
 /// The fields of a streaming delta that carry a block's text a piece at a time.
 const FRAGMENT_FIELDS: &[&str] = &["partial_json", "text", "thinking"];
 
-impl Scrubber<'_> {
+impl<'a> Scrubber<'a> {
+    fn new(literals: &'a [Literal]) -> Self {
+        Self {
+            literals,
+            kept_uuids: BTreeSet::new(),
+            placeholders: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            fragments: BTreeMap::new(),
+        }
+    }
+
     /// Scrubs each streamed block as one string and cuts it back into its fragments, so
     /// that a value split between two of them is still found. A replacement goes into the
     /// fragment where the value starts.
@@ -257,6 +337,7 @@ impl Scrubber<'_> {
         raw: &RawValue,
         path: &mut Vec<String>,
         number: usize,
+        blank: &Blank<'_>,
     ) -> Result<String, serde_json::Error> {
         let text = raw.get();
         Ok(match text.as_bytes().first() {
@@ -266,11 +347,11 @@ impl Scrubber<'_> {
                 let mut written = Vec::new();
                 for (key, value) in members {
                     let new_key = serde_json::to_string(&self.redacted(&key))?;
-                    let new_value = match blanked(&object, path, &key, value.get(), self.clocks) {
+                    let new_value = match blank(&object, path, &key, value.get()) {
                         Some(blank) => blank,
                         None => {
                             path.push(key);
-                            let value = self.rewrite(value, path, number)?;
+                            let value = self.rewrite(value, path, number, blank)?;
                             path.pop();
                             value
                         }
@@ -283,7 +364,7 @@ impl Scrubber<'_> {
                 let items: Vec<&RawValue> = serde_json::from_str(text)?;
                 let mut written = Vec::new();
                 for item in items {
-                    written.push(self.rewrite(item, path, number)?);
+                    written.push(self.rewrite(item, path, number, blank)?);
                 }
                 format!("[{}]", written.join(","))
             }
@@ -454,7 +535,7 @@ fn blanked(
 }
 
 /// The model catalogue depends on the account, so one made-up entry stands for it, holding
-/// what the adapter reads: whether any model can think.
+/// what the adapter reads: whether any model can think, takes an effort level or has auto mode.
 fn one_model(models: &str) -> String {
     let models: Vec<Value> = serde_json::from_str(models).unwrap_or_default();
     if models.is_empty() {
@@ -463,7 +544,11 @@ fn one_model(models: &str) -> String {
     let thinks = models
         .iter()
         .any(|model| model["supportsAdaptiveThinking"] != false);
-    format!(r#"[{{"value":"default","supportsAdaptiveThinking":{thinks}}}]"#)
+    let any = |field: &str| models.iter().any(|model| model[field] == true);
+    let (effort, auto_mode) = (any("supportsEffort"), any("supportsAutoMode"));
+    format!(
+        r#"[{{"value":"default","supportsAdaptiveThinking":{thinks},"supportsEffort":{effort},"supportsAutoMode":{auto_mode}}}]"#
+    )
 }
 
 fn starts_a_word(text: &str, at: usize) -> bool {
@@ -584,7 +669,7 @@ fn user_name_at(text: &str, at: usize) -> Option<Range<usize>> {
 mod tests {
     use std::path::Path;
 
-    use super::{Literal, transcript};
+    use super::{Literal, copilot_files, transcript};
 
     fn literal(private: &str, placeholder: &str) -> Literal {
         Literal {
@@ -702,6 +787,7 @@ mod tests {
         let lines = [
             r#"{"stdout":{"type":"system","subtype":"init","tools":["Read"],"slash_commands":["mine"],"terminal_slash_commands":["x"],"agents":["a"],"skills":["s"],"plugins":[{"name":"p"}],"mcp_servers":[{"name":"bank"}],"apiKeySource":"apiKeyHelper","memory_paths":{"auto":"/x"},"messaging_socket_path":"/tmp/cc-socks/1.sock","written_at":"2026-12-22T06:05:21.486Z"}}"#,
             r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-1","response":{"commands":[{"name":"mine"}],"agents":[{"name":"a"}],"models":[{"value":"default","supportsAdaptiveThinking":true},{"value":"proxy/secret-model"}],"account":{"organization":"Acme"},"available_output_styles":["mine"],"pid":514987}}}}"#,
+            r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-2","response":{"effective":{"env":{"BANK":"mine"}},"sources":[{"source":"userSettings","settings":{"model":"mine"}}],"applied":{"model":"claude-haiku-5-5","effort":"low"}}}}}"#,
             r#"{"stdout":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798000000}}}"#,
             r#"{"stdout":{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm","signature":"EqMBCkYICxgC"},{"type":"redacted_thinking","data":"EmwKAhgB"}]},"timestamp":"2026-12-22T06:03:48.936Z"}}"#,
             r#"{"stdout":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqMBCkYICxgC"}}}}"#,
@@ -711,7 +797,8 @@ mod tests {
             scrubbed(&lines, &[]),
             [
                 r#"{"stdout":{"type":"system","subtype":"init","tools":["Read"],"slash_commands":[],"terminal_slash_commands":[],"agents":[],"skills":[],"plugins":[],"mcp_servers":[],"apiKeySource":"","memory_paths":{},"messaging_socket_path":"","written_at":"1970-01-01T00:00:00.000Z"}}"#,
-                r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-1","response":{"commands":[],"agents":[],"models":[{"value":"default","supportsAdaptiveThinking":true}],"account":{},"available_output_styles":[],"pid":0}}}}"#,
+                r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-1","response":{"commands":[],"agents":[],"models":[{"value":"default","supportsAdaptiveThinking":true,"supportsEffort":false,"supportsAutoMode":false}],"account":{},"available_output_styles":[],"pid":0}}}}"#,
+                r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-2","response":{"effective":{},"sources":[],"applied":{"model":"claude-haiku-5-5","effort":"low"}}}}}"#,
                 r#"{"stdout":{"type":"rate_limit_event","rate_limit_info":{}}}"#,
                 r#"{"stdout":{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm","signature":"signature"},{"type":"redacted_thinking","data":"redacted"}]},"timestamp":"1970-01-01T00:00:00.000Z"}}"#,
                 r#"{"stdout":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signature"}}}}"#,
@@ -763,12 +850,12 @@ mod tests {
             )
         };
         let line = answer(
-            r#"[{"value":"acme","resolvedModel":"acme-profile","supportsAdaptiveThinking":false},{"value":"b","supportsAdaptiveThinking":true}]"#,
+            r#"[{"value":"acme","resolvedModel":"acme-profile","supportsAdaptiveThinking":false},{"value":"b","supportsAdaptiveThinking":true,"supportsEffort":true}]"#,
         );
         assert_eq!(
             scrubbed(&[&line], &[]),
             [answer(
-                r#"[{"value":"default","supportsAdaptiveThinking":true}]"#
+                r#"[{"value":"default","supportsAdaptiveThinking":true,"supportsEffort":true,"supportsAutoMode":false}]"#
             )]
         );
         assert_eq!(scrubbed(&[&answer("[]")], &[]), [answer("[]")]);
@@ -846,6 +933,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn copilot_files_share_placeholders_and_lose_prompts_but_keep_clocks() {
+        let session = "e5d18f9b-c993-4e60-91b3-803f7b0531cd";
+        let file = |name: &str, text: String| (name.to_owned(), text);
+        let files = [
+            file(
+                &format!("{session}/events.jsonl"),
+                [
+                    format!(
+                        r#"{{"type":"session.start","data":{{"sessionId":"{session}","context":{{"cwd":"/tmp/rec-1/work"}}}},"timestamp":"2026-12-22T06:03:48.936Z"}}"#
+                    ),
+                    r#"{"type":"system.message","data":{"content":"prompt","contentBlocks":[{"content":"x"}],"metadata":{"os":"x"}}}"#.to_owned(),
+                    r#"{"type":"user.message","data":{"content":"hi","transformedContent":"<now>hi","actorLogin":"ann"}}"#.to_owned(),
+                    r#"{"type":"assistant.message","data":{"content":"prompt","reasoningOpaque":"abc","apiCallId":"gen-1","serviceRequestId":"s","reasoningBlocks":{"blocks":["x"]}}}"#.to_owned(),
+                ]
+                .map(|line| line + "\n")
+                .concat(),
+            ),
+            file(
+                &format!("{session}/workspace.yaml"),
+                format!("id: {session}\ncwd: /tmp/rec-1/work\n"),
+            ),
+        ];
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let scrubbed = copilot_files(&files, &literals).unwrap();
+        assert_eq!(copilot_files(&scrubbed, &literals).unwrap(), scrubbed);
+        let id = "00000000-0000-4000-8000-000000000001";
+        assert_eq!(
+            scrubbed,
+            [
+                file(
+                    &format!("{id}/events.jsonl"),
+                    [
+                        format!(
+                            r#"{{"type":"session.start","data":{{"sessionId":"{id}","context":{{"cwd":"/work"}}}},"timestamp":"2026-12-22T06:03:48.936Z"}}"#
+                        ),
+                        r#"{"type":"system.message","data":{"content":"","contentBlocks":[],"metadata":{}}}"#.to_owned(),
+                        r#"{"type":"user.message","data":{"content":"hi","transformedContent":"","actorLogin":""}}"#.to_owned(),
+                        r#"{"type":"assistant.message","data":{"content":"prompt","reasoningOpaque":"redacted","apiCallId":"redacted","serviceRequestId":"redacted","reasoningBlocks":{}}}"#.to_owned(),
+                    ]
+                    .map(|line| line + "\n")
+                    .concat(),
+                ),
+                file(
+                    &format!("{id}/workspace.yaml"),
+                    format!("id: {id}\ncwd: /work\n"),
+                ),
+            ]
+        );
+    }
+
     /// Every committed recording went through the scrubber, so scrubbing it again changes
     /// nothing. This catches a hand-edited or unscrubbed fixture.
     #[test]
@@ -855,8 +993,8 @@ mod tests {
             .unwrap()
             .join("crates/stead-harness/fixtures");
         let mut checked = 0;
-        // Gemini CLI fixtures are sets of session files, checked a set at a time. Every
-        // other file is a transcript.
+        // Gemini CLI's and Copilot's fixtures are sets of session files, each checked as one.
+        // Every other file is a transcript.
         let gemini = root.join("gemini");
         for version in std::fs::read_dir(&gemini).unwrap() {
             for scenario in std::fs::read_dir(version.unwrap().path()).unwrap() {
@@ -874,16 +1012,41 @@ mod tests {
                 checked += files.len();
             }
         }
-        assert!(checked >= 3, "found only {checked} session files");
+        // Copilot's session files share their placeholders, so each home is scrubbed as one.
+        let copilot = root.join("copilot");
+        for version in std::fs::read_dir(&copilot).unwrap() {
+            let sessions = version.unwrap().path().join("session-state");
+            let mut files = Vec::new();
+            for session in std::fs::read_dir(&sessions).unwrap() {
+                let session = session.unwrap().path();
+                for file in std::fs::read_dir(&session).unwrap() {
+                    let file = file.unwrap().path();
+                    let name = file.strip_prefix(&sessions).unwrap();
+                    let name = name.to_str().unwrap().to_owned();
+                    files.push((name, std::fs::read_to_string(&file).unwrap()));
+                }
+            }
+            // The order they were recorded in: session ids are numbered as they appear.
+            files.sort();
+            assert_eq!(
+                copilot_files(&files, &[]).unwrap(),
+                files,
+                "{}",
+                sessions.display()
+            );
+            checked += files.len();
+        }
+        assert!(checked >= 5, "found only {checked} session files");
         checked = 0;
         let mut dirs = vec![root];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
+                if path == copilot || path == gemini {
+                    continue;
+                }
                 if path.is_dir() {
-                    if path != gemini {
-                        dirs.push(path);
-                    }
+                    dirs.push(path);
                 } else if is_transcript(&path) {
                     let text = std::fs::read_to_string(&path).unwrap();
                     assert_eq!(transcript(&text, &[]).unwrap(), text, "{}", path.display());

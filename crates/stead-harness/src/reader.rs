@@ -179,7 +179,8 @@ pub struct DiscoveredSession {
     /// When something was last added to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<Timestamp>,
-    /// The session that started this one as a Subagent.
+    /// The session that started this one as a Subagent, or as a helper that carries on after
+    /// it, such as Copilot's `rem-agent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ParentLink>,
     /// The session this one was forked from.
@@ -209,12 +210,13 @@ impl DiscoveredSession {
     }
 }
 
-/// Links a Subagent's session to the session that started it.
+/// Links a Subagent's or a helper's session to the session that started it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParentLink {
     /// The parent's native session id.
     pub session_id: NativeSessionId,
-    /// The scope the Subagent has in the parent session, where the Harness records it.
+    /// The scope the Subagent has in the parent session, where the Harness records it. A
+    /// helper has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentScope>,
 }

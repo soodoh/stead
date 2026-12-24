@@ -7,6 +7,7 @@
 mod agy_home;
 #[allow(dead_code)]
 mod gemini_home;
+#[allow(dead_code)]
 mod opencode_home;
 #[path = "pi_reader/home.rs"]
 #[allow(dead_code)]
@@ -19,6 +20,7 @@ use std::fs;
 use std::path::Path;
 
 use stead_harness::NativeSessionId;
+use stead_harness::copilot::CopilotReader;
 use stead_harness::reader::{GrowthCheck, SessionReader};
 use syn::visit::{self, Visit};
 
@@ -27,10 +29,15 @@ use crate::session_checks::{check_growth, check_home};
 /// One entry per reader, which runs the checks on its pinned sessions. Add a new reader here,
 /// with [`check_reader_and_growth`] when it is a `GrowthCheck` and [`check_reader`] when it
 /// isn't.
-const READERS: &[fn() -> Checked] = &[agy, gemini, opencode, pi];
+const READERS: &[fn() -> Checked] = &[agy, copilot, gemini, opencode, pi];
 
 fn agy() -> Checked {
     check_reader_and_growth(&agy_home::Home::pinned().reader())
+}
+
+fn copilot() -> Checked {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/copilot/1.0.129");
+    check_reader(&CopilotReader::new(home))
 }
 
 fn gemini() -> Checked {
@@ -38,9 +45,12 @@ fn gemini() -> Checked {
 }
 
 fn opencode() -> Checked {
-    use opencode_home::{Home, V1, V2};
-    check_reader(&Home::recorded(V1).reader());
-    check_reader(&Home::recorded(V2).reader())
+    use opencode_home::{Home, recordings};
+    let mut checked = None;
+    for (version, scenario) in recordings() {
+        checked = Some(check_reader(&Home::scenario(&version, &scenario).reader()));
+    }
+    checked.expect("no recording")
 }
 
 fn pi() -> Checked {

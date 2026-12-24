@@ -1,5 +1,7 @@
 import {
 	decodeEntry,
+	decodeIndexChange,
+	decodeIndexRecord,
 	decodeItem,
 	isNonNegativeSafeInt,
 	isRecord,
@@ -9,6 +11,7 @@ import {
 import type {
 	ControlFrame,
 	Cursor,
+	IndexRecord,
 	Item,
 	TerminalSize,
 } from "./generated/protocol.ts";
@@ -238,6 +241,47 @@ const CONTROL_FRAME_DECODERS: Record<
 			subscription_id: frame.subscription_id,
 			cursor: { epoch: frame.cursor.epoch, seq: frame.cursor.seq },
 			entry,
+		};
+	},
+	environment_index_snapshot_chunk: (frame) => {
+		if (!isU32(frame.subscription_id) || !Array.isArray(frame.records)) {
+			return undefined;
+		}
+		const records: IndexRecord[] = [];
+		for (const rawRecord of frame.records) {
+			const decoded = decodeIndexRecord(rawRecord);
+			if (decoded === undefined) {
+				return undefined;
+			}
+			records.push(decoded);
+		}
+		return {
+			type: "environment_index_snapshot_chunk",
+			subscription_id: frame.subscription_id,
+			records,
+		};
+	},
+	environment_index_snapshot_end: (frame) =>
+		isU32(frame.subscription_id) && isCursor(frame.cursor)
+			? {
+					type: "environment_index_snapshot_end",
+					subscription_id: frame.subscription_id,
+					cursor: { epoch: frame.cursor.epoch, seq: frame.cursor.seq },
+				}
+			: undefined,
+	environment_index_change: (frame) => {
+		if (!isU32(frame.subscription_id) || !isCursor(frame.cursor)) {
+			return undefined;
+		}
+		const change = decodeIndexChange(frame.change);
+		if (change === undefined) {
+			return undefined;
+		}
+		return {
+			type: "environment_index_change",
+			subscription_id: frame.subscription_id,
+			cursor: { epoch: frame.cursor.epoch, seq: frame.cursor.seq },
+			change,
 		};
 	},
 	terminal_resync: (frame) =>

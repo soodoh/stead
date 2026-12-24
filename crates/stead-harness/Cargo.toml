@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # `bundled` compiles SQLite in, so reading a Harness's database never depends on the host's.
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -15,6 +16,12 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 tokio = { version = "1.55.0", default-features = false, features = ["io-util"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v5"] }
+# Copilot's `workspace.yaml`.
+yaml-rust2 = { version = "0.13.2", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# Whether the process that holds a Harness session is alive.
+libc = "0.2.192"
 
 [dev-dependencies]
 # `tests/readers.rs` finds the reader impls in `src`.
