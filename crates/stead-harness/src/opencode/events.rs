@@ -410,6 +410,9 @@ impl Teller<'_> {
                         step.imported_stop_at()
                     }
                 });
+                // Whether this is a prompt sent before the run ended that no step has followed.
+                let unanswered =
+                    is_prompt(&message.body) && run_end.is_some_and(|end| message.created < end);
                 let ends = woken
                     || match next_in_turn {
                         Some(next) if is_prompt(&next.body) => {
@@ -432,10 +435,14 @@ impl Teller<'_> {
                                 }
                             }
                         }
+                        // The import writes no marker, so one after a prompt that joined the run
+                        // of a step that failed or was aborted is from a later run of 2.x's that
+                        // added no prompt or step, such as a manual compaction.
+                        Some(next) if matches!(next.body, Body::Idle(_)) => {
+                            unanswered && last_step.is_some_and(|step| step.error.is_some())
+                        }
                         Some(_) => false,
                         None => {
-                            let unanswered = is_prompt(&message.body)
-                                && run_end.is_some_and(|end| message.created < end);
                             self.is_over()
                                 || !self.source.being_written
                                     && (answered || unanswered || self.is_prompted_past())
