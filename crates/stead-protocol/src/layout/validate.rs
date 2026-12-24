@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::{LayoutNode, MAX_SPLIT_DEPTH, TabId, TabKind, TerminalId, ThreadLayout};
+use super::{LayoutNode, MAX_SPLIT_DEPTH, TabId, TerminalId, ThreadLayout};
 
 /// A rule a [`ThreadLayout`] breaks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,8 +60,9 @@ impl ThreadLayout {
     /// `allowed` checks what the document can't show: that a Terminal is this Thread's and
     /// isn't ephemeral. A caller that can't tell passes `|_| true`.
     ///
-    /// The types keep the rest: the conversation Pane holds one Terminal and can't split, a
-    /// terminal Tab has at least one Pane, and no Tab can be a conversation Tab.
+    /// The types keep the rest: the conversation Pane holds one Terminal and can't split, and
+    /// a terminal Tab has at least one Pane. Of a Tab of an unknown kind, only the id is
+    /// checked.
     pub fn validate(
         &self,
         mut allowed: impl FnMut(&TerminalId) -> bool,
@@ -71,8 +72,9 @@ impl ThreadLayout {
             if !tabs.insert(&tab.id) {
                 return Err(LayoutViolation::DuplicateTab(tab.id.clone()));
             }
-            let TabKind::Terminal { root, .. } = &tab.kind;
-            validate_node(root, &tab.id, 0)?;
+            if let Some(root) = tab.root() {
+                validate_node(root, &tab.id, 0)?;
+            }
         }
         let mut terminals = HashSet::new();
         for terminal in self.terminals() {

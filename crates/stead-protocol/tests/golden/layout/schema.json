@@ -99,10 +99,9 @@
 			"type": "object"
 		},
 		"Tab": {
-			"description": "A Tab other than the conversation Tab.",
-			"oneOf": [
+			"anyOf": [
 				{
-					"description": "One or more Panes.",
+					"description": "One or more Panes. Each shows a Terminal and nothing else: a Tab that mixes Terminals\nwith anything else will be a new kind.",
 					"properties": {
 						"kind": {
 							"const": "terminal",
@@ -119,8 +118,23 @@
 					},
 					"required": ["kind", "root"],
 					"type": "object"
+				},
+				{
+					"description": "A kind this build doesn't know. Its Tab encodes back to the JSON it came from, and\nclients show it as a placeholder.",
+					"properties": {
+						"kind": {
+							"description": "The kind name, which is none of the other kinds'.",
+							"not": {
+								"const": "terminal"
+							},
+							"type": "string"
+						}
+					},
+					"required": ["kind"],
+					"type": "object"
 				}
 			],
+			"description": "A Tab other than the conversation Tab.",
 			"properties": {
 				"id": {
 					"$ref": "#/$defs/TabId",

@@ -106,6 +106,10 @@ _Avoid_: favourite, star
 Marking a **Thread** as done, by hand or automatically once it goes quiet or its work ends. An archived **Thread** leaves the active list and keeps no **Terminals** or **Background work**, but stays searchable, and a new message makes it active again.
 _Avoid_: settle, close, complete, hide, delete (deleting removes the **Thread** for good)
 
+**Owned pull request**:
+A pull request that a **Thread** exists to deliver or review, so the Thread is archived once it merges or closes. Every other pull request linked to the Thread is only context.
+_Avoid_: linked pull request (when you mean an owned one)
+
 **Draft**:
 Text written in a **Thread**'s composer but not yet sent, kept per Thread. A new Thread with no message yet is an empty draft.
 _Avoid_: unsent message, pending prompt
