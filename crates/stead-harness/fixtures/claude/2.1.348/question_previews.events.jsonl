@@ -1,32 +1,37 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Does the description of your question tool say in which format the content of a preview is rendered? Reply with the name of that format only, or with the word unstated."}]}
 {"type":"reasoning_started","reasoning_id":"msg_0001:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"m checking whether the tool"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" description says what"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" format preview content is rendered"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" in. It does:"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" mark"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'm checking whether the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" t"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ool description states the format the preview"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" is rendered in. It"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" does: the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" preview is rendered as mark"}
 {"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"down in a monospace box"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":". So I'll reply with"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" just the name,"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" \"Markdown.\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":", so the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" answer is markdown."}
 {"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000033"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000031"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
 {"type":"assistant_message_started","message_id":"msg_0001"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"Markd"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"own"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000038"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"Mark"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"down"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000036"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"type":"context_usage","used_tokens":2672}
+{"type":"context_usage","used_tokens":2672,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":0,"cache_write_tokens":2593,"output_tokens":77,"model":"claude-haiku-5-5","cost":{"nanos":362825,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Ask me with your question tool how to print a greeting: Python or Rust, one answer. Give each option a preview: a short code snippet that does it. Then reply with my answer and nothing else."}]}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000108"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"AskUserQuestion","tool_kind":"other","input":{"questions":[{"question":"How do you want to print a greeting: Python or Rust?","header":"Language","multiSelect":false,"options":[{"label":"Python","description":"Print a greeting with Python's print function.","preview":"print(\"Hello, world!\")"},{"label":"Rust","description":"Print a greeting with Rust's println! macro.","preview":"fn main() {\n    println!(\"Hello, world!\");\n}"}]}]},"title":"AskUserQuestion"}
-{"type":"question_asked","request_id":"102195fc-1539-419c-9ecd-3b408b29671f","call_id":"toolu_0001","questions":[{"id":"1","header":"Language","text":"How do you want to print a greeting: Python or Rust?","options":[{"id":"1","label":"Python","description":"Print a greeting with Python's print function.","preview":"print(\"Hello, world!\")"},{"id":"2","label":"Rust","description":"Print a greeting with Rust's println! macro.","preview":"fn main() {\n    println!(\"Hello, world!\");\n}"}],"multi_select":false,"free_text":true,"required":false}],"blocking":true}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000112"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Your questions have been answered: \"How do you want to print a greeting: Python or Rust?\"=\"Rust\". You can now continue with these answers in mind."}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000112"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Your questions have been answered: \"How do you want to print a greeting: Python or Rust?\"=\"Rust\". You can now continue with these answers in mind."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000103"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"AskUserQuestion","tool_kind":"other","input":{"questions":[{"question":"How do you want to print a greeting?","header":"Language","multiSelect":false,"options":[{"label":"Python","description":"Print a greeting using Python.","preview":"```python\nprint(\"Hello, world!\")\n```"},{"label":"Rust","description":"Print a greeting using Rust.","preview":"```rust\nfn main() {\n    println!(\"Hello, world!\");\n}\n```"}]}]},"title":"AskUserQuestion"}
+{"type":"question_asked","request_id":"32e57fd7-0f3b-4777-8ac6-423d0442eec5","call_id":"toolu_0001","questions":[{"id":"1","header":"Language","text":"How do you want to print a greeting?","options":[{"id":"1","label":"Python","description":"Print a greeting using Python.","preview":"```python\nprint(\"Hello, world!\")\n```"},{"id":"2","label":"Rust","description":"Print a greeting using Rust.","preview":"```rust\nfn main() {\n    println!(\"Hello, world!\");\n}\n```"}],"multi_select":false,"free_text":true,"required":false}],"blocking":true}
+{"type":"context_usage","used_tokens":2944,"window_tokens":1000000}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000107"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Your questions have been answered: \"How do you want to print a greeting?\"=\"Rust\". You can now continue with these answers in mind."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000107"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Your questions have been answered: \"How do you want to print a greeting?\"=\"Rust\". You can now continue with these answers in mind."}
 {"type":"assistant_message_started","message_id":"msg_0003"}
 {"type":"assistant_text_delta","message_id":"msg_0003","delta":"Rust"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000117"},"type":"assistant_message_finished","message_id":"msg_0003"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000112"},"type":"assistant_message_finished","message_id":"msg_0003"}
+{"type":"context_usage","used_tokens":2994,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":6,"cache_read_tokens":5325,"cache_write_tokens":394,"output_tokens":213,"model":"claude-haiku-5-5","cost":{"nanos":209600,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
