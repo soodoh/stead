@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/outline.rs
+---
+" Environment   Project                                      "
+"                                                            "
+"  ▾ Threads                                               2 "
+"    ● Follow-up                                       steer "
+"›   ● Model                                            opus "
+"      Which model a new Thread of this Project starts with, "
+"      unless its profile names one.                         "
+"      Set in the Project.                                   "
+"                                                            "
+"  ▸ Terminals                                             1 "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"  Enter open model · o override                             "

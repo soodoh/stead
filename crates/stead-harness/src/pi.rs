@@ -961,7 +961,9 @@ impl PiAdapter {
 
     fn open_dialog(&mut self, id: String, ask: Ask) {
         // An aborted tool may go on to its next question, and pi can't stop before it is answered.
-        if self.interrupting || !self.interrupted.is_empty() {
+        // pi doesn't say which prompt a dialog is for, so once a newer message waits for pi, the
+        // user gets to see it.
+        if self.interrupting || !self.interrupted.is_empty() && !self.awaits_newer_message() {
             return self.write_own(&wire::cancel_dialog(&id));
         }
         self.emit(None, ask.event(&id));
@@ -1433,6 +1435,13 @@ impl PiAdapter {
     fn awaits_interrupted_start(&self) -> bool {
         let mut prompts = self.prompts.iter();
         prompts.any(|p| !p.answered && !p.is_overdue && self.interrupted.contains(&p.command_id))
+    }
+
+    /// Whether pi has yet to answer a message that it was sent and the interrupt didn't come
+    /// after.
+    fn awaits_newer_message(&self) -> bool {
+        let mut prompts = self.prompts.iter();
+        prompts.any(|p| !p.answered && !self.interrupted.contains(&p.command_id))
     }
 
     /// Whether pi is running or may be preparing to.

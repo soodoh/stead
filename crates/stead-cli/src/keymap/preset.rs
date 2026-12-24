@@ -133,6 +133,10 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (LISTS_AND_POPUPS, "Up", Action::SelectPrevious),
     (LISTS_AND_POPUPS, "Enter", Action::Open),
     (FOLDING_LISTS, "z", Action::Fold),
+    (&[Context::Page], "Tab", Action::NextPageTab),
+    (&[Context::Page], "Right", Action::NextPageTab),
+    (&[Context::Page], "S-Tab", Action::PreviousPageTab),
+    (&[Context::Page], "Left", Action::PreviousPageTab),
     (&[Context::Sidebar], "D", Action::ArchiveOrDeleteThread),
     (&[Context::Popup], "Esc", Action::Close),
     (&[Context::Conversation], "g g", Action::SelectFirst),
@@ -156,6 +160,9 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
 /// `C-w w` is vim's own key for the next window. In INSERT, `C-w` is for editing.
 const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[
     (VIM_REGIONS, "C-c", Action::Cancel),
+    (&[Context::Conversation], "i", Action::FocusComposer),
+    (&[Context::Page], "L", Action::NextPageTab),
+    (&[Context::Page], "H", Action::PreviousPageTab),
     (
         &[
             Context::Sidebar,

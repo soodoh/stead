@@ -1,11 +1,12 @@
 //! Golden JSON for the request envelope: `request` and `response`, with a result or a typed
-//! error.
+//! error. Also of the record that says what is wrong with Steady's settings.
 
 use serde_json::{Value, json};
 use stead_protocol::ControlFrame;
 use stead_protocol::request::{
     ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
 };
+use stead_protocol::settings::SettingsStatus;
 
 /// Asserts that `frame` is exactly `golden` on the wire, both ways.
 fn assert_golden(frame: ControlFrame, golden: Value) {
@@ -92,6 +93,56 @@ fn a_response_carries_the_request_id_and_a_result() {
             "result": { "type": "test_incremented", "count": 2 },
         }),
     );
+}
+
+#[test]
+fn a_settings_schema_request_is_answered_with_the_schema() {
+    assert_golden(
+        ControlFrame::Request(Request {
+            id: 7,
+            client_request_id: None,
+            body: RequestBody::SettingsSchema,
+        }),
+        json!({ "type": "request", "id": 7, "body": { "type": "settings_schema" } }),
+    );
+    assert!(!RequestBody::SettingsSchema.mutates());
+    let schema = json!({ "type": "object", "properties": {} });
+    assert_golden(
+        ControlFrame::Response(Response {
+            id: 7,
+            outcome: Outcome::Result(ResponseBody::SettingsSchema {
+                schema: schema.clone(),
+            }),
+        }),
+        json!({
+            "type": "response",
+            "id": 7,
+            "result": { "type": "settings_schema", "schema": schema },
+        }),
+    );
+}
+
+#[test]
+fn a_settings_status_says_what_is_wrong_and_where() {
+    let status = SettingsStatus {
+        file: "/home/me/.config/stead/steady.toml".to_owned(),
+        line: Some(3),
+        message: "unknown variant `loud`".to_owned(),
+    };
+    let golden = json!({
+        "file": "/home/me/.config/stead/steady.toml",
+        "line": 3,
+        "message": "unknown variant `loud`",
+    });
+    assert_eq!(serde_json::to_value(&status).unwrap(), golden);
+    assert_eq!(
+        serde_json::from_value::<SettingsStatus>(golden).unwrap(),
+        status
+    );
+    let nowhere = json!({ "file": "/f", "message": "it can't be read" });
+    let status: SettingsStatus = serde_json::from_value(nowhere.clone()).unwrap();
+    assert_eq!(status.line, None);
+    assert_eq!(serde_json::to_value(&status).unwrap(), nowhere);
 }
 
 #[test]

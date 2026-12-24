@@ -92,6 +92,7 @@ All of these are **[docs]**.
 - **Tools:** an extension learns the mode (`tui`, `rpc`, `json` or `print`) only with `session_start`, not while it loads. **[docs]** 1.10.0
 - **Questions:** pi has no question tool. Extensions can open four blocking dialogs: `select`, `confirm`, `input` and `editor`. A `select` option is a plain string. **[docs]**
 - **Questions:** a dialog can have a timeout, after which pi answers it itself. **[docs]**
+- **Questions:** a dialog's request has its own id and nothing that names the prompt or Turn it is for. **[docs]** 1.10.0
 - **Questions:** a dialog that gets the tool's `signal` closes when the agent is aborted. Nothing on the wire says so until the tool call ends. **[docs]** 1.10.0
 - **Turns:** wait for `agent_settled`. Retries, compaction and queued messages can follow `agent_end`. **[docs]**
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
@@ -115,7 +116,9 @@ Seen in the session files of Copilot CLI 1.0.129, with a scripted model. The scr
 - **Turns:** `assistant.turn_start` and `turn_end` frame one call of the model. `turnId` counts them from `"0"` for each message, and from `"0"` again when Copilot wakes the agent for finished background work, after a `system.notification`. **[tested]** 1.0.129
 - **Turns:** after a reply that the output limit cuts off, Copilot calls the model again with the next `turnId`, and logs no `user.message` for its request to continue. A cut-off call of only reasoning logs no `assistant.message`. After a few cut-offs in a row (three, in these runs) Copilot stops with no `session.error`, and the last call logs an `assistant.message` even if it holds only reasoning. **[tested]** 1.0.129
 - **Turns:** a reply of only reasoning that wasn't cut off ends the Turn. **[tested]** 1.0.129
-- **Background work:** a background Subagent that has finished gets a second `subagent.completed`, with `cancelled: true`, when its session shuts down. **[tested]** 1.0.129
+- **Background work:** when the `--headless` server ends because its input closed, a background Subagent gets a `subagent.completed` with `cancelled: true`, even one that had already finished and so has one without it. `session.destroy` logged none, not even for a Subagent that was still running. **[tested]** 1.0.129
+- **Background work:** a finished background Subagent that `write_agent` sends more work logs only records of its own, from a `user.message` with `turnId` `"0"`. It logs no new `subagent.started`, and no `subagent.completed` when that work finishes; work that fails logs `subagent.failed`. A cut-off reply in that work goes on with `turnId` `"1"`, as in a Turn. **[tested]** 1.0.129
+- **Background work:** the parent gets a `system.notification` of kind `agent_idle` when a background Subagent goes idle, but none when it was waiting for it in `read_agent`. **[tested]** 1.0.129
 - **Steering:** a queued message is still delivered after a model call fails for good, with `delivery: "queued"`. So is one sent to steer that call (`mode: "immediate"`), whose reply's `originatingMessageId` then names the failed message. **[tested]** 1.0.129
 - **Hooks:** an `agentStop` hook that blocks has its reason logged as a `user.message` with that `content` and `delivery: "queued"`. It doesn't run after a fatal `session.error`. **[tested]** 1.0.129
 - **Hooks:** a `subagentStop` hook that blocks has its reason logged as a `user.message` of the Subagent with `source: "system"` and empty `content`; the reason is in `transformedContent`. Its `hook.start` and `hook.end` carry no `agentId`. **[tested]** 1.0.129

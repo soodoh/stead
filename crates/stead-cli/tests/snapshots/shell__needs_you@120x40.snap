@@ -1,14 +1,14 @@
 ---
 source: crates/stead-cli/tests/shell.rs
 ---
-" All Projects ▾          ● local │ All Projects / Needs you                                                             "
+" All Projects ▾          ● local │ ≡ All Projects / Needs you                                                           "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
-" ⌕ Command Palette               │┃ ◆ steady.toml is broken                                                             "
-" + New thread                A-n │┃ ◆ Run `git push --tags`?                                                         2h "
-"▌◆ Needs you                   2 │┃   Cut the first release and write its notes for everyone                            "
+" ⌕ Command Palette               │┃   ▾ Approvals                                                                    1  "
+" + New thread                A-n │┃ ›   ◆ Run `git push --tags`?                                                    2h  "
+"▌◆ Needs you                   2 │┃       Cut the first release and write its notes for everyone                        "
 "                                 │┃                                                                                     "
-"  New thread                 4h │┃                                                                                     "
-"   󰷉 Draft · local · stead       │┃                                                                                     "
+"  New thread                 4h │┃   ▾ Settings errors                                                              1  "
+"   󰷉 Draft · local · stead       │┃     ◆ steady.toml is broken                                                         "
 "                                 │┃                                                                                     "
 " π Cut the first release a… 󰐃 2h │┃                                                                                     "
 "   ◆ Needs you · local · … #57 ◆ │┃                                                                                     "
@@ -39,5 +39,5 @@ source: crates/stead-cli/tests/shell.rs
 " ⇅ Pull requests                 │┃                                                                                     "
 " ◎ Issues                        │┃                                                                                     "
 " ▤ Usage                         │┃                                                                                     "
-" ⚙ Settings                      │┃                                                                                     "
+" ⚙ Settings                      │┃   Enter open its Thread                                                             "
 " All Projects  ● local  config.toml: line 2: invalid type: string "yes", expected a boolean        PREFIX  ◆ 2  F1 keys "
