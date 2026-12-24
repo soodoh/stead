@@ -9,7 +9,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::GUTTER;
 use super::folding::{Layout, between, created, is_done, is_request};
-use super::rows::{Row, boxed, cut};
+use super::hyperlink::{self, Link};
+use super::rows::{Row, boxed, cut, cut_linked};
 use super::tool_calls::{Call, status_mark};
 use crate::text::{duration, one_line, truncate};
 
@@ -25,6 +26,8 @@ pub(super) struct Subagent {
     status: ItemStatus,
     /// What it does now, or what it reported once it is done.
     activity: String,
+    /// The links in `activity`.
+    links: Vec<Link>,
     model: Option<String>,
     /// In milliseconds.
     time: Option<i64>,
@@ -70,17 +73,19 @@ impl Subagent {
                 .filter(|it| it.scope.as_ref() == Some(subagent_id));
             own.any(|it| is_request(it) && it.resolution.is_none())
         };
-        let activity = if is_done {
-            inside.rev().find_map(result)
+        let (activity, links) = if is_done {
+            inside.rev().find_map(result).map(said).unwrap_or_default()
         } else if is_asking() {
-            Some("Waiting for you".to_owned())
+            said("Waiting for you".to_owned())
         } else {
-            inside.rev().find_map(doing).or(Some("Starting".to_owned()))
+            let doing = inside.rev().find_map(doing);
+            doing.unwrap_or_else(|| said("Starting".to_owned()))
         };
         Some(Self {
             name: one_line(description.trim()),
             status: *status,
-            activity: activity.unwrap_or_default(),
+            activity,
+            links,
             model: model.as_deref().map(one_line),
             time: between(created(item), until),
         })
@@ -131,21 +136,29 @@ impl Subagent {
         }
         let name = truncate(&self.name, room(&aside)).bold();
         let label = (!aside.is_empty()).then(|| (aside.dim(), None));
-        let activity = cut(&self.activity, Style::new().dim(), width.saturating_sub(4));
+        let (style, links) = (Style::new().dim(), self.links.clone());
+        let activity = cut_linked(&self.activity, links, style, width.saturating_sub(4));
         let border = Style::new().fg(Color::Yellow);
         boxed(name, label, vec![activity], border, width)
     }
 }
 
-/// What a Subagent does while this is the last thing that it did.
-fn doing(item: &Item) -> Option<String> {
-    Some(match &item.kind {
+/// `text`, and the links to the web addresses that it says.
+fn said(text: String) -> (String, Vec<Link>) {
+    let links = hyperlink::in_line(&text);
+    (text, links)
+}
+
+/// What a Subagent does while this is the last thing that it did, and the links in that.
+fn doing(item: &Item) -> Option<(String, Vec<Link>)> {
+    Some(said(match &item.kind {
         ItemKind::Reasoning { .. } => "Thinking".to_owned(),
         ItemKind::AssistantMessage { .. } => "Writing its reply".to_owned(),
+        // The call's row knows its links better than its text says them.
         ItemKind::ToolCall { .. } => {
             let row = Call::of(item)?.summary(usize::MAX);
             let text = row.line.spans.iter().map(|span: &Span<'_>| &*span.content);
-            text.collect()
+            return Some((text.collect(), row.links));
         }
         ItemKind::SubagentStarted {
             description,
@@ -153,7 +166,7 @@ fn doing(item: &Item) -> Option<String> {
             ..
         } => format!("Waiting for {}", one_line(description.trim())),
         _ => return None,
-    })
+    }))
 }
 
 /// What a Subagent reported, if it is this.
@@ -174,6 +187,7 @@ mod tests {
             name: "Review the change".to_owned(),
             status: ItemStatus::Completed,
             activity: activity.to_owned(),
+            links: Vec::new(),
             model: Some("haiku".to_owned()),
             time: Some(65_000),
         }
