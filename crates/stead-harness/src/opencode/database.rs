@@ -680,11 +680,11 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> B
                 let step: Step = decode(&kind, &data)?;
                 let parts: Vec<Part> = parts.into_iter().chain(step.content).map(v2_part).collect();
                 // A step 2.x imported from 1.x keeps its own error and its calls', and no marker
-                // ends its Turn. 2.x keeps 1.x's words for a dismissed question in its own steps, which it
-                // fails and follows with a marker.
+                // ends its Turn.
                 let turned_down_at = turned_down_at(&data, &parts);
-                // 1.x's row shows that a step was imported, whatever stopped it. Without the
-                // row, an error may be 2.x's own, which it gives a step of its own that it stops.
+                // 1.x's row shows that a step was imported, whatever stopped it. Without the row,
+                // an error may be 2.x's own: it fails a step that it stops, also for a dismissed
+                // question, for which it keeps 1.x's words, and then writes a marker.
                 let imported_stop = if dated_by_1x {
                     (turned_down_at.is_some() || step.error.is_some())
                         .then_some(ImportedStop::ByStep)
