@@ -5,10 +5,12 @@ pub mod claude;
 pub mod process;
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -127,6 +129,12 @@ impl Home {
 
     /// A client that is connected to the Steady on this home, and the Environment id it met.
     pub fn connect(&self) -> (Client, Ulid) {
+        self.connect_while(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Like [`connect`](Self::connect), but once the client has lost the connection, it finds
+    /// Steady again only while `online` is set.
+    pub fn connect_while(&self, online: Arc<AtomicBool>) -> (Client, Ulid) {
         let socket = self.paths().socket();
         let backoff = Backoff {
             initial: Duration::from_millis(10),
@@ -135,7 +143,12 @@ impl Home {
         let client = Client::with_dialer(
             ClientConfig::local(build(), ClientKind::Stead),
             backoff,
-            move || Connection::unix(std::os::unix::net::UnixStream::connect(&socket)?),
+            move || {
+                if !online.load(Ordering::SeqCst) {
+                    return Err(io::ErrorKind::NetworkUnreachable.into());
+                }
+                Connection::unix(UnixStream::connect(&socket)?)
+            },
         );
         let ClientEvent::Connected { environment_id } = next_event(&client) else {
             panic!("the first event is the connection");
@@ -276,19 +289,21 @@ impl Requests for Say {
             format!("message {seq}")
         };
         let entry = thread_log::append(tx, &thread_id(), message(seq, text, now))?;
-        if self
-            .failures
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
+        if take_one(&self.failures) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(Outcome::Result(ResponseBody::TestIncremented {
             count: entry.seq,
         }))
     }
+}
+
+/// Counts `left` down by one, and returns whether there was one left.
+pub fn take_one(left: &AtomicUsize) -> bool {
+    left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+        left.checked_sub(1)
+    })
+    .is_ok()
 }
 
 fn message(seq: u64, text: String, now: Timestamp) -> NewEntry {
