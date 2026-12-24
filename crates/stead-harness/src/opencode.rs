@@ -30,14 +30,20 @@
 //!   `bash` reads as a command.
 //! - In 1.x, a compaction that opencode starts itself is part of the Turn. Until it writes its
 //!   summary, its summary step ends or holds open the Turn as another step would, with none of
-//!   its text told. One that the user asked for is part of no Turn, unless a later run does it
-//!   again for a prompt, as 1.x does with one that was stopped. 2.x's import leaves out the
-//!   summary step that answers the request. If that step ended without writing a summary, the step
-//!   before the compaction takes its end from 1.x's row of it, so the Turn reads the same: a step
-//!   that overflowed the context, or one that called a tool and had none turned down. Once 2.x has
+//!   its text told. One that the user asked for opens no Turn. It ends one at its summary step if
+//!   the run took the request while it was still going, as during a tool call or an earlier
+//!   compaction, or if it leaves a prompt or report unanswered, as when a run does a stopped
+//!   compaction again. A written summary completes a Turn whose run was still going and got no
+//!   prompt since, and otherwise leaves it interrupted. A summary step that wrote none ends the
+//!   Turn as it ended. After an answer, the Turn ends as the answer did, however the compaction
+//!   ended.
+//! - 2.x's import leaves out the summary step that answers a compaction's request. If that step
+//!   ended without writing a summary, and opencode had started the compaction itself, the step
+//!   before it takes its end from 1.x's row of it, so the Turn reads the same: a step that
+//!   overflowed the context, or one that called a tool and had none turned down. Once 2.x has
 //!   imported the session, an answer's Turn reads as the answer left it, however the compaction
-//!   after it ended. And if opencode died during the compaction after a tool call, the next
-//!   prompt joins that step's Turn.
+//!   after it ended. And the next prompt joins the Turn of a tool call if opencode died during
+//!   the compaction after it, or if the user asked for one during it.
 //! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
 //!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
