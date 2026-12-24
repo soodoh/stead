@@ -442,6 +442,14 @@ pub(super) fn is_sent_over_sdk(value: &Value) -> bool {
     value["promptSource"] == "sdk"
 }
 
+/// Whether the record says where the user sent the prompt from. Versions before about 2.1.170 never
+/// say it.
+pub(super) fn is_sent_by_user(value: &Value) -> bool {
+    value["promptSource"]
+        .as_str()
+        .is_some_and(|source| source != "system")
+}
+
 /// Whether the record is Claude Code saying that there is nothing to say.
 pub(super) fn is_placeholder_reply(value: &Value) -> bool {
     value["message"]["model"] == "<synthetic>"

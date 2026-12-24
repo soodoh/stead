@@ -555,13 +555,16 @@ fn a_notification_the_user_quotes_stays_in_their_message() {
         format!("What is this?\n{note}"),
         format!("{note}\nWhat is this?"),
         note.clone(),
+        STOPPED_ONE.to_owned(),
     ] {
         let mut typed = prompt("u2", 6, &text);
         typed["origin"] = json!({"kind": "human"});
+        let mut with_source = prompt("u2", 6, &text);
+        with_source["promptSource"] = json!("typed");
         // Claude Code names no origin for what comes over the SDK or while it is working.
         for message in [
             typed,
-            written_by("2.1.353", prompt("u2", 6, &text)),
+            with_source,
             written_by("2.1.353", over_sdk(prompt("u2", 6, &text))),
             written_by("2.1.353", queued("x1", "u2", 6, &text)),
             written_by("2.1.100", queued("x1", "u2", 6, &text)),
@@ -573,6 +576,160 @@ fn a_notification_the_user_quotes_stays_in_their_message() {
             );
         }
     }
+}
+
+/// What Claude Code 2.1.70 to 2.1.330 told Claude when the user stopped every Subagent.
+const STOPPED_ONE: &str = "Background agent \"One\" was stopped by the user.";
+
+#[test]
+fn a_notification_that_a_fork_copied_ends_its_subagent() {
+    let note = task_notification("abc", "completed", "Good");
+    let later = task_notification("def", "failed", "Bad");
+    // Claude Code 2.1.74 to 2.1.270 put their own version on what `--fork-session` copies. The
+    // notification can be older than the origins.
+    for version in ["2.1.112", "2.1.150", "2.1.200", "2.1.353"] {
+        let mut in_blocks = prompt("n2", 7, "");
+        in_blocks["message"]["content"] = json!([{"type": "text", "text": later}]);
+        assert_eq!(
+            read_after_background_work(vec![
+                written_by(version, prompt("n1", 6, &note)),
+                written_by(version, in_blocks),
+            ]),
+            ["ended toolu_1 completed @n1", "ended toolu_2 failed @n2"],
+            "{version}"
+        );
+        // Several that an old version joined.
+        let joined = prompt("n1", 6, &format!("{note}\n{later}"));
+        assert_eq!(
+            read_after_background_work(vec![written_by(version, joined)]),
+            ["ended toolu_1 completed @n1", "ended toolu_2 failed @n1"],
+            "{version}"
+        );
+        // Nobody can tell an old joined message from a question about a notification.
+        let question = format!("What is this?\n{note}");
+        let lines =
+            read_after_background_work(vec![written_by(version, prompt("u2", 6, &question))]);
+        assert_eq!(lines[1], format!("user {question} @u2"), "{version}");
+    }
+}
+
+/// `record` as a notification that names its origin.
+fn named(mut record: Value) -> Value {
+    record["origin"] = json!({"kind": "task-notification"});
+    record
+}
+
+/// `text` as a notification that came while Claude was working.
+fn notified_while_working(uuid: &str, second: u32, text: &str) -> Value {
+    let mut record = queued(uuid, "", second, text);
+    record["attachment"]["commandMode"] = json!("task-notification");
+    record
+}
+
+#[test]
+fn stopping_every_subagent_ends_those_that_the_note_names() {
+    let both = ["ended toolu_1 stopped @n1", "ended toolu_2 stopped @n1"];
+    for (version, text, ended) in [
+        (
+            "2.1.62",
+            "Background agent \"One\" was killed by the user.",
+            &both[..1],
+        ),
+        (
+            "2.1.62",
+            "2 background agents were killed by the user: \"One\", \"Two\".",
+            &both[..],
+        ),
+        ("2.1.80", STOPPED_ONE, &both[..1]),
+        (
+            "2.1.80",
+            "2 background agents were stopped by the user: \"One\", \"Two\".",
+            &both[..],
+        ),
+        // One that a later version copied into a Fork.
+        ("2.1.200", STOPPED_ONE, &both[..1]),
+        // What 2.1.300 to 2.1.330 can write instead, always with an origin.
+        (
+            "2.1.330",
+            "1 background agent was interrupted by the user and parked: \"One\". Progress is preserved; resume an agent by sending it a message.",
+            &both[..1],
+        ),
+        (
+            "2.1.330",
+            "1 background agent was interrupted by the user and parked: \"One\". Progress is preserved; resume an agent by sending it a message. 1 background task was stopped by the user: \"Two\".",
+            &both[..],
+        ),
+        (
+            "2.1.330",
+            "2 background tasks were stopped by the user: \"One\", \"Two\".",
+            &both[..],
+        ),
+    ] {
+        let mut in_blocks = prompt("n1", 6, "");
+        in_blocks["message"]["content"] = json!([{"type": "text", "text": text}]);
+        for record in [
+            prompt("n1", 6, text),
+            in_blocks,
+            named(prompt("n1", 6, text)),
+            notified_while_working("n1", 6, text),
+        ] {
+            let record = written_by(version, record);
+            assert_eq!(
+                read_after_background_work(vec![record.clone()]),
+                ended,
+                "{record}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_subagent_that_was_not_stopped_with_the_others_ends_with_its_own_notification() {
+    // It had finished by itself, but Claude is told after the user stopped the others.
+    let note = task_notification("def", "completed", "Good");
+    assert_eq!(
+        read_after_background_work(vec![
+            named(prompt("n1", 6, STOPPED_ONE)),
+            named(prompt("n2", 7, &note)),
+        ]),
+        ["ended toolu_1 stopped @n1", "ended toolu_2 completed @n2"]
+    );
+}
+
+#[test]
+fn a_message_about_stopped_subagents_is_the_users() {
+    for text in [
+        format!("What does this mean? {STOPPED_ONE}"),
+        format!("{STOPPED_ONE} Start it again."),
+        "2 background agents were stopped by the user: why?".to_owned(),
+    ] {
+        assert_eq!(
+            read_after_background_work(vec![written_by("2.1.80", prompt("u2", 6, &text))]),
+            ["turn_started @u2".to_owned(), format!("user {text} @u2")]
+        );
+    }
+    // No version wrote it yet.
+    let lines =
+        read_after_background_work(vec![written_by("2.1.10", prompt("u2", 6, STOPPED_ONE))]);
+    assert_eq!(lines[1], format!("user {STOPPED_ONE} @u2"));
+}
+
+#[test]
+fn what_claude_code_told_claude_without_an_origin_is_not_the_users_message() {
+    let hook = "<system-reminder>\nStop hook blocking error from command \"check.sh\": Tests fail\n</system-reminder>";
+    let planned = task_notification("abc", "failed", "");
+    let planned = format!(
+        "{planned}\nThe remote Ultraplan session did not produce a plan (timed out). Inspect the session at https://example.com and tell the user to retry locally with plan mode."
+    );
+    let lines = read_after_background_work(vec![
+        written_by("2.1.80", prompt("n1", 6, hook)),
+        written_by(
+            "2.1.75",
+            prompt("n2", 7, "Ultraplan completed. Call ExitPlanMode now."),
+        ),
+        written_by("2.1.72", prompt("n3", 8, &planned)),
+    ]);
+    assert_eq!(lines, ["ended toolu_1 failed @n3"]);
 }
 
 #[test]
@@ -632,7 +789,7 @@ fn a_notification_that_an_sdk_session_stored_without_an_origin_ends_its_subagent
     }
 }
 
-/// How the two Subagents ended, the second as failed, when Claude Code `version` wrote `written`
+/// What the first Subagent answered and why the second failed, when Claude Code `version` wrote `written`
 /// as the result and in the summary.
 fn told_by(version: &str, written: &str, while_working: bool) -> (Option<String>, Option<String>) {
     let home = Home::new();
@@ -696,6 +853,18 @@ fn what_a_notification_tells_is_what_the_subagent_wrote() {
                 "{version}"
             );
         }
+    }
+}
+
+#[test]
+fn what_was_never_escaped_stays_as_it_is_in_a_fork() {
+    // A Fork of a later version copied them, and put its own version on them.
+    for answer in ["Write &lt;b&gt; for <b>", "a > b, not a &gt; b"] {
+        let error = format!("Agent \"Bg\" failed: {answer}");
+        assert_eq!(
+            told_by("2.1.150", answer, false),
+            (Some(answer.to_owned()), Some(error)),
+        );
     }
 }
 

@@ -16,7 +16,7 @@ use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 use crate::tool_output::output_text;
 
-use super::notification::{Format, Notification};
+use super::notification::{Format, Note, Notification, Stopped};
 use super::store::Agent;
 use super::transcript::{self, Record};
 
@@ -81,7 +81,7 @@ pub(super) fn map(
         turn: None,
         reply: None,
         open_calls: Vec::new(),
-        running: BTreeSet::new(),
+        running: BTreeMap::new(),
         launched: BTreeMap::new(),
         runs: BTreeMap::new(),
         run_agents: BTreeMap::new(),
@@ -146,8 +146,8 @@ struct Mapper<'a> {
     reply: Option<Reply>,
     /// Tool calls without a result yet.
     open_calls: Vec<ToolCallId>,
-    /// Subagents that started and haven't finished.
-    running: BTreeSet<SubagentScope>,
+    /// Subagents that started and haven't finished, with their descriptions.
+    running: BTreeMap<SubagentScope, String>,
     /// The call that last started each Subagent in the background, by the Subagent's id.
     launched: BTreeMap<String, ToolCallId>,
     /// The Workflow run that each call started.
@@ -231,11 +231,12 @@ impl Mapper<'_> {
                 .iter()
                 .find_map(|(call, of)| (of == run).then(|| call.clone()));
         }
-        self.running.insert(subagent.clone());
+        let description = agent.meta.description.clone().unwrap_or_default();
+        self.running.insert(subagent.clone(), description.clone());
         let started = EventKind::SubagentStarted {
             subagent,
             call_id,
-            description: agent.meta.description.clone().unwrap_or_default(),
+            description,
             agent_type: agent.meta.agent_type.clone(),
             prompt: None,
         };
@@ -295,12 +296,12 @@ impl Mapper<'_> {
         // Whatever it looks like, what came over the SDK is what the user sent.
         let over_sdk = transcript::is_sent_over_sdk(value);
         let origin = value["origin"]["kind"].as_str();
-        let origin = origin.or(over_sdk.then_some(HUMAN));
-        let (notifications, typed) = self.take_notifications(value, origin, content);
-        if !notifications.is_empty() || origin == Some(NOTIFICATION) {
+        let origin = origin.or(transcript::is_sent_by_user(value).then_some(HUMAN));
+        let (notes, typed) = self.take_notes(value, origin, content);
+        if !notes.is_empty() || origin == Some(NOTIFICATION) {
             self.settle(at);
-            for notification in &notifications {
-                self.notification(at, notification);
+            for note in &notes {
+                self.note(at, note);
             }
         }
         let Some(content) = &typed else {
@@ -335,14 +336,14 @@ impl Mapper<'_> {
         self.prompt(at, prompt_id, typed_content(content));
     }
 
-    /// Splits the content of the message in `record` into the notifications in it and what the
+    /// Splits the content of the message in `record` into Claude Code's notes in it and what the
     /// user typed, if anything. `origin` says who wrote the message, where that is known.
-    fn take_notifications<'v>(
+    fn take_notes<'v>(
         &self,
         record: &Value,
         origin: Option<&str>,
         content: &'v Value,
-    ) -> (Vec<Notification<'v>>, Option<Value>) {
+    ) -> (Vec<Note<'v>>, Option<Value>) {
         let format = Format::of(record);
         match origin {
             Some(NOTIFICATION) => (format.notes(content), None),
@@ -386,9 +387,9 @@ impl Mapper<'_> {
                 origin.or(mode.map(|_| HUMAN))
             }
         };
-        let (notifications, typed) = self.take_notifications(value, origin, &attachment["prompt"]);
-        for notification in &notifications {
-            self.notification(at, notification);
+        let (notes, typed) = self.take_notes(value, origin, &attachment["prompt"]);
+        for note in &notes {
+            self.note(at, note);
         }
         let Some(prompt) = typed.filter(|_| transcript::is_queued_prompt(value)) else {
             return;
@@ -503,10 +504,11 @@ impl Mapper<'_> {
         let input_text = |name: &str| input[name].as_str().map(str::to_owned);
         let starts_subagent =
             matches!(tool_name.as_str(), "Agent" | "Task") || self.calls.contains(call_id.as_str());
+        let description = input_text("description").unwrap_or_default();
         let subagent = starts_subagent.then(|| EventKind::SubagentStarted {
             subagent: call_scope(&call_id),
             call_id: Some(call_id.clone()),
-            description: input_text("description").unwrap_or_default(),
+            description: description.clone(),
             agent_type: input_text("subagent_type"),
             prompt: input_text("prompt"),
         });
@@ -523,7 +525,7 @@ impl Mapper<'_> {
             self.emit(at, EventKind::PlanUpdated { plan });
         }
         if let Some(subagent) = subagent {
-            self.running.insert(call_scope(&call_id));
+            self.running.insert(call_scope(&call_id), description);
             self.emit(at, subagent);
         }
     }
@@ -608,13 +610,37 @@ impl Mapper<'_> {
         outcome: SubagentOutcome,
         result: Option<String>,
     ) {
-        if self.running.remove(&subagent) {
+        if self.running.remove(&subagent).is_some() {
             let finished = EventKind::SubagentFinished {
                 subagent,
                 outcome,
                 result,
             };
             self.emit(at, finished);
+        }
+    }
+
+    fn note(&mut self, at: &At, note: &Note<'_>) {
+        match note {
+            Note::Ended(notification) => self.notification(at, notification),
+            Note::Stopped(stopped) => self.stopped(at, stopped),
+        }
+    }
+
+    /// Ends the Subagents in the background that the user stopped at once.
+    fn stopped(&mut self, at: &At, stopped: &Stopped<'_>) {
+        // One that isn't named can have ended by itself, which its own notification still tells.
+        let ended: Vec<SubagentScope> = self
+            .launched
+            .values()
+            .map(call_scope)
+            .filter(|subagent| {
+                let description = self.running.get(subagent);
+                description.is_some_and(|description| stopped.names(description))
+            })
+            .collect();
+        for subagent in ended {
+            self.finish_subagent(at, subagent, SubagentOutcome::Stopped, None);
         }
     }
 

@@ -2,6 +2,9 @@
 //!
 //! Older versions store them in a record that looks like the user's. When several had queued up,
 //! they joined them into one, together with what the user had typed meanwhile.
+//!
+//! A record's version is not always the one that wrote it. Many versions put their own on the
+//! records that `--fork-session` copies, so a version says only that the writer was no newer.
 
 use serde_json::Value;
 
@@ -11,12 +14,11 @@ use crate::tool_output::output_text;
 /// The first version that stores each note in a record of its own.
 const APART: HarnessVersion = HarnessVersion::new(2, 1, 14);
 
+/// The first version that says so in plain text when the user stops every Subagent.
+const STOPS: HarnessVersion = HarnessVersion::new(2, 1, 53);
+
 /// The first version whose results and summaries have `&`, `<` and `>` escaped.
 const ESCAPED: HarnessVersion = HarnessVersion::new(2, 1, 90);
-
-/// The first version that names the origin of every note it stores. The TUI's have had one since
-/// 2.1.83, but those of a session driven over the SDK have not.
-const NAMED: HarnessVersion = HarnessVersion::new(2, 1, 110);
 
 /// The tag around a note: for anything in the background, or in Claude Code 2.0.60 to 2.0.76, for
 /// a Subagent and for a command.
@@ -33,17 +35,76 @@ const POINTERS: [&str; 2] = [
 ];
 
 /// How what can follow a note, up to the end of the record, begins.
-const ENDINGS: [&str; 3] = [
+const ENDINGS: [&str; 4] = [
     "Last output:\n",
+    "The remote Ultraplan session did not produce a plan",
     "The remote review produced the following findings:",
     "Remote review did not produce output",
 ];
 
-/// One note.
+/// How the other texts begin that Claude Code tells Claude and that can lack an origin.
+const REMARKS: [&str; 2] = [
+    "<system-reminder>\nStop hook blocking error from command ",
+    "Ultraplan completed. Call ExitPlanMode now.",
+];
+
+/// How the text begins and ends that says that the user stopped the only Subagent.
+const ONE_STOPPED: [(&str, &str); 2] = [
+    ("Background agent \"", "\" was killed by the user."),
+    ("Background agent \"", "\" was stopped by the user."),
+];
+
+/// How the text goes on after the number of Subagents that the user stopped. Newer versions can
+/// park them instead, so that a message sets them to work again.
+const SOME_STOPPED: [&str; 6] = [
+    " background agents were killed by the user: \"",
+    " background agents were stopped by the user: \"",
+    " background agent was interrupted by the user and parked: \"",
+    " background agents were interrupted by the user and parked: \"",
+    " background task was stopped by the user: \"",
+    " background tasks were stopped by the user: \"",
+];
+
+/// How such a text can end.
+const SOME_STOPPED_ENDINGS: [&str; 2] = [
+    "\".",
+    "\". Progress is preserved; resume an agent by sending it a message.",
+];
+
+/// What Claude Code told Claude.
+pub(super) enum Note<'a> {
+    /// Something in the background ended.
+    Ended(Notification<'a>),
+    /// The user stopped Subagents.
+    Stopped(Stopped<'a>),
+}
+
+/// The text that says which Subagents the user stopped at once. They get no notification.
+pub(super) struct Stopped<'a>(&'a str);
+
+impl<'a> Stopped<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        let is_one = ONE_STOPPED
+            .iter()
+            .any(|(start, end)| text.starts_with(start) && text.ends_with(end));
+        let counted = text.trim_start_matches(|digit: char| digit.is_ascii_digit());
+        let is_some = counted.len() < text.len()
+            && SOME_STOPPED.iter().any(|start| counted.starts_with(start))
+            && SOME_STOPPED_ENDINGS.iter().any(|end| text.ends_with(end));
+        (is_one || is_some).then_some(Self(text))
+    }
+
+    /// Whether the Subagent with this description is one of them.
+    pub(super) fn names(&self, description: &str) -> bool {
+        self.0.contains(&format!("\"{description}\""))
+    }
+}
+
+/// A note in a tag, which tells how something ended.
 pub(super) struct Notification<'a> {
     /// Without the tag around it.
     text: &'a str,
-    /// Whether its result and summary are escaped.
+    /// Whether its result and summary can be escaped.
     escaped: bool,
 }
 
@@ -78,7 +139,8 @@ impl<'a> Notification<'a> {
     }
 
     fn as_written(&self, text: &str) -> String {
-        if !self.escaped {
+        // A copied note can be from before the version of its record. Escaping leaves neither.
+        if !self.escaped || text.contains(['<', '>']) {
             return text.to_owned();
         }
         // `&` comes last, so that an entity in the text itself stays one.
@@ -101,8 +163,8 @@ impl<'a> Notification<'a> {
 
 const RESULT: &str = "\n<result>";
 
-/// How the version that wrote a record stored notes. A record that names no version counts as a
-/// new one's.
+/// How the version that a record names stored notes. A record that names none counts as a new
+/// one's.
 pub(super) struct Format {
     version: Option<HarnessVersion>,
 }
@@ -120,16 +182,25 @@ impl Format {
     }
 
     /// The notes in the content of a record that is known to hold only them.
-    pub(super) fn notes<'a>(&self, content: &'a Value) -> Vec<Notification<'a>> {
+    pub(super) fn notes<'a>(&self, content: &'a Value) -> Vec<Note<'a>> {
         self.split(content).0
     }
 
     /// Takes the notes out of the content of a record that doesn't say whose it is. Returns them
     /// and what the user said, or `None` when they said nothing.
-    pub(super) fn take<'a>(&self, content: &'a Value) -> (Vec<Notification<'a>>, Option<Value>) {
-        let users = || (Vec::new(), Some(content.clone()));
-        if !self.is_before(&NAMED) {
-            return users();
+    ///
+    /// Content that is all Claude Code's is taken for its own, whatever the version. Up to
+    /// 2.1.109, a session driven over the SDK stored its notes that way, and a Fork made by a
+    /// later version can hold a copy. Only from about 2.1.170 on does a record of the user's say
+    /// that it is, so an older one in which they pasted a note and nothing else is taken for a
+    /// note too.
+    ///
+    /// From 2.1.14 on, a note with other text beside it is one that the user quotes. A copy of a
+    /// record in which an older version joined the two reads that way as well.
+    pub(super) fn take<'a>(&self, content: &'a Value) -> (Vec<Note<'a>>, Option<Value>) {
+        let text = output_text(content);
+        if REMARKS.iter().any(|start| text.starts_with(start)) {
+            return (Vec::new(), None);
         }
         let (notes, left) = self.split(content);
         if notes.is_empty() || self.is_before(&APART) {
@@ -140,12 +211,16 @@ impl Format {
             let left = output_text(&left);
             ENDINGS.iter().any(|ending| left.starts_with(ending))
         });
-        if is_note { (notes, None) } else { users() }
+        if is_note {
+            (notes, None)
+        } else {
+            (Vec::new(), Some(content.clone()))
+        }
     }
 
     /// Splits a message's content, which is a string or an array of blocks, into the notes in it
     /// and the content that is left, or `None` when nothing is.
-    fn split<'a>(&self, content: &'a Value) -> (Vec<Notification<'a>>, Option<Value>) {
+    fn split<'a>(&self, content: &'a Value) -> (Vec<Note<'a>>, Option<Value>) {
         match content {
             Value::String(text) => {
                 let (notes, left) = self.split_text(text);
@@ -174,16 +249,21 @@ impl Format {
     }
 
     /// The notes in `text`, and the text around them, if any.
-    fn split_text<'a>(&self, text: &'a str) -> (Vec<Notification<'a>>, Option<String>) {
+    fn split_text<'a>(&self, text: &'a str) -> (Vec<Note<'a>>, Option<String>) {
+        if !self.is_before(&STOPS)
+            && let Some(stopped) = Stopped::parse(text)
+        {
+            return (vec![Note::Stopped(stopped)], None);
+        }
         let mut notes = Vec::new();
         let mut around = Vec::new();
         let mut rest = text;
         while let Some((before, note, after)) = next(rest) {
             around.push(before);
-            notes.push(Notification {
+            notes.push(Note::Ended(Notification {
                 text: note,
                 escaped: !self.is_before(&ESCAPED),
-            });
+            }));
             rest = without_pointer(after);
         }
         if notes.is_empty() {
