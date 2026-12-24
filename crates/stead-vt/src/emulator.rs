@@ -6,15 +6,19 @@ use libghostty_vt::color::Rgb;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::grid_ref::GridRef;
 use libghostty_vt::mode::Mode;
-use libghostty_vt::mouse::{
-    self, Action, Button, Encoder, EncoderSize, Event, Position, TrackingMode,
-};
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
+use libghostty_vt::selection::Selection;
 use libghostty_vt::style::StyleColor;
-use libghostty_vt::terminal::{CompressionMode, CompressionResult, CursorStyle};
+use libghostty_vt::terminal::{CompressionMode, CompressionResult};
 use libghostty_vt::unicode::codepoint_width;
 use libghostty_vt::{RenderState, Terminal};
+
+use crate::events::Effects;
+use crate::input::Encoders;
+use crate::modes::{MOUSE_FORMAT_MODES, MOUSE_TRACKING_MODES, mouse_format, mouse_tracking};
+use crate::screen::{CursorShape, Screen as ScreenRead, grapheme};
+use crate::{Palette, Position};
 
 const MAX_SCROLLBACK_LINES: usize = 10_000;
 
@@ -44,18 +48,26 @@ impl From<libghostty_vt::Error> for Error {
     }
 }
 
-/// A terminal emulator: a program's output goes in, and a snapshot of its Terminal comes out.
+/// A terminal emulator: a program's output goes in, and what its Terminal shows comes out.
+///
+/// The PTY holder's emulator gives snapshots of the Terminal ([`Self::snapshot`]) and answers the
+/// program's queries ([`Self::set_query_replies`]). A client's emulator, which starts from such a
+/// snapshot, is what the client draws the Terminal from ([`Self::read_screen`]) and encodes input
+/// with ([`Self::encode_key`] and [`Self::encode_mouse`]).
 ///
 /// It keeps up to 10,000 lines of scrollback. The oldest lines are dropped a block at a time, so it
 /// can hold a few hundred fewer, or a few thousand fewer when the screen is very narrow.
 /// Below 5 columns it can also hold more, because a block then has more lines than that.
 ///
-/// Queries in the output, such as for the cursor's position, get no answer.
-///
 /// libghostty-vt isn't thread-safe, so an emulator stays on the thread that created it.
 #[derive(Debug)]
 pub struct Emulator {
-    terminal: Terminal<'static>,
+    pub(crate) terminal: Terminal<'static>,
+    /// The only render state that may ever be updated from `terminal`, because an update clears the
+    /// terminal's marks on changed rows.
+    pub(crate) render: RenderState<'static>,
+    pub(crate) screen: ScreenRead,
+    pub(crate) encoders: Encoders,
 }
 
 impl Emulator {
@@ -69,7 +81,15 @@ impl Emulator {
         // Ignores kitty graphics, whose images a snapshot couldn't carry. The alternate screen
         // takes the limit over from the primary one.
         terminal.set_kitty_image_storage_limit(Some(0))?;
-        Ok(Self { terminal })
+        Effects::register(&mut terminal)?;
+        let mut emulator = Self {
+            terminal,
+            render: RenderState::new()?,
+            screen: ScreenRead::default(),
+            encoders: Encoders::new()?,
+        };
+        emulator.set_palette(&Palette::default())?;
+        Ok(emulator)
     }
 
     /// Feeds the program's output to the emulator. A chunk can end anywhere, even inside an escape
@@ -254,16 +274,9 @@ impl Emulator {
         let mut characters = Vec::new();
         for x in 0..self.terminal.cols()? {
             let cell = self.cell(x, row)?;
-            let length = match cell.graphemes(&mut characters) {
-                Err(libghostty_vt::Error::OutOfSpace { required }) => {
-                    characters.resize(required, '\0');
-                    cell.graphemes(&mut characters)?
-                }
-                length => length?,
-            };
             // Without clustering, a cell holds one character, as wide as it is on its own, and any
             // that take up no space.
-            if let [first, joined @ ..] = &characters[..length]
+            if let [first, joined @ ..] = grapheme(&cell, &mut characters)?
                 && !joined.is_empty()
             {
                 let is_wide = cell.cell()?.wide()? == CellWide::Wide;
@@ -318,24 +331,35 @@ impl Emulator {
     }
 
     fn format(&self, rows: RangeInclusive<u32>, extras: Extras) -> Result<Vec<u8>, Error> {
-        let terminal = &self.terminal;
-        let start = self.cell(0, *rows.start())?;
-        let last_column = terminal.cols()? - 1;
-        let mut end = self.cell(last_column, *rows.end())?;
-        if last_column > 0 && end.cell()?.wide()? == CellWide::SpacerHead {
-            // Ending there would include the wide character that wrapped onto the next row.
-            end = self.cell(last_column - 1, *rows.end())?;
-        }
-        let mut formatter = Formatter::new(terminal)?;
+        let start = Position {
+            line: *rows.start(),
+            column: 0,
+        };
+        let end = Position {
+            line: *rows.end(),
+            column: self.terminal.cols()? - 1,
+        };
+        let mut formatter = Formatter::new(&self.terminal)?;
         formatter
             .set_format(Format::Vt)?
-            .set_selection(Some(terminal.select(start, end, false)))?
+            .set_selection(Some(self.select(start, end)?))?
             // Soft-wrapped lines wrap again on replay, so they can still reflow after it.
             .set_unwrap(true)?
             // Without the blank rows at the end, scrollback would replay onto the screen.
             .set_trim(false)?
             .set_extras(extras)?;
         Ok(formatter.format_alloc(None)?.to_vec())
+    }
+
+    /// Selects the cells from `start` up to and including `end` for a formatter.
+    pub(crate) fn select(&self, start: Position, end: Position) -> Result<Selection<'_>, Error> {
+        let start = self.cell(start.column, start.line)?;
+        let mut last = self.cell(end.column, end.line)?;
+        if end.column > 0 && last.cell()?.wide()? == CellWide::SpacerHead {
+            // Ending there would include the wide character that wrapped onto the next row.
+            last = self.cell(end.column - 1, end.line)?;
+        }
+        Ok(self.terminal.select(start, last, false))
     }
 
     /// The cell at `x` in the row `y`, counted from the oldest row of the scrollback.
@@ -381,13 +405,12 @@ impl Emulator {
         Ok(())
     }
 
-    fn push_cursor_shape(&self, snapshot: &mut Vec<u8>) -> Result<(), Error> {
-        let mut render = RenderState::new()?;
-        let blinking_shape = match render.update(&self.terminal)?.cursor_visual_style()? {
-            CursorStyle::Underline => 3,
-            CursorStyle::Bar => 5,
+    fn push_cursor_shape(&mut self, snapshot: &mut Vec<u8>) -> Result<(), Error> {
+        let blinking_shape = match self.cursor_shape()? {
+            CursorShape::Underline => 3,
+            CursorShape::Bar => 5,
             // A block is what every emulator starts with.
-            _ => return Ok(()),
+            CursorShape::Block => return Ok(()),
         };
         // The same sequence sets blinking, so it has to repeat what the formatter restored.
         let steady = u8::from(!self.terminal.mode(Mode::CURSOR_BLINKING)?);
@@ -398,76 +421,33 @@ impl Emulator {
     /// Sets the mouse tracking mode and format that are in effect again. The one a program set last
     /// wins, while the formatter restores all that are set in the order of their numbers.
     fn push_mouse_modes(&self, snapshot: &mut Vec<u8>) -> Result<(), Error> {
-        self.push_mouse_mode_in_effect(
-            snapshot,
-            [
-                (Mode::X10_MOUSE, TrackingMode::X10),
-                (Mode::NORMAL_MOUSE, TrackingMode::Normal),
-                (Mode::BUTTON_MOUSE, TrackingMode::Button),
-                (Mode::ANY_MOUSE, TrackingMode::Any),
-            ],
-            |encoder, tracking| {
-                encoder.set_tracking_mode(tracking);
-            },
-            |encoder| {
-                encoder.set_format(mouse::Format::Sgr);
-            },
-        )?;
-        self.push_mouse_mode_in_effect(
-            snapshot,
-            [
-                (Mode::UTF8_MOUSE, mouse::Format::Utf8),
-                (Mode::SGR_MOUSE, mouse::Format::Sgr),
-                (Mode::URXVT_MOUSE, mouse::Format::Urxvt),
-                (Mode::SGR_PIXELS_MOUSE, mouse::Format::SgrPixels),
-            ],
-            |encoder, format| {
-                encoder.set_format(format);
-            },
-            |encoder| {
-                encoder.set_tracking_mode(TrackingMode::Any);
-            },
-        )
+        let tracking = mouse_tracking(&self.terminal)?;
+        self.push_mouse_mode(snapshot, MOUSE_TRACKING_MODES, tracking)?;
+        let format = mouse_format(&self.terminal)?;
+        self.push_mouse_mode(snapshot, MOUSE_FORMAT_MODES, format)
     }
 
-    /// Sets the one of `modes` that is in effect again, or none of them when none is.
-    ///
-    /// The terminal doesn't tell which one is, but a mouse encoder can copy it. `set` gives an
-    /// encoder one of them to compare with, and `fix_rest` makes the encoders alike otherwise.
-    fn push_mouse_mode_in_effect<T: Copy>(
+    /// Sets the one of `modes` that is `in_effect` again, or none of them when none is.
+    fn push_mouse_mode<T: Copy + PartialEq>(
         &self,
         snapshot: &mut Vec<u8>,
         modes: [(Mode, T); 4],
-        set: impl Fn(&mut Encoder<'_>, T),
-        fix_rest: impl Fn(&mut Encoder<'_>),
+        in_effect: T,
     ) -> Result<(), Error> {
         let mut any_on = false;
         let mut off = None;
-        for (mode, _) in modes {
+        for (mode, value) in modes {
+            if value == in_effect {
+                push(snapshot, format_args!("\x1b[?{}h", mode.value()));
+                return Ok(());
+            }
             if self.terminal.mode(mode)? {
                 any_on = true;
             } else {
                 off = Some(mode);
             }
         }
-        if !any_on {
-            return Ok(());
-        }
-        let in_effect = mouse_reports(|encoder| {
-            encoder.set_options_from_terminal(&self.terminal);
-            fix_rest(encoder);
-        })?;
-        for (mode, value) in modes {
-            let reports = mouse_reports(|encoder| {
-                set(encoder, value);
-                fix_rest(encoder);
-            })?;
-            if reports == in_effect {
-                push(snapshot, format_args!("\x1b[?{}h", mode.value()));
-                return Ok(());
-            }
-        }
-        if let Some(mode) = off {
+        if any_on && let Some(mode) = off {
             // Turning any of them off, even one that is off already, leaves none in effect.
             push(snapshot, format_args!("\x1b[?{}l", mode.value()));
         }
@@ -489,34 +469,6 @@ impl Emulator {
             Err(error) => Err(error.into()),
         }
     }
-}
-
-/// What a mouse encoder set up by `configure` writes for events that tell every tracking mode apart,
-/// at a position that tells every format apart.
-fn mouse_reports(configure: impl FnOnce(&mut Encoder<'_>)) -> Result<Vec<u8>, Error> {
-    let mut encoder = Encoder::new()?;
-    configure(&mut encoder);
-    // Columns past 95 differ between X10 and UTF-8, and cells of two pixels between SGR's formats.
-    encoder.set_size(EncoderSize {
-        screen_width: 400,
-        screen_height: 400,
-        cell_width: 2,
-        cell_height: 2,
-        ..EncoderSize::default()
-    })?;
-    let mut event = Event::new()?;
-    event.set_position(Position { x: 300.0, y: 300.0 });
-    let mut reports = Vec::new();
-    for (action, button) in [
-        (Action::Press, Some(Button::Left)),
-        (Action::Release, Some(Button::Left)),
-        (Action::Motion, Some(Button::Left)),
-        (Action::Motion, None),
-    ] {
-        event.set_action(action).set_button(button);
-        encoder.encode_to_vec(&event, &mut reports)?;
-    }
-    Ok(reports)
 }
 
 /// The sequence that turns grapheme clustering on or off.
