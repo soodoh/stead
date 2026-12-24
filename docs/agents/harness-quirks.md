@@ -88,6 +88,19 @@ All of these are **[docs]**.
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
 - **Compaction:** pi refuses a prompt while it compacts. Keep the message and send it again. **[T3]** 1.4.0
 
+## Copilot
+
+Seen in the session files of Copilot CLI 1.0.129, with a scripted model. The scripted `cargo xtask record-harness copilot` scenarios record the offline run, the queued message, the cut-off reply and the `subagentStop` hook again. The rest came from one-off runs.
+
+- **Offline:** `COPILOT_OFFLINE=true` with `COPILOT_PROVIDER_BASE_URL` needs no login. A session of the `--headless` server ignores the latter and takes its provider from `session.create`'s `inference`. **[tested]** 1.0.129
+- **Turns:** `assistant.turn_start` and `turn_end` frame one call of the model. `turnId` counts them from `"0"` for each message, and from `"0"` again when Copilot wakes the agent for finished background work, after a `system.notification`. **[tested]** 1.0.129
+- **Turns:** after a reply that the output limit cuts off, Copilot calls the model again with the next `turnId`, and logs no `user.message` for its request to continue. A cut-off call of only reasoning logs no `assistant.message`. After a few cut-offs in a row (three, in these runs) Copilot stops with no `session.error`, and the last call logs an `assistant.message` even if it holds only reasoning. **[tested]** 1.0.129
+- **Turns:** a reply of only reasoning that wasn't cut off ends the Turn. **[tested]** 1.0.129
+- **Background work:** a background Subagent that has finished gets a second `subagent.completed`, with `cancelled: true`, when its session shuts down. **[tested]** 1.0.129
+- **Steering:** a queued message is still delivered after a model call fails for good, with `delivery: "queued"`. So is one sent to steer that call (`mode: "immediate"`), whose reply's `originatingMessageId` then names the failed message. **[tested]** 1.0.129
+- **Hooks:** an `agentStop` hook that blocks has its reason logged as a `user.message` with that `content` and `delivery: "queued"`. It doesn't run after a fatal `session.error`. **[tested]** 1.0.129
+- **Hooks:** a `subagentStop` hook that blocks has its reason logged as a `user.message` of the Subagent with `source: "system"` and empty `content`; the reason is in `transformedContent`. Its `hook.start` and `hook.end` carry no `agentId`. **[tested]** 1.0.129
+
 ## agy (Antigravity)
 
 agy speaks ACP v1 only.
@@ -109,6 +122,8 @@ agy speaks ACP v1 only.
 ## opencode
 
 - **Sessions:** 2.x's import of a 1.x step keeps `finish`, adds no `error`, keeps a failed call's message and end time, sets the step's `time.completed` from when its row was last written, and writes no `idle` rows. **[docs]** 2.6.7
+- **Sessions:** 2.x's import makes a 1.x user message of only synthetic text a `synthetic` row with the same id and creation time, and gives one that has other text too a `user` row with a `synthetic` row after it. It keeps 1.x's tables and writes them no more, so what 2.x makes itself, a fork's copies among them, has no row there. **[docs]** 2.6.7
+- **Sessions:** a 1.x fork writes the messages it copies as new rows. They keep the original's creation and completion times, but each row's `time_updated` is when it forked. **[docs]** 1.19.6
 - **Sessions:** 2.x fails a step that it stops for a declined permission or a dismissed question with an `aborted` error. A declined call's error is "The user declined this tool call", but a dismissed question keeps 1.x's words. **[docs]** 2.6.7
 - **Permissions:** 1.x's `opencode run` without `--auto` rejects every permission request. **[tested]** 1.19.6
 - **Background work:** 1.x's `task` tool runs in the background only with `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`. **[docs]** 1.19.6
@@ -116,6 +131,7 @@ agy speaks ACP v1 only.
 - **Background work:** in 1.x, a background Subagent's report is a user message of synthetic text that begins `<task id=`, and it starts a new Turn in an idle session. **[tested]** 1.19.6
 - **Background work:** in 1.x, a report that arrives during a step is answered by a later step of the same Turn, unless that step stops opencode. **[docs]** 1.19.6
 - **Background work:** in 1.x, a prompt sent during a run joins that run. If a step stops opencode first, nothing answers the prompt, and a later report starts a new run. **[docs]** 1.19.6
+- **Background work:** 2.x words its own background reports as `synthetic` rows that begin `<background-result`, not `<task id=`. **[docs]** 2.6.7
 - **Subagents:** in 1.x, a rejected call in a foreground Subagent fails the parent's `task` call, and the parent goes on. A `task` call that opencode was killed in stays `running` for good. **[tested]** 1.19.6
 
 ## Generic ACP
