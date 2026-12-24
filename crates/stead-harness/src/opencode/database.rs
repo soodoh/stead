@@ -97,9 +97,17 @@ pub(super) struct Assistant {
     /// When the last call ended that failed with 1.x's words for one the user turned down.
     /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
     pub(super) turned_down_at: Option<i64>,
-    /// For a step that 2.x imported from 1.x and that the user stopped, when it ended. 1.x's row
-    /// says when, and without one the call the user turned down stands in.
-    pub(super) imported_stop_at: Option<i64>,
+    /// Set on a step that 2.x imported from 1.x and that the user stopped.
+    pub(super) imported_stop: Option<ImportedStop>,
+}
+
+/// What says when an imported step that the user stopped ended.
+#[derive(Clone, Copy)]
+pub(super) enum ImportedStop {
+    /// `completed_at`, taken from 1.x's row.
+    ByStep,
+    /// `turned_down_at`: without 1.x's row, `completed_at` is 2.x's date, which can be late.
+    ByCall,
 }
 
 pub(super) struct Failure {
@@ -368,9 +376,8 @@ impl<'a> Database<'a> {
             };
             let mut data = json(&data)?;
             // Only an imported step has a row in both, and 2.x's date for its end can be late.
-            let ended_in_1x = v1_step_ends.get(&id).copied();
             if kind.as_deref() == Some("assistant")
-                && let Some(ended) = ended_in_1x
+                && let Some(&ended) = v1_step_ends.get(&id)
                 && let Some(completed) = data.pointer_mut("/time/completed")
             {
                 *completed = ended.into();
@@ -380,7 +387,10 @@ impl<'a> Database<'a> {
                 .map(|part| json(part))
                 .collect::<Result<Vec<_>, _>>()?;
             let (seq, body) = match kind {
-                Some(kind) => (seq, v2_body(kind, data, parts, ended_in_1x)),
+                Some(kind) => (
+                    seq,
+                    v2_body(kind, data, parts, v1_step_ends.contains_key(&id)),
+                ),
                 None => (index, v1_body(data, parts)),
             };
             messages.push(Message {
@@ -594,7 +604,7 @@ fn is_task_report(added: &Value) -> bool {
         .is_some_and(|text| text.starts_with("<task id="))
 }
 
-fn v2_body(kind: String, data: Value, parts: Vec<Value>, ended_in_1x: Option<i64>) -> Body {
+fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> Body {
     #[derive(Deserialize)]
     struct User {
         text: String,
@@ -659,12 +669,15 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, ended_in_1x: Option<i64
                 // fails and follows with a marker.
                 let turned_down_at = turned_down_at(&data, &parts);
                 // The import adds no error to a step, so one without is not 2.x's own.
-                let imported_stop_at = turned_down_at
-                    .filter(|_| step.error.is_none())
-                    .map(|call_ended| ended_in_1x.unwrap_or(call_ended));
+                let imported_stop =
+                    (turned_down_at.is_some() && step.error.is_none()).then_some(if dated_by_1x {
+                        ImportedStop::ByStep
+                    } else {
+                        ImportedStop::ByCall
+                    });
                 let step = Assistant {
                     turned_down_at,
-                    imported_stop_at,
+                    imported_stop,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
@@ -832,7 +845,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
                 let step = Assistant {
                     turned_down_at: turned_down_at(&data, &parts),
-                    imported_stop_at: None,
+                    imported_stop: None,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
