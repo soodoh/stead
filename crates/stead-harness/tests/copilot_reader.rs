@@ -1,8 +1,9 @@
 //! Seam 2 for the Copilot reader: the pinned session files in
 //! `fixtures/copilot/<version>/session-state/` go in, and Harness events with anchors and
-//! Migration's facts come out. `cargo xtask record-harness copilot session` records them.
+//! Migration's facts come out. `cargo xtask record-harness copilot <scenario>` records them.
 //!
-//! The recording is one session that used a Subagent and was resumed once, and a Fork of it.
+//! The `session` recording is one session that used a Subagent and was resumed once, and a
+//! Fork of it. Every other scenario is one session, which ran in `/work/<scenario>`.
 
 #[path = "session_checks/mod.rs"]
 mod session_checks;
@@ -38,6 +39,17 @@ fn id(session: &str) -> NativeSessionId {
 
 fn read(session: &str) -> Vec<SessionEvent> {
     CopilotReader::new(home()).read(&id(session), None).unwrap()
+}
+
+/// The sketch of the session that the scenario `name` recorded.
+fn recorded(name: &str) -> Vec<String> {
+    let cwd = Path::new("/work").join(name);
+    let found = CopilotReader::new(home()).discover().unwrap();
+    let session = found
+        .iter()
+        .find(|session| session.cwd.as_ref() == Some(&cwd))
+        .unwrap_or_else(|| panic!("no recording of {name}"));
+    sketch(&read(session.session_id.as_str()))
 }
 
 /// One line per event: what it is, what it says, and the Subagent it belongs to.
@@ -178,11 +190,12 @@ fn at(seconds_and_millis: i64) -> Option<Timestamp> {
 fn discovery_reports_each_session_and_where_the_fork_came_from() {
     let reader = CopilotReader::new(home());
     let found = reader.discover().unwrap();
-    let [source, fork] = found.as_slice() else {
-        panic!("{found:?}");
+    let of = |session: &str| {
+        let found = found.iter().find(|found| found.session_id == id(session));
+        found.unwrap_or_else(|| panic!("{session} was not discovered"))
     };
+    let (source, fork) = (of(SESSION), of(FORK));
 
-    assert_eq!(source.session_id, id(SESSION));
     assert_eq!(source.cwd.as_deref(), Some(Path::new("/work")));
     assert_eq!(
         source.title.as_deref(),
@@ -209,6 +222,69 @@ fn discovery_reports_each_session_and_where_the_fork_came_from() {
     assert_eq!(reader.read(&id(SESSION), Some(fork_point)).unwrap(), []);
     assert_eq!(reader.read(&id(FORK), Some(fork_point)).unwrap(), []);
     assert_eq!(sketch(&read(FORK)), sketch(&read(SESSION)));
+}
+
+#[test]
+fn a_message_queued_behind_a_failed_model_call_gets_a_turn_of_its_own() {
+    assert_eq!(
+        recorded("queued-after-error"),
+        [
+            "turn_started",
+            "user \"Say hello.\"",
+            "turn_finished Failed { error: \"400 The scripted model refused the request.\" }",
+            "turn_started",
+            "user \"Say goodbye instead.\"",
+            "assistant \"Goodbye.\"",
+            "turn_finished Completed",
+        ]
+    );
+}
+
+#[test]
+fn a_reply_that_the_output_limit_cuts_off_goes_on_in_the_same_turn() {
+    assert_eq!(
+        recorded("cut-off-reply"),
+        [
+            "turn_started",
+            "user \"Count to six.\"",
+            "assistant \"One, two, three,\"",
+            "assistant \"four, five, six.\"",
+            "turn_finished Completed",
+            // A reply that is only reasoning, and not cut off, ends its Turn.
+            "turn_started",
+            "user \"Say nothing.\"",
+            "reasoning",
+            "turn_finished Completed",
+        ]
+    );
+}
+
+#[test]
+fn what_a_blocking_subagent_stop_hook_says_is_not_the_subagents_user_message() {
+    let lines = recorded("subagent-stop-hook");
+    // The Subagent's id, from the one line that starts it.
+    let subagent = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("subagent_started ")?.split(' ').next())
+        .unwrap()
+        .to_owned();
+    let sub = |line: &str| format!("[{subagent}] {line}");
+    assert_eq!(
+        lines,
+        [
+            "turn_started".to_owned(),
+            "user \"Have a sub-agent add 12 and 7.\"".to_owned(),
+            "tool task Other \"Add two numbers\"".to_owned(),
+            format!("subagent_started {subagent} \"Add two numbers\" Some(\"general-purpose\")"),
+            sub("user \"Add 12 and 7.\""),
+            sub("assistant \"The sum is 19.\""),
+            sub("assistant \"The larger number is 12.\""),
+            format!("subagent_finished {subagent} Completed"),
+            "tool_finished Completed".to_owned(),
+            "assistant \"19\"".to_owned(),
+            "turn_finished Completed".to_owned(),
+        ]
+    );
 }
 
 /// A Copilot home in the temporary directory, removed when dropped.
@@ -545,6 +621,35 @@ fn an_error_the_agent_recovers_from_does_not_end_the_turn() {
             "turn_finished Completed",
         ]
     );
+}
+
+/// The start of a call of the model, counted from 0 since the last message or wake-up.
+fn call_start(number: u32, turn_id: u32) -> String {
+    let data = format!(r#"{{"turnId":"{turn_id}"}}"#);
+    line(number, "assistant.turn_start", "", &data)
+}
+
+#[test]
+fn only_a_model_call_that_counts_on_from_a_reply_keeps_its_turn_open() {
+    for (turn_id, expected) in [
+        (1, vec!["turn_finished Failed { error: \"quota\" }"]),
+        // Counted from 0 again, so the reply before it had ended its Turn.
+        (0, vec!["turn_finished Completed"]),
+    ] {
+        let home = TempHome::new();
+        let log = [
+            prompt(1, "a"),
+            call_start(2, 0),
+            reply(3, "one"),
+            turn_end(4),
+            call_start(5, turn_id),
+            turn_end(6),
+            line(7, "session.error", "", r#"{"message":"quota"}"#),
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        let lines = sketch_of(&home);
+        assert_eq!(lines[3..], expected, "{turn_id}");
+    }
 }
 
 /// A message from `source`, delivered to an idle agent.
