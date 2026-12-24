@@ -16,8 +16,8 @@ use crate::render::folding::{Folds, is_done};
 /// How many items a Thread opens with, and how many one page back loads.
 pub(crate) const TAIL: u32 = 200;
 
-/// How many ticks the head of the log has to be on the screen before the Thread is marked as read
-/// up to it, which is half a second.
+/// How many ticks after a new head of the log has shown the Thread is marked as read up to the
+/// head of that moment, which is half a second. So a log that streams is marked no more often.
 const READ_TICKS: usize = 5;
 
 /// The Thread whose conversation shows.
