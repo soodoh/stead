@@ -23,6 +23,8 @@ pub(super) struct Record {
     pub(super) ordinal: u64,
     /// The id of the record's rollout, if a revert started that rollout.
     reverted_in: Option<String>,
+    /// Whether it comes from a Subagent's rollout, which a fork of the Subagent goes on with.
+    pub(super) of_subagent: bool,
     pub(super) timestamp: Option<Timestamp>,
     pub(super) kind: String,
     pub(super) payload: Value,
@@ -44,8 +46,8 @@ impl Record {
 #[derive(Debug)]
 pub(super) struct Meta {
     pub(super) id: String,
-    /// The place of the first record. [`Index::history`] takes this, `created_at` and
-    /// `fork_end` from the session's earlier rollouts, where it continues any.
+    /// The place of the first record. [`Index`] takes this, `created_at` and a missing
+    /// `fork_end` from the session's first rollout, where a revert started this one.
     pub(super) first_place: String,
     /// Whether Codex numbers the records.
     numbered: bool,
@@ -162,14 +164,9 @@ fn inherited_prefix<'a>(records: &'a [Record], session_id: &str, end: u64) -> &'
 
 /// The last item that `records` show before the ordinal `end`, which is where a fork that
 /// kept them up to there was made.
-pub(super) fn fork_point(
-    records: &[Record],
-    session_id: &str,
-    end: u64,
-    is_subagent: bool,
-) -> Option<Anchor> {
+pub(super) fn fork_point(records: &[Record], session_id: &str, end: u64) -> Option<Anchor> {
     let kept = inherited_prefix(records, session_id, end);
-    events::map(kept, is_subagent).events.pop()?.event.anchor
+    events::map(kept).events.pop()?.event.anchor
 }
 
 /// Reads what the first record of the rollout in `file` says.
@@ -195,13 +192,37 @@ fn no_metadata() -> ReaderError {
 }
 
 impl Index {
+    /// Reads what the first records of a session's current rollout and of its first one say.
+    pub(super) fn meta(&self, file: &RolloutFile) -> Result<Meta, ReaderError> {
+        let mut meta = meta(file)?;
+        self.complete(&mut meta, file);
+        Ok(meta)
+    }
+
+    /// Adds to the `meta` of the rollout in `file` what only the session's first rollout says.
+    /// A revert to before the session's own first Turn doesn't continue that rollout.
+    fn complete(&self, meta: &mut Meta, file: &RolloutFile) {
+        if file.rollout_id == meta.id {
+            return;
+        }
+        let first = self.rollouts.get(&meta.id);
+        let Some(Ok(first)) = first.map(self::meta) else {
+            return;
+        };
+        meta.first_place = first.first_place;
+        // A revert dates its rollout from when it was made.
+        meta.created_at = first.created_at.or(meta.created_at);
+        // It may not say where an older fork was made.
+        meta.fork_end = meta.fork_end.or(first.fork_end);
+    }
+
     /// Reads a session's own conversation from its current rollout and what that continues.
     pub(super) fn load(&self, file: &RolloutFile) -> Result<Rollout, ReaderError> {
         let (meta, mut records, dropped_spawns) = self.history(file)?;
         let hidden_fork_point = meta
             .fork_end
             .filter(|_| meta.attached)
-            .and_then(|end| fork_point(&records, &meta.id, end, meta.parent.is_some()));
+            .and_then(|end| fork_point(&records, &meta.id, end));
         records.retain(|record| record.ordinal >= meta.own_from());
         Ok(Rollout {
             meta,
@@ -218,9 +239,18 @@ impl Index {
         file: &RolloutFile,
     ) -> Result<(Meta, Vec<Record>, BTreeSet<String>), ReaderError> {
         let (mut meta, mut records) = read_file(file)?;
-        if meta.parent.is_some() && !meta.numbered {
-            self.drop_copied_history(&meta, &mut records);
+        self.complete(&mut meta, file);
+        if !meta.numbered
+            && let Some(parent) = self.copied_parent(&meta)
+        {
+            self.drop_copied_history(&parent, &mut records);
+            // An older fork of a Subagent copies its records, which are not marked.
+            for record in &mut records {
+                record.of_subagent = true;
+            }
         }
+        // What the sessions it continues don't show of theirs, it doesn't either.
+        let mut hidden = 0;
         let mut seen = BTreeSet::from([file.rollout_id.clone()]);
         let mut dropped_spawns = BTreeSet::new();
         let mut base = meta.base.clone();
@@ -235,18 +265,13 @@ impl Index {
             }
             let file = self.rollouts.get(&rollout_id).ok_or_else(gone)?;
             let (earlier, mut inherited) = read_file(file)?;
-            if earlier.id == meta.id {
-                meta.first_place = earlier.first_place;
-                // A revert dates its rollout from when it was made.
-                meta.created_at = earlier.created_at.or(meta.created_at);
-                // A revert of an older fork may not say where the fork was made. A rollout
-                // from before it does.
-                meta.fork_end = meta.fork_end.or(earlier.fork_end);
+            if earlier.id != meta.id {
+                hidden = hidden.max(earlier.own_from());
             }
             for record in inherited.iter().filter(|record| record.ordinal >= end) {
                 events::collect_spawned_ids(record, &mut dropped_spawns);
             }
-            inherited.retain(|record| record.ordinal < end);
+            inherited.retain(|record| (hidden..end).contains(&record.ordinal));
             inherited.append(&mut records);
             records = inherited;
             base = earlier.base;
@@ -254,12 +279,27 @@ impl Index {
         Ok((meta, records, dropped_spawns))
     }
 
-    /// Drops what an older Codex copied into a Subagent's rollout from its parent's, as context
-    /// for the model: everything before the first Turn that isn't one of the parent's.
-    fn drop_copied_history(&self, meta: &Meta, records: &mut Vec<Record>) {
+    /// The parent whose history an older rollout can start with: that of the Subagent it is,
+    /// or of the one it was forked from.
+    fn copied_parent(&self, meta: &Meta) -> Option<String> {
+        let mut parent = meta.parent.clone();
+        let mut origin = meta.forked_from.clone();
+        let mut seen = BTreeSet::new();
+        while parent.is_none() {
+            let id = origin.filter(|id| !seen.contains(id))?;
+            let from = self::meta(self.file(&id)?).ok()?;
+            seen.insert(id);
+            parent = from.parent;
+            origin = from.forked_from;
+        }
+        parent
+    }
+
+    /// Drops what an older Codex copied into a Subagent's rollout from that of its `parent`, as
+    /// context for the model: everything before the first Turn that isn't one of the parent's.
+    fn drop_copied_history(&self, parent: &str, records: &mut Vec<Record>) {
         // Archiving the parent moves its rollout, and leaves the Subagent's where it is.
-        let parent = meta.parent.as_ref().and_then(|id| self.file(id));
-        let Some(Ok((_, parent))) = parent.map(read_file) else {
+        let Some(Ok((_, parent))) = self.file(parent).map(read_file) else {
             return;
         };
         let parents: BTreeSet<&str> = parent.iter().filter_map(started_turn).collect();
@@ -304,6 +344,9 @@ fn read_file(file: &RolloutFile) -> Result<(Meta, Vec<Record>), ReaderError> {
         .first()
         .and_then(|first| describe(first, numbered, file))
         .ok_or_else(no_metadata)?;
+    for record in &mut records {
+        record.of_subagent = meta.parent.is_some();
+    }
     Ok((meta, records))
 }
 
@@ -339,6 +382,7 @@ fn record(line: &[u8], number: u64) -> Option<(Record, bool)> {
     let record = Record {
         ordinal: line.ordinal.unwrap_or(number),
         reverted_in: None,
+        of_subagent: false,
         timestamp: line.timestamp.as_deref().and_then(Timestamp::from_rfc3339),
         kind: line.kind,
         payload: line.payload,

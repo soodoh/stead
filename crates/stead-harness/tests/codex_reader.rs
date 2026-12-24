@@ -840,6 +840,24 @@ fn an_attached_fork_reads_only_its_own_turns() {
     assert_eq!(at, anchor_of(&read(&reader, ONE), "inherited"));
     assert_eq!(reader.read(&id(TWO), Some(&at)).unwrap(), own);
     check_home(&reader);
+
+    // A fork of the side chat goes on with what the side chat shows.
+    write_paginated(
+        &rollout_path(home.path(), "10-40-00", HELPER),
+        7,
+        &[
+            continuing(HELPER, TWO, 7, Some(TWO)),
+            turn("f1"),
+            message("own"),
+        ],
+    );
+    assert_eq!(
+        outline(&read(&reader, HELPER)),
+        ["turn", "user aside", "turn Interrupted", "turn", "user own"]
+    );
+    let at = fork_point(&reader, HELPER).unwrap();
+    assert_eq!(at, anchor_of(&own, "aside"));
+    check_home(&reader);
 }
 
 #[test]
@@ -958,6 +976,49 @@ fn an_older_subagent_leaves_out_the_history_copied_from_its_parent() {
         outline(&read(&reader, TWO)),
         ["other user Help", "other assistant Helped"]
     );
+}
+
+#[test]
+fn an_older_fork_of_a_subagent_reads_the_subagents_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    write_legacy(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        &[meta(ONE), turn("p1"), said("Ask a helper")],
+    );
+    let task = json!({
+        "author": "/root", "recipient": "/root/helper", "content": "Help", "trigger_turn": true,
+    });
+    let mut records = vec![
+        subagent_meta(),
+        meta(ONE),
+        turn("p1"),
+        said("Ask a helper"),
+        turn("s1"),
+        ("inter_agent_communication", task),
+        replied("Helped"),
+        turn_completed(),
+    ];
+    write_legacy(&rollout_path(home.path(), "10-00-04", TWO), &records);
+    // The fork copies all that the Subagent's rollout holds.
+    let (kind, mut fork) = meta(HELPER);
+    fork["forked_from_id"] = json!(TWO);
+    records.insert(0, (kind, fork));
+    records.extend([turn("f1"), said("own")]);
+    write_legacy(&rollout_path(home.path(), "10-10-00", HELPER), &records);
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(
+        outline(&read(&reader, HELPER)),
+        [
+            "turn",
+            "user Help",
+            "assistant Helped",
+            "turn Completed",
+            "turn",
+            "user own",
+        ]
+    );
+    check_home(&reader);
 }
 
 #[test]
@@ -1119,6 +1180,68 @@ fn a_revert_takes_only_the_subagents_of_discarded_turns_with_it() {
     assert_eq!(told, [time("10:00:02"), time("10:30:02")]);
     // The revert's rollout is newer than the session.
     assert_eq!(reader.discover().unwrap()[0].created_at, time("10:00:00"));
+    check_home(&reader);
+}
+
+#[test]
+fn a_revert_to_before_the_first_turn_keeps_when_the_session_started() {
+    let home = tempfile::tempdir().unwrap();
+    let write = |clock: &str, ids: &str, first: u64, records: &[(&str, Value)]| {
+        write_clocked(home.path(), clock, ids, first, records);
+    };
+    let again = |session: &str, rollout: &str| format!("{session}_{rollout}");
+    let first = |text: &str| [turn("t"), message(text), turn_completed()];
+    write(
+        "10:00:00",
+        ONE,
+        0,
+        &[&[meta(ONE)][..], &first("typo")].concat(),
+    );
+    let fork = || continuing(TWO, ONE, 4, Some(ONE));
+    write(
+        "10:10:00",
+        TWO,
+        4,
+        &[&[fork()][..], &first("typo")].concat(),
+    );
+    // Neither continues the rollout that the session started with.
+    write(
+        "10:30:00",
+        &again(ONE, REVERT),
+        1,
+        &[&[meta(ONE)][..], &first("fixed")].concat(),
+    );
+    let records = [fork(), turn("t"), message("own"), started(HELPER)];
+    let other_revert = "01a00000-0000-7000-8000-00000000000b";
+    write("10:40:00", &again(TWO, other_revert), 4, &records);
+    // Nor does a Subagent.
+    let helper = |text: &str| [child_meta(HELPER, TWO), turn("s"), message(text)];
+    write("10:40:04", HELPER, 0, &helper("typo"));
+    let last_revert = "01a00000-0000-7000-8000-00000000000c";
+    write("10:50:00", &again(HELPER, last_revert), 1, &helper("Help"));
+    let reader = CodexReader::new(home.path());
+
+    let sessions = reader.discover().unwrap();
+    let created: Vec<_> = sessions.iter().map(|session| session.created_at).collect();
+    let time = |clock| Some(Timestamp(1_796_083_200_000 + seconds(clock) * 1000));
+    assert_eq!(
+        created,
+        [time("10:00:00"), time("10:10:00"), time("10:40:04")]
+    );
+    assert_eq!(asked(&read(&reader, ONE)), ["user fixed"]);
+    let fork = read(&reader, TWO);
+    assert_eq!(asked(&fork), ["user typo", "user own"]);
+    assert_eq!(fork_point(&reader, TWO), Some(Anchor::codex_ordinal("3")));
+    let told = fork
+        .iter()
+        .find(|event| matches!(event.event.kind, EventKind::SubagentStarted { .. }))
+        .unwrap();
+    assert_eq!(told.timestamp, time("10:40:04"));
+    assert_eq!(
+        told.event.anchor,
+        Some(Anchor::codex_ordinal(format!("{HELPER}/0")))
+    );
+    assert_eq!(prompts(&fork), [Some("Help")]);
     check_home(&reader);
 }
 
@@ -1331,6 +1454,84 @@ fn the_task_of_a_multi_agent_v2_subagent_is_its_users_message() {
 }
 
 #[test]
+fn a_fork_of_a_subagent_reads_the_subagents_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    write_clocked(
+        home.path(),
+        "10:00:00",
+        ONE,
+        0,
+        &[meta(ONE), turn("p1"), message("Ask"), started(TWO)],
+    );
+    let (kind, mut subagent) = child_meta(TWO, ONE);
+    subagent["forked_from_id"] = json!(ONE);
+    subagent["subagent_history_start_ordinal"] = json!(4);
+    write_clocked(
+        home.path(),
+        "10:00:03",
+        TWO,
+        0,
+        &[
+            (kind, subagent),
+            // What Codex copies of the parent, as context for the model.
+            turn("p1"),
+            response(json!({
+                "type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}",
+            })),
+            turn_completed(),
+            turn("s1"),
+            mail("NEW_TASK", "/root/helper", "Help"),
+            answer("Helped"),
+            turn_completed(),
+        ],
+    );
+    // Another Subagent of the first session, which its records don't name.
+    write_clocked(
+        home.path(),
+        "10:00:04",
+        REVIEW,
+        0,
+        &[child_meta(REVIEW, ONE), turn("r1"), message("Review")],
+    );
+    write_clocked(
+        home.path(),
+        "10:20:00",
+        HELPER,
+        8,
+        &[
+            continuing(HELPER, TWO, 8, Some(TWO)),
+            turn("f1"),
+            message("own"),
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(
+        outline(&read(&reader, TWO)),
+        ["other user Help", "other assistant Helped"]
+    );
+    let fork = read(&reader, HELPER);
+    let own = ["turn", "user own"];
+    let inherited = ["turn", "user Help", "assistant Helped", "turn Completed"];
+    assert_eq!(outline(&fork), [&inherited[..], &own[..]].concat());
+    let at = fork_point(&reader, HELPER).unwrap();
+    assert_eq!(at, Anchor::codex_ordinal("7"));
+    let rest = reader.read(&id(HELPER), Some(&at)).unwrap();
+    assert_eq!(outline(&rest), own);
+    check_home(&reader);
+
+    // The fork inherited nothing of the first session, whose Subagents aren't in it.
+    let archived = home.path().join("archived_sessions");
+    fs::create_dir(&archived).unwrap();
+    for (clock, id) in [("10-00-03", TWO), ("10-00-04", REVIEW)] {
+        let path = rollout_path(home.path(), clock, id);
+        fs::rename(&path, archived.join(path.file_name().unwrap())).unwrap();
+    }
+    assert_eq!(read(&reader, HELPER), fork);
+    check_home(&reader);
+}
+
+#[test]
 fn an_older_multi_agent_v2_task_is_the_users_message_too() {
     let communication = |content: &str, trigger_turn: bool| {
         json!({
@@ -1477,6 +1678,45 @@ fn a_turn_that_a_dead_process_left_open_ends_when_the_next_starts() {
         ]
     );
     check_home(&reader);
+}
+
+#[test]
+fn an_anchor_that_a_rollback_dropped_is_not_found_even_if_it_ended_a_kept_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let path = rollout_path(home.path(), "10-00-00", ONE);
+    let reader = CodexReader::new(home.path());
+    // The second prompt, or the start of its Turn, is what ends the first Turn.
+    let prompts = [
+        vec![meta(ONE), said("first"), said("second")],
+        vec![
+            meta(ONE),
+            turn("p1"),
+            said("first"),
+            turn("p2"),
+            said("second"),
+        ],
+    ];
+    for mut records in prompts {
+        write_legacy(&path, &records);
+        let before = read(&reader, ONE);
+        let ended = before
+            .iter()
+            .find(|event| matches!(event.event.kind, EventKind::TurnFinished { .. }));
+        let dropped = ended.unwrap().event.anchor.clone().unwrap();
+
+        records.push(event(json!({"type": "thread_rolled_back", "num_turns": 1})));
+        write_legacy(&path, &records);
+
+        let after = read(&reader, ONE);
+        let kept = outline(&before)[..3].to_vec();
+        assert_eq!(outline(&after), kept);
+        let stale = reader.read(&id(ONE), Some(&dropped));
+        assert!(
+            matches!(stale, Err(ReaderError::AnchorNotFound(_))),
+            "{stale:?}"
+        );
+        check_home(&reader);
+    }
 }
 
 #[test]

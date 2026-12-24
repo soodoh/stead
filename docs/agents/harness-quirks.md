@@ -81,14 +81,17 @@ All of these are **[docs]**.
 
 These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agent is under [Particular agents](#particular-agents).
 
-- **Sessions:** a revert starts a new rollout, `rollout-<time>-<session>_<rollout>.jsonl`, and leaves the old one as it is. It numbers its records from the cut, so the ordinals of what it discarded are used again, and it is dated from the revert, not from the session's start. **[docs]** 0.180.0, `thread-store/src/local/revert_thread.rs`
+- **Sessions:** a revert starts a new rollout, `rollout-<time>-<session>_<rollout>.jsonl`, and leaves the old one as it is. It numbers its records from the cut, so the ordinals of what it discarded are used again, and it is dated from the revert, not from the session's start. A revert to before the session's first Turn doesn't name the old rollout at all. **[docs]** 0.180.0, `thread-store/src/local/revert_thread.rs` and `paginated_fork.rs`
 - **Sessions:** the process that writes a session holds a lock on `thread-writer-locks/<session>.lock`. **[tested]** 0.180.0
 - **Turns:** Codex before 0.100 stores no start or end of a Turn, only `turn_aborted`. **[docs]** `core/src/rollout/policy.rs` at 0.98.0 and 0.100.0
 - **Turns:** a `!` command in an idle session is stored with the start and end of a Turn. **[docs]** 0.180.0, `core/src/tasks/user_shell.rs`
 - **Turns:** `thread_rolled_back.num_turns` counts the user's messages. Compactions and `!` commands after the last of them go with it. **[docs]** 0.110.0 and 0.180.0, `tui/src/app_backtrack.rs` and `core/src/context_manager/history.rs`
+- **Turns:** the TUI counts only the prompts it shows. Core and app-server also count a `/review`, which leaves a `user` message for the model and no `user_message` event. **[docs]** 0.110.0, `core/src/tasks/review.rs` and `app-server-protocol/src/protocol/thread_history.rs`
 - **Subagents:** an older Subagent's rollout starts with a copy of its parent's history, up to its own first Turn. **[tested]** 0.110.0
 - **Subagents:** the reviewer of `/review` is a session with a `parent_thread_id`, but no record of the parent names it. **[docs]** 0.180.0, `core/src/codex_delegate.rs`
-- **Subagents:** in multi-agent v2, a task is a `response_item` of type `agent_message` whose text starts with `Message Type: NEW_TASK`. Its payload is readable if the parent called the tool from Code Mode, and encrypted if it called it directly. **[docs]** 0.180.0, `protocol/src/protocol.rs`, `core/src/context/inter_agent_message.rs` and `core/src/tools/handlers/multi_agents_v2.rs`
+- **Subagents:** in multi-agent v2, a task is a `response_item` of type `agent_message` whose text starts with `Message Type: NEW_TASK`. Its payload is readable if the parent called the tool from Code Mode, or directly with an empty `encrypted_function_args`. Other direct calls encrypt it. **[docs]** 0.180.0, `protocol/src/protocol.rs`, `core/src/context/inter_agent_message.rs`, `core/src/tools/router.rs` and `core/src/tools/handlers/multi_agents_v2.rs`
+- **Subagents:** older versions store a v2 task differently: 0.130 as an `assistant` message whose text is JSON with `author`, `recipient`, `content` and `trigger_turn`, and 0.140 as an `inter_agent_communication` record with those fields. **[docs]** 0.130.0 and 0.140.0, `protocol/src/protocol.rs` and `core/src/session/mod.rs`
+- **Subagents:** a v2 Subagent's rollout can start with records copied from its parent. Its own start at `subagent_history_start_ordinal`, and Codex doesn't show the ones before. A fork of the Subagent continues that rollout without repeating the ordinal. **[docs]** 0.180.0, `core/src/agent/history.rs` and `thread-store/src/local/thread_history_materialization.rs`
 
 ## pi
 

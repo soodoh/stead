@@ -10,7 +10,8 @@
 //!
 //! The files are only ever read. Sessions that Codex moved to `archived_sessions/` are not
 //! listed. They are read only for the history that a session in `sessions/` continues, to
-//! tell what an older Subagent copied from its parent, and for archived Subagents.
+//! tell what an older Subagent copied from its parent, to tell whether an archived parent took
+//! a listed Subagent back, and for archived Subagents.
 //!
 //! An anchor names the record an event comes from: its ordinal, or in a session whose records
 //! Codex doesn't number, its line number. A revert numbers the records of its new rollout
@@ -27,13 +28,16 @@
 //! created tells whether it went with a discarded Turn.
 //!
 //! A Fork can still hold the Turn that started a Subagent which its original no longer lists.
-//! Then the Fork's read holds the Subagent's conversation, before its fork point.
+//! Then the Fork's read holds the Subagent's conversation, before its fork point. A Fork of a
+//! Subagent reads as an ordinary session that starts with the Subagent's own conversation,
+//! without what the Subagent carries of its parent's.
 //!
 //! The task of a Subagent is its user's message. Some models encrypt the tasks they give, and
 //! those can't be read, so such a Subagent has neither that message nor a prompt.
 //!
 //! A Turn that Codex never ended, as when its process died, ends as interrupted when the next
-//! one starts. Codex also records a Turn for a shell command that the user ran while it was
+//! one starts. One from before Codex 0.100, which recorded no starts or ends, ends as
+//! completed. Codex also records a Turn for a shell command that the user ran while it was
 //! idle. That is none, and only the command is told. Rollouts in the older format hold no such
 //! command except as context for the model, so there it is left out.
 //!
@@ -172,8 +176,7 @@ impl CodexReader {
         taken_back: bool,
         visited: &mut BTreeSet<String>,
     ) -> Vec<SessionEvent> {
-        let is_subagent = session.meta.parent.is_some();
-        let mapped = events::map(&session.records, is_subagent);
+        let mapped = events::map(&session.records);
         let mut events = mapped.events;
         for child in children.get(&session.meta.id).into_iter().flatten() {
             // Guards against files that name each other as parents.
@@ -194,9 +197,8 @@ impl CodexReader {
         let gone = Self::taken_back(index, &above);
         // Reading the Fork from its fork point leaves out all that it inherited.
         let end = session.meta.fork_end.filter(|_| !inherited.is_empty());
-        let fork_point = end.and_then(|end| {
-            rollout::fork_point(&session.records, &session.meta.id, end, is_subagent)
-        });
+        let fork_point =
+            end.and_then(|end| rollout::fork_point(&session.records, &session.meta.id, end));
         for (child, spawn) in inherited {
             let taken_back = gone.contains(&child.id);
             // Another session returns what is listed.
@@ -233,7 +235,7 @@ impl CodexReader {
         };
         let conversation = if listed {
             // Only for the task it was given.
-            events::map(&subagent.records, subagent.meta.parent.is_some()).events
+            events::map(&subagent.records).events
         } else {
             Self::tree(index, children, &subagent, taken_back, visited)
         };
@@ -248,8 +250,7 @@ impl CodexReader {
             let Some(Ok(parent)) = index.file(parent).map(|file| index.load(file)) else {
                 continue;
             };
-            let rolled_back =
-                events::map(&parent.records, parent.meta.parent.is_some()).rolled_back;
+            let rolled_back = events::map(&parent.records).rolled_back;
             let gone = started
                 .iter()
                 .filter(|child| matches!(start(&parent, &rolled_back, child), Start::Discarded));
@@ -270,7 +271,7 @@ impl CodexReader {
     fn describe(&self, index: &Index, file: &RolloutFile) -> DiscoveredSession {
         let mut session = DiscoveredSession::new(NativeSessionId::new(&file.session_id));
         session.being_written = store::is_being_written(&self.home, &file.session_id);
-        let meta = match rollout::meta(file) {
+        let meta = match index.meta(file) {
             Ok(meta) => meta,
             Err(err) => {
                 session.flagged = Some(flag(err));
@@ -292,9 +293,8 @@ impl CodexReader {
                 // The fork's own history names the rollouts it kept, which its parent may
                 // have since left by a revert.
                 if let (Some(fork), Some(end)) = (&mut session.fork, meta.fork_end) {
-                    fork.at = rollout::fork_point(&records, &meta.id, end, meta.parent.is_some());
+                    fork.at = rollout::fork_point(&records, &meta.id, end);
                 }
-                session.created_at = meta.created_at;
                 let own = records.iter().filter(|r| r.ordinal >= meta.own_from());
                 session.updated_at = own.filter_map(|record| record.timestamp).max();
             }
@@ -349,10 +349,12 @@ fn inherited<'a>(
                 Start::Untold | Start::Discarded => {}
             }
         }
-        // The original can be a Fork too.
-        let meta = index.file(&id).and_then(|file| rollout::meta(file).ok());
+        // The original can be a Fork too. What it doesn't show of the session it was forked
+        // from, as a Subagent doesn't, the fork didn't inherit.
+        let meta = index.file(&id).and_then(|file| index.meta(file).ok());
         origins.insert(id);
         origin = meta
+            .filter(|meta| meta.own_from() == 0)
             .and_then(|meta| meta.forked_from)
             .filter(|next| !origins.contains(next));
     }

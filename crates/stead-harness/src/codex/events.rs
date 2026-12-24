@@ -9,6 +9,9 @@
 //! messages starts a Turn, as in Codex's own `thread_history.rs`, and ends the one before it. Such
 //! a Turn counts as completed, because the rollout doesn't tell how it ended unless the user
 //! interrupted it.
+//!
+//! A rollback counts the prompts that the user saw, as Codex's TUI does. Core and app-server
+//! also count the message that a `/review` leaves for the model.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -32,9 +35,8 @@ pub(super) struct Mapped {
     pub(super) rolled_back: Vec<Range<usize>>,
 }
 
-pub(super) fn map(records: &[Record], is_subagent: bool) -> Mapped {
+pub(super) fn map(records: &[Record]) -> Mapped {
     let mut mapper = Mapper {
-        is_subagent,
         failed: records.iter().filter_map(failed_call).collect(),
         events: Vec::new(),
         open: None,
@@ -51,7 +53,6 @@ pub(super) fn map(records: &[Record], is_subagent: bool) -> Mapped {
 }
 
 struct Mapper {
-    is_subagent: bool,
     /// The calls that a record says failed.
     failed: BTreeSet<String>,
     events: Vec<SessionEvent>,
@@ -149,7 +150,7 @@ impl Mapper {
             "event_msg" => self.event(index, record, payload),
             "response_item" => self.response(index, record, payload),
             // How Codex recorded a message between agents around 0.140.
-            "inter_agent_communication" if self.is_subagent => {
+            "inter_agent_communication" if record.of_subagent => {
                 self.task(index, record, communicated_task(payload));
             }
             _ => {}
@@ -173,7 +174,15 @@ impl Mapper {
                 let first_dropped = self.prompts.drain(kept..).next();
                 if let Some(prompt) = first_dropped {
                     self.rolled_back.push(prompt.record..index);
-                    self.events.truncate(prompt.start);
+                    let dropped = self.events.split_off(prompt.start);
+                    // The record that started the dropped Turn can also have ended the one
+                    // before it. That Turn now ends with the rollback instead.
+                    if let (Some(ended), Some(gone)) = (self.events.last_mut(), dropped.first())
+                        && ended.event.anchor == gone.event.anchor
+                    {
+                        ended.event.anchor = Some(Anchor::codex_ordinal(record.place()));
+                        ended.timestamp = record.timestamp;
+                    }
                     self.open = None;
                     if !prompt.opens_turn {
                         let outcome = TurnOutcome::Interrupted;
@@ -347,7 +356,7 @@ impl Mapper {
                 .map_or_else(|| format!("codex-{}", record.place()), str::to_owned)
         };
         match item["type"].as_str().unwrap_or_default() {
-            "agent_message" if self.is_subagent => {
+            "agent_message" if record.of_subagent => {
                 self.task(index, record, delivered_task(item));
             }
             "message" => {
@@ -355,7 +364,7 @@ impl Mapper {
                 if item["role"] == "user" && text.starts_with("<user_shell_command>") {
                     // Older rollouts tell of the user's own command only here.
                     self.ran_shell_command();
-                } else if self.is_subagent
+                } else if record.of_subagent
                     && item["role"] == "assistant"
                     && let Ok(communication) = serde_json::from_str(text)
                 {
@@ -482,7 +491,7 @@ fn user_block(block: &Value) -> Option<ContentBlock> {
 }
 
 /// The task that an `agent_message` gives a Subagent, or `None` for its other mail, such as a
-/// report. A task that the model wrote in a plain tool call is encrypted, so it can't be read.
+/// report. Some models encrypt the tasks they give, and those can't be read.
 fn delivered_task(message: &Value) -> Option<String> {
     let blocks = message["content"].as_array()?;
     if blocks
