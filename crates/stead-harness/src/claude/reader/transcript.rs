@@ -1,7 +1,7 @@
 //! Reading the records of one transcript, forwards for events and discovery, and backwards for
 //! the growth check.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,8 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::claude::wire;
+use crate::claude::tools;
+use crate::jsonl;
 use crate::time::Timestamp;
 
 /// How much of a file the growth check reads at first.
@@ -46,9 +47,93 @@ fn anchor(value: &Value) -> Option<&str> {
 pub(super) fn is_queued_prompt(value: &Value) -> bool {
     let attachment = &value["attachment"];
     attachment["type"] == "queued_command"
-        && attachment["commandMode"] != "task-notification"
+        && !matches!(
+            attachment["commandMode"].as_str(),
+            Some("task-notification" | "bash")
+        )
         && attachment["isMeta"] != true
         && matches!(attachment["origin"]["kind"].as_str(), None | Some("human"))
+}
+
+/// Which records a rewind took back.
+///
+/// Claude keeps them: it writes the next prompt as another child of the record it went back to,
+/// or as another first record. So a record is taken back when a later prompt has the same
+/// parent, or when its parent was. A call's result can share its parent with the next call,
+/// which takes nothing back.
+pub(super) fn rewound(records: &[Record]) -> Vec<bool> {
+    let places: HashMap<&str, usize> = records
+        .iter()
+        .enumerate()
+        .map(|(place, record)| (record.uuid.as_str(), place))
+        .collect();
+    // `Some(None)` is a first record. `None` says that the parent isn't known.
+    let parents: Vec<Option<Option<usize>>> = records
+        .iter()
+        .enumerate()
+        .map(|(place, record)| {
+            let parent = record.value.get("parentUuid")?;
+            // A compaction starts over, and names what it follows separately.
+            let uuid = parent
+                .as_str()
+                .or_else(|| record.value["logicalParentUuid"].as_str());
+            match uuid {
+                Some(uuid) => places
+                    .get(uuid)
+                    .filter(|&&found| found < place)
+                    .map(|&found| Some(found)),
+                None => parent.is_null().then_some(None),
+            }
+        })
+        .collect();
+    let last_prompts: HashMap<Option<usize>, usize> = records
+        .iter()
+        .zip(&parents)
+        .enumerate()
+        .filter(|(_, (record, _))| is_prompt(&record.value))
+        .filter_map(|(place, (_, parent))| Some(((*parent)?, place)))
+        .collect();
+    let mut rewound = vec![false; records.len()];
+    for (place, parent) in parents.into_iter().enumerate() {
+        if let Some(parent) = parent {
+            rewound[place] = last_prompts.get(&parent).is_some_and(|&last| last > place)
+                || parent.is_some_and(|parent| rewound[parent]);
+        }
+    }
+    rewound
+}
+
+/// Whether the record is a message that the user started something new with.
+fn is_prompt(value: &Value) -> bool {
+    value["type"] == "user"
+        && !holds_tool_result(value)
+        && !is_added_by_claude(value)
+        && matches!(value["origin"]["kind"].as_str(), None | Some("human"))
+        && !tools::output_text(&value["message"]["content"])
+            .starts_with("[Request interrupted by user")
+}
+
+/// The first record of a transcript's conversation.
+pub(super) fn first(path: &Path) -> io::Result<Option<Record>> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || line.pop() != Some(b'\n') {
+            return Ok(None);
+        }
+        if let Some(value) = parse(&line)
+            && let Some(uuid) = uuid(&value)
+        {
+            let timestamp = timestamp(&value);
+            return Ok(Some(Record {
+                uuid,
+                timestamp,
+                order: timestamp.map_or(i64::MIN, Timestamp::unix_millis),
+                value,
+            }));
+        }
+    }
 }
 
 /// Whether a Subagent's record at `order` comes before the session's own `record`. At the same
@@ -65,7 +150,7 @@ fn uuid(value: &Value) -> Option<String> {
 /// Parses a line. A file truncated in place and written on can hold NULs before a record.
 fn parse(line: &[u8]) -> Option<Value> {
     let start = line.iter().position(|&byte| byte != 0)?;
-    wire::parse(line[start..].trim_ascii())
+    jsonl::parse(line[start..].trim_ascii())
 }
 
 fn timestamp(value: &Value) -> Option<Timestamp> {
@@ -182,11 +267,17 @@ pub(super) fn summary(path: &Path) -> io::Result<Summary> {
                 .forked_from
                 .get_or_insert_with(|| (session.to_owned(), None));
             // Claude copies records that are no part of the conversation too.
-            if matches!(text("type"), Some("user" | "assistant")) && holds_items(&value) {
-                *last = origin
-                    .get("messageUuid")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+            let items = matches!(
+                text("type"),
+                Some("user" | "assistant" | "attachment" | "system")
+            ) && holds_items(&value);
+            if items {
+                let copied = if is_queued_prompt(&value) {
+                    anchor(&value)
+                } else {
+                    origin.get("messageUuid").and_then(Value::as_str)
+                };
+                *last = copied.map(str::to_owned);
             }
         }
     })?;
@@ -205,9 +296,14 @@ pub(super) fn holds_tool_result(value: &Value) -> bool {
 
 /// Whether Claude Code added the message itself, so that nobody said it.
 pub(super) fn is_added_by_claude(value: &Value) -> bool {
-    ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"]
-        .iter()
-        .any(|flag| value[*flag] == true)
+    [
+        "isMeta",
+        "isSynthetic",
+        "isCompactSummary",
+        "isVisibleInTranscriptOnly",
+    ]
+    .iter()
+    .any(|flag| value[*flag] == true)
 }
 
 /// Whether the record is Claude Code saying that there is nothing to say.

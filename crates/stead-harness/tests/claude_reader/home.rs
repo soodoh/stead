@@ -63,11 +63,37 @@ impl Home {
     }
 
     pub fn read(&self, after: Option<&str>) -> Vec<SessionEvent> {
+        self.read_of(SESSION, after)
+    }
+
+    pub fn read_of(&self, session: &str, after: Option<&str>) -> Vec<SessionEvent> {
         let after = after.map(Anchor::claude_uuid);
         self.reader()
-            .read(&NativeSessionId::new(SESSION), after.as_ref())
+            .read(&NativeSessionId::new(session), after.as_ref())
             .unwrap()
     }
+}
+
+/// The session id that Migration lists the Subagent `agent` under.
+pub fn agent_session(agent: &str) -> String {
+    format!("{SESSION}/agent-{agent}")
+}
+
+/// The directory of every recorded version, each with its pinned home and events.
+pub fn recorded() -> Vec<PathBuf> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/claude-sessions");
+    let versions: Vec<PathBuf> = fs::read_dir(fixtures)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!versions.is_empty(), "no recorded Claude session");
+    versions
+}
+
+/// Gives `record` the parent that Claude Code gives each record: the one it follows, or none.
+pub fn after(parent: Option<&str>, mut record: Value) -> Value {
+    record["parentUuid"] = json!(parent);
+    record
 }
 
 pub fn write_records(path: &Path, records: &[Value]) {

@@ -1,13 +1,13 @@
 # One holder process per Terminal and harness process
 
-**Steady** must be able to crash, restart or upgrade without killing the **Terminals** and **Harness** processes it runs. So Steady owns none of them directly. Each Terminal, each **Takeover** TUI, and each headless harness process gets its own small detached **holder** process: `steady hold`, from the same binary.
+**Steady** must be able to crash, restart or upgrade without killing the **Terminals** and **Harness** processes it runs. So Steady owns none of them directly. Each Terminal and each headless harness process gets its own small detached **holder** process: `steady hold`, from the same binary.
 
 What a holder does:
 
 - It owns the PTY or the stdio pipes.
 - It reaps the child and keeps the exit status until Steady acknowledges it.
 - It keeps reading output the whole time. A PTY holder feeds a libghostty-vt emulator, so a View can attach with a snapshot. A harness holder appends to a durable spool, which Steady consumes from a cursor it commits along with the **Thread log**.
-- It relays the harness's links back to Steady, and queues them durably while Steady is away. These links are the stdio MCP shim, hook commands and the pi extension. A harness never talks to Steady directly.
+- It relays the harness's links back to Steady, and queues them durably while Steady is away. The only such link is the stdio MCP shim. A harness never talks to Steady directly.
 
 Because of this, Steady is **crash-only**. Every start is a recovery, and an upgrade is an in-place `execve` that keeps Steady's PID and listening socket.
 

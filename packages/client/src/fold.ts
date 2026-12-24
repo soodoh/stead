@@ -89,6 +89,23 @@ export function itemsFromSnapshot(rawItems: readonly Item[]): Item[] {
 }
 
 /**
+ * Puts a page of older items before `items`, which stay the same objects. An item in both
+ * takes its place in the page and keeps the held copy, as in `stead-protocol`: a `create`
+ * for an item outside a tail window adds it at the end until its page arrives.
+ */
+export function prependPage(
+	items: readonly Item[],
+	page: readonly Item[],
+): Item[] {
+	const held = new Map(items.map((item) => [item.id, item]));
+	const paged = new Set(page.map((item) => item.id));
+	return [
+		...page.map((item) => held.get(item.id) ?? item),
+		...items.filter((item) => !paged.has(item.id)),
+	];
+}
+
+/**
  * Applies one Thread log `entry` to `items` without mutating the input array or its items,
  * returning the new items in creation order.
  *

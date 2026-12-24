@@ -99,10 +99,9 @@
 			"type": "object"
 		},
 		"Tab": {
-			"description": "A Tab other than the conversation Tab.",
-			"oneOf": [
+			"anyOf": [
 				{
-					"description": "One or more Panes.",
+					"description": "One or more Panes. Each shows a Terminal and nothing else: a Tab that mixes Terminals\nwith anything else will be a new kind.",
 					"properties": {
 						"kind": {
 							"const": "terminal",
@@ -121,21 +120,21 @@
 					"type": "object"
 				},
 				{
-					"description": "The Harness's own TUI, during a Takeover. A layout has at most one of these, and it\nnever splits.",
+					"description": "A kind this build doesn't know. Its Tab encodes back to the JSON it came from, and\nclients show it as a placeholder.",
 					"properties": {
 						"kind": {
-							"const": "takeover",
+							"description": "The kind name, which is none of the other kinds'.",
+							"not": {
+								"const": "terminal"
+							},
 							"type": "string"
-						},
-						"terminal": {
-							"$ref": "#/$defs/TerminalId",
-							"description": "The Terminal the TUI runs in."
 						}
 					},
-					"required": ["kind", "terminal"],
+					"required": ["kind"],
 					"type": "object"
 				}
 			],
+			"description": "A Tab other than the conversation Tab.",
 			"properties": {
 				"id": {
 					"$ref": "#/$defs/TabId",

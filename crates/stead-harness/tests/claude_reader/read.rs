@@ -7,8 +7,8 @@ use stead_harness::reader::{FlagReason, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
-    Home, SESSION, assistant, command_output, meta, millis, outline, prompt, queued, sidechain,
-    text, tool_result, tool_use,
+    Home, SESSION, after, agent_session, assistant, command_output, meta, millis, outline, prompt,
+    queued, sidechain, text, tool_result, tool_use,
 };
 
 fn two_turns(home: &Home) {
@@ -172,7 +172,7 @@ fn what_claude_wrote_itself_is_not_the_users_message() {
 }
 
 #[test]
-fn slash_commands_and_bash_lines_read_as_what_the_user_typed() {
+fn a_slash_command_reads_as_what_the_user_typed_and_a_shell_line_is_left_out() {
     let home = Home::new();
     home.session(
         SESSION,
@@ -185,6 +185,7 @@ fn slash_commands_and_bash_lines_read_as_what_the_user_typed() {
             command_output("o1", 1, "Goal set"),
             prompt("u2", 2, "<bash-input>ls</bash-input>"),
             prompt("o2", 3, "<bash-stdout>notes.txt</bash-stdout><bash-stderr></bash-stderr>"),
+            prompt("u3", 4, "What is there?"),
         ],
     );
     assert_eq!(
@@ -194,10 +195,8 @@ fn slash_commands_and_bash_lines_read_as_what_the_user_typed() {
             "user /goal ship it @u1",
             "text Goal set @o1",
             "turn_finished completed @o1",
-            "turn_started @u2",
-            "user !ls @u2",
-            "text notes.txt @o2",
-            "turn_finished completed @o2",
+            "turn_started @u3",
+            "user What is there? @u3",
         ]
     );
 }
@@ -220,7 +219,7 @@ fn an_interrupted_turn_fails_its_open_calls() {
 }
 
 #[test]
-fn a_turn_that_never_finished_ends_at_the_next_prompt() {
+fn a_turn_whose_process_died_is_interrupted_at_the_next_prompt() {
     let home = Home::new();
     let mut first = prompt("u1", 0, "One");
     first["promptId"] = json!("p1");
@@ -232,7 +231,7 @@ fn a_turn_that_never_finished_ends_at_the_next_prompt() {
         [
             "turn_started @u1",
             "user One @u1",
-            "turn_finished failed @u2",
+            "turn_finished interrupted @u2",
             "turn_started @u2",
             "user Two @u2",
         ]
@@ -297,7 +296,7 @@ fn an_unknown_record_of_the_conversation_is_unrecognized() {
 }
 
 #[test]
-fn a_subagents_events_carry_its_scope_after_the_call_that_started_it() {
+fn a_subagents_conversation_is_in_its_own_session_and_its_parent_tells_it_ran() {
     let home = Home::new();
     let input = json!({"description": "Sum", "prompt": "Add them", "subagent_type": "Explore"});
     let mut result = tool_result("r1", 8, "toolu_agent", "49");
@@ -323,25 +322,39 @@ fn a_subagents_events_carry_its_scope_after_the_call_that_started_it() {
             sidechain("abc", text("s4", 5, "msg_s", "49")),
         ],
     );
-    let expected = [
-        "turn_started @u1",
-        "user Sum @u1",
-        "call toolu_agent @a1",
-        "spawned toolu_agent @a1",
+    assert_eq!(
+        outline(&home.read(None)),
+        [
+            "turn_started @u1",
+            "user Sum @u1",
+            "call toolu_agent @a1",
+            "spawned toolu_agent @a1",
+            "output 49 @r1",
+            "done toolu_agent Completed @r1",
+            "ended toolu_agent completed @r1",
+            "text 49 @a2",
+            "turn_finished completed @a2",
+        ]
+    );
+    let own = [
+        "[toolu_agent] user Add them @s1",
         "[toolu_agent] call toolu_read @s2",
         "[toolu_agent] output 1 @s3",
         "[toolu_agent] done toolu_read Completed @s3",
         "[toolu_agent] text 49 @s4",
-        "output 49 @r1",
-        "done toolu_agent Completed @r1",
-        "ended toolu_agent completed @r1",
-        "text 49 @a2",
-        "turn_finished completed @a2",
     ];
-    assert_eq!(outline(&home.read(None)), expected);
-    // Anchors in either file split the conversation at the same place.
-    assert_eq!(outline(&home.read(Some("s3"))), expected[7..]);
-    assert_eq!(outline(&home.read(Some("a1"))), expected[4..]);
+    let session = agent_session("abc");
+    assert_eq!(outline(&home.read_of(&session, None)), own);
+    assert_eq!(outline(&home.read_of(&session, Some("s2"))), own[2..]);
+    // The Subagent's records are not the parent's.
+    let foreign = home.reader().read(
+        &NativeSessionId::new(SESSION),
+        Some(&Anchor::claude_uuid("s2")),
+    );
+    assert!(
+        matches!(foreign, Err(ReaderError::AnchorNotFound(_))),
+        "{foreign:?}"
+    );
 }
 
 #[test]
@@ -366,17 +379,9 @@ fn a_background_subagent_ends_with_its_notification() {
             text("a3", 31, "msg_3", "It is done."),
         ],
     );
-    home.subagent(
-        None,
-        "abc",
-        &json!({"toolUseId": "toolu_bg", "agentType": "claude", "description": "Bg"}),
-        &[sidechain("abc", text("s1", 10, "msg_s", "Working"))],
-    );
-    // The Subagent outlived the Turn, so its events come after the Turn finished.
     assert_eq!(
         outline(&home.read(Some("a2"))),
         [
-            "[toolu_bg] text Working @s1",
             "ended toolu_bg completed @n1",
             "turn_started @a3",
             "text It is done. @a3",
@@ -409,16 +414,25 @@ fn workflow_agents_start_with_their_run_and_end_with_it() {
         Some("wf_1"),
         "w1",
         &json!({"agentType": "workflow-subagent", "description": "Scout"}),
-        &[sidechain("w1", text("s1", 10, "msg_s", "Found"))],
+        &[
+            sidechain("w1", prompt("s0", 9, "Scout around")),
+            sidechain("w1", text("s1", 10, "msg_s", "Found")),
+        ],
     );
     assert_eq!(
         outline(&home.read(Some("a1"))),
         [
             "output Running @r1",
             "done toolu_wf Completed @r1",
-            "spawned agent-w1 @s1",
-            "[agent-w1] text Found @s1",
+            "spawned agent-w1 @s0",
             "ended agent-w1 failed @n1",
+        ]
+    );
+    assert_eq!(
+        outline(&home.read_of(&agent_session("w1"), None)),
+        [
+            "[agent-w1] user Scout around @s0",
+            "[agent-w1] text Found @s1",
         ]
     );
 }
@@ -581,37 +595,120 @@ fn a_reminder_after_a_reply_leaves_its_turn_ended() {
 }
 
 #[test]
-fn a_turn_ends_before_what_a_background_subagent_does_after_it() {
+fn a_turn_ends_before_what_starts_after_it() {
     let home = Home::new();
-    let mut launched = tool_result("r1", 2, "toolu_bg", "Launched");
-    launched["toolUseResult"] = json!({"status": "async_launched", "isAsync": true});
+    home.session(
+        SESSION,
+        &[prompt("u1", 0, "Go"), text("a1", 3, "msg_1", "Started.")],
+    );
+    home.subagent(
+        Some("wf_1"),
+        "w1",
+        &json!({}),
+        &[sidechain("w1", prompt("s1", 10, "Scout"))],
+    );
+    let events = home.read(None);
+    assert_eq!(
+        outline(&events)[2..],
+        [
+            "text Started. @a1",
+            "turn_finished completed @a1",
+            "spawned agent-w1 @s1",
+        ]
+    );
+    assert_eq!(home.read(Some("s1")), []);
+}
+
+/// Two Turns, then the user rewinds to the first answer and asks something else.
+fn rewound(home: &Home) {
     home.session(
         SESSION,
         &[
-            prompt("u1", 0, "Go"),
-            tool_use("a1", 1, "toolu_bg", "Agent", json!({"description": "Bg"})),
-            launched,
-            text("a2", 3, "msg_2", "Started."),
+            after(None, prompt("u1", 0, "One")),
+            after(Some("u1"), text("a1", 1, "msg_1", "First")),
+            after(Some("a1"), prompt("u2", 2, "Two")),
+            after(Some("u2"), text("a2", 3, "msg_2", "Second")),
+            after(Some("a1"), prompt("u3", 4, "Three")),
+            after(Some("u3"), text("a3", 5, "msg_3", "Third")),
         ],
     );
-    home.subagent(
-        None,
-        "abc",
-        &json!({"toolUseId": "toolu_bg"}),
-        &[sidechain("abc", text("s1", 10, "msg_s", "Working"))],
-    );
-    let events = home.read(None);
-    let lines = outline(&events);
+}
+
+#[test]
+fn what_a_rewind_took_back_is_left_out() {
+    let home = Home::new();
+    rewound(&home);
+    let added = [
+        "turn_started @u3",
+        "user Three @u3",
+        "text Third @a3",
+        "turn_finished completed @a3",
+    ];
+    let lines = outline(&home.read(None));
     assert_eq!(
-        lines[lines.len() - 3..],
+        lines[..4],
         [
-            "text Started. @a2",
-            "turn_finished completed @a2",
-            "[toolu_bg] text Working @s1",
+            "turn_started @u1",
+            "user One @u1",
+            "text First @a1",
+            "turn_finished completed @a1",
         ]
     );
-    let last = events.last().unwrap().event.anchor.clone().unwrap();
-    assert_eq!(home.read(Some(&last.value)), []);
+    assert_eq!(lines[4..], added);
+    // A caller that was at the answer that was taken back goes on with what replaced it.
+    assert_eq!(outline(&home.read(Some("a2"))), added);
+}
+
+#[test]
+fn a_rewind_to_before_the_first_prompt_leaves_only_what_followed() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            after(None, prompt("u1", 0, "One")),
+            after(Some("u1"), text("a1", 1, "msg_1", "First")),
+            after(None, prompt("u2", 2, "Again")),
+        ],
+    );
+    assert_eq!(
+        outline(&home.read(None)),
+        ["turn_started @u2", "user Again @u2"]
+    );
+}
+
+#[test]
+fn parallel_tool_calls_and_a_compaction_leave_nothing_out() {
+    let home = Home::new();
+    // Each result hangs off its own call, so every call but the last has two children.
+    let mut boundary = after(None, meta("b1", 6, "Conversation compacted"));
+    boundary["type"] = json!("system");
+    boundary["subtype"] = json!("compact_boundary");
+    boundary["logicalParentUuid"] = json!("a3");
+    home.session(
+        SESSION,
+        &[
+            after(None, prompt("u1", 0, "Look")),
+            after(Some("u1"), tool_use("a1", 1, "toolu_1", "Read", json!({}))),
+            after(Some("a1"), tool_use("a2", 2, "toolu_2", "Read", json!({}))),
+            after(Some("a1"), tool_result("r1", 3, "toolu_1", "one")),
+            after(Some("a2"), tool_result("r2", 4, "toolu_2", "two")),
+            after(Some("r2"), text("a3", 5, "msg_3", "Both read.")),
+            boundary,
+            after(Some("b1"), prompt("u2", 7, "Thanks")),
+        ],
+    );
+    let lines = outline(&home.read(None));
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("done toolu_"))
+            .count(),
+        2
+    );
+    assert!(
+        lines.contains(&"text Both read. @a3".to_owned()),
+        "{lines:?}"
+    );
 }
 
 #[test]

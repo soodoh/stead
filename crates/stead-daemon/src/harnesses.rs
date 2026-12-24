@@ -99,7 +99,7 @@ impl Harnesses {
     ///
     /// It returns once the Thread logs have everything the holders that are there had spooled,
     /// and the others are recorded as lost. A runner that can't get there goes on trying after
-    /// [`RECOVERY_TIMEOUT`]. Holders that the registry doesn't know are left alone.
+    /// `RECOVERY_TIMEOUT`. Holders that the registry doesn't know are left alone.
     pub fn recover(
         context: Context,
         notifier: &Notifier,

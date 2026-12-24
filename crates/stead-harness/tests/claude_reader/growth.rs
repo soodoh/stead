@@ -4,15 +4,21 @@ use serde_json::json;
 use stead_harness::event::{Anchor, NativeSessionId};
 use stead_harness::reader::{GrowthCheck, ReaderError};
 
-use crate::home::{Home, SESSION, prompt, queued, sidechain, text, tool_use};
+use crate::home::{Home, SESSION, agent_session, prompt, queued, sidechain, text, tool_use};
 
 /// Asks the growth check, and holds it to what `read` returns.
-fn grown(home: &Home, after: &str) -> Result<bool, ReaderError> {
-    let session = NativeSessionId::new(SESSION);
+fn grown_in(home: &Home, session: &str, after: &str) -> Result<bool, ReaderError> {
     let anchor = Anchor::claude_uuid(after);
-    let grown = home.reader().has_grown(&session, &anchor)?;
-    assert_eq!(grown, !home.read(Some(after)).is_empty(), "after {after}");
+    let grown = home
+        .reader()
+        .has_grown(&NativeSessionId::new(session), &anchor)?;
+    let read = home.read_of(session, Some(after));
+    assert_eq!(grown, !read.is_empty(), "{session} after {after}");
     Ok(grown)
+}
+
+fn grown(home: &Home, after: &str) -> Result<bool, ReaderError> {
+    grown_in(home, SESSION, after)
 }
 
 #[test]
@@ -73,7 +79,7 @@ fn an_anchor_cut_off_the_file_is_an_error() {
 }
 
 #[test]
-fn a_subagent_writing_after_the_anchor_is_growth() {
+fn a_subagent_writing_grows_its_own_session_and_not_its_parents() {
     let home = Home::new();
     home.session(
         SESSION,
@@ -82,17 +88,19 @@ fn a_subagent_writing_after_the_anchor_is_growth() {
             text("a2", 3, "msg_2", "Started."),
         ],
     );
-    let meta = json!({"toolUseId": "toolu_bg"});
-    let first = sidechain("abc", text("s1", 2, "msg_s", "Working"));
-    home.subagent(None, "abc", &meta, std::slice::from_ref(&first));
+    home.subagent(
+        None,
+        "abc",
+        &json!({"toolUseId": "toolu_bg"}),
+        &[
+            sidechain("abc", text("s1", 2, "msg_s", "Working")),
+            sidechain("abc", text("s2", 40, "msg_s2", "Finished")),
+        ],
+    );
     assert!(!grown(&home, "a2").unwrap());
-    assert!(grown(&home, "a1").unwrap());
-    let later = sidechain("abc", text("s2", 40, "msg_s2", "Finished"));
-    home.subagent(None, "abc", &meta, &[first, later]);
-    assert!(grown(&home, "a2").unwrap());
-    // An anchor in the Subagent's transcript counts from there.
-    assert!(!grown(&home, "s2").unwrap());
-    assert!(grown(&home, "s1").unwrap());
+    let own = agent_session("abc");
+    assert!(grown_in(&home, &own, "s1").unwrap());
+    assert!(!grown_in(&home, &own, "s2").unwrap());
 }
 
 #[test]
@@ -108,39 +116,32 @@ fn what_gives_no_event_in_a_subagent_is_not_growth() {
             sidechain("abc", prompt("s2", 3, "[Request interrupted by user]")),
         ],
     );
-    assert_eq!(home.read(Some("s1")), []);
-    assert!(!grown(&home, "s1").unwrap());
+    assert!(!grown_in(&home, &agent_session("abc"), "s1").unwrap());
 }
 
 #[test]
-fn a_subagent_record_written_out_of_order_is_still_growth() {
+fn a_workflow_agent_stamped_before_the_anchor_is_not_growth() {
     let home = Home::new();
-    home.session(
-        SESSION,
-        &[tool_use("a1", 10, "toolu_1", "Agent", json!({}))],
-    );
+    home.session(SESSION, &[text("a1", 10, "msg_1", "Started.")]);
     home.subagent(
-        None,
-        "abc",
-        &json!({"toolUseId": "toolu_1"}),
-        &[
-            sidechain("abc", text("s1", 20, "msg_s", "Later")),
-            sidechain("abc", text("s2", 5, "msg_t", "Stamped earlier")),
-        ],
+        Some("wf_1"),
+        "w1",
+        &json!({}),
+        &[sidechain("w1", prompt("s1", 5, "Scout"))],
     );
-    assert!(grown(&home, "a1").unwrap());
+    assert!(!grown(&home, "a1").unwrap());
 }
 
 #[test]
-fn another_subagents_record_of_the_same_millisecond_is_growth() {
+fn another_workflow_agent_of_the_same_millisecond_is_growth() {
     let home = Home::new();
-    home.session(SESSION, &[tool_use("a1", 1, "toolu_1", "Agent", json!({}))]);
+    home.session(SESSION, &[text("a1", 1, "msg_1", "Started.")]);
     for (agent, uuid) in [("aaa", "s1"), ("bbb", "s2")] {
         home.subagent(
-            None,
+            Some("wf_1"),
             agent,
-            &json!({"toolUseId": "toolu_1"}),
-            &[sidechain(agent, text(uuid, 20, "msg_s", "Same time"))],
+            &json!({}),
+            &[sidechain(agent, prompt(uuid, 20, "Scout"))],
         );
     }
     assert!(grown(&home, "s1").unwrap());

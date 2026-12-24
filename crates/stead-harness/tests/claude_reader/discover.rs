@@ -9,7 +9,9 @@ use stead_harness::event::{Anchor, NativeSessionId, SubagentScope};
 use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionReader};
 use stead_harness::time::Timestamp;
 
-use crate::home::{Home, SESSION, age, millis, outline, prompt, sidechain, text};
+use crate::home::{
+    Home, SESSION, after, age, agent_session, millis, outline, prompt, sidechain, text, tool_use,
+};
 
 const FORK: &str = "33333333-3333-4333-8333-333333333333";
 
@@ -123,7 +125,10 @@ fn subagents_are_sessions_linked_to_the_one_that_started_them() {
         None,
         "abc",
         &json!({"toolUseId": "toolu_1", "description": "Reviews it"}),
-        &[sidechain("abc", text("s1", 2, "msg_s", "Fine"))],
+        &[
+            sidechain("abc", text("s1", 2, "msg_s", "Fine")),
+            sidechain("abc", tool_use("s1b", 2, "toolu_2", "Agent", json!({}))),
+        ],
     );
     home.subagent(
         None,
@@ -161,11 +166,18 @@ fn subagents_are_sessions_linked_to_the_one_that_started_them() {
     );
     assert_eq!(sessions[1].title.as_deref(), Some("Reviews it"));
     assert_eq!(sessions[1].cwd, Some(PathBuf::from("/work")));
-    // A Subagent can be read on its own, with the ones it started, their scopes and no Turns.
-    let events = home.reader().read(&id("abc"), None).unwrap();
+    // Each session holds its own conversation, and tells of the Subagents it started.
     assert_eq!(
-        outline(&events),
-        ["[toolu_1] text Fine @s1", "[toolu_2] text Nested @s2"]
+        outline(&home.read_of(&agent_session("abc"), None)),
+        [
+            "[toolu_1] text Fine @s1",
+            "[toolu_1] call toolu_2 @s1b",
+            "[toolu_1] spawned toolu_2 @s1b",
+        ]
+    );
+    assert_eq!(
+        outline(&home.read_of(&agent_session("def"), None)),
+        ["[toolu_2] text Nested @s2"]
     );
 }
 
@@ -277,4 +289,24 @@ fn subagents_that_cannot_be_listed_flag_their_session_alone() {
         Some(FlagReason::Undecodable { .. })
     ));
     assert_eq!(sessions[1].flagged, None);
+}
+
+#[test]
+fn a_subagent_of_a_call_that_was_rewound_is_not_listed() {
+    let home = Home::new();
+    home.session(
+        SESSION,
+        &[
+            after(None, prompt("u1", 0, "One")),
+            after(Some("u1"), tool_use("a1", 1, "toolu_1", "Agent", json!({}))),
+            after(None, prompt("u2", 5, "Again")),
+        ],
+    );
+    home.subagent(
+        None,
+        "abc",
+        &json!({"toolUseId": "toolu_1"}),
+        &[sidechain("abc", text("s1", 2, "msg_s", "Fine"))],
+    );
+    assert_eq!(discover(&home).len(), 1);
 }

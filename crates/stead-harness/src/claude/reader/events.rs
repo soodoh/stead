@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::claude::{BlockKind, tools, wire};
+use crate::blocks::BlockKind;
+use crate::claude::{tools, wire};
 use crate::command::ContentBlock;
 use crate::event::{
     Anchor, Event, EventKind, SubagentOutcome, SubagentScope, ToolCallId, ToolCallStatus,
@@ -27,44 +28,42 @@ const CONTINUATIONS: &[&str] = &[
     "[Your previous response",
 ];
 
-/// A record with where it comes from.
+/// A record of the conversation that is read, or the one that shows a Subagent of it started.
 pub(super) struct Source<'a> {
     pub(super) record: Record,
-    scope: Option<SubagentScope>,
-    /// The Subagent whose transcript holds it, when it is not the session's own.
-    agent: Option<&'a Agent>,
-}
-
-impl<'a> Source<'a> {
-    /// A record of the session that was asked for, whose events carry `scope`.
-    pub(super) fn main(record: Record, scope: Option<SubagentScope>) -> Self {
-        Self {
-            record,
-            scope,
-            agent: None,
-        }
-    }
-
-    pub(super) fn subagent(record: Record, agent: &'a Agent) -> Self {
-        Self {
-            record,
-            scope: Some(agent.scope()),
-            agent: Some(agent),
-        }
-    }
+    /// Whether a rewind took the record back.
+    pub(super) rewound: bool,
+    /// The Subagent whose first record this is, when no tool call started it.
+    pub(super) starts: Option<&'a Agent>,
 }
 
 /// Returns the events of the records from `start` on. Earlier records still say which calls,
-/// Subagents and Turn are open. A Subagent's own session has no Turns, so `has_turns` is false
-/// for it.
-pub(super) fn map(sources: Vec<Source<'_>>, start: usize, has_turns: bool) -> Vec<SessionEvent> {
+/// Subagents and Turn are open.
+///
+/// `scope` is the scope of a Subagent's conversation, which has no Turns, or `None` for the
+/// session's own. `calls` are the tool calls that are known to have started a Subagent.
+pub(super) fn map(
+    sources: &[Source<'_>],
+    start: usize,
+    scope: Option<SubagentScope>,
+    calls: &BTreeSet<&str>,
+) -> Vec<SessionEvent> {
     let mut mapper = Mapper {
-        has_turns,
+        scope,
+        calls,
         start,
-        ..Mapper::default()
+        events: Vec::new(),
+        turn: None,
+        reply: None,
+        open_calls: Vec::new(),
+        running: BTreeSet::new(),
+        runs: BTreeMap::new(),
+        run_agents: BTreeMap::new(),
     };
     for (position, source) in sources.iter().enumerate() {
-        mapper.map(At::new(position, &source.record), source);
+        if !source.rewound {
+            mapper.map(At::new(position, &source.record), source);
+        }
     }
     // The last reply ends its Turn, unless Claude may still be writing it.
     if let Some(reply) = mapper.reply.take()
@@ -108,16 +107,17 @@ struct Turn {
     prompt_id: Option<String>,
 }
 
-#[derive(Default)]
-struct Mapper {
-    has_turns: bool,
+struct Mapper<'a> {
+    /// The scope of every event.
+    scope: Option<SubagentScope>,
+    calls: &'a BTreeSet<&'a str>,
     start: usize,
     /// Each with the position of the record it is anchored to.
     events: Vec<(usize, SessionEvent)>,
     turn: Option<Turn>,
     reply: Option<Reply>,
-    /// Tool calls without a result yet, with the scope that made each.
-    open_calls: Vec<(Option<SubagentScope>, ToolCallId)>,
+    /// Tool calls without a result yet.
+    open_calls: Vec<ToolCallId>,
     /// Subagents that started and haven't finished.
     running: BTreeSet<SubagentScope>,
     /// The Workflow run that each call started.
@@ -126,15 +126,20 @@ struct Mapper {
     run_agents: BTreeMap<String, Vec<SubagentScope>>,
 }
 
-impl Mapper {
-    fn emit(&mut self, at: &At, scope: Option<&SubagentScope>, kind: EventKind) {
+impl Mapper<'_> {
+    /// Whether the conversation has Turns, which a Subagent's doesn't.
+    fn has_turns(&self) -> bool {
+        self.scope.is_none()
+    }
+
+    fn emit(&mut self, at: &At, kind: EventKind) {
         if at.position < self.start {
             return;
         }
         let event = SessionEvent {
             timestamp: at.timestamp,
             event: Event {
-                scope: scope.cloned(),
+                scope: self.scope.clone(),
                 anchor: Some(Anchor::claude_uuid(at.uuid.as_str())),
                 kind,
             },
@@ -143,25 +148,22 @@ impl Mapper {
     }
 
     fn map(&mut self, at: At, source: &Source<'_>) {
+        if let Some(agent) = source.starts {
+            return self.announce(&at, agent);
+        }
         let value = &source.record.value;
         // Old versions wrote Subagents' records into the session's transcript, with nothing to
         // tell their scopes by.
-        if self.has_turns && source.agent.is_none() && value["isSidechain"] == true {
+        if self.has_turns() && value["isSidechain"] == true {
             return;
         }
-        let scope = source.scope.as_ref();
-        if let Some(agent) = source.agent {
-            self.announce(&at, agent);
-        }
-        // Only the session that was asked for has Turns.
-        let in_turns = self.has_turns && source.agent.is_none();
         match value["type"].as_str() {
-            Some("user") => self.user(&at, scope, in_turns, value),
-            Some("assistant") => self.assistant(&at, scope, in_turns, value),
+            Some("user") => self.user(&at, value),
+            Some("assistant") => self.assistant(&at, value),
             Some("attachment") if transcript::holds_items(value) => {
-                self.queued(&at, scope, in_turns, value);
+                self.queued(&at, value);
             }
-            Some("system") if in_turns && transcript::holds_items(value) => {
+            Some("system") if self.has_turns() && transcript::holds_items(value) => {
                 let content = value["content"].as_str().unwrap_or_default();
                 if is_command_output(content) {
                     self.command_output(&at, content);
@@ -175,28 +177,27 @@ impl Mapper {
                     wire_type: wire_type.map(str::to_owned),
                     raw: value.clone(),
                 };
-                self.emit(&at, scope, kind);
+                self.emit(&at, kind);
             }
         }
     }
 
-    /// Reports a Workflow's agent at its first record. Other Subagents are reported at the call
-    /// that started them.
+    /// Reports a Subagent that no tool call started, such as a Workflow's agent, at its first
+    /// record.
     fn announce(&mut self, at: &At, agent: &Agent) {
-        let Some(run) = &agent.run else {
-            return;
-        };
         let subagent = agent.scope();
-        let agents = self.run_agents.entry(run.clone()).or_default();
-        if agents.contains(&subagent) {
-            return;
+        let mut call_id = None;
+        if let Some(run) = &agent.run {
+            self.run_agents
+                .entry(run.clone())
+                .or_default()
+                .push(subagent.clone());
+            call_id = self
+                .runs
+                .iter()
+                .find_map(|(call, of)| (of == run).then(|| call.clone()));
         }
-        agents.push(subagent.clone());
         self.running.insert(subagent.clone());
-        let call_id = self
-            .runs
-            .iter()
-            .find_map(|(call, of)| (of == run).then(|| call.clone()));
         let started = EventKind::SubagentStarted {
             subagent,
             call_id,
@@ -204,19 +205,19 @@ impl Mapper {
             agent_type: agent.meta.agent_type.clone(),
             prompt: None,
         };
-        self.emit(at, None, started);
+        self.emit(at, started);
     }
 
     fn start_turn(&mut self, at: &At, prompt_id: Option<String>) {
         if self.turn.is_none() {
             self.turn = Some(Turn { prompt_id });
-            self.emit(at, None, EventKind::TurnStarted);
+            self.emit(at, EventKind::TurnStarted);
         }
     }
 
     fn finish_turn(&mut self, at: &At, outcome: TurnOutcome) {
         if self.turn.take().is_some() {
-            self.emit(at, None, EventKind::TurnFinished { outcome });
+            self.emit(at, EventKind::TurnFinished { outcome });
         }
     }
 
@@ -229,17 +230,11 @@ impl Mapper {
         }
     }
 
-    /// Fails the session's own open calls, which get no result once its Turn is cut off.
+    /// Fails the open calls, which get no result once their Turn is cut off.
     fn fail_open_calls(&mut self, at: &At) {
-        let calls: Vec<ToolCallId> = self
-            .open_calls
-            .iter()
-            .filter(|(scope, _)| scope.is_none())
-            .map(|(_, call)| call.clone())
-            .collect();
-        for call in calls {
-            self.finish_call(at, None, call.clone(), ToolCallStatus::Failed, None);
-            self.finish_subagent(at, None, call_scope(&call), SubagentOutcome::Stopped, None);
+        for call in self.open_calls.clone() {
+            self.finish_call(at, call.clone(), ToolCallStatus::Failed, None);
+            self.finish_subagent(at, call_scope(&call), SubagentOutcome::Stopped, None);
         }
     }
 
@@ -251,31 +246,40 @@ impl Mapper {
         }
     }
 
-    fn user(&mut self, at: &At, scope: Option<&SubagentScope>, in_turns: bool, value: &Value) {
+    fn user(&mut self, at: &At, value: &Value) {
         let content = &value["message"]["content"];
         if transcript::holds_tool_result(value) {
-            return self.tool_results(at, scope, content, &value["toolUseResult"]);
+            return self.tool_results(at, content, &value["toolUseResult"]);
         }
         let text = text_of(content);
         if transcript::is_added_by_claude(value) {
-            if in_turns && CONTINUATIONS.iter().any(|start| text.starts_with(start)) {
+            if CONTINUATIONS.iter().any(|start| text.starts_with(start)) {
                 self.reply = None;
             }
             return;
         }
         let origin = value["origin"]["kind"].as_str();
         if origin == Some("task-notification") || text.starts_with("<task-notification>") {
-            if in_turns {
-                self.settle(at);
-            }
-            return self.notification(at, scope, &text);
+            self.settle(at);
+            return self.notification(at, &text);
         }
-        // A Subagent's messages are its task, which `subagent_started` carries, and messages
-        // from other agents are not the user's.
-        if !in_turns || origin.is_some_and(|origin| origin != "human") {
+        // A `!` line and what it printed, which the adapter never sees.
+        if text.starts_with("<bash-input>") || text.starts_with("<bash-std") {
             return;
         }
-        if text.starts_with("[Request interrupted by user") {
+        let interrupted = text.starts_with("[Request interrupted by user");
+        if !self.has_turns() {
+            // Whoever wrote it, what a Subagent is told is its task.
+            if !interrupted {
+                self.user_message(at, wire::echoed_content(content.clone()));
+            }
+            return;
+        }
+        // Messages from other agents are not the user's.
+        if origin.is_some_and(|origin| origin != "human") {
+            return;
+        }
+        if interrupted {
             return self.cut_off(at, TurnOutcome::Interrupted);
         }
         if is_command_output(&text) {
@@ -292,9 +296,9 @@ impl Mapper {
             .turn
             .as_ref()
             .is_some_and(|turn| prompt_id.is_some() && turn.prompt_id == prompt_id);
+        // Otherwise the Turn has no end because its process died.
         if !same_prompt {
-            let error = "Claude's session has no end for this Turn".to_owned();
-            self.cut_off(at, TurnOutcome::Failed { error });
+            self.cut_off(at, TurnOutcome::Interrupted);
         }
         self.start_turn(at, prompt_id);
         let content = match typed_command(&text_of(content)) {
@@ -309,21 +313,23 @@ impl Mapper {
             command_id: None,
             content,
         };
-        self.emit(at, None, message);
+        self.emit(at, message);
     }
 
     /// A message or notification that arrived while Claude was working.
-    fn queued(&mut self, at: &At, scope: Option<&SubagentScope>, in_turns: bool, value: &Value) {
+    fn queued(&mut self, at: &At, value: &Value) {
         let attachment = &value["attachment"];
         let prompt = &attachment["prompt"];
         if attachment["commandMode"] == "task-notification" {
-            return self.notification(at, scope, &text_of(prompt));
+            return self.notification(at, &text_of(prompt));
         }
-        if !in_turns || !transcript::is_queued_prompt(value) {
+        if !transcript::is_queued_prompt(value) {
             return;
         }
-        self.settle(at);
-        self.start_turn(at, None);
+        if self.has_turns() {
+            self.settle(at);
+            self.start_turn(at, None);
+        }
         self.user_message(at, wire::echoed_content(prompt.clone()));
     }
 
@@ -332,31 +338,26 @@ impl Mapper {
         if self.turn.is_none() {
             return;
         }
-        let text = [
-            "local-command-stdout",
-            "local-command-stderr",
-            "bash-stdout",
-            "bash-stderr",
-        ]
-        .iter()
-        .filter_map(|tag| tagged(output, tag))
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+        let text = ["local-command-stdout", "local-command-stderr"]
+            .iter()
+            .filter_map(|tag| tagged(output, tag))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         if !text.is_empty() {
-            self.block(at, None, at.uuid.clone(), BlockKind::Text, text);
+            self.block(at, at.uuid.clone(), BlockKind::Text, text);
         }
         self.reply = None;
         self.finish_turn(at, TurnOutcome::Completed);
     }
 
-    fn assistant(&mut self, at: &At, scope: Option<&SubagentScope>, in_turns: bool, value: &Value) {
+    fn assistant(&mut self, at: &At, value: &Value) {
         if transcript::is_placeholder_reply(value) {
             return;
         }
         let message = &value["message"];
         let message_id = message["id"].as_str().unwrap_or_default();
-        if in_turns {
+        if self.has_turns() {
             if self
                 .reply
                 .as_ref()
@@ -376,19 +377,19 @@ impl Mapper {
             match wire::AssistantBlock::deserialize(raw) {
                 Ok(wire::AssistantBlock::Text { text }) => {
                     answered = true;
-                    self.block(at, scope, id, BlockKind::Text, text);
+                    self.block(at, id, BlockKind::Text, text);
                 }
                 Ok(wire::AssistantBlock::Thinking { thinking }) => {
-                    self.block(at, scope, id, BlockKind::Thinking, thinking);
+                    self.block(at, id, BlockKind::Thinking, thinking);
                 }
                 Ok(wire::AssistantBlock::ToolUse { id, name, input }) => {
-                    self.start_call(at, scope, ToolCallId::new(id), name, input);
+                    self.start_call(at, ToolCallId::new(id), name, input);
                 }
                 Ok(wire::AssistantBlock::RedactedThinking) => {}
-                Err(_) => self.unrecognized_block(at, scope, "assistant", raw),
+                Err(_) => self.unrecognized_block(at, "assistant", raw),
             }
         }
-        if !in_turns {
+        if !self.has_turns() {
             return;
         }
         if value["isApiErrorMessage"] == true {
@@ -407,56 +408,37 @@ impl Mapper {
     }
 
     /// Reports a content block of a `message_type` message that the reader doesn't know.
-    fn unrecognized_block(
-        &mut self,
-        at: &At,
-        scope: Option<&SubagentScope>,
-        message_type: &str,
-        raw: &Value,
-    ) {
+    fn unrecognized_block(&mut self, at: &At, message_type: &str, raw: &Value) {
         let block = wire::wire_type(raw).unwrap_or_default();
         let kind = EventKind::Unrecognized {
             wire_type: Some(format!("{message_type}/{block}")),
             raw: raw.clone(),
         };
-        self.emit(at, scope, kind);
+        self.emit(at, kind);
     }
 
     /// A whole block of text or reasoning.
-    fn block(
-        &mut self,
-        at: &At,
-        scope: Option<&SubagentScope>,
-        id: String,
-        kind: BlockKind,
-        delta: String,
-    ) {
+    fn block(&mut self, at: &At, id: String, kind: BlockKind, delta: String) {
         if delta.is_empty() {
             return;
         }
-        self.emit(at, scope, kind.started(&id));
-        self.emit(at, scope, kind.delta(&id, delta));
-        self.emit(at, scope, kind.finished(&id));
+        self.emit(at, kind.started(&id));
+        self.emit(at, kind.delta(&id, delta));
+        self.emit(at, kind.finished(&id));
     }
 
-    fn start_call(
-        &mut self,
-        at: &At,
-        scope: Option<&SubagentScope>,
-        call_id: ToolCallId,
-        tool_name: String,
-        input: Value,
-    ) {
-        self.open_calls.push((scope.cloned(), call_id.clone()));
+    fn start_call(&mut self, at: &At, call_id: ToolCallId, tool_name: String, input: Value) {
+        self.open_calls.push(call_id.clone());
         let input_text = |name: &str| input[name].as_str().map(str::to_owned);
-        let subagent =
-            matches!(tool_name.as_str(), "Agent" | "Task").then(|| EventKind::SubagentStarted {
-                subagent: call_scope(&call_id),
-                call_id: Some(call_id.clone()),
-                description: input_text("description").unwrap_or_default(),
-                agent_type: input_text("subagent_type"),
-                prompt: input_text("prompt"),
-            });
+        let starts_subagent =
+            matches!(tool_name.as_str(), "Agent" | "Task") || self.calls.contains(call_id.as_str());
+        let subagent = starts_subagent.then(|| EventKind::SubagentStarted {
+            subagent: call_scope(&call_id),
+            call_id: Some(call_id.clone()),
+            description: input_text("description").unwrap_or_default(),
+            agent_type: input_text("subagent_type"),
+            prompt: input_text("prompt"),
+        });
         let started = EventKind::ToolCallStarted {
             tool_kind: tools::kind(&tool_name),
             title: tools::title(&tool_name, &input),
@@ -464,20 +446,14 @@ impl Mapper {
             tool_name,
             input,
         };
-        self.emit(at, scope, started);
+        self.emit(at, started);
         if let Some(subagent) = subagent {
             self.running.insert(call_scope(&call_id));
-            self.emit(at, scope, subagent);
+            self.emit(at, subagent);
         }
     }
 
-    fn tool_results(
-        &mut self,
-        at: &At,
-        scope: Option<&SubagentScope>,
-        content: &Value,
-        outcome: &Value,
-    ) {
+    fn tool_results(&mut self, at: &At, content: &Value, outcome: &Value) {
         let blocks = content.as_array().map_or(&[][..], Vec::as_slice);
         for raw in blocks {
             let (tool_use_id, content, is_error) = match wire::UserBlock::deserialize(raw) {
@@ -490,7 +466,7 @@ impl Mapper {
                     continue;
                 }
                 Err(_) => {
-                    self.unrecognized_block(at, scope, "user", raw);
+                    self.unrecognized_block(at, "user", raw);
                     continue;
                 }
             };
@@ -501,7 +477,7 @@ impl Mapper {
                 ToolCallStatus::Completed
             };
             let output = content.as_ref().map(tools::output_text).unwrap_or_default();
-            self.finish_call(at, scope, call_id.clone(), status, content);
+            self.finish_call(at, call_id.clone(), status, content);
             if let Some(run) = outcome["runId"].as_str() {
                 self.runs.insert(call_id, run.to_owned());
                 continue;
@@ -519,7 +495,7 @@ impl Mapper {
                     false => SubagentOutcome::Completed,
                 };
                 let result = Some(output).filter(|output| !output.is_empty());
-                self.finish_subagent(at, scope, call_scope(&call_id), how, result);
+                self.finish_subagent(at, call_scope(&call_id), how, result);
             }
         }
     }
@@ -527,30 +503,28 @@ impl Mapper {
     fn finish_call(
         &mut self,
         at: &At,
-        scope: Option<&SubagentScope>,
         call_id: ToolCallId,
         status: ToolCallStatus,
         result: Option<Value>,
     ) {
-        self.open_calls.retain(|(_, open)| *open != call_id);
+        self.open_calls.retain(|open| *open != call_id);
         let delta = result.as_ref().map(tools::output_text).unwrap_or_default();
         if !delta.is_empty() {
             let call_id = call_id.clone();
-            self.emit(at, scope, EventKind::ToolOutputDelta { call_id, delta });
+            self.emit(at, EventKind::ToolOutputDelta { call_id, delta });
         }
         let finished = EventKind::ToolCallFinished {
             call_id,
             status,
             result,
         };
-        self.emit(at, scope, finished);
+        self.emit(at, finished);
     }
 
     /// Reports the end of `subagent`, if it is running.
     fn finish_subagent(
         &mut self,
         at: &At,
-        scope: Option<&SubagentScope>,
         subagent: SubagentScope,
         outcome: SubagentOutcome,
         result: Option<String>,
@@ -561,12 +535,12 @@ impl Mapper {
                 outcome,
                 result,
             };
-            self.emit(at, scope, finished);
+            self.emit(at, finished);
         }
     }
 
     /// Claude's note that something in the background ended.
-    fn notification(&mut self, at: &At, scope: Option<&SubagentScope>, text: &str) {
+    fn notification(&mut self, at: &At, text: &str) {
         let Some(call) = tagged(text, "tool-use-id").map(ToolCallId::new) else {
             return;
         };
@@ -585,16 +559,14 @@ impl Mapper {
             ended.extend(self.run_agents.get(run).into_iter().flatten().cloned());
         }
         for subagent in ended {
-            self.finish_subagent(at, scope, subagent, outcome.clone(), result.clone());
+            self.finish_subagent(at, subagent, outcome.clone(), result.clone());
         }
     }
 }
 
-/// Whether the text is what a command or a `!` line printed.
+/// Whether the text is what a command that Claude Code runs itself printed.
 fn is_command_output(text: &str) -> bool {
-    ["<local-command-std", "<bash-std"]
-        .iter()
-        .any(|tag| text.starts_with(tag))
+    text.starts_with("<local-command-std")
 }
 
 /// The scope of the Subagent that a call starts.
@@ -614,11 +586,8 @@ fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     Some(inner.trim())
 }
 
-/// What the user typed for a slash command or a `!` line, which Claude records with tags.
+/// What the user typed for a slash command, which Claude records with tags.
 fn typed_command(text: &str) -> Option<String> {
-    if text.starts_with("<bash-input>") {
-        return Some(format!("!{}", tagged(text, "bash-input")?));
-    }
     if !text.starts_with("<command-name>") && !text.starts_with("<command-message>") {
         return None;
     }

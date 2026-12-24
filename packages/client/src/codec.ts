@@ -136,6 +136,21 @@ function isTerminalSize(value: unknown): value is TerminalSize {
 	);
 }
 
+function decodeItems(value: unknown): Item[] | undefined {
+	if (!Array.isArray(value)) {
+		return undefined;
+	}
+	const items: Item[] = [];
+	for (const rawItem of value) {
+		const decoded = decodeItem(rawItem);
+		if (decoded === undefined) {
+			return undefined;
+		}
+		items.push(decoded);
+	}
+	return items;
+}
+
 const CONTROL_FRAME_DECODERS: Record<
 	ControlFrame["type"],
 	(frame: Record<string, unknown>) => ControlFrame | undefined
@@ -176,28 +191,31 @@ const CONTROL_FRAME_DECODERS: Record<
 		if (hasResult === hasError) {
 			return undefined;
 		}
+		if (isRecord(frame.result) && frame.result.type === "thread_log_page") {
+			const items = decodeItems(frame.result.items);
+			const hasOlder = frame.result.has_older;
+			return items !== undefined && typeof hasOlder === "boolean"
+				? {
+						type: "response",
+						id: frame.id,
+						result: { type: "thread_log_page", items, has_older: hasOlder },
+					}
+				: undefined;
+		}
 		const valid = hasResult
 			? isTaggedObject(frame.result)
 			: isRequestError(frame.error);
 		return valid ? (frame as ControlFrame) : undefined;
 	},
 	thread_log_snapshot_chunk: (frame) => {
-		if (!isU32(frame.subscription_id) || !Array.isArray(frame.items)) {
-			return undefined;
-		}
-		const items: Item[] = [];
-		for (const rawItem of frame.items) {
-			const decoded = decodeItem(rawItem);
-			if (decoded === undefined) {
-				return undefined;
-			}
-			items.push(decoded);
-		}
-		return {
-			type: "thread_log_snapshot_chunk",
-			subscription_id: frame.subscription_id,
-			items,
-		};
+		const items = decodeItems(frame.items);
+		return isU32(frame.subscription_id) && items !== undefined
+			? {
+					type: "thread_log_snapshot_chunk",
+					subscription_id: frame.subscription_id,
+					items,
+				}
+			: undefined;
 	},
 	thread_log_snapshot_end: (frame) =>
 		isU32(frame.subscription_id) && isCursor(frame.cursor)

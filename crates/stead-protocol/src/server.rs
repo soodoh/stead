@@ -19,6 +19,7 @@
 //! - It answers `subscribe` and `unsubscribe` itself, and delivers each subscription's
 //!   [stream](crate::stream), reading through the stream kind's cursor source, such as the
 //!   [`ThreadLogSource`], or, for a Terminal, through the [`TerminalSource`].
+//! - It answers `thread_log_page` itself, reading through the [`ThreadLogSource`].
 //! - It answers `terminal_resize` itself, and passes it and the client's input on to the
 //!   [`TerminalSource`].
 //! - It hands every other request to the [`RequestHandler`].
@@ -27,7 +28,8 @@
 //! [`thread_log_changed`](ServerSession::thread_log_changed) on every session, and each
 //! session sends its subscribers the entries after the last cursor it sent them. So a
 //! subscriber gets every entry exactly once, however its resume and the live entries
-//! interleave.
+//! interleave. An item or entry too large for a frame is sent [cut
+//! short](crate::thread_log::limit), so it can't end the connection.
 //!
 //! A Terminal's bytes come from Steady core instead. While a View is attached, Steady core
 //! passes the session the Terminal's live output with
@@ -48,7 +50,8 @@ use crate::stream::{
     ThreadLogSnapshotEnd,
 };
 use crate::terminal::{TerminalId, TerminalSize};
-use crate::thread_log::{Entry, Item, Items, ThreadId};
+use crate::thread_log::limit::{MAX_SENT_LEN, cut_entry, cut_item};
+use crate::thread_log::{Entry, Item, ItemId, Items, ThreadId};
 use crate::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
 
 /// The default for [`ServerConfig::snapshot_chunk_bytes`]: 1 MiB.
@@ -68,8 +71,8 @@ pub struct ServerConfig {
     pub capabilities: Capabilities,
     /// The listener the client connected through.
     pub listener: Listener,
-    /// How many bytes of items, as JSON, a Thread log snapshot's chunk holds at most, unless
-    /// one item is larger on its own, and how many bytes of a Terminal's snapshot a binary
+    /// How many bytes of items, as JSON, a Thread log snapshot's chunk or a page holds at most,
+    /// unless one item is larger on its own, and how many bytes of a Terminal's snapshot a binary
     /// frame holds at most. [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] suits Steady; fixtures use less
     /// to show chunking.
     pub snapshot_chunk_bytes: usize,
@@ -205,10 +208,15 @@ pub trait ThreadLogSource {
         limit: usize,
     ) -> Option<Vec<Entry>>;
 
-    /// A snapshot of the log of `thread_id`, or `None` when Steady has no such Thread. It
+    /// A snapshot of the whole log of `thread_id`, or `None` when Steady has no such Thread. It
     /// may be behind the head, for example if Steady caches snapshots: the session catches
-    /// up from its cursor.
+    /// up from its cursor. The session takes the tail of it that a subscription asks for.
     fn thread_log_snapshot(&mut self, thread_id: &ThreadId) -> Option<ThreadLogSnapshot>;
+
+    /// The [fold](crate::thread_log::fold) of every entry of the log of `thread_id` up to
+    /// exactly `cursor`, which the session has sent. `None` when the log's epoch is no longer
+    /// the cursor's. A Thread that Steady no longer has may give `None` or no items.
+    fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items>;
 }
 
 /// One View of a Terminal, attached through one session. Two attaches never share an id, even
@@ -307,6 +315,8 @@ struct TerminalSubscription {
 #[derive(Debug)]
 struct ThreadLogSubscription {
     thread_id: ThreadId,
+    /// How many of the last items a snapshot holds, or `None` for all of them.
+    tail: Option<u32>,
     /// The cursor of the last thing sent, a snapshot's end or an entry, or `None` when the
     /// subscription needs a snapshot.
     sent: Option<Cursor>,
@@ -491,6 +501,11 @@ where
                     ),
                 }
             }
+            RequestBody::ThreadLogPage {
+                subscription_id,
+                before,
+                limit,
+            } => self.thread_log_page(subscription_id, &before, limit),
             RequestBody::TerminalResize {
                 subscription_id,
                 size,
@@ -552,8 +567,12 @@ where
                 ),
             );
         }
-        let (thread_id, cursor) = match stream {
-            Stream::ThreadLog { thread_id, cursor } => (thread_id, cursor),
+        let (thread_id, cursor, tail) = match stream {
+            Stream::ThreadLog {
+                thread_id,
+                cursor,
+                tail,
+            } => (thread_id, cursor, tail),
             Stream::Terminal { terminal_id, size } => {
                 return self.attach_terminal(id, subscription_id, terminal_id, size);
             }
@@ -582,9 +601,55 @@ where
         self.respond(id, Outcome::Result(ResponseBody::Subscribed));
         self.subscriptions.insert(
             subscription_id,
-            Subscription::ThreadLog(ThreadLogSubscription { thread_id, sent }),
+            Subscription::ThreadLog(ThreadLogSubscription {
+                thread_id,
+                tail,
+                sent,
+            }),
         );
         self.catch_up(subscription_id);
+    }
+
+    /// Answers a `thread_log_page` request.
+    ///
+    /// The items are folded up to the last cursor the subscription was sent, not up to the
+    /// head, so that the client, which applies frames in order, can put the page before the
+    /// items it holds and carry on folding.
+    fn thread_log_page(
+        &mut self,
+        subscription_id: SubscriptionId,
+        before: &ItemId,
+        limit: u32,
+    ) -> Outcome {
+        let Some(Subscription::ThreadLog(log)) = self.subscriptions.get(&subscription_id) else {
+            return request_error(
+                ErrorCode::UnknownSubscription,
+                "no Thread log is subscribed to under this id",
+            );
+        };
+        let items = log
+            .sent
+            .and_then(|sent| self.steady.thread_log_items_at(&log.thread_id, &sent))
+            .unwrap_or_default();
+        let Some(at) = items.as_slice().iter().position(|item| &item.id == before) else {
+            return request_error(ErrorCode::UnknownItem, "the Thread log has no such item");
+        };
+        // From the newest back, so that a page the budget cuts short still joins on to `before`.
+        let mut page: Vec<Item> = Vec::new();
+        let mut page_bytes = 0;
+        for item in items.as_slice()[..at].iter().rev().take(limit as usize) {
+            let (item, item_bytes) = cut_item(item.clone(), MAX_SENT_LEN);
+            page_bytes += item_bytes;
+            if !page.is_empty() && page_bytes > self.config.snapshot_chunk_bytes {
+                break;
+            }
+            page.push(item);
+        }
+        page.reverse();
+        Outcome::Result(ResponseBody::ThreadLogPage {
+            has_older: page.len() < at,
+            items: page,
+        })
     }
 
     /// Answers a `subscribe` request to a Terminal, then sends the snapshot.
@@ -638,6 +703,7 @@ where
             self.subscriptions.get_mut(&subscription_id)
         {
             let thread_id = subscription.thread_id.clone();
+            let tail = subscription.tail;
             let Some(sent) = subscription.sent else {
                 if snapshot_sent {
                     return;
@@ -645,11 +711,12 @@ where
                 snapshot_sent = true;
                 match self.steady.thread_log_snapshot(&thread_id) {
                     Some(snapshot) => {
-                        let sent = self.send_snapshot(subscription_id, snapshot);
+                        let sent = self.send_snapshot(subscription_id, snapshot, tail);
                         self.subscriptions.insert(
                             subscription_id,
                             Subscription::ThreadLog(ThreadLogSubscription {
                                 thread_id,
+                                tail,
                                 sent: Some(sent),
                             }),
                         );
@@ -676,7 +743,7 @@ where
                 self.send(ControlFrame::ThreadLogEntry(Box::new(ThreadLogEntry {
                     subscription_id,
                     cursor: last,
-                    entry,
+                    entry: cut_entry(entry),
                 })));
             }
             if let Some(Subscription::ThreadLog(subscription)) =
@@ -690,23 +757,24 @@ where
         }
     }
 
-    /// Sends `snapshot` in chunks, then its end, and returns its cursor.
+    /// Sends the last `tail` items of `snapshot`, or all of them, in chunks, then its end, and
+    /// returns its cursor.
     ///
-    /// An item larger than the chunk budget goes in a chunk of its own. One whose JSON
-    /// alone is over [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) can't be sent; tail
-    /// windows (M2) are where a View that big gets paged.
+    /// An item larger than the chunk budget goes in a chunk of its own, cut short if it is
+    /// too large even for that.
     fn send_snapshot(
         &mut self,
         subscription_id: SubscriptionId,
         snapshot: ThreadLogSnapshot,
+        tail: Option<u32>,
     ) -> Cursor {
+        let before_the_tail =
+            tail.map_or(0, |tail| snapshot.items.len().saturating_sub(tail as usize));
         let budget = self.config.snapshot_chunk_bytes;
         let mut chunks: Vec<Vec<Item>> = Vec::new();
         let mut chunk_bytes = 0;
-        for item in snapshot.items {
-            let item_bytes = serde_json::to_vec(&item)
-                .expect("an item always encodes")
-                .len();
+        for item in snapshot.items.into_iter().skip(before_the_tail) {
+            let (item, item_bytes) = cut_item(item, MAX_SENT_LEN);
             match chunks.last_mut() {
                 Some(chunk) if chunk_bytes + item_bytes <= budget => chunk.push(item),
                 _ => {

@@ -189,7 +189,11 @@ fn end_holder(socket: &Path) -> Option<()> {
 }
 
 /// How long a test waits for something that should happen soon.
-pub const PATIENCE: Duration = Duration::from_secs(10);
+///
+/// It is long because the machine that runs the tests may be busy with other test suites, and a
+/// test that passes takes no longer for it. It stays below the fake harness's 30 s waits and
+/// nextest's 120 s limit, so that a stuck wait fails with its own message.
+pub const PATIENCE: Duration = Duration::from_secs(25);
 
 /// Waits until `look` finds something. `what` names it when it never does.
 pub fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
@@ -229,6 +233,18 @@ pub fn thread_id() -> ThreadId {
     ThreadId::new("01HF7YAT00TESTTHREAD000000")
 }
 
+/// Creates the Thread that [`thread_id`] names.
+pub fn create_thread(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
+    let thread = Thread {
+        id: thread_id(),
+        cwd: "/".to_owned(),
+        title: None,
+        state: ThreadState::Idle,
+        profile: "claude".to_owned(),
+    };
+    threads::create(tx, &thread)
+}
+
 /// Answers `test_increment`, instead of the requests Steady answers, by adding the user
 /// message "message <seq>" to a Thread's log and returning its seq. It creates the Thread
 /// for the first message.
@@ -251,14 +267,7 @@ impl Requests for Say {
         assert_eq!(body, RequestBody::TestIncrement);
         let last_seq = thread_log::last_seq(tx, &thread_id())?;
         if last_seq.is_none() {
-            let thread = Thread {
-                id: thread_id(),
-                cwd: "/".to_owned(),
-                title: None,
-                state: ThreadState::Idle,
-                profile: "claude".to_owned(),
-            };
-            threads::create(tx, &thread)?;
+            create_thread(tx)?;
         }
         let seq = last_seq.unwrap_or(0) + 1;
         let text = if self.oversized == Some(seq) {

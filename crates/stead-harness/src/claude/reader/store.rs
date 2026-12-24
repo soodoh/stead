@@ -4,14 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
-use crate::reader::ReaderError;
-use crate::time::Timestamp;
+use crate::reader::{ReaderError, changed_within};
 
-use super::{io_error, millis};
+use super::io_error;
 
 /// How recently a transcript must have changed for it to count as being written.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(60);
@@ -180,16 +179,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// Whether the file at `path` changed a moment ago.
 pub(super) fn recently_changed(path: &Path) -> bool {
-    // A time in the future is a clock that was set back, and counts as just now.
-    modified(path).is_some_and(|at| at.elapsed().unwrap_or_default() < WRITTEN_WITHIN)
-}
-
-/// Whether the file at `path` last changed before `instant`.
-pub(super) fn changed_before(path: &Path, instant: Option<Timestamp>) -> bool {
-    let changed = modified(path).and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-    changed.is_some_and(|changed| {
-        u64::try_from(millis(instant)).is_ok_and(|instant| changed < Duration::from_millis(instant))
-    })
+    changed_within(path, WRITTEN_WITHIN)
 }
 
 /// The sessions that a running Claude process is working on.

@@ -17,7 +17,7 @@ use stead_harness::command::{Command, CommandId};
 use stead_harness::event::{Event, EventKind, TurnOutcome};
 use stead_harness::launch::{
     LaunchError, LaunchProfile, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest,
-    ProbeReport, TakeoverLaunchRequest,
+    ProbeReport, SignInLaunchRequest,
 };
 
 #[test]
@@ -209,19 +209,19 @@ fn adapter_handles_commands_ticks_and_eof() {
 }
 
 #[test]
-fn an_adapter_supports_no_takeover_one_shot_or_probe_unless_it_says_so() {
+fn an_adapter_supports_no_sign_in_one_shot_or_probe_unless_it_says_so() {
     let adapter = TestLineAdapter::new();
     let cwd = PathBuf::from("/repo");
     let profile = LaunchProfile::default();
-    let takeover = adapter.takeover_launch_spec(&TakeoverLaunchRequest {
+    let sign_in = adapter.sign_in_launch_spec(&SignInLaunchRequest {
         cwd: cwd.clone(),
-        session_id: None,
         profile: profile.clone(),
     });
     let one_shot = adapter.one_shot_launch_spec(&OneShotLaunchRequest {
         cwd: cwd.clone(),
         model: "small".to_owned(),
         prompt: "hi".to_owned(),
+        state_dir: None,
         profile: profile.clone(),
     });
     let probe = adapter.probe_launch_spec(&ProbeLaunchRequest {
@@ -229,7 +229,7 @@ fn an_adapter_supports_no_takeover_one_shot_or_probe_unless_it_says_so() {
         probe: ProbeKind::Version,
         profile,
     });
-    for spec in [takeover, one_shot, probe] {
+    for spec in [sign_in, one_shot, probe] {
         assert!(matches!(spec, Err(LaunchError::Unsupported(_))), "{spec:?}");
     }
     assert!(matches!(

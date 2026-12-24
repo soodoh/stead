@@ -4,22 +4,13 @@
 //! events, rewrite them with `UPDATE_HARNESS_EVENTS=<version>` and review the diff.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use stead_harness::claude::ClaudeReader;
 use stead_harness::event::{EventKind, NativeSessionId};
-use stead_harness::reader::{DiscoveredSession, GrowthCheck, SessionEvent, SessionReader};
+use stead_harness::reader::{DiscoveredSession, SessionEvent, SessionReader};
 
-/// Every recorded version's directory.
-fn versions() -> Vec<PathBuf> {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/claude-sessions");
-    let versions: Vec<PathBuf> = fs::read_dir(fixtures)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert!(!versions.is_empty(), "no recorded Claude session");
-    versions
-}
+use crate::home::recorded as recorded_versions;
 
 /// The recorded session itself, apart from its Subagent's.
 fn recorded(reader: &ClaudeReader) -> (DiscoveredSession, Vec<DiscoveredSession>) {
@@ -38,7 +29,7 @@ fn read(reader: &ClaudeReader, session: &NativeSessionId) -> Vec<SessionEvent> {
 #[test]
 fn the_recorded_session_reads_as_its_pinned_events() {
     let update = std::env::var("UPDATE_HARNESS_EVENTS").ok();
-    for version in versions() {
+    for version in recorded_versions() {
         let reader = ClaudeReader::new(version.join("home"));
         let (root, _) = recorded(&reader);
         let lines: String = read(&reader, &root.session_id)
@@ -55,29 +46,8 @@ fn the_recorded_session_reads_as_its_pinned_events() {
 }
 
 #[test]
-fn the_recorded_session_reads_from_any_anchor_and_knows_when_it_grew() {
-    for version in versions() {
-        let reader = ClaudeReader::new(version.join("home"));
-        let (root, _) = recorded(&reader);
-        let all = read(&reader, &root.session_id);
-        for (index, event) in all.iter().enumerate() {
-            let anchor = event.event.anchor.as_ref().unwrap();
-            let rest = reader.read(&root.session_id, Some(anchor)).unwrap();
-            // What follows the anchor is an end of the whole, without the anchor's own events.
-            assert!(all.ends_with(&rest), "{anchor:?}");
-            assert!(rest.len() < all.len() - index, "{anchor:?}");
-            assert_eq!(
-                reader.has_grown(&root.session_id, anchor).unwrap(),
-                !rest.is_empty(),
-                "{anchor:?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn the_recorded_session_is_discovered_with_its_subagent() {
-    for version in versions() {
+    for version in recorded_versions() {
         let reader = ClaudeReader::new(version.join("home"));
         let (root, subagents) = recorded(&reader);
         assert_eq!(root.cwd, Some(PathBuf::from("/work")));

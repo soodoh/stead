@@ -11,31 +11,35 @@
 //!
 //! # Sessions
 //!
-//! A session's id is Claude's session id, and reading it gives its Subagents' events too, with
-//! their scopes. Migration also finds each Subagent as a session of its own, named
-//! `<session>/agent-<id>`, which reads as that Subagent and the ones it started.
+//! A session's id is Claude's session id. Each Subagent is a session of its own, named
+//! `<session>/agent-<id>`, which holds that Subagent's conversation under its scope. The session
+//! that started it only tells that it did and how it ended.
 //!
 //! # Anchors
 //!
-//! A `claude_uuid` anchor names a record of the session or of one of its Subagents. Records are
-//! found by uuid and never by byte offset, because Claude truncates transcripts in place. A
-//! message sent while Claude was working is named by the uuid it was sent with, as on the live
-//! wire, rather than by its record's. The records of all the files are read in one order, by the
-//! times Claude gave them, and an anchor splits that order.
+//! A `claude_uuid` anchor names a record of the session that is read, or the first record of a
+//! Subagent that it started without a tool call, such as a Workflow's agent. Records are found by
+//! uuid and never by byte offset, because Claude truncates transcripts in place. A message sent
+//! while Claude was working is named by the uuid it was sent with, as on the live wire, rather
+//! than by its record's.
 //!
 //! # Events
 //!
 //! Claude's transcript has no record that ends a Turn, so a Turn ends when Claude answers
 //! without asking for a tool, the user interrupts it, or an API error stops it. An answer that
-//! Claude goes on with by itself, as after the output token limit, doesn't end it. A Turn that
-//! was cut off fails at the next prompt, and the last one stays open.
+//! Claude goes on with by itself, as after the output token limit, doesn't end it. A Turn whose
+//! process died is interrupted at the next prompt, and the last one stays open.
+//!
+//! What a rewind took back is left out. Reading after an anchor that was taken back gives what
+//! was added after it. Lines the user ran with `!` are left out, as the adapter never sees one.
 
 mod events;
 mod store;
 mod transcript;
 
+use std::collections::BTreeSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::event::{Anchor, AnchorKind, NativeSessionId, SubagentScope};
 use crate::reader::{
@@ -113,7 +117,7 @@ impl ClaudeReader {
                 .any(|agent| store::recently_changed(&agent.path));
 
         let mut sessions = vec![root];
-        for agent in &files.agents {
+        for agent in agents_still_held(files) {
             let id = format!("{session_id}/agent-{}", agent.id);
             let mut session = DiscoveredSession::new(NativeSessionId::new(id));
             describe_from(&mut session, &agent.path);
@@ -135,7 +139,7 @@ impl ClaudeReader {
 }
 
 /// Fills in what `path`'s records say about `session`, and returns the rest of what they say.
-fn describe_from(session: &mut DiscoveredSession, path: &std::path::Path) -> Summary {
+fn describe_from(session: &mut DiscoveredSession, path: &Path) -> Summary {
     match transcript::summary(path) {
         Ok(summary) => {
             session.cwd.clone_from(&summary.cwd);
@@ -162,6 +166,67 @@ fn undecodable() -> FlagReason {
     }
 }
 
+/// The Subagents of the session's conversation, without those that a rewind took back.
+fn agents_still_held(files: &SessionFiles) -> Vec<&Agent> {
+    let mut agents: Vec<&Agent> = files.agents.iter().collect();
+    if agents.is_empty() {
+        return agents;
+    }
+    // A transcript that can't be read says nothing about rewinds, and is flagged anyway.
+    let Ok(main) = transcript::records(&files.transcript) else {
+        return agents;
+    };
+    let taken_back = TakenBack::of(&main.records, &transcript::rewound(&main.records));
+    let mut removed: BTreeSet<&str> = BTreeSet::new();
+    // Agents are sorted by depth, so a parent comes before the ones it started.
+    agents.retain(|agent| {
+        let parent = agent.meta.parent_agent_id.as_deref();
+        let gone = taken_back.holds(agent) || parent.is_some_and(|id| removed.contains(id));
+        if gone {
+            removed.insert(&agent.id);
+        }
+        !gone
+    });
+    agents
+}
+
+/// The calls and Workflow runs that a rewind took back.
+#[derive(Default)]
+struct TakenBack {
+    calls: BTreeSet<String>,
+    runs: BTreeSet<String>,
+}
+
+impl TakenBack {
+    fn of(records: &[Record], rewound: &[bool]) -> Self {
+        let mut taken_back = Self::default();
+        for (record, _) in records.iter().zip(rewound).filter(|(_, rewound)| **rewound) {
+            if let Some(run) = record.value["toolUseResult"]["runId"].as_str() {
+                taken_back.runs.insert(run.to_owned());
+            }
+            let blocks = record.value["message"]["content"].as_array();
+            for block in blocks.into_iter().flatten() {
+                if block["type"] == "tool_use"
+                    && let Some(id) = block["id"].as_str()
+                {
+                    taken_back.calls.insert(id.to_owned());
+                }
+            }
+        }
+        taken_back
+    }
+
+    /// Whether the call or run that started the Subagent was taken back.
+    fn holds(&self, agent: &Agent) -> bool {
+        let call = agent.meta.tool_use_id.as_ref();
+        call.is_some_and(|call| self.calls.contains(call))
+            || agent
+                .run
+                .as_ref()
+                .is_some_and(|run| self.runs.contains(run))
+    }
+}
+
 /// The session a caller asked for.
 struct Target {
     files: SessionFiles,
@@ -170,23 +235,27 @@ struct Target {
 }
 
 impl Target {
-    /// The transcript of the session itself, and the Subagents that are part of it.
-    fn parts(&self) -> (&std::path::Path, Vec<&Agent>) {
-        let agents = &self.files.agents;
-        let Some(own) = self.agent.map(|index| &agents[index]) else {
-            return (&self.files.transcript, agents.iter().collect());
-        };
-        let mut family = vec![own.id.as_str()];
-        let mut descendants = Vec::new();
-        // Agents are sorted by depth, so a parent comes before the ones it started.
-        for agent in agents {
-            let parent = agent.meta.parent_agent_id.as_deref();
-            if parent.is_some_and(|parent| family.contains(&parent)) {
-                family.push(&agent.id);
-                descendants.push(agent);
-            }
-        }
-        (&own.path, descendants)
+    fn own(&self) -> Option<&Agent> {
+        self.agent.map(|index| &self.files.agents[index])
+    }
+
+    /// The transcript of the conversation.
+    fn transcript(&self) -> &Path {
+        self.own()
+            .map_or(&self.files.transcript, |agent| &agent.path)
+    }
+
+    /// The Subagents that this conversation started itself.
+    fn children(&self) -> impl Iterator<Item = &Agent> {
+        let own = self.own().map(|agent| agent.id.as_str());
+        let agents = self.files.agents.iter();
+        agents.filter(move |agent| agent.meta.parent_agent_id.as_deref() == own)
+    }
+
+    /// The Subagents that no tool call started, whose first records show that they did.
+    fn uncalled_children(&self) -> impl Iterator<Item = &Agent> {
+        self.children()
+            .filter(|agent| agent.meta.tool_use_id.is_none())
     }
 }
 
@@ -197,33 +266,46 @@ impl SessionReader for ClaudeReader {
         after: Option<&Anchor>,
     ) -> Result<Vec<SessionEvent>, ReaderError> {
         let target = self.find(session)?;
-        let (path, agents) = target.parts();
-        let own = target.agent.map(|index| target.files.agents[index].scope());
+        let path = target.transcript();
         let main = transcript::records(path).map_err(|source| io_error(path, source))?;
         if main.undecodable {
             return Err(ReaderError::Flagged(undecodable()));
         }
         let main = main.records;
-        let mut side: Vec<(Record, &Agent)> = Vec::new();
-        for agent in agents {
-            let records =
-                transcript::records(&agent.path).map_err(|source| io_error(&agent.path, source))?;
-            side.extend(records.records.into_iter().map(|record| (record, agent)));
-        }
-        // Stable, so each file keeps its own order.
-        side.sort_by_key(|(record, _)| record.order);
-
-        let mut sources = Vec::with_capacity(main.len() + side.len());
-        let mut side = side.into_iter().peekable();
-        for record in main {
-            while let Some((earlier, agent)) =
-                side.next_if(|(side, _)| transcript::precedes(side.order, &record))
+        let rewound = transcript::rewound(&main);
+        let taken_back = TakenBack::of(&main, &rewound);
+        let mut starts: Vec<(Record, &Agent)> = Vec::new();
+        for agent in target.uncalled_children() {
+            let first =
+                transcript::first(&agent.path).map_err(|source| io_error(&agent.path, source))?;
+            if let Some(first) = first
+                && !taken_back.holds(agent)
             {
-                sources.push(Source::subagent(earlier, agent));
+                starts.push((first, agent));
             }
-            sources.push(Source::main(record, own.clone()));
         }
-        sources.extend(side.map(|(record, agent)| Source::subagent(record, agent)));
+        starts.sort_by_key(|(record, _)| record.order);
+
+        let mut sources = Vec::with_capacity(main.len() + starts.len());
+        let mut starts = starts.into_iter().peekable();
+        let start_of = |(record, agent)| Source {
+            record,
+            rewound: false,
+            starts: Some(agent),
+        };
+        for (record, rewound) in main.into_iter().zip(rewound) {
+            while let Some(earlier) =
+                starts.next_if(|(start, _)| transcript::precedes(start.order, &record))
+            {
+                sources.push(start_of(earlier));
+            }
+            sources.push(Source {
+                record,
+                rewound,
+                starts: None,
+            });
+        }
+        sources.extend(starts.map(start_of));
 
         let start = match after {
             Some(anchor) => {
@@ -238,11 +320,14 @@ impl SessionReader for ClaudeReader {
             }
             None => 0,
         };
-        Ok(events::map(sources, start, own.is_none()))
+        let calls = target
+            .children()
+            .filter_map(|agent| agent.meta.tool_use_id.as_deref())
+            .collect();
+        let scope = target.own().map(Agent::scope);
+        Ok(events::map(&sources, start, scope, &calls))
     }
 
-    /// A directory under `projects/` that can't be listed fails discovery as a whole, so that no
-    /// session is left out unnoticed.
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {
         let live = store::live_sessions(&self.home);
         Ok(store::sessions(&self.home)?
@@ -253,45 +338,44 @@ impl SessionReader for ClaudeReader {
 }
 
 impl GrowthCheck for ClaudeReader {
-    /// Looks at the end of each transcript, and reads the session only when there may be
+    /// Looks at the end of the transcript, and reads the session only when there may be
     /// something after the anchor.
     fn has_grown(&self, session: &NativeSessionId, after: &Anchor) -> Result<bool, ReaderError> {
         let target = self.find(session)?;
-        let (path, agents) = target.parts();
+        let path = target.transcript();
         let not_found = || ReaderError::AnchorNotFound(after.clone());
         if after.kind != AnchorKind::ClaudeUuid || after.value.is_empty() {
             return Err(not_found());
         }
-        let files = || std::iter::once(path).chain(agents.iter().map(|agent| agent.path.as_path()));
-
-        let mut anchor = None;
-        for (index, path) in files().enumerate() {
-            let found = transcript::find(path, &after.value).map_err(|err| io_error(path, err))?;
-            if let Some(timestamp) = found {
-                anchor = Some((index, timestamp));
-                break;
-            }
+        let mut starts = Vec::new();
+        for agent in target.uncalled_children() {
+            let first =
+                transcript::first(&agent.path).map_err(|source| io_error(&agent.path, source))?;
+            starts.extend(first);
         }
-        let (anchor_file, timestamp) = anchor.ok_or_else(not_found)?;
 
-        for (index, path) in files().enumerate() {
-            let own = (index == anchor_file).then_some(after.value.as_str());
-            // A file last changed before the anchor was written holds nothing newer.
-            if own.is_none() && store::changed_before(path, timestamp) {
-                continue;
+        let found = transcript::find(path, &after.value).map_err(|err| io_error(path, err))?;
+        let in_transcript = found.is_some();
+        let timestamp = match found {
+            Some(timestamp) => timestamp,
+            None => {
+                let start = starts.iter().find(|start| start.anchor() == after.value);
+                start.ok_or_else(not_found)?.timestamp
             }
-            let may_have = transcript::may_have_grown(path, own, millis(timestamp))
-                .map_err(|err| io_error(path, err))?;
-            // Which records give events depends on what came before them, so reading decides.
-            if may_have {
-                return Ok(!self.read(session, Some(after))?.is_empty());
-            }
-        }
-        Ok(false)
+        };
+        let since = millis(timestamp);
+
+        let own = in_transcript.then_some(after.value.as_str());
+        let may_have = starts
+            .iter()
+            .any(|start| start.anchor() != after.value && start.order >= since)
+            || transcript::may_have_grown(path, own, since).map_err(|err| io_error(path, err))?;
+        // Which records give events depends on what came before them, so reading decides.
+        Ok(may_have && !self.read(session, Some(after))?.is_empty())
     }
 }
 
-fn io_error(path: &std::path::Path, source: io::Error) -> ReaderError {
+fn io_error(path: &Path, source: io::Error) -> ReaderError {
     ReaderError::Io {
         path: path.to_owned(),
         source,

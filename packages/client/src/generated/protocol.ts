@@ -161,7 +161,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
 
 /**
  * Why a Handoff was needed.
@@ -419,7 +419,7 @@ to_profile: ProfileSlug,
 /**
  * How its context came along.
  */
-switch: ProfileSwitch, } | { "type": "takeover_started" } | { "type": "takeover_ended" } | { "type": "external_catch_up" } | { "type": "fork_origin", 
+switch: ProfileSwitch, } | { "type": "external_catch_up" } | { "type": "fork_origin", 
 /**
  * The Thread it was forked from.
  */
@@ -450,7 +450,8 @@ text: string, } | { "type": "unknown",
 name: string, 
 /**
  * The JSON this build couldn't decode: the item's `type` field and kind-specific
- * fields, or the whole patch. The item's common fields stay on the [`Item`].
+ * fields, or the whole patch. The item's common fields stay on the [`Item`]. When it
+ * was too large to send, a text that says so.
  */
 raw: JsonValue, });
 
@@ -494,7 +495,7 @@ export type NoticeLevel = "info" | "warning" | "error";
 /**
  * How an item reached the Thread log.
  */
-export type Origin = "live" | "during_takeover" | "external" | "migrated";
+export type Origin = "live" | "external" | "migrated";
 
 /**
  * A Pane, showing one Terminal.
@@ -561,7 +562,7 @@ rewind_id: RewindId, } | { "type": "unknown",
  */
 name: string, 
 /**
- * The patch's JSON as received.
+ * The patch's JSON as received. When it was too large to send, a text that says so.
  */
 raw: JsonValue, };
 
@@ -682,7 +683,19 @@ stream: Stream, } | { "type": "unsubscribe",
 /**
  * The subscription to end.
  */
-subscription_id: number, } | { "type": "terminal_resize", 
+subscription_id: number, } | { "type": "thread_log_page", 
+/**
+ * The subscription. The page is folded as far as what it has been sent.
+ */
+subscription_id: number, 
+/**
+ * The item to page back from, usually the oldest the client holds.
+ */
+before: ItemId, 
+/**
+ * The most items to return.
+ */
+limit: number, } | { "type": "terminal_resize", 
 /**
  * The View's subscription.
  */
@@ -771,7 +784,17 @@ size: TerminalSize,
 /**
  * How many bytes of snapshot follow.
  */
-snapshot_len: number, } | { "type": "unsubscribed" } | { "type": "terminal_resized" } | { "type": "thread_created", 
+snapshot_len: number, } | { "type": "unsubscribed" } | { "type": "thread_log_page", 
+/**
+ * The items just before the one asked about, in order. There may be fewer than the
+ * limit even when there are older ones, so that the page fits in one frame, but there
+ * is always at least one if there is any, unless the limit is 0.
+ */
+items: Array<Item>, 
+/**
+ * Whether the log has items before these.
+ */
+has_older: boolean, } | { "type": "terminal_resized" } | { "type": "thread_created", 
 /**
  * The new Thread.
  */
@@ -860,7 +883,13 @@ thread_id: ThreadId,
 /**
  * Where the client stopped, or `None` for a snapshot.
  */
-cursor?: Cursor | null, } | { "type": "terminal", 
+cursor?: Cursor | null, 
+/**
+ * How many of the last items each snapshot holds, or `None` for all of them. A
+ * subscription that resumes gets every entry after its cursor all the same. See
+ * [tail windows](self#tail-windows).
+ */
+tail?: number | null, } | { "type": "terminal", 
 /**
  * The Terminal.
  */
@@ -890,11 +919,7 @@ name: string | null,
 /**
  * Its Pane, or the split that holds its Panes.
  */
-root: LayoutNode, } | { "kind": "takeover", 
-/**
- * The Terminal the TUI runs in.
- */
-terminal: TerminalId, });
+root: LayoutNode, } | { kind: string, [key: string]: JsonValue, });
 
 /**
  * A Tab's id, unique within its Thread's layout. Whoever adds the Tab picks it.
