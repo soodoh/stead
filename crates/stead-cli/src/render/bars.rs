@@ -223,10 +223,6 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
     while has_to_be_read && segments.len() > 1 && room(&segments) < ROOM_FOR_ERROR {
         segments.pop();
     }
-    // Where it is still tight, the first one gives way as well.
-    while has_to_be_read && !segments.is_empty() && room(&segments) < ROOM_FOR_ERROR {
-        segments.pop();
-    }
     // Each message gets what the ones before it leave.
     let mut room = room(&segments);
     for message in messages {
@@ -237,6 +233,14 @@ fn bottom(view: &ViewState<'_>, width: u16) -> Vec<Segment> {
         let text = Span::styled(text, message.style);
         room -= 2 + text.width();
         segments.push(Segment::new(vec!["  ".into(), text]));
+    }
+    // What doesn't fit beside the right side is cut off the end of the left.
+    let mut left = usize::from(width).saturating_sub(used(&right));
+    for span in segments.iter_mut().flat_map(|it| &mut it.spans) {
+        if span.width() > left {
+            span.content = truncate(&span.content, left).into();
+        }
+        left -= span.width();
     }
     // What is left between the two sides.
     let gap = usize::from(width).saturating_sub(used(&segments) + used(&right));

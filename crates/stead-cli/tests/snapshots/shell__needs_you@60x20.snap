@@ -20,4 +20,4 @@ source: crates/stead-cli/tests/shell.rs
 "┃                                                           "
 "┃                                                           "
 "┃   Enter open its Thread                                   "
-"  config.toml: line 2: invalid type:…  PREFIX  ◆ 2  F1 keys "
+" All Projects    config.toml: line 2…  PREFIX  ◆ 2  F1 keys "

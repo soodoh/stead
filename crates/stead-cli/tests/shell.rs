@@ -1878,3 +1878,52 @@ fn the_needs_you_page_folds_its_groups_and_opens_a_thread() {
     // Nothing was answered.
     assert_eq!(asked(&steady), []);
 }
+
+#[test]
+fn a_quit_binding_of_two_keys_is_confirmed_by_pressing_it_again() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.save_config("keys.composer.insert.'prefix q' = 'quit_if_empty'");
+    prefixed(&mut driver, 'q');
+    assert!(bottom_bar(&driver).contains("again to quit"));
+    prefixed(&mut driver, 'q');
+    assert_eq!(driver.app().exit, Some(Exit::Quit));
+}
+
+#[test]
+fn the_last_thread_is_still_reached_after_the_open_one_is_deleted() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(alt('5'));
+    steady.delete_index_record("thread", "ci");
+    driver.wait_for(is_index_change);
+    assert_open(&driver, "Needs you");
+    prefixed(&mut driver, 'l');
+    assert_open(&driver, "Fix the build");
+}
+
+#[test]
+fn the_option_hint_waits_behind_a_popup() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(alt('w'));
+    type_with_option(&mut driver, '∆');
+    for _ in 0..300 {
+        driver.tick();
+    }
+    driver.key(KeyCode::Esc);
+    assert_shows(&driver, "Tip ─");
+}
+
+#[test]
+fn a_tight_bottom_bar_keeps_the_help_key() {
+    let steady = a_busy_steady();
+    add_project(&steady, "a-project-with-a-very-long-name");
+    let mut driver = open(&steady);
+    driver.key(alt('H'));
+    driver.client_event(ClientEvent::Disconnected);
+    driver.key(control(' '));
+    driver.resize(Size::new(40, 20));
+    let bar = bottom_bar(&driver);
+    assert!(bar.contains(" PREFIX ") && bar.contains("F1 keys"), "{bar}");
+}

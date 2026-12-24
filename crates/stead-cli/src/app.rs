@@ -499,7 +499,8 @@ impl App {
             AppInput::Tick(now) => {
                 self.now = Some(now);
                 self.ticks = self.ticks.wrapping_add(1);
-                if let Some(tip) = &mut self.tip {
+                // Behind a popup it can't be read, so its time waits.
+                if let Some(tip) = self.tip.as_mut().filter(|_| self.popup.is_none()) {
                     tip.ticks_left = tip.ticks_left.saturating_sub(1);
                     if tip.ticks_left == 0 {
                         self.tip = None;
@@ -988,11 +989,15 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.notice = None;
-        // Only the very next key can be the second press.
-        let asked = self.quit_asked.take();
         let context = self.context();
         let keymap = &self.loaded.keymap;
-        match keymap.resolve(&mut self.pending, context, key) {
+        let resolution = keymap.resolve(&mut self.pending, context, key);
+        // Only what comes next can be the second press, which may take more than one key.
+        let asked = match resolution {
+            Resolution::Pending => None,
+            _ => self.quit_asked.take(),
+        };
+        match resolution {
             Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
             Resolution::Action(action) => self.act(action, asked),
             Resolution::Command(command) => {

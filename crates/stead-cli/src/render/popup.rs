@@ -21,6 +21,13 @@ const TIP_WIDTH: u16 = 64;
 /// The widest the help's column of keys gets.
 const KEYS_WIDTH: usize = 24;
 
+/// The help for `of` over `area`: its lines, and where its popup goes.
+fn help_layout(view: &ViewState<'_>, of: Context, area: Rect) -> (Vec<Line<'static>>, Rect) {
+    let lines = help(view, of, area.width.min(WIDTH).saturating_sub(2));
+    let outer = frame_of(area, lines.len());
+    (lines, outer)
+}
+
 /// Where a popup with `lines` lines inside goes, over `area`.
 fn frame_of(area: Rect, lines: usize) -> Rect {
     let width = area.width.min(WIDTH);
@@ -53,8 +60,7 @@ fn draw_frame(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) {
 pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, area: Rect) {
     match popup {
         Popup::Help { of, scroll } => {
-            let lines = help(view, *of, area.width.min(WIDTH).saturating_sub(2));
-            let outer = frame_of(area, lines.len());
+            let (lines, outer) = help_layout(view, *of, area);
             let inner = inside(outer);
             let last = lines.len().saturating_sub(inner.height.into());
             let scroll = (*scroll).min(last);
@@ -105,10 +111,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
 /// What a click at `at` is on, with `popup` open over `area`.
 pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position) -> Hit {
     let outer = match popup {
-        Popup::Help { of, .. } => {
-            let lines = help(view, *of, area.width.min(WIDTH).saturating_sub(2));
-            frame_of(area, lines.len())
-        }
+        Popup::Help { of, .. } => help_layout(view, *of, area).1,
         Popup::Picker {
             kind,
             query,
@@ -136,8 +139,8 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
 
 /// How far the help for `of` scrolls on a screen of this size, over `area`.
 pub(super) fn help_max_scroll(view: &ViewState<'_>, of: Context, area: Rect) -> usize {
-    let lines = help(view, of, area.width.min(WIDTH).saturating_sub(2)).len();
-    lines.saturating_sub(inside(frame_of(area, lines)).height.into())
+    let (lines, outer) = help_layout(view, of, area);
+    lines.len().saturating_sub(inside(outer).height.into())
 }
 
 /// The keys that work in `of`, as lines `width` wide.

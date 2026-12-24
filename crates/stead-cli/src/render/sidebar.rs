@@ -94,11 +94,11 @@ pub(super) fn hit(view: &ViewState<'_>, area: Rect, is_sheet: bool, at: Position
         return hit;
     }
     let mut x = area.x;
-    let column = line.spans.iter().position(|span| {
+    let span = line.spans.iter().position(|span| {
         x = x.saturating_add(u16::try_from(span.width()).unwrap_or(u16::MAX));
         at.x < x
     })?;
-    match (is_sheet, column) {
+    match (is_sheet, span) {
         (true, 0) => Some(Hit::SidebarButton),
         (true, 1) | (false, 0) => hit,
         _ => None,

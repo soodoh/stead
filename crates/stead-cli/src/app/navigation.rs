@@ -56,9 +56,9 @@ impl App {
     }
 
     fn is_waiting(&self, id: &ThreadId) -> bool {
-        let is_waiting = |state| state == Activity::WaitingOnUser;
+        let thread = self.index.thread(id);
         self.index.needs_you_in(id) > 0
-            || (self.index.thread(id)).is_some_and(|thread| is_waiting(thread.state))
+            || thread.is_some_and(|thread| thread.state == Activity::WaitingOnUser)
     }
 
     /// Goes to the Thread at this place in the list, from 1.
@@ -80,13 +80,9 @@ impl App {
     /// left for it.
     pub(super) fn open_last_thread(&mut self) -> Vec<Effect> {
         let open = self.view().open_thread().cloned();
-        let [current, before] = &self.recent;
-        let last = if open.is_some() && open == *current {
-            before
-        } else {
-            current
-        };
-        match last.clone().filter(|id| self.index.thread(id).is_some()) {
+        let mut recent = self.recent.iter().flatten();
+        let last = recent.find(|id| Some(*id) != open.as_ref() && self.index.thread(id).is_some());
+        match last.cloned() {
             Some(id) => self.open_thread_anywhere(&id),
             None => {
                 self.inform("No last Thread".to_owned());
