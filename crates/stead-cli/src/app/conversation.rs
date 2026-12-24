@@ -9,7 +9,7 @@ use super::pointer::WHEEL_LINES;
 use super::{App, Focus};
 use crate::render;
 use crate::render::conversation::{self, Placed};
-use crate::render::folding::Fold;
+use crate::render::folding::BlockId;
 
 /// The blocks on the screen, and one or more around them, in rows from the end of the conversation.
 struct Screen {
@@ -25,13 +25,6 @@ struct Screen {
 impl Screen {
     fn shows(&self, block: &Placed) -> bool {
         block.end < self.top && block.start > self.scroll
-    }
-
-    /// Where the block that has the cursor is: the one it was put on, or else the last that shows.
-    fn cursor(&self, chosen: Option<&Fold>) -> Option<usize> {
-        let mut shown = (0..self.blocks.len()).filter(|at| self.shows(&self.blocks[*at]));
-        let is_chosen = |at: &usize| Some(&self.blocks[*at].fold) == chosen;
-        shown.clone().find(is_chosen).or_else(|| shown.next())
     }
 
     /// How many rows below the top of the screen a block starts.
@@ -63,19 +56,26 @@ impl App {
         }
     }
 
-    /// The block that has the cursor.
+    /// Where the block that has the cursor is on the screen, if there is one.
+    fn cursor_on(&self, screen: &Screen) -> Option<usize> {
+        let view = self.view();
+        let shown = conversation::window(&view, self.conversation_size());
+        let cursor = conversation::cursor(&view, &shown)?;
+        screen.blocks.iter().position(|block| block.id == *cursor)
+    }
+
     fn block_at_cursor(&self) -> Option<Placed> {
         let mut screen = self.screen();
-        let at = screen.cursor(self.view().folds.cursor.as_ref())?;
+        let at = self.cursor_on(&screen)?;
         Some(screen.blocks.swap_remove(at))
     }
 
-    pub(super) fn put_cursor_on(&mut self, block: Fold) {
+    pub(super) fn put_cursor_on(&mut self, block: BlockId) {
         self.set_focus(Focus::Conversation);
         self.set_cursor(Some(block));
     }
 
-    fn set_cursor(&mut self, block: Option<Fold>) {
+    fn set_cursor(&mut self, block: Option<BlockId>) {
         if let Some(thread) = &mut self.thread {
             thread.folds.cursor = block;
         }
@@ -115,7 +115,7 @@ impl App {
     /// Moves the cursor down. What doesn't fit on the screen scrolls first.
     pub(super) fn next_block(&mut self) {
         let screen = self.screen();
-        let Some(at) = screen.cursor(self.view().folds.cursor.as_ref()) else {
+        let Some(at) = self.cursor_on(&screen) else {
             return;
         };
         if screen.blocks[at].end < screen.scroll {
@@ -124,7 +124,7 @@ impl App {
         let Some(next) = at.checked_sub(1).map(|at| &screen.blocks[at]) else {
             return self.last_block();
         };
-        self.set_cursor(Some(next.fold.clone()));
+        self.set_cursor(Some(next.id.clone()));
         let starts_at_top = next.start.saturating_sub(screen.height);
         self.scroll_to(screen.scroll.min(next.end.max(starts_at_top)));
     }
@@ -132,7 +132,7 @@ impl App {
     /// Moves the cursor up. What doesn't fit on the screen scrolls first.
     pub(super) fn previous_block(&mut self) {
         let screen = self.screen();
-        let Some(at) = screen.cursor(self.view().folds.cursor.as_ref()) else {
+        let Some(at) = self.cursor_on(&screen) else {
             return;
         };
         if screen.blocks[at].start > screen.top {
@@ -141,7 +141,7 @@ impl App {
         let Some(next) = screen.blocks.get(at + 1) else {
             return self.first_block();
         };
-        self.set_cursor(Some(next.fold.clone()));
+        self.set_cursor(Some(next.id.clone()));
         let starts_at_top = next.start.saturating_sub(screen.height);
         self.scroll_to(screen.scroll.max(next.end.min(starts_at_top)));
     }
@@ -149,7 +149,7 @@ impl App {
     pub(super) fn first_block(&mut self) {
         self.scroll_up(usize::MAX);
         let mut screen = self.screen();
-        self.set_cursor(screen.blocks.pop().map(|block| block.fold));
+        self.set_cursor(screen.blocks.pop().map(|block| block.id));
     }
 
     pub(super) fn last_block(&mut self) {
@@ -158,12 +158,13 @@ impl App {
         self.set_cursor(None);
     }
 
-    /// Opens the block that has the cursor by one level, or folds it.
+    /// Opens the block that has the cursor by one level, or folds it. A Subagent opens in place until
+    /// it has a View of its own (#233).
     pub(super) fn open_or_fold_block(&mut self) {
         if let Some(block) = self.block_at_cursor()
             && let Some(open) = block.open
         {
-            self.set_open(block.fold, &block.around, !open);
+            self.set_open(block.id, &block.around, !open);
         }
     }
 
@@ -173,16 +174,16 @@ impl App {
             return;
         };
         if block.open == Some(true) {
-            self.set_open(block.fold, &block.around, false);
+            self.set_open(block.id, &block.around, false);
         } else if let Some(outer) = block.around.pop() {
             self.set_open(outer, &block.around, false);
         }
     }
 
     /// Opens or folds a block, which gets the cursor and stays on its row of the screen.
-    fn set_open(&mut self, block: Fold, around: &[Fold], open: bool) {
+    fn set_open(&mut self, block: BlockId, around: &[BlockId], open: bool) {
         let screen = self.screen();
-        let placed = screen.blocks.iter().find(|placed| placed.fold == block);
+        let placed = screen.blocks.iter().find(|placed| placed.id == block);
         // It may start above the screen.
         let row = placed.map_or(0, |placed| screen.row_of(placed).max(0));
         if let Some(thread) = &mut self.thread {
@@ -200,7 +201,7 @@ impl App {
         }
         let screen = self.screen();
         let shown = screen.blocks.iter().rev().filter(|it| screen.shows(it));
-        let rows = shown.map(|block| (block.fold.clone(), screen.row_of(block)));
+        let rows = shown.map(|block| (block.id.clone(), screen.row_of(block)));
         // What starts above the screen may change there.
         let (starts_here, starts_above): (Vec<_>, Vec<_>) = rows.partition(|(_, row)| *row >= 0);
         change(self);
@@ -209,7 +210,7 @@ impl App {
     }
 
     /// Scrolls to where the first of these blocks that is still there has the row it had.
-    fn keep(&mut self, rows: &[(Fold, isize)]) {
+    fn keep(&mut self, rows: &[(BlockId, isize)]) {
         let size = self.conversation_size();
         let view = self.view();
         let mut starts = rows.iter().filter_map(|(block, row)| {
@@ -221,17 +222,13 @@ impl App {
         }
     }
 
-    /// Holds what is on the screen in its form while the user reads back, and lets go of it once
-    /// they are at the end again.
+    /// Holds what is on the screen in its form while the user reads back, with what they have opened
+    /// or scrolled to since, and lets go of it once they are at the end again.
     pub(super) fn hold_or_let_go(&mut self) {
-        let is_at_end = self.view().scroll == 0;
-        let is_held = self.view().folds.held.is_some();
-        if is_at_end {
-            if let Some(thread) = &mut self.thread {
-                thread.folds.held = None;
-            }
-        } else if !is_held {
+        if self.view().scroll > 0 {
             self.hold();
+        } else if let Some(thread) = &mut self.thread {
+            thread.folds.held = None;
         }
     }
 

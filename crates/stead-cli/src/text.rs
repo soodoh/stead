@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use serde_json::Value;
 use stead_protocol::thread_log::{InterruptReason, ItemKind, ItemStatus, TurnOutcome};
+use stead_protocol::{Timestamp, Ulid};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -32,6 +33,13 @@ pub(crate) fn wire_name(value: &impl serde::Serialize) -> String {
         Ok(Value::String(name)) => name,
         _ => "unknown".to_owned(),
     }
+}
+
+/// When something was created, which its id says if it is a ULID.
+pub(crate) fn created_at(id: &str) -> Option<Timestamp> {
+    let id: Ulid = id.parse().ok()?;
+    // The first 48 of a ULID's 128 bits are the time.
+    Timestamp::from_unix_millis(i64::try_from(id.to_u128() >> 80).ok()?)
 }
 
 /// A time in milliseconds as people say it, such as `7s` or `1m 05s`.

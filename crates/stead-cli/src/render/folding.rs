@@ -4,14 +4,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
     Item, ItemId, ItemKind, ItemStatus, NoticeLevel, Origin, SubagentId, TurnId, TurnOutcome,
 };
-use stead_protocol::{Timestamp, Ulid};
 
 use crate::config::{
     Conversation as Settings, FinishedTurns, Messages, Subagents, Thinking, ToolCalls,
 };
+use crate::text::created_at;
 
 /// Which of the blocks that start with the same item is meant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,9 +25,9 @@ pub(crate) enum Level {
     Item,
 }
 
-/// The name of a block, which it keeps as the log grows.
+/// What a block is known by, which stays the same as the log grows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Fold {
+pub(crate) struct BlockId {
     pub(crate) level: Level,
     /// The first item in it.
     pub(crate) item: ItemId,
@@ -49,6 +50,13 @@ impl Opened {
         }
     }
 
+    /// Whether something that starts with this item is open, but for a whole Turn.
+    fn has(&self, id: &ItemId) -> bool {
+        [&self.calls, &self.items]
+            .map(|opened| opened.get(id))
+            .contains(&Some(&true))
+    }
+
     fn at_mut(&mut self, level: Level) -> &mut HashMap<ItemId, bool> {
         match level {
             Level::Turn => &mut self.turns,
@@ -58,7 +66,8 @@ impl Opened {
     }
 }
 
-/// What the user does with an open Thread's conversation. It lasts until they leave the Thread.
+/// What the conversation of an open Thread shows by more than its log and the settings. It lasts
+/// until the user leaves the Thread.
 #[derive(Debug, Default)]
 pub(crate) struct Folds {
     opened: Opened,
@@ -68,21 +77,21 @@ pub(crate) struct Folds {
     /// When each Subagent ended, as far as it was seen to.
     pub(crate) ended: HashMap<ItemId, Timestamp>,
     /// The block that the cursor was put on.
-    pub(crate) cursor: Option<Fold>,
+    pub(crate) cursor: Option<BlockId>,
 }
 
 impl Folds {
     /// Opens or folds a block. The ones `around` it, which are open, stay as they are.
-    pub(crate) fn set(&mut self, fold: &Fold, around: &[Fold], open: bool) {
+    pub(crate) fn set(&mut self, block: &BlockId, around: &[BlockId], open: bool) {
         for outer in around {
             let opened = self.opened.at_mut(outer.level);
             opened.entry(outer.item.clone()).or_insert(true);
         }
-        let opened = self.opened.at_mut(fold.level);
-        opened.insert(fold.item.clone(), open);
+        let opened = self.opened.at_mut(block.level);
+        opened.insert(block.item.clone(), open);
     }
 
-    fn is_held(&self, id: &ItemId) -> bool {
+    pub(super) fn is_held(&self, id: &ItemId) -> bool {
         self.held.as_ref().is_some_and(|held| held.contains(id))
     }
 }
@@ -104,11 +113,11 @@ pub(super) struct Block {
 pub(super) enum BlockKind {
     /// An item that doesn't fold.
     Plain,
-    /// A thought, which is `live` as long as its last lines show.
+    /// A thought, which is `live` while the agent has it or it is held as if it did.
     Thought { live: bool, open: bool },
     /// The line for a run of calls, where these are the ones it counts.
     Calls { calls: Vec<usize>, open: bool },
-    /// A tool call, which is `live` as long as its output shows without being opened.
+    /// A tool call, which is `live` while it runs or is held as if it did.
     Call { live: bool, open: bool },
     /// A Subagent, in a box or on a line.
     Subagent { boxed: bool, open: bool },
@@ -163,9 +172,20 @@ impl<'a> Layout<'a> {
         plan: Option<&'a ItemId>,
     ) -> Self {
         let mut scopes: HashMap<&SubagentId, Vec<usize>> = HashMap::new();
+        let mut starts: HashMap<&SubagentId, &Item> = HashMap::new();
         for item in items {
             if let ItemKind::SubagentStarted { subagent_id, .. } = &item.kind {
                 scopes.entry(subagent_id).or_default();
+                starts.insert(subagent_id, item);
+            }
+        }
+        let mut opened_inside = HashSet::new();
+        for item in items.iter().filter(|item| folds.opened.has(&item.id)) {
+            let mut scope = item.scope.as_ref();
+            while let Some(start) = scope.and_then(|scope| starts.get(scope))
+                && opened_inside.insert(&start.id)
+            {
+                scope = start.scope.as_ref();
             }
         }
         // What a Subagent does shows in it, but for what always shows. If the log doesn't say that
@@ -184,6 +204,7 @@ impl<'a> Layout<'a> {
             settings,
             folds,
             plan,
+            opened_inside,
             layout: Self {
                 blocks: Vec::new(),
                 unfinished: Vec::new(),
@@ -222,7 +243,7 @@ impl<'a> Turn<'a> {
         let is_own = item.turn_id.as_ref() == self.id;
         match &item.kind {
             ItemKind::TurnStarted => item.scope.is_some(),
-            // One that the Turn doesn't take only waits in it.
+            // A Pending message shows where it was sent, though a later Turn may take it.
             ItemKind::UserMessage { .. } => self.finished.is_none(),
             _ => is_own || item.turn_id.is_none() && self.finished.is_none(),
         }
@@ -272,6 +293,8 @@ struct Builder<'a> {
     settings: &'a Settings,
     folds: &'a Folds,
     plan: Option<&'a ItemId>,
+    /// The Subagents that something is open in.
+    opened_inside: HashSet<&'a ItemId>,
     layout: Layout<'a>,
 }
 
@@ -492,16 +515,36 @@ impl<'a> Builder<'a> {
         !within.over && !is_done(item) || self.folds.is_held(&item.id)
     }
 
-    /// Whether the user opened the item, or the run of calls that starts with it.
+    /// Whether the user opened the item, the run of calls that starts with it, or something that is
+    /// in it.
     fn was_opened(&self, at: usize) -> bool {
         let id = &self.items[at].id;
-        let opened = |level| self.folds.opened.at(level).get(id) == Some(&true);
-        opened(Level::Item) || opened(Level::Calls)
+        self.folds.opened.has(id) || self.opened_inside.contains(id)
     }
 
-    fn is_open(&self, level: Level, at: usize, unless_chosen: bool) -> bool {
+    /// Whether the call at `at` was in an open run before what is hidden between its calls showed.
+    fn was_in_open_run(&self, at: usize) -> bool {
+        let scope = &self.items[at].scope;
+        for before in (0..at).rev().filter(|it| self.items[*it].scope == *scope) {
+            let item = &self.items[before];
+            match &item.kind {
+                ItemKind::ToolCall { .. } => {
+                    if self.folds.opened.calls.get(&item.id) == Some(&true) {
+                        return true;
+                    }
+                }
+                ItemKind::AssistantMessage { .. } if self.settings.messages == Messages::Hide => {}
+                ItemKind::TurnStarted | ItemKind::TurnFinished { .. } => return false,
+                _ if self.is_visible(before, &Within::default()) => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn is_open(&self, level: Level, at: usize, by_default: bool) -> bool {
         let chosen = self.folds.opened.at(level).get(&self.items[at].id);
-        chosen.copied().unwrap_or(unless_chosen)
+        chosen.copied().unwrap_or(by_default)
     }
 
     fn push(&mut self, level: Level, at: usize, within: &Within, kind: BlockKind) {
@@ -523,14 +566,16 @@ impl<'a> Builder<'a> {
         let runs = visible.chunk_by(|a, b| is_call(*a) && is_call(*b) && source(*a) == source(*b));
         for run in runs {
             let at = run[0];
-            match &self.items[at].kind {
+            let item = &self.items[at];
+            match &item.kind {
                 ItemKind::ToolCall { .. } => self.calls(run, within),
                 ItemKind::Reasoning { .. } => self.thought(at, within),
                 ItemKind::SubagentStarted { subagent_id, .. } => {
                     self.subagent(at, subagent_id, within, false);
                 }
                 _ => {
-                    if self.is_proposed(at) {
+                    let waits = is_request(item) && item.resolution.is_none();
+                    if waits || self.is_proposed(at) {
                         self.layout.unfinished.push(&self.items[at].id);
                     }
                     self.push(Level::Item, at, within, BlockKind::Plain);
@@ -579,7 +624,8 @@ impl<'a> Builder<'a> {
         }
         // One that failed keeps its own line, so the run needn't be open for it.
         let failed = |at: &usize| has_failed(&self.items[*at]);
-        let inside = past.iter().any(|at| !failed(at) && self.was_opened(*at));
+        let inside = past.iter().any(|at| !failed(at) && self.was_opened(*at))
+            || within.all && self.was_in_open_run(first);
         let open = self.is_open(Level::Calls, first, inside);
         let own_lines: Vec<usize> = past.iter().copied().filter(failed).chain(running).collect();
         let kind = BlockKind::Calls { calls: past, open };
@@ -667,14 +713,15 @@ fn shows(item: &Item) -> bool {
 
 /// Whether nothing hides an item: something the user is asked, and errors.
 fn always_shows(item: &Item) -> bool {
+    let level = NoticeLevel::Error;
+    is_request(item) || matches!(item.kind, ItemKind::Notice { level: it, .. } if it == level)
+}
+
+/// Whether an item asks the user something.
+pub(super) fn is_request(item: &Item) -> bool {
     matches!(
         item.kind,
-        ItemKind::ApprovalRequest { .. }
-            | ItemKind::Question { .. }
-            | ItemKind::Notice {
-                level: NoticeLevel::Error,
-                ..
-            }
+        ItemKind::ApprovalRequest { .. } | ItemKind::Question { .. }
     )
 }
 
@@ -688,11 +735,14 @@ fn status(item: &Item) -> Option<ItemStatus> {
     }
 }
 
-fn is_done(item: &Item) -> bool {
-    matches!(
-        status(item),
-        Some(ItemStatus::Completed | ItemStatus::Failed)
-    )
+/// Whether a tool call or a Subagent has ended.
+pub(crate) fn is_done(item: &Item) -> bool {
+    status(item).is_some_and(has_ended)
+}
+
+/// Whether work that has got this far is over.
+pub(crate) fn has_ended(status: ItemStatus) -> bool {
+    matches!(status, ItemStatus::Completed | ItemStatus::Failed)
 }
 
 pub(super) fn has_failed(item: &Item) -> bool {
@@ -720,12 +770,11 @@ pub(super) fn thought_end(items: &[Item], at: usize) -> Option<&Item> {
     items[at + 1..].iter().find(ends)
 }
 
-/// When Steady recorded an item, in milliseconds: the ULID that it gives each item says so. For an
-/// item that it caught up with, that isn't when it happened.
+/// When Steady recorded an item, in milliseconds. For one that it caught up with, that isn't when it
+/// happened.
 pub(super) fn created(item: &Item) -> Option<i64> {
-    let id: Ulid = item.id.as_str().parse().ok()?;
-    let millis = i64::try_from(id.to_u128() >> 80).ok()?;
-    (item.origin == Origin::Live).then_some(millis)
+    let created = created_at(item.id.as_str())?;
+    (item.origin == Origin::Live).then_some(created.unix_millis())
 }
 
 /// How long it is from one time to another, if both are known.
@@ -1190,9 +1239,9 @@ mod tests {
         assert_outline(&items, &Settings::default(), &folds, &["Worked ›"]);
     }
 
-    fn named(items: &Items, level: Level, at: usize) -> Fold {
+    fn named(items: &Items, level: Level, at: usize) -> BlockId {
         let item = items.as_slice()[at].id.clone();
-        Fold { level, item }
+        BlockId { level, item }
     }
 
     #[test]
@@ -1281,6 +1330,58 @@ mod tests {
         let expected = expected.map(|line| line.replace("command ⌄", "command ›"));
         let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
         assert_outline(&items, &settings, &folds, &expected);
+    }
+
+    #[test]
+    fn what_is_open_in_a_subagent_keeps_the_turn_open() {
+        let mut folds = Folds::default();
+        let nested = steered(47);
+        let nested = nested.as_slice().iter().rfind(|item| {
+            matches!(&item.kind, ItemKind::SubagentStarted { description, .. }
+                if description == "Check the tests")
+        });
+        let item = nested.unwrap().id.clone();
+        let level = Level::Item;
+        folds.set(&BlockId { level, item }, &[], true);
+        let shown = outline(&steered(ALL), &Settings::default(), &folds);
+        let expected = "Worked 15s, 1 Subagent, 53s in all ⌄\n  Subagent Review the change ›\n    \
+                        Subagent Check the tests ⌄\n      1 calls ›";
+        assert!(shown.contains(expected), "{shown}");
+    }
+
+    #[test]
+    fn an_open_run_of_calls_stays_open_when_the_thoughts_that_were_hidden_in_it_show() {
+        let settings = Settings {
+            thinking: Thinking::Hide,
+            ..Settings::default()
+        };
+        let mut log = vec![
+            started(),
+            call("read", "completed"),
+            text("reasoning", "Hm."),
+            call("command", "completed"),
+        ];
+        let items = turn(log.clone());
+        let mut folds = Folds::default();
+        folds.set(&named(&items, Level::Calls, 1), &[], true);
+        let expected = ["2 calls ⌄", "  read ›", "  command ›"];
+        assert_outline(&items, &settings, &folds, &expected);
+        log.extend([
+            text("assistant_message", "Now this"),
+            call("edit", "completed"),
+            finished(),
+        ]);
+        let expected = [
+            "Worked ⌄",
+            "  1 calls ⌄",
+            "    read ›",
+            "  Thought ›",
+            "  1 calls ⌄",
+            "    command ›",
+            "  \"Now this\"",
+            "  1 calls ›",
+        ];
+        assert_outline(&turn(log), &settings, &folds, &expected);
     }
 
     #[test]

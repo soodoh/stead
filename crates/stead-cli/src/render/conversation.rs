@@ -15,7 +15,7 @@ use stead_protocol::thread_log::{
 };
 
 use super::folding::{
-    Block, BlockKind, Fold, Layout, Level, between, created, has_failed, thought_end,
+    Block, BlockId, BlockKind, Layout, Level, between, created, has_failed, thought_end,
 };
 use super::highlight::Colors;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, plain};
@@ -36,14 +36,14 @@ const LIVE_THOUGHT_LINES: usize = 3;
 /// A row of the conversation, and the block it is in. A blank one between two blocks is in none.
 pub(crate) struct Shown {
     pub(crate) row: Row,
-    pub(crate) block: Option<Fold>,
+    pub(crate) block: Option<BlockId>,
 }
 
 /// Where a block is, counted in rows from the end of the conversation.
 pub(crate) struct Placed {
-    pub(crate) fold: Fold,
+    pub(crate) id: BlockId,
     /// The open blocks it is in, from the outermost.
-    pub(crate) around: Vec<Fold>,
+    pub(crate) around: Vec<BlockId>,
     /// Whether it is open, if it can be.
     pub(crate) open: Option<bool>,
     /// How many rows there are from its first one on.
@@ -66,7 +66,7 @@ pub(crate) fn window(view: &ViewState<'_>, size: Size) -> Vec<Shown> {
 }
 
 /// The block that has the cursor while these rows show: the one it was put on, or else the last.
-pub(crate) fn cursor<'s>(view: &ViewState<'_>, shown: &'s [Shown]) -> Option<&'s Fold> {
+pub(crate) fn cursor<'s>(view: &ViewState<'_>, shown: &'s [Shown]) -> Option<&'s BlockId> {
     let mut blocks = shown.iter().rev().filter_map(|shown| shown.block.as_ref());
     let chosen = blocks
         .clone()
@@ -74,8 +74,7 @@ pub(crate) fn cursor<'s>(view: &ViewState<'_>, shown: &'s [Shown]) -> Option<&'s
     chosen.or_else(|| blocks.next())
 }
 
-/// How many rows the conversation has at this width, but no more than it takes to count to
-/// `enough`.
+/// How many rows the conversation has at this width. It stops counting soon after `enough`.
 pub(crate) fn height(view: &ViewState<'_>, width: u16, enough: usize) -> usize {
     let (_, total) = placed(view, width, enough);
     total
@@ -94,9 +93,9 @@ pub(crate) fn placed(view: &ViewState<'_>, width: u16, enough: usize) -> (Vec<Pl
             let block = &conversation.layout.blocks[at];
             let around = block.around.iter();
             placed.push(Placed {
-                fold: conversation.fold(block.level, block.at),
+                id: conversation.id(block.level, block.at),
                 around: around
-                    .map(|(level, at)| conversation.fold(*level, *at))
+                    .map(|(level, at)| conversation.id(*level, *at))
                     .collect(),
                 open: block.open(),
                 start: count + rows.len(),
@@ -112,11 +111,11 @@ pub(crate) fn placed(view: &ViewState<'_>, width: u16, enough: usize) -> (Vec<Pl
 }
 
 /// How many rows there are from the first one of this block on, if there is such a block.
-pub(crate) fn start_of(view: &ViewState<'_>, width: u16, fold: &Fold) -> Option<usize> {
+pub(crate) fn start_of(view: &ViewState<'_>, width: u16, id: &BlockId) -> Option<usize> {
     let conversation = Conversation::new(view, width);
     let blocks = &conversation.layout.blocks;
     let is_it =
-        |block: &Block| block.level == fold.level && conversation.items[block.at].id == fold.item;
+        |block: &Block| block.level == id.level && conversation.items[block.at].id == id.item;
     // It is nearly always among the last.
     let at = blocks.iter().rposition(is_it)?;
     let rows = |at| {
@@ -159,9 +158,9 @@ impl<'a> Conversation<'a> {
         }
     }
 
-    fn fold(&self, level: Level, at: usize) -> Fold {
+    fn id(&self, level: Level, at: usize) -> BlockId {
         let item = self.items[at].id.clone();
-        Fold { level, item }
+        BlockId { level, item }
     }
 
     /// The `height` rows above the last `scroll` ones, and how many rows it went through for them.
@@ -184,11 +183,11 @@ impl<'a> Conversation<'a> {
                     (blank, rows) = self.block(at, Colors::On);
                 }
                 let block = &self.layout.blocks[at];
-                let fold = self.fold(block.level, block.at);
+                let id = self.id(block.level, block.at);
                 let blank = blank.into_iter().map(|row| Shown { row, block: None });
                 let rows = rows.into_iter().map(|row| Shown {
                     row,
-                    block: Some(fold.clone()),
+                    block: Some(id.clone()),
                 });
                 let mut shown: Vec<Shown> = blank.chain(rows).collect();
                 shown.truncate(count - scroll.max(below));
@@ -224,11 +223,15 @@ impl<'a> Conversation<'a> {
         if is_rewound {
             rows = rows.into_iter().map(left_behind).collect();
         }
-        if block.open().is_some()
-            && let Some(first) = rows.first_mut()
-        {
-            let hit = Hit::Fold(self.fold(block.level, block.at));
-            *first = std::mem::take(first).on_click(Some(hit));
+        // What is folded opens wherever it is clicked. Once it is open, only its first row folds it.
+        let clickable = match block.open() {
+            None => 0,
+            Some(false) => rows.len(),
+            Some(true) => 1,
+        };
+        for row in rows.iter_mut().take(clickable) {
+            let hit = Hit::OpenOrFold(self.id(block.level, block.at));
+            *row = std::mem::take(row).on_click(Some(hit));
         }
         if indent > 0 {
             let indented = |row: Row| row.after(" ".repeat(indent).into());
@@ -270,13 +273,8 @@ impl<'a> Conversation<'a> {
                 let failed = failed.count();
                 let calls = calls.iter().filter_map(|at| Call::of(&self.items[*at]));
                 let summary = summary_of(&calls.collect::<Vec<_>>());
-                in_gutter(vec![folded(
-                    &summary,
-                    failed,
-                    None,
-                    Some(*open),
-                    text_width,
-                )])
+                let ends = failures(failed).into_iter().chain([mark(*open)]);
+                in_gutter(vec![folded(&summary, ends.collect(), text_width)])
             }
             BlockKind::Call { live, open } => {
                 let (Some(call), ItemKind::ToolCall { output, status, .. }) =
@@ -316,11 +314,11 @@ impl<'a> Conversation<'a> {
                 if work.subagents > 0 {
                     text = format!("{text} · {}", counted(work.subagents, "Subagent"));
                 }
-                let in_all = work
-                    .in_all
-                    .map(|time| format!(" · {} in all", duration(time)));
-                let in_all = in_all.as_deref();
-                in_gutter(vec![folded(&text, work.failed, in_all, *open, text_width)])
+                let in_all = work.in_all.map(duration);
+                let in_all = in_all.map(|time| format!(" · {time} in all").dim());
+                let ends = failures(work.failed).into_iter().chain(in_all);
+                let ends = ends.chain(open.map(mark)).collect();
+                in_gutter(vec![folded(&text, ends, text_width)])
             }
         }
     }
@@ -332,8 +330,8 @@ impl<'a> Conversation<'a> {
             return Vec::new();
         };
         let end = thought_end(self.items, at);
-        let now = || self.view.now.map(|now| now.unix_millis());
-        let time = between(created(item), end.map_or_else(now, created));
+        let now = self.view.now.filter(|_| live).map(|now| now.unix_millis());
+        let time = between(created(item), end.map_or(now, created));
         let time = time.filter(|time| *time >= 1000).map(duration);
         let label = match (end, time) {
             (None, Some(time)) if live => format!("Thinking · {time}"),
@@ -341,7 +339,7 @@ impl<'a> Conversation<'a> {
             (_, Some(time)) => format!("Thought for {time}"),
             (_, None) => "Thought".to_owned(),
         };
-        let mut rows = vec![folded(&label, 0, None, Some(open), width)];
+        let mut rows = vec![folded(&label, vec![mark(open)], width)];
         if open || live {
             let indent = Span::raw(" ".repeat(INDENT));
             let room = width.saturating_sub(INDENT).max(1);
@@ -375,6 +373,7 @@ impl<'a> Conversation<'a> {
     fn item(&self, item: &Item, colors: Colors, width: usize) -> Vec<Row> {
         let text_width = width.saturating_sub(GUTTER.into());
         let in_gutter = |mark: Span<'static>, rows| marked(gutter_of(mark), rows);
+        let held = self.view.folds.is_held(&item.id);
         let dim = Style::new().dim();
         match &item.kind {
             // The statusline has the place for the context window, and the others have blocks of
@@ -398,14 +397,15 @@ impl<'a> Conversation<'a> {
                 in_gutter("".into(), markdown::render(text, colors, text_width))
             }
             ItemKind::ApprovalRequest { .. } => {
-                let approval = |call| cards::approval(call, item.resolution.as_ref(), width);
+                let resolution = item.resolution.as_ref();
+                let approval = |call| cards::approval(call, resolution, held, width);
                 Call::of(item).map_or_else(Vec::new, approval)
             }
             ItemKind::Question { prompts, .. } => {
                 let resolution = item.resolution.as_ref();
                 let by = resolution.and_then(|resolution| resolution.thread_id.as_ref());
                 let by = by.map(|id| self.thread_name(id));
-                cards::question(prompts, resolution, by.as_deref(), width)
+                cards::question(prompts, resolution, by.as_deref(), held, width)
             }
             ItemKind::Plan { text } => {
                 let is_open = self.plan == Some(&item.id);
@@ -497,15 +497,21 @@ impl<'a> Conversation<'a> {
     }
 }
 
-/// The one line that something folds to, with a mark that says whether it is open.
-fn folded(text: &str, failed: usize, then: Option<&str>, open: Option<bool>, width: usize) -> Row {
-    let failed = (failed > 0).then(|| format!(" · {failed} failed").red());
-    let then = then.map(|then| then.to_owned().dim());
-    let mark = open.map(|open| if open { " ⌄" } else { " ›" }.dim());
-    let ends: Vec<Span<'static>> = failed.into_iter().chain(then).chain(mark).collect();
+/// The one line that something folds to. What is at its `ends` shows whole.
+fn folded(text: &str, ends: Vec<Span<'static>>, width: usize) -> Row {
     let used: usize = ends.iter().map(Span::width).sum();
     let start = cut(text, Style::new().dim(), width.saturating_sub(used));
     ends.into_iter().fold(start, Row::then)
+}
+
+/// Says whether something is open.
+fn mark(open: bool) -> Span<'static> {
+    if open { " ⌄" } else { " ›" }.dim()
+}
+
+/// Says how many calls failed, if any did.
+fn failures(count: usize) -> Option<Span<'static>> {
+    (count > 0).then(|| format!(" · {count} failed").red())
 }
 
 /// Where an item came from, if Steady didn't record it as it happened.

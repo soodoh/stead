@@ -8,7 +8,7 @@ use stead_protocol::thread_log::{Item, ItemKind, ItemStatus};
 use unicode_width::UnicodeWidthStr;
 
 use super::GUTTER;
-use super::folding::{Layout, between, created};
+use super::folding::{Layout, between, created, is_done, is_request};
 use super::rows::{Row, boxed, cut};
 use super::tool_calls::{Call, status_mark};
 use crate::text::{duration, one_line, truncate};
@@ -55,7 +55,7 @@ impl Subagent {
             .get(subagent_id)
             .map_or(&[][..], Vec::as_slice);
         let inside = inside.iter().map(|at| &items[*at]);
-        let is_done = matches!(status, ItemStatus::Completed | ItemStatus::Failed);
+        let is_done = is_done(item);
         let last = inside.clone().next_back().and_then(created);
         let millis = |time: Timestamp| time.unix_millis();
         // A Thread that was opened later doesn't say when it ended, but what it did last is close.
@@ -68,13 +68,7 @@ impl Subagent {
             let mut own = items
                 .iter()
                 .filter(|it| it.scope.as_ref() == Some(subagent_id));
-            own.any(|it| {
-                let asks = matches!(
-                    it.kind,
-                    ItemKind::ApprovalRequest { .. } | ItemKind::Question { .. }
-                );
-                asks && it.resolution.is_none()
-            })
+            own.any(|it| is_request(it) && it.resolution.is_none())
         };
         let activity = if is_done {
             inside.rev().find_map(result)

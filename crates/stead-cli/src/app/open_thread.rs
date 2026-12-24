@@ -5,10 +5,10 @@
 
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, Item, ItemKind, ItemStatus, Items, Origin, Patch, ThreadId, fold,
+    Entry, EntryBody, Item, ItemKind, Items, Origin, Patch, ThreadId, fold,
 };
 
-use crate::render::folding::Folds;
+use crate::render::folding::{Folds, is_done};
 
 /// The Thread whose conversation shows.
 #[derive(Debug)]
@@ -38,20 +38,18 @@ impl OpenThread {
     }
 
     pub(super) fn fold(&mut self, entry: &Entry) {
+        self.items = fold(std::mem::take(&mut self.items), entry);
         if let EntryBody::Patch {
             item_id,
-            patch:
-                Patch::SetStatus {
-                    status: ItemStatus::Completed | ItemStatus::Failed,
-                },
+            patch: Patch::SetStatus { .. },
         } = &entry.body
             && let Some(item) = self.items.get(item_id)
             && matches!(item.kind, ItemKind::SubagentStarted { .. })
+            && is_done(item)
         {
             let ended = &mut self.folds.ended;
             ended.insert(item_id.clone(), entry.timestamp);
         }
-        self.items = fold(std::mem::take(&mut self.items), entry);
     }
 
     /// Whether a Turn is running, or is about to.

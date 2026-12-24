@@ -9,13 +9,16 @@ use similar::{Algorithm, DiffOp, capture_diff_slices, group_diff_ops};
 use stead_protocol::thread_log::{Item, ItemKind, ItemStatus, ToolKind};
 use unicode_width::UnicodeWidthStr;
 
+use super::folding::has_ended;
 use super::gutter;
 use super::rows::{Piece, Row, cut, in_full, marked, wrapped};
 use crate::text::{counted, exact, one_line, truncate, truncate_start};
 
-/// How many lines of an edit show once the call is open, which are its first, and how many of its
-/// output at least, which are its last.
-const OPENED_LINES: usize = 40;
+/// How many lines of an edit show once the call is open, which are its first.
+const EDIT_LINES: usize = 40;
+
+/// How many lines of its output show then, which are its last, unless the settings say more.
+const OPENED_OUTPUT_LINES: usize = 40;
 
 /// How many lines of each text an edit compares, since a longer one takes too long.
 const COMPARED_LINES: usize = 400;
@@ -104,7 +107,7 @@ pub(super) enum Detail {
     Row,
     /// The last lines of its output too, at most this many.
     Output(usize),
-    /// What it changes and its output, of which at least this many lines show if it has them.
+    /// The whole command, what it changes, and its output with more lines if the settings have more.
     Open(usize),
 }
 
@@ -127,23 +130,23 @@ pub(super) fn tool_call(
             if let Some(command) = command.filter(|_| call.tool_kind == ToolKind::Command) {
                 rows = in_full_command(&command, width);
             }
-            let hidden = changes.iter().skip(OPENED_LINES);
+            let hidden = changes.iter().skip(EDIT_LINES);
             let hidden = hidden.filter(|it| it.sign != Sign::NoNewline).count();
             // What is said about the last line that shows has room too.
             let shown = if hidden > 0 {
-                OPENED_LINES
+                EDIT_LINES
             } else {
                 changes.len()
             };
             let shown = changes.iter().take(shown);
             let shown = shown.map(|change| change.row(width.saturating_sub(2)).after(rail()));
             rows.extend(shown.chain(more(hidden, "more").map(|row| row.after(rail()))));
-            let is_done = matches!(status, ItemStatus::Completed | ItemStatus::Failed);
+            let is_done = has_ended(status);
             if output.trim_start().is_empty() && changes.is_empty() && is_done {
                 let nothing = cut("No output", Style::new().dim(), width.saturating_sub(2));
                 rows.push(nothing.after(rail()));
             }
-            lines.max(OPENED_LINES)
+            lines.max(OPENED_OUTPUT_LINES)
         }
     };
     if output_lines > 0 && !output.trim_start().is_empty() {

@@ -10,7 +10,7 @@ use super::sidebar::Entry;
 use super::{App, Effect, Focus, Toggle};
 use crate::config::View;
 use crate::render;
-use crate::render::folding::Fold;
+use crate::render::folding::BlockId;
 
 /// How many lines one step of the mouse wheel scrolls.
 pub(super) const WHEEL_LINES: usize = 3;
@@ -34,9 +34,9 @@ pub(crate) enum Hit {
     Tip,
     Conversation,
     /// A block of the conversation, which doesn't open or fold there.
-    Block(Fold),
-    /// The line of the conversation that opens this block, or folds it.
-    Fold(Fold),
+    Block(BlockId),
+    /// A row of the conversation that opens this block, or folds it.
+    OpenOrFold(BlockId),
     /// The button of a proposed plan that has the agent carry it out.
     ImplementPlan,
     /// The line about what a Turn changed.
@@ -106,7 +106,7 @@ impl App {
             Hit::Tip => self.tip = None,
             Hit::Conversation => self.set_focus(Focus::Conversation),
             Hit::Block(block) => self.put_cursor_on(block),
-            Hit::Fold(block) => {
+            Hit::OpenOrFold(block) => {
                 self.put_cursor_on(block);
                 self.open_or_fold_block();
             }

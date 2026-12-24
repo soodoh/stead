@@ -311,6 +311,127 @@ fn nothing_folds_while_the_user_reads_back() {
 }
 
 #[test]
+fn what_opens_while_the_user_reads_back_does_not_fold_either() {
+    let steady = FakeSteady::new();
+    let mut driver = open_after(&steady, 45);
+    driver.resize(SIZES[2]);
+    driver.key(KeyCode::Esc);
+    press(&mut driver, "kk");
+    assert_eq!(
+        cursor(&driver).split("  ").next(),
+        Some("● Review the change")
+    );
+    // The conversation opens over its end, so it is scrolled up.
+    driver.resize(Size::new(60, 10));
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "jj");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "j");
+    assert_shows(&driver, "more below");
+    assert_shows(&driver, "● $ cargo test archive");
+    stream(&steady, &mut driver, 45..47);
+    assert_shows(&driver, "✓ $ cargo test archive");
+    assert_hides(&driver, "Ran 1 command");
+}
+
+#[test]
+fn a_request_that_is_answered_while_the_user_reads_back_keeps_its_rows() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let lines: Vec<String> = (1..=9).map(|line| format!("line {line}.")).collect();
+    let request = json!({
+        "type": "approval_request",
+        "request_id": "q1",
+        "tool_name": "Bash",
+        "tool_kind": "command",
+        "input": { "command": "one\ntwo\nthree" },
+        "title": "",
+        "can_always_allow": false,
+    });
+    let question = json!({
+        "type": "question",
+        "request_id": "q2",
+        "prompts": [{
+            "id": "1",
+            "text": "Which one?",
+            "choices": [{ "id": "a", "label": "This" }, { "id": "b", "label": "That" }],
+            "multi_select": false,
+            "free_text": false,
+            "required": true,
+        }],
+    });
+    log.append([
+        started(),
+        create("q1", request),
+        create("q2", question),
+        text("a1", "assistant_message", &lines.join("  \n")),
+    ]);
+    let mut driver = open(&steady);
+    driver.resize(SIZES[2]);
+    driver.key(KeyCode::PageUp);
+    let two = find(&driver, "two");
+    let that = find(&driver, "○ That");
+    let resolve = |id, answer| {
+        let resolution = json!({ "answer": answer });
+        patch(id, json!({ "type": "resolve", "resolution": resolution }))
+    };
+    let picked = json!({
+        "type": "answered",
+        "answers": [{ "prompt_id": "1", "choices": ["b"] }],
+    });
+    log.stream(
+        &mut driver,
+        [
+            resolve("q1", json!({ "decision": "allow_once" })),
+            resolve("q2", picked),
+        ],
+    );
+    assert_shows(&driver, "allowed once");
+    assert_shows(&driver, "→ That");
+    assert_eq!(find(&driver, "two"), two);
+    assert_eq!(find(&driver, "○ That"), that);
+    driver.key(KeyCode::PageDown);
+    driver.key(KeyCode::PageUp);
+    assert_hides(&driver, "two\n");
+    assert_hides(&driver, "○ That");
+}
+
+#[test]
+fn a_thought_that_a_stopped_subagent_left_does_not_go_on() {
+    let steady = FakeSteady::new();
+    let ulid = |n: u32| format!("01KD85M0000000000000{n:06}");
+    let helper = json!({
+        "type": "subagent_started",
+        "subagent_id": "s",
+        "description": "Help",
+        "harness_ids": [],
+        "status": "in_progress",
+    });
+    let mut thought = text(&ulid(2), "reasoning", "Hm.");
+    thought["item"]["scope"] = json!("s");
+    Log::new(&steady).append([
+        started(),
+        create(&ulid(1), helper),
+        thought,
+        set_status(&ulid(1), "failed"),
+    ]);
+    let mut driver = open(&steady);
+    driver.tick();
+    click_on(&mut driver, "✗ Help");
+    assert_shows(&driver, "Thought ›");
+}
+
+#[test]
+fn a_click_on_any_row_opens_what_is_folded() {
+    let steady = FakeSteady::new();
+    let mut driver = open_after(&steady, REVIEW);
+    driver.save_config("conversation.subagents = 'cards'");
+    driver.resize(Size::new(100, 60));
+    click_on(&mut driver, "Waiting for Check the tests");
+    assert_shows(&driver, "Read 1 file ›");
+}
+
+#[test]
 fn what_opens_stays_on_its_row_of_the_screen() {
     let steady = FakeSteady::new();
     let mut driver = open_after(&steady, ALL);
