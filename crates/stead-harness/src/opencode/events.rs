@@ -254,7 +254,7 @@ struct Teller<'a> {
     /// Whether it is a Subagent whose start no tool call told.
     unstarted: bool,
     /// Whether opencode can still go on with the messages being told: it is adding to the session,
-    /// and no undo took back what followed them.
+    /// and no revert took back what followed them.
     may_go_on: bool,
 }
 
@@ -284,17 +284,17 @@ impl Told {
 impl Teller<'_> {
     fn tell(mut self, called: &mut Called) -> VecDeque<Record> {
         let mut records = VecDeque::new();
-        // An undo ends the run it cuts short, so nothing after it says how that run went on.
+        // A revert ends the run it cuts short, so nothing after it says how that run went on.
         let source = self.source;
-        for messages in source.messages.split_inclusive(|last| last.undone_after) {
-            let is_cut_short = messages.last().is_some_and(|last| last.undone_after);
+        for messages in source.messages.split_inclusive(|last| last.reverted_after) {
+            let is_cut_short = messages.last().is_some_and(|last| last.reverted_after);
             self.may_go_on = source.being_written && !is_cut_short;
             self.tell_stretch(messages, called, &mut records);
         }
         records
     }
 
-    /// Tells messages that no undo took anything back between.
+    /// Tells messages that no revert took anything back between.
     fn tell_stretch(
         &mut self,
         messages: &[Message],
@@ -400,12 +400,12 @@ impl Teller<'_> {
                     raw: raw.clone(),
                 }),
             }
-            // A Turn that a fork copied is over where the copies end, and one that an undo cut short
-            // where that took back the rest.
+            // A Turn that a fork copied is over where the copies end, and one that a revert cut
+            // short where that took back the rest.
             let ends_the_copies = self.source.copied_through.is_some_and(|last| {
                 message.seq <= last && messages.get(index + 1).is_none_or(|next| next.seq > last)
             });
-            if open && (ends_the_copies || message.undone_after) && ended.is_none() {
+            if open && (ends_the_copies || message.reverted_after) && ended.is_none() {
                 ended = Some(outcome_of(last_step));
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the user

@@ -2733,15 +2733,15 @@ fn summarize_in_both(home: &Home, session: &NativeSessionId, time: i64) {
     add_synthetic_to_2x(home, session, "summarize", time, SUMMARIZE);
 }
 
-/// Undoes a 2.x session back to the message `msg_{id}`. 2.x first only stages that, and commits it
+/// Reverts a 2.x session back to the message `msg_{id}`. 2.x first only stages that, and commits it
 /// at the next prompt, which deletes its own rows and leaves 1.x's.
-fn undo_in_2x(home: &Home, session: &NativeSessionId, id: &str, undo: Undo) {
-    match undo {
-        Undo::Staged => home.execute(&format!(
+fn revert_in_2x(home: &Home, session: &NativeSessionId, id: &str, revert: Revert) {
+    match revert {
+        Revert::Staged => home.execute(&format!(
             "UPDATE session_v2 SET revert = '{{\"messageID\":\"msg_{id}\"}}' \
              WHERE id = '{session}'"
         )),
-        Undo::Committed => home.execute(&format!(
+        Revert::Committed => home.execute(&format!(
             "DELETE FROM session_message WHERE session_id = '{session}' AND seq >= \
              (SELECT seq FROM session_message WHERE id = 'msg_{id}')"
         )),
@@ -2749,7 +2749,7 @@ fn undo_in_2x(home: &Home, session: &NativeSessionId, id: &str, undo: Undo) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Undo {
+enum Revert {
     Staged,
     Committed,
 }
@@ -2826,7 +2826,7 @@ fn an_imported_subtask_command_that_opencode_was_interrupted_in_ends_as_interrup
 /// not come back.
 #[test]
 fn a_subtask_command_that_2x_reverted_stays_gone() {
-    for undo in [Undo::Staged, Undo::Committed] {
+    for revert in [Revert::Staged, Revert::Committed] {
         let (home, main) = imported_home();
         let before = home.read(&main).len();
         let time = 1_798_100_000_000_i64;
@@ -2838,24 +2838,24 @@ fn a_subtask_command_that_2x_reverted_stays_gone() {
         run_a_subtask_in_1x(&home, &main, "ran", time + 11, None);
         summarize_in_both(&home, &main, time + 13);
         answer_in_both(&home, &main, "reviewed", time + 14);
-        undo_in_2x(&home, &main, "second", undo);
-        if undo == Undo::Committed {
+        revert_in_2x(&home, &main, "second", revert);
+        if revert == Revert::Committed {
             // What 2.x then ran itself is not in 1.x's tables.
             say_in_2x(&home, &main, "again", time + 30);
             answer_in_2x(&home, &main, "fresh", time + 31);
         }
 
         let events = home.read(&main);
-        let kept: &[&str] = if undo == Undo::Staged {
+        let kept: &[&str] = if revert == Revert::Staged {
             &["answer"]
         } else {
             &["answer", "fresh"]
         };
-        assert_eq!(texts(&events[before..]), kept, "{undo:?}");
+        assert_eq!(texts(&events[before..]), kept, "{revert:?}");
         assert_eq!(
             outcomes(&events[before..]),
             vec![TurnOutcome::Completed; kept.len()],
-            "{undo:?}"
+            "{revert:?}"
         );
         check_home(&home.reader());
     }
@@ -2900,7 +2900,7 @@ fn an_imported_subtask_command_that_opened_the_session_is_told() {
 fn a_revert_after_an_imported_subtask_command_keeps_it() {
     // A compaction has a row in 2.x only if it wrote its summary.
     for compacted in [None, Some(true), Some(false)] {
-        for undo in [Undo::Staged, Undo::Committed] {
+        for revert in [Revert::Staged, Revert::Committed] {
             let (home, main) = imported_home();
             let before = home.read(&main).len();
             let time = 1_798_100_000_000_i64;
@@ -2922,32 +2922,32 @@ fn a_revert_after_an_imported_subtask_command_keeps_it() {
             command_in_1x(&home, &main, "command", time + 10);
             run_a_subtask_in_1x(&home, &main, "stopped", time + 11, Some(CANCELLED));
             say_in_both(&home, &main, "next", time + 20);
-            undo_in_2x(&home, &main, "next", undo);
+            revert_in_2x(&home, &main, "next", revert);
 
             let events = home.read(&main);
             assert_eq!(
                 outcomes(&events[before..]),
                 [TurnOutcome::Completed, TurnOutcome::Interrupted],
-                "compacted: {compacted:?}, {undo:?}"
+                "compacted: {compacted:?}, {revert:?}"
             );
             check_home(&home.reader());
         }
     }
 }
 
-/// The Turns from `first` on once a 2.x session has been undone back to `msg_{undone}`, after which
-/// 2.x runs the prompt `again` if the undo is committed. `first` is the session's message
-/// `msg_{first}`.
-fn turns_after_undo(
+/// The Turns from the message `msg_{first}` on once a 2.x session has been reverted back to
+/// `msg_{reverted}`, after which 2.x runs the prompt `again` if the revert is committed. Checks that
+/// they are the same while `again` still runs, and that the home reads well.
+fn turns_after_revert(
     home: &Home,
     session: &NativeSessionId,
     first: &str,
-    undone: &str,
-    undo: Undo,
+    reverted: &str,
+    revert: Revert,
     time: i64,
 ) -> String {
-    undo_in_2x(home, session, undone, undo);
-    if undo == Undo::Committed {
+    revert_in_2x(home, session, reverted, revert);
+    if revert == Revert::Committed {
         say_in_2x(home, session, "again", time);
         // While its run goes on, the Turn before it is over all the same.
         home.execute(&format!(
@@ -2967,20 +2967,20 @@ fn turns_after_undo(
     turns_from(&home.read(session), first)
 }
 
-/// What `turns_after_undo` gives if what the undo left of the Turn before reads as `left`.
-fn with_the_next_turn(left: &str, undo: Undo) -> String {
-    match undo {
-        Undo::Staged => left.to_owned(),
-        Undo::Committed => format!("{left} | again: completed"),
+/// What `turns_after_revert` gives if what the revert left of the Turn before reads as `left`.
+fn with_the_next_turn(left: &str, revert: Revert) -> String {
+    match revert {
+        Revert::Staged => left.to_owned(),
+        Revert::Committed => format!("{left} | again: completed"),
     }
 }
 
-/// An undo can start at a prompt that was sent while a step of an earlier one's Turn ran. What it
+/// A revert can start at a prompt that was sent while a step of an earlier one's Turn ran. What it
 /// leaves of that Turn has no end of its own, and 1.x's rows still hold what followed.
 #[test]
-fn an_imported_turn_that_an_undo_in_2x_cut_short_ends_as_interrupted() {
+fn an_imported_turn_that_a_revert_in_2x_cut_short_ends_as_interrupted() {
     let time = now() - 1000;
-    for undo in [Undo::Staged, Undo::Committed] {
+    for revert in [Revert::Staged, Revert::Committed] {
         // With and without another prompt that really joined the Turn.
         for joined in [false, true] {
             let (home, main) = imported_home();
@@ -2998,7 +2998,7 @@ fn an_imported_turn_that_an_undo_in_2x_cut_short_ends_as_interrupted() {
             say_in_both(&home, &main, "meanwhile", time + 3);
             answer_in_both(&home, &main, "answer", time + 6);
 
-            let read = turns_after_undo(&home, &main, "first", "meanwhile", undo, time + 100);
+            let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
             let left = if joined {
                 "first joined: interrupted"
             } else {
@@ -3006,8 +3006,8 @@ fn an_imported_turn_that_an_undo_in_2x_cut_short_ends_as_interrupted() {
             };
             assert_eq!(
                 read,
-                with_the_next_turn(left, undo),
-                "{undo:?}, joined: {joined}"
+                with_the_next_turn(left, revert),
+                "{revert:?}, joined: {joined}"
             );
         }
     }
@@ -3015,9 +3015,9 @@ fn an_imported_turn_that_an_undo_in_2x_cut_short_ends_as_interrupted() {
 
 /// The import drops the command and its step, and only 1.x's rows hold them.
 #[test]
-fn an_imported_subtask_command_that_an_undo_in_2x_cut_short_ends_as_interrupted() {
+fn an_imported_subtask_command_that_a_revert_in_2x_cut_short_ends_as_interrupted() {
     let time = now() - 1000;
-    for undo in [Undo::Staged, Undo::Committed] {
+    for revert in [Revert::Staged, Revert::Committed] {
         let (home, main) = imported_home();
         command_in_1x(&home, &main, "command", time);
         run_a_subtask_in_1x(&home, &main, "ran", time + 1, None);
@@ -3025,20 +3025,24 @@ fn an_imported_subtask_command_that_an_undo_in_2x_cut_short_ends_as_interrupted(
         summarize_in_both(&home, &main, time + 4);
         answer_in_both(&home, &main, "reviewed", time + 5);
 
-        let read = turns_after_undo(&home, &main, "command", "meanwhile", undo, time + 100);
-        assert_eq!(read, with_the_next_turn("-: interrupted", undo), "{undo:?}");
+        let read = turns_after_revert(&home, &main, "command", "meanwhile", revert, time + 100);
+        assert_eq!(
+            read,
+            with_the_next_turn("-: interrupted", revert),
+            "{revert:?}"
+        );
     }
 }
 
-/// The compaction of an overflowed context says how its run went on or ended, unless the undo took
+/// The compaction of an overflowed context says how its run went on or ended, unless the revert took
 /// that compaction back too.
 #[test]
-fn an_undo_in_2x_takes_back_the_compaction_of_an_imported_context_overflow() {
+fn a_revert_in_2x_takes_back_the_compaction_of_an_imported_context_overflow() {
     let time = now() - 1000;
     let written = (Some("stop"), None);
     let unwritten = unwritten_summaries().map(|(error, _)| (None, error));
     for (finish, error) in unwritten.into_iter().chain([written]) {
-        for undo in [Undo::Staged, Undo::Committed] {
+        for revert in [Revert::Staged, Revert::Committed] {
             let (home, main) = overflowed_home(Layout::Imported, time);
             say_in_both(&home, &main, "meanwhile", time + 2);
             overflow_compaction(&home, &main, time + 10, finish, error, Layout::Imported);
@@ -3047,18 +3051,18 @@ fn an_undo_in_2x_takes_back_the_compaction_of_an_imported_context_overflow() {
                 answer_in_both(&home, &main, "answer", time + 14);
             }
 
-            let read = turns_after_undo(&home, &main, "first", "meanwhile", undo, time + 100);
+            let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
             assert_eq!(
                 read,
-                with_the_next_turn("first: interrupted", undo),
-                "{finish:?}, {error:?}, {undo:?}"
+                with_the_next_turn("first: interrupted", revert),
+                "{finish:?}, {error:?}, {revert:?}"
             );
         }
     }
 }
 
 /// Adds a Turn that 2.x ran itself: the prompt `first`, a step that called a tool, and the prompt
-/// `meanwhile`, which joined it.
+/// `meanwhile`, which joined it, with its answer and the marker that ends the Turn.
 fn run_a_2x_turn(home: &Home, session: &NativeSessionId, time: i64) {
     say_in_2x(home, session, "first", time);
     let step = json!({
@@ -3072,9 +3076,9 @@ fn run_a_2x_turn(home: &Home, session: &NativeSessionId, time: i64) {
     add_to_2x(home, session, "idle", "idle", time + 6, &idle);
 }
 
-/// An undo is only staged in a session that nothing runs in, whichever opencode wrote it.
+/// A revert is only staged in a session that nothing runs in, whichever opencode wrote it.
 #[test]
-fn a_turn_that_a_staged_undo_cut_short_ends_as_interrupted_in_a_history_of_either_opencode() {
+fn a_turn_that_a_staged_revert_cut_short_ends_as_interrupted_in_a_history_of_either_opencode() {
     let time = now();
     for layout in [V1, V2] {
         let home = Home::recorded(layout);
@@ -3091,7 +3095,7 @@ fn a_turn_that_a_staged_undo_cut_short_ends_as_interrupted_in_a_history_of_eithe
             ));
         } else {
             run_a_2x_turn(&home, &main, time);
-            undo_in_2x(&home, &main, "meanwhile", Undo::Staged);
+            revert_in_2x(&home, &main, "meanwhile", Revert::Staged);
         }
 
         let read = turns_from(&check_session(&home.reader(), &main), "first");
@@ -3100,21 +3104,21 @@ fn a_turn_that_a_staged_undo_cut_short_ends_as_interrupted_in_a_history_of_eithe
     }
 }
 
-/// Once 2.x has deleted what an undo took back from its own history, the rows left look as if the
+/// Once 2.x has deleted what a revert took back from its own history, the rows left look as if the
 /// next prompt had joined the Turn. `docs/agents/harness-quirks.md` says why nothing else tells.
 #[test]
-fn a_2x_turn_that_a_committed_undo_cut_short_takes_in_the_next_prompt() {
+fn a_2x_turn_that_a_committed_revert_cut_short_takes_in_the_next_prompt() {
     let time = 1_798_100_000_000_i64;
     let home = Home::recorded(V2);
     let (main, _) = home.main_and_child();
     run_a_2x_turn(&home, &main, time);
 
-    let read = turns_after_undo(
+    let read = turns_after_revert(
         &home,
         &main,
         "first",
         "meanwhile",
-        Undo::Committed,
+        Revert::Committed,
         time + 100,
     );
     assert_eq!(read, "first again: completed");

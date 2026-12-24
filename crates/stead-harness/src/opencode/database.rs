@@ -87,9 +87,9 @@ pub(super) struct Message {
     pub(super) updated: i64,
     /// Whether 1.x wrote it and its row is still there.
     pub(super) by_v1: bool,
-    /// Whether an undo took back what came after it. opencode only undoes in a session that nothing
-    /// runs in, so the run it is part of is over.
-    pub(super) undone_after: bool,
+    /// Whether a revert took back what came after it. opencode only makes one in a session that
+    /// nothing runs in, so the run this is part of is over.
+    pub(super) reverted_after: bool,
     pub(super) body: Body,
 }
 
@@ -171,8 +171,8 @@ impl V1End {
 struct OnlyInV1 {
     /// What 2.x's import left out and the reader gets back, with its parts, in order.
     dropped: Vec<(MessageRow, Parts)>,
-    /// The first message that an undo in 2.x deleted.
-    undone_from: Option<MessageRow>,
+    /// The first message that a revert in 2.x deleted.
+    reverted_from: Option<MessageRow>,
 }
 
 /// What 1.x's rows keep of a message that 2.x imported from them, and 2.x's row leaves out.
@@ -488,23 +488,25 @@ impl<'a> Database<'a> {
             })
         })?;
         let mut v1_rows = BTreeMap::new();
-        // The index in `rows` of what comes after the messages that a committed undo deleted.
-        let mut undone_at = None;
+        // The index in `rows` of what comes after the messages that a committed revert deleted.
+        let mut reverted_at = None;
         if !session.is_v1 {
             let OnlyInV1 {
                 dropped,
-                undone_from,
+                reverted_from,
             } = self.only_in_v1(session, &rows)?;
-            let index_of = |rows: &[MessageRow], row: &MessageRow| {
+            let insertion_index = |rows: &[MessageRow], row: &MessageRow| {
                 let at = rows.iter().position(|other| other.place() > row.place());
                 at.unwrap_or(rows.len())
             };
             for (row, parts) in dropped {
                 parts_of.insert(row.id.clone(), parts);
-                rows.insert(index_of(&rows, &row), row);
+                rows.insert(insertion_index(&rows, &row), row);
             }
-            undone_at = undone_from.as_ref().map(|from| index_of(&rows, from));
-            v1_rows = self.v1_rows(session, undone_from.as_ref().map(|from| from.id.as_str()))?;
+            reverted_at = reverted_from
+                .as_ref()
+                .map(|from| insertion_index(&rows, from));
+            v1_rows = self.v1_rows(session, reverted_from.as_ref().map(|from| from.id.as_str()))?;
         }
         let mut messages: Vec<Message> = Vec::new();
         // The 1.x requests so far for a compaction that the user asked for.
@@ -520,7 +522,7 @@ impl<'a> Database<'a> {
             } = row;
             if session.revert.as_deref() == Some(id.as_str()) {
                 if let Some(last) = messages.last_mut() {
-                    last.undone_after = true;
+                    last.reverted_after = true;
                 }
                 break;
             }
@@ -577,7 +579,7 @@ impl<'a> Database<'a> {
                 created,
                 updated: updated.max(parts_updated),
                 by_v1: session.is_v1 || v1_row.is_some(),
-                undone_after: undone_at == Some(index + 1),
+                reverted_after: reverted_at == Some(index + 1),
                 body,
             });
         }
@@ -590,11 +592,11 @@ impl<'a> Database<'a> {
     /// What 1.x's rows keep of each message of an imported session, by message id. 2.x keeps those
     /// rows, and its import leaves some of what they say out of its own. It dates a step's end
     /// from when its row was last written, which for a copy that a 1.x fork made is when it
-    /// forked. `undone_from` is the first message that an undo in 2.x deleted.
+    /// forked. `reverted_from` is the first message that a revert in 2.x deleted.
     fn v1_rows(
         &self,
         session: &Session,
-        undone_from: Option<&str>,
+        reverted_from: Option<&str>,
     ) -> Result<BTreeMap<String, V1Row>, ReaderError> {
         if !self.has_v1 {
             return Ok(BTreeMap::new());
@@ -667,8 +669,8 @@ impl<'a> Database<'a> {
         let mut after_overflow = BTreeMap::new();
         let mut last_step = None;
         for (id, _, is_step, _) in &messages {
-            // An undo, committed or staged, takes back every compaction asked for from there on.
-            if [undone_from, session.revert.as_deref()].contains(&Some(id.as_str())) {
+            // A revert, committed or staged, takes back every compaction asked for from there on.
+            if [reverted_from, session.revert.as_deref()].contains(&Some(id.as_str())) {
                 break;
             }
             if *is_step {
@@ -773,15 +775,14 @@ impl<'a> Database<'a> {
         let kept: BTreeSet<&str> = imported.iter().map(|row| row.id.as_str()).collect();
         let mut dropped = Vec::new();
         // The first message so far that the import keeps and 2.x has lost, with none after it that
-        // 2.x still has. Nothing comes before one that opened the session, and no revert can start
-        // at a dropped row.
-        let mut undone_from = None;
+        // 2.x still has. No revert can start at a dropped row.
+        let mut reverted_from = None;
         for row in rows {
             // The import skips what it can't read.
             let data: Value = serde_json::from_str(&row.data).unwrap_or_default();
             let parts = parts_of.get(&row.id).map(|(_, parts)| parts.as_slice());
             if is_dropped(&row.id, &data, parts.unwrap_or_default(), &commands) {
-                if undone_from.is_none() {
+                if reverted_from.is_none() {
                     let (updated, mut parts) = parts_of.remove(&row.id).unwrap_or_default();
                     parts.retain(|part| serde_json::from_str::<Value>(part).is_ok());
                     dropped.push((row, (updated, parts)));
@@ -789,20 +790,20 @@ impl<'a> Database<'a> {
                 continue;
             }
             if kept.contains(row.id.as_str()) {
-                undone_from = None;
+                reverted_from = None;
                 continue;
             }
             // A row that the import never made says nothing of a revert: one for a message it
             // can't read, for a compaction's summary, or for a request whose compaction failed.
             let never_made =
                 data.is_null() || data["summary"] == true || compactions.contains(&row.id);
-            if !never_made && undone_from.is_none() {
-                undone_from = Some(row);
+            if !never_made && reverted_from.is_none() {
+                reverted_from = Some(row);
             }
         }
         Ok(OnlyInV1 {
             dropped,
-            undone_from,
+            reverted_from,
         })
     }
 
