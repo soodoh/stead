@@ -8,15 +8,15 @@ use serde::Deserialize;
 use stead_harness::adapter::Adapter;
 use stead_harness::capabilities::{AccessLevel, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
-use stead_harness::command::ContentBlock;
+use stead_harness::command::{CommandId, ContentBlock};
 use stead_harness::event::{
-    Event, EventKind, NativeSessionId, PlanContent, ToolCallStatus, TurnOutcome,
+    Event, EventKind, NativeSessionId, PlanContent, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::request::QuestionOption;
 
-use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes};
+use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
 
-const SCENARIOS: [&str; 15] = [
+const SCENARIOS: [&str; 18] = [
     "approvals",
     "attachments",
     "compact",
@@ -31,6 +31,9 @@ const SCENARIOS: [&str; 15] = [
     "steer",
     "steer_priority",
     "streaming",
+    "withdraw_prompt",
+    "withdraw_steer",
+    "withdraw_too_late",
     "withdrawn",
 ];
 
@@ -91,6 +94,20 @@ fn modes(events: &[Event]) -> Vec<(Option<AccessLevel>, bool)> {
                 access_level,
                 plan_mode,
             } => Some((access_level, plan_mode)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The command and content of each user message.
+fn messages(events: &[Event]) -> Vec<(Option<&str>, &[ContentBlock])> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::UserMessage {
+                command_id,
+                content,
+            } => Some((command_id.as_ref().map(CommandId::as_str), &content[..])),
             _ => None,
         })
         .collect()
@@ -198,12 +215,14 @@ fn each_scenario_shows_what_it_was_recorded_for() {
             }
             "slash_command" => {
                 // Claude ran the slash command itself, rather than sending its text to the model.
-                let ran_as_a_command = events.iter().any(|e| {
-                    matches!(&e.kind, EventKind::UserMessage { content, .. }
-                        if matches!(content.as_slice(), [ContentBlock::Text { text }]
-                            if text.starts_with("<command-name>/context</command-name>")))
+                let ran_as_a_command = transcript.records.iter().any(|record| {
+                    matches!(record, Record::Stdout(line) if String::from_utf8_lossy(line)
+                        .contains("\"<command-name>/context</command-name>"))
                 });
                 assert!(ran_as_a_command, "{name}");
+                // The message is still what the user typed.
+                let typed = ContentBlock::text("/context");
+                assert_eq!(messages(&events)[0].1, [typed], "{name}");
                 assert_eq!(echoes_by_turn(&events), [["cmd-1"], ["cmd-2"]], "{name}");
                 assert_eq!(
                     outcomes(&events),
@@ -227,6 +246,56 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 // Only the second message asks for this word.
                 let reply = assistant_text(&events[steered..]).to_lowercase();
                 assert!(reply.contains("heron"), "{name}: {reply:?}");
+            }
+            "withdraw_steer" => {
+                // Three steers wait for a command, and the one in the middle is taken back.
+                let steers = echoes_by_turn(&events);
+                assert_eq!(steers, [["cmd-1", "cmd-2", "cmd-4"]], "{name}");
+                let withdrawn = [("cmd-3", WithdrawalOutcome::Withdrawn)];
+                assert_eq!(withdrawals(&events), withdrawn, "{name}");
+                assert_eq!(outcomes(&events), [TurnOutcome::Completed], "{name}");
+                let reply = assistant_text(&events).to_lowercase();
+                assert!(reply.contains("heron"), "{name}: {reply:?}");
+                assert!(!reply.contains("kumquat"), "{name}: {reply:?}");
+                assert!(reply.contains("maple"), "{name}: {reply:?}");
+            }
+            "withdraw_too_late" => {
+                // Claude had nothing to stop at in the first Turn, so it joined both steers into
+                // the next one.
+                assert_eq!(
+                    echoes_by_turn(&events),
+                    [vec!["cmd-1"], vec!["cmd-2", "cmd-3"]],
+                    "{name}"
+                );
+                let too_late = [("cmd-3", WithdrawalOutcome::AlreadyRead)];
+                assert_eq!(withdrawals(&events), too_late, "{name}");
+                let joined = transcript.records.iter().any(|record| {
+                    matches!(record, Record::Stdout(line) if {
+                        let line = String::from_utf8_lossy(line);
+                        line.contains("isReplay") && line.contains("heron") && line.contains("maple")
+                    })
+                });
+                assert!(joined, "{name}: no echo holds both messages");
+                for (_, content) in messages(&events) {
+                    let [ContentBlock::Text { text }] = content else {
+                        panic!("{name}: {content:?}");
+                    };
+                    assert!(
+                        !(text.contains("heron") && text.contains("maple")),
+                        "{name}"
+                    );
+                }
+            }
+            "withdraw_prompt" => {
+                // Claude says that it didn't cancel the message, and then drops it.
+                let refused = transcript.records.iter().any(|record| {
+                    matches!(record, Record::Stdout(line)
+                        if String::from_utf8_lossy(line).contains(r#""cancelled":false"#))
+                });
+                assert!(refused, "{name}");
+                let withdrawn = [("cmd-1", WithdrawalOutcome::Withdrawn)];
+                assert_eq!(withdrawals(&events), withdrawn, "{name}");
+                assert_eq!(echoes_by_turn(&events), [["cmd-3"]], "{name}");
             }
             "approvals" => {
                 // The user allowed the first two commands and denied the third.

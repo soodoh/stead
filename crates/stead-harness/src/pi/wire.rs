@@ -8,11 +8,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::command::{Attachment, ContentBlock};
+use crate::event::ToolCallId;
+use crate::request::{Question, QuestionAnswer};
 
 /// The status key the Stead pi extension reports under.
 pub(super) const REPORT_KEY: &str = "stead";
 /// The extension's Rewind command.
 const REWIND_COMMAND: &str = "stead-rewind";
+/// The title of the `input` dialog in which the extension's question tool asks everything at once.
+pub(super) const QUESTIONS_DIALOG: &str = "stead:questions";
 
 /// One line pi writes to stdout.
 #[derive(Deserialize)]
@@ -247,6 +251,22 @@ pub(super) enum Dialog {
     },
 }
 
+/// What a call of the Stead pi extension's question tool asks. `pi-extension/stead.ts` writes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ToolQuestions {
+    pub(super) call_id: ToolCallId,
+    pub(super) questions: Vec<Question>,
+}
+
+/// What the question tool is told, which `pi-extension/stead.ts` reads. A cancelled dialog tells
+/// it that the Turn is stopped.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ToolReply<'a> {
+    Answered { answers: &'a [QuestionAnswer] },
+    Dismissed,
+}
+
 /// What the Stead pi extension reports. `pi-extension/stead.ts` writes it.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -340,6 +360,10 @@ pub(super) fn is_image(block: &Value) -> bool {
     block["type"] == "image"
 }
 
+pub(super) fn clear_queue(id: &str) -> Value {
+    json!({"id": id, "type": "clear_queue"})
+}
+
 pub(super) fn rewind(id: &str, entry_id: &str) -> Value {
     json!({"id": id, "type": "prompt", "message": format!("/{REWIND_COMMAND} {entry_id}")})
 }
@@ -349,8 +373,24 @@ pub(super) fn is_rewind_error(extension_path: &str) -> bool {
     extension_path.strip_prefix("command:") == Some(REWIND_COMMAND)
 }
 
+/// Answers the dialog of the question tool.
+pub(super) fn reply_to_tool(id: &str, reply: &ToolReply<'_>) -> Value {
+    let mut value = json!(reply);
+    // As `jsonl::line` does for the line around it.
+    value.sort_all_objects();
+    json!({"type": "extension_ui_response", "id": id, "value": value.to_string()})
+}
+
 pub(super) fn cancel_dialog(id: &str) -> Value {
     json!({"type": "extension_ui_response", "id": id, "cancelled": true})
+}
+
+/// The text of a user message, as pi has it in its queue.
+pub(super) fn queued_text(content: &Value) -> String {
+    match content {
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+        content => content.as_str().unwrap_or_default().to_owned(),
+    }
 }
 
 /// Reads a user message back into the blocks a prompt is made of.

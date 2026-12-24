@@ -27,6 +27,12 @@ declare module "@earendil-works/pi-coding-agent" {
 		sessionManager: ReadonlySessionManager;
 		ui: {
 			setStatus(key: string, text: string | undefined): void;
+			/** Resolves to `undefined` if the dialog is cancelled or `signal` aborts. */
+			input(
+				title: string,
+				placeholder?: string,
+				options?: { signal?: AbortSignal; timeout?: number },
+			): Promise<string | undefined>;
 		};
 	}
 
@@ -36,6 +42,28 @@ declare module "@earendil-works/pi-coding-agent" {
 			id: string,
 			options: { summarize: boolean },
 		): Promise<{ cancelled: boolean }>;
+	}
+
+	export interface ToolDefinition<Input> {
+		name: string;
+		label: string;
+		description: string;
+		/** Its line in the system prompt's list of tools. */
+		promptSnippet?: string;
+		/** A JSON schema. pi checks the arguments against it. */
+		parameters: object;
+		exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+		/** The tool fails with what this throws. */
+		execute(
+			callId: string,
+			input: Input,
+			signal: AbortSignal | undefined,
+			onUpdate: unknown,
+			ctx: ExtensionContext,
+		): Promise<{
+			content: { type: "text"; text: string }[];
+			details: unknown;
+		}>;
 	}
 
 	export interface ExtensionAPI {
@@ -50,5 +78,8 @@ declare module "@earendil-works/pi-coding-agent" {
 				handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 			},
 		): void;
+		registerTool<Input>(tool: ToolDefinition<Input>): void;
+		getActiveTools(): string[];
+		setActiveTools(names: string[]): void;
 	}
 }
