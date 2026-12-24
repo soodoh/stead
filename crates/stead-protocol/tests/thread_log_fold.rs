@@ -7,12 +7,12 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, Attachment, CheckpointRef, ContentRef, DeviceId, Entry,
-    EntryBody, HandoffReason, HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason,
-    Item, ItemId, ItemKind, ItemStatus, Items, NoticeLevel, Origin, Patch, ProfileSlug,
-    ProfileSwitch, PromptAnswer, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution,
-    RewindId, SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnId,
-    TurnOutcome, fold,
+    ApprovalAnswer, ApprovalDecision, Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId,
+    Entry, EntryBody, HandoffReason, HarnessAnchor, HarnessRequestId, HarnessSubagentId,
+    InterruptReason, Item, ItemId, ItemKind, ItemStatus, Items, NoticeLevel, Origin, Patch,
+    ProfileSlug, ProfileSwitch, PromptAnswer, PromptId, QuestionAnswer, QuestionChoice,
+    QuestionPrompt, Resolution, RewindId, SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus,
+    ToolCallId, ToolKind, TurnId, TurnOutcome, fold,
 };
 
 fn item(id: &str, kind: ItemKind) -> Item {
@@ -165,14 +165,23 @@ fn question() -> ItemKind {
     ItemKind::Question {
         request_id: HarnessRequestId::new("req-2"),
         prompts: vec![QuestionPrompt {
+            id: PromptId::new("1"),
             header: None,
             text: "Which database?".to_owned(),
             choices: vec![QuestionChoice {
+                id: ChoiceId::new("sqlite"),
                 label: "SQLite".to_owned(),
                 description: None,
+                preview: None,
             }],
             multi_select: false,
+            free_text: false,
+            required: true,
+            default: None,
+            min_choices: None,
+            max_choices: None,
         }],
+        blocking: true,
     }
 }
 
@@ -268,16 +277,19 @@ fn an_approval_request_and_a_question_keep_their_answer_and_who_gave_it() {
         })
         .unwrap(),
         device_id: Some(DeviceId::new("phone")),
+        thread_id: None,
     };
     let answered = Resolution {
         answer: serde_json::to_value(QuestionAnswer::Answered {
             answers: vec![PromptAnswer {
-                choices: vec!["SQLite".to_owned()],
+                prompt_id: PromptId::new("1"),
+                choices: vec![ChoiceId::new("sqlite")],
                 other: None,
             }],
         })
         .unwrap(),
         device_id: None,
+        thread_id: Some(ThreadId::new("parent")),
     };
     let resolve = |resolution: &Resolution| Patch::Resolve {
         resolution: resolution.clone(),
@@ -458,6 +470,7 @@ fn anchor_turn_resolution_and_rewind_patch_any_item() {
     let resolution = Resolution {
         answer: json!({ "decision": "allow_once" }),
         device_id: Some(DeviceId::new("phone")),
+        thread_id: None,
     };
     let items = fold_bodies(vec![
         create(item("turn", ItemKind::TurnStarted)),
@@ -790,9 +803,11 @@ fn origin() -> impl Strategy<Value = Origin> {
 }
 
 fn resolution() -> impl Strategy<Value = Resolution> {
-    (text(), prop::option::of(text())).prop_map(|(answer, device)| Resolution {
+    let id = || prop::option::of(text());
+    (text(), id(), id()).prop_map(|(answer, device, thread)| Resolution {
         answer: json!(answer),
         device_id: device.map(DeviceId::new),
+        thread_id: thread.map(ThreadId::new),
     })
 }
 

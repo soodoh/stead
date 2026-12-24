@@ -1,0 +1,9 @@
+{"timestamp":1798085222706,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000066"},"type":"turn_started"}}
+{"timestamp":1798085222706,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000066"},"type":"user_message","content":[{"type":"text","text":"Say hello."}]}}
+{"timestamp":1798085222718,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000071"},"type":"turn_finished","outcome":{"type":"failed","error":"400 The scripted model refused the request."}}}
+{"timestamp":1798085222723,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000075"},"type":"turn_started"}}
+{"timestamp":1798085222723,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000075"},"type":"user_message","content":[{"type":"text","text":"Say goodbye instead."}]}}
+{"timestamp":1798085222729,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000079"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000078"}}
+{"timestamp":1798085222729,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000079"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000078","delta":"Goodbye."}}
+{"timestamp":1798085222729,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000079"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000078"}}
+{"timestamp":1798085222729,"event":{"anchor":{"kind":"copilot_event_id","value":"00000000-0000-4000-8000-000000000080"},"type":"turn_finished","outcome":{"type":"completed"}}}

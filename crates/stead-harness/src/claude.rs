@@ -569,8 +569,10 @@ impl ClaudeAdapter {
                 request_id,
                 answers,
             } => {
-                let answer = self
-                    .ask(&request_id)?
+                let ask = self.ask(&request_id)?;
+                self.check_answers(&request_id, &answers)
+                    .map_err(|error| format!("Claude didn't get that answer: {error}"))?;
+                let answer = ask
                     .answered(&answers, self.marks_unanswered)
                     .ok_or("That doesn't answer what Claude asked")?;
                 self.settle_request(&request_id, &answer)

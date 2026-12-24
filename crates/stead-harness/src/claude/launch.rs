@@ -27,6 +27,10 @@ const WIRE_FLAGS: &[&str] = &[
     "--allow-dangerously-skip-permissions",
 ];
 
+/// The variable that makes the ask tool tell the model when to give options a preview, and in
+/// which format. Without it the tool still takes previews, but says nothing about them.
+const QUESTION_PREVIEWS: (&str, &str) = ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "markdown");
+
 /// Builds the launch spec for the session `own_id` that the adapter was created for.
 pub(super) fn headless(
     own_id: &NativeSessionId,
@@ -66,6 +70,9 @@ pub(super) fn headless(
         .extend(["--permission-mode".to_owned(), mode.to_owned()]);
     spec.args.extend([flag.to_owned(), own_id.to_string()]);
     spec.env.clone_from(&request.profile.env);
+    // The question model holds Markdown, so a profile can't ask for another format.
+    let (name, format) = QUESTION_PREVIEWS;
+    spec.env.insert(name.to_owned(), format.to_owned());
     if let Some(home) = &request.profile.home_dir {
         let home = home.to_str().ok_or_else(|| {
             LaunchError::InvalidRequest(format!("home directory {home:?} is not valid UTF-8"))
