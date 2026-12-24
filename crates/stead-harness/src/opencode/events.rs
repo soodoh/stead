@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::Value;
 
-use super::database::{
-    Assistant, Body, ImportedStop, Message, Part, Session, Shell, Tool, ToolState,
-};
+use super::database::{Assistant, Body, Message, Part, Session, Shell, Tool, ToolState};
 use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
     ToolCallStatus, ToolKind, TurnOutcome,
@@ -375,15 +373,14 @@ impl Teller<'_> {
                     .or_else(stopped_step)
                     .is_some_and(|step| is_woken(step, later.clone()));
                 let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
-                // When the last step ended, if it stopped a 1.x run that prompts can join.
+                // When the last step ended, if it stopped a 1.x run that prompts can join. For
+                // an imported step without 1.x's row, that is when its call was turned down.
                 let run_end = last_step.and_then(|step| {
                     if self.source.session.is_v1 {
-                        return stopped_at(step);
+                        stopped_at(step)
+                    } else {
+                        step.imported_stop_at()
                     }
-                    step.imported_stop.and_then(|stop| match stop {
-                        ImportedStop::ByStep => step.completed_at,
-                        ImportedStop::ByCall => step.turned_down_at,
-                    })
                 });
                 let ends = woken
                     || match next_in_turn {
