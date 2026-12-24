@@ -1,185 +1,361 @@
-//! The conversation: Thread log items in, lines out.
+//! The conversation: Thread log items in, rows out.
 //!
-//! Every item is a block of lines with a mark in its first column. A long Thread is drawn
-//! many times a second while a Turn streams, so only the blocks that show are built.
+//! Every item is a block of rows, most with a mark in the first column. A long Thread is drawn
+//! many times a second while a Turn streams, so only the blocks that show, and those below them,
+//! are built.
 
-use ratatui::style::{Color, Style, Stylize};
-use ratatui::text::{Line, Span};
+use ratatui::layout::Size;
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::Span;
 use stead_protocol::thread_log::{
-    Attachment, Item, ItemId, ItemKind, ItemStatus, Items, TurnOutcome,
+    HandoffReason, Item, ItemId, ItemKind, NoticeLevel, Origin, ProfileSwitch, ThreadId,
+    ThreadRelation, TurnOutcome,
 };
 
-use super::{GUTTER, gutter};
-use crate::text::{kind_name, one_line, outcome_name, status_name, truncate, wrap};
+use super::highlight::Colors;
+use super::rows::{LINK, Row, cut, divider, gutter_of, marked, plain};
+use super::tool_calls::{Call, status_mark, tool_call};
+use super::{GUTTER, cards, gutter, markdown};
+use crate::app::{Hit, ViewState};
+use crate::keymap::{Action, Context};
+use crate::text::{one_line, outcome_name};
 
-/// How many lines of a running tool call's output show.
-const OUTPUT_LINES: usize = 5;
+/// The rows of the conversation that show in an area of this size, from its top. Only their code
+/// gets its colours, which take the longest to find.
+pub(crate) fn window(view: &ViewState<'_>, size: Size) -> Vec<Row> {
+    let conversation = Conversation::new(view, size.width);
+    let height = usize::from(size.height);
+    let (rows, total) = conversation.window(view.scroll, height);
+    if rows.len() < height && total > rows.len() {
+        // It is scrolled up past its first row.
+        return conversation.window(total.saturating_sub(height), height).0;
+    }
+    rows
+}
 
-/// The last lines of the conversation at this width: at least `wanted`, if there are as many.
-pub(crate) fn tail(items: &Items, width: u16, wanted: usize) -> Vec<Line<'static>> {
-    let mut blocks = Vec::new();
+/// How many rows the conversation has at this width, but no more than it takes to count to
+/// `enough`.
+pub(crate) fn height(view: &ViewState<'_>, width: u16, enough: usize) -> usize {
+    let conversation = Conversation::new(view, width);
     let mut count = 0;
-    let mut rest = items.as_slice();
-    while count < wanted
-        && let Some((item, before)) = rest.split_last()
-    {
-        let block = block(item, before, width);
-        count += block.len();
-        blocks.push(block);
-        rest = before;
+    for at in (0..conversation.items.len()).rev() {
+        if count >= enough {
+            break;
+        }
+        count += conversation.height_at(at);
     }
-    blocks.into_iter().rev().flatten().collect()
+    count
 }
 
-/// How many lines the item with this id takes up, which is none if there is no such item.
-pub(crate) fn height_of(items: &Items, id: &ItemId, width: u16) -> usize {
-    let items = items.as_slice();
+/// How many rows come after the item with this id, and how many there are from its first one on.
+/// Both are none if there is no such item.
+pub(crate) fn rows_from(view: &ViewState<'_>, id: &ItemId, width: u16) -> (usize, usize) {
+    let conversation = Conversation::new(view, width);
     // It is nearly always among the last.
-    let at = items.iter().rposition(|item| item.id == *id);
-    at.map_or(0, |at| block(&items[at], &items[..at], width).len())
+    let at = conversation.items.iter().rposition(|it| it.id == *id);
+    at.map_or((0, 0), |at| {
+        let after = at + 1..conversation.items.len();
+        let after = after.map(|at| conversation.height_at(at)).sum();
+        (after, after + conversation.height_at(at))
+    })
 }
 
-/// How many lines come after the item with this id, which is none if there is no such item.
-pub(crate) fn lines_after(items: &Items, id: &ItemId, width: u16) -> usize {
-    let items = items.as_slice();
-    let Some(at) = items.iter().rposition(|item| item.id == *id) else {
-        return 0;
-    };
-    (at + 1..items.len())
-        .map(|at| block(&items[at], &items[..at], width).len())
-        .sum()
+/// What the items are drawn from.
+struct Conversation<'a> {
+    view: &'a ViewState<'a>,
+    items: &'a [Item],
+    width: usize,
 }
 
-/// The lines of `item`, with the blank one that sets it apart from the items `before` it.
-fn block(item: &Item, before: &[Item], width: u16) -> Vec<Line<'static>> {
-    let mut lines = lines_of(item, width);
-    let previous = before.iter().rfind(|item| shows(item));
-    if !lines.is_empty()
-        && previous.is_some_and(|previous| !(is_one_liner(previous) && is_one_liner(item)))
-    {
-        lines.insert(0, Line::default());
+impl<'a> Conversation<'a> {
+    fn new(view: &'a ViewState<'a>, width: u16) -> Self {
+        Self {
+            view,
+            items: view.items.as_slice(),
+            width: width.into(),
+        }
     }
-    lines
+
+    /// The `height` rows above the last `scroll` ones, and how many rows it went through for them.
+    fn window(&self, scroll: usize, height: usize) -> (Vec<Row>, usize) {
+        let end = scroll.saturating_add(height);
+        let mut blocks = Vec::new();
+        let mut count = 0;
+        for at in (0..self.items.len()).rev() {
+            if count >= end {
+                break;
+            }
+            let below = count;
+            // What is wholly below what shows only counts, so it needs no colours.
+            let shows = below >= scroll;
+            let mut block = self.block(at, if shows { Colors::On } else { Colors::Off });
+            count += block.len();
+            if count > scroll {
+                if !shows {
+                    block = self.block(at, Colors::On);
+                }
+                block.truncate(count - scroll.max(below));
+                blocks.push(block);
+            }
+        }
+        let mut rows: Vec<Row> = blocks.into_iter().rev().flatten().collect();
+        rows.drain(..rows.len().saturating_sub(height));
+        (rows, count)
+    }
+
+    fn height_at(&self, at: usize) -> usize {
+        self.block(at, Colors::Off).len()
+    }
+
+    /// The rows of the item at `at`, with the blank one that sets it apart from the items before
+    /// it, and the marks of where it came from and what became of it.
+    fn block(&self, at: usize, colors: Colors) -> Vec<Row> {
+        let item = &self.items[at];
+        let bar = origin_bar();
+        let origin = origin_name(item.origin);
+        let width = match origin {
+            Some(_) => self.width.saturating_sub(bar.width()),
+            None => self.width,
+        };
+        let mut rows = self.rows(item, colors, width);
+        if rows.is_empty() {
+            return rows;
+        }
+        if item.rewound_by.is_some() {
+            rows = rows.into_iter().map(left_behind).collect();
+        }
+        let previous = self.items[..at].iter().rfind(|item| shows(item));
+        let goes_on = previous.is_some_and(|previous| previous.origin == item.origin);
+        let is_apart = previous.is_some_and(|previous| !(is_compact(previous) && is_compact(item)));
+        if goes_on && is_apart {
+            rows.insert(0, Row::default());
+        }
+        if let Some(origin) = origin {
+            if !goes_on {
+                rows.insert(0, cut(origin, Style::new().magenta(), width));
+            }
+            rows = rows.into_iter().map(|row| row.after(bar.clone())).collect();
+        }
+        if previous.is_some() && !goes_on {
+            rows.insert(0, Row::default());
+        }
+        rows
+    }
+
+    /// The rows of `item`, which are none if it doesn't show.
+    fn rows(&self, item: &Item, colors: Colors, width: usize) -> Vec<Row> {
+        if !shows(item) {
+            return Vec::new();
+        }
+        let text_width = width.saturating_sub(GUTTER.into());
+        let in_gutter = |mark: Span<'static>, rows| marked(gutter_of(mark), rows);
+        let dim = Style::new().dim();
+        match &item.kind {
+            // The statusline has the place for the context window.
+            ItemKind::TurnStarted | ItemKind::ContextUsage { .. } => Vec::new(),
+            ItemKind::TurnFinished { outcome } => {
+                let color = match outcome {
+                    TurnOutcome::Completed => Color::Reset,
+                    TurnOutcome::Failed => Color::Red,
+                    TurnOutcome::Interrupted { .. } => Color::Yellow,
+                };
+                let label = format!("Turn {}", outcome_name(*outcome));
+                vec![divider(&label, color, width)]
+            }
+            ItemKind::UserMessage { text, attachments } => cards::bubble(text, attachments, width),
+            ItemKind::AssistantMessage { text } => {
+                in_gutter("".into(), markdown::render(text, colors, text_width))
+            }
+            ItemKind::Reasoning { text } => {
+                let text = format!("Reasoning: {}", text.trim());
+                vec![cut(&text, dim, text_width).after(gutter_of("·".dim()))]
+            }
+            ItemKind::ToolCall {
+                tool_name,
+                tool_kind,
+                input,
+                title,
+                output,
+                status,
+                ..
+            } => {
+                let call = Call {
+                    tool_name,
+                    tool_kind: *tool_kind,
+                    input,
+                    title,
+                };
+                tool_call(call, output, *status, text_width)
+            }
+            ItemKind::ApprovalRequest {
+                tool_name,
+                tool_kind,
+                input,
+                title,
+                ..
+            } => {
+                let call = Call {
+                    tool_name,
+                    tool_kind: *tool_kind,
+                    input,
+                    title,
+                };
+                cards::approval(call, item.resolution.as_ref(), width)
+            }
+            ItemKind::Question { prompts, .. } => {
+                let resolution = item.resolution.as_ref();
+                let by = resolution.and_then(|resolution| resolution.thread_id.as_ref());
+                let by = by.map(|id| self.thread_name(id));
+                cards::question(prompts, resolution, by.as_deref(), width)
+            }
+            ItemKind::Plan { text } => {
+                let is_open = self.view.proposed_plan() == Some(&item.id);
+                let key = is_open.then(|| {
+                    let keymap = &self.view.loaded.keymap;
+                    let key = keymap.key_for(Context::Conversation, Action::ImplementPlan);
+                    key.unwrap_or_default()
+                });
+                cards::plan(text, colors, key.as_deref(), width)
+            }
+            ItemKind::TodoList { todos } => cards::todo_list(todos, width),
+            ItemKind::TurnDiff { .. } => {
+                let text = "Changes of this Turn";
+                let row = cut(text, LINK, text_width).on_click(Some(Hit::TurnDiff));
+                vec![row.after(gutter_of("±".cyan()))]
+            }
+            ItemKind::SubagentStarted {
+                description,
+                status,
+                ..
+            } => {
+                let label = "Subagent  ".dim();
+                let room = text_width.saturating_sub(label.width());
+                let row = cut(description, Style::new(), room).after(label);
+                vec![row.after(status_mark(*status))]
+            }
+            ItemKind::Handoff { reason, .. } => {
+                let label = match reason {
+                    HandoffReason::ProfileSwitch => "Handoff to the new Harness profile",
+                    HandoffReason::Fork => "Handoff for the Fork",
+                    HandoffReason::Rewind => "Handoff for the Rewind",
+                    HandoffReason::Recovery => "Handoff, since the Harness session was lost",
+                };
+                vec![divider(label, Color::Blue, width)]
+            }
+            ItemKind::Rewind { .. } => {
+                let label = "Rewind: what is struck through was left behind";
+                vec![divider(label, Color::Yellow, width)]
+            }
+            ItemKind::FreshSession => {
+                let label = "Fresh session: the agent knows nothing from before";
+                vec![divider(label, Color::Yellow, width)]
+            }
+            ItemKind::ProfileChanged {
+                from_profile,
+                to_profile,
+                switch,
+            } => {
+                let how = match switch {
+                    ProfileSwitch::Native => "",
+                    ProfileSwitch::Handoff => ", with a Handoff",
+                };
+                let label = format!("Harness profile: {from_profile} → {to_profile}{how}");
+                vec![divider(&label, Color::Blue, width)]
+            }
+            ItemKind::ExternalCatchUp => {
+                let label = "Another program wrote to the Harness session";
+                vec![divider(label, Color::Magenta, width)]
+            }
+            ItemKind::ForkOrigin {
+                parent_thread_id, ..
+            } => vec![self.thread_link("⇠", "Forked from ", parent_thread_id, text_width)],
+            ItemKind::ThreadLink {
+                thread_id,
+                relation: ThreadRelation::Delegated,
+            } => vec![self.thread_link("⇢", "Delegated to ", thread_id, text_width)],
+            ItemKind::Notice { level, text } => {
+                let (mark, style) = match level {
+                    NoticeLevel::Info => ("i".blue(), dim),
+                    NoticeLevel::Warning => ("!".yellow().bold(), Style::new().yellow()),
+                    NoticeLevel::Error => ("✗".red().bold(), Style::new().red()),
+                };
+                in_gutter(mark, plain(text.trim(), style, text_width))
+            }
+            ItemKind::Unknown { name, .. } => {
+                let text = format!("Unknown item: {name}");
+                vec![cut(&text, dim, text_width).after(gutter_of("?".dim()))]
+            }
+        }
+    }
+
+    /// A link to another Thread, which opens it as long as there is one.
+    fn thread_link(&self, mark: &str, what: &'static str, id: &ThreadId, width: usize) -> Row {
+        let is_there = self.view.index.thread(id).is_some();
+        let style = if is_there { LINK } else { Style::new() };
+        let what = what.dim();
+        let room = width.saturating_sub(what.width());
+        cut(&self.thread_name(id), style, room)
+            .after(what)
+            .on_click(is_there.then(|| Hit::Thread(id.clone())))
+            .after(gutter(mark).magenta())
+    }
+
+    /// What a Thread is called.
+    fn thread_name(&self, id: &ThreadId) -> String {
+        let thread = self.view.index.thread(id);
+        let name = thread.map(|thread| one_line(thread.name()));
+        name.unwrap_or_else(|| "a Thread that isn't here".to_owned())
+    }
 }
 
 /// Whether an item shows at all. Text that hasn't started streaming doesn't.
 fn shows(item: &Item) -> bool {
     match &item.kind {
-        ItemKind::TurnStarted => false,
-        ItemKind::AssistantMessage { text } | ItemKind::Reasoning { text } => {
-            !text.trim().is_empty()
-        }
+        ItemKind::TurnStarted | ItemKind::ContextUsage { .. } => false,
+        ItemKind::AssistantMessage { text }
+        | ItemKind::Reasoning { text }
+        | ItemKind::Plan { text } => !text.trim().is_empty(),
+        ItemKind::TodoList { todos } => !todos.is_empty(),
         _ => true,
     }
 }
 
-/// Whether an item is a line that needs no space around it.
-fn is_one_liner(item: &Item) -> bool {
-    !matches!(
+/// Whether an item needs no space between it and another such item.
+fn is_compact(item: &Item) -> bool {
+    matches!(
         item.kind,
-        ItemKind::TurnStarted
-            | ItemKind::TurnFinished { .. }
-            | ItemKind::UserMessage { .. }
-            | ItemKind::AssistantMessage { .. }
+        ItemKind::Reasoning { .. }
+            | ItemKind::ToolCall { .. }
+            | ItemKind::SubagentStarted { .. }
+            | ItemKind::ThreadLink { .. }
+            | ItemKind::TurnDiff { .. }
+            | ItemKind::Notice { .. }
+            | ItemKind::Unknown { .. }
     )
 }
 
-fn lines_of(item: &Item, width: u16) -> Vec<Line<'static>> {
-    if !shows(item) {
-        return Vec::new();
-    }
-    let text_width = usize::from(width.saturating_sub(GUTTER));
-    match &item.kind {
-        ItemKind::TurnStarted => Vec::new(),
-        ItemKind::TurnFinished { outcome } => vec![turn_finished(*outcome, width)],
-        ItemKind::UserMessage { text, attachments } => {
-            let mut lines = text_block("›", Style::new().cyan(), text, text_width);
-            lines.extend(attachments.iter().map(|attachment| {
-                let name = match attachment {
-                    Attachment::Path { path } => path.as_str(),
-                    Attachment::Content { content_ref } => content_ref.as_str(),
-                };
-                one_liner("", &format!("attached: {name}"), text_width).dim()
-            }));
-            lines
-        }
-        ItemKind::AssistantMessage { text } => text_block("", Style::new(), text, text_width),
-        ItemKind::Reasoning { text } => {
-            vec![one_liner("·", &format!("Reasoning: {}", text.trim()), text_width).dim()]
-        }
-        ItemKind::ToolCall {
-            tool_name,
-            title,
-            output,
-            status,
-            ..
-        } => {
-            let title = if title.is_empty() { tool_name } else { title };
-            tool_call(title, output, *status, text_width)
-        }
-        ItemKind::Unknown { name, .. } => {
-            vec![one_liner("?", &format!("Unknown item: {name}"), text_width).dim()]
-        }
-        // Steady writes none of the other kinds yet.
-        kind => {
-            vec![one_liner("·", &format!("Item: {}", kind_name(kind)), text_width).dim()]
-        }
+/// Where an item came from, if Steady didn't record it as it happened.
+fn origin_name(origin: Origin) -> Option<&'static str> {
+    match origin {
+        Origin::Live => None,
+        Origin::External => Some("External: from another program"),
+        Origin::Migrated => Some("Migrated: from before Stead"),
     }
 }
 
-/// Wrapped text after a mark.
-fn text_block(mark: &str, style: Style, text: &str, width: usize) -> Vec<Line<'static>> {
-    let rows = wrap(text.trim_end(), width).into_iter().enumerate();
-    rows.map(|(at, row)| {
-        let mark = gutter(if at == 0 { mark } else { "" });
-        Line::from(vec![mark, row.into()]).style(style)
-    })
-    .collect()
+/// What is down the side of every row that Steady didn't record as it happened.
+fn origin_bar() -> Span<'static> {
+    "┆ ".magenta()
 }
 
-/// Text folded to one line after a mark.
-fn one_liner(mark: &str, text: &str, width: usize) -> Line<'static> {
-    Line::from(vec![gutter(mark), truncate(&one_line(text), width).into()])
-}
-
-/// A tool call's title and status, then the end of its output while it runs.
-fn tool_call(title: &str, output: &str, status: ItemStatus, width: usize) -> Vec<Line<'static>> {
-    let (mark, color) = match status {
-        ItemStatus::Pending => ("○", Color::Yellow),
-        ItemStatus::InProgress => ("●", Color::Yellow),
-        ItemStatus::Completed => ("✓", Color::Green),
-        ItemStatus::Failed => ("✗", Color::Red),
-    };
-    let status_text = format!(" ({})", status_name(status));
-    // The status stays when the title is cut.
-    let title_width = width.saturating_sub(Span::raw(status_text.as_str()).width());
-    let mut lines = vec![Line::from(vec![
-        gutter(mark).fg(color),
-        truncate(&one_line(title), title_width).into(),
-        status_text.dim(),
-    ])];
-    if status == ItemStatus::InProgress && !output.trim().is_empty() {
-        let tail: Vec<&str> = output.trim_end().rsplit('\n').take(OUTPUT_LINES).collect();
-        let tail = tail.into_iter().rev();
-        lines.extend(tail.map(|line| {
-            let line = truncate(&one_line(line), width.saturating_sub(2));
-            Line::from(vec![gutter(""), "│ ".into(), line.into()]).dim()
-        }));
+/// A row of an item that a Rewind left behind: its text is dimmed and struck through.
+fn left_behind(mut row: Row) -> Row {
+    row.click = None;
+    for span in &mut row.line.spans {
+        span.style = span.style.dim();
+        if span.content.chars().any(char::is_alphanumeric) {
+            span.style = span.style.add_modifier(Modifier::CROSSED_OUT);
+        }
     }
-    lines
-}
-
-/// The boundary at the end of a Turn: a rule that says how it ended.
-fn turn_finished(outcome: TurnOutcome, width: u16) -> Line<'static> {
-    let color = match outcome {
-        TurnOutcome::Completed => Color::Reset,
-        TurnOutcome::Failed => Color::Red,
-        TurnOutcome::Interrupted { .. } => Color::Yellow,
-    };
-    let label = format!("── Turn {} ", outcome_name(outcome));
-    let label = truncate(&label, width.into());
-    let rest = usize::from(width).saturating_sub(Span::raw(label.as_str()).width());
-    Line::from(format!("{label}{}", "─".repeat(rest)))
-        .fg(color)
-        .dim()
+    row
 }

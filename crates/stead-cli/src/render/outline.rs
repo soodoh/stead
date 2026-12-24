@@ -28,13 +28,8 @@ struct Shown {
 
 /// Draws `lines` in `area`, with their links.
 fn draw_lines(frame: &mut Frame<'_>, lines: Vec<Shown>, area: Rect) {
-    let rows = area.rows().zip(&lines);
-    let links: Vec<_> = rows.map(|(row, it)| (row, it.links.clone())).collect();
-    let lines: Vec<_> = lines.into_iter().map(|it| it.line).collect();
-    frame.render_widget(Paragraph::new(lines), area);
-    for (row, links) in links {
-        hyperlink::write(frame.buffer_mut(), row, &links);
-    }
+    let lines = lines.into_iter().map(|it| (it.line, it.links));
+    hyperlink::draw_lines(frame, lines, area);
 }
 
 /// Draws `outline` in `area`, with `selection` selected, as far as it is still there.

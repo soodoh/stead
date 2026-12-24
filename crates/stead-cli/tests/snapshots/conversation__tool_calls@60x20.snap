@@ -1,0 +1,47 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+ ✓ $ cargo test   --workspace
+   │ … 7 earlier lines
+   │ line 8
+   │ line 9
+   │ line 10
+   │ line 11
+   │ line 12
+ ● $ ls -la
+   │ total 0 see https://a.dev
+ ✗ $ cargo clippy
+ ✓ Edit /work/stead/src/a.rs +2 −1
+   │       one();
+   │ -     two();
+   │ +     2();
+~~~ next page ~~~
+   │       three();
+   │ +     four();
+   │   }
+ ✓ Edit src/new.rs +12
+   │ + line 1
+   │ + line 2
+   │ + line 3
+   │ + line 4
+   │ + line 5
+   │ + line 6
+   │ + line 7
+   │ + line 8
+   │ … 4 more lines
+ ✓ apply_patch +1 −1
+~~~ next page ~~~
+   │ … 4 more lines
+ ✓ apply_patch +1 −1
+   │ *** Update File: src/lib.rs
+   │ @@
+   │ - old
+   │ + new
+ ✗ Edit src/b.rs
+   │ No such file
+ ✓ Read /work/stead/src/lib.rs
+ ✓ Read https://b.dev/x
+ ✓ Search fn main
+ ✓ github · create_issue
+ ● docs · search  Search the docs
+ ○ Skill  tdd
