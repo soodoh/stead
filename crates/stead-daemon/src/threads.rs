@@ -1,6 +1,6 @@
 //! The requests on Threads. [`check`] refuses what is wrong with a request in itself. The
 //! rest runs inside the transaction that records the response, and refuses before it changes
-//! anything. What a Thread runs on is in [`options`].
+//! anything. What a Thread runs on is in `options`.
 
 use std::path::Path;
 

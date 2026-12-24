@@ -126,7 +126,7 @@ fn check_names(options: &ThreadOptions) -> Result<(), RequestError> {
     Ok(())
 }
 
-/// Answers a `thread_set_options` that passed [`check`].
+/// Answers a `thread_set_options` that passed [`check`](super::check).
 pub fn set(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
