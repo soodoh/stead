@@ -1,13 +1,14 @@
 //! What Claude used: how full its context window is, the tokens and cost of each Turn, and the
 //! account's usage limit.
 //!
-//! `result.usage` counts one Turn's tokens, without Subagents', except on interrupted and
-//! `/compact` Turns, where Claude writes all zeros while `model_usage_since_last_result` has
-//! the counts (including Subagents'). `total_cost_usd` is a running total of the whole session,
-//! Subagents included, which `--resume` restores and a new conversation restarts. So the adapter
-//! asks for the total before the first prompt, and each Turn's cost is what it added.
-//! Because `turn_usage` reads `result.usage`, interrupted and `/compact` Turns report zero tokens
-//! alongside their cost.
+//! `result.usage` counts one Turn's tokens, without Subagents', except on `/compact` Turns and
+//! those interrupted while Claude streams its answer (`aborted_streaming`), where Claude writes
+//! all zeros while `model_usage_since_last_result` has the counts (including Subagents').
+//! `total_cost_usd` is a running total of the whole session, Subagents included, which `--resume`
+//! restores and a new conversation restarts. So the adapter asks for the total before the first
+//! prompt, and each Turn's cost is what it added.
+//! Because `turn_usage` reads `result.usage`, those Turns report zero tokens alongside their
+//! cost. A Turn interrupted during a tool call (`aborted_tools`) has its counts.
 
 use std::collections::BTreeMap;
 
@@ -21,8 +22,10 @@ use crate::time::Timestamp;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Usage {
-    /// The model of the latest answer outside a Subagent.
-    pub(super) model: Option<String>,
+    /// The model of the latest answer outside a Subagent, or of the Turn that started since.
+    model: Option<String>,
+    /// The model in force, by its full name. It answers from the next response on.
+    selected: Option<String>,
     /// The session's cost so far, in billionths of a US dollar, if known.
     total_cost: Option<u64>,
     /// The size of each model's context window, as far as Claude has said.
@@ -39,28 +42,33 @@ impl Usage {
         }
     }
 
-    /// Notes the model that answered. `message_start` can name it without the variant in
-    /// brackets that `init` gave, which is kept.
-    pub(super) fn answered_by(&mut self, model: String) {
-        let known = self.model.as_deref().unwrap_or_default();
-        let is_variant = known
-            .strip_prefix(&model)
-            .is_some_and(|rest| rest.starts_with('['));
-        if !is_variant {
-            self.model = Some(model);
-        }
+    /// Notes the model that `init` says a Turn starts with, by its full name.
+    pub(super) fn start_turn(&mut self, model: String) {
+        self.model = Some(model.clone());
+        self.selected = Some(model);
     }
 
-    fn window(&self) -> Option<u64> {
-        let model = self.model.as_deref()?;
-        // A model with a larger window is listed with it in brackets, such as `[1m]`.
-        let variant = format!("{model}[");
-        let listed = self.windows.get(model).or_else(|| {
-            let mut windows = self.windows.iter();
-            let found = windows.find(|(name, _)| name.starts_with(&variant));
-            found.map(|(_, window)| window)
+    /// Notes the model that the settings select, by its full name. A response that is still
+    /// streaming comes from the one before.
+    pub(super) fn select(&mut self, model: String) {
+        self.selected = Some(model);
+    }
+
+    /// Notes the model that answers. `message_start` names it without the variant in brackets,
+    /// such as `[1m]`, that its full name can have.
+    pub(super) fn answered_by(&mut self, model: String) {
+        let full = self.selected.as_ref().or(self.model.as_ref());
+        let selected = full.filter(|selected| {
+            let variant = selected.strip_prefix(&model);
+            variant.is_some_and(|variant| variant.starts_with('['))
         });
-        listed.copied()
+        self.model = Some(selected.cloned().unwrap_or(model));
+    }
+
+    /// The window of the model that answered. Each variant has its own, so another one's says
+    /// nothing about it.
+    fn window(&self) -> Option<u64> {
+        self.windows.get(self.model.as_deref()?).copied()
     }
 
     /// What a Turn added to the session's cost.
@@ -105,6 +113,9 @@ impl ClaudeAdapter {
 
     /// Starts counting again for a new conversation.
     pub(super) fn restart_usage(&mut self) {
+        if let Some(selected) = self.usage.selected.clone() {
+            self.usage.model = Some(selected);
+        }
         self.usage.total_cost = Some(0);
         self.report_context(0);
     }

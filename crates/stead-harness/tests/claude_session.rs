@@ -619,6 +619,119 @@ fn a_resumed_process_waits_for_task_list_after_updating_an_unknown_task() {
     );
 }
 
+/// The answer to `TaskList`, which names `(id, subject)` of each pending task.
+fn list(adapter: &mut ClaudeAdapter, tasks: &[(&str, &str)]) -> Vec<Vec<TodoItem>> {
+    let whole: Vec<Value> = tasks
+        .iter()
+        .map(|(id, subject)| json!({"id": id, "subject": subject, "status": "pending"}))
+        .collect();
+    todos(todo_call(
+        adapter,
+        "toolu_list",
+        "TaskList",
+        json!({}),
+        "",
+        Some(json!({"tasks": whole})),
+    ))
+}
+
+/// Claude never gives the id of a deleted task to another one.
+#[test]
+fn a_gap_in_the_ids_of_a_known_list_is_no_missed_task() {
+    use TodoStatus::{Completed, Pending};
+    let mut adapter = ready();
+    list(&mut adapter, &[("1", "alpha")]);
+    let mut adapter = restart(&adapter);
+    assert_eq!(
+        create(&mut adapter, 3, "gamma"),
+        [vec![todo("alpha", Pending), todo("gamma", Pending)]]
+    );
+    assert_eq!(
+        update(
+            &mut adapter,
+            json!({"taskId": "1", "status": "completed"}),
+            "Updated task #1 status"
+        ),
+        [vec![todo("alpha", Completed), todo("gamma", Pending)]]
+    );
+
+    let mut adapter = ready();
+    list(&mut adapter, &[]);
+    assert_eq!(
+        create(&mut adapter, 5, "epsilon"),
+        [vec![todo("epsilon", Pending)]]
+    );
+
+    // A new conversation has no tasks, so its list is known too.
+    after(&mut adapter, &[conversation_reset(&Value::Null)]);
+    assert_eq!(
+        create(&mut adapter, 2, "beta"),
+        [vec![todo("beta", Pending)]]
+    );
+}
+
+/// A `TaskCreate` that fails with `error`.
+fn fail_to_create(adapter: &mut ClaudeAdapter, error: &str) {
+    let call = assistant(
+        "msg_1",
+        "00000000-0000-4000-8000-000000000010",
+        json!({"type": "tool_use", "id": "toolu_failed", "name": "TaskCreate",
+            "input": {"subject": "refused", "description": "refused"}}),
+    );
+    let failed = tool_result(
+        "00000000-0000-4000-8000-000000000020",
+        "toolu_failed",
+        json!(error),
+        true,
+    );
+    assert_eq!(
+        todos(after(adapter, &[call, failed])),
+        Vec::<Vec<TodoItem>>::new()
+    );
+}
+
+#[test]
+fn a_task_that_a_hook_refuses_uses_up_its_id() {
+    let refusal = "TaskCreated hook feedback:\n[./check.sh]: not this one";
+    let beta = todo("beta", TodoStatus::Pending);
+
+    // The first task of the session, and one after it.
+    let mut adapter = ready();
+    fail_to_create(&mut adapter, refusal);
+    let mut adapter = restart(&adapter);
+    assert_eq!(create(&mut adapter, 2, "beta"), [vec![beta.clone()]]);
+    fail_to_create(&mut adapter, refusal);
+    assert_eq!(
+        create(&mut adapter, 4, "delta"),
+        [vec![beta, todo("delta", TodoStatus::Pending)]]
+    );
+
+    // A refused task doesn't hide one that this process missed.
+    let mut adapter = ready();
+    fail_to_create(&mut adapter, refusal);
+    assert_eq!(
+        create(&mut adapter, 3, "gamma"),
+        Vec::<Vec<TodoItem>>::new()
+    );
+}
+
+#[test]
+fn a_create_that_fails_otherwise_uses_up_no_id() {
+    let errors = [
+        "<tool_use_error>InputValidationError: TaskCreate failed</tool_use_error>",
+        "PreToolUse:TaskCreate hook error: [./pre.sh]: blocked\n",
+    ];
+    for error in errors {
+        let mut adapter = ready();
+        fail_to_create(&mut adapter, error);
+        assert_eq!(
+            create(&mut adapter, 2, "beta"),
+            Vec::<Vec<TodoItem>>::new(),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn resetting_the_conversation_makes_an_incomplete_task_list_complete_and_empty() {
     let mut adapter = ready();
@@ -927,6 +1040,80 @@ fn a_switch_to_a_larger_window_variant_is_measured_against_it() {
     after(&mut adapter, &[named("claude-sonnet-4-6")]);
     let events = after(&mut adapter, &answer("claude-sonnet-4-6"));
     assert_eq!(contexts(&events), [(1557, Some(200_000))]);
+}
+
+/// Switches the model through `SetModel` and answers the settings check with `applied_model`.
+fn switch_model(adapter: &mut ClaudeAdapter, applied_model: &str) {
+    let model = applied_model.to_owned();
+    command(adapter, "switch", CommandBody::SetModel { model });
+    let (_, request) = written(adapter);
+    feed(adapter, &[answered(&request, Value::Null)]);
+    let (_, request) = written(adapter);
+    assert_eq!(request["request"], json!({"subtype": "get_settings"}));
+    let applied = json!({"applied": {"model": applied_model, "effort": "high"}});
+    after(adapter, &[answered(&request, applied)]);
+}
+
+/// The window of a variant says nothing about the model's own, which only `result` tells.
+#[test]
+fn a_switch_from_a_larger_window_variant_waits_for_the_models_own_window() {
+    let init = |model: &str| {
+        let mut line = common::init();
+        line["model"] = model.into();
+        line
+    };
+    let answer = [
+        message_start("claude-sonnet-4-6"),
+        message_delta([2, 1100, 451, 4]),
+    ];
+    let large = json!({"claude-sonnet-4-6[1m]": {"contextWindow": 1_000_000}});
+    let both = json!({"claude-sonnet-4-6": {"contextWindow": 200_000},
+        "claude-sonnet-4-6[1m]": {"contextWindow": 1_000_000}});
+    let ending = |windows: &Value| {
+        let mut line = result([2, 1100, 451, 4], 0.1);
+        line["modelUsage"] = windows.clone();
+        line
+    };
+    let mut adapter = ready();
+    after(&mut adapter, &[init("claude-sonnet-4-6[1m]")]);
+    after(&mut adapter, &answer);
+    let events = after(&mut adapter, &[ending(&large)]);
+    assert_eq!(contexts(&events), [(1557, Some(1_000_000))]);
+
+    // Between Turns, `init` tells of the switch.
+    let mut between = restart(&adapter);
+    after(&mut between, &[init("claude-sonnet-4-6")]);
+    let events = after(&mut between, &answer);
+    assert_eq!(contexts(&events), [(1557, None)]);
+    let events = after(&mut between, &[ending(&both)]);
+    assert_eq!(contexts(&events), [(1557, Some(200_000))]);
+
+    // An idle switch followed by `/clear` doesn't report the old variant's window.
+    let mut reset = restart(&adapter);
+    switch_model(&mut reset, "claude-sonnet-4-6");
+    let events = after(&mut reset, &[conversation_reset(&Value::Null)]);
+    assert_eq!(contexts(&events), [(0, None)]);
+
+    // During a Turn only the settings do. The response that is streaming isn't affected.
+    after(&mut adapter, &[init("claude-sonnet-4-6[1m]")]);
+    after(&mut adapter, &answer[..1]);
+    switch_model(&mut adapter, "claude-sonnet-4-6");
+    let events = after(&mut adapter, &answer[1..]);
+    assert_eq!(contexts(&events), [(1557, Some(1_000_000))]);
+    let mut adapter = restart(&adapter);
+    let events = after(&mut adapter, &answer);
+    assert_eq!(contexts(&events), [(1557, None)]);
+    let events = after(&mut adapter, &[ending(&both)]);
+    assert_eq!(contexts(&events), [(1557, Some(200_000))]);
+
+    // Switching back to `[1m]` mid-Turn takes effect on the next response too.
+    after(&mut adapter, &[init("claude-sonnet-4-6")]);
+    after(&mut adapter, &answer[..1]);
+    switch_model(&mut adapter, "claude-sonnet-4-6[1m]");
+    let events = after(&mut adapter, &answer[1..]);
+    assert_eq!(contexts(&events), [(1557, Some(200_000))]);
+    let events = after(&mut adapter, &answer);
+    assert_eq!(contexts(&events), [(1557, Some(1_000_000))]);
 }
 
 #[test]

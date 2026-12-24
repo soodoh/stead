@@ -4,7 +4,8 @@
 //! The session, Subagents included, shares one task list. Each agent has a `TodoWrite` list of
 //! its own. A list is read from a call once it succeeds. The task tools don't repeat the list,
 //! so once a call shows this process missed earlier tasks, no list is emitted until `TaskList`
-//! supplies the whole one.
+//! supplies the whole one. Claude never gives an id twice, so later gaps in the ids only mean that
+//! tasks were deleted or refused.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -72,8 +73,9 @@ pub(super) struct Tasks {
     items: Vec<(String, TodoItem)>,
     /// Whether `items` holds every task the session has.
     complete: bool,
-    /// The next numeric id this process expects `TaskCreate` to assign.
-    next_id: u64,
+    /// The id that the first task gets if the session had none before this process. `None` once
+    /// it is known whether there were any, after which this process sees every new task.
+    first_id: Option<u64>,
 }
 
 impl Default for Tasks {
@@ -81,7 +83,7 @@ impl Default for Tasks {
         Self {
             items: Vec::new(),
             complete: true,
-            next_id: 1,
+            first_id: Some(1),
         }
     }
 }
@@ -108,11 +110,10 @@ impl Tasks {
                     .strip_prefix("Task #")
                     .and_then(|rest| rest.split_once(" created successfully"));
                 if let Some((id, _)) = id {
-                    if let Ok(number) = id.parse::<u64>() {
-                        if number > self.next_id {
-                            self.complete = false;
-                        }
-                        self.next_id = self.next_id.max(number.saturating_add(1));
+                    if let Some(first_id) = self.first_id.take()
+                        && id.parse::<u64>().is_ok_and(|number| number > first_id)
+                    {
+                        self.complete = false;
                     }
                     self.set(id.to_owned(), TodoItem::new(subject, TodoStatus::Pending));
                 }
@@ -150,14 +151,22 @@ impl Tasks {
                             Some((task["id"].as_str()?.to_owned(), item(task, "subject")?))
                         })
                         .collect();
-                    for (id, _) in &self.items {
-                        if let Ok(number) = id.parse::<u64>() {
-                            self.next_id = self.next_id.max(number.saturating_add(1));
-                        }
-                    }
                     self.complete = true;
+                    self.first_id = None;
                 }
             }
+        }
+    }
+
+    /// Counts the id that a failed call used up. Claude makes a task before it runs the
+    /// `TaskCreated` hooks, and deletes it when one refuses it. Interrupting a hook does the same,
+    /// but can't be told from other interruptions, so the list then waits for `TaskList`.
+    fn apply_failure(&mut self, call: &TodoCall, output: &str) {
+        if matches!(call, TodoCall::Create { .. })
+            && output.starts_with("TaskCreated hook feedback:")
+            && let Some(first_id) = &mut self.first_id
+        {
+            *first_id = first_id.saturating_add(1);
         }
     }
 }
@@ -184,10 +193,18 @@ impl ClaudeAdapter {
         }
     }
 
+    /// Takes note of a failed call, which leaves the todo list as it is.
+    pub(super) fn note_failed_todo(&mut self, call: &TodoCall, output: &str) {
+        self.tasks.apply_failure(call, output);
+    }
+
     /// Empties the todo list, which a new session doesn't have. It may be one that this process
     /// never saw, or `TodoWrite`'s, which isn't kept.
     pub(super) fn clear_todos(&mut self) {
-        self.tasks = Tasks::default();
+        self.tasks = Tasks {
+            first_id: None,
+            ..Tasks::default()
+        };
         self.emit(None, None, EventKind::TodoUpdated { items: Vec::new() });
     }
 }

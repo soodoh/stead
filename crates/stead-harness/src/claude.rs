@@ -456,6 +456,7 @@ impl ClaudeAdapter {
     fn report_settings(&mut self, answer: Option<Value>) {
         match answer.map(wire::SettingsResponse::deserialize) {
             Some(Ok(wire::SettingsResponse { applied })) => {
+                self.usage.select(applied.model.clone());
                 let changed = EventKind::ModelChanged {
                     model: applied.model,
                     effort: applied.effort,
@@ -515,7 +516,7 @@ impl ClaudeAdapter {
     fn handle_init(&mut self, init: wire::Init) {
         self.follow_session(init.session_id);
         if let Some(model) = init.model {
-            self.usage.model = Some(model);
+            self.usage.start_turn(model);
         }
         self.start_session(wire::InitializeResponse {
             claude_code_version: init.claude_code_version,
@@ -893,11 +894,13 @@ impl ClaudeAdapter {
                     };
                     let call_id = ToolCallId::new(tool_use_id);
                     let (todo, output) = self.finish_call(call_id, status, content, scope, anchor);
-                    if status == ToolCallStatus::Completed
-                        && let Some(todo) = todo
-                    {
-                        let result = user.tool_use_result.as_ref();
-                        self.report_todos(todo, &output, result, scope, anchor);
+                    match todo {
+                        Some(todo) if is_error => self.note_failed_todo(&todo, &output),
+                        Some(todo) => {
+                            let result = user.tool_use_result.as_ref();
+                            self.report_todos(todo, &output, result, scope, anchor);
+                        }
+                        None => {}
                     }
                 }
                 Ok(wire::UserBlock::Document | wire::UserBlock::Image | wire::UserBlock::Text) => {}
