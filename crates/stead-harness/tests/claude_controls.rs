@@ -861,7 +861,7 @@ fn each_access_level_is_one_of_claudes_permission_modes() {
 fn the_mode_is_what_claude_says_it_is() {
     // Claude starts in another mode than it was launched with where settings turn that off.
     let mut adapter = adapter();
-    let (_, request) = written(&mut adapter);
+    let [request, ..] = common::startup(&mut adapter);
     let mut response = common::initialize_response(&request["request_id"]);
     response["response"]["response"]["current_permission_mode"] = json!("default");
     feed(&mut adapter, &[response]);
@@ -1476,7 +1476,7 @@ fn commands_changed(commands: Vec<HarnessCommand>) -> Event {
 #[test]
 fn advertised_commands_are_published_at_the_start_and_when_they_change() {
     let mut adapter = adapter();
-    let (_, request) = written(&mut adapter);
+    let [request, ..] = common::startup(&mut adapter);
     let mut response = common::initialize_response(&request["request_id"]);
     response["response"]["response"]["commands"] = advertised();
     feed(&mut adapter, &[response]);
@@ -1550,7 +1550,7 @@ fn images_and_pdfs_become_claudes_own_content_blocks() {
 fn auto_mode_and_effort_are_dropped_when_no_model_has_them() {
     let capabilities = |models: Value| {
         let mut adapter = adapter();
-        let (_, request) = written(&mut adapter);
+        let [request, ..] = common::startup(&mut adapter);
         let mut response = common::initialize_response(&request["request_id"]);
         response["response"]["response"]["models"] = models;
         feed(&mut adapter, &[response]);
@@ -1604,7 +1604,7 @@ fn controlled_session() -> Vec<Step> {
     vec![
         Step::Line(started),
         Step::Command(set_level(AccessLevel::Supervised)),
-        Step::Line(accepted(&request_of(2), json!({"mode": "default"}))),
+        Step::Line(accepted(&request_of(4), json!({"mode": "default"}))),
         Step::Line(status("default")),
         Step::Line(init),
         Step::Line(with_id(touch_request(), "r-1")),
@@ -1620,13 +1620,13 @@ fn controlled_session() -> Vec<Step> {
                 effort: "low".to_owned(),
             },
         )),
-        Step::Line(accepted(&request_of(3), json!({}))),
+        Step::Line(accepted(&request_of(5), json!({}))),
         Step::Line(accepted(
-            &request_of(4),
+            &request_of(6),
             json!({"applied": {"model": "m", "effort": "low"}}),
         )),
         Step::Command(set_plan(true)),
-        Step::Line(accepted(&request_of(5), json!({"mode": "plan"}))),
+        Step::Line(accepted(&request_of(7), json!({"mode": "plan"}))),
         Step::Line(status("plan")),
         Step::Command(set_level(AccessLevel::FullAccess)),
         Step::Line(plan_call),
@@ -1636,7 +1636,7 @@ fn controlled_session() -> Vec<Step> {
         Step::Line(echo("r-3")),
         Step::Line(status("default")),
         Step::Line(accepted(
-            &request_of(6),
+            &request_of(8),
             json!({"mode": "bypassPermissions"}),
         )),
         Step::Line(status("bypassPermissions")),

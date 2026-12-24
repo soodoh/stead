@@ -1,0 +1,59 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Create a task named 'alpha' and then one named 'beta'. Mark alpha in_progress, then completed. Delete beta. List the tasks. Then reply with the single word: done"}]}
+{"type":"reasoning_started","reasoning_id":"msg_0001:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'm planning the task"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" oper"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ations: cre"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ating alpha and beta first"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":", since they don"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"'t depend on each other and can"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" go together"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" in"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" one block. After that com"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"es marking alpha in prog"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ress and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" then completed, deleting be"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ta, and listing the tas"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ks, with some of those steps"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" dep"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ending on ear"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"lier ones."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000059"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"TaskCreate","tool_kind":"other","input":{"description":"Task named alpha","subject":"alpha"},"title":"Task named alpha"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000071"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"TaskCreate","tool_kind":"other","input":{"description":"Task named beta","subject":"beta"},"title":"Task named beta"}
+{"type":"context_usage","used_tokens":3925}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000075"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Task #1 created successfully: alpha"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000075"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Task #1 created successfully: alpha"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000075"},"type":"todo_updated","items":[{"text":"alpha","status":"pending"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000076"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"Task #2 created successfully: beta"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000076"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":"Task #2 created successfully: beta"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000076"},"type":"todo_updated","items":[{"text":"alpha","status":"pending"},{"text":"beta","status":"pending"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000087"},"type":"tool_call_started","call_id":"toolu_0003","tool_name":"TaskUpdate","tool_kind":"other","input":{"status":"in_progress","taskId":"1"},"title":"TaskUpdate"}
+{"type":"context_usage","used_tokens":4089}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000091"},"type":"tool_output_delta","call_id":"toolu_0003","delta":"Updated task #1 status"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000091"},"type":"tool_call_finished","call_id":"toolu_0003","status":"completed","result":"Updated task #1 status"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000091"},"type":"todo_updated","items":[{"text":"alpha","status":"in_progress"},{"text":"beta","status":"pending"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000102"},"type":"tool_call_started","call_id":"toolu_0004","tool_name":"TaskUpdate","tool_kind":"other","input":{"status":"completed","taskId":"1"},"title":"TaskUpdate"}
+{"type":"context_usage","used_tokens":4177}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000106"},"type":"tool_output_delta","call_id":"toolu_0004","delta":"Updated task #1 status"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000106"},"type":"tool_call_finished","call_id":"toolu_0004","status":"completed","result":"Updated task #1 status"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000106"},"type":"todo_updated","items":[{"text":"alpha","status":"completed"},{"text":"beta","status":"pending"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000116"},"type":"tool_call_started","call_id":"toolu_0005","tool_name":"TaskUpdate","tool_kind":"other","input":{"status":"deleted","taskId":"2"},"title":"TaskUpdate"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000118"},"type":"tool_output_delta","call_id":"toolu_0005","delta":"Updated task #2 deleted"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000118"},"type":"tool_call_finished","call_id":"toolu_0005","status":"completed","result":"Updated task #2 deleted"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000118"},"type":"todo_updated","items":[{"text":"alpha","status":"completed"}]}
+{"type":"context_usage","used_tokens":4266}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000125"},"type":"tool_call_started","call_id":"toolu_0006","tool_name":"TaskList","tool_kind":"other","input":{},"title":"TaskList"}
+{"type":"context_usage","used_tokens":4308}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000129"},"type":"tool_output_delta","call_id":"toolu_0006","delta":"#1 [completed] alpha"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000129"},"type":"tool_call_finished","call_id":"toolu_0006","status":"completed","result":"#1 [completed] alpha"}
+{"type":"assistant_message_started","message_id":"msg_0006"}
+{"type":"assistant_text_delta","message_id":"msg_0006","delta":"done"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000134"},"type":"assistant_message_finished","message_id":"msg_0006"}
+{"type":"context_usage","used_tokens":4326}
+{"type":"context_usage","used_tokens":4326,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":12,"cache_read_tokens":20274,"cache_write_tokens":4321,"output_tokens":484,"model":"claude-haiku-5-5","cost":{"nanos":986065,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}

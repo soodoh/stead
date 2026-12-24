@@ -4,6 +4,8 @@
 //! Harness event for. Anything else fails to deserialize and becomes an `unrecognized` event,
 //! as does a known message whose shape changed. New fields on a known message are ignored.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -35,8 +37,12 @@ pub(super) enum Message {
     ControlCancelRequest {
         request_id: String,
     },
-    // Known, with no event yet. `conversation_reset` is left out on purpose: following Claude
-    // to another session is M2, and until then the log has to show that it happened.
+    /// Claude discarded the conversation and goes on in a new session.
+    ConversationReset {
+        /// The user message that asked for it, such as `/clear`.
+        user_message_uuid: Option<String>,
+    },
+    // Known, with no event yet.
     ActiveGoal,
     AuthStatus,
     CommandLifecycle,
@@ -60,10 +66,17 @@ pub(super) enum System {
         #[serde(rename = "permissionMode")]
         permission_mode: Option<String>,
     },
+    SessionTitleChanged {
+        title: String,
+    },
+    TaskStarted(TaskStarted),
+    TaskNotification(TaskNotification),
+    CompactBoundary {
+        compact_metadata: Option<CompactMetadata>,
+    },
     // Known, with no event yet.
     ApiRetry,
     BackgroundTasksChanged,
-    CompactBoundary,
     ControlRequestProgress,
     ElicitationComplete,
     FilesPersisted,
@@ -81,18 +94,54 @@ pub(super) enum System {
     PluginInstall,
     SessionStateChanged,
     SessionWritesLost,
-    TaskNotification,
     TaskProgress,
-    TaskStarted,
     TaskUpdated,
     ThinkingTokens,
     UiInvalidate,
     WorkerShuttingDown,
 }
 
+/// Claude started a task, such as a Subagent or a background command.
+#[derive(Deserialize)]
+pub(super) struct TaskStarted {
+    pub(super) task_id: String,
+    pub(super) tool_use_id: Option<String>,
+    pub(super) task_type: Option<String>,
+    /// Set on a task that Claude Code runs for itself.
+    #[serde(default)]
+    pub(super) ambient: bool,
+    #[serde(default)]
+    pub(super) description: String,
+    pub(super) subagent_type: Option<String>,
+    pub(super) prompt: Option<String>,
+}
+
+/// A task ended.
+#[derive(Deserialize)]
+pub(super) struct TaskNotification {
+    pub(super) task_id: String,
+    /// `completed`, `failed` or `stopped`.
+    pub(super) status: String,
+    #[serde(default)]
+    pub(super) summary: String,
+    #[serde(default)]
+    pub(super) summary_is_report: bool,
+    /// The messages that hold its report.
+    #[serde(default)]
+    pub(super) report_message_uuids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CompactMetadata {
+    /// The tokens in the context once it was compacted.
+    pub(super) post_tokens: Option<u64>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Init {
+    pub(super) session_id: Option<String>,
+    pub(super) model: Option<String>,
     pub(super) claude_code_version: Option<String>,
     #[serde(rename = "permissionMode")]
     pub(super) permission_mode: Option<String>,
@@ -169,6 +218,11 @@ pub(super) struct User {
     origin: Option<Origin>,
     /// Set on what a slash command printed.
     local_command_run: Option<Value>,
+    /// The task of the Subagent whose message this is.
+    pub(super) agent_id: Option<String>,
+    /// A tool's whole result, which the block in `message` sums up in text. Claude leaves it
+    /// out of a Subagent's messages.
+    pub(super) tool_use_result: Option<Value>,
 }
 
 impl User {
@@ -209,6 +263,10 @@ pub(super) struct Assistant {
     pub(super) message: AssistantContent,
     pub(super) parent_tool_use_id: Option<String>,
     pub(super) uuid: Option<String>,
+    /// The task of the Subagent whose message this is.
+    pub(super) agent_id: Option<String>,
+    /// What an API error that Claude reports as this message says, such as a usage limit.
+    pub(super) api_error_params: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -268,7 +326,10 @@ pub(super) enum StreamEvent {
     },
     // The block's `assistant` message, which carries its anchor, comes before the stop.
     ContentBlockStop,
-    MessageDelta,
+    MessageDelta {
+        /// The response's final count of tokens.
+        usage: Option<Value>,
+    },
     MessageStop,
     Ping,
 }
@@ -276,6 +337,7 @@ pub(super) enum StreamEvent {
 #[derive(Deserialize)]
 pub(super) struct MessageStart {
     pub(super) id: String,
+    pub(super) model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -311,6 +373,40 @@ pub(super) struct TurnResult {
     pub(super) result: Option<String>,
     #[serde(default)]
     pub(super) errors: Vec<String>,
+    /// The Turn's tokens, a [`TokenUsage`].
+    pub(super) usage: Option<Value>,
+    /// What the whole session has cost.
+    pub(super) total_cost_usd: Option<f64>,
+    #[serde(default, rename = "modelUsage")]
+    pub(super) model_usage: BTreeMap<String, ModelUsage>,
+}
+
+/// Token counts as the Messages API gives them.
+#[derive(Default, Deserialize)]
+pub(super) struct TokenUsage {
+    pub(super) input_tokens: Option<u64>,
+    pub(super) cache_read_input_tokens: Option<u64>,
+    pub(super) cache_creation_input_tokens: Option<u64>,
+    pub(super) output_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    /// Input, cache read, cache write and output tokens, with 0 for a count left out.
+    pub(super) fn counts(&self) -> [u64; 4] {
+        [
+            self.input_tokens,
+            self.cache_read_input_tokens,
+            self.cache_creation_input_tokens,
+            self.output_tokens,
+        ]
+        .map(Option::unwrap_or_default)
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ModelUsage {
+    #[serde(rename = "contextWindow")]
+    pub(super) context_window: Option<u64>,
 }
 
 #[derive(Deserialize)]

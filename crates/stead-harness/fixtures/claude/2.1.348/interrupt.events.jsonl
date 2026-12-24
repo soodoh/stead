@@ -1,82 +1,112 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Count from 1 to 400 in words, one number per line, without using tools."}]}
 {"type":"reasoning_started","reasoning_id":"msg_0001:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'm counting from"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" one to four"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" hundred in words, one per"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" line, without"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" using"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" any tools. I'll ke"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ep the format"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" consistent,"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" using \"one hundred one\""}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" style for the"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" lar"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ger numbers. Now I"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"'m listing the first ten"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" numbers."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'm counting from 1"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" to 400 in words,"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" one number per line, with no t"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ools, and I'm sett"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ling on the \"one hundred"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" one\" style"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" without \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"and\". I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"'ve got"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" through"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" six"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" so"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" far and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" I'm star"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ting on"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" seven."}
 {"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"Counting through"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" the num"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"bers in order, with the te"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ens and the"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" twenties co"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ming up"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" next."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'm listing the numb"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ers one per"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" line, and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" next"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" st"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"retch cov"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ers se"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ven through n"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ine, then the teens, the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" twen"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ties and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" thirties up"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" to "}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ninety-nine, then the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" hundreds up"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" to four hundred, with the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" \"one hundred one\" style"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"."}
 {"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000057"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000085"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
 {"type":"assistant_message_started","message_id":"msg_0001"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"one"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwo\nthree\nfour\nfive"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nsix\nseven\neight"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nnine\nten\nele"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ven\ntwelve\nthir"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"teen\nfourteen"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nfifteen\nsixte"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"en\nseventeen\ne"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ighteen\nnineteen"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty\ntwenty"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-one\ntwenty-two"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-three\ntw"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"enty-four\ntwenty"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-five\ntwenty-six"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-seven"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-eight\ntw"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"enty-nine\nthir"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty\nthirty-one"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nthirty-two\nthir"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-three\nthirty-"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"four\nthirty-five"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nthirty-six\nthir"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-seven\nthirty"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-eight\nthirty-"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"nine\nforty\nforty"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-one\nforty-two"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nforty-three\nforty-"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"four\nforty-five\nfor"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-six\nforty-se"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ven\nforty-eight"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nforty-nine\nfif"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000091"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"one\ntwo\nthree\nfour"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nfive\nsix\nseven"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\neight\nnine"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nten\neleven"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwelve\nthirte"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"en\nfourteen"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nfifteen\nsix"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"teen\nseventeen"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\neighteen\nninete"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"en\ntwenty\ntwen"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-one\ntwenty-"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"two\ntwenty-three"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-four\ntwen"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-five\ntwenty-"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"six\ntwenty-seven"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-eight"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\ntwenty-nine\nth"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"irty\nthirty-one"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nthirty-two\nth"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"irty-three\nthirty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-four\nthirty-five"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nthirty-six\nth"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"irty-seven\nthir"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-eight\nthirty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-nine\nforty\nfor"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-one\nforty-two"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nforty-three\nforty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-four\nforty-five"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nforty-six\nforty-"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"seven\nforty-eight"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nforty-nine\nf"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ifty\nfifty-one"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nfifty-two\nf"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ifty-three\nfifty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-four\nfifty-five"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nfifty-six\nf"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ifty-seven\nfif"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-eight\nfifty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"-nine\nsixty"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nsixty-one\nsix"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"ty-two\nsixty-"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"three\nsixty-four"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"\nsixty-five\nsix"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000131"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"type":"context_usage","used_tokens":1561}
+{"type":"context_usage","used_tokens":1561,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"model":"claude-haiku-5-5","cost":{"nanos":344325,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"interrupted"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with the single word: ok"}]}
 {"type":"reasoning_started","reasoning_id":"msg_0002:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm ke"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"eping this"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" to"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" single word \"ok\" as the"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" user asked, and"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" I'm not bring"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ing up the ear"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"lier c"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ut-off output."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm going to ke"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ep it"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" to a single word, \"ok"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\", since the user asked for that"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":", and I won"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"'t bring up the c"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ut-off ear"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"lier output"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"."}
 {"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000128"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000166"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
 {"type":"assistant_message_started","message_id":"msg_0002"}
 {"type":"assistant_text_delta","message_id":"msg_0002","delta":"ok"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000132"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000170"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":2339,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":1553,"cache_write_tokens":694,"output_tokens":88,"model":"claude-haiku-5-5","cost":{"nanos":146680,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}

@@ -284,6 +284,23 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     cancel_queued,
                 }))
             }
+            // What Stead's Claude adapter opens every session with.
+            Some(subtype @ ("apply_flag_settings" | "get_usage")) => {
+                let response = if subtype == "get_usage" {
+                    json!({"session": {"total_cost_usd": 0}})
+                } else {
+                    json!({})
+                };
+                self.write_stdout_json(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req_id,
+                        "response": response,
+                    }
+                }))?;
+                Ok(ControlOutcome::Handled)
+            }
             Some(other) => {
                 self.write_stdout_json(&json!({
                     "type": "control_response",

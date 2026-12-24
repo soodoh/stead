@@ -327,7 +327,8 @@ fn pinned_claude_events() -> Vec<PathBuf> {
 
 /// Maps one file of pinned events and folds what comes out, checking that every assistant
 /// message, reasoning block and tool call gets the first anchor its events carried, that
-/// none is left open when its Turn finishes and that no event goes unrecognized.
+/// none is left open when its Turn finishes, unless a Subagent still running holds it, and
+/// that no event goes unrecognized.
 fn check_pinned_events(path: &Path) {
     let file = path.display();
     let text = std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{file}: {err}"));
@@ -343,6 +344,8 @@ fn check_pinned_events(path: &Path) {
     let mut open = BTreeSet::new();
     // Turns are followed from the events, so that a mapper that loses a boundary is caught.
     let mut in_turn = false;
+    // A Subagent in the background outlives its Turn, with what it has open.
+    let mut running = BTreeSet::new();
     for (number, line) in text.lines().enumerate() {
         let context = format!("{file} line {}", number + 1);
         let event: Event =
@@ -382,11 +385,20 @@ fn check_pinned_events(path: &Path) {
             };
             items = fold(items, &entry);
         }
-        match event.kind {
+        match &event.kind {
+            EventKind::SubagentStarted { subagent, .. } => {
+                running.insert(subagent.clone());
+            }
+            EventKind::SubagentFinished { subagent, .. } => {
+                running.remove(subagent);
+            }
             EventKind::TurnStarted => in_turn = true,
             EventKind::TurnFinished { .. } => {
                 in_turn = false;
-                assert!(open.is_empty(), "{context}: still open: {open:?}");
+                let left_behind = open.iter().all(|item_id| {
+                    !running.is_empty() && items.get(item_id).unwrap().scope.is_some()
+                });
+                assert!(left_behind, "{context}: still open: {open:?}");
             }
             _ => {}
         }

@@ -366,7 +366,9 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             // Expected in every session, but nothing keeps them yet.
             kind @ (EventKind::ModeChanged { .. }
             | EventKind::ModelChanged { .. }
-            | EventKind::CommandsChanged { .. }) => {
+            | EventKind::CommandsChanged { .. }
+            | EventKind::ContextUsage { .. }
+            | EventKind::TurnUsage { .. }) => {
                 tracing::debug!(?kind, "left out a change to the Harness session");
             }
             kind => {

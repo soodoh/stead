@@ -3,7 +3,8 @@
 //!
 //! It covers text, visible reasoning and tool calls, prompts, steering and interrupts, and how
 //! the user stays in control: approvals, questions, access levels, plan mode, the model and its
-//! effort, and the commands and skills Claude offers.
+//! effort, and the commands and skills Claude offers. It also reports Subagents, todos, usage
+//! and limits, the session's title and Fresh sessions, and launches one-shots.
 //!
 //! # Anchors
 //!
@@ -16,7 +17,11 @@ mod attachments;
 mod launch;
 mod modes;
 mod requests;
+mod session;
+mod subagents;
+mod todos;
 mod tools;
+mod usage;
 mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -33,11 +38,19 @@ use crate::event::{
     PlanContent, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
-use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
+use crate::launch::{
+    HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
+};
 use crate::request::{OptionId, RequestId};
+use crate::version_notice::SessionVersionNotice;
 
 use modes::Modes;
 use requests::{Ask, Choice, OpenRequest};
+use session::Identity;
+use subagents::Subagents;
+use todos::{Tasks, TodoCall};
+use usage::Usage;
+
 /// Drives one Claude Code process.
 ///
 /// Create a new adapter for every process, including one that resumes a session. It opens
@@ -78,6 +91,16 @@ pub struct ClaudeAdapter {
     /// The names of the skills, as of the last Turn.
     #[serde(default)]
     skills: BTreeSet<String>,
+    #[serde(default)]
+    subagents: Subagents,
+    #[serde(default)]
+    tasks: Tasks,
+    #[serde(default)]
+    usage: Usage,
+    #[serde(default)]
+    identity: Identity,
+    #[serde(default)]
+    version_notice: SessionVersionNotice,
 }
 
 /// A control request the adapter sent.
@@ -89,6 +112,12 @@ enum ControlRequest {
     SetPermissionMode,
     ApplyFlagSettings,
     GetSettings,
+    /// The settings Stead always sets, which change nothing that is reported.
+    ApplyFixedSettings,
+    GetUsage,
+    StopTask,
+    BackgroundTasks,
+    RenameSession,
 }
 
 impl ControlRequest {
@@ -97,8 +126,12 @@ impl ControlRequest {
             Self::Initialize => "initialize",
             Self::Interrupt => "interrupt",
             Self::SetPermissionMode => "set_permission_mode",
-            Self::ApplyFlagSettings => "apply_flag_settings",
+            Self::ApplyFlagSettings | Self::ApplyFixedSettings => "apply_flag_settings",
             Self::GetSettings => "get_settings",
+            Self::GetUsage => "get_usage",
+            Self::StopTask => "stop_task",
+            Self::BackgroundTasks => "background_tasks",
+            Self::RenameSession => "rename_session",
         }
     }
 }
@@ -125,12 +158,17 @@ struct StreamingBlock {
 struct OpenCall {
     scope: Option<SubagentScope>,
     call_id: ToolCallId,
+    /// What it does to a todo list, if it is about one.
+    #[serde(default)]
+    todo: Option<TodoCall>,
 }
 
 impl ClaudeAdapter {
     /// Creates the adapter for one Claude process, which starts or resumes `session_id`.
     ///
-    /// The caller chooses a new session's id, which must be a UUID.
+    /// The caller chooses a new session's id, which must be a UUID. Besides `initialize`, the
+    /// adapter opens with what has to apply before the first prompt: Claude may not continue by
+    /// itself after a usage limit, and says what the session has cost so far.
     pub fn new(session_id: NativeSessionId) -> Self {
         let mut adapter = Self {
             session_id,
@@ -149,9 +187,19 @@ impl ClaudeAdapter {
             marks_unanswered: false,
             unsorted_commands: None,
             skills: BTreeSet::new(),
+            subagents: Subagents::default(),
+            tasks: Tasks::default(),
+            usage: Usage::default(),
+            identity: Identity::default(),
+            version_notice: SessionVersionNotice::default(),
         };
         let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
         adapter.write_protocol(initialize);
+        let settings = json!({"settings": {"autoContinueAtUsageLimit": false}});
+        let settings = adapter.control_request(ControlRequest::ApplyFixedSettings, settings);
+        adapter.write_protocol(settings);
+        let usage = adapter.control_request(ControlRequest::GetUsage, json!({}));
+        adapter.write_protocol(usage);
         adapter
     }
 
@@ -224,6 +272,21 @@ impl ClaudeAdapter {
                     self.observe_mode(&mode);
                 }
             }
+            wire::Message::System(wire::System::SessionTitleChanged { title }) => {
+                self.report_title(title);
+            }
+            wire::Message::System(wire::System::TaskStarted(task)) => self.start_subagent(task),
+            wire::Message::System(wire::System::TaskNotification(task)) => {
+                self.finish_subagent(task);
+            }
+            wire::Message::System(wire::System::CompactBoundary { compact_metadata }) => {
+                if let Some(tokens) = compact_metadata.and_then(|metadata| metadata.post_tokens) {
+                    self.report_context(tokens);
+                }
+            }
+            wire::Message::ConversationReset { user_message_uuid } => {
+                self.reset_conversation(user_message_uuid.as_deref());
+            }
             wire::Message::User(user) => self.handle_user(user),
             wire::Message::Assistant(assistant) => self.handle_assistant(assistant),
             wire::Message::StreamEvent {
@@ -275,7 +338,29 @@ impl ClaudeAdapter {
             }
         };
         match (self.pending_requests.remove(&request_id), answer) {
-            (Some(ControlRequest::Interrupt), Ok(_)) => return,
+            (
+                Some(
+                    ControlRequest::Interrupt
+                    | ControlRequest::ApplyFixedSettings
+                    | ControlRequest::StopTask
+                    | ControlRequest::RenameSession,
+                ),
+                Ok(_),
+            ) => return,
+            (Some(ControlRequest::GetUsage), answer) => {
+                // Without it only the first Turn's cost is unknown.
+                if let Ok(answer) = answer {
+                    self.record_cost_so_far(&answer);
+                }
+                return;
+            }
+            (Some(ControlRequest::BackgroundTasks), Ok(answer)) => {
+                if answer["backgrounded"] == false {
+                    let problem = "Claude couldn't move that Subagent to the background";
+                    self.emit_notice(NoticeLevel::Warning, problem.to_owned());
+                }
+                return;
+            }
             (Some(ControlRequest::SetPermissionMode), Ok(answer)) => {
                 // Claude can settle for another mode than the one it was asked for. The `status`
                 // that usually follows repeats it.
@@ -296,7 +381,11 @@ impl ClaudeAdapter {
             (
                 Some(
                     request @ (ControlRequest::SetPermissionMode
-                    | ControlRequest::ApplyFlagSettings),
+                    | ControlRequest::ApplyFlagSettings
+                    | ControlRequest::ApplyFixedSettings
+                    | ControlRequest::StopTask
+                    | ControlRequest::BackgroundTasks
+                    | ControlRequest::RenameSession),
                 ),
                 Err(error),
             ) => {
@@ -355,12 +444,20 @@ impl ClaudeAdapter {
                 capabilities.remove(Capability::AutoAccess);
             }
         }
+        let version = answer.claude_code_version;
+        let tested = self.tested_versions();
+        let notice = self
+            .version_notice
+            .check("Claude Code", &tested, version.as_deref());
         let started = EventKind::SessionStarted {
             session_id: self.session_id.clone(),
-            harness_version: answer.claude_code_version,
+            harness_version: version,
             capabilities,
         };
         self.emit(None, None, started);
+        if let Some(notice) = notice {
+            self.outputs.push_back(AdapterOutput::event(notice));
+        }
         if let Some(mode) = answer.current_permission_mode {
             self.observe_mode(&mode);
         }
@@ -370,6 +467,10 @@ impl ClaudeAdapter {
     }
 
     fn handle_init(&mut self, init: wire::Init) {
+        self.follow_session(init.session_id);
+        if let Some(model) = init.model {
+            self.usage.model = Some(model);
+        }
         self.start_session(wire::InitializeResponse {
             claude_code_version: init.claude_code_version,
             ..Default::default()
@@ -536,6 +637,11 @@ impl ClaudeAdapter {
         bytes
     }
 
+    /// The bytes that send a slash command, which waits for the running Turn to end.
+    fn text_prompt(&mut self, command_id: &CommandId, text: String) -> Vec<u8> {
+        self.message(command_id, &[ContentBlock::Text { text }], Some("later"))
+    }
+
     fn apply_settings(&mut self, settings: &Value) -> Vec<u8> {
         self.control_request(
             ControlRequest::ApplyFlagSettings,
@@ -595,13 +701,20 @@ impl ClaudeAdapter {
             CommandBody::SetEffort { effort } => {
                 self.apply_settings(&json!({"effortLevel": effort}))
             }
-            CommandBody::Compact { .. }
-            | CommandBody::Rename { .. }
-            | CommandBody::FreshSession
-            | CommandBody::StopSubagent { .. }
-            | CommandBody::BackgroundSubagent { .. }
-            | CommandBody::SteerSubagent { .. }
-            | CommandBody::RewindTo { .. } => {
+            CommandBody::Compact { instructions } => {
+                let compact = match instructions.filter(|text| !text.is_empty()) {
+                    Some(instructions) => format!("/compact {instructions}"),
+                    None => "/compact".to_owned(),
+                };
+                self.text_prompt(command_id, compact)
+            }
+            CommandBody::Rename { title } => {
+                self.control_request(ControlRequest::RenameSession, json!({"title": title}))
+            }
+            CommandBody::FreshSession => self.fresh_session(command_id),
+            CommandBody::StopSubagent { subagent } => self.stop_subagent(&subagent)?,
+            CommandBody::BackgroundSubagent { subagent } => self.background_subagent(&subagent)?,
+            CommandBody::SteerSubagent { .. } | CommandBody::RewindTo { .. } => {
                 return Err("Stead can't do that with Claude yet.".to_owned());
             }
         }))
@@ -622,6 +735,7 @@ impl ClaudeAdapter {
         self.close_stream(None);
         // A Subagent in the background can still be waiting for its own calls.
         self.fail_open_calls(|call| call.scope.is_none());
+        self.report_turn_usage(&result);
         self.turn_active = false;
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
@@ -630,7 +744,7 @@ impl ClaudeAdapter {
     fn handle_user(&mut self, user: wire::User) {
         let is_echo = user.is_echo();
         let changes_settings = matches!(user.slash_command(), Some("effort" | "model"));
-        let scope = user.parent_tool_use_id.map(SubagentScope::new);
+        let scope = self.scope_of(user.agent_id.as_deref(), user.parent_tool_use_id);
         let scope = scope.as_ref();
         let anchor = user.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
@@ -665,7 +779,19 @@ impl ClaudeAdapter {
                         ToolCallStatus::Completed
                     };
                     let call_id = ToolCallId::new(tool_use_id);
+                    let todo = self
+                        .open_calls
+                        .iter()
+                        .find(|call| call.call_id == call_id)
+                        .and_then(|call| call.todo.clone())
+                        .filter(|_| status == ToolCallStatus::Completed);
+                    let output = content.as_ref().map(tools::output_text);
                     self.finish_call(call_id, status, content, scope, anchor);
+                    if let Some(todo) = todo {
+                        let output = output.unwrap_or_default();
+                        let result = user.tool_use_result.as_ref();
+                        self.report_todos(todo, &output, result, scope, anchor);
+                    }
                 }
                 Ok(wire::UserBlock::Document | wire::UserBlock::Image | wire::UserBlock::Text) => {}
                 Err(_) => self.emit_unrecognized_block("user", raw),
@@ -708,6 +834,11 @@ impl ClaudeAdapter {
     fn handle_stream_event(&mut self, event: wire::StreamEvent, scope: Option<SubagentScope>) {
         match event {
             wire::StreamEvent::MessageStart { message } => {
+                if scope.is_none()
+                    && let Some(model) = message.model
+                {
+                    self.usage.model = Some(model);
+                }
                 self.ensure_turn(scope.as_ref());
                 self.close_stream(scope.as_ref());
                 self.streams.push(StreamingMessage {
@@ -729,8 +860,12 @@ impl ClaudeAdapter {
                 };
                 self.append_to_block(scope.as_ref(), kind, text);
             }
+            wire::StreamEvent::MessageDelta { usage } => {
+                if scope.is_none() {
+                    self.count_response(usage);
+                }
+            }
             wire::StreamEvent::ContentBlockStop
-            | wire::StreamEvent::MessageDelta
             | wire::StreamEvent::MessageStop
             | wire::StreamEvent::Ping => {}
         }
@@ -804,11 +939,14 @@ impl ClaudeAdapter {
     }
 
     fn handle_assistant(&mut self, assistant: wire::Assistant) {
-        let scope = assistant.parent_tool_use_id.map(SubagentScope::new);
+        let scope = self.scope_of(assistant.agent_id.as_deref(), assistant.parent_tool_use_id);
         let scope = scope.as_ref();
         let anchor = assistant.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
         self.ensure_turn(scope);
+        if let Some(error) = &assistant.api_error_params {
+            self.report_usage_limit(error, scope, anchor);
+        }
         for (index, raw) in assistant.message.content.into_iter().enumerate() {
             let (kind, text) = match wire::AssistantBlock::deserialize(&raw) {
                 Ok(wire::AssistantBlock::Text { text }) => (BlockKind::Text, text),
@@ -854,6 +992,7 @@ impl ClaudeAdapter {
         self.open_calls.push(OpenCall {
             scope: scope.cloned(),
             call_id: call_id.clone(),
+            todo: TodoCall::of(&tool_name, &input),
         });
         let plan = input["plan"]
             .as_str()
@@ -910,6 +1049,11 @@ impl Adapter for ClaudeAdapter {
             Capability::PlanMode,
             Capability::SetModel,
             Capability::SetEffort,
+            Capability::Compact,
+            Capability::Rename,
+            Capability::FreshSession,
+            Capability::StopSubagent,
+            Capability::BackgroundSubagent,
         ])
     }
 
@@ -931,6 +1075,17 @@ impl Adapter for ClaudeAdapter {
     ) -> Result<LaunchSpec, LaunchError> {
         request.check_access_level(&self.static_capabilities())?;
         launch::headless(&self.session_id, request)
+    }
+
+    fn one_shot_launch_spec(
+        &self,
+        request: &OneShotLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        launch::one_shot(request)
+    }
+
+    fn parse_one_shot(&self, stdout: &[u8]) -> Result<String, OutputError> {
+        launch::parse_one_shot(stdout)
     }
 
     fn open_requests(&self) -> Vec<Event> {
@@ -981,6 +1136,7 @@ impl Adapter for ClaudeAdapter {
             self.withdraw_request(&request_id);
         }
         self.fail_open_calls(|_| true);
+        self.fail_subagents();
         if std::mem::take(&mut self.turn_active) {
             let outcome = TurnOutcome::Failed {
                 error: "Claude's output ended before the Turn finished".to_owned(),

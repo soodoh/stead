@@ -10,15 +10,17 @@ use stead_harness::capabilities::{AccessLevel, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::ContentBlock;
 use stead_harness::event::{
-    Event, EventKind, NativeSessionId, PlanContent, ToolCallStatus, TurnOutcome,
+    Cost, Event, EventKind, NativeSessionId, PlanContent, SubagentOutcome, SwitchCause, TodoStatus,
+    ToolCallStatus, TurnOutcome,
 };
 
 use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes};
 
-const SCENARIOS: [&str; 14] = [
+const SCENARIOS: [&str; 19] = [
     "approvals",
     "attachments",
     "compact",
+    "fresh_session",
     "goal",
     "interrupt",
     "plan_mode",
@@ -29,6 +31,10 @@ const SCENARIOS: [&str; 14] = [
     "steer",
     "steer_priority",
     "streaming",
+    "subagent",
+    "subagent_controls",
+    "todo_write",
+    "todos",
     "withdrawn",
 ];
 
@@ -94,6 +100,64 @@ fn modes(events: &[Event]) -> Vec<(Option<AccessLevel>, bool)> {
         .collect()
 }
 
+/// The scope of each Subagent that started, and the scope and outcome of each that ended.
+fn subagents(events: &[Event]) -> (Vec<&str>, Vec<(&str, &SubagentOutcome)>) {
+    let mut started = Vec::new();
+    let mut finished = Vec::new();
+    for event in events {
+        match &event.kind {
+            EventKind::SubagentStarted { subagent, .. } => started.push(subagent.as_str()),
+            EventKind::SubagentFinished {
+                subagent, outcome, ..
+            } => finished.push((subagent.as_str(), outcome)),
+            _ => {}
+        }
+    }
+    (started, finished)
+}
+
+/// Each todo list reported, as its entries.
+fn todo_lists(events: &[Event]) -> Vec<Vec<(&str, TodoStatus)>> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::TodoUpdated { items } => Some(items),
+            _ => None,
+        })
+        .map(|items| {
+            let entries = items.iter();
+            entries
+                .map(|item| (item.text.as_str(), item.status))
+                .collect()
+        })
+        .collect()
+}
+
+/// Each Turn's cost, in billionths of a dollar.
+fn costs(events: &[Event]) -> Vec<u64> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::TurnUsage { cost, .. } => Some(cost.as_ref().expect("a cost").nanos),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the session had cost in all, as the last `result` of each process says.
+fn total_cost(transcript: &Transcript) -> u64 {
+    let totals = transcript.records.iter().filter_map(|record| match record {
+        Record::Stdout(line) => serde_json::from_slice::<serde_json::Value>(line).ok(),
+        _ => None,
+    });
+    let total = totals
+        .filter(|line| line["type"] == "result")
+        .filter_map(|line| line["total_cost_usd"].as_f64())
+        .next_back()
+        .expect("a result");
+    Cost::from_amount(total, "USD").unwrap().nanos
+}
+
 /// What each scenario exists to show, stated apart from the pinned events so that a
 /// re-recording can't quietly drop it.
 #[test]
@@ -134,6 +198,21 @@ fn each_scenario_shows_what_it_was_recorded_for() {
             VersionCheck::Tested,
             "{name}"
         );
+
+        // Every Turn that a model answered reports what it used and how full the context is.
+        if has(|k| matches!(k, EventKind::AssistantTextDelta { .. })) {
+            assert!(has(|k| matches!(k, EventKind::TurnUsage { .. })), "{name}");
+            assert!(
+                has(|k| matches!(
+                    k,
+                    EventKind::ContextUsage {
+                        window_tokens: Some(_),
+                        ..
+                    }
+                )),
+                "{name}"
+            );
+        }
 
         match transcript.scenario.as_str() {
             "streaming" => {
@@ -193,6 +272,10 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     .unwrap();
                 let reply = assistant_text(&events[second..]).to_lowercase();
                 assert!(reply.contains("heron"), "{name}: {reply:?}");
+                // The resumed process counts from what the first one spent.
+                let costs = costs(&events);
+                assert_eq!(costs.len(), 2, "{name}");
+                assert_eq!(costs.iter().sum::<u64>(), total_cost(&transcript), "{name}");
             }
             "slash_command" => {
                 // Claude ran the slash command itself, rather than sending its text to the model.
@@ -350,6 +433,110 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 assert_eq!(messages.count(), 3, "{name}");
                 let reply = assistant_text(&events).to_lowercase();
                 assert!(reply.contains("heron"), "{name}: {reply:?}");
+                // Compacting costs money and leaves less in the context.
+                assert_eq!(costs(&events).len(), 3, "{name}");
+                let contexts: Vec<u64> = events
+                    .iter()
+                    .filter_map(|e| match e.kind {
+                        EventKind::ContextUsage { used_tokens, .. } => Some(used_tokens),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    contexts.windows(2).any(|pair| pair[1] < pair[0]),
+                    "{name}: {contexts:?}"
+                );
+            }
+            "subagent" => {
+                // The same Subagent ran twice, under one scope.
+                let completed = SubagentOutcome::Completed;
+                let (started, finished) = subagents(&events);
+                let [scope, again] = started.as_slice() else {
+                    panic!("{name}: {started:?}");
+                };
+                assert_eq!(scope, again, "{name}");
+                assert_eq!(finished, [(*scope, &completed); 2], "{name}");
+                // Its text is forwarded, under that scope.
+                let inside: Vec<Event> = events
+                    .iter()
+                    .filter(|e| e.scope.as_ref().is_some_and(|s| s.as_str() == *scope))
+                    .cloned()
+                    .collect();
+                let said = assistant_text(&inside).to_lowercase();
+                assert!(said.contains("49"), "{name}: {said:?}");
+                assert!(said.contains("heron"), "{name}: {said:?}");
+            }
+            "subagent_controls" => {
+                let (started, finished) = subagents(&events);
+                let [moved, stopped] = started.as_slice() else {
+                    panic!("{name}: {started:?}");
+                };
+                assert_eq!(
+                    finished,
+                    [
+                        (*moved, &SubagentOutcome::Completed),
+                        (*stopped, &SubagentOutcome::Stopped)
+                    ],
+                    "{name}"
+                );
+                // The Turn went on without the Subagent in the background.
+                let position = |matches: fn(&EventKind) -> bool| {
+                    events.iter().position(|e| matches(&e.kind)).unwrap()
+                };
+                assert!(
+                    position(|k| matches!(k, EventKind::TurnFinished { .. }))
+                        < position(|k| matches!(k, EventKind::SubagentFinished { .. })),
+                    "{name}"
+                );
+            }
+            "todos" => {
+                use TodoStatus::{Completed, InProgress, Pending};
+                assert_eq!(
+                    todo_lists(&events),
+                    [
+                        vec![("alpha", Pending)],
+                        vec![("alpha", Pending), ("beta", Pending)],
+                        vec![("alpha", InProgress), ("beta", Pending)],
+                        vec![("alpha", Completed), ("beta", Pending)],
+                        vec![("alpha", Completed)],
+                    ],
+                    "{name}"
+                );
+            }
+            "todo_write" => {
+                use TodoStatus::{Completed, Pending};
+                assert_eq!(
+                    todo_lists(&events),
+                    [
+                        vec![("alpha", Pending), ("beta", Pending)],
+                        vec![("alpha", Completed), ("beta", Pending)],
+                    ],
+                    "{name}"
+                );
+            }
+            "fresh_session" => {
+                assert!(
+                    has(|k| matches!(k, EventKind::TitleChanged { title }
+                        if title == "Heron notes")),
+                    "{name}"
+                );
+                let switched: Vec<(&NativeSessionId, SwitchCause)> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::SessionSwitched { to, cause, .. } => Some((to, *cause)),
+                        _ => None,
+                    })
+                    .collect();
+                let [(to, SwitchCause::FreshSession)] = switched.as_slice() else {
+                    panic!("{name}: {switched:?}");
+                };
+                // The second process resumes the new session.
+                let resumed = transcript.records.iter().rev().find_map(|r| match r {
+                    Record::Launch(launch) => Some(launch),
+                    _ => None,
+                });
+                assert_eq!(resumed.map(|l| &l.session_id), Some(*to), "{name}");
+                assert_eq!(costs(&events).len(), 3, "{name}");
             }
             "goal" => {
                 // Claude took the goal and worked towards it, all in one Turn.

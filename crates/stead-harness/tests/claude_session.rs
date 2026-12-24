@@ -1,0 +1,1132 @@
+//! Public-seam tests for what the Claude adapter reports about a session beyond its messages:
+//! Subagents, todos, usage and limits, its title and Fresh sessions, one-shots and the tested
+//! version.
+//!
+//! The wire lines are trimmed copies of what `claude -p` 2.1.348 writes.
+
+#[path = "common/claude.rs"]
+mod common;
+
+use std::path::PathBuf;
+
+use common::{SESSION, assistant, events, feed, ready, restart, startup, tool_result, written};
+use serde_json::{Value, json};
+use stead_harness::adapter::{Adapter, OutputStream};
+use stead_harness::claude::ClaudeAdapter;
+use stead_harness::command::{Command, CommandBody, CommandId};
+use stead_harness::event::{
+    Cost, Event, EventKind, NativeSessionId, NoticeLevel, SubagentOutcome, SubagentScope,
+    SwitchCause, TodoItem, TodoStatus, ToolCallId, TurnOutcome,
+};
+use stead_harness::launch::{
+    HeadlessLaunchRequest, LaunchProfile, OneShotLaunchRequest, OutputError,
+};
+use stead_harness::time::Timestamp;
+
+fn command(adapter: &mut ClaudeAdapter, id: &str, body: CommandBody) {
+    adapter.handle_command(Command::new(CommandId::new(id), body));
+}
+
+/// The events a list of stdout lines makes.
+fn after(adapter: &mut ClaudeAdapter, lines: &[Value]) -> Vec<Event> {
+    feed(adapter, lines);
+    events(adapter)
+}
+
+/// The Subagent and request events among `events`.
+fn about_subagents(events: Vec<Event>) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                EventKind::SubagentStarted { .. } | EventKind::SubagentFinished { .. }
+            )
+        })
+        .collect()
+}
+
+// --- Subagents ----------------------------------------------------------------------------
+
+fn agent_call(call_id: &str) -> Value {
+    assistant(
+        "msg_1",
+        "00000000-0000-4000-8000-000000000010",
+        json!({"type": "tool_use", "id": call_id, "name": "Agent",
+            "input": {"description": "count files", "prompt": "Count them."}}),
+    )
+}
+
+fn task_started(task_id: &str, call_id: &str) -> Value {
+    json!({"type": "system", "subtype": "task_started", "task_id": task_id,
+        "tool_use_id": call_id, "description": "count files", "subagent_type": "general-purpose",
+        "is_backgrounded": false, "task_type": "local_agent", "prompt": "Count them.",
+        "session_id": SESSION})
+}
+
+fn task_notification(task_id: &str, call_id: &str, status: &str, summary: &str) -> Value {
+    let mut line = json!({"type": "system", "subtype": "task_notification", "task_id": task_id,
+        "tool_use_id": call_id, "status": status, "summary": summary, "session_id": SESSION});
+    if status == "completed" {
+        line["report_message_uuids"] = json!(["5a2d72ab-87a9-4a7e-a751-f433a246b7f5"]);
+    }
+    line
+}
+
+/// A message of the Subagent `task_id`, which `call_id` first started.
+fn from_subagent(task_id: &str, call_id: &str, uuid: &str, block: Value) -> Value {
+    let mut line = assistant("msg_sub", uuid, block);
+    line["parent_tool_use_id"] = call_id.into();
+    line["agent_id"] = task_id.into();
+    line
+}
+
+fn started(scope: &str, call_id: &str) -> EventKind {
+    EventKind::SubagentStarted {
+        subagent: SubagentScope::new(scope),
+        call_id: Some(ToolCallId::new(call_id)),
+        description: "count files".to_owned(),
+        agent_type: Some("general-purpose".to_owned()),
+        prompt: Some("Count them.".to_owned()),
+    }
+}
+
+fn finished(scope: &str, outcome: SubagentOutcome, result: Option<&str>) -> EventKind {
+    EventKind::SubagentFinished {
+        subagent: SubagentScope::new(scope),
+        outcome,
+        result: result.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_subagent_is_reported_with_its_call_as_scope_until_it_ends() {
+    let mut adapter = ready();
+    after(&mut adapter, &[agent_call("toolu_a")]);
+
+    let events = after(&mut adapter, &[task_started("task-a", "toolu_a")]);
+    assert_eq!(events, [Event::new(started("toolu_a", "toolu_a"))]);
+
+    let text = from_subagent(
+        "task-a",
+        "toolu_a",
+        "00000000-0000-4000-8000-000000000011",
+        json!({"type": "text", "text": "49"}),
+    );
+    let events = after(&mut adapter, &[text]);
+    assert_eq!(events.len(), 3, "{events:?}");
+    let scope = Some(SubagentScope::new("toolu_a"));
+    assert!(
+        events.iter().all(|event| event.scope == scope),
+        "{events:?}"
+    );
+
+    let line = task_notification("task-a", "toolu_a", "completed", "49");
+    let events = after(&mut restart(&adapter), &[line]);
+    assert_eq!(
+        events,
+        [Event::new(finished(
+            "toolu_a",
+            SubagentOutcome::Completed,
+            Some("49")
+        ))]
+    );
+}
+
+#[test]
+fn a_subagent_that_fails_or_is_stopped_says_so() {
+    let outcomes = [
+        ("stopped", SubagentOutcome::Stopped),
+        (
+            "failed",
+            SubagentOutcome::Failed {
+                error: "count files".to_owned(),
+            },
+        ),
+    ];
+    for (status, outcome) in outcomes {
+        let mut adapter = ready();
+        after(
+            &mut adapter,
+            &[agent_call("toolu_a"), task_started("task-a", "toolu_a")],
+        );
+        let line = task_notification("task-a", "toolu_a", status, "count files");
+        assert_eq!(
+            after(&mut adapter, &[line]),
+            [Event::new(finished("toolu_a", outcome, None))],
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_subagents_subagent_is_reported_in_the_scope_that_started_it() {
+    let mut adapter = ready();
+    after(
+        &mut adapter,
+        &[agent_call("toolu_a"), task_started("task-a", "toolu_a")],
+    );
+    let call = from_subagent(
+        "task-a",
+        "toolu_a",
+        "00000000-0000-4000-8000-000000000011",
+        json!({"type": "tool_use", "id": "toolu_b", "name": "Agent", "input": {}}),
+    );
+    after(&mut adapter, &[call]);
+
+    let events = after(&mut adapter, &[task_started("task-b", "toolu_b")]);
+
+    let expected = Event::new(started("toolu_b", "toolu_b")).with_scope("toolu_a".into());
+    assert_eq!(events, [expected]);
+}
+
+/// `SendMessage` starts a finished Subagent again. Claude names that call in the task's
+/// messages, but the Subagent's own keep the first call as their parent.
+#[test]
+fn a_resumed_subagent_keeps_its_scope() {
+    let mut adapter = ready();
+    after(
+        &mut adapter,
+        &[
+            agent_call("toolu_a"),
+            task_started("task-a", "toolu_a"),
+            task_notification("task-a", "toolu_a", "completed", "one"),
+        ],
+    );
+
+    let events = after(
+        &mut adapter,
+        &[
+            task_started("task-a", "toolu_send"),
+            task_notification("task-a", "toolu_send", "completed", "two"),
+        ],
+    );
+
+    assert_eq!(
+        events,
+        [
+            Event::new(started("toolu_a", "toolu_send")),
+            Event::new(finished("toolu_a", SubagentOutcome::Completed, Some("two"))),
+        ]
+    );
+}
+
+/// After a restart the adapter only learns of the call that resumed the Subagent, so its
+/// messages take that call as their scope, to match what was reported.
+#[test]
+fn a_subagent_resumed_in_a_new_process_has_one_scope() {
+    let mut adapter = ready();
+    after(&mut adapter, &[task_started("task-a", "toolu_send")]);
+
+    let text = from_subagent(
+        "task-a",
+        "toolu_a",
+        "00000000-0000-4000-8000-000000000011",
+        json!({"type": "text", "text": "two"}),
+    );
+    let events = after(&mut adapter, &[text]);
+
+    let scope = Some(SubagentScope::new("toolu_send"));
+    assert!(
+        events.iter().all(|event| event.scope == scope),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn background_commands_and_ambient_tasks_are_no_subagents() {
+    let mut adapter = ready();
+    let mut command = task_started("task-a", "toolu_a");
+    command["task_type"] = "local_bash".into();
+    let mut ambient = task_started("task-b", "toolu_b");
+    ambient["ambient"] = true.into();
+
+    let events = after(
+        &mut adapter,
+        &[
+            command,
+            ambient,
+            task_notification("task-a", "toolu_a", "completed", "done"),
+            task_notification("task-b", "toolu_b", "completed", "done"),
+        ],
+    );
+
+    assert_eq!(events, []);
+}
+
+#[test]
+fn a_subagent_still_running_when_the_process_ends_has_failed() {
+    let mut adapter = ready();
+    after(
+        &mut adapter,
+        &[agent_call("toolu_a"), task_started("task-a", "toolu_a")],
+    );
+
+    adapter.finish_output(OutputStream::Stdout);
+
+    let error = "Claude's output ended before the Subagent finished".to_owned();
+    assert_eq!(
+        about_subagents(events(&mut adapter)),
+        [Event::new(finished(
+            "toolu_a",
+            SubagentOutcome::Failed { error },
+            None
+        ))]
+    );
+}
+
+fn subagent(scope: &str) -> SubagentScope {
+    SubagentScope::new(scope)
+}
+
+/// An adapter with one Subagent running.
+fn running_subagent() -> ClaudeAdapter {
+    let mut adapter = ready();
+    after(
+        &mut adapter,
+        &[agent_call("toolu_a"), task_started("task-a", "toolu_a")],
+    );
+    adapter
+}
+
+fn answered(request: &Value, response: Value) -> Value {
+    json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": request["request_id"], "response": response}})
+}
+
+fn refused(request: &Value, error: &str) -> Value {
+    json!({"type": "control_response", "response": {
+        "subtype": "error", "request_id": request["request_id"], "error": error}})
+}
+
+fn notice(level: NoticeLevel, text: &str) -> Event {
+    Event::new(EventKind::Notice {
+        level,
+        text: text.to_owned(),
+    })
+}
+
+#[test]
+fn a_subagent_is_stopped_by_its_task() {
+    let mut adapter = running_subagent();
+
+    command(
+        &mut adapter,
+        "cmd-1",
+        CommandBody::StopSubagent {
+            subagent: subagent("toolu_a"),
+        },
+    );
+
+    let (command_id, request) = written(&mut adapter);
+    assert_eq!(command_id, Some(CommandId::new("cmd-1")));
+    assert_eq!(
+        request["request"],
+        json!({"subtype": "stop_task", "task_id": "task-a"})
+    );
+    let answer = answered(&request, json!({}));
+    assert_eq!(after(&mut restart(&adapter), &[answer]), []);
+}
+
+#[test]
+fn a_subagent_moves_to_the_background_by_its_call() {
+    let mut adapter = running_subagent();
+
+    command(
+        &mut adapter,
+        "cmd-1",
+        CommandBody::BackgroundSubagent {
+            subagent: subagent("toolu_a"),
+        },
+    );
+
+    let (_, request) = written(&mut adapter);
+    assert_eq!(
+        request["request"],
+        json!({"subtype": "background_tasks", "tool_use_id": "toolu_a"})
+    );
+    let moved = answered(&request, json!({"backgrounded": true}));
+    assert_eq!(after(&mut restart(&adapter), &[moved]), []);
+    let not_moved = answered(&request, json!({"backgrounded": false}));
+    assert_eq!(
+        after(&mut adapter, &[not_moved]),
+        [notice(
+            NoticeLevel::Warning,
+            "Claude couldn't move that Subagent to the background"
+        )]
+    );
+}
+
+#[test]
+fn a_refused_subagent_control_is_shown() {
+    let mut adapter = running_subagent();
+    command(
+        &mut adapter,
+        "cmd-1",
+        CommandBody::StopSubagent {
+            subagent: subagent("toolu_a"),
+        },
+    );
+    let (_, request) = written(&mut adapter);
+
+    let events = after(&mut adapter, &[refused(&request, "no such task")]);
+
+    assert_eq!(
+        events,
+        [notice(NoticeLevel::Error, "Claude refused: no such task")]
+    );
+}
+
+#[test]
+fn a_subagent_that_isnt_running_cant_be_controlled() {
+    let mut adapter = running_subagent();
+    after(
+        &mut adapter,
+        &[task_notification("task-a", "toolu_a", "stopped", "")],
+    );
+
+    for (number, scope) in ["toolu_a", "toolu_other"].into_iter().enumerate() {
+        command(
+            &mut adapter,
+            &format!("cmd-{number}"),
+            CommandBody::StopSubagent {
+                subagent: subagent(scope),
+            },
+        );
+        assert_eq!(
+            events(&mut adapter),
+            [notice(NoticeLevel::Warning, "That Subagent isn't running")],
+            "{scope}"
+        );
+    }
+}
+
+// --- Todos ---------------------------------------------------------------------------------
+
+/// The events of one tool call and its result, which carries `whole` when Claude sends it.
+fn todo_call(
+    adapter: &mut ClaudeAdapter,
+    call_id: &str,
+    name: &str,
+    input: Value,
+    output: &str,
+    whole: Option<Value>,
+) -> Vec<Event> {
+    let call = assistant(
+        "msg_1",
+        "00000000-0000-4000-8000-000000000010",
+        json!({"type": "tool_use", "id": call_id, "name": name, "input": input}),
+    );
+    let mut result = tool_result(
+        "00000000-0000-4000-8000-000000000020",
+        call_id,
+        json!(output),
+        false,
+    );
+    if let Some(whole) = whole {
+        result["tool_use_result"] = whole;
+    }
+    after(adapter, &[call, result])
+}
+
+fn todos(events: Vec<Event>) -> Vec<Vec<TodoItem>> {
+    events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::TodoUpdated { items } => Some(items),
+            _ => None,
+        })
+        .collect()
+}
+
+fn todo(text: &str, status: TodoStatus) -> TodoItem {
+    TodoItem::new(text, status)
+}
+
+fn create(adapter: &mut ClaudeAdapter, number: u32, subject: &str) -> Vec<Vec<TodoItem>> {
+    todos(todo_call(
+        adapter,
+        &format!("toolu_create_{number}"),
+        "TaskCreate",
+        json!({"subject": subject, "description": subject}),
+        &format!("Task #{number} created successfully: {subject}"),
+        None,
+    ))
+}
+
+fn update(adapter: &mut ClaudeAdapter, input: Value, output: &str) -> Vec<Vec<TodoItem>> {
+    todos(todo_call(
+        adapter,
+        "toolu_update",
+        "TaskUpdate",
+        input,
+        output,
+        None,
+    ))
+}
+
+#[test]
+fn task_tools_make_one_todo_list() {
+    use TodoStatus::{Completed, InProgress, Pending};
+    let mut adapter = ready();
+
+    assert_eq!(
+        create(&mut adapter, 1, "alpha"),
+        [vec![todo("alpha", Pending)]]
+    );
+    assert_eq!(
+        create(&mut adapter, 2, "beta"),
+        [vec![todo("alpha", Pending), todo("beta", Pending)]]
+    );
+    let mut adapter = restart(&adapter);
+    assert_eq!(
+        update(
+            &mut adapter,
+            json!({"taskId": "1", "status": "in_progress"}),
+            "Updated task #1 status"
+        ),
+        [vec![todo("alpha", InProgress), todo("beta", Pending)]]
+    );
+    assert_eq!(
+        update(
+            &mut adapter,
+            json!({"taskId": "1", "status": "completed", "subject": "alpha done"}),
+            "Updated task #1 subject, status"
+        ),
+        [vec![todo("alpha done", Completed), todo("beta", Pending)]]
+    );
+    assert_eq!(
+        update(
+            &mut adapter,
+            json!({"taskId": "2", "status": "deleted"}),
+            "Updated task #2 deleted"
+        ),
+        [vec![todo("alpha done", Completed)]]
+    );
+    // Claude answers an update of a missing task without an error.
+    let missing = update(
+        &mut adapter,
+        json!({"taskId": "1", "status": "pending"}),
+        "Task not found",
+    );
+    assert_eq!(missing, Vec::<Vec<TodoItem>>::new());
+}
+
+/// A new process only learns the whole list when Claude lists it.
+#[test]
+fn listing_the_tasks_restores_the_todo_list() {
+    let mut adapter = ready();
+    let listed = json!({"tasks": [
+        {"id": "1", "subject": "alpha", "status": "completed", "blockedBy": []},
+        {"id": "2", "subject": "beta", "status": "pending", "blockedBy": ["1"]},
+    ]});
+
+    let events = todo_call(
+        &mut adapter,
+        "toolu_list",
+        "TaskList",
+        json!({}),
+        "#1 [completed] alpha\n#2 [pending] beta",
+        Some(listed),
+    );
+
+    assert_eq!(
+        todos(events),
+        [vec![
+            todo("alpha", TodoStatus::Completed),
+            todo("beta", TodoStatus::Pending)
+        ]]
+    );
+}
+
+#[test]
+fn todo_write_reports_the_whole_list() {
+    let mut adapter = ready();
+    let input = json!({"todos": [
+        {"content": "alpha", "status": "in_progress", "activeForm": "Doing alpha"},
+        {"content": "beta", "status": "pending", "activeForm": "Doing beta"},
+    ]});
+
+    let events = todo_call(
+        &mut adapter,
+        "toolu_write",
+        "TodoWrite",
+        input,
+        "Todos have been modified successfully.",
+        None,
+    );
+
+    assert_eq!(
+        todos(events),
+        [vec![
+            todo("alpha", TodoStatus::InProgress),
+            todo("beta", TodoStatus::Pending)
+        ]]
+    );
+}
+
+#[test]
+fn a_failed_call_leaves_the_todo_list_alone() {
+    let mut adapter = ready();
+    let call = assistant(
+        "msg_1",
+        "00000000-0000-4000-8000-000000000010",
+        json!({"type": "tool_use", "id": "toolu_w", "name": "TodoWrite",
+            "input": {"todos": [{"content": "alpha", "status": "pending"}]}}),
+    );
+    let denied = tool_result(
+        "00000000-0000-4000-8000-000000000020",
+        "toolu_w",
+        json!("denied"),
+        true,
+    );
+
+    assert_eq!(
+        todos(after(&mut adapter, &[call, denied])),
+        Vec::<Vec<TodoItem>>::new()
+    );
+}
+
+// --- Usage and limits ----------------------------------------------------------------------
+
+fn message_start(model: &str) -> Value {
+    json!({"type": "stream_event", "parent_tool_use_id": null,
+        "event": {"type": "message_start", "message": {"id": "msg_1", "model": model}}})
+}
+
+fn message_delta(usage: [u64; 4]) -> Value {
+    let [input, cache_read, cache_write, output] = usage;
+    json!({"type": "stream_event", "parent_tool_use_id": null, "event": {
+        "type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {
+            "input_tokens": input, "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_write, "output_tokens": output}}})
+}
+
+fn result(usage: [u64; 4], total_cost_usd: f64) -> Value {
+    let [input, cache_read, cache_write, output] = usage;
+    json!({"type": "result", "subtype": "success", "is_error": false, "result": "ok",
+        "terminal_reason": "completed", "total_cost_usd": total_cost_usd,
+        "usage": {"input_tokens": input, "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_write, "output_tokens": output},
+        "modelUsage": {"claude-haiku-5-5": {"contextWindow": 200_000, "costUSD": total_cost_usd}}})
+}
+
+/// An adapter whose session had cost `total_cost_usd` when the process started.
+fn costing(total_cost_usd: f64) -> ClaudeAdapter {
+    let mut adapter = common::adapter();
+    let [initialize, _, usage] = startup(&mut adapter);
+    let cost = answered(
+        &usage,
+        json!({"session": {"total_cost_usd": total_cost_usd}, "rate_limits": null}),
+    );
+    feed(
+        &mut adapter,
+        &[common::initialize_response(&initialize["request_id"]), cost],
+    );
+    adapter.drain_outputs();
+    adapter
+}
+
+fn turn_usage(events: &[Event]) -> Vec<&EventKind> {
+    events
+        .iter()
+        .map(|event| &event.kind)
+        .filter(|kind| matches!(kind, EventKind::TurnUsage { .. }))
+        .collect()
+}
+
+fn used(tokens: [u64; 4], cost_nanos: Option<u64>) -> EventKind {
+    let [
+        input_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        output_tokens,
+    ] = tokens;
+    EventKind::TurnUsage {
+        input_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        output_tokens,
+        model: "claude-haiku-5-5".to_owned(),
+        cost: cost_nanos.map(|nanos| Cost {
+            nanos,
+            currency: "USD".to_owned(),
+        }),
+    }
+}
+
+#[test]
+fn a_new_adapter_turns_off_automatic_continue_and_asks_the_cost_so_far() {
+    let [initialize, settings, usage] = startup(&mut common::adapter());
+
+    assert_eq!(initialize["request"], json!({"subtype": "initialize"}));
+    assert_eq!(
+        settings["request"],
+        json!({"subtype": "apply_flag_settings",
+            "settings": {"autoContinueAtUsageLimit": false}})
+    );
+    // Without `skip_behaviors` Claude answers before it takes the first prompt.
+    assert_eq!(usage["request"], json!({"subtype": "get_usage"}));
+}
+
+#[test]
+fn the_fixed_settings_are_applied_quietly_and_a_refusal_is_shown() {
+    let mut adapter = common::adapter();
+    let [_, settings, usage] = startup(&mut adapter);
+
+    let applied = answered(&settings, json!({}));
+    assert_eq!(after(&mut adapter, &[applied]), []);
+    assert_eq!(adapter.drain_outputs(), []);
+    // The answer can hold the account's limits, so none of it is passed on.
+    let cost = refused(&usage, "not supported");
+    assert_eq!(after(&mut adapter, &[cost]), []);
+
+    let mut adapter = common::adapter();
+    let [_, settings, _] = startup(&mut adapter);
+    assert_eq!(
+        after(&mut adapter, &[refused(&settings, "no")]),
+        [notice(NoticeLevel::Error, "Claude refused: no")]
+    );
+}
+
+#[test]
+fn each_turn_costs_what_it_added_to_the_sessions_total() {
+    let mut adapter = costing(0.5);
+    after(&mut adapter, &[message_start("claude-haiku-5-5")]);
+
+    let events = after(&mut adapter, &[result([2, 1100, 451, 4], 0.75)]);
+    assert_eq!(
+        turn_usage(&events),
+        [&used([2, 1100, 451, 4], Some(250_000_000))]
+    );
+    assert_eq!(
+        events.last().map(|event| &event.kind),
+        Some(&EventKind::TurnFinished {
+            outcome: TurnOutcome::Completed
+        }),
+        "usage belongs to the Turn it is about"
+    );
+
+    let mut adapter = restart(&adapter);
+    let events = after(&mut adapter, &[result([3, 0, 0, 7], 1.0)]);
+    assert_eq!(
+        turn_usage(&events),
+        [&used([3, 0, 0, 7], Some(250_000_000))]
+    );
+}
+
+#[test]
+fn a_turn_without_a_known_total_has_no_cost() {
+    let mut adapter = ready();
+    after(&mut adapter, &[message_start("claude-haiku-5-5")]);
+
+    let events = after(&mut adapter, &[result([2, 0, 0, 4], 0.75)]);
+    assert_eq!(turn_usage(&events), [&used([2, 0, 0, 4], None)]);
+
+    let events = after(&mut adapter, &[result([2, 0, 0, 4], 0.85)]);
+    assert_eq!(
+        turn_usage(&events),
+        [&used([2, 0, 0, 4], Some(100_000_000))]
+    );
+}
+
+#[test]
+fn a_turn_that_used_nothing_has_no_usage() {
+    let mut adapter = costing(0.5);
+    after(&mut adapter, &[message_start("claude-haiku-5-5")]);
+
+    let events = after(&mut adapter, &[result([0, 0, 0, 0], 0.5)]);
+
+    assert_eq!(turn_usage(&events), Vec::<&EventKind>::new());
+}
+
+/// Compacting costs money, though `usage` counts no tokens for it.
+#[test]
+fn a_turn_that_only_cost_money_has_usage() {
+    let mut adapter = costing(0.5);
+    after(&mut adapter, &[message_start("claude-haiku-5-5")]);
+
+    let events = after(&mut adapter, &[result([0, 0, 0, 0], 0.75)]);
+
+    assert_eq!(turn_usage(&events), [&used([0; 4], Some(250_000_000))]);
+}
+
+fn contexts(events: &[Event]) -> Vec<(u64, Option<u64>)> {
+    events
+        .iter()
+        .filter_map(|event| match event.kind {
+            EventKind::ContextUsage {
+                used_tokens,
+                window_tokens,
+            } => Some((used_tokens, window_tokens)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_context_is_counted_after_each_response_and_after_compacting() {
+    let mut adapter = ready();
+    let events = after(
+        &mut adapter,
+        &[
+            message_start("claude-haiku-5-5"),
+            message_delta([2, 1100, 451, 4]),
+        ],
+    );
+    assert_eq!(contexts(&events), [(1557, None)]);
+
+    // The window is only known once a Turn ends.
+    let events = after(&mut adapter, &[result([2, 1100, 451, 4], 0.1)]);
+    assert_eq!(contexts(&events), [(1557, Some(200_000))]);
+
+    let boundary = json!({"type": "system", "subtype": "compact_boundary",
+        "compact_metadata": {"trigger": "manual", "pre_tokens": 1557, "post_tokens": 784}});
+    let events = after(&mut restart(&adapter), &[boundary]);
+    assert_eq!(contexts(&events), [(784, Some(200_000))]);
+}
+
+#[test]
+fn a_subagents_response_doesnt_count_towards_the_context() {
+    let mut adapter = ready();
+    let mut delta = message_delta([2, 1100, 451, 4]);
+    delta["parent_tool_use_id"] = "toolu_a".into();
+
+    assert_eq!(contexts(&after(&mut adapter, &[delta])), []);
+}
+
+/// What Claude writes for a request that a usage limit refused.
+fn refusal(uuid: &str) -> Value {
+    let mut line = assistant(
+        "4ec450fa-bdfd-4c53-b782-574170cd4f5c",
+        uuid,
+        json!({"type": "text", "text": "You've hit your 5-hour limit"}),
+    );
+    line["error"] = "rate_limit".into();
+    line["api_error"] = "usage_limit_reached".into();
+    line["api_error_params"] = json!({"rate_limit_info": {"status": "rejected",
+        "resetsAt": 1_798_099_200, "rateLimitType": "five_hour", "overageStatus": "rejected",
+        "isUsingOverage": false}});
+    line
+}
+
+#[test]
+fn every_refusal_for_a_usage_limit_says_when_it_resets() {
+    let mut adapter = ready();
+    let limit = EventKind::UsageLimit {
+        limit: Some("five_hour".to_owned()),
+        resets_at: Some(Timestamp::from_unix_millis(1_798_099_200_000)),
+    };
+    let lines = [
+        refusal("0bec21ec-3f29-48aa-a83a-b73e82f7eb7e"),
+        refusal("daf6dcc2-fc73-4693-864e-a49442573406"),
+    ];
+    for line in lines {
+        let events = after(&mut restart(&adapter), std::slice::from_ref(&line));
+        assert_eq!(events, after(&mut adapter, &[line]));
+        let limits = events.iter().filter(|event| event.kind == limit);
+        assert_eq!(limits.count(), 1, "{events:?}");
+    }
+}
+
+#[test]
+fn getting_close_to_a_usage_limit_is_not_reported() {
+    let mut adapter = ready();
+    let warning = json!({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed_warning", "resetsAt": 1_798_099_200, "rateLimitType": "five_hour"}});
+
+    assert_eq!(after(&mut adapter, &[warning]), []);
+}
+
+// --- Title, compacting and Fresh sessions --------------------------------------------------
+
+fn title_changed(title: &str) -> Value {
+    json!({"type": "system", "subtype": "session_title_changed", "title": title,
+        "session_id": SESSION})
+}
+
+#[test]
+fn a_rename_is_sent_to_claude_and_reported_once() {
+    let mut adapter = ready();
+
+    command(
+        &mut adapter,
+        "cmd-1",
+        CommandBody::Rename {
+            title: "Heron".to_owned(),
+        },
+    );
+
+    let (command_id, request) = written(&mut adapter);
+    assert_eq!(command_id, Some(CommandId::new("cmd-1")));
+    assert_eq!(
+        request["request"],
+        json!({"subtype": "rename_session", "title": "Heron"})
+    );
+    let events = after(
+        &mut adapter,
+        &[title_changed("Heron"), answered(&request, json!({}))],
+    );
+    assert_eq!(
+        events,
+        [Event::new(EventKind::TitleChanged {
+            title: "Heron".to_owned()
+        })]
+    );
+    assert_eq!(after(&mut restart(&adapter), &[title_changed("Heron")]), []);
+}
+
+/// The message a command sent, as its text and priority.
+fn sent(adapter: &mut ClaudeAdapter) -> (Value, Value) {
+    let (_, line) = written(adapter);
+    assert_eq!(line["type"], "user");
+    (
+        line["message"]["content"][0]["text"].clone(),
+        line["priority"].clone(),
+    )
+}
+
+#[test]
+fn compacting_sends_the_command_once_the_running_turn_ends() {
+    let mut adapter = ready();
+
+    command(
+        &mut adapter,
+        "cmd-1",
+        CommandBody::Compact { instructions: None },
+    );
+    assert_eq!(sent(&mut adapter), (json!("/compact"), json!("later")));
+
+    let instructions = Some("Keep the word.".to_owned());
+    command(&mut adapter, "cmd-2", CommandBody::Compact { instructions });
+    assert_eq!(
+        sent(&mut adapter),
+        (json!("/compact Keep the word."), json!("later"))
+    );
+}
+
+const NEW_SESSION: &str = "011e12ed-6901-4937-a931-662e125eb9d6";
+
+fn conversation_reset(user_message_uuid: &Value) -> Value {
+    json!({"type": "conversation_reset", "new_conversation_id": "42cfc7b9-new",
+        "trigger": "clear", "user_message_uuid": user_message_uuid, "session_id": SESSION})
+}
+
+fn init_of(session_id: &str) -> Value {
+    let mut init = common::init();
+    init["session_id"] = session_id.into();
+    init
+}
+
+fn switched(cause: SwitchCause) -> Event {
+    Event::new(EventKind::SessionSwitched {
+        from: NativeSessionId::new(SESSION),
+        to: NativeSessionId::new(NEW_SESSION),
+        cause,
+    })
+}
+
+fn switches(events: Vec<Event>) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter(|event| matches!(event.kind, EventKind::SessionSwitched { .. }))
+        .collect()
+}
+
+#[test]
+fn a_fresh_session_clears_the_conversation_and_follows_claude_to_the_new_one() {
+    let mut adapter = ready();
+
+    command(&mut adapter, "cmd-1", CommandBody::FreshSession);
+
+    let (_, line) = written(&mut adapter);
+    assert_eq!(line["message"]["content"][0]["text"], "/clear");
+    let lines = [conversation_reset(&line["uuid"]), init_of(NEW_SESSION)];
+    let mut adapter = restart(&adapter);
+    after(&mut adapter, &lines[..1]);
+    let mut adapter = restart(&adapter);
+    let events = after(&mut adapter, &lines[1..]);
+    assert_eq!(switches(events), [switched(SwitchCause::FreshSession)]);
+
+    // Steady resumes the session Claude is in now.
+    let resume = HeadlessLaunchRequest::resume("/work", NativeSessionId::new(NEW_SESSION));
+    assert!(adapter.headless_launch_spec(&resume).is_ok());
+}
+
+#[test]
+fn a_reset_that_stead_didnt_ask_for_moved_by_itself() {
+    let mut adapter = ready();
+    command(&mut adapter, "cmd-1", CommandBody::FreshSession);
+    adapter.drain_outputs();
+
+    let events = after(
+        &mut adapter,
+        &[conversation_reset(&Value::Null), init_of(NEW_SESSION)],
+    );
+
+    assert_eq!(switches(events), [switched(SwitchCause::Harness)]);
+}
+
+#[test]
+fn a_fresh_session_starts_with_nothing_in_it() {
+    let mut adapter = costing(0.5);
+    after(&mut adapter, &[title_changed("Heron")]);
+    create(&mut adapter, 1, "alpha");
+    after(
+        &mut adapter,
+        &[
+            message_start("claude-haiku-5-5"),
+            message_delta([2, 1100, 451, 4]),
+            result([2, 1100, 451, 4], 0.75),
+        ],
+    );
+
+    let events = after(&mut adapter, &[conversation_reset(&Value::Null)]);
+    assert_eq!(contexts(&events), [(0, Some(200_000))]);
+    assert_eq!(todos(events), [Vec::new()]);
+
+    // Claude gives the new session its title again, and counts its cost from nothing.
+    let events = after(&mut adapter, &[title_changed("Heron")]);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let events = after(&mut adapter, &[result([1, 0, 0, 1], 0.25)]);
+    assert_eq!(
+        turn_usage(&events),
+        [&used([1, 0, 0, 1], Some(250_000_000))]
+    );
+}
+
+/// A process that just resumed the session knows neither what was in the context nor the
+/// todo list, `TodoWrite`'s included, so a Fresh session empties both regardless.
+#[test]
+fn a_fresh_session_empties_what_the_process_never_saw() {
+    let mut adapter = ready();
+
+    let events = after(&mut adapter, &[conversation_reset(&Value::Null)]);
+
+    assert_eq!(contexts(&events), [(0, None)]);
+    assert_eq!(todos(events), [Vec::new()]);
+}
+
+// --- One-shots -----------------------------------------------------------------------------
+
+fn one_shot(prompt: &str) -> OneShotLaunchRequest {
+    OneShotLaunchRequest {
+        cwd: "/work".into(),
+        model: "haiku".to_owned(),
+        prompt: prompt.to_owned(),
+        state_dir: None,
+        profile: LaunchProfile::default(),
+    }
+}
+
+#[test]
+fn a_one_shot_asks_the_chosen_model_without_tools_or_a_session() {
+    let mut request = one_shot("Name this thread.");
+    request.profile.home_dir = Some("/homes/work".into());
+    request.profile.extra_args = vec!["--model".to_owned(), "opus".to_owned()];
+
+    let spec = common::adapter().one_shot_launch_spec(&request).unwrap();
+
+    assert_eq!(spec.binary, PathBuf::from("claude"));
+    assert_eq!(spec.cwd, PathBuf::from("/work"));
+    assert_eq!(spec.env["CLAUDE_CONFIG_DIR"], "/homes/work");
+    assert_eq!(spec.env["CLAUDE_CODE_DISABLE_FILE_MENTIONS"], "1");
+    assert_eq!(
+        spec.args,
+        [
+            "--model",
+            "opus",
+            "-p",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--tools",
+            "",
+            "--model",
+            "haiku",
+            "--",
+            "Name this thread.",
+        ]
+    );
+}
+
+#[test]
+fn a_one_shot_prompt_is_never_a_command() {
+    let spec = common::adapter()
+        .one_shot_launch_spec(&one_shot("/clear is broken"))
+        .unwrap();
+
+    assert_eq!(spec.args.last().unwrap(), " /clear is broken");
+}
+
+#[test]
+fn a_one_shot_prints_its_answer() {
+    let stdout = br#"{"type":"result","subtype":"success","is_error":false,"result":"A heron\n"}
+"#;
+
+    assert_eq!(
+        common::adapter().parse_one_shot(stdout),
+        Ok("A heron".to_owned())
+    );
+}
+
+#[test]
+fn a_one_shot_that_failed_says_why() {
+    let cases: [(&[u8], OutputError); 4] = [
+        (
+            br#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: 400"}"#,
+            OutputError::Failed("API Error: 400".to_owned()),
+        ),
+        (
+            br#"{"type":"result","subtype":"error_during_execution","is_error":true}"#,
+            OutputError::Failed("error_during_execution".to_owned()),
+        ),
+        (
+            br#"{"type":"result","subtype":"success","is_error":false,"result":" "}"#,
+            OutputError::Malformed("the answer has no text".to_owned()),
+        ),
+        (
+            b"Not logged in",
+            OutputError::Malformed("it has no result".to_owned()),
+        ),
+    ];
+    for (stdout, error) in cases {
+        assert_eq!(common::adapter().parse_one_shot(stdout), Err(error));
+    }
+}
+
+// --- Tested versions -------------------------------------------------------------------------
+
+#[test]
+fn an_untested_version_is_noticed_once_and_still_runs() {
+    let mut adapter = common::adapter();
+    let [initialize, ..] = startup(&mut adapter);
+    let mut response = common::initialize_response(&initialize["request_id"]);
+    response["response"]["response"]["claude_code_version"] = "2.2.0".into();
+
+    let events = after(&mut adapter, &[response]);
+
+    let text = "Claude Code 2.2.0 is outside the versions Stead was tested with (2.1.348). \
+                It still runs, but some things may not work.";
+    let notices: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::Notice { .. }))
+        .collect();
+    assert_eq!(notices, [&notice(NoticeLevel::Warning, text)]);
+
+    let mut adapter = restart(&adapter);
+    let mut init = common::init();
+    init["claude_code_version"] = "2.2.0".into();
+    let events = after(&mut adapter, &[init]);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Notice { .. })),
+        "{events:?}"
+    );
+    command(&mut adapter, "cmd-1", CommandBody::Interrupt);
+    assert_eq!(written(&mut adapter).1["request"]["subtype"], "interrupt");
+}

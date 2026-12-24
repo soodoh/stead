@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use common::{
     SESSION, adapter, assistant, events, feed, init, initialize_response, ready, replay, restart,
-    success, tool_result, unrecognized, written,
+    startup, success, tool_result, unrecognized, written,
 };
 use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
@@ -28,7 +28,7 @@ use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
 const PROMPT_1: &str = "bd4ad887-f4e0-5b3f-87a4-43ff72d3095e";
 const PROMPT_2: &str = "119b1ed2-8eff-5d9f-a2fc-fd9ba6660613";
 
-const WIRE_FLAGS: [&str; 13] = [
+const WIRE_FLAGS: [&str; 14] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -37,6 +37,7 @@ const WIRE_FLAGS: [&str; 13] = [
     "--verbose",
     "--include-partial-messages",
     "--replay-user-messages",
+    "--forward-subagent-text",
     "--thinking-display",
     "summarized",
     "--permission-prompt-tool",
@@ -157,6 +158,11 @@ fn all_capabilities() -> Capabilities {
         Capability::PlanMode,
         Capability::SetModel,
         Capability::SetEffort,
+        Capability::Compact,
+        Capability::Rename,
+        Capability::FreshSession,
+        Capability::StopSubagent,
+        Capability::BackgroundSubagent,
     ])
 }
 
@@ -179,8 +185,7 @@ fn session_started(capabilities: Capabilities) -> Event {
 #[test]
 fn handshake_sends_initialize_and_reports_the_session() {
     let mut adapter = adapter();
-    let (command_id, request) = written(&mut adapter);
-    assert_eq!(command_id, None);
+    let [request, ..] = startup(&mut adapter);
     assert_eq!(request["type"], "control_request");
     assert_eq!(request["request"], json!({"subtype": "initialize"}));
 
@@ -198,7 +203,7 @@ fn handshake_sends_initialize_and_reports_the_session() {
 #[test]
 fn live_capabilities_drop_reasoning_when_no_model_can_think() {
     let mut adapter = adapter();
-    let (_, request) = written(&mut adapter);
+    let [request, ..] = startup(&mut adapter);
     let mut response = initialize_response(&request["request_id"]);
     response["response"]["response"]["models"] = json!([{"value": "default", "supportsAdaptiveThinking": false, "supportsEffort": true,
             "supportsAutoMode": true}]);
@@ -215,7 +220,7 @@ fn live_capabilities_drop_reasoning_when_no_model_can_think() {
 #[test]
 fn a_refused_initialize_is_logged_and_the_first_turn_reports_the_session() {
     let mut adapter = adapter();
-    let (_, request) = written(&mut adapter);
+    let [request, ..] = startup(&mut adapter);
     let refusal = json!({"type": "control_response", "response": {
         "subtype": "error", "request_id": request["request_id"], "error": "not now",
     }});
@@ -233,7 +238,7 @@ fn a_refused_initialize_is_logged_and_the_first_turn_reports_the_session() {
 #[test]
 fn an_initialize_answer_of_another_shape_is_logged_and_the_first_turn_reports_the_session() {
     let mut adapter = adapter();
-    let (_, request) = written(&mut adapter);
+    let [request, ..] = startup(&mut adapter);
     let mut answer = initialize_response(&request["request_id"]);
     answer["response"]["response"]["models"] = json!("all");
     feed(&mut adapter, &[answer.clone(), init()]);
@@ -928,11 +933,6 @@ fn unknown_messages_are_reported_and_the_session_goes_on() {
         ("stream_event/hologram", stream(json!({"type": "hologram"}))),
         // A known type whose shape changed.
         ("assistant", json!({"type": "assistant", "message": "text"})),
-        // M2 follows Claude to the new session; until then the switch has to show up somewhere.
-        (
-            "conversation_reset",
-            json!({"type": "conversation_reset", "new_conversation_id": "n"}),
-        ),
     ];
     let mut adapter = prompted();
     for (wire_type, line) in unknown {
@@ -1154,7 +1154,7 @@ fn resuming_mid_line_or_with_undrained_outputs_matches_an_uninterrupted_pass() {
 #[test]
 fn a_restart_keeps_the_outstanding_handshake_and_numbers_requests_onwards() {
     let mut adapter = adapter();
-    let (_, initialize) = written(&mut adapter);
+    let [initialize, ..] = startup(&mut adapter);
 
     let mut restored = restart(&adapter);
     // The handshake was already written, so it isn't sent again.
@@ -1179,7 +1179,10 @@ fn a_command_claude_does_not_support_yet_writes_nothing_and_gets_a_notice() {
     adapter.drain_outputs();
     adapter.handle_command(Command::new(
         CommandId::new("c1"),
-        CommandBody::FreshSession,
+        CommandBody::SteerSubagent {
+            subagent: SubagentScope::new("toolu_a"),
+            content: vec![ContentBlock::text("hurry")],
+        },
     ));
     let outputs = adapter.drain_outputs();
     assert!(
