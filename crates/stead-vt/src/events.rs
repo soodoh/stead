@@ -4,10 +4,10 @@ use libghostty_vt::Terminal;
 use libghostty_vt::effect::{
     ClipboardWrite, ClipboardWriteError, ConformanceLevel, DeviceAttributeFeature,
     DeviceAttributes, DeviceType, OnBell, OnClipboardWrite, OnColorScheme, OnDeviceAttributes,
-    OnPtyWrite, OnPwdChanged, OnReset, OnTitleChanged, PrimaryDeviceAttributes, Replied,
+    OnPtyWrite, OnPwdChanged, OnReset, OnSize, OnTitleChanged, PrimaryDeviceAttributes, Replied,
     SecondaryDeviceAttributes, TertiaryDeviceAttributes,
 };
-use libghostty_vt::report::ColorScheme;
+use libghostty_vt::report::{ColorScheme, SizeReportSize};
 
 use crate::{ClipboardTarget, ColourScheme, Emulator, Error};
 
@@ -61,7 +61,9 @@ impl Emulator {
     /// Takes the answers since the last call, to be written to the PTY as input for the program.
     ///
     /// They are kept until they are taken, so take them after each [`Self::feed`]. Take them after
-    /// [`Self::resize`] too, because a program can ask to be told about that (mode 2048).
+    /// [`Self::resize`] too, because a program can ask to be told about that (mode 2048). It is
+    /// also told the size as soon as it asks. Both reports give the size in pixels as 0, because
+    /// Stead doesn't know it.
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.effects().replies)
     }
@@ -94,7 +96,8 @@ impl Effects {
             .with_on_clipboard_write()?
             .with_on_pty_write()?
             .with_on_device_attributes()?
-            .with_on_color_scheme()?;
+            .with_on_color_scheme()?
+            .with_on_size()?;
         Ok(())
     }
 }
@@ -155,10 +158,17 @@ impl OnClipboardWrite for Effects {
 
 impl OnPtyWrite for Effects {
     fn on_pty_write<'t>(&mut self, _terminal: &'t Terminal<'_>, reply: &'t [u8]) {
-        if self.replying {
+        if self.replying && !answers_size_query(reply) {
             self.replies.extend_from_slice(reply);
         }
     }
+}
+
+/// Whether `reply` is libghostty-vt's answer to `CSI 14 t`, `16 t`, `18 t` or `19 t`, which it
+/// gives because [`OnSize`] is there for mode 2048. The reports of that mode start with `CSI 48`.
+fn answers_size_query(reply: &[u8]) -> bool {
+    let starts: [&[u8]; 4] = [b"\x1b[4;", b"\x1b[6;", b"\x1b[8;", b"\x1b[9;"];
+    reply.ends_with(b"t") && starts.iter().any(|start| reply.starts_with(start))
 }
 
 impl OnDeviceAttributes for Effects {
@@ -180,6 +190,18 @@ impl OnDeviceAttributes for Effects {
                 rom_cartridge: 0,
             },
             tertiary: TertiaryDeviceAttributes::default(),
+        })
+    }
+}
+
+impl OnSize for Effects {
+    fn on_size(&mut self, terminal: &Terminal<'_>) -> Option<SizeReportSize> {
+        Some(SizeReportSize {
+            rows: terminal.rows().ok()?,
+            columns: terminal.cols().ok()?,
+            // Stead doesn't know the size of a cell in pixels.
+            cell_width: 0,
+            cell_height: 0,
         })
     }
 }

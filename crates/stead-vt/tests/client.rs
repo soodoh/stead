@@ -952,11 +952,12 @@ fn queries_are_answered_when_replies_are_on() {
 fn a_program_that_asks_for_size_reports_gets_one_for_each_resize() {
     let mut emulator = Emulator::new(20, 5).unwrap();
     emulator.set_query_replies(true);
+
+    // Rows, columns, and the unknown size in pixels, as soon as it asks.
     emulator.feed(b"\x1b[?2048h");
+    assert_eq!(emulator.take_replies(), b"\x1b[48;5;20;0;0t");
 
     emulator.resize(30, 6).unwrap();
-
-    // Rows, columns, and the unknown size in pixels.
     assert_eq!(emulator.take_replies(), b"\x1b[48;6;30;0;0t");
 }
 
@@ -981,7 +982,7 @@ fn a_clipboard_write_without_text_is_refused() {
 }
 
 const QUERIES: &str = "\x1b[6n\x1b[c\x1b[?2004$p\x1b[?u\x1b]4;1;?\x07\x1b]10;?\x07\x1b]11;?\x07\
-                       \x1b]12;?\x07\x1b[?996n";
+                       \x1b]12;?\x07\x1b[?996n\x1b[?2048h";
 
 #[test]
 fn queries_are_not_answered_when_replies_are_off() {
@@ -1011,6 +1012,10 @@ fn nothing_answers_for_what_stead_cannot_do() {
         ),
         ("\x1b_25a1;s\x1b\\", "custom glyphs"),
         ("\x1b]52;c;?\x07", "clipboard reads"),
+        ("\x1b[14t", "the window's size in pixels"),
+        ("\x1b[16t", "a cell's size in pixels"),
+        ("\x1b[18t", "the window's size in cells"),
+        ("\x1b[19t", "the screen's size in cells"),
     ] {
         assert_eq!(replies(query), "", "{what}");
     }
