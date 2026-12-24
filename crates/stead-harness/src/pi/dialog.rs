@@ -27,8 +27,9 @@ impl Dialog {
             id: OptionId::new(id),
             label: label.to_owned(),
             description: None,
+            preview: None,
         };
-        // What the user starts from is part of the question, which has no field for it.
+        // What the user starts from is shown as part of the question.
         let (title, details, options) = match self {
             Self::Select { title, options, .. } => {
                 let options = options.iter().enumerate();
@@ -58,11 +59,18 @@ impl Dialog {
                 free_text: options.is_empty(),
                 options,
                 multi_select: false,
+                // pi takes no empty answer. The user can dismiss the dialog instead.
+                required: true,
+                default: None,
+                min_selected: None,
+                max_selected: None,
             }],
+            blocking: true,
         }
     }
 
-    /// The record that answers it, or `None` if the answer doesn't fit the question.
+    /// The record that answers it, or `None` if there is no such answer, which
+    /// [`check_answers`](crate::adapter::Adapter::check_answers) rules out.
     pub(super) fn answer(&self, id: &str, answers: &[QuestionAnswer]) -> Option<Value> {
         let [answer] = answers else {
             return None;

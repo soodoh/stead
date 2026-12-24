@@ -865,18 +865,21 @@ impl PiAdapter {
             let text = "pi no longer waits for an answer to that question.";
             return self.notice(NoticeLevel::Info, text);
         };
-        let open = &self.dialogs[at];
-        let answer = match answers {
-            Some(answers) => open.dialog.answer(&open.id, answers),
-            None => Some(wire::cancel_dialog(&open.id)),
-        };
-        if let Some(answer) = answer {
-            self.dialogs.remove(at);
-            self.write(command_id, &answer);
-        } else {
-            let text = "That answer doesn't fit pi's question, which is still open.";
-            self.notice(NoticeLevel::Warning, text);
+        if let Some(answers) = answers
+            && let Err(error) = self.check_answers(request_id, answers)
+        {
+            let text = format!("pi's question is still open: {error}.");
+            return self.notice(NoticeLevel::Warning, text);
         }
+        let open = self.dialogs.remove(at);
+        let answer = match answers {
+            Some(answers) => open
+                .dialog
+                .answer(&open.id, answers)
+                .expect("a checked answer fits the dialog"),
+            None => wire::cancel_dialog(&open.id),
+        };
+        self.write(command_id, &answer);
     }
 
     fn withdraw(&mut self, id: &str) {

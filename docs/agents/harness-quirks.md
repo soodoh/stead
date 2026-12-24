@@ -53,7 +53,7 @@ All of these are **[docs]**.
 ### Questions and approvals
 
 - Questions arrive as `can_use_tool` requests for `AskUserQuestion`: 1 to 4 questions, each with 2 to 4 options. Subagents can't ask them. **[docs]**
-- Option previews are off by default. `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` turns them on, as read in the Agent SDK's code but not run. **[docs]**
+- `AskUserQuestion` always takes a `preview` on an option, but only tells the model when to give one, and in which format, if `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` is `markdown` or `html`. Without it a model may still send one unprompted. The tool tells the model that a multi-select question can't have previews. **[tested]** 2.1.348
 - An unanswered question is `skipped`, `replied_in_chat` or `dismissed`, but only when the session lists `ask_user_question_unanswered_v1`. **[docs]**
 - A background Subagent can ask for approval after its parent has replied, when no Turn is running. **[T3]**
 - The message of a denied `can_use_tool` reads as an error from the tool, which Claude ignores as the user's wish, unless it is worded like Claude Code's own rejection ("The user doesn't want to proceed with this tool use…"). **[tested]** 2.1.348

@@ -62,6 +62,15 @@ string_id!(
     HarnessRequestId
 );
 string_id!(
+    /// The id of a [`QuestionPrompt`], unique within its question.
+    PromptId
+);
+string_id!(
+    /// The id of a [`QuestionChoice`], unique within its prompt. Labels can repeat, so this is
+    /// what an answer names a choice by.
+    ChoiceId
+);
+string_id!(
     /// One of the Harness's own ids for a Subagent, such as a Claude tool-use id or task id.
     HarnessSubagentId
 );
@@ -177,9 +186,13 @@ pub struct Resolution {
     /// It stays JSON so that the answer to an unknown kind of item still decodes.
     pub answer: Value,
     /// The Device that answered, or `None` when the answer came over the Unix socket or SSH,
-    /// which need no Device, or when nobody answered.
+    /// which need no Device, when a Thread answered, or when nobody did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<DeviceId>,
+    /// The Thread that answered, if one did instead of the user: a parent can answer the
+    /// question of its Delegated thread. A Thread never answers an approval request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
 }
 
 /// The answer to an [`ItemKind::ApprovalRequest`].
@@ -210,9 +223,9 @@ pub enum ApprovalDecision {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QuestionAnswer {
-    /// The user answered.
+    /// The user answered, or the Thread that [`Resolution::thread_id`] names.
     Answered {
-        /// The answer to each of the question's prompts, in the same order.
+        /// One answer to each of the question's prompts.
         answers: Vec<PromptAnswer>,
     },
     /// The user dismissed the question, to reply with a message instead.
@@ -221,13 +234,16 @@ pub enum QuestionAnswer {
     Cancelled,
 }
 
-/// The answer to one [`QuestionPrompt`].
+/// The answer to one [`QuestionPrompt`]. One with no choices and no text skips the prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PromptAnswer {
-    /// The labels of the choices picked.
-    pub choices: Vec<String>,
-    /// The answer the user typed instead of picking a choice, or beside the ones picked.
+    /// The prompt this answers.
+    pub prompt_id: PromptId,
+    /// The choices picked.
+    pub choices: Vec<ChoiceId>,
+    /// The answer typed instead of picking a choice, or beside the ones picked, where
+    /// [`QuestionPrompt::free_text`] allows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other: Option<String>,
 }
@@ -317,6 +333,13 @@ pub enum ItemKind {
         /// What it asks. A Harness can ask several things at once, which are answered
         /// together.
         prompts: Vec<QuestionPrompt>,
+        /// Whether the agent waits for the answer before it goes on. Absent means it does.
+        ///
+        /// Only a blocking question makes the Thread `waiting_on_user` and makes Steady refuse a
+        /// steer. No Harness Stead drives yet sends `false`: it is reserved for native Codex,
+        /// which can ask while it keeps working.
+        #[serde(default = "blocks_by_default")]
+        blocking: bool,
     },
     /// The plan the agent proposes, which [`Patch::SetPlan`] rewrites.
     Plan {
@@ -517,10 +540,12 @@ pub enum ToolKind {
     Other,
 }
 
-/// One thing an [`ItemKind::Question`] asks. The user can always type an answer of their own.
+/// One thing an [`ItemKind::Question`] asks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct QuestionPrompt {
+    /// The id to answer with.
+    pub id: PromptId,
     /// A few words that say what it is about, if the Harness gives any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
@@ -530,17 +555,54 @@ pub struct QuestionPrompt {
     pub choices: Vec<QuestionChoice>,
     /// Whether the user may pick more than one choice.
     pub multi_select: bool,
+    /// Whether the user may type an answer of their own. Some Harnesses only take a choice.
+    pub free_text: bool,
+    /// Whether the prompt can't be skipped.
+    pub required: bool,
+    /// The answer to start from, if the Harness gives one. It is no answer until the user
+    /// sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<PromptDefault>,
+    /// The fewest choices an answer that picks any can have, if there is a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_choices: Option<u32>,
+    /// The most choices an answer can have, if there is a limit. Without
+    /// [`multi_select`](Self::multi_select) it is 1 in any case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_choices: Option<u32>,
+}
+
+/// The answer that a [`QuestionPrompt`] starts from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PromptDefault {
+    /// Text to start from.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// Choices that start out picked.
+    Choices {
+        /// The choices.
+        choices: Vec<ChoiceId>,
+    },
 }
 
 /// An answer a [`QuestionPrompt`] offers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct QuestionChoice {
-    /// The answer, which names it among the prompt's choices.
+    /// The id to answer with.
+    pub id: ChoiceId,
+    /// The answer as the user reads it. Two choices of a prompt can have the same label.
     pub label: String,
     /// What picking it means, if the Harness says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// What picking it would give, such as a mockup or some code, as Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// One thing on an agent's [`ItemKind::TodoList`].
@@ -722,6 +784,10 @@ impl Patch {
         "mark_rewound",
         "unknown",
     ];
+}
+
+fn blocks_by_default() -> bool {
+    true
 }
 
 /// Decodes an item's kind from the fields left over after the item's common fields, keeping

@@ -10,12 +10,12 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, Attachment, CheckpointRef, ContentRef, DeviceId, Entry,
-    EntryBody, HandoffReason, HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason,
-    Item, ItemId, ItemKind, ItemStatus, Items, NoticeLevel, Origin, Patch, ProfileSlug,
-    ProfileSwitch, PromptAnswer, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution,
-    RewindId, SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnId,
-    TurnOutcome,
+    ApprovalAnswer, ApprovalDecision, Attachment, CheckpointRef, ChoiceId, ContentRef, DeviceId,
+    Entry, EntryBody, HandoffReason, HarnessAnchor, HarnessRequestId, HarnessSubagentId,
+    InterruptReason, Item, ItemId, ItemKind, ItemStatus, Items, NoticeLevel, Origin, Patch,
+    ProfileSlug, ProfileSwitch, PromptAnswer, PromptDefault, PromptId, QuestionAnswer,
+    QuestionChoice, QuestionPrompt, Resolution, RewindId, SubagentId, ThreadId, ThreadRelation,
+    Todo, TodoStatus, ToolCallId, ToolKind, TurnId, TurnOutcome,
 };
 
 fn golden_text(name: &str) -> String {
@@ -283,29 +283,67 @@ fn question() {
             request_id: HarnessRequestId::new("req-7f3b"),
             prompts: vec![
                 QuestionPrompt {
+                    id: PromptId::new("1"),
                     header: Some("Database".to_owned()),
-                    text: "Which database should the tests use?".to_owned(),
+                    text: "Which databases should the tests use?".to_owned(),
                     choices: vec![
                         QuestionChoice {
+                            id: ChoiceId::new("sqlite"),
                             label: "SQLite".to_owned(),
                             description: Some("In memory, so nothing to install".to_owned()),
+                            preview: Some("```toml\nurl = \"sqlite::memory:\"\n```".to_owned()),
                         },
                         QuestionChoice {
+                            id: ChoiceId::new("postgres"),
                             label: "Postgres".to_owned(),
                             description: None,
+                            preview: None,
                         },
                     ],
-                    multi_select: false,
+                    multi_select: true,
+                    free_text: false,
+                    required: true,
+                    default: Some(PromptDefault::Choices {
+                        choices: vec![ChoiceId::new("sqlite")],
+                    }),
+                    min_choices: Some(1),
+                    max_choices: Some(2),
                 },
                 QuestionPrompt {
+                    id: PromptId::new("2"),
                     header: None,
                     text: "What should the crate be called?".to_owned(),
                     choices: vec![],
                     multi_select: false,
+                    free_text: true,
+                    required: false,
+                    default: Some(PromptDefault::Text {
+                        text: "stead-store".to_owned(),
+                    }),
+                    min_choices: None,
+                    max_choices: None,
                 },
             ],
+            blocking: true,
         },
     );
+}
+
+#[test]
+fn a_question_blocks_unless_it_says_otherwise() {
+    let blocking = |more: serde_json::Value| {
+        let mut item = json!({ "id": "a", "session_index": 0, "origin": "live",
+            "type": "question", "request_id": "r", "prompts": [] });
+        let more = more.as_object().unwrap().clone();
+        item.as_object_mut().unwrap().extend(more);
+        match serde_json::from_value::<Item>(item).unwrap().kind {
+            ItemKind::Question { blocking, .. } => blocking,
+            other => panic!("expected a question, got {other:?}"),
+        }
+    };
+    assert!(blocking(json!({})));
+    assert!(blocking(json!({ "blocking": true })));
+    assert!(!blocking(json!({ "blocking": false })));
 }
 
 #[test]
@@ -612,6 +650,7 @@ fn resolve_outside_a_turn() {
                 })
                 .unwrap(),
                 device_id: Some(DeviceId::new("01KCRT0000DEVC000000000001")),
+                thread_id: None,
             },
         },
     );
@@ -624,12 +663,14 @@ fn resolve_a_question() {
     let answer = QuestionAnswer::Answered {
         answers: vec![
             PromptAnswer {
-                choices: vec!["SQLite".to_owned()],
+                prompt_id: PromptId::new("1"),
+                choices: vec![ChoiceId::new("sqlite"), ChoiceId::new("postgres")],
                 other: None,
             },
             PromptAnswer {
+                prompt_id: PromptId::new("2"),
                 choices: vec![],
-                other: Some("stead-store".to_owned()),
+                other: Some("stead-log".to_owned()),
             },
         ],
     };
@@ -642,6 +683,40 @@ fn resolve_a_question() {
                 resolution: Resolution {
                     answer: serde_json::to_value(answer).unwrap(),
                     device_id: Some(DeviceId::new("01KCRT0000DEVC000000000001")),
+                    thread_id: None,
+                },
+            },
+        ),
+    );
+}
+
+/// The parent of a Delegated thread answers its question, and skips the second prompt.
+#[test]
+fn resolve_a_question_by_a_thread() {
+    let answer = QuestionAnswer::Answered {
+        answers: vec![
+            PromptAnswer {
+                prompt_id: PromptId::new("1"),
+                choices: vec![ChoiceId::new("postgres")],
+                other: None,
+            },
+            PromptAnswer {
+                prompt_id: PromptId::new("2"),
+                choices: vec![],
+                other: None,
+            },
+        ],
+    };
+    golden(
+        "patch_resolve_question_by_a_thread",
+        patch(
+            41,
+            "01KCRT0000ITEM000000000021",
+            Patch::Resolve {
+                resolution: Resolution {
+                    answer: serde_json::to_value(answer).unwrap(),
+                    device_id: None,
+                    thread_id: Some(ThreadId::new("01KCRT0000THREAD0000000009")),
                 },
             },
         ),
@@ -751,6 +826,7 @@ fn a_snapshot_is_an_array_of_items() {
     answered.resolution = Some(Resolution {
         answer: json!("yes"),
         device_id: None,
+        thread_id: None,
     });
     let snapshot: Items = [rewound, answered].into_iter().collect();
     decodes_to("snapshot_items", &snapshot);
