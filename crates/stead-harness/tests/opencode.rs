@@ -2260,14 +2260,25 @@ fn a_recorded_1x_background_subagents_report_starts_another_turn() {
 /// How opencode 1.19.6 words the report of a background Subagent.
 const REPORT: &str = "<task id=\"ses_child\" state=\"completed\">\n</task>";
 
-/// Adds the report of a background Subagent to a 1.x session.
-fn report_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+/// Adds a user message with one `part`, which may be one the user didn't write, to a 1.x
+/// session.
+fn send_part_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, part: &Value) {
     let message = json!({"role": "user", "time": {"created": time}});
-    let part = json!({"type": "text", "synthetic": true, "text": REPORT});
     home.execute(&format!(
         "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{message}'); \
          INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{part}')"
     ));
+}
+
+/// Adds a message of text that opencode wrote itself to a 1.x session.
+fn add_synthetic_to_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, text: &str) {
+    let part = json!({"type": "text", "synthetic": true, "text": text});
+    send_part_in_1x(home, session, id, time, &part);
+}
+
+/// Adds the report of a background Subagent to a 1.x session.
+fn report_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    add_synthetic_to_1x(home, session, id, time, REPORT);
 }
 
 #[test]
@@ -2597,34 +2608,268 @@ fn a_1x_report_during_a_rejected_step_that_opencode_went_on_after_stays_in_its_t
     check_home(&home.reader());
 }
 
+/// Adds what 1.x stores for a command that runs a Subagent, such as `/review`: a message whose
+/// only part is a `subtask`.
+fn command_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    let part = json!({
+        "type": "subtask", "prompt": "review", "agent": "general", "command": "review",
+    });
+    send_part_in_1x(home, session, id, time, &part);
+}
+
 #[test]
-fn a_1x_prompt_sent_during_a_stopped_step_that_a_later_command_answers_starts_its_own_turn() {
-    let [_, failed] = stopped_outcomes();
+fn a_1x_subtask_command_starts_a_turn_of_its_own() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
     let time = now();
-    prompt_during_a_stopped_step_in_1x(&home, &main, time, &failed);
-    // A command that runs a Subagent wakes opencode with a message that holds no prompt.
-    let message = json!({"role": "user"});
-    let part = json!({"type": "subtask", "prompt": "review", "agent": "general"});
-    let at = time + 10;
-    home.execute(&format!(
-        "INSERT INTO message VALUES ('msg_command', '{main}', {at}, {at}, '{message}'); \
-         INSERT INTO part VALUES ('prt_command', 'msg_command', '{main}', {at}, {at}, '{part}')"
-    ));
-    answer_in_1x(&home, &main, "answer", time + 11);
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 1);
+    let read = home.read(&main);
+    let anchor = read.last().unwrap().event.anchor.clone().unwrap();
+    set_1x_updated(&home, time);
+    assert!(!is_listed_as_being_written(&home, &main));
+
+    command_in_1x(&home, &main, "command", time + 10);
+    set_1x_updated(&home, time);
+    assert!(is_listed_as_being_written(&home, &main));
+    let rest = home.reader().read(&main, Some(&anchor)).unwrap();
+    assert_eq!(shape(&rest), ["turn_started"]);
+
+    answer_in_1x(&home, &main, "reviewed", time + 11);
+    let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [vec!["first"], vec![]]);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    let rest = home.reader().read(&main, Some(&anchor)).unwrap();
+    assert_eq!(
+        shape(&rest),
+        [
+            "turn_started",
+            "assistant_message_started",
+            "assistant_text_delta",
+            "assistant_message_finished",
+            "turn_finished",
+        ]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subtask_command_leaves_a_stopped_turn_its_outcome() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        stop_in_1x(&home, &main, time, &outcome);
+        command_in_1x(&home, &main, "command", time + 10);
+        answer_in_1x(&home, &main, "reviewed", time + 11);
+
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [outcome, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
+}
+
+/// What opencode 1.19.6 adds after the subtask of a command, to have the model go on.
+const SUMMARIZE: &str = "Summarize the task tool output above and continue with your task.";
+
+#[test]
+fn what_opencode_adds_while_it_runs_a_1x_subtask_command_does_not_split_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 1);
+    command_in_1x(&home, &main, "command", time + 10);
+    // The step that runs the subtask, and the message that has the model go on after it.
+    let step = json!({
+        "role": "assistant", "finish": "tool-calls",
+        "time": {"created": time + 11, "completed": time + 12},
+    });
+    say_in_1x(&home, &main, "ran", time + 11, &step);
+    add_synthetic_to_1x(&home, &main, "summarize", time + 13, SUMMARIZE);
+    // A compaction in the middle of the run: its request, its summary and its nudge.
+    let part = json!({"type": "compaction", "auto": true});
+    send_part_in_1x(&home, &main, "compact", time + 14, &part);
+    let summary = json!({
+        "role": "assistant", "finish": "stop", "summary": true,
+        "time": {"created": time + 15, "completed": time + 15},
+    });
+    say_in_1x(&home, &main, "summary", time + 15, &summary);
+    add_synthetic_to_1x(
+        &home,
+        &main,
+        "continue",
+        time + 16,
+        "Continue if you have next steps",
+    );
+    set_1x_updated(&home, time);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    assert!(is_listed_as_being_written(&home, &main));
+
+    answer_in_1x(&home, &main, "reviewed", time + 17);
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subtask_command_sent_while_a_step_ran_stays_in_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    let step = json!({
+        "role": "assistant", "finish": "tool-calls",
+        "time": {"created": time + 1, "completed": time + 3},
+    });
+    say_in_1x(&home, &main, "working", time + 1, &step);
+    command_in_1x(&home, &main, "command", time + 2);
+    answer_in_1x(&home, &main, "reviewed", time + 4);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subtask_command_sent_while_a_step_answered_stays_in_its_turn() {
+    // opencode can record why a step finished before it records that the step ended.
+    for ended in [true, false] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        let step = json!({
+            "role": "assistant", "finish": "stop",
+            "time": {"created": time + 1, "completed": ended.then_some(time + 3)},
+        });
+        say_in_1x(&home, &main, "working", time + 1, &step);
+        command_in_1x(&home, &main, "command", time + 2);
+        set_1x_updated(&home, time);
+
+        // The same run has yet to run the command.
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), [], "ended: {ended}");
+        assert!(is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+
+        home.execute(&format!(
+            "UPDATE message SET data = json_set(data, '$.time.completed', {time} + 3) \
+             WHERE id = 'msg_working'"
+        ));
+        answer_in_1x(&home, &main, "reviewed", time + 4);
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_subtask_command_that_nothing_answers_after_a_stopped_step_leaves_no_turn_open() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        stop_in_1x(&home, &main, time, &outcome);
+        // The command only joined the run that the step then ended.
+        command_in_1x(&home, &main, "command", time + 2);
+        set_1x_updated(&home, time);
+
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), [outcome]);
+        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+        assert!(!is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_subtask_command_sent_while_an_aborted_step_cleaned_up_starts_its_own_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    // opencode is idle once the user stops it, before it records that the step ended.
+    let step = json!({
+        "role": "assistant",
+        "error": {"name": "MessageAbortedError", "data": {"message": "Aborted"}},
+        "time": {"created": time + 1, "completed": time + 40},
+    });
+    say_in_1x(&home, &main, "aborted", time + 1, &step);
+    command_in_1x(&home, &main, "command", time + 20);
+    answer_in_1x(&home, &main, "reviewed", time + 21);
 
     let events = home.read(&main);
     assert_eq!(
-        prompts_by_turn(&events[before..]),
-        [["first"], ["meanwhile"]]
-    );
-    assert_eq!(
         outcomes(&events[before..]),
-        [failed, TurnOutcome::Completed]
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
     check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subtask_command_shows_that_a_subagent_whose_process_died_has_stopped() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    kill_during_the_1x_task_call(&home, 0);
+    assert_eq!(finished(&home, &main), []);
+
+    command_in_1x(&home, &main, "command", now());
+
+    let [(_, outcome)] = &finished(&home, &main)[..] else {
+        panic!("{:?}", shape(&home.read(&main)));
+    };
+    assert_eq!(outcome, &SubagentOutcome::Stopped);
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_prompt_sent_during_a_stopped_step_stays_in_its_turn_before_a_subtask_command() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        prompt_during_a_stopped_step_in_1x(&home, &main, time, &outcome);
+        // The command wakes opencode. The second prompt had only joined the run that ended.
+        command_in_1x(&home, &main, "command", time + 10);
+        set_1x_updated(&home, time);
+
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
+        assert!(is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+
+        answer_in_1x(&home, &main, "reviewed", time + 11);
+        let events = home.read(&main);
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [vec!["first", "meanwhile"], vec![]]
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [outcome, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
 }
 
 #[test]
