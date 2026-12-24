@@ -50,6 +50,9 @@ jobs:
             crates/stead-cli/tests/common/pty.rs
             crates/stead-cli/tests/config.rs
             crates/stead-cli/tests/connect.rs
+            crates/stead-client/src/lib.rs
+            crates/stead-client/tests/keepalive.rs
+            crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database/identity.rs
             crates/stead-daemon/src/hold.rs
             crates/stead-daemon/src/listener.rs
@@ -63,6 +66,7 @@ jobs:
             crates/stead-daemon/tests/durability.rs
             crates/stead-daemon/tests/hold.rs
             crates/stead-daemon/tests/serve.rs
+            crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/upgrade.rs
             crates/stead-harness/src/claude/reader/store.rs
             crates/stead-harness/tests/claude_reader/discover.rs

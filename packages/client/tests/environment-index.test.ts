@@ -46,8 +46,11 @@ function connect() {
 	});
 	/** Takes the client's next connection through the handshake. */
 	const accept = (): InMemorySteadyEnd => {
-		clock.fireNextTimer();
-		const steady = transport.accept();
+		let steady = transport.accept();
+		if (steady === undefined) {
+			clock.fireNextTimer(); // The reconnect backoff.
+			steady = transport.accept();
+		}
 		if (steady === undefined) {
 			throw new Error("expected the client to connect");
 		}

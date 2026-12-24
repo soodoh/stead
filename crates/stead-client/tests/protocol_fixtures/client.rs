@@ -163,7 +163,8 @@ pub fn run(script: &Script) -> Result<(), String> {
                         size,
                     },
             } => client.resize_terminal(*subscription_id, *size),
-            Step::Append { .. }
+            Step::ClientStopsReading
+            | Step::Append { .. }
             | Step::ReplaceThreadLog { .. }
             | Step::ChangeEnvironmentIndex { .. }
             | Step::PruneEnvironmentIndex { .. }
