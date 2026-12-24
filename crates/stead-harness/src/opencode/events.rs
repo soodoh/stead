@@ -37,7 +37,7 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
     let mut waiting = None;
     for message in messages.iter().rev() {
         match turn_part(message) {
-            Some(Body::Report | Body::User(_) | Body::Subtask) => {
+            Some(body) if is_from_user(body) || matches!(body, Body::Report) => {
                 waiting = waiting.max(Some(message.created));
             }
             Some(Body::Assistant(step)) => {
@@ -59,20 +59,20 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
 pub(super) fn last_prompt(messages: &[Message]) -> Option<i64> {
     messages
         .iter()
-        .filter(|message| is_sent(&message.body))
+        .filter(|message| is_from_user(&message.body))
         .map(|message| message.created)
         .max()
 }
 
-/// Whether the user sent the message. A subtask command counts as a prompt everywhere, though it
-/// is told without one.
-fn is_sent(body: &Body) -> bool {
+/// Whether the user sent the message. A 1.x command that runs a Subagent counts as a prompt
+/// everywhere, though it is told without a user message.
+fn is_from_user(body: &Body) -> bool {
     matches!(body, Body::User(_) | Body::Subtask)
 }
 
 /// Whether a message is a prompt or a step of the answer to one.
 fn is_in_turn(body: &Body) -> bool {
-    is_sent(body) || matches!(body, Body::Assistant(_))
+    is_from_user(body) || matches!(body, Body::Assistant(_))
 }
 
 /// The body of a message that belongs to a Turn.
@@ -403,7 +403,7 @@ impl Teller<'_> {
                 });
                 let ends = woken
                     || match next_in_turn {
-                        Some(next) if is_sent(&next.body) => {
+                        Some(next) if is_from_user(&next.body) => {
                             let next_unanswered = run_end
                                 .is_some_and(|end| is_unanswered(end, next.created, later.clone()));
                             // A prompt sent after the user turned a call down starts a Turn of
@@ -422,7 +422,7 @@ impl Teller<'_> {
                         }
                         Some(_) => false,
                         None => {
-                            let unanswered = is_sent(&message.body)
+                            let unanswered = is_from_user(&message.body)
                                 && run_end.is_some_and(|end| message.created < end);
                             self.is_over()
                                 || !self.source.being_written

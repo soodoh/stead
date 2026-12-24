@@ -2260,14 +2260,25 @@ fn a_recorded_1x_background_subagents_report_starts_another_turn() {
 /// How opencode 1.19.6 words the report of a background Subagent.
 const REPORT: &str = "<task id=\"ses_child\" state=\"completed\">\n</task>";
 
-/// Adds the report of a background Subagent to a 1.x session.
-fn report_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+/// Adds a user message with one `part`, which may be one the user didn't write, to a 1.x
+/// session.
+fn send_part_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, part: &Value) {
     let message = json!({"role": "user", "time": {"created": time}});
-    let part = json!({"type": "text", "synthetic": true, "text": REPORT});
     home.execute(&format!(
         "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{message}'); \
          INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{part}')"
     ));
+}
+
+/// Adds a message of text that opencode wrote itself to a 1.x session.
+fn add_synthetic_to_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, text: &str) {
+    let part = json!({"type": "text", "synthetic": true, "text": text});
+    send_part_in_1x(home, session, id, time, &part);
+}
+
+/// Adds the report of a background Subagent to a 1.x session.
+fn report_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    add_synthetic_to_1x(home, session, id, time, REPORT);
 }
 
 #[test]
@@ -2597,17 +2608,13 @@ fn a_1x_report_during_a_rejected_step_that_opencode_went_on_after_stays_in_its_t
     check_home(&home.reader());
 }
 
-/// Adds what 1.x stores for a command that runs as a subtask, such as `/review`: a message
-/// whose only part is the subtask.
+/// Adds what 1.x stores for a command that runs a Subagent, such as `/review`: a message whose
+/// only part is a `subtask`.
 fn command_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
-    let message = json!({"role": "user", "time": {"created": time}});
     let part = json!({
         "type": "subtask", "prompt": "review", "agent": "general", "command": "review",
     });
-    home.execute(&format!(
-        "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{message}'); \
-         INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{part}')"
-    ));
+    send_part_in_1x(home, session, id, time, &part);
 }
 
 #[test]
@@ -2673,16 +2680,6 @@ fn a_1x_subtask_command_leaves_a_stopped_turn_its_outcome() {
 /// What opencode 1.19.6 adds after the subtask of a command, to have the model go on.
 const SUMMARIZE: &str = "Summarize the task tool output above and continue with your task.";
 
-/// Adds a message of text that opencode wrote itself to a 1.x session.
-fn add_synthetic_to_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, text: &str) {
-    let message = json!({"role": "user", "time": {"created": time}});
-    let part = json!({"type": "text", "synthetic": true, "text": text});
-    home.execute(&format!(
-        "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{message}'); \
-         INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{part}')"
-    ));
-}
-
 #[test]
 fn what_opencode_adds_while_it_runs_a_1x_subtask_command_does_not_split_its_turn() {
     let home = Home::recorded(V1);
@@ -2700,13 +2697,8 @@ fn what_opencode_adds_while_it_runs_a_1x_subtask_command_does_not_split_its_turn
     say_in_1x(&home, &main, "ran", time + 11, &step);
     add_synthetic_to_1x(&home, &main, "summarize", time + 13, SUMMARIZE);
     // A compaction in the middle of the run: its request, its summary and its nudge.
-    let request = json!({"role": "user", "time": {"created": time + 14}});
     let part = json!({"type": "compaction", "auto": true});
-    let at = time + 14;
-    home.execute(&format!(
-        "INSERT INTO message VALUES ('msg_compact', '{main}', {at}, {at}, '{request}'); \
-         INSERT INTO part VALUES ('prt_compact', 'msg_compact', '{main}', {at}, {at}, '{part}')"
-    ));
+    send_part_in_1x(&home, &main, "compact", time + 14, &part);
     let summary = json!({
         "role": "assistant", "finish": "stop", "summary": true,
         "time": {"created": time + 15, "completed": time + 15},
