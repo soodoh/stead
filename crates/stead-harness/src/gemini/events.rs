@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::chat::{self, Chat, ChatFile, Lineage, Project, timestamp};
+use super::chat::{self, ChatFile, Lineage, Project, timestamp};
+use super::replay::Chat;
 use super::tools;
 use crate::command::{Attachment, ContentBlock};
 use crate::event::{
@@ -15,7 +16,7 @@ use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
 /// What Gemini CLI writes as the model's reply when a response was cut short.
-const INTERRUPTED: &str = "[The previous response was interrupted before it completed.]";
+pub(super) const INTERRUPTED: &str = "[The previous response was interrupted before it completed.]";
 
 /// How the notices start that Gemini CLI logs when it stops without an answer.
 const STOPPED: &[&str] = &[
@@ -602,7 +603,7 @@ impl Mapper<'_> {
 }
 
 /// The parts of a message's content, which is a string, a part or a list of them.
-fn parts(content: &Value) -> Vec<Value> {
+pub(super) fn parts(content: &Value) -> Vec<Value> {
     match content {
         Value::Null => Vec::new(),
         Value::String(text) => vec![serde_json::json!({ "text": text })],
@@ -617,7 +618,7 @@ fn parts(content: &Value) -> Vec<Value> {
 /// Gemini CLI gives such a call the id `<tool>-<ms>-<random hex>` and adds it to the reply before
 /// it, or to an empty one of its own when it logged a notice since. A cancelled call of the model
 /// can have `<tool>-<ms>-<index>`.
-fn is_by_slash_command(call: &Value) -> bool {
+pub(super) fn is_by_slash_command(call: &Value) -> bool {
     let (Some(id), Some(name)) = (call["id"].as_str(), call["name"].as_str()) else {
         return false;
     };
@@ -650,12 +651,6 @@ pub(super) fn is_for_user_only(message: &Value) -> bool {
         }
         _ => true,
     }
-}
-
-/// Whether a message is a prompt that Gemini CLI takes for a command when it resumes the session,
-/// and so leaves out of its history.
-pub(super) fn is_left_out_on_resume(message: &Value) -> bool {
-    message["type"] == "user" && text(&message["content"]).trim().starts_with(['/', '?'])
 }
 
 /// Whether a `functionCall` stands for a call that is logged under another id. It has no id, or

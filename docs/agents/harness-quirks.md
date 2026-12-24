@@ -228,17 +228,24 @@ agy speaks ACP v1 only.
 
 Read in the published packages. The versions are the ones that were read, not the first to behave like this.
 
-- **Sessions:** the reader supports 0.65.0 and newer (owner decision in [#219](https://github.com/soodoh/stead/issues/219)). Older versions log a changed history as `$set.messages`, a list of every message. 0.65.0 and newer log a `$patch` or `$rewindTo` instead, and never write a list. **[docs]** 0.62.0, 0.65.0, 0.70.0, 0.74.1
+- **Sessions:** versions before 0.65.0 log a changed history as `$set.messages`, a list of every message. 0.65.0 and newer log a `$patch` or `$rewindTo` instead, and never write a list. **[docs]** 0.62.0, 0.65.0, 0.70.0, 0.74.1
 - **Sessions:** a newer version that resumes a `.json` session goes on in a `.jsonl` beside it and leaves the `.json` there. **[docs]** 0.65.0, 0.74.1
 - **Sessions:** every info, warning and error line that the UI shows is logged as a message of that type, also those of slash commands and outside a Turn. **[docs]** 0.74.1
 - **Sessions:** a request that fails or that the user stops is taken back: the log first gets the prompt, then its removal, then the error. A stopped one takes back everything since the user's prompt. A request that sends tool results and fails is not taken back. **[docs]** 0.65.0, 0.70.0, 0.74.1
 - **Sessions:** once the user declined every call of a reply, the reply is taken back and its prompt stays. **[docs]** 0.65.0, 0.70.0, 0.74.1
 - **Sessions:** a removal is logged as `$rewindTo` when nothing else changed, and otherwise as a `$patch` with `removeIds`. The first one after an answer is a `$patch`, because replies are logged as a string and compared as parts. **[docs]** 0.65.0, 0.70.0, 0.74.1
 - **Sessions:** whenever Gemini CLI writes a change to its history, it also removes the notices and errors logged so far, which the model never sees. That doesn't take anything back. **[docs]** 0.65.0, 0.70.0, 0.74.1
-- **Sessions:** to shorten old tool results, 0.65.0 to 0.68.0 log the whole history again under new ids and remove the old messages. Since 0.69.0 the ids stay. A compression that only shortens results still does it in 0.74.1. **[docs]**
+- **Sessions:** to shorten old tool results, 0.65.0 to 0.68.0 log the whole history again under new ids and remove the old messages. Since 0.69.0 the messages keep their ids and get the shorter content in a `$patch`. A compression that only shortens results still logs everything again in 0.74.1. **[tested]** 0.65.0, 0.74.1; **[docs]** 0.68.0, 0.69.0 and for the compression
+- **Sessions:** both ways merge messages of one side that follow each other, under the first one's id (or a new one before 0.69.0), and remove the others. The first message of a main session, `<session_context>`, so takes in the first prompt, or the summary after a compression. The next start writes `<session_context>` anew without them. **[tested]** 0.65.0, 0.74.1
+- **Sessions:** a compression removes everything but `<session_context>`, and logs a user message with the summary, the reply "Got it. Thanks for the additional context!" and copies of the latest messages under new ids. **[tested]** 0.65.0, 0.74.1
+- **Sessions:** `/rewind` logs a `$rewindTo` for the chosen message and then removes `<session_context>`. **[tested]** 0.65.0, 0.74.1. When nothing else is left, that is a second `$rewindTo`. **[tested]** 0.74.1
+- **Sessions:** loading a checkpoint (`/resume resume <tag>`, `/restore`) logs the history that it holds under new ids, and removes all that was there, also when the checkpoint is of another session. **[tested]** 0.65.0, 0.74.1 for `/resume`; **[docs]** 0.74.1 for `/restore`
+- **Sessions:** an `AfterAgent` hook that clears the context starts a second log with the same session id. **[tested]** 0.74.1; **[docs]** 0.65.0
+- **Sessions:** a reply is logged without HTML comments, invisible characters and the space around it. Its copies and updates have them. **[tested]** 0.74.1
 - **Sessions:** a slash command's tool call has the id `<tool>-<ms>-<random hex>`. It is added to the last message if that is a reply, and otherwise gets an empty reply of its own, such as after a notice. **[docs]** 0.65.0, 0.74.1
 - **Sessions:** a reply is checked before it is logged, so no error follows the text of one that was cut off. **[docs]** 0.65.0, 0.74.1
 - **Subagents:** the call of a Subagent that the user cancelled has no `agentId`, so only the time in the Subagent's log ties the two together. **[docs]** 0.74.1
+- **Subagents:** a compression in a Subagent logs no new messages. It writes the summary, its answer and the latest messages over the first messages of the log, by position, and removes the rest. The next one leaves the answer as it is. **[tested]** 0.74.1, by calling its code with a scripted summary; **[docs]** 0.65.0
 
 ## Generic ACP
 

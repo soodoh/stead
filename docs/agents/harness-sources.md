@@ -5,9 +5,9 @@ Where the code or schema that settles a question about a **Harness** is, and how
 ## Every harness
 
 - **Read the version you care about**, the fixtures' or the one you're driving. `npm pack <package>@<version>` in a new temporary directory, then `tar xzf *.tgz`, reads a package without installing it.
-- **Record with xtask where it can.** The module docs of [`record.rs`](../../xtask/src/record.rs) (`cargo xtask record-harness`, and Claude), [`record_codex.rs`](../../xtask/src/record_codex.rs), [`record_copilot.rs`](../../xtask/src/record_copilot.rs) and [`record_opencode.rs`](../../xtask/src/record_opencode.rs) say what each one needs.
+- **Record with xtask where it can.** The module docs of [`record.rs`](../../xtask/src/record.rs) (`cargo xtask record-harness`, and Claude), [`record/gemini.rs`](../../xtask/src/record/gemini.rs), [`record_codex.rs`](../../xtask/src/record_codex.rs), [`record_copilot.rs`](../../xtask/src/record_copilot.rs) and [`record_opencode.rs`](../../xtask/src/record_opencode.rs) say what each one needs.
 - **Isolate a run by hand** with a throwaway `HOME`, a cleared environment (`env -i PATH="$PATH" HOME=…`) and a working directory outside every repo. A harness otherwise picks up the user's skills and instructions, and they land in the recording.
-- **Scrubber.** A committed fixture must come out of [`scrub.rs`](../../xtask/src/scrub.rs) unchanged. Only the recorders run it, so a fixture made any other way has to be in that form already: ids numbered, and, except in Codex's and Copilot's session files, timestamps and `_ms` or `Ms` durations blanked. Check with `cargo nextest run -p xtask -E 'test(scrubbed)'`.
+- **Scrubber.** A committed fixture must come out of [`scrub.rs`](../../xtask/src/scrub.rs) unchanged. Only the recorders run it, so a fixture made any other way has to be in that form already: ids numbered, and, except in Codex's, Copilot's and Gemini CLI's session files, timestamps and `_ms` or `Ms` durations blanked. Check with `cargo nextest run -p xtask -E 'test(scrubbed)'`.
 - **SQLite in a real home.** A plain read-only open of a WAL database leaves `-wal` and `-shm` files beside it. Open `file:<path>?immutable=1` instead. That skips whatever is still in an existing `-wal`, so to see it, copy the database and its `-wal` to a temporary directory and open the copy.
 
 ## Research branches
@@ -46,7 +46,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 
 - **Source:** npm `@google/gemini-cli-core`, under `dist/src/`. For its callers in the UI, the `bundle/` of `@google/gemini-cli`.
 - **Run:** `GEMINI_API_KEY` and `GEMINI_MODEL`. A headless run in a throwaway `HOME` also needs `GEMINI_CLI_TRUST_WORKSPACE=true`.
-- **No key** (0.74.1): point `GOOGLE_GEMINI_BASE_URL` at a fake server that answers `streamGenerateContent` with SSE, set any `GEMINI_API_KEY`, and write `{"security":{"auth":{"selectedType":"gemini-api-key"}}}` to `~/.gemini/settings.json`. Without that file it fails with "Invalid auth method selected".
+- **No key** (0.65.0, 0.74.1): point `GOOGLE_GEMINI_BASE_URL` at a fake server that answers `streamGenerateContent` with SSE, set any `GEMINI_API_KEY`, and write `{"security":{"auth":{"selectedType":"gemini-api-key"}}}` to `~/.gemini/settings.json`. Without that file it fails with "Invalid auth method selected".
 
 ## opencode
 

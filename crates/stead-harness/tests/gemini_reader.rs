@@ -336,7 +336,7 @@ fn what_a_rewind_removed_is_not_read() {
 }
 
 #[test]
-fn patches_are_applied_as_gemini_applies_them() {
+fn a_patch_changes_the_order_of_what_was_said_and_nothing_else() {
     let home = Home::new();
     home.log(
         "work/chats/session-a.jsonl",
@@ -344,21 +344,22 @@ fn patches_are_applied_as_gemini_applies_them() {
             header("a"),
             user("1", "first"),
             gemini("2", "one"),
-            user("3", "drop me"),
+            user("3", "left out"),
             gemini("4", "two"),
+            // Gemini CLI logs what it now sends the model, which isn't what was said.
             json!({ "$patch": {
-                "updates": [{ "id": "2", "content": [{ "text": "edited" }] }],
+                "updates": [{ "id": "2", "content": [{ "text": "rewritten" }] }],
                 "removeIds": ["3"],
                 "orderIds": ["4", "2"],
             } }),
-            json!({ "$patch": { "id": "4", "content": "single" } }),
+            json!({ "$patch": { "id": "4", "content": "rewritten too" } }),
             json!("not a record"),
         ],
     );
 
     assert_eq!(
         said(&home.read("a")),
-        ["user first", "gemini single", "gemini edited"]
+        ["user first", "gemini two", "user left out", "gemini one"]
     );
 }
 
@@ -2135,6 +2136,500 @@ fn a_rewind_to_a_message_the_log_never_held_removes_everything() {
     home.log("work/chats/session-a.jsonl", &records);
 
     assert_eq!(said(&home.read("a")), ["user again"]);
+}
+
+/// The environment message, which starts every history of a main session under the same id.
+const CONTEXT: &str = "<session_context>\nThis is the Gemini CLI.\n</session_context>";
+const SUMMARY: &str = "<state_snapshot>what happened</state_snapshot>";
+const ANSWER: &str = "Got it. Thanks for the additional context!";
+
+/// An update of a `$patch` that gives the message `id` these texts.
+fn update(id: &str, texts: &[&str]) -> Value {
+    let parts: Vec<Value> = texts.iter().map(|text| json!({ "text": text })).collect();
+    json!({ "id": id, "content": parts })
+}
+
+fn patch(updates: &[Value], removed: &[&str]) -> Value {
+    json!({ "$patch": { "updates": updates, "removeIds": removed } })
+}
+
+fn result(id: &str, call: &str, output: &str) -> Value {
+    json!({ "id": id, "timestamp": "2026-12-23T10:00:03.000Z", "type": "user",
+        "content": [response(call, "output", output)] })
+}
+
+/// What `log` reads as.
+fn read(log: &[Value]) -> Vec<SessionEvent> {
+    let home = Home::new();
+    home.log("work/chats/session-a.jsonl", log);
+    home.read("a")
+}
+
+/// A first Turn whose prompt Gemini CLI merges into the environment message when it shortens what
+/// the tool returned. The two parts are the Turn and what that logs.
+fn shortened() -> (Vec<Value>, Value) {
+    let mut call = calling("g1", "c1", "success");
+    call["toolCalls"][0]["result"] = json!([response("c1", "output", "a long output")]);
+    let turn = vec![
+        header("a"),
+        user("env", CONTEXT),
+        shown_as("p1", "expanded", json!({ "text": "/review" })),
+        call,
+        result("r1", "c1", "a long output"),
+        gemini("g2", "one"),
+    ];
+    let shorter = response("c1", "output", "a [Tool output collapsed]");
+    let shortened = patch(
+        &[
+            update("env", &[CONTEXT, "expanded"]),
+            json!({ "id": "g1", "content": [
+                { "functionCall": { "id": "c1", "name": "run_shell_command", "args": {} } },
+            ], "toolCalls": [{ "id": "c1", "result": [shorter] }] }),
+            json!({ "id": "r1", "content": [shorter] }),
+            // Replies are logged without comments and the space around them.
+            update("g2", &["one<!-- note -->\n"]),
+        ],
+        &["p1"],
+    );
+    (turn, shortened)
+}
+
+#[test]
+fn shortening_what_tools_returned_changes_nothing_that_was_said() {
+    let (turn, shortened) = shortened();
+    let before = read(&turn);
+    let log = [turn, vec![shortened]].concat();
+    assert_eq!(read(&log), before);
+
+    let home = Home::new();
+    home.log("work/chats/session-a.jsonl", &log);
+    let prompt = Anchor::gemini_message_id("p1");
+    let rest = home
+        .reader()
+        .read(&NativeSessionId::new("a"), Some(&prompt));
+    assert_eq!(rest.unwrap(), before[2..]);
+}
+
+#[test]
+fn a_prompt_merged_into_the_environment_message_outlives_it() {
+    let (turn, shortened) = shortened();
+    let before = read(&turn);
+    let log = [turn, vec![shortened]].concat();
+    let fresh = "<session_context>\nThis is the Gemini CLI, a day later.\n</session_context>";
+    let later: [(&str, Vec<Value>); 3] = [
+        ("resume", vec![patch(&[update("env", &[fresh])], &[])]),
+        (
+            "compression",
+            vec![
+                rebuilt("s", "user", SUMMARY),
+                rebuilt("k", "gemini", ANSWER),
+                patch(&[update("env", &[fresh])], &["g1", "r1", "g2"]),
+            ],
+        ),
+        (
+            "rewind to a later prompt",
+            vec![
+                user("p2", "no"),
+                gemini("g3", "two"),
+                json!({ "$rewindTo": "p2" }),
+                patch(&[], &["env"]),
+            ],
+        ),
+    ];
+    for (name, records) in later {
+        let log = [log.clone(), records].concat();
+        assert_eq!(read(&log), before, "{name}");
+
+        // Rewinding to all that is left removes the summary and the environment message at last.
+        if name == "compression" {
+            let rewound = [json!({ "$rewindTo": "s" }), json!({ "$rewindTo": "env" })];
+            assert_eq!(read(&[&log[..], &rewound].concat()), before, "{name}");
+        }
+        let next = [log, vec![user("p3", "next"), gemini("g4", "three")]].concat();
+        assert_eq!(
+            said(&read(&next)),
+            ["user /review", "gemini one", "user next", "gemini three"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn shortening_after_a_compression_keeps_what_was_said_since() {
+    let mut log = vec![
+        header("a"),
+        user("env", CONTEXT),
+        user("p1", "first"),
+        gemini("g1", "one"),
+        user("p2", "second"),
+        gemini("g2", "two"),
+    ];
+    log.extend(compression(
+        "s",
+        &[
+            rebuilt("p2b", "user", "second"),
+            rebuilt("g2b", "gemini", "two"),
+        ],
+        &["p1", "g1", "p2", "g2"],
+    ));
+    log.extend([
+        user("p3", "third"),
+        calling("g3", "c", "success"),
+        result("r3", "c", "a long output"),
+        gemini("g4", "three"),
+    ]);
+    let before = read(&log);
+    let all = [
+        "user first",
+        "gemini one",
+        "user second",
+        "gemini two",
+        "user third",
+        "gemini three",
+    ];
+    assert_eq!(said(&before), all);
+
+    // The environment message takes in the summary after it.
+    log.push(patch(
+        &[
+            update("env", &[CONTEXT, SUMMARY]),
+            json!({ "id": "r3", "content": [response("c", "output", "a")] }),
+        ],
+        &["s"],
+    ));
+    assert_eq!(read(&log), before);
+
+    let resumed = [log.clone(), vec![patch(&[update("env", &[CONTEXT])], &[])]].concat();
+    assert_eq!(read(&resumed), before);
+
+    let rewound = [json!({ "$rewindTo": "p3" }), patch(&[], &["env"])];
+    assert_eq!(said(&read(&[&log[..], &rewound].concat())), all[..4]);
+
+    let again = [
+        rebuilt("t", "user", "<state_snapshot>more</state_snapshot>"),
+        rebuilt("t-ack", "gemini", ANSWER),
+        rebuilt("p3b", "user", "third"),
+        patch(
+            &[update("env", &[CONTEXT])],
+            &["s-ack", "p2b", "g2b", "p3", "g3", "r3", "g4"],
+        ),
+    ];
+    assert_eq!(read(&[&log[..], &again].concat()), before);
+}
+
+#[test]
+fn a_history_written_again_with_merged_messages_keeps_what_was_said() {
+    // Gemini CLI 0.65.0 writes the whole history again to shorten it, with the environment message
+    // and the prompt after it as one.
+    let copy = |id: &str, texts: &[&str]| {
+        let mut message = update(id, texts);
+        message["type"] = json!("user");
+        message
+    };
+    let mut log = vec![
+        header("a"),
+        user("env", CONTEXT),
+        user("p1", "first"),
+        gemini("g1", "one"),
+    ];
+    let before = read(&log);
+    log.extend(rewritten(
+        &[
+            copy("env-b", &[CONTEXT, "first"]),
+            rebuilt("g1b", "gemini", "one<!-- note -->\n"),
+        ],
+        &["env", "p1", "g1"],
+    ));
+    assert_eq!(read(&log), before);
+
+    // Resuming leaves the merged message out and starts with the environment message again.
+    log.extend([
+        user("env", CONTEXT),
+        json!({ "$patch": { "removeIds": ["env-b"], "orderIds": ["env", "g1b"] } }),
+    ]);
+    assert_eq!(read(&log), before);
+
+    // A compression, after which the summary is merged the same way, and a resume.
+    log.extend([user("p2", "second"), gemini("g2", "two")]);
+    let before = read(&log);
+    log.extend(compression("s", &[], &["g1b", "p2", "g2"]));
+    log.extend(rewritten(
+        &[
+            copy("env-c", &[CONTEXT, SUMMARY]),
+            rebuilt("kc", "gemini", ANSWER),
+        ],
+        &["env", "s", "s-ack"],
+    ));
+    log.extend([
+        user("env", CONTEXT),
+        json!({ "$patch": { "removeIds": ["env-c"], "orderIds": ["env", "kc"] } }),
+    ]);
+    assert_eq!(read(&log), before);
+    log.extend([user("p3", "third"), gemini("g3", "three")]);
+    let before = read(&log);
+    log.extend(rewritten(
+        &[
+            copy("env-d", &[CONTEXT]),
+            rebuilt("kd", "gemini", ANSWER),
+            rebuilt("p3d", "user", "third"),
+            rebuilt("g3d", "gemini", "three"),
+        ],
+        &["env", "kc", "p3", "g3"],
+    ));
+    assert_eq!(read(&log), before);
+}
+
+/// The log of a Subagent that was compressed after a hint, up to the compression, which writes the
+/// summary and the latest messages over its first messages.
+fn compressed_subagent() -> Vec<Value> {
+    let mut nested = calling("g2", "c2", "success");
+    nested["toolCalls"][0]["agentId"] = json!("c");
+    let call = |id: &str| json!({ "functionCall": { "id": id, "name": "glob", "args": {} } });
+    vec![
+        header("b"),
+        user("t", "research X"),
+        calling("g1", "c1", "success"),
+        result("r1", "c1", "found"),
+        nested,
+        result("r2", "c2", "found more"),
+        gemini("g3", "half done"),
+        user("h", "also Y"),
+        calling("g4", "c4", "success"),
+        patch(
+            &[
+                update("t", &[SUMMARY]),
+                update("g1", &[ANSWER]),
+                update("r1", &["also Y"]),
+                json!({ "id": "g2", "content": [call("c4")] }),
+            ],
+            &["r2", "g3", "h", "g4"],
+        ),
+    ]
+}
+
+#[test]
+fn a_compressed_subagent_keeps_its_task_and_conversation() {
+    let home = Home::new();
+    let read = |log: &[Value]| {
+        home.log("work/chats/a/b.jsonl", log);
+        home.read("b")
+    };
+    let mut naming = calling("2", "call-b", "success");
+    naming["toolCalls"][0]["agentId"] = json!("b");
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[header("a"), user("1", "go"), naming],
+    );
+    home.log(
+        "work/chats/a/c.jsonl",
+        &[header("c"), user("n", "look closer")],
+    );
+    let mut log = compressed_subagent();
+    let before = read(&log[..log.len() - 1]);
+    assert_eq!(said(&before), ["user research X", "gemini half done"]);
+
+    assert_eq!(read(&log), before);
+    // The Subagent that a removed call names is still one of the session's.
+    let found = home.reader().discover().unwrap();
+    let ids: Vec<&str> = found.iter().map(|it| it.session_id.as_str()).collect();
+    assert_eq!(ids, ["a", "b", "c"]);
+
+    // The next compression changes the summary but not its answer.
+    log.extend([
+        result("r4", "c4", "found Y"),
+        gemini("g5", "nearly done"),
+        user("h2", "and Z"),
+    ]);
+    let before = read(&log);
+    log.push(patch(
+        &[
+            update("t", &["<state_snapshot>more</state_snapshot>"]),
+            update("r1", &["and Z"]),
+        ],
+        &["g2", "r4", "g5", "h2"],
+    ));
+    assert_eq!(read(&log), before);
+
+    // A message whose id now stands for a later one takes back that one.
+    log.push(json!({ "$rewindTo": "r1" }));
+    log.push(gemini("g6", "done"));
+    assert_eq!(
+        said(&read(&log)),
+        [
+            "user research X",
+            "gemini half done",
+            "gemini nearly done",
+            "gemini done"
+        ]
+    );
+}
+
+#[test]
+fn a_loaded_checkpoint_takes_back_what_came_after_it() {
+    let turns = vec![
+        header("a"),
+        user("env", CONTEXT),
+        user("p1", "first"),
+        gemini("g1", "one"),
+        shown_line("n", "info", "Conversation checkpoint saved with tag: x."),
+        user("p2", "second"),
+        gemini("g2", "two"),
+    ];
+    let checkpoint = |prompt: &str, reply: &str, removed: &[&str]| {
+        let mut first = update("envc", &[CONTEXT, prompt]);
+        first["type"] = json!("user");
+        [
+            rewritten(&[first, rebuilt("gc", "gemini", reply)], removed),
+            vec![user("p3", "third")],
+        ]
+        .concat()
+    };
+
+    let all = ["env", "p1", "g1", "n", "p2", "g2"];
+    let log = [&turns[..], &checkpoint("first", "one\n", &all)].concat();
+    assert_eq!(
+        said(&read(&log)),
+        ["user first", "gemini one", "user third"]
+    );
+
+    // It is older than a compression.
+    let mut compressed = turns.clone();
+    compressed.extend(compression("s", &[], &["p1", "g1", "n", "p2", "g2"]));
+    let log = [
+        compressed,
+        checkpoint("first", "one\n", &["env", "s", "s-ack"]),
+    ]
+    .concat();
+    assert_eq!(
+        said(&read(&log)),
+        ["user first", "gemini one", "user third"]
+    );
+
+    // It is of another conversation.
+    let log = [turns, checkpoint("other", "else", &all)].concat();
+    assert_eq!(
+        said(&read(&log)),
+        ["user other", "gemini else", "user third"]
+    );
+}
+
+#[test]
+fn a_session_whose_context_a_hook_cleared_is_read_from_all_its_logs() {
+    let home = Home::new();
+    let mut later = header("a");
+    later["startTime"] = json!("2026-12-23T10:05:00.000Z");
+    // A cleared context starts a new log of the same session.
+    home.log(
+        "work/chats/session-2026-12-23T10-00-a.jsonl",
+        &[
+            header("a"),
+            user("env", CONTEXT),
+            user("p1", "first"),
+            gemini("g1", "one"),
+        ],
+    );
+    home.log(
+        "work/chats/session-2026-12-23T10-05-a.jsonl",
+        &[
+            later,
+            user("env", CONTEXT),
+            at(
+                "10:05:01",
+                shown_as("p2", "keep going", json!({ "text": "first" })),
+            ),
+            at("10:05:02", gemini("g2", "two")),
+        ],
+    );
+
+    let events = home.read("a");
+
+    assert_eq!(said(&events), ["user first", "gemini one", "gemini two"]);
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+    let found = home.reader().discover().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].created_at,
+        Some(Timestamp::from_unix_millis(1_798_020_000_000))
+    );
+}
+
+#[test]
+fn a_command_that_runs_after_a_compression_is_told() {
+    // Its call is added to the last message, which is a copy or the answer to the summary.
+    for copies in [
+        vec![],
+        vec![
+            rebuilt("p1b", "user", "first"),
+            rebuilt("g1b", "gemini", "one"),
+        ],
+    ] {
+        let mut log = vec![header("a"), user("p1", "first"), gemini("g1", "one")];
+        log.extend(compression("s", &copies, &["p1", "g1"]));
+        let last = copies.last().cloned();
+        let mut last = last.unwrap_or_else(|| rebuilt("s-ack", "gemini", ANSWER));
+        last["toolCalls"] = json!([slash_command_call("save_memory", json!({}))]);
+        log.push(last);
+
+        let events = read(&log);
+
+        assert_eq!(said(&events), ["user first", "gemini one"]);
+        assert!(
+            lines(&events).contains(&r#"call save_memory Other "save_memory""#.to_owned()),
+            "{events:#?}"
+        );
+        assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+    }
+}
+
+#[test]
+fn what_gemini_fills_an_empty_message_with_was_not_said() {
+    let mut thinking = gemini("g2", "");
+    thinking["thoughts"] = json!([{ "subject": "", "description": "hm" }]);
+    let log = [
+        header("a"),
+        user("p1", "go"),
+        calling("g1", "c", "success"),
+        result("r1", "c", "ok"),
+        thinking,
+        user("p2", ""),
+    ];
+    let before = read(&log);
+    let filled = patch(
+        &[
+            update(
+                "g2",
+                &["[The previous response was interrupted before it completed.]"],
+            ),
+            update("p2", &["Please continue."]),
+        ],
+        &[],
+    );
+    assert_eq!(read(&[&log[..], &[filled]].concat()), before);
+}
+
+#[test]
+fn a_file_that_a_tool_returned_merges_into_its_result() {
+    let image = json!({ "inlineData": { "mimeType": "image/png", "data": "AA==" } });
+    let received = "Binary content received. Proceeding with analysis.";
+    let mut noted = rebuilt("k", "gemini", received);
+    noted["content"][0]["thought"] = json!(true);
+    noted["thoughts"] = json!([]);
+    let log = [
+        header("a"),
+        user("p1", "look"),
+        calling("g1", "c", "success"),
+        result("r1", "c", "a file"),
+        noted,
+        json!({ "id": "i", "type": "info", "content": [image] }),
+        gemini("g2", "a cat"),
+    ];
+    let before = read(&log);
+    let merged = json!({ "id": "r1", "content": [response("c", "output", "a file"), image] });
+
+    assert_eq!(
+        read(&[&log[..], &[patch(&[merged], &["k", "i"])]].concat()),
+        before
+    );
 }
 
 #[test]

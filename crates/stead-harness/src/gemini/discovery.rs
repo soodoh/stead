@@ -8,8 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use super::chat::{self, Chat, ChatFile, Lineage, Project, Session, timestamp};
+use super::chat::{self, ChatFile, Lineage, Project, Session};
 use super::events;
+use super::replay::Chat;
 use crate::event::{NativeSessionId, SubagentScope};
 use crate::reader::{DiscoveredSession, FlagReason, ParentLink, ReaderError};
 
@@ -92,7 +93,7 @@ pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredS
         .collect()
 }
 
-/// The Subagents that a rewind took back.
+/// The Subagents that Gemini CLI took back.
 fn taken_back<'a>(
     sessions: &BTreeMap<&'a str, Found<'_>>,
     owners: &HashMap<String, &str>,
@@ -136,7 +137,7 @@ fn describe(id: &str, session: &Session<'_>) -> DiscoveredSession {
             .filter(|title| !title.is_empty())
             .map(str::to_owned);
     }
-    discovered.created_at = chat.metadata.get("startTime").and_then(timestamp);
+    discovered.created_at = chat.started_at();
     discovered.updated_at = chat.updated_at();
     discovered
 }
