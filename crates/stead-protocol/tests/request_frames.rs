@@ -7,7 +7,9 @@ use stead_protocol::request::{
     ErrorCode, Outcome, Page, Request, RequestBody, RequestError, Response, ResponseBody,
     ViewedObject,
 };
-use stead_protocol::settings::SettingsStatus;
+use stead_protocol::settings::{
+    SecretText, SettingsEdit, SettingsRevision, SettingsScope, SettingsStatus,
+};
 
 /// Asserts that `frame` is exactly `golden` on the wire, both ways.
 fn assert_golden(frame: ControlFrame, golden: Value) {
@@ -120,6 +122,169 @@ fn a_settings_schema_request_is_answered_with_the_schema() {
             "id": 7,
             "result": { "type": "settings_schema", "schema": schema },
         }),
+    );
+}
+
+/// Asserts what `body` is on the wire, and whether it mutates.
+#[track_caller]
+fn assert_request(body: RequestBody, mutates: bool, golden: Value) {
+    assert_eq!(body.mutates(), mutates);
+    assert_golden(
+        ControlFrame::Request(Request {
+            id: 7,
+            client_request_id: None,
+            body,
+        }),
+        json!({ "type": "request", "id": 7, "body": golden }),
+    );
+}
+
+#[track_caller]
+fn assert_result(result: ResponseBody, golden: Value) {
+    assert_golden(
+        ControlFrame::Response(Response {
+            id: 7,
+            outcome: Outcome::Result(result),
+        }),
+        json!({ "type": "response", "id": 7, "result": golden }),
+    );
+}
+
+#[test]
+fn the_settings_are_read_and_changed_by_revision() {
+    let revision = || SettingsRevision::new("5f2b");
+    assert_request(
+        RequestBody::SettingsText,
+        false,
+        json!({ "type": "settings_text" }),
+    );
+    assert_result(
+        ResponseBody::SettingsText {
+            revision: revision(),
+            text: "keep_awake = true".to_owned(),
+        },
+        json!({ "type": "settings_text", "revision": "5f2b", "text": "keep_awake = true" }),
+    );
+    assert_request(
+        RequestBody::SettingsReplace {
+            base: revision(),
+            text: "# none".to_owned(),
+        },
+        true,
+        json!({ "type": "settings_replace", "base": "5f2b", "text": "# none" }),
+    );
+    assert_result(
+        ResponseBody::SettingsWritten {
+            revision: revision(),
+        },
+        json!({ "type": "settings_written", "revision": "5f2b" }),
+    );
+    let key = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    assert_request(
+        RequestBody::SettingsEdit {
+            base: revision(),
+            edits: vec![
+                SettingsEdit::Set {
+                    scope: SettingsScope::Environment,
+                    key: key(&["archive", "after_days"]),
+                    value: json!(3),
+                },
+                SettingsEdit::Clear {
+                    scope: SettingsScope::Project {
+                        repo_path: "/code/stead".to_owned(),
+                    },
+                    key: key(&["archive"]),
+                },
+                SettingsEdit::AddProfile {
+                    slug: "work".to_owned(),
+                },
+                SettingsEdit::RenameProfile {
+                    from: "work".to_owned(),
+                    to: "job".to_owned(),
+                },
+                SettingsEdit::Set {
+                    scope: SettingsScope::Profile {
+                        slug: "job".to_owned(),
+                    },
+                    key: key(&["args"]),
+                    value: json!(["-v"]),
+                },
+                SettingsEdit::RemoveProfile {
+                    slug: "old".to_owned(),
+                },
+            ],
+        },
+        true,
+        json!({
+            "type": "settings_edit",
+            "base": "5f2b",
+            "edits": [
+                {
+                    "type": "set",
+                    "scope": { "type": "environment" },
+                    "key": ["archive", "after_days"],
+                    "value": 3,
+                },
+                {
+                    "type": "clear",
+                    "scope": { "type": "project", "repo_path": "/code/stead" },
+                    "key": ["archive"],
+                },
+                { "type": "add_profile", "slug": "work" },
+                { "type": "rename_profile", "from": "work", "to": "job" },
+                {
+                    "type": "set",
+                    "scope": { "type": "profile", "slug": "job" },
+                    "key": ["args"],
+                    "value": ["-v"],
+                },
+                { "type": "remove_profile", "slug": "old" },
+            ],
+        }),
+    );
+
+    // A newer client's edit doesn't end the connection.
+    let edit: SettingsEdit = serde_json::from_value(json!({ "type": "sort", "by": 1 })).unwrap();
+    assert_eq!(edit, SettingsEdit::Unsupported);
+    let scope: SettingsScope =
+        serde_json::from_value(json!({ "type": "thread", "id": 1 })).unwrap();
+    assert_eq!(scope, SettingsScope::Unsupported);
+}
+
+#[test]
+fn a_secret_is_sent_but_never_answered_or_printed() {
+    let set = RequestBody::SecretSet {
+        name: "proxy".to_owned(),
+        value: SecretText("hunter2".to_owned()),
+    };
+    assert!(!format!("{set:?}").contains("hunter2"));
+    assert_request(
+        set,
+        true,
+        json!({ "type": "secret_set", "name": "proxy", "value": "hunter2" }),
+    );
+    assert_result(ResponseBody::SecretSet, json!({ "type": "secret_set" }));
+    assert_request(
+        RequestBody::SecretList,
+        false,
+        json!({ "type": "secret_list" }),
+    );
+    assert_result(
+        ResponseBody::SecretList {
+            names: vec!["proxy".to_owned()],
+        },
+        json!({ "type": "secret_list", "names": ["proxy"] }),
+    );
+    assert_request(
+        RequestBody::SecretRemove {
+            name: "proxy".to_owned(),
+        },
+        true,
+        json!({ "type": "secret_remove", "name": "proxy" }),
+    );
+    assert_result(
+        ResponseBody::SecretRemoved,
+        json!({ "type": "secret_removed" }),
     );
 }
 
