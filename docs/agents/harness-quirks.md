@@ -70,6 +70,10 @@ All of these are **[docs]**.
 
 - `priority: "now"` with a `uuid` and `origin: {"kind": "human"}` moves a running command to the background, and Claude reads the message in the same Turn. Without the origin, it waits for the command and the Turn ends as aborted. **[tested]** 2.1.353, with a command but not a Subagent
 - `priority: "next"` is read at the next tool boundary of the running Turn, as a message without a priority is. `later` waits for the next Turn. **[tested]** 2.1.348
+- `command_lifecycle` names a sent message by its uuid: `queued`, then `started` once Claude takes it, then `completed` or `cancelled`. T3 also handles `discarded` and `refused` **[T3]**. A message read in the middle of a Turn is echoed before its `started`, and one that starts a Turn after it. **[tested]** 2.1.348
+- After an interrupt, a message that was already read gets `cancelled` too. **[tested]** 2.1.348
+- `cancel_async_message` withdraws one unread message, with a `cancelled` frame before the answer. `cancelled: false` doesn't always mean that the message was read: one withdrawn right after it was sent is still dropped, with the `cancelled` frame after the answer. **[tested]** 2.1.348
+- Unread messages that start a Turn together are joined: each is echoed under its own uuid, but the last echo holds the text of them all. **[tested]** 2.1.348
 - `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353
 - An interrupt leaves background commands running. `/clear` leaves them running inside the new session. **[tested]** 2.1.353
 - When a background task ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353
@@ -88,6 +92,7 @@ All of these are **[docs]**.
 - No record ends a Turn. **[tested]** 2.1.348
 - `/goal` stores its "Goal set" output, then an `isMeta` record ("A session-scoped Stop hook is now active…") that sets Claude to work in the same Turn. **[tested]** 2.1.353
 - A message sent while Claude works is stored under a new uuid. The one it was sent with is in `attachment.source_uuid`. **[tested]** 2.1.348
+- Messages joined for the next Turn are stored as one record with the last one's uuid. `mergedSendUuids` lists the others. Their blocks follow each other. When a message but the last ends in text, that text gets a newline, and when it ends in an image, nothing marks its end. If all were plain strings, so is the joined text. **[tested]** 2.1.353
 - `/branch` copies the records with their uuids and adds `forkedFrom`. **[docs]** read in 2.1.100. `--fork-session` records no origin. **[tested]** 2.1.348
 - Older versions kept a Subagent's records in the session's own transcript, as a chain with `isSidechain: true` and no first parent. **[docs]** read in 1.0.60 and 2.0.0
 - Later ones gave it a transcript of its own, first without `.meta.json` (2.0.58 to 2.1.62), then with one that lacks `toolUseId` (2.1.100, 2.1.121). The call's result names the Subagent in `toolUseResult.agentId`, unless the call failed. **[docs]** read in those releases; 2.1.200 has `toolUseId`
@@ -107,6 +112,16 @@ All of these are **[docs]**.
 - **Questions:** a dialog can have a timeout, after which pi answers it itself. **[docs]**
 - **Turns:** wait for `agent_settled`. Retries, compaction and queued messages can follow `agent_end`. **[docs]**
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
+- **Steering:** pi handles RPC lines concurrently, so `clear_queue` or `abort` overtakes a prompt it hasn't acknowledged. **[tested]** 1.10.0
+- **Steering:** an `abort` while a tool runs adds the next queued steer to the session, and pi stops without answering it. A prompt sent before `agent_settled` ends up the same way. **[tested]** 1.10.0
+- **Steering:** pi queues steers while it still prepares a prompt, such as by compacting the context, and answers that prompt only once it is prepared. An `abort` meanwhile is carried out when the run starts, after pi has taken a queued steer. **[tested]** 1.10.0. One that arrives before the preparation, such as during an extension's `input` handler, is forgotten. **[docs]** 1.10.0
+- **Steering:** pi answers a `prompt` that is an extension's command only once the handler returns. One that calls `ctx.waitForIdle()` is answered after the Turn. **[tested]** 1.10.0
+- **Steering:** pi takes steers when a run starts and right after `turn_end`, and announces them one by one before the model's `message_start`. In between, `clear_queue` returns the ones it hasn't announced although the model still gets them. **[tested]** 1.10.0 with a compaction and with an image to resize, **[docs]** for an extension's slow `turn_start` or `message_start` handler
+- **Steering:** when a steer is queued after `agent_end`, such as during a compaction, pi goes on by itself and takes it before it writes `agent_start`. An extension's slow `agent_start` handler delays that line, and until then `clear_queue` returns messages that the model still gets. Nothing on the wire shows it. **[docs]** 1.10.0
+- **Steering:** with `steeringMode: "all"` in the user's settings, pi takes every steer at once rather than one per step. **[tested]** 1.10.0
+- **Steering:** after a failed response, pi takes no steer until it tries again. **[docs]** 1.10.0
+- **Steering:** when pi resizes an image, it adds a note to the message's text, so the text no longer equals what was sent. **[tested]** 1.10.0
+- **Steering:** `clear_queue` returns only text, and drops an extension's queued custom messages (`pi.sendMessage`) without returning them. **[docs]** 1.10.0
 - **Compaction:** pi refuses a prompt while it compacts. Keep the message and send it again. **[T3]** 1.4.0
 
 ## Copilot

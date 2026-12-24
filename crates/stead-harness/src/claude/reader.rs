@@ -35,6 +35,11 @@
 //! Claude truncates transcripts in place. A message sent while Claude was working is named by the
 //! uuid it was sent with, as on the live wire, rather than by its record's.
 //!
+//! Claude joins the messages that wait for its next Turn into one record. They are read apart
+//! again, each with its own anchor, when each was a single block. Otherwise they read as one
+//! message, which comes back after the anchor of any but the last, with what the caller already
+//! has.
+//!
 //! # Events
 //!
 //! Claude's transcript has no record that ends a Turn, so a Turn ends when Claude answers
@@ -328,13 +333,9 @@ impl SessionReader for ClaudeReader {
         let start = match after {
             Some(anchor) => {
                 let found = (anchor.kind == AnchorKind::ClaudeUuid)
-                    .then(|| {
-                        sources
-                            .iter()
-                            .position(|source| source.record.anchor() == anchor.value)
-                    })
+                    .then(|| start_after(&sources, &anchor.value))
                     .flatten();
-                found.ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))? + 1
+                found.ok_or_else(|| ReaderError::AnchorNotFound(anchor.clone()))?
             }
             None => 0,
         };
@@ -394,6 +395,17 @@ impl GrowthCheck for ClaudeReader {
             || transcript::may_have_grown(path, own, since).map_err(|err| io_error(path, err))?;
         // Which records give events depends on what came before them, so reading decides.
         Ok(may_have && !self.read(session, Some(after))?.is_empty())
+    }
+}
+
+/// Where the sources after the anchor `uuid` start.
+fn start_after(sources: &[Source<'_>], uuid: &str) -> Option<usize> {
+    let anchored = |source: &Source<'_>| source.record.anchor() == uuid;
+    let holds = |source: &Source<'_>| transcript::joined(&source.record.value).any(|it| it == uuid);
+    match sources.iter().position(anchored) {
+        Some(place) => Some(place + 1),
+        // A later message holds this one too, so it comes back whole.
+        None => sources.iter().position(holds),
     }
 }
 

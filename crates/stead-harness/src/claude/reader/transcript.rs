@@ -43,6 +43,52 @@ fn anchor(value: &Value) -> Option<&str> {
     sent.or_else(|| value["uuid"].as_str())
 }
 
+/// The uuids that earlier messages in the record were sent with. Claude joins the messages that
+/// wait for its next Turn into one record, which has the uuid of the last.
+pub(super) fn joined(value: &Value) -> impl Iterator<Item = &str> {
+    let uuids = value["mergedSendUuids"].as_array();
+    uuids.into_iter().flatten().filter_map(Value::as_str)
+}
+
+/// Undoes such a join, so that each message has a record that follows the one before it.
+///
+/// Nothing tells whose block is whose, so this needs a block for each message. Otherwise the
+/// record stays as it is.
+fn separated(value: Value) -> Vec<Value> {
+    let mut uuids: Vec<Value> = joined(&value).map(Value::from).collect();
+    if uuids.is_empty() {
+        return vec![value];
+    }
+    let blocks = value["message"]["content"].as_array();
+    let Some(blocks) = blocks
+        .filter(|blocks| blocks.len() == uuids.len() + 1)
+        .cloned()
+    else {
+        return vec![value];
+    };
+    let last = uuids.len();
+    uuids.push(value["uuid"].clone());
+    let mut messages: Vec<Value> = Vec::with_capacity(uuids.len());
+    for (index, (uuid, mut block)) in uuids.into_iter().zip(blocks).enumerate() {
+        // Claude ends the text of each but the last with a newline.
+        if index < last
+            && let Some(text) = block["text"]
+                .as_str()
+                .and_then(|text| text.strip_suffix('\n'))
+        {
+            block["text"] = Value::from(text);
+        }
+        let mut message = value.clone();
+        message["uuid"] = uuid;
+        message["message"]["content"] = Value::Array(vec![block]);
+        if let Some(previous) = messages.last() {
+            message["parentUuid"] = previous["uuid"].clone();
+        }
+        messages.push(message);
+    }
+    messages
+}
+
 /// Whether the record is a message the user sent while Claude was working.
 pub(super) fn is_queued_prompt(value: &Value) -> bool {
     let attachment = &value["attachment"];
@@ -288,14 +334,16 @@ pub(super) fn records(path: &Path) -> io::Result<Records> {
             return;
         };
         any_json = true;
-        if let Some(uuid) = uuid(&value) {
-            let timestamp = timestamp(&value);
-            records.push(Record {
-                uuid,
-                timestamp,
-                order: i64::MIN,
-                value,
-            });
+        for value in separated(value) {
+            if let Some(uuid) = uuid(&value) {
+                let timestamp = timestamp(&value);
+                records.push(Record {
+                    uuid,
+                    timestamp,
+                    order: i64::MIN,
+                    value,
+                });
+            }
         }
     })?;
     // The growth check looks for an anchor from the end, so the last copy is the one that counts.
@@ -425,7 +473,7 @@ pub(super) fn find(path: &Path, uuid: &str) -> io::Result<Option<Option<Timestam
         }
         if let Some(value) = parse(&line)
             && self::uuid(&value).is_some()
-            && self::anchor(&value) == Some(uuid)
+            && (self::anchor(&value) == Some(uuid) || joined(&value).any(|sent| sent == uuid))
         {
             return Ok(Some(timestamp(&value)));
         }
@@ -451,6 +499,10 @@ pub(super) fn may_have_grown(path: &Path, after: Option<&str>, since: i64) -> io
         }
         if after.is_some() && self::anchor(&value) == after {
             break;
+        }
+        // The message that it was joined with follows it.
+        if after.is_some_and(|after| joined(&value).any(|sent| sent == after)) {
+            return Ok(true);
         }
         if after.is_none()
             && let Some(at) = timestamp(&value)

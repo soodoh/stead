@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use stead_harness::claude::ClaudeReader;
 use stead_harness::event::{Anchor, EventKind, NativeSessionId, PlanContent, ToolKind};
-use stead_harness::reader::{FlagReason, ReaderError, SessionReader};
+use stead_harness::reader::{FlagReason, GrowthCheck, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
@@ -871,6 +871,71 @@ fn a_message_sent_while_claude_works_keeps_the_uuid_it_was_sent_with() {
         outline(&home.read(Some("sent-1"))),
         ["output ok @r1", "done toolu_1 Completed @r1"]
     );
+}
+
+/// Messages that were sent while Claude worked, which it joined to start a Turn with.
+fn joined(content: &Value) -> Home {
+    let home = Home::new();
+    let mut record = after(Some("a1"), prompt("sent-3", 5, ""));
+    record["mergedSendUuids"] = json!(["sent-1", "sent-2"]);
+    record["promptId"] = json!("p2");
+    record["message"]["content"] = content.clone();
+    home.session(
+        SESSION,
+        &[
+            after(None, prompt("u1", 0, "Work")),
+            after(Some("u1"), text("a1", 1, "msg_1", "Done")),
+            record,
+            after(Some("sent-3"), text("a2", 6, "msg_2", "All read")),
+        ],
+    );
+    check_home(&home.reader());
+    check_growth(&home.reader(), &NativeSessionId::new(SESSION));
+    home
+}
+
+#[test]
+fn messages_that_claude_joined_are_each_read_as_they_were_sent() {
+    let block = |text: &str| json!({"type": "text", "text": text});
+    // Claude ends each but the last with a newline.
+    let home = joined(&json!([block("One\n"), block("Two\n\n"), block("Three\n")]));
+    let added = [
+        "turn_started @sent-1",
+        "user One @sent-1",
+        "user Two\n @sent-2",
+        "user Three\n @sent-3",
+        "text All read @a2",
+        "turn_finished completed @a2",
+    ];
+    assert_eq!(outline(&home.read(Some("a1"))), added);
+    assert_eq!(outline(&home.read(Some("sent-1"))), added[2..]);
+    assert_eq!(outline(&home.read(Some("sent-3"))), added[4..]);
+}
+
+#[test]
+fn joined_messages_that_cannot_be_told_apart_stay_one_that_follows_the_earlier_anchors() {
+    let block = |text: &str| json!({"type": "text", "text": text});
+    // One message had two blocks, but nothing says which.
+    let blocks = json!([
+        block("One\n"),
+        block("Two"),
+        block("more\n"),
+        block("Three")
+    ]);
+    for content in [blocks, json!("One\nTwo\nThree")] {
+        let home = joined(&content);
+        let whole = outline(&home.read(Some("a1")));
+        assert_eq!(whole[0], "turn_started @sent-3");
+        assert_eq!(whole.len(), 4);
+        for anchor in ["sent-1", "sent-2"] {
+            assert_eq!(outline(&home.read(Some(anchor))), whole, "{anchor}");
+            let session = NativeSessionId::new(SESSION);
+            let grown = home
+                .reader()
+                .has_grown(&session, &Anchor::claude_uuid(anchor));
+            assert!(grown.unwrap(), "{anchor}");
+        }
+    }
 }
 
 #[test]
