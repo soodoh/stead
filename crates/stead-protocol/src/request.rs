@@ -16,6 +16,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::TerminalSize;
 use crate::thread::Thread;
@@ -131,6 +132,49 @@ pub enum RequestBody {
     /// Asks for the JSON Schema of `steady.toml`, the file with Steady's settings. Steady answers
     /// [`ResponseBody::SettingsSchema`].
     SettingsSchema,
+    /// Asks for the text of `steady.toml`, to show or [change](crate::settings#changing-them).
+    /// Steady answers [`ResponseBody::SettingsText`].
+    SettingsText,
+    /// Changes single settings in `steady.toml`: all of the edits, in order, or none. Steady
+    /// answers [`ResponseBody::SettingsWritten`].
+    ///
+    /// It refuses when the file is no longer at `base`, and when it would refuse the file with
+    /// the edits made.
+    SettingsEdit {
+        /// The revision that the edits are for.
+        base: SettingsRevision,
+        /// The edits.
+        edits: Vec<SettingsEdit>,
+    },
+    /// Replaces the text of `steady.toml`. Steady answers [`ResponseBody::SettingsWritten`], or
+    /// refuses as for a [`SettingsEdit`](Self::SettingsEdit).
+    SettingsReplace {
+        /// The revision that the text is a new version of.
+        base: SettingsRevision,
+        /// The whole new text, at most
+        /// [`MAX_SETTINGS_LEN`](crate::settings::MAX_SETTINGS_LEN) long.
+        text: String,
+    },
+    /// Puts a secret in Steady's [secret store](crate::settings#secrets), in place of any with
+    /// that name. Steady answers [`ResponseBody::SecretSet`].
+    SecretSet {
+        /// Its name: not blank, without control characters, at most
+        /// [`MAX_SECRET_NAME_LEN`](crate::settings::MAX_SECRET_NAME_LEN) long, and not one of
+        /// [Steady's own](crate::settings::RESERVED_SECRET_PREFIX).
+        name: String,
+        /// Its value: not empty, and at most
+        /// [`MAX_SECRET_LEN`](crate::settings::MAX_SECRET_LEN) long.
+        value: SecretText,
+    },
+    /// Asks for the names of the secrets in the store. Steady answers
+    /// [`ResponseBody::SecretList`].
+    SecretList,
+    /// Removes a secret from the store. Settings that refer to it stay as they are. Steady
+    /// answers [`ResponseBody::SecretRemoved`].
+    SecretRemove {
+        /// Its name.
+        name: String,
+    },
     /// Tells Steady what a View of the client shows, and when the user last did something. Steady
     /// answers [`ResponseBody::ViewActivityNoted`].
     ///
@@ -177,11 +221,17 @@ impl RequestBody {
             | Self::TerminalResize { .. }
             | Self::ThreadList
             | Self::SettingsSchema
+            | Self::SettingsText
+            | Self::SecretList
             | Self::ViewActivity { .. }
             | Self::Unsupported => false,
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
             | Self::ThreadInterrupt { .. }
+            | Self::SettingsEdit { .. }
+            | Self::SettingsReplace { .. }
+            | Self::SecretSet { .. }
+            | Self::SecretRemove { .. }
             | Self::SteadyRestart { .. } => true,
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
@@ -340,6 +390,27 @@ pub enum ResponseBody {
         ///   mask.
         schema: Value,
     },
+    /// The answer to [`RequestBody::SettingsText`].
+    SettingsText {
+        /// The revision of the text.
+        revision: SettingsRevision,
+        /// The text, which is empty when there is no file.
+        text: String,
+    },
+    /// The answer to [`RequestBody::SettingsEdit`] and [`RequestBody::SettingsReplace`].
+    SettingsWritten {
+        /// The revision that the file is at now.
+        revision: SettingsRevision,
+    },
+    /// The answer to [`RequestBody::SecretSet`].
+    SecretSet,
+    /// The answer to [`RequestBody::SecretList`].
+    SecretList {
+        /// The secrets' names, in order.
+        names: Vec<String>,
+    },
+    /// The answer to [`RequestBody::SecretRemove`].
+    SecretRemoved,
     /// The answer to [`RequestBody::ViewActivity`].
     ViewActivityNoted,
     /// The answer to [`RequestBody::SteadyRestart`], from the Steady that took over.
@@ -399,6 +470,30 @@ pub enum ErrorCode {
     InvalidMessage,
     /// A `thread_interrupt` names a Thread that has no Turn to interrupt.
     ThreadNotWorking,
+    /// `steady.toml` has changed since the revision that a `settings_edit` or `settings_replace`
+    /// is for. Nothing was written.
+    SettingsConflict,
+    /// Steady would refuse the `steady.toml` that a `settings_edit` or `settings_replace` comes
+    /// to, so nothing was written. The message says what is wrong with it, and on which line.
+    InvalidSettings,
+    /// A `settings_edit` has an edit that can't be made, such as one with an empty key, or one
+    /// that needs a table where the file has a value. Nothing was written.
+    InvalidSettingsEdit,
+    /// A `settings_edit` adds a Harness profile that the file has already, or renames one to it.
+    /// Nothing was written.
+    ProfileExists,
+    /// A `settings_edit` renames or removes a Harness profile that the file doesn't have.
+    /// Nothing was written.
+    UnknownProfile,
+    /// Steady couldn't read or write `steady.toml`.
+    SettingsFileFailed,
+    /// A `secret_set` has a name or a value that a secret can't have, or a `secret_remove` names
+    /// one of Steady's own.
+    InvalidSecret,
+    /// A `secret_remove` names a secret that isn't in the store.
+    UnknownSecret,
+    /// Steady couldn't read or write its secret store.
+    SecretStoreFailed,
     /// A `steady_restart` has a `path` that is empty or isn't absolute.
     InvalidSteadyPath,
     /// A `steady_restart` names a `steady` that Steady couldn't run. The Steady that

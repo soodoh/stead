@@ -376,12 +376,18 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "terminal_resize":
 		case "thread_list":
 		case "settings_schema":
+		case "settings_text":
+		case "secret_list":
 		case "view_activity":
 		case "unsupported":
 			return false;
 		case "thread_create":
 		case "thread_send":
 		case "thread_interrupt":
+		case "settings_edit":
+		case "settings_replace":
+		case "secret_set":
+		case "secret_remove":
 		case "steady_restart":
 			return true;
 		default: {

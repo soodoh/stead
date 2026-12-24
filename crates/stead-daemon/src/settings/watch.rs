@@ -4,17 +4,20 @@
 //! last good settings stay, or the defaults if there were none, and it reports what is wrong.
 //! When it takes one, every [subscriber](LiveSettings::subscribe) hears of the new settings, so
 //! no setting needs a restart.
+//!
+//! Credentials that someone typed into the file go into the secret store then, and the file gets
+//! references to them. Steady writes the file for no other reason, unless a client asks for it.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::{Registry, Settings, SettingsError};
+use super::files::SettingsFiles;
+use super::{Settings, SettingsError};
 
 /// How often the watcher looks at the file.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -88,9 +91,9 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Loads the file at `path`, then follows it. After it has looked at any version, it calls
-    /// `report` with what is wrong with it, or with `None` when that version applies now. The
-    /// first call comes before this returns.
+    /// Loads the `steady.toml` of `files`, then follows it. After it has looked at any version,
+    /// it calls `report` with what is wrong with it, or with `None` when that version applies
+    /// now. The first call comes before this returns.
     ///
     /// Without a file, every setting has its default.
     ///
@@ -98,16 +101,14 @@ impl Watcher {
     /// That works the same for a file that is replaced, linked from somewhere else, or on a
     /// network drive.
     pub fn start(
-        path: PathBuf,
-        registry: &'static Registry,
+        files: Arc<SettingsFiles>,
         report: impl FnMut(Option<&SettingsError>) + Send + 'static,
     ) -> io::Result<Self> {
-        let defaults = load(registry, &Contents::Missing).expect("an empty file is good");
+        let defaults = load(&files, &Contents::Missing).expect("an empty file is good");
         let settings = LiveSettings::new(defaults);
         let mut file = File {
-            seen: Contents::read(&path),
-            path,
-            registry,
+            seen: Contents::read(files.path()),
+            files,
             settings: settings.clone(),
             report,
         };
@@ -153,8 +154,7 @@ impl Drop for Watcher {
 
 /// The watched file.
 struct File<R> {
-    path: PathBuf,
-    registry: &'static Registry,
+    files: Arc<SettingsFiles>,
     settings: LiveSettings,
     report: R,
     /// The version that was looked at last, good or not.
@@ -165,7 +165,7 @@ impl<R: FnMut(Option<&SettingsError>)> File<R> {
     /// Looks at the file, where the last look found the new version `unsettled`, if any. Returns
     /// the new version there is now, unless it has settled and was loaded.
     fn poll(&mut self, unsettled: Option<Contents>) -> Option<Contents> {
-        let found = Contents::read(&self.path);
+        let found = Contents::read(self.files.path());
         if found == self.seen {
             return None;
         }
@@ -179,8 +179,12 @@ impl<R: FnMut(Option<&SettingsError>)> File<R> {
 
     /// Makes the version that was seen last apply, or reports what is wrong with it.
     fn load(&mut self) {
-        let file = self.path.display();
-        match load(self.registry, &self.seen) {
+        let loaded = load(&self.files, &self.seen).map(|settings| {
+            let moved = self.move_secrets();
+            moved.unwrap_or(settings)
+        });
+        let file = self.files.path().display();
+        match loaded {
             Ok(settings) => {
                 tracing::info!(%file, "settings loaded");
                 for warning in settings.warnings() {
@@ -194,6 +198,27 @@ impl<R: FnMut(Option<&SettingsError>)> File<R> {
                 (self.report)(Some(&error));
             }
         }
+    }
+
+    /// Moves the credentials in the good version that was seen last into the secret store.
+    /// Returns the settings of the version that refers to them, if that is there now. When it
+    /// fails, the credentials work where they are.
+    fn move_secrets(&mut self) -> Option<Settings> {
+        let Contents::Bytes(seen) = &self.seen else {
+            return None;
+        };
+        let text = std::str::from_utf8(seen).ok()?;
+        let new = match self.files.change().move_secrets(text) {
+            Ok(new) => new?,
+            Err(error) => {
+                let file = self.files.path().display();
+                tracing::warn!(%file, %error, "a credential stays in the settings; it can't be moved into the secret store");
+                return None;
+            }
+        };
+        let settings = self.files.load(&new).ok()?;
+        self.seen = Contents::Bytes(new.into_bytes());
+        Some(settings)
     }
 }
 
@@ -216,7 +241,7 @@ impl Contents {
     }
 }
 
-fn load(registry: &Registry, contents: &Contents) -> Result<Settings, SettingsError> {
+fn load(files: &SettingsFiles, contents: &Contents) -> Result<Settings, SettingsError> {
     let unreadable = |reason: &str| {
         let message = format!("it can't be read: {reason}");
         SettingsError::new(None, &message)
@@ -228,8 +253,7 @@ fn load(registry: &Registry, contents: &Contents) -> Result<Settings, SettingsEr
         }
         Contents::Unreadable(reason) => return Err(unreadable(reason)),
     };
-    // Steady has no Projects yet (#191), so overrides are always for none.
-    registry.load(text, &BTreeSet::new())
+    files.load(text)
 }
 
 #[cfg(test)]
@@ -251,10 +275,11 @@ mod tests {
         let write = |days: u32| fs::write(&path, format!("archive.after_days = {days}")).unwrap();
         let _ = fs::remove_file(&path);
         let reports = Cell::new(0);
+        let secrets = path.with_extension("json");
+        let files = SettingsFiles::new(path.clone(), secrets, registry());
         let mut file = File {
-            path: path.clone(),
-            registry: registry(),
-            settings: LiveSettings::new(load(registry(), &Contents::Missing).unwrap()),
+            settings: LiveSettings::new(load(&files, &Contents::Missing).unwrap()),
+            files: Arc::new(files),
             report: |_: Option<&SettingsError>| reports.set(reports.get() + 1),
             seen: Contents::Missing,
         };

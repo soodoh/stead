@@ -1,0 +1,212 @@
+//! `steady.toml` and the secret store on disk, and everything Steady writes there.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use sha2::{Digest, Sha256};
+use stead_protocol::request::{ErrorCode, RequestError};
+use stead_protocol::settings::{MAX_SETTINGS_LEN, SettingsEdit, SettingsRevision};
+
+use super::atomic::{self, Access};
+use super::secrets::SecretStore;
+use super::{Registry, Settings, SettingsError};
+
+/// The files that the settings are in.
+pub struct SettingsFiles {
+    path: PathBuf,
+    secrets: SecretStore,
+    registry: &'static Registry,
+    changing: Mutex<()>,
+}
+
+impl SettingsFiles {
+    /// The `steady.toml` at `path`, whose settings are those of `registry`, and the secret store
+    /// at `secrets`. Neither has to be there.
+    pub fn new(path: PathBuf, secrets: PathBuf, registry: &'static Registry) -> Self {
+        Self {
+            path,
+            secrets: SecretStore::new(secrets),
+            registry,
+            changing: Mutex::new(()),
+        }
+    }
+
+    /// Where `steady.toml` is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The secret store.
+    pub fn secrets(&self) -> &SecretStore {
+        &self.secrets
+    }
+
+    /// The text of `steady.toml`, good or not, and its revision.
+    pub fn text(&self) -> Result<(SettingsRevision, String), RequestError> {
+        let bytes = self.read()?;
+        let revision = revision_of(&bytes);
+        let failed = |reason: &str| file_failed("read", reason);
+        if bytes.len() > MAX_SETTINGS_LEN {
+            return Err(failed("it is too long"));
+        }
+        let text = String::from_utf8(bytes).map_err(|error| failed(&error.to_string()))?;
+        Ok((revision, text))
+    }
+
+    /// Waits until nothing else in Steady changes the files, and keeps it so until the result is
+    /// dropped.
+    pub fn change(&self) -> Changing<'_> {
+        let changing = self.changing.lock();
+        Changing {
+            files: self,
+            _lock: changing.unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// Loads `text` as this Steady's `steady.toml`.
+    pub(super) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
+        // Steady has no Projects yet (#191), so overrides are always for none.
+        self.registry.load(text, &BTreeSet::new())
+    }
+
+    fn read(&self) -> Result<Vec<u8>, RequestError> {
+        match fs::read(&self.path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            result => result.map_err(|error| file_failed("read", &error.to_string())),
+        }
+    }
+}
+
+/// The settings' files, which nothing else in Steady changes for now.
+pub struct Changing<'a> {
+    files: &'a SettingsFiles,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl Changing<'_> {
+    /// Makes `edits` to `steady.toml`, all or none. It writes only if the file is still at
+    /// `base`, and only if the result is good. Returns the revision that the file is at then.
+    pub fn edit(
+        &self,
+        base: &SettingsRevision,
+        edits: &[SettingsEdit],
+    ) -> Result<SettingsRevision, RequestError> {
+        let old = self.read_at(base)?;
+        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
+            code: ErrorCode::InvalidSettings,
+            message: error.to_string(),
+        })?;
+        let new = self.files.registry.edit(text, edits)?;
+        self.write(&old, new)
+    }
+
+    /// Like [`edit`](Self::edit), but makes `text` the whole file.
+    pub fn replace(
+        &self,
+        base: &SettingsRevision,
+        text: String,
+    ) -> Result<SettingsRevision, RequestError> {
+        let old = self.read_at(base)?;
+        self.write(&old, text)
+    }
+
+    /// The secret store.
+    pub fn secrets(&self) -> &SecretStore {
+        &self.files.secrets
+    }
+
+    /// Moves the credentials in `steady.toml`, whose good text is `text`, into the secret store.
+    /// Returns the file's text with the references to them, or `None` when it stays as it is:
+    /// without any, or because the file isn't `text` any more.
+    pub(super) fn move_secrets(&self, text: &str) -> io::Result<Option<String>> {
+        let Some(new) = self.stored_secrets_of(text)? else {
+            return Ok(None);
+        };
+        if fs::read(&self.files.path)? != text.as_bytes() {
+            return Ok(None);
+        }
+        atomic::replace(&self.files.path, new.as_bytes(), Access::Unchanged)?;
+        Ok(Some(new))
+    }
+
+    fn read_at(&self, base: &SettingsRevision) -> Result<Vec<u8>, RequestError> {
+        let old = self.files.read()?;
+        if revision_of(&old) != *base {
+            return Err(RequestError {
+                code: ErrorCode::SettingsConflict,
+                message: "steady.toml has changed since that revision".to_owned(),
+            });
+        }
+        Ok(old)
+    }
+
+    /// Makes `new` the file in place of `old`, if it is good.
+    fn write(&self, old: &[u8], new: String) -> Result<SettingsRevision, RequestError> {
+        if new.len() > MAX_SETTINGS_LEN {
+            let message = format!("steady.toml can't be longer than {MAX_SETTINGS_LEN} bytes");
+            return Err(SettingsError::new(None, &message).into());
+        }
+        self.files.load(&new)?;
+        let new = self
+            .stored_secrets_of(&new)
+            .map_err(|error| RequestError {
+                code: ErrorCode::SecretStoreFailed,
+                message: format!("a credential can't go into the secret store: {error}"),
+            })?
+            .unwrap_or(new);
+        if new.as_bytes() != old {
+            atomic::replace(&self.files.path, new.as_bytes(), Access::Unchanged)
+                .map_err(|error| file_failed("written", &error.to_string()))?;
+        }
+        Ok(revision_of(new.as_bytes()))
+    }
+
+    /// Puts the credentials in `text`, a good `steady.toml`, into the secret store. Returns the
+    /// text that refers to them, or `None` without any.
+    ///
+    /// They are stored before the file refers to them, so that a crash in between loses nothing:
+    /// the next time, each has the same name.
+    fn stored_secrets_of(&self, text: &str) -> io::Result<Option<String>> {
+        let registry = self.files.registry;
+        // Most files have none, and don't need the store.
+        if registry.move_secrets(text, &Default::default()).is_none() {
+            return Ok(None);
+        }
+        let store = &self.files.secrets;
+        let Some(moved) = registry.move_secrets(text, &store.read()?) else {
+            return Ok(None);
+        };
+        store.add(&moved.secrets)?;
+        for name in moved.secrets.keys() {
+            tracing::info!(secret = %name, "moved a credential from the settings into the secret store");
+        }
+        Ok(Some(moved.text))
+    }
+}
+
+impl From<SettingsError> for RequestError {
+    fn from(error: SettingsError) -> Self {
+        Self {
+            code: ErrorCode::InvalidSettings,
+            message: error.to_string(),
+        }
+    }
+}
+
+fn file_failed(what: &str, reason: &str) -> RequestError {
+    RequestError {
+        code: ErrorCode::SettingsFileFailed,
+        message: format!("steady.toml can't be {what}: {reason}"),
+    }
+}
+
+fn revision_of(bytes: &[u8]) -> SettingsRevision {
+    let hash: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    SettingsRevision::new(hash)
+}

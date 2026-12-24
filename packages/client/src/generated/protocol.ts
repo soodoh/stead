@@ -211,7 +211,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "settings_conflict" | "invalid_settings" | "invalid_settings_edit" | "profile_exists" | "unknown_profile" | "settings_file_failed" | "invalid_secret" | "unknown_secret" | "secret_store_failed" | "invalid_steady_path" | "restart_failed";
 
 /**
  * Why a Handoff was needed.
@@ -879,7 +879,39 @@ text: string, } | { "type": "thread_interrupt",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "settings_schema" } | { "type": "view_activity", 
+thread_id: ThreadId, } | { "type": "settings_schema" } | { "type": "settings_text" } | { "type": "settings_edit", 
+/**
+ * The revision that the edits are for.
+ */
+base: SettingsRevision, 
+/**
+ * The edits.
+ */
+edits: Array<SettingsEdit>, } | { "type": "settings_replace", 
+/**
+ * The revision that the text is a new version of.
+ */
+base: SettingsRevision, 
+/**
+ * The whole new text, at most
+ * [`MAX_SETTINGS_LEN`](crate::settings::MAX_SETTINGS_LEN) long.
+ */
+text: string, } | { "type": "secret_set", 
+/**
+ * Its name: not blank, without control characters, at most
+ * [`MAX_SECRET_NAME_LEN`](crate::settings::MAX_SECRET_NAME_LEN) long, and not one of
+ * [Steady's own](crate::settings::RESERVED_SECRET_PREFIX).
+ */
+name: string, 
+/**
+ * Its value: not empty, and at most
+ * [`MAX_SECRET_LEN`](crate::settings::MAX_SECRET_LEN) long.
+ */
+value: SecretText, } | { "type": "secret_list" } | { "type": "secret_remove", 
+/**
+ * Its name.
+ */
+name: string, } | { "type": "view_activity", 
 /**
  * What the View shows.
  */
@@ -988,12 +1020,33 @@ item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "setti
  * - `x-sensitive`: `true` when its value, or each value in its table, is a secret, to
  *   mask.
  */
-schema: JsonValue, } | { "type": "view_activity_noted" } | { "type": "steady_restarted" };
+schema: JsonValue, } | { "type": "settings_text", 
+/**
+ * The revision of the text.
+ */
+revision: SettingsRevision, 
+/**
+ * The text, which is empty when there is no file.
+ */
+text: string, } | { "type": "settings_written", 
+/**
+ * The revision that the file is at now.
+ */
+revision: SettingsRevision, } | { "type": "secret_set" } | { "type": "secret_list", 
+/**
+ * The secrets' names, in order.
+ */
+names: Array<string>, } | { "type": "secret_removed" } | { "type": "view_activity_noted" } | { "type": "steady_restarted" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
  */
 export type RewindId = string;
+
+/**
+ * The value of a secret. Its `Debug` form doesn't give it away.
+ */
+export type SecretText = string;
 
 /**
  * The server's first frame.
@@ -1019,6 +1072,68 @@ capabilities: Array<string>,
  * A fresh nonce for this connection, which network auth signs (M3).
  */
 nonce: Nonce, };
+
+/**
+ * One change to `steady.toml`. Comments, the order of the settings and everything else in the
+ * file stay as they are.
+ */
+export type SettingsEdit = { "type": "set", 
+/**
+ * Whose setting it is.
+ */
+scope: SettingsScope, 
+/**
+ * The key's names, from the outermost table of the scope to the key itself, such as
+ * `["worktree", "cleanup"]`.
+ */
+key: Array<string>, 
+/**
+ * The value. TOML has no `null`, so it can't have one anywhere.
+ */
+value: JsonValue, } | { "type": "clear", 
+/**
+ * Whose setting it is.
+ */
+scope: SettingsScope, 
+/**
+ * The key's names, as in [`Set`](Self::Set).
+ */
+key: Array<string>, } | { "type": "add_profile", 
+/**
+ * Its slug, which isn't blank.
+ */
+slug: string, } | { "type": "rename_profile", 
+/**
+ * The slug it has.
+ */
+from: string, 
+/**
+ * The slug it gets, which isn't blank.
+ */
+to: string, } | { "type": "remove_profile", 
+/**
+ * Its slug.
+ */
+slug: string, } | { "type": "unsupported" };
+
+/**
+ * One version of `steady.toml`: a hash of the file's bytes. Without a file, it is that of an
+ * empty one. Clients only pass it back.
+ */
+export type SettingsRevision = string;
+
+/**
+ * Whose setting a [`SettingsEdit`] changes.
+ */
+export type SettingsScope = { "type": "environment" } | { "type": "project", 
+/**
+ * The absolute path of the Project's repository.
+ */
+repo_path: string, } | { "type": "profile", 
+/**
+ * The profile's slug.
+ */
+slug: string, } | { "type": "unsupported" };
 
 /**
  * The value of the [`SETTINGS_STATUS_KIND`] record. The Environment index has it only while
