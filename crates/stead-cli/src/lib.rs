@@ -4,7 +4,7 @@
 //! - [`build`]: this binary's build identity (`version` + `git_sha`);
 //! - [`cli`]: the clap command tree, global flags, the `thread` commands, output formats and
 //!   the frozen exit-code contract;
-//! - [`app`]: the TUI as a state machine, with its composer;
+//! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
 //! - [`keymap`]: which key does what: contexts, presets, remaps and the help listing;
 //! - [`config`]: `config.toml`, loaded, watched and edited, and the client state file;
 //! - [`render`]: draws the TUI;

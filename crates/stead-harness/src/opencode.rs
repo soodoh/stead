@@ -18,10 +18,12 @@
 //!   that setting, so a read made before the next step is stored tells the Turn as ended.
 //! - In 1.x, a background Subagent's report wakes the session that started it. One that comes
 //!   after the model answered starts a new Turn, with no user message. One that comes during a
-//!   step doesn't end the Turn, which ends as it would without the report. Sessions that 2.x has
-//!   imported read the same, going by 1.x's rows for when each step ended. A 2.x fork's copies
-//!   of imported steps have no such rows, so a report that came between a step's end and the
-//!   last write of its row is read there as one that came during the step.
+//!   step doesn't end the Turn, which ends as it would without the report. But a step that failed
+//!   or was aborted ends opencode's run, so if the next step answers a report dated before such a
+//!   step ended, that answer starts a new Turn. Sessions that 2.x has imported read the same,
+//!   going by 1.x's rows for when each step ended. A 2.x fork's copies of imported steps have no
+//!   such rows, so a report that came between a step's end and the last write of its row is read
+//!   there as one that came during the step.
 //! - A session's Subagents are sessions of their own. Reading one gives its conversation, with
 //!   its session id as the scope. Reading the session that started it tells only that it started
 //!   and finished, in the same scope. The finish has the anchor of the Subagent's message that

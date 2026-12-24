@@ -828,6 +828,7 @@ impl Adapter for AcpAdapter {
                 _ => self.waiting.push_back(command),
             },
             CommandBody::Steer { .. }
+            | CommandBody::WithdrawSteer { .. }
             | CommandBody::AnswerApproval { .. }
             | CommandBody::AnswerQuestion { .. }
             | CommandBody::DismissQuestion { .. }
