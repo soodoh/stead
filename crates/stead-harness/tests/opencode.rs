@@ -1687,37 +1687,98 @@ fn an_imported_background_subagents_report_starts_another_turn() {
     check_home(&home.reader());
 }
 
+/// Gives a step of a session that 2.x imported the row that 1.x keeps of it, made at `time`. 1.x
+/// saw the step end at `ended`, and last wrote the row at `written`, which the import takes for
+/// the step's end.
+fn keep_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    time: i64,
+    finish: &str,
+    ended: i64,
+    written: i64,
+) {
+    home.load(V1, "session");
+    set_import_phase(home, "completed");
+    let step = json!({
+        "role": "assistant", "finish": finish, "time": {"created": time, "completed": ended},
+    });
+    say_in_1x(home, session, id, time, &step);
+    home.execute(&format!(
+        "UPDATE message SET time_updated = {written} WHERE id = 'msg_{id}'"
+    ));
+}
+
 #[test]
 fn an_imported_report_is_placed_by_when_1x_saw_the_step_before_it_end() {
-    let home = Home::recorded(V2);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
     let time = 1_798_100_000_000_i64;
-    // The import keeps 1.x's tables, and dates a step's end from when its row was last written.
-    // A 1.x fork writes the rows it copies anew, long after their steps ended.
-    home.load(V1, "session");
-    set_import_phase(&home, "completed");
-    let step = json!({
-        "role": "assistant", "finish": "stop",
-        "time": {"created": time + 1, "completed": time + 2},
-    });
-    say_in_1x(&home, &main, "started", time + 1, &step);
+    // The step ended at `time + 5`. A 1.x fork writes the rows it copies anew, long after.
+    for (reported, turns) in [(time + 3, 1), (time + 10, 2)] {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        keep_in_1x(
+            &home,
+            &main,
+            "started",
+            time + 1,
+            "stop",
+            time + 5,
+            time + 50,
+        );
+        say_in_2x(&home, &main, "first", time);
+        let imported = json!({
+            "finish": "stop", "time": {"created": time + 1, "completed": time + 50},
+            "content": [{"type": "text", "text": "started"}],
+        });
+        add_to_2x(&home, &main, "started", "assistant", time + 1, &imported);
+        add_synthetic_to_2x(&home, &main, "report", reported, REPORT);
+        answer_in_2x(&home, &main, "reported", time + 11);
 
-    say_in_2x(&home, &main, "first", time);
-    let imported = json!({
-        "finish": "stop", "time": {"created": time + 1, "completed": time + 50},
-        "content": [{"type": "text", "text": "started"}],
-    });
-    add_to_2x(&home, &main, "started", "assistant", time + 1, &imported);
-    add_synthetic_to_2x(&home, &main, "report", time + 10, REPORT);
-    answer_in_2x(&home, &main, "reported", time + 11);
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            vec![TurnOutcome::Completed; turns],
+            "reported at {reported}"
+        );
+        check_home(&home.reader());
+    }
+}
 
-    let events = home.read(&main);
-    assert_eq!(
-        outcomes(&events[before..]),
-        [TurnOutcome::Completed, TurnOutcome::Completed]
-    );
-    check_home(&home.reader());
+#[test]
+fn an_imported_report_after_a_rejection_starts_a_turn_though_the_step_is_dated_later() {
+    let time = 1_798_100_000_000_i64;
+    // With and without a second prompt, sent while the step waited for the user.
+    for queued in [false, true] {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        keep_in_1x(
+            &home,
+            &main,
+            "turned_down",
+            time + 1,
+            "tool-calls",
+            time + 3,
+            time + 60,
+        );
+        say_in_2x(&home, &main, "first", time);
+        import_a_failed_call(&home, &main, "turned_down", time + 1, time + 60, REJECTED);
+        if queued {
+            say_in_2x(&home, &main, "meanwhile", time + 2);
+        }
+        add_synthetic_to_2x(&home, &main, "report", time + 10, REPORT);
+        answer_in_2x(&home, &main, "answer", time + 11);
+
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Interrupted, TurnOutcome::Completed],
+            "queued: {queued}"
+        );
+        check_home(&home.reader());
+    }
 }
 
 /// Only a report splits a Turn: not other text that opencode added, and not what a prompt held
