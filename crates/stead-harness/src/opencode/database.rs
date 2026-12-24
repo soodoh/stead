@@ -106,6 +106,13 @@ pub(super) enum Body {
     /// What 1.x writes to compact a session after a step overflowed the model's context, before
     /// its run goes on. It has no event.
     OverflowCompaction,
+    /// The summary step of a 1.x compaction that the user asked for, done again in the run of a
+    /// later prompt or report. That run ends with it, without answering. It has no event.
+    RedoneCompaction {
+        /// The message its run took it on.
+        parent: String,
+        ended_at: i64,
+    },
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -509,8 +516,10 @@ impl<'a> Database<'a> {
             v1_rows = self.v1_rows(session, reverted_from.as_ref().map(|from| from.id.as_str()))?;
         }
         let mut messages: Vec<Message> = Vec::new();
-        // The 1.x requests so far for a compaction that the user asked for.
+        // The 1.x requests so far for a compaction that the user asked for, and whether the
+        // latest request for any is one of them, which is the one 1.x does again.
         let mut asked_compactions = BTreeSet::new();
+        let mut latest_is_asked = false;
         for (index, row) in rows.into_iter().enumerate() {
             let MessageRow {
                 id,
@@ -547,15 +556,25 @@ impl<'a> Database<'a> {
             let (seq, body) = match kind {
                 Some(kind) => (seq, v2_body(kind, data, parts, v1_row.as_ref())),
                 None if session.is_v1 => {
-                    if parts.iter().any(is_asked_compaction) {
-                        asked_compactions.insert(id.clone());
+                    if let Some(request) = parts.iter().find(|part| part["type"] == "compaction") {
+                        latest_is_asked = is_asked_compaction(request);
+                        if latest_is_asked {
+                            asked_compactions.insert(id.clone());
+                        }
                     }
-                    // Such a compaction is part of no Turn, however its summary step ended.
+                    let is_summary = data["summary"] == true;
                     let parent = data["parentID"].as_str();
-                    let of_asked_compaction = data["summary"] == true
-                        && parent.is_some_and(|parent| asked_compactions.contains(parent));
-                    let body = if of_asked_compaction {
+                    let body = if is_summary
+                        && parent.is_some_and(|parent| asked_compactions.contains(parent))
+                    {
+                        // Such a compaction is part of no Turn, however its summary step ended.
                         Body::Quiet
+                    } else if is_summary
+                        && latest_is_asked
+                        && let Some(ended_at) = run_end_after_summary(&data)
+                    {
+                        let parent = parent.unwrap_or_default().to_owned();
+                        Body::RedoneCompaction { parent, ended_at }
                     } else {
                         v1_body(data, parts)
                     };
@@ -585,6 +604,7 @@ impl<'a> Database<'a> {
         }
         if session.is_v1 {
             mark_cut_off(&mut messages);
+            quiet_redone_compactions_that_went_on(&mut messages);
         }
         Ok(messages)
     }
@@ -922,6 +942,35 @@ fn is_dropped(id: &str, data: &Value, parts: &[String], commands: &BTreeSet<Stri
 /// that opencode starts itself to go on with a run.
 fn is_asked_compaction(part: &Value) -> bool {
     part["type"] == "compaction" && part["auto"] == false
+}
+
+/// When a 1.x summary step ended, if it wrote its summary with a finish that stops a run whose
+/// last message is the step's parent. opencode goes on after the others.
+fn run_end_after_summary(data: &Value) -> Option<i64> {
+    let finish = data["finish"].as_str()?;
+    let stops = data["error"].is_null() && !["tool-calls", "unknown"].contains(&finish);
+    completed_at(data).filter(|_| stops)
+}
+
+/// Leaves no trace of a redone compaction whose run went on: to a prompt or report that 1.x got
+/// after the one it took the compaction on, and before the summary step ended.
+fn quiet_redone_compactions_that_went_on(messages: &mut [Message]) {
+    for index in 0..messages.len() {
+        let Body::RedoneCompaction { parent, ended_at } = &messages[index].body else {
+            continue;
+        };
+        let went_on = messages
+            .iter()
+            .skip_while(|message| message.id != *parent)
+            .skip(1)
+            .any(|message| {
+                matches!(message.body, Body::User(_) | Body::Subtask | Body::Report)
+                    && message.created < *ended_at
+            });
+        if went_on {
+            messages[index].body = Body::Quiet;
+        }
+    }
 }
 
 /// Marks the steps of a 1.x session that were cut off. A step that overflowed the context is
