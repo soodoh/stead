@@ -433,7 +433,7 @@ impl<'a> Database<'a> {
         }
         let mut messages = Vec::new();
         // The 1.x requests so far for a compaction that the user asked for.
-        let mut asked_for = BTreeSet::new();
+        let mut asked_compactions = BTreeSet::new();
         for (index, row) in (0..).zip(rows) {
             let MessageRow {
                 id,
@@ -468,13 +468,13 @@ impl<'a> Database<'a> {
                 Some(kind) => (seq, v2_body(kind, data, parts, v1_ended.map(V1End::of))),
                 None if session.is_v1 => {
                     if parts.iter().any(is_asked_compaction) {
-                        asked_for.insert(id.clone());
+                        asked_compactions.insert(id.clone());
                     }
                     // Such a compaction is part of no Turn, however its summary step ended.
                     let parent = data["parentID"].as_str();
-                    let is_of_asked = data["summary"] == true
-                        && parent.is_some_and(|parent| asked_for.contains(parent));
-                    let body = if is_of_asked {
+                    let of_asked_compaction = data["summary"] == true
+                        && parent.is_some_and(|parent| asked_compactions.contains(parent));
+                    let body = if of_asked_compaction {
                         Body::Quiet
                     } else {
                         v1_body(data, parts)
@@ -1070,7 +1070,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
     struct Step {
         finish: Option<String>,
         error: Option<Error>,
-        /// Set on the summary a compaction wrote.
+        /// Set on a compaction's summary step, whether or not it wrote the summary.
         #[serde(default)]
         summary: bool,
     }
