@@ -28,6 +28,8 @@ const LOCK_NAME: &str = "steady.lock";
 const DATABASE_NAME: &str = "steady.db";
 /// The file name of the note of the database's progress, in the state directory.
 const PROGRESS_NOTE_NAME: &str = "steady.db.progress";
+/// The settings' file name, in the config directory.
+const SETTINGS_NAME: &str = "steady.toml";
 /// Steady's log file name, in the state directory.
 const LOG_NAME: &str = "steady.log";
 
@@ -144,6 +146,11 @@ impl Paths {
     /// so that putting back an old copy of that directory leaves the note as it was.
     pub fn progress_note(&self) -> PathBuf {
         self.state.join(PROGRESS_NOTE_NAME)
+    }
+
+    /// Steady's settings. There may be no such file, or directory.
+    pub fn settings(&self) -> PathBuf {
+        self.config.join(SETTINGS_NAME)
     }
 
     /// Steady's log file. Rotated copies sit beside it as `steady.log.1`, `steady.log.2`, …
@@ -385,6 +392,7 @@ mod tests {
             paths.progress_note(),
             PathBuf::from("/s/steady.db.progress")
         );
+        assert_eq!(paths.settings(), PathBuf::from("/c/steady.toml"));
         assert_eq!(paths.log(), PathBuf::from("/s/steady.log"));
     }
 

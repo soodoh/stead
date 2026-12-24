@@ -104,8 +104,14 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 - **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**
 - **Tools:** the first prompt waits up to 10 s for MCP servers, but only for `direct` ones. **[docs]**
 - **Tools:** a server named `stead` in the user's `mcp.json` wins over the extension's, and `--no-mcp` removes both. **[docs]**
+- **Tools:** of several extensions' tools with one name, pi takes the one of the first extension, whenever each registered its own. `--extension` flags come first, in their order, and installed extensions after them. If two have registered the same name by the time they have loaded, pi refuses to start ("Tool … conflicts with …"). From `session_start` on, it says nothing. **[tested]** 1.10.0
+- **Tools:** a session remembers which tools were turned off in it. After a resume, another extension's tool with the name of one of those stays inactive too, until `setActiveTools` names it. Navigating the session tree brings back the tools that were active at the target, right before `session_tree`. **[tested]** 1.10.0
+- **Tools:** with `codemode.mode: "only"`, a tool with `exposure: "direct"` isn't declared to the model. One with `"model-only"` is, and scripts can't call it. **[tested]** 1.10.0
+- **Tools:** an extension learns the mode (`tui`, `rpc`, `json` or `print`) only with `session_start`, not while it loads. **[docs]** 1.10.0
 - **Questions:** pi has no question tool. Extensions can open four blocking dialogs: `select`, `confirm`, `input` and `editor`. A `select` option is a plain string. **[docs]**
 - **Questions:** a dialog can have a timeout, after which pi answers it itself. **[docs]**
+- **Questions:** a dialog's request has its own id and nothing that names the prompt or Turn it is for. **[docs]** 1.10.0
+- **Questions:** a dialog that gets the tool's `signal` closes when the agent is aborted. Nothing on the wire says so until the tool call ends. **[docs]** 1.10.0
 - **Turns:** wait for `agent_settled`. Retries, compaction and queued messages can follow `agent_end`. **[docs]**
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
 - **Steering:** pi handles RPC lines concurrently, so `clear_queue` or `abort` overtakes a prompt it hasn't acknowledged. **[tested]** 1.10.0
@@ -128,7 +134,9 @@ Seen in the session files of Copilot CLI 1.0.129, with a scripted model. The scr
 - **Turns:** `assistant.turn_start` and `turn_end` frame one call of the model. `turnId` counts them from `"0"` for each message, and from `"0"` again when Copilot wakes the agent for finished background work, after a `system.notification`. **[tested]** 1.0.129
 - **Turns:** after a reply that the output limit cuts off, Copilot calls the model again with the next `turnId`, and logs no `user.message` for its request to continue. A cut-off call of only reasoning logs no `assistant.message`. After a few cut-offs in a row (three, in these runs) Copilot stops with no `session.error`, and the last call logs an `assistant.message` even if it holds only reasoning. **[tested]** 1.0.129
 - **Turns:** a reply of only reasoning that wasn't cut off ends the Turn. **[tested]** 1.0.129
-- **Background work:** a background Subagent that has finished gets a second `subagent.completed`, with `cancelled: true`, when its session shuts down. **[tested]** 1.0.129
+- **Background work:** when the `--headless` server ends because its input closed, a background Subagent gets a `subagent.completed` with `cancelled: true`, even one that had already finished and so has one without it. `session.destroy` logged none, not even for a Subagent that was still running. **[tested]** 1.0.129
+- **Background work:** a finished background Subagent that `write_agent` sends more work logs only records of its own, from a `user.message` with `turnId` `"0"`. It logs no new `subagent.started`, and no `subagent.completed` when that work finishes; work that fails logs `subagent.failed`. A cut-off reply in that work goes on with `turnId` `"1"`, as in a Turn. **[tested]** 1.0.129
+- **Background work:** the parent gets a `system.notification` of kind `agent_idle` when a background Subagent goes idle, but none when it was waiting for it in `read_agent`. **[tested]** 1.0.129
 - **Steering:** a queued message is still delivered after a model call fails for good, with `delivery: "queued"`. So is one sent to steer that call (`mode: "immediate"`), whose reply's `originatingMessageId` then names the failed message. **[tested]** 1.0.129
 - **Hooks:** an `agentStop` hook that blocks has its reason logged as a `user.message` with that `content` and `delivery: "queued"`. It doesn't run after a fatal `session.error`. **[tested]** 1.0.129
 - **Hooks:** a `subagentStop` hook that blocks has its reason logged as a `user.message` of the Subagent with `source: "system"` and empty `content`; the reason is in `transformedContent`. Its `hook.start` and `hook.end` carry no `agentId`. **[tested]** 1.0.129
@@ -153,10 +161,14 @@ agy speaks ACP v1 only.
 
 ## opencode
 
-- **Sessions:** 2.x's import of a 1.x step keeps `finish`, adds no `error`, keeps a failed call's message and end time, sets the step's `time.completed` from when its row was last written, and writes no `idle` rows. **[docs]** 2.6.7
+- **Sessions:** 2.x's import of a 1.x step keeps `finish`, copies 1.x's own `error` (`MessageAbortedError` becomes type `aborted`, `APIError` becomes `provider.error`), keeps a failed call's message and end time, sets the step's `time.completed` from when its row was last written, and writes no `idle` rows. **[docs]** 2.6.7 `packages/core/src/database/v1-migration.bun.ts`
+- **Sessions:** a 2.x run that calls no model, such as a manual compaction, adds no `user` or `assistant` row and still ends with an `idle` row. **[docs]** 2.6.7 `runner/llm.ts`, `execution.ts` and `message-updater.ts` under `packages/core/src/session/`
 - **Sessions:** 2.x's import makes a 1.x user message of only synthetic text a `synthetic` row with the same id and creation time, and gives one that has other text too a `user` row with a `synthetic` row after it. It keeps 1.x's tables and writes them no more, so what 2.x makes itself, a fork's copies among them, has no row there. **[docs]** 2.6.7
 - **Sessions:** a 1.x fork writes the messages it copies as new rows. They keep the original's creation and completion times, but each row's `time_updated` is when it forked. **[docs]** 1.19.6
 - **Sessions:** 2.x fails a step that it stops for a declined permission or a dismissed question with an `aborted` error. A declined call's error is "The user declined this tool call", but a dismissed question keeps 1.x's words. **[docs]** 2.6.7
+- **Commands:** 1.x stores a command that runs as a subtask, such as the built-in `/review`, as a user message whose only part has type `subtask`. The run that takes it makes a step that calls `task`, then adds a user message of synthetic text, "Summarize the task tool output above and continue with your task.", and goes on. Read from the source (`command` and `handleSubtask` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
+- **Commands:** 1.x saves such a command sent while the model writes its answer, and the same run goes on to it: the run ends only after an answer to the last user message. Read from the source (`prompt` and `runLoop` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
+- **Commands:** an interrupt while 1.x runs such a subtask leaves its step with `finish: "tool-calls"`, a `time.completed` and no `error`; only the `task` call fails, with "Cancelled". Read from the source (`handleSubtask` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
 - **Permissions:** 1.x's `opencode run` without `--auto` rejects every permission request. **[tested]** 1.19.6
 - **Background work:** 1.x's `task` tool runs in the background only with `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`. **[docs]** 1.19.6
 - **Background work:** 1.x's `opencode run` exits once its session is idle, even with a background Subagent still to report. A run attached to `opencode serve` leaves it running. **[docs]** 1.19.6 for the exit, **[tested]** for the server

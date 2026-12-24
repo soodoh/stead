@@ -55,20 +55,44 @@ struct Mapper {
     prompts: HashMap<String, String>,
     /// The Subagent each tool call started.
     subagents: HashMap<String, SubagentScope>,
-    /// The last reply of each Subagent.
+    /// The last reply of each Subagent to what it was last asked.
     last_replies: HashMap<SubagentScope, String>,
+    /// The Subagents that have finished at least once, which may be sent more work.
+    finished: HashMap<SubagentScope, Finished>,
     /// The tool calls of the commands the user ran, in the whole session.
     user_calls: HashSet<String>,
+}
+
+/// A Subagent that has finished at least once.
+struct Finished {
+    /// The scope that started it.
+    starter: Option<SubagentScope>,
+    since: SinceFinish,
+}
+
+/// What a Subagent has done since it last finished.
+#[derive(Clone, Copy, PartialEq)]
+enum SinceFinish {
+    Nothing,
+    /// Work that no reply has ended.
+    Working,
+    /// Work that ends, so far, with a reply that asks for no tool.
+    Replied,
 }
 
 impl Mapper {
     fn record(&mut self, record: &Record, later: &[Record]) {
         let scope = self.scope(record);
+        if let Some(scope) = &scope {
+            self.follow_finished(record, scope);
+        }
         match record.kind.as_str() {
             "user.message" => self.user_message(record, scope),
             "assistant.message" => self.assistant_message(record, scope),
             "assistant.turn_end" => {
-                if scope.is_none() && self.answered {
+                if let Some(subagent) = &scope {
+                    self.more_work_ended(record, subagent, later);
+                } else if self.answered {
                     if self.is_sent_back(later) {
                         // The next call of the model may fail before it says anything.
                         self.answered = false;
@@ -89,17 +113,19 @@ impl Mapper {
             }
             "tool.execution_complete" => self.tool_finished(record, scope),
             "subagent.started" => self.subagent_started(record),
-            "subagent.completed" => {
+            // One with nothing new to report repeats the last: as its server ends, Copilot
+            // cancels the Subagents that had already finished.
+            "subagent.completed" if !self.has_nothing_new(record) => {
                 let outcome = if record.data["cancelled"] == true {
                     SubagentOutcome::Stopped
                 } else {
                     SubagentOutcome::Completed
                 };
-                self.subagent_finished(record, outcome);
+                self.finish_from_record(record, outcome);
             }
             "subagent.failed" => {
                 let error = record.text("error").unwrap_or_default().to_owned();
-                self.subagent_finished(record, SubagentOutcome::Failed { error });
+                self.finish_from_record(record, SubagentOutcome::Failed { error });
             }
             "abort" if scope.is_none() => self.finish_turn(record, TurnOutcome::Interrupted),
             "session.error" if scope.is_none() && !self.carries_on(later) => {
@@ -200,9 +226,7 @@ impl Mapper {
         let id = record.text("messageId").unwrap_or(&record.id);
         if scope.is_none() {
             self.start_turn(record);
-            self.answered = record.data["toolRequests"]
-                .as_array()
-                .is_none_or(Vec::is_empty);
+            self.answered = asks_for_no_tool(record);
             self.originating_message = record.text("originatingMessageId").map(str::to_owned);
         }
         if let Some(delta) = record.text("reasoningText") {
@@ -426,17 +450,106 @@ impl Mapper {
         self.emit(record, self.starter(record), kind);
     }
 
-    fn subagent_finished(&mut self, record: &Record, outcome: SubagentOutcome) {
+    /// Finishes the Subagent of a `subagent.*` record.
+    fn finish_from_record(&mut self, record: &Record, outcome: SubagentOutcome) {
         let Some(subagent) = Self::subagent(record) else {
             return;
         };
+        let starter = self.starter(record);
+        self.finish_subagent(record, subagent, starter, outcome);
+    }
+
+    fn finish_subagent(
+        &mut self,
+        record: &Record,
+        subagent: SubagentScope,
+        starter: Option<SubagentScope>,
+        outcome: SubagentOutcome,
+    ) {
+        let finished = Finished {
+            starter: starter.clone(),
+            since: SinceFinish::Nothing,
+        };
+        self.finished.insert(subagent.clone(), finished);
         let kind = EventKind::SubagentFinished {
             result: self.last_replies.get(&subagent).cloned(),
             subagent,
             outcome,
         };
-        self.emit(record, self.starter(record), kind);
+        self.emit(record, starter, kind);
     }
+
+    /// Whether the Subagent of a `subagent.*` record has done nothing since it last finished.
+    fn has_nothing_new(&self, record: &Record) -> bool {
+        Self::subagent(record)
+            .and_then(|subagent| self.finished.get(&subagent))
+            .is_some_and(|finished| finished.since == SinceFinish::Nothing)
+    }
+
+    /// Notes what a Subagent does after it has finished.
+    fn follow_finished(&mut self, record: &Record, subagent: &SubagentScope) {
+        let Some(finished) = self.finished.get_mut(subagent) else {
+            return;
+        };
+        finished.since = match record.kind.as_str() {
+            "assistant.message" if asks_for_no_tool(record) => SinceFinish::Replied,
+            "user.message" => {
+                // A new task, which the reply to the one before says nothing about.
+                if is_from_agent(record) {
+                    self.last_replies.remove(subagent);
+                }
+                SinceFinish::Working
+            }
+            // A call's completion alone can be of work from before.
+            "assistant.message" | "tool.execution_start" => SinceFinish::Working,
+            // Another call of the model, so the reply before it wasn't the last word.
+            "assistant.turn_start" if finished.since == SinceFinish::Replied => {
+                SinceFinish::Working
+            }
+            _ => return,
+        };
+    }
+
+    /// Copilot logs no `subagent.completed` for the further work that a finished Subagent is
+    /// sent, so that work finishes with a reply the Subagent doesn't go on from.
+    fn more_work_ended(&mut self, record: &Record, subagent: &SubagentScope, later: &[Record]) {
+        let Some(finished) = self.finished.get(subagent) else {
+            return;
+        };
+        if finished.since == SinceFinish::Replied && !self.subagent_is_sent_back(subagent, later) {
+            let starter = finished.starter.clone();
+            self.finish_subagent(
+                record,
+                subagent.clone(),
+                starter,
+                SubagentOutcome::Completed,
+            );
+        }
+    }
+
+    /// Whether a Subagent that stopped goes on by itself, after a reply that the output limit
+    /// cut off, or because a `subagentStop` hook told it to.
+    fn subagent_is_sent_back(&self, subagent: &SubagentScope, later: &[Record]) -> bool {
+        later
+            .iter()
+            .filter(|record| self.scope(record).as_ref() == Some(subagent))
+            .find_map(|record| match record.kind.as_str() {
+                // The next call of the model counts on, where new work counts from 0 again.
+                "assistant.turn_start" => Some(record.text("turnId").is_some_and(|id| id != "0")),
+                // What a hook said is from the system, and a task is from an agent.
+                "user.message" => Some(record.text("source") == Some("system")),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Whether an `assistant.message` asks for no tool, so that nothing but being sent back to
+/// work makes another call of the model follow it.
+fn asks_for_no_tool(record: &Record) -> bool {
+    record.data["toolRequests"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
 }
 
 /// What a stop hook that blocked the agent's stop told it to go on with.

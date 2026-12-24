@@ -69,6 +69,10 @@ pub(super) enum Body {
     /// What 1.x sends a session by itself when a background Subagent is over. It wakes a session
     /// that had stopped.
     Report,
+    /// A 1.x message that holds only a subtask, as a command such as `/review` sends it. The user
+    /// sent it, but it holds the command's prompt for the Subagent rather than a message they
+    /// wrote.
+    Subtask,
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -97,7 +101,9 @@ pub(super) struct Assistant {
     /// When the last call ended that failed with 1.x's words for one the user turned down.
     /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
     pub(super) turned_down_at: Option<i64>,
-    /// Set on a step that 2.x imported from 1.x with a call the user turned down.
+    /// Set on a step that 2.x imported from 1.x and that stopped opencode: one whose call the
+    /// user turned down, or, where 1.x's row shows that it was imported, one that failed or was
+    /// aborted.
     pub(super) imported_stop: Option<ImportedStop>,
 }
 
@@ -111,7 +117,7 @@ pub(super) enum ImportedStop {
 }
 
 impl Assistant {
-    /// When an imported step that the user stopped ended.
+    /// When an imported step that stopped opencode ended.
     pub(super) fn imported_stop_at(&self) -> Option<i64> {
         match self.imported_stop? {
             ImportedStop::ByStep => self.completed_at,
@@ -674,17 +680,19 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> B
             "assistant" => {
                 let step: Step = decode(&kind, &data)?;
                 let parts: Vec<Part> = parts.into_iter().chain(step.content).map(v2_part).collect();
-                // A step 2.x imported from 1.x keeps its calls' errors, and no marker ends its
-                // Turn. 2.x keeps 1.x's words for a dismissed question in its own steps, which it
-                // fails and follows with a marker.
+                // A step 2.x imported from 1.x keeps its own error and its calls', and no marker
+                // ends its Turn.
                 let turned_down_at = turned_down_at(&data, &parts);
-                // 2.x gives a step of its own that it stops an error, and its import adds none.
-                let imported_stop =
-                    (turned_down_at.is_some() && step.error.is_none()).then_some(if dated_by_1x {
-                        ImportedStop::ByStep
-                    } else {
-                        ImportedStop::ByCall
-                    });
+                // 1.x's row shows that a step was imported, whatever stopped it. Without the row,
+                // an error may be 2.x's own: it fails a step that it stops, also for a dismissed
+                // question, for which it keeps 1.x's words, and then writes a marker.
+                let imported_stop = if dated_by_1x {
+                    (turned_down_at.is_some() || step.error.is_some())
+                        .then_some(ImportedStop::ByStep)
+                } else {
+                    (turned_down_at.is_some() && step.error.is_none())
+                        .then_some(ImportedStop::ByCall)
+                };
                 let step = Assistant {
                     turned_down_at,
                     imported_stop,
@@ -834,6 +842,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             let mut texts = Vec::new();
             let mut files = Vec::new();
             let mut is_report = false;
+            let mut is_subtask = false;
             for part in &parts {
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
@@ -841,11 +850,13 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                     Some("text") if !added => texts.extend(part["text"].as_str()),
                     Some("file") => files.push(part.clone()),
                     Some("text") if part["synthetic"] == true => is_report |= is_task_report(part),
+                    Some("subtask") => is_subtask = true,
                     _ => {}
                 }
             }
             match content(texts.join("\n"), files) {
                 Body::Quiet if is_report => Body::Report,
+                Body::Quiet if is_subtask => Body::Subtask,
                 body => body,
             }
         }

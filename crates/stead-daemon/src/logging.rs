@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use tracing::level_filters::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{Registry, reload};
+
+use crate::settings::sections::LogLevel;
 
 /// Rotate the log once it would grow past this many bytes.
 pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
@@ -14,15 +19,41 @@ pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 pub const KEPT_LOGS: usize = 5;
 
 /// Sends `tracing` events at `level` and above to `path` as JSON lines, rotated by size.
-/// It fails when the log file can't be opened, or when a global subscriber is already set.
-pub fn init(path: &Path, level: LevelFilter) -> io::Result<()> {
+/// Returns what changes the level. It fails when the log file can't be opened, or when a global
+/// subscriber is already set.
+pub fn init(path: &Path, level: LogLevel) -> io::Result<LevelHandle> {
     let writer = RotatingFile::open(path, MAX_LOG_BYTES, KEPT_LOGS)?;
-    tracing_subscriber::fmt()
+    let (level, handle) = reload::Layer::new(filter(level));
+    let lines = tracing_subscriber::fmt::layer()
         .json()
-        .with_max_level(level)
-        .with_writer(Mutex::new(writer))
+        .with_writer(Mutex::new(writer));
+    tracing_subscriber::registry()
+        .with(level)
+        .with(lines)
         .try_init()
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    Ok(LevelHandle(handle))
+}
+
+/// Changes the level of the log while Steady runs.
+pub struct LevelHandle(reload::Handle<LevelFilter, Registry>);
+
+impl LevelHandle {
+    /// Logs events at `level` and above from now on.
+    pub fn set(&self, level: LogLevel) {
+        // It fails only once the subscriber is gone, and the global one never goes.
+        let _ = self.0.reload(filter(level));
+    }
+}
+
+fn filter(level: LogLevel) -> LevelFilter {
+    match level {
+        LogLevel::Error => LevelFilter::ERROR,
+        LogLevel::Warn => LevelFilter::WARN,
+        LogLevel::Info => LevelFilter::INFO,
+        LogLevel::Debug => LevelFilter::DEBUG,
+        LogLevel::Trace => LevelFilter::TRACE,
+    }
 }
 
 /// A log file that moves itself aside once it reaches a size: `steady.log` becomes
