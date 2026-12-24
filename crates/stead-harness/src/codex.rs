@@ -22,10 +22,20 @@
 //! that scope. Both come from the Subagent's records, so their anchors there have
 //! `<subagent id>/` before them. An archived Subagent isn't listed, so the parent's read holds
 //! its conversation too, anchored the same way. What a rollback or revert of the parent takes
-//! back includes the Subagents started in it, which are neither told nor listed.
+//! back includes the Subagents started in it, which are neither told nor listed. Where the
+//! parent's records name no such Subagent, as for the reviewer of `/review`, the time it was
+//! created tells whether it went with a discarded Turn.
+//!
+//! A Fork can still hold the Turn that started a Subagent which its original no longer lists.
+//! Then the Fork's read holds the Subagent's conversation, before its fork point.
+//!
+//! The task of a Subagent is its user's message. Some models encrypt the tasks they give, and
+//! those can't be read, so such a Subagent has neither that message nor a prompt.
 //!
 //! A Turn that Codex never ended, as when its process died, ends as interrupted when the next
-//! one starts.
+//! one starts. Codex also records a Turn for a shell command that the user ran while it was
+//! idle. That is none, and only the command is told. Rollouts in the older format hold no such
+//! command except as context for the model, so there it is left out.
 //!
 //! An attached fork, such as a side chat, reads as only its own conversation. Reading it
 //! from its fork point returns all of that.
@@ -47,6 +57,7 @@ use crate::event::{Anchor, AnchorKind, NativeSessionId, SubagentScope};
 use crate::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
 };
+use crate::time::Timestamp;
 
 /// Reads the sessions of one Codex home.
 #[derive(Debug)]
@@ -62,6 +73,27 @@ struct CachedParent {
     len: u64,
     modified: Option<SystemTime>,
     parent: Option<String>,
+    created_at: Option<Timestamp>,
+}
+
+/// A session that another one started as a Subagent.
+#[derive(Debug, Clone)]
+struct Child {
+    id: String,
+    created_at: Option<Timestamp>,
+}
+
+/// The Subagents that each session started, by its id, oldest first.
+type Children = BTreeMap<String, Vec<Child>>;
+
+/// What a session's records say about the start of one of its Subagents.
+enum Start {
+    /// The call that started it.
+    Told(events::Spawn),
+    /// Nothing, as for one that Codex started by itself.
+    Untold,
+    /// It went with a Turn that was rolled back or reverted.
+    Discarded,
 }
 
 impl CodexReader {
@@ -82,106 +114,152 @@ impl CodexReader {
             .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))
     }
 
-    /// The sessions that each session started as Subagents, oldest first.
-    fn children(&self, index: &Index) -> BTreeMap<String, Vec<String>> {
+    /// The sessions that each session started as Subagents.
+    fn children(&self, index: &Index) -> Children {
         // A poisoned cache is only stale, which its sizes and times catch.
         let mut cache = self
             .parents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut children: BTreeMap<String, Vec<&RolloutFile>> = BTreeMap::new();
+        let mut children: BTreeMap<String, Vec<(&str, Child)>> = BTreeMap::new();
         for file in index.sessions.values().chain(index.archived.values()) {
+            // A reverted session's first rollout is the one that tells when it was created.
+            let file = index.rollouts.get(&file.session_id).unwrap_or(file);
             let metadata = std::fs::metadata(&file.path).ok();
             let len = metadata.as_ref().map_or(0, std::fs::Metadata::len);
             let modified = metadata.and_then(|metadata| metadata.modified().ok());
-            let parent = match cache.get(&file.path) {
-                Some(known) if known.len == len && known.modified == modified => {
-                    known.parent.clone()
-                }
+            let known = match cache.get(&file.path) {
+                Some(known) if known.len == len && known.modified == modified => known.clone(),
                 _ => {
                     // A file that can't be read is nobody's Subagent; discovery flags it.
-                    let parent = rollout::meta(file).ok().and_then(|meta| meta.parent);
+                    let meta = rollout::meta(file).ok();
                     let known = CachedParent {
                         len,
                         modified,
-                        parent: parent.clone(),
+                        created_at: meta.as_ref().and_then(|meta| meta.created_at),
+                        parent: meta.and_then(|meta| meta.parent),
                     };
-                    cache.insert(file.path.clone(), known);
-                    parent
+                    cache.insert(file.path.clone(), known.clone());
+                    known
                 }
             };
-            if let Some(parent) = parent {
-                children.entry(parent).or_default().push(file);
+            if let Some(parent) = known.parent {
+                let child = Child {
+                    id: file.session_id.clone(),
+                    created_at: known.created_at,
+                };
+                let siblings = children.entry(parent).or_default();
+                siblings.push((&file.stamp, child));
             }
         }
         children
             .into_iter()
             .map(|(parent, mut files)| {
-                files.sort_by(|a, b| (&a.stamp, &a.session_id).cmp(&(&b.stamp, &b.session_id)));
-                let ids = files.iter().map(|file| file.session_id.clone()).collect();
-                (parent, ids)
+                files.sort_by(|(a, one), (b, two)| (a, &one.id).cmp(&(b, &two.id)));
+                (parent, files.into_iter().map(|(_, child)| child).collect())
             })
             .collect()
     }
 
     /// The events of a session and of the Subagents it started, in the order they happened. A
-    /// listed Subagent only starts and finishes here; an archived one's conversation is here.
+    /// listed Subagent only starts and finishes here; the conversation of one that isn't, such
+    /// as an archived one, is here. So are those of all its Subagents if the session was itself
+    /// `taken_back`.
     fn tree(
-        &self,
         index: &Index,
-        children: &BTreeMap<String, Vec<String>>,
+        children: &Children,
         session: &Rollout,
+        taken_back: bool,
         visited: &mut BTreeSet<String>,
     ) -> Vec<SessionEvent> {
-        let mapped = events::map(&session.records);
+        let is_subagent = session.meta.parent.is_some();
+        let mapped = events::map(&session.records, is_subagent);
         let mut events = mapped.events;
         for child in children.get(&session.meta.id).into_iter().flatten() {
             // Guards against files that name each other as parents.
-            if !visited.insert(child.clone()) {
+            if !visited.insert(child.id.clone()) {
                 continue;
             }
-            let Some(spawn) = kept_spawn(session, &mapped.rolled_back, child) else {
-                continue;
+            let spawn = match start(session, &mapped.rolled_back, child) {
+                Start::Told(spawn) => Some(spawn),
+                Start::Untold => None,
+                Start::Discarded => continue,
             };
-            // A Subagent that can't be read doesn't hide its parent; discovery flags it.
-            let Some(Ok(subagent)) = index.file(child).map(|file| index.load(file)) else {
-                continue;
-            };
-            let listed = index.sessions.contains_key(child);
-            let conversation = if listed {
-                // Only for the task it was given.
-                events::map(&subagent.records).events
-            } else {
-                self.tree(index, children, &subagent, visited)
-            };
-            let stream = events::subagent(spawn, &subagent, conversation, listed);
+            let listed = index.sessions.contains_key(&child.id) && !taken_back;
+            let stream = Self::subagent(index, children, spawn, child, listed, taken_back, visited);
             events = events::merge(events, stream);
+        }
+        let inherited = inherited(index, children, session, &mapped.rolled_back);
+        let above = above(children, inherited.iter().map(|(child, _)| *child));
+        let gone = Self::taken_back(index, &above);
+        // Reading the Fork from its fork point leaves out all that it inherited.
+        let end = session.meta.fork_end.filter(|_| !inherited.is_empty());
+        let fork_point = end.and_then(|end| {
+            rollout::fork_point(&session.records, &session.meta.id, end, is_subagent)
+        });
+        for (child, spawn) in inherited {
+            let taken_back = gone.contains(&child.id);
+            // Another session returns what is listed.
+            if (index.sessions.contains_key(&child.id) && !taken_back)
+                || !visited.insert(child.id.clone())
+            {
+                continue;
+            }
+            let stream = Self::subagent(index, children, spawn, child, false, taken_back, visited);
+            let own = events
+                .iter()
+                .position(|event| fork_point.is_some() && event.event.anchor == fork_point)
+                .unwrap_or(events.len());
+            let own = events.split_off(own);
+            events = events::merge(events, stream);
+            events.extend(own);
         }
         events
     }
 
-    /// The Subagents that a rollback or revert took back, with those under them.
-    fn taken_back(
-        &self,
+    /// The events that a Subagent adds to those of the session that started it.
+    fn subagent(
         index: &Index,
-        children: &BTreeMap<String, Vec<String>>,
-    ) -> BTreeSet<String> {
+        children: &Children,
+        spawn: Option<events::Spawn>,
+        child: &Child,
+        listed: bool,
+        taken_back: bool,
+        visited: &mut BTreeSet<String>,
+    ) -> Vec<SessionEvent> {
+        // A Subagent that can't be read doesn't hide its parent; discovery flags it.
+        let Some(Ok(subagent)) = index.file(&child.id).map(|file| index.load(file)) else {
+            return Vec::new();
+        };
+        let conversation = if listed {
+            // Only for the task it was given.
+            events::map(&subagent.records, subagent.meta.parent.is_some()).events
+        } else {
+            Self::tree(index, children, &subagent, taken_back, visited)
+        };
+        events::subagent(spawn, &subagent, conversation, listed)
+    }
+
+    /// The Subagents that a rollback or revert took back, with those under them.
+    fn taken_back(index: &Index, children: &Children) -> BTreeSet<String> {
         let mut found = Vec::new();
         for (parent, started) in children {
             // What can't be read takes nothing back.
             let Some(Ok(parent)) = index.file(parent).map(|file| index.load(file)) else {
                 continue;
             };
-            let rolled_back = events::map(&parent.records).rolled_back;
+            let rolled_back =
+                events::map(&parent.records, parent.meta.parent.is_some()).rolled_back;
             let gone = started
                 .iter()
-                .filter(|child| kept_spawn(&parent, &rolled_back, child).is_none());
-            found.extend(gone.cloned());
+                .filter(|child| matches!(start(&parent, &rolled_back, child), Start::Discarded));
+            found.extend(gone.map(|child| child.id.clone()));
         }
         let mut taken = BTreeSet::new();
         while let Some(id) = found.pop() {
             if !taken.contains(&id) {
-                found.extend(children.get(&id).into_iter().flatten().cloned());
+                let under = children.get(&id).into_iter().flatten();
+                found.extend(under.map(|child| child.id.clone()));
                 taken.insert(id);
             }
         }
@@ -210,12 +288,13 @@ impl CodexReader {
             at: None,
         });
         match index.history(file) {
-            Ok((meta, records)) => {
+            Ok((meta, records, _)) => {
                 // The fork's own history names the rollouts it kept, which its parent may
                 // have since left by a revert.
                 if let (Some(fork), Some(end)) = (&mut session.fork, meta.fork_end) {
-                    fork.at = rollout::fork_point(&records, end);
+                    fork.at = rollout::fork_point(&records, &meta.id, end, meta.parent.is_some());
                 }
+                session.created_at = meta.created_at;
                 let own = records.iter().filter(|r| r.ordinal >= meta.own_from());
                 session.updated_at = own.filter_map(|record| record.timestamp).max();
             }
@@ -225,23 +304,78 @@ impl CodexReader {
     }
 }
 
-/// The call that started the Subagent `child`, where `parent` says, or `None` when a rollback
-/// or revert took the Subagent back.
-fn kept_spawn(
-    parent: &Rollout,
-    rolled_back: &[Range<u64>],
-    child: &str,
-) -> Option<Option<events::Spawn>> {
-    // A Subagent goes with the Turn that started it. A revert leaves no record of that Turn,
-    // so a reverted session keeps only the Subagents its records name.
-    let spawn = events::spawn(&parent.records, child);
-    let taken = match &spawn {
-        Some(spawn) => rolled_back
-            .iter()
-            .any(|turns| turns.contains(&spawn.ordinal)),
-        None => parent.reverted,
-    };
-    (!taken).then_some(spawn)
+/// What the records of `session` say about the start of the Subagent `child`, which goes with
+/// the Turn that started it. A revert leaves the discarded records in an earlier rollout, and
+/// for a child nobody names, the time the discarded Turn covered.
+fn start(session: &Rollout, rolled_back: &[Range<usize>], child: &Child) -> Start {
+    let discarded = |time| session.discarded(time, rolled_back);
+    match events::spawn(&session.records, &child.id) {
+        Some(spawn)
+            if rolled_back
+                .iter()
+                .any(|turns| turns.contains(&spawn.record)) =>
+        {
+            Start::Discarded
+        }
+        Some(spawn) => Start::Told(spawn),
+        None if session.dropped_spawns.contains(&child.id)
+            || child.created_at.is_some_and(discarded) =>
+        {
+            Start::Discarded
+        }
+        None => Start::Untold,
+    }
+}
+
+/// The Subagents whose start is in what a Fork inherited, with the call that started each where
+/// the records tell it.
+fn inherited<'a>(
+    index: &Index,
+    children: &'a Children,
+    fork: &Rollout,
+    rolled_back: &[Range<usize>],
+) -> Vec<(&'a Child, Option<events::Spawn>)> {
+    let until = fork.inherited_until();
+    let mut found = Vec::new();
+    let mut origins = BTreeSet::new();
+    let mut origin = fork.meta.forked_from.clone();
+    while let Some(id) = origin {
+        for child in children.get(&id).into_iter().flatten() {
+            match start(fork, rolled_back, child) {
+                Start::Told(spawn) => found.push((child, Some(spawn))),
+                Start::Untold if child.created_at.is_some() && child.created_at <= until => {
+                    found.push((child, None));
+                }
+                Start::Untold | Start::Discarded => {}
+            }
+        }
+        // The original can be a Fork too.
+        let meta = index.file(&id).and_then(|file| rollout::meta(file).ok());
+        origins.insert(id);
+        origin = meta
+            .and_then(|meta| meta.forked_from)
+            .filter(|next| !origins.contains(next));
+    }
+    found
+}
+
+/// The part of `children` that leads to `wanted`, which is enough to tell whether they were
+/// taken back without reading every session.
+fn above<'a>(children: &'a Children, wanted: impl Iterator<Item = &'a Child>) -> Children {
+    let mut above = Children::new();
+    let mut seen = BTreeSet::new();
+    for child in wanted {
+        let mut id = &child.id;
+        while seen.insert(id)
+            && let Some((parent, child)) = children.iter().find_map(|(parent, started)| {
+                Some((parent, started.iter().find(|child| child.id == *id)?))
+            })
+        {
+            above.entry(parent.clone()).or_default().push(child.clone());
+            id = parent;
+        }
+    }
+    above
 }
 
 fn flag(err: ReaderError) -> FlagReason {
@@ -267,7 +401,7 @@ impl SessionReader for CodexReader {
         let rollout = index.load(file)?;
         let children = self.children(&index);
         let mut visited = BTreeSet::from([rollout.meta.id.clone()]);
-        let mut events = self.tree(&index, &children, &rollout, &mut visited);
+        let mut events = Self::tree(&index, &children, &rollout, false, &mut visited);
         if rollout.meta.parent.is_some() {
             events = events::scoped(events, &SubagentScope::new(&rollout.meta.id));
         }
@@ -290,7 +424,7 @@ impl SessionReader for CodexReader {
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {
         let index = Index::scan(&self.home)?;
         let titles = store::titles(&self.home)?;
-        let taken_back = self.taken_back(&index, &self.children(&index));
+        let taken_back = Self::taken_back(&index, &self.children(&index));
         Ok(index
             .sessions
             .values()

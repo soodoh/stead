@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::io::BufRead;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -43,8 +44,8 @@ impl Record {
 #[derive(Debug)]
 pub(super) struct Meta {
     pub(super) id: String,
-    /// The place of the first record. [`Index::history`] takes this and `fork_end` from the
-    /// session's earlier rollouts, where it continues any.
+    /// The place of the first record. [`Index::history`] takes this, `created_at` and
+    /// `fork_end` from the session's earlier rollouts, where it continues any.
     pub(super) first_place: String,
     /// Whether Codex numbers the records.
     numbered: bool,
@@ -81,20 +82,94 @@ impl Meta {
 pub(super) struct Rollout {
     pub(super) meta: Meta,
     pub(super) records: Vec<Record>,
-    /// Whether the session was reverted, which dropped Turns from it.
-    pub(super) reverted: bool,
+    /// Subagents explicitly spawned in the discarded tail of rollouts this one continued from.
+    pub(super) dropped_spawns: BTreeSet<String>,
     /// The fork point of an attached fork, whose records don't include it.
     pub(super) hidden_fork_point: Option<Anchor>,
 }
 
-/// The last item that `records` show before the ordinal `end`, which is where a fork that
-/// kept them up to there was made.
-pub(super) fn fork_point(records: &[Record], end: u64) -> Option<Anchor> {
+impl Rollout {
+    /// Whether what the session did at `time` was reverted since, or dropped by a rollback of
+    /// the record ranges in `rolled_back`.
+    pub(super) fn discarded(&self, time: Timestamp, rolled_back: &[Range<usize>]) -> bool {
+        let reverted = self.records.iter().enumerate().any(|(at, record)| {
+            // A revert goes on in a rollout of its own after the last record it kept.
+            if record.kind != "session_meta" || record.reverted_in.is_none() {
+                return false;
+            }
+            let Some(start) = record.timestamp else {
+                return false;
+            };
+            if time >= start {
+                return false;
+            }
+            if at == 0 {
+                true
+            } else {
+                self.records[..at]
+                    .iter()
+                    .filter_map(|kept| kept.timestamp)
+                    .max()
+                    .is_some_and(|kept| kept < time)
+            }
+        });
+        reverted
+            || rolled_back.iter().any(|dropped| {
+                let start = self.records[dropped.clone()]
+                    .iter()
+                    .filter_map(|record| record.timestamp)
+                    .min();
+                let end = self
+                    .records
+                    .get(dropped.end)
+                    .and_then(|record| record.timestamp);
+                match (start, end) {
+                    (Some(start), Some(end)) => start <= time && time < end,
+                    (Some(start), None) => {
+                        let max = self.records[dropped.clone()]
+                            .iter()
+                            .filter_map(|record| record.timestamp)
+                            .max();
+                        start <= time && max.is_some_and(|max| time <= max)
+                    }
+                    _ => false,
+                }
+            })
+    }
+
+    /// When the last record was written that a fork kept of the session it was forked from.
+    pub(super) fn inherited_until(&self) -> Option<Timestamp> {
+        let end = self.meta.fork_end?;
+        inherited_prefix(&self.records, &self.meta.id, end)
+            .iter()
+            .filter_map(|record| record.timestamp)
+            .max()
+    }
+}
+
+/// The inherited records of `session_id` before ordinal `end`, stopping at the session's own
+/// metadata so a revert into the parent's ordinals never counts as inherited.
+fn inherited_prefix<'a>(records: &'a [Record], session_id: &str, end: u64) -> &'a [Record] {
     let kept = records
         .iter()
-        .take_while(|record| record.ordinal < end)
+        .take_while(|record| {
+            record.ordinal < end
+                && !(record.kind == "session_meta" && record.payload["id"] == session_id)
+        })
         .count();
-    events::map(&records[..kept]).events.pop()?.event.anchor
+    &records[..kept]
+}
+
+/// The last item that `records` show before the ordinal `end`, which is where a fork that
+/// kept them up to there was made.
+pub(super) fn fork_point(
+    records: &[Record],
+    session_id: &str,
+    end: u64,
+    is_subagent: bool,
+) -> Option<Anchor> {
+    let kept = inherited_prefix(records, session_id, end);
+    events::map(kept, is_subagent).events.pop()?.event.anchor
 }
 
 /// Reads what the first record of the rollout in `file` says.
@@ -122,28 +197,32 @@ fn no_metadata() -> ReaderError {
 impl Index {
     /// Reads a session's own conversation from its current rollout and what that continues.
     pub(super) fn load(&self, file: &RolloutFile) -> Result<Rollout, ReaderError> {
-        let (meta, mut records) = self.history(file)?;
+        let (meta, mut records, dropped_spawns) = self.history(file)?;
         let hidden_fork_point = meta
             .fork_end
             .filter(|_| meta.attached)
-            .and_then(|end| fork_point(&records, end));
+            .and_then(|end| fork_point(&records, &meta.id, end, meta.parent.is_some()));
         records.retain(|record| record.ordinal >= meta.own_from());
-        let reverted = file.rollout_id != file.session_id;
         Ok(Rollout {
             meta,
             records,
-            reverted,
+            dropped_spawns,
             hidden_fork_point,
         })
     }
 
-    /// Reads a rollout, preceded by as much of the rollouts it continues as it continues.
-    pub(super) fn history(&self, file: &RolloutFile) -> Result<(Meta, Vec<Record>), ReaderError> {
+    /// Reads a rollout, preceded by as much of the rollouts it continues as it continues, along
+    /// with any Subagents explicitly named in the discarded tails of those earlier rollouts.
+    pub(super) fn history(
+        &self,
+        file: &RolloutFile,
+    ) -> Result<(Meta, Vec<Record>, BTreeSet<String>), ReaderError> {
         let (mut meta, mut records) = read_file(file)?;
         if meta.parent.is_some() && !meta.numbered {
             self.drop_copied_history(&meta, &mut records);
         }
         let mut seen = BTreeSet::from([file.rollout_id.clone()]);
+        let mut dropped_spawns = BTreeSet::new();
         let mut base = meta.base.clone();
         while let Some((rollout_id, end)) = base {
             let gone = || {
@@ -158,16 +237,21 @@ impl Index {
             let (earlier, mut inherited) = read_file(file)?;
             if earlier.id == meta.id {
                 meta.first_place = earlier.first_place;
+                // A revert dates its rollout from when it was made.
+                meta.created_at = earlier.created_at.or(meta.created_at);
                 // A revert of an older fork may not say where the fork was made. A rollout
                 // from before it does.
                 meta.fork_end = meta.fork_end.or(earlier.fork_end);
+            }
+            for record in inherited.iter().filter(|record| record.ordinal >= end) {
+                events::collect_spawned_ids(record, &mut dropped_spawns);
             }
             inherited.retain(|record| record.ordinal < end);
             inherited.append(&mut records);
             records = inherited;
             base = earlier.base;
         }
-        Ok((meta, records))
+        Ok((meta, records, dropped_spawns))
     }
 
     /// Drops what an older Codex copied into a Subagent's rollout from its parent's, as context

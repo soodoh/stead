@@ -77,6 +77,19 @@ All of these are **[docs]**.
 - A scheduled wake-up is in no list of running work, only in its own tool result. **[T3]**
 - Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
 
+## Codex
+
+These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agent is under [Particular agents](#particular-agents).
+
+- **Sessions:** a revert starts a new rollout, `rollout-<time>-<session>_<rollout>.jsonl`, and leaves the old one as it is. It numbers its records from the cut, so the ordinals of what it discarded are used again, and it is dated from the revert, not from the session's start. **[docs]** 0.180.0, `thread-store/src/local/revert_thread.rs`
+- **Sessions:** the process that writes a session holds a lock on `thread-writer-locks/<session>.lock`. **[tested]** 0.180.0
+- **Turns:** Codex before 0.100 stores no start or end of a Turn, only `turn_aborted`. **[docs]** `core/src/rollout/policy.rs` at 0.98.0 and 0.100.0
+- **Turns:** a `!` command in an idle session is stored with the start and end of a Turn. **[docs]** 0.180.0, `core/src/tasks/user_shell.rs`
+- **Turns:** `thread_rolled_back.num_turns` counts the user's messages. Compactions and `!` commands after the last of them go with it. **[docs]** 0.110.0 and 0.180.0, `tui/src/app_backtrack.rs` and `core/src/context_manager/history.rs`
+- **Subagents:** an older Subagent's rollout starts with a copy of its parent's history, up to its own first Turn. **[tested]** 0.110.0
+- **Subagents:** the reviewer of `/review` is a session with a `parent_thread_id`, but no record of the parent names it. **[docs]** 0.180.0, `core/src/codex_delegate.rs`
+- **Subagents:** in multi-agent v2, a task is a `response_item` of type `agent_message` whose text starts with `Message Type: NEW_TASK`. Its payload is readable if the parent called the tool from Code Mode, and encrypted if it called it directly. **[docs]** 0.180.0, `protocol/src/protocol.rs`, `core/src/context/inter_agent_message.rs` and `core/src/tools/handlers/multi_agents_v2.rs`
+
 ## pi
 
 - **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**

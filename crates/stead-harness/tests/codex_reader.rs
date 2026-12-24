@@ -404,6 +404,13 @@ fn write_paginated(path: &Path, first: u64, records: &[(&'static str, Value)]) {
     fs::write(path, text).unwrap();
 }
 
+/// The lines of [`outline`] for the user's messages, for rollouts written here without Turns.
+fn asked(events: &[SessionEvent]) -> Vec<String> {
+    let mut lines = outline(events);
+    lines.retain(|line| line.starts_with("user "));
+    lines
+}
+
 /// The anchor of the message `text` in `events`.
 fn anchor_of(events: &[SessionEvent], text: &str) -> Anchor {
     events
@@ -668,7 +675,7 @@ fn a_reverted_session_reads_its_newest_rollout() {
     file.write_all(br#"{"timestamp":"2026-12-01T1"#).unwrap();
     let reader = CodexReader::new(home.path());
 
-    assert_eq!(outline(&read(&reader, ONE)), ["user kept", "user after"]);
+    assert_eq!(asked(&read(&reader, ONE)), ["user kept", "user after"]);
     assert_eq!(reader.discover().unwrap().len(), 1);
     check_home(&reader);
 
@@ -679,7 +686,7 @@ fn a_reverted_session_reads_its_newest_rollout() {
         .join("archived_sessions")
         .join(original.file_name().unwrap());
     fs::rename(&original, &archived).unwrap();
-    assert_eq!(outline(&read(&reader, ONE)), ["user kept", "user after"]);
+    assert_eq!(asked(&read(&reader, ONE)), ["user kept", "user after"]);
 
     fs::remove_file(archived).unwrap();
     let read = reader.read(&id(ONE), None);
@@ -726,7 +733,7 @@ fn an_anchor_that_a_revert_discarded_is_not_found_even_when_its_ordinal_is_reuse
         "{stale:?}"
     );
     let rest = reader.read(&id(ONE), Some(&kept)).unwrap();
-    assert_eq!(outline(&rest), ["user after"]);
+    assert_eq!(asked(&rest), ["user after"]);
     let after = anchor_of(&rest, "after");
     assert_eq!(reader.read(&id(ONE), Some(&after)).unwrap(), []);
     check_home(&reader);
@@ -761,7 +768,7 @@ fn a_forks_point_stays_when_its_parent_is_reverted() {
 
     assert_eq!(at, anchor_of(&read(&reader, TWO), "inherited"));
     let own = reader.read(&id(TWO), Some(&at)).unwrap();
-    assert_eq!(outline(&own), ["user own"]);
+    assert_eq!(asked(&own), ["user own"]);
     check_home(&reader);
 }
 
@@ -799,7 +806,7 @@ fn a_reverted_fork_that_records_no_cutoff_keeps_its_fork_point() {
 
     assert_eq!(at, anchor_of(&read(&reader, TWO), "inherited"));
     let own = reader.read(&id(TWO), Some(&at)).unwrap();
-    assert_eq!(outline(&own), ["user own kept", "user own after"]);
+    assert_eq!(asked(&own), ["user own kept", "user own after"]);
     check_home(&reader);
 }
 
@@ -979,25 +986,388 @@ fn a_rolled_back_turn_takes_the_subagent_it_started_with_it() {
     check_home(&reader);
 }
 
-#[test]
-fn a_revert_takes_the_subagent_of_a_discarded_turn_with_it() {
-    let home = tempfile::tempdir().unwrap();
-    write_legacy(&rollout_path(home.path(), "10-00-00", ONE), &[meta(ONE)]);
-    write_legacy(
-        &rollout_path(home.path(), "11-00-00", &format!("{ONE}_{TWO}")),
-        &[meta(ONE)],
+/// Session ids of Subagents.
+const HELPER: &str = "01a00000-0000-7000-8000-000000000003";
+const NESTED: &str = "01a00000-0000-7000-8000-000000000004";
+const REVIEW: &str = "01a00000-0000-7000-8000-000000000005";
+
+/// The seconds of the day at a time such as `10:30:00`.
+fn seconds(clock: &str) -> i64 {
+    let parts = clock.split(':').map(|part| part.parse::<i64>().unwrap());
+    parts.fold(0, |total, part| total * 60 + part)
+}
+
+/// Writes a rollout of a recent Codex that starts at `clock` and gets one record a second.
+fn write_clocked(home: &Path, clock: &str, ids: &str, first: u64, records: &[(&str, Value)]) {
+    let text: String = (0..)
+        .zip(records)
+        .map(|(at, (kind, payload))| {
+            let seconds = seconds(clock) + at;
+            let (hour, minute) = (seconds / 3600, seconds / 60 % 60);
+            let timestamp = format!("2026-12-01T{hour:02}:{minute:02}:{:02}.000Z", seconds % 60);
+            let mut payload = payload.clone();
+            if *kind == "session_meta" {
+                payload["timestamp"] = json!(timestamp);
+            }
+            let ordinal = first + u64::try_from(at).unwrap();
+            json!({"timestamp": timestamp, "ordinal": ordinal, "type": kind, "payload": payload})
+                .to_string()
+                + "\n"
+        })
+        .collect();
+    fs::write(rollout_path(home, &clock.replace(':', "-"), ids), text).unwrap();
+}
+
+/// The first record of the session `child`, which `parent` started as a Subagent.
+fn child_meta(child: &str, parent: &str) -> (&'static str, Value) {
+    (
+        "session_meta",
+        json!({"id": child, "cwd": "/repo", "parent_thread_id": parent}),
+    )
+}
+
+/// The record that a multi-agent v2 `spawn_agent` started the session `child`.
+fn started(child: &str) -> (&'static str, Value) {
+    let item = json!({
+        "type": "SubAgentActivity", "id": format!("call-{child}"), "kind": "started",
+        "agent_thread_id": child, "agent_path": "/root/helper",
+    });
+    event(json!({"type": "item_completed", "item": item}))
+}
+
+/// A message to an agent as multi-agent v2 delivers it.
+fn mail(kind: &str, recipient: &str, payload: &str) -> (&'static str, Value) {
+    let text = format!(
+        "Message Type: {kind}\nTask name: {recipient}\nSender: /root/other\nPayload:\n{payload}"
     );
-    let helper = "01a00000-0000-7000-8000-000000000003";
-    let (kind, mut payload) = subagent_meta();
-    payload["id"] = json!(helper);
-    write_legacy(
-        &rollout_path(home.path(), "10-00-04", helper),
-        &[(kind, payload), turn("s1"), said("Help")],
+    response(json!({
+        "type": "agent_message", "author": "/root/other", "recipient": recipient,
+        "content": [{"type": "input_text", "text": text}],
+    }))
+}
+
+fn answer(text: &str) -> (&'static str, Value) {
+    let item = json!({
+        "type": "AgentMessage", "id": text, "content": [{"type": "Text", "text": text}],
+    });
+    event(json!({"type": "item_completed", "item": item}))
+}
+
+/// What the Subagents in `events` were asked when they started.
+fn prompts(events: &[SessionEvent]) -> Vec<Option<&str>> {
+    let started = events.iter().filter_map(|event| match &event.event.kind {
+        EventKind::SubagentStarted { prompt, .. } => Some(prompt.as_deref()),
+        _ => None,
+    });
+    started.collect()
+}
+
+#[test]
+fn a_revert_takes_only_the_subagents_of_discarded_turns_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    let named = "01a00000-0000-7000-8000-000000000006";
+    write_clocked(
+        home.path(),
+        "10:00:00",
+        ONE,
+        0,
+        &[
+            meta(ONE),
+            turn("p1"),
+            message("first"),
+            turn_completed(),
+            turn("p2"),
+            message("second"),
+            started(named),
+            turn_completed(),
+        ],
+    );
+    write_clocked(
+        home.path(),
+        "10:30:00",
+        &format!("{ONE}_{REVERT}"),
+        4,
+        &[
+            continuing(ONE, ONE, 4, None),
+            turn("p3"),
+            message("third"),
+            turn_completed(),
+        ],
+    );
+    // A named Subagent in the discarded tail is taken back even without a creation timestamp.
+    write_paginated(
+        &rollout_path(home.path(), "10-00-06", named),
+        0,
+        &[child_meta(named, ONE), turn("s"), message("Help")],
+    );
+    // No record of the parent names the reviewer that `/review` starts.
+    let review = |clock: &str, id: &str| {
+        let records = [child_meta(id, ONE), turn("r"), message("Review")];
+        write_clocked(home.path(), clock, id, 0, &records);
+    };
+    review("10:00:02", TWO);
+    review("10:00:05", HELPER);
+    review("10:30:02", REVIEW);
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(listed(&reader), [id(ONE), id(TWO), id(REVIEW)]);
+    let mut events = read(&reader, ONE);
+    events.retain(|event| matches!(event.event.kind, EventKind::SubagentStarted { .. }));
+    let told: Vec<Option<Timestamp>> = events.iter().map(|event| event.timestamp).collect();
+    // From the start of 2026-12-01.
+    let time = |clock| Some(Timestamp(1_796_083_200_000 + seconds(clock) * 1000));
+    assert_eq!(told, [time("10:00:02"), time("10:30:02")]);
+    // The revert's rollout is newer than the session.
+    assert_eq!(reader.discover().unwrap()[0].created_at, time("10:00:00"));
+    check_home(&reader);
+}
+
+#[test]
+fn a_rollback_takes_a_review_in_a_discarded_turn_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    write_clocked(
+        home.path(),
+        "10:00:00",
+        ONE,
+        0,
+        &[
+            meta(ONE),
+            turn("p1"),
+            message("first"),
+            turn_completed(),
+            turn("p2"),
+            message("second"),
+            turn_completed(),
+            event(json!({"type": "thread_rolled_back", "num_turns": 1})),
+        ],
+    );
+    for (clock, id) in [("10:00:02", TWO), ("10:00:05", REVIEW)] {
+        let records = [child_meta(id, ONE), turn("r"), message("Review")];
+        write_clocked(home.path(), clock, id, 0, &records);
+    }
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(listed(&reader), [id(ONE), id(TWO)]);
+    check_home(&reader);
+}
+
+#[test]
+fn a_fork_holds_the_subagents_that_a_revert_took_from_its_original() {
+    let home = tempfile::tempdir().unwrap();
+    write_clocked(
+        home.path(),
+        "10:00:00",
+        ONE,
+        0,
+        &[
+            meta(ONE),
+            turn("p1"),
+            message("first"),
+            turn_completed(),
+            turn("p2"),
+            message("second"),
+            started(HELPER),
+            answer("asked"),
+            turn_completed(),
+            turn("p3"),
+        ],
+    );
+    // It goes on for longer than what the fork keeps of its parent.
+    write_clocked(
+        home.path(),
+        "10:00:06",
+        HELPER,
+        0,
+        &[
+            child_meta(HELPER, ONE),
+            turn("s1"),
+            mail("NEW_TASK", "/root/helper", "Help"),
+            started(NESTED),
+            answer("Helped"),
+            turn_completed(),
+        ],
+    );
+    write_clocked(
+        home.path(),
+        "10:00:08",
+        NESTED,
+        0,
+        &[child_meta(NESTED, HELPER), turn("n1"), message("Dig")],
+    );
+    // One that ONE's records don't name, and one from after the fork.
+    write_clocked(
+        home.path(),
+        "10:00:07",
+        REVIEW,
+        0,
+        &[child_meta(REVIEW, ONE), turn("r1"), message("Review")],
+    );
+    let later = "01a00000-0000-7000-8000-000000000006";
+    write_clocked(
+        home.path(),
+        "10:00:10",
+        later,
+        0,
+        &[child_meta(later, ONE), turn("r2"), message("Later")],
+    );
+    write_clocked(
+        home.path(),
+        "10:20:00",
+        TWO,
+        9,
+        &[
+            continuing(TWO, ONE, 9, Some(ONE)),
+            turn("f1"),
+            message("own"),
+            turn_completed(),
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+
+    // While the original lists them, the fork doesn't repeat them.
+    assert_eq!(listed(&reader).len(), 6);
+    assert_eq!(prompts(&read(&reader, TWO)), []);
+    check_home(&reader);
+
+    write_clocked(
+        home.path(),
+        "10:30:00",
+        &format!("{ONE}_{REVERT}"),
+        4,
+        &[continuing(ONE, ONE, 4, None), turn("p4"), message("third")],
     );
 
+    assert_eq!(listed(&reader), [id(ONE), id(TWO)]);
+    assert_eq!(prompts(&read(&reader, ONE)), []);
+    let fork = read(&reader, TWO);
+    assert_eq!(prompts(&fork), [Some("Help"), Some("Review"), Some("Dig")]);
+    let lines = outline(&fork);
+    for line in [
+        "other user Help",
+        "other user Dig",
+        "other assistant Helped",
+        "other user Review",
+        "subagent Completed",
+    ] {
+        assert_eq!(lines.iter().filter(|l| *l == line).count(), 1, "{lines:?}");
+    }
+    let own = ["turn", "user own", "turn Completed"];
+    assert_eq!(
+        lines[lines.len() - 4..],
+        [&["turn Completed"], &own[..]].concat()
+    );
+    let at = fork_point(&reader, TWO).unwrap();
+    let rest = reader.read(&id(TWO), Some(&at)).unwrap();
+    assert_eq!(outline(&rest), own);
+    check_home(&reader);
+}
+
+#[test]
+fn the_task_of_a_multi_agent_v2_subagent_is_its_users_message() {
+    let home = tempfile::tempdir().unwrap();
+    write_clocked(
+        home.path(),
+        "10:00:00",
+        ONE,
+        0,
+        &[
+            meta(ONE),
+            turn("p1"),
+            message("Ask helpers"),
+            started(TWO),
+            started(HELPER),
+            mail("FINAL_ANSWER", "/root", "Helped"),
+            answer("Done"),
+            turn_completed(),
+        ],
+    );
+    write_clocked(
+        home.path(),
+        "10:00:03",
+        TWO,
+        0,
+        &[
+            child_meta(TWO, ONE),
+            turn("s1"),
+            mail("NEW_TASK", "/root/helper", "Help\nPayload:\nme"),
+            mail("MESSAGE", "/root/helper", "By the way"),
+            answer("Helped"),
+            turn_completed(),
+        ],
+    );
+    let encrypted = response(json!({
+        "type": "agent_message", "author": "/root", "recipient": "/root/secret",
+        "content": [
+            {
+                "type": "input_text",
+                "text": "Message Type: NEW_TASK\nTask name: /root/secret\nSender: /root\nPayload:\n",
+            },
+            {"type": "encrypted_content", "encrypted_content": "gAAAA"},
+        ],
+    }));
+    write_clocked(
+        home.path(),
+        "10:00:04",
+        HELPER,
+        0,
+        &[
+            child_meta(HELPER, ONE),
+            turn("s2"),
+            encrypted,
+            answer("Hidden"),
+        ],
+    );
     let reader = CodexReader::new(home.path());
-    assert_eq!(read(&reader, ONE), []);
-    assert_eq!(listed(&reader), [id(ONE)]);
+
+    assert_eq!(
+        outline(&read(&reader, TWO)),
+        ["other user Help\nPayload:\nme", "other assistant Helped"]
+    );
+    assert_eq!(outline(&read(&reader, HELPER)), ["other assistant Hidden"]);
+    let parent = read(&reader, ONE);
+    assert_eq!(prompts(&parent), [Some("Help\nPayload:\nme"), None]);
+    assert_eq!(asked(&parent), ["user Ask helpers"]);
+    check_home(&reader);
+}
+
+#[test]
+fn an_older_multi_agent_v2_task_is_the_users_message_too() {
+    let communication = |content: &str, trigger_turn: bool| {
+        json!({
+            "author": "/root", "recipient": "/root/helper", "other_recipients": [],
+            "content": content, "trigger_turn": trigger_turn,
+        })
+    };
+    let as_message = |communication: Value| {
+        let text = communication.to_string();
+        response(json!({
+            "type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        }))
+    };
+    let home = tempfile::tempdir().unwrap();
+    write_legacy(
+        &rollout_path(home.path(), "10-00-00", TWO),
+        &[
+            subagent_meta(),
+            turn("s1"),
+            as_message(communication("Help", true)),
+            as_message(communication("By the way", false)),
+            ("inter_agent_communication", communication("More", true)),
+            ("inter_agent_communication", communication("Or not", false)),
+            replied("Helped"),
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(
+        outline(&read(&reader, TWO)),
+        [
+            "other user Help",
+            "other user More",
+            "other assistant Helped"
+        ]
+    );
     check_home(&reader);
 }
 
@@ -1032,6 +1402,56 @@ fn an_archived_subagents_conversation_is_read_with_its_parent() {
 }
 
 #[test]
+fn an_archived_subagent_of_an_archived_subagent_is_read_with_the_listed_session() {
+    let home = tempfile::tempdir().unwrap();
+    write_clocked(
+        home.path(),
+        "10:00:00",
+        ONE,
+        0,
+        &[meta(ONE), turn("p1"), message("Ask"), started(HELPER)],
+    );
+    write_clocked(
+        home.path(),
+        "10:00:03",
+        HELPER,
+        0,
+        &[
+            child_meta(HELPER, ONE),
+            turn("s1"),
+            message("Help"),
+            started(NESTED),
+        ],
+    );
+    write_clocked(
+        home.path(),
+        "10:00:06",
+        NESTED,
+        0,
+        &[child_meta(NESTED, HELPER), turn("n1"), message("Dig")],
+    );
+    let archived = home.path().join("archived_sessions");
+    fs::create_dir(&archived).unwrap();
+    for (clock, id) in [("10-00-03", HELPER), ("10-00-06", NESTED)] {
+        let path = rollout_path(home.path(), clock, id);
+        fs::rename(&path, archived.join(path.file_name().unwrap())).unwrap();
+    }
+    let reader = CodexReader::new(home.path());
+
+    let events = read(&reader, ONE);
+
+    let dig = anchor_of(&events, "Dig");
+    assert_eq!(dig, Anchor::codex_ordinal(format!("{NESTED}/2")));
+    let scope = events
+        .iter()
+        .find(|e| e.event.anchor.as_ref() == Some(&dig));
+    assert_eq!(scope.unwrap().event.scope, Some(SubagentScope::new(NESTED)));
+    assert_eq!(prompts(&events), [Some("Help"), Some("Dig")]);
+    assert_eq!(listed(&reader), [id(ONE)]);
+    check_home(&reader);
+}
+
+#[test]
 fn a_turn_that_a_dead_process_left_open_ends_when_the_next_starts() {
     let home = tempfile::tempdir().unwrap();
     write_legacy(
@@ -1060,13 +1480,8 @@ fn a_turn_that_a_dead_process_left_open_ends_when_the_next_starts() {
 }
 
 #[test]
-fn a_failed_script_and_the_users_own_command_are_tool_calls() {
+fn a_failed_script_is_a_failed_tool_call() {
     let home = tempfile::tempdir().unwrap();
-    let command = json!({
-        "type": "CommandExecution", "id": "u1", "source": "user_shell",
-        "command": ["/bin/bash", "-lc", "git status"], "status": "failed",
-        "aggregated_output": "not a git repository\n",
-    });
     write_legacy(
         &rollout_path(home.path(), "10-00-00", ONE),
         &[
@@ -1078,19 +1493,244 @@ fn a_failed_script_and_the_users_own_command_are_tool_calls() {
                 "type": "custom_tool_call_output", "call_id": "c1",
                 "output": [{"type": "input_text", "text": "Script failed\nOutput:\n"}],
             })),
-            event(json!({"type": "item_completed", "item": command})),
         ],
     );
 
     assert_eq!(
         outline(&read(&CodexReader::new(home.path()), ONE)),
+        ["call exec: exec", "result Failed"]
+    );
+}
+
+/// What Codex records of a command that the user ran with `!`: the command, which older
+/// versions leave out, and what the model is told of it.
+fn shell_command(command: &str) -> [(&'static str, Value); 2] {
+    let item = json!({
+        "type": "CommandExecution", "id": command, "source": "user_shell",
+        "command": [command], "status": "failed", "aggregated_output": "not a git repository\n",
+    });
+    let text = format!("<user_shell_command>\n<command>\n{command}\n</command>");
+    [
+        event(json!({"type": "item_completed", "item": item})),
+        response(json!({
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+        })),
+    ]
+}
+
+#[test]
+fn a_shell_command_the_user_ran_outside_a_turn_starts_none() {
+    let home = tempfile::tempdir().unwrap();
+    let [idle, idle_told] = shell_command("git status");
+    let [in_turn, in_turn_told] = shell_command("ls");
+    let [dead, dead_told] = shell_command("top");
+    let [last, _] = shell_command("pwd");
+    write_paginated(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        0,
+        &[
+            meta(ONE),
+            turn("u1"),
+            idle,
+            idle_told,
+            turn_completed(),
+            turn("p1"),
+            message("first"),
+            in_turn,
+            in_turn_told,
+            turn_completed(),
+            // Codex died before it ended this one.
+            turn("u2"),
+            dead,
+            dead_told,
+            // The user sent this while the command still ran.
+            turn("u3"),
+            last.clone(),
+            message("second"),
+            turn_completed(),
+            turn("u4"),
+            last,
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(
+        outline(&read(&reader, ONE)),
         [
-            "call exec: exec",
+            "call user_shell: git status",
             "result Failed",
-            "call user_shell: /bin/bash -lc git status",
+            "turn",
+            "user first",
+            "call user_shell: ls",
+            "result Failed",
+            "turn Completed",
+            "call user_shell: top",
+            "result Failed",
+            "call user_shell: pwd",
+            "result Failed",
+            "turn",
+            "user second",
+            "turn Completed",
+            "call user_shell: pwd",
             "result Failed",
         ]
     );
+    check_home(&reader);
+}
+
+#[test]
+fn a_rollback_counts_messages_and_not_shell_commands_or_compactions() {
+    let home = tempfile::tempdir().unwrap();
+    let [_, told] = shell_command("git status");
+    let compacted = || ("compacted", json!({"message": "A summary"}));
+    let mut records = vec![
+        meta(ONE),
+        turn("p1"),
+        said("first"),
+        turn_completed(),
+        turn("c1"),
+        compacted(),
+        event(json!({"type": "context_compacted"})),
+        turn_completed(),
+        turn("p2"),
+        said("second"),
+        replied("Done"),
+        turn_completed(),
+        turn("u1"),
+        told,
+        turn_completed(),
+        turn("c2"),
+        compacted(),
+        turn_completed(),
+    ];
+    let path = rollout_path(home.path(), "10-00-00", ONE);
+    write_legacy(&path, &records);
+    let reader = CodexReader::new(home.path());
+
+    let first = [
+        "turn",
+        "user first",
+        "turn Completed",
+        "turn",
+        "turn Completed",
+    ];
+    let second = [
+        "turn",
+        "user second",
+        "assistant Done",
+        "turn Completed",
+        "turn",
+        "turn Completed",
+    ];
+    assert_eq!(
+        outline(&read(&reader, ONE)),
+        [&first[..], &second[..]].concat()
+    );
+    check_home(&reader);
+
+    records.push(event(json!({"type": "thread_rolled_back", "num_turns": 1})));
+    write_legacy(&path, &records);
+    assert_eq!(outline(&read(&reader, ONE)), first);
+    check_home(&reader);
+
+    // Rolling back past the compaction drops what came before it too.
+    records.pop();
+    records.push(event(json!({"type": "thread_rolled_back", "num_turns": 2})));
+    write_legacy(&path, &records);
+    assert_eq!(read(&reader, ONE), []);
+    check_home(&reader);
+}
+
+#[test]
+fn a_message_sent_in_the_middle_of_a_turn_joins_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mut records = vec![
+        meta(ONE),
+        turn("p1"),
+        said("first"),
+        replied("Working"),
+        said("also"),
+        replied("Done"),
+        turn_completed(),
+    ];
+    let path = rollout_path(home.path(), "10-00-00", ONE);
+    write_legacy(&path, &records);
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(
+        outline(&read(&reader, ONE)),
+        [
+            "turn",
+            "user first",
+            "assistant Working",
+            "user also",
+            "assistant Done",
+            "turn Completed",
+        ]
+    );
+    check_home(&reader);
+
+    // Codex can roll back to before that message, which leaves the start of the Turn.
+    records.push(event(json!({"type": "thread_rolled_back", "num_turns": 1})));
+    write_legacy(&path, &records);
+    assert_eq!(
+        outline(&read(&reader, ONE)),
+        [
+            "turn",
+            "user first",
+            "assistant Working",
+            "turn Interrupted"
+        ]
+    );
+    check_home(&reader);
+}
+
+#[test]
+fn messages_start_the_turns_of_a_rollout_from_before_codex_recorded_them() {
+    let home = tempfile::tempdir().unwrap();
+    let mut records = vec![
+        meta(ONE),
+        said("first"),
+        replied("One"),
+        said("second"),
+        event(json!({"type": "turn_aborted", "reason": "interrupted"})),
+        said("third"),
+        replied("Three"),
+    ];
+    let path = rollout_path(home.path(), "10-00-00", ONE);
+    write_legacy(&path, &records);
+    let reader = CodexReader::new(home.path());
+
+    let two = [
+        "turn",
+        "user first",
+        "assistant One",
+        "turn Completed",
+        "turn",
+        "user second",
+        "turn Interrupted",
+    ];
+    let third = ["turn", "user third", "assistant Three"];
+    assert_eq!(
+        outline(&read(&reader, ONE)),
+        [&two[..], &third[..]].concat()
+    );
+    check_home(&reader);
+
+    // A later Codex goes on with the session, and records its Turns.
+    records.extend([turn("p4"), said("fourth"), turn_completed()]);
+    write_legacy(&path, &records);
+    let fourth = ["turn Completed", "turn", "user fourth", "turn Completed"];
+    assert_eq!(
+        outline(&read(&reader, ONE)),
+        [&two[..], &third[..], &fourth[..]].concat()
+    );
+    check_home(&reader);
+
+    records.push(event(json!({"type": "thread_rolled_back", "num_turns": 2})));
+    write_legacy(&path, &records);
+    assert_eq!(outline(&read(&reader, ONE)), two);
+    check_home(&reader);
 }
 
 #[test]
