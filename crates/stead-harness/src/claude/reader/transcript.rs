@@ -137,8 +137,9 @@ fn is_prompt(value: &Value) -> bool {
 /// parent: a caveat before a slash command, a reminder, an attachment, or a note of its own.
 ///
 /// The start of a compaction doesn't count, because a compaction takes nothing back. It is a
-/// boundary, which names the last message before the ones that were summarized. Before Claude
-/// Code wrote boundaries, it was the summary, as another first record.
+/// boundary, which names the message it follows or, when the user had Claude summarize from a
+/// message on, the last one before that message. Before Claude Code wrote boundaries, it was the
+/// summary, as another first record.
 fn leads_in(value: &Value) -> bool {
     match value["type"].as_str() {
         Some("user") => is_added_by_claude(value) && value["isCompactSummary"] != true,
@@ -399,7 +400,11 @@ pub(super) fn holds_items(value: &Value) -> bool {
     match value["type"].as_str() {
         Some("user") => holds_tool_result(value) || !is_added_by_claude(value),
         Some("assistant") => !is_placeholder_reply(value),
-        Some("attachment") => value["attachment"]["type"] == "queued_command",
+        Some("attachment") => matches!(
+            value["attachment"]["type"].as_str(),
+            // The last two tell how something in the background ended.
+            Some("queued_command" | "async_agent_status" | "task_status")
+        ),
         Some("system") => value["subtype"] == "local_command" && value["content"].is_string(),
         Some("progress") => false,
         _ => true,

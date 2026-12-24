@@ -92,6 +92,11 @@ All of these are **[docs]**.
 - Older versions kept a Subagent's records in the session's own transcript, as a chain with `isSidechain: true` and no first parent. **[docs]** read in 1.0.60 and 2.0.0
 - Later ones gave it a transcript of its own, first without `.meta.json` (2.0.58 to 2.1.62), then with one that lacks `toolUseId` (2.1.100, 2.1.121). The call's result names the Subagent in `toolUseResult.agentId`, unless the call failed. **[docs]** read in those releases; 2.1.200 has `toolUseId`
 - The `<task-notification>` of a background Subagent had no `<tool-use-id>` at first. Its `<task-id>` is the Subagent's id. **[docs]** read in 2.1.30 and 2.1.45; 2.1.47 has the call
+- Before `<task-notification>`, a background Subagent's end was an `<agent-notification>` with its id in `<agent-id>` (2.0.60 to 2.0.76), and a command's a `<bash-notification>` with `<shell-id>` (2.0.62 to 2.0.76). In 2.0.68 to 2.0.76, `<task-notification>` was for remote tasks only. **[docs]** read in 2.0.58 to 2.0.76 and 2.1.0
+- Up to 2.1.10, the TUI joined everything that had queued up during a Turn into one user record, with newlines: notifications, and what the user had typed. 2.1.15 sends one at a time. **[docs]** read in 2.0.60, 2.0.76, 2.1.10 and 2.1.15
+- A stored notification had no `origin`, so it looks like the user's message. A line that starts with "Read the output file to retrieve the result: " or "Full transcript available at: " can follow it. **[docs]** read in 2.1.0 to 2.1.80; 2.1.90 has the `origin`
+- The end of a background Subagent can also be an attachment: `async_agent_status` with `agentId` (2.0.28 to 2.0.64), then `task_status` with the id in `taskId`, whose `status` can also be `running`. Up to 2.0.58, there is nothing else. **[docs]** read in 2.0.28 to 2.1.100
+- Older versions stored a `#` line as `<user-memory-input>`, followed by a `(no content)` record in 1.0.60, and an `&` line as `<background-task-input>`, followed by a `<background-task-output>`. Neither makes Claude reply. **[docs]** read in 1.0.60, 2.0.58 and 2.1.45
 
 ## pi
 

@@ -438,6 +438,184 @@ fn a_notification_that_names_no_call_ends_the_subagent_it_names() {
     }
 }
 
+/// Two Subagents and a command go to the background in one Turn, and then `records` follow.
+fn read_after_background_work(records: Vec<Value>) -> Vec<String> {
+    let home = Home::new();
+    let mut session = vec![
+        prompt("u1", 0, "Go"),
+        tool_use("a1", 1, "toolu_1", "Task", json!({"description": "One"})),
+        launched("r1", 2, "toolu_1", "abc"),
+        tool_use("a2", 3, "toolu_2", "Task", json!({"description": "Two"})),
+        launched("r2", 4, "toolu_2", "def"),
+        text("a3", 5, "msg_3", "Started."),
+    ];
+    session.extend(records);
+    home.session(SESSION, &session);
+    check_growth(&home.reader(), &NativeSessionId::new(SESSION));
+    outline(&home.read(Some("a3")))
+}
+
+/// A notification as Claude Code 2.1.10 wrote it, with the note that follows it.
+fn task_notification(task: &str, status: &str, result: &str) -> String {
+    format!(
+        "<task-notification>\n<task-id>{task}</task-id>\n<status>{status}</status>\n<summary>Agent \"Bg\" {status}</summary>\n<result>{result}</result>\n</task-notification>\nFull transcript available at: /tmp/{task}.output"
+    )
+}
+
+/// The notification of a Subagent as Claude Code 2.0.76 wrote it.
+fn agent_notification(agent: &str, status: &str) -> String {
+    format!(
+        "<agent-notification>\n<agent-id>{agent}</agent-id>\n<output-file>/tmp/{agent}.output</output-file>\n<status>{status}</status>\n<summary>Agent \"Bg\" {status}.</summary>\nRead the output file to retrieve the full result.\n</agent-notification>"
+    )
+}
+
+/// The notification of a command as Claude Code 2.0.76 wrote it.
+const BASH_NOTIFICATION: &str = "<bash-notification>\n<shell-id>b0123</shell-id>\n<output-file>/tmp/b0123.output</output-file>\n<status>completed</status>\n<summary>Background command \"ls\" completed (exit code 0).</summary>\nRead the output file to retrieve the output.\n</bash-notification>";
+
+#[test]
+fn the_notifications_of_older_versions_are_not_the_users_message() {
+    let note = agent_notification("abc", "completed");
+    assert_eq!(
+        read_after_background_work(vec![
+            prompt("n1", 6, &note),
+            prompt("n2", 7, BASH_NOTIFICATION),
+            prompt("n3", 8, &agent_notification("def", "failed")),
+        ]),
+        ["ended toolu_1 completed @n1", "ended toolu_2 failed @n3"]
+    );
+}
+
+#[test]
+fn notifications_that_share_a_record_each_end_their_subagent() {
+    let old = [
+        agent_notification("abc", "completed"),
+        BASH_NOTIFICATION.to_owned(),
+        agent_notification("def", "killed"),
+    ];
+    let newer = [
+        task_notification("abc", "completed", "Good"),
+        "<task-notification>\n<task-id>b0123</task-id>\n<output-file>/tmp/b0123.output</output-file>\n<status>completed</status>\n<summary>Background command \"ls\" completed</summary>\n</task-notification>\nRead the output file to retrieve the result: /tmp/b0123.output".to_owned(),
+        task_notification("def", "killed", "Half"),
+    ];
+    for notes in [old, newer] {
+        assert_eq!(
+            read_after_background_work(vec![prompt("n1", 6, &notes.join("\n"))]),
+            ["ended toolu_1 completed @n1", "ended toolu_2 stopped @n1"]
+        );
+    }
+}
+
+#[test]
+fn what_the_user_typed_beside_a_notification_is_their_message() {
+    let note = task_notification("abc", "completed", "Good");
+    let ended = "ended toolu_1 completed @n1";
+    for joined in [
+        format!("Look\nhere\n{note}"),
+        format!("{note}\nLook\nhere"),
+        format!("Look\n{note}\nhere"),
+    ] {
+        assert_eq!(
+            read_after_background_work(vec![prompt("n1", 6, &joined)]),
+            [ended, "turn_started @n1", "user Look\nhere @n1"],
+            "{joined}"
+        );
+        // The user took the queue back into the input and sent it while Claude was working.
+        let mut sent = queued("n1", "", 6, &joined);
+        sent["attachment"]["source_uuid"] = json!(null);
+        assert_eq!(
+            read_after_background_work(vec![sent]),
+            [ended, "turn_started @n1", "user Look\nhere @n1"],
+            "{joined}"
+        );
+    }
+    // Pasted images are blocks beside the text.
+    let mut with_image = prompt("n1", 6, "");
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ""}});
+    with_image["message"]["content"] = json!([{"type": "text", "text": note}, image]);
+    assert_eq!(
+        read_after_background_work(vec![with_image]),
+        [ended, "turn_started @n1", "user ? @n1"]
+    );
+}
+
+#[test]
+fn a_notification_the_user_quotes_stays_in_their_message() {
+    let quoted = task_notification("abc", "completed", "Good");
+    let mut message = prompt("u2", 6, &format!("What is this?\n{quoted}"));
+    message["origin"] = json!({"kind": "human"});
+    let lines = read_after_background_work(vec![message]);
+    assert_eq!(lines[0], "turn_started @u2");
+    assert!(lines[1].contains(&quoted), "{lines:?}");
+}
+
+#[test]
+fn a_result_that_quotes_a_notification_does_not_change_how_its_subagent_ended() {
+    let quoted = task_notification("def", "failed", "Bad");
+    let result = format!("It wrote </status> and:\n{quoted}\nThat is all.");
+    let note = task_notification("abc", "completed", &result);
+    assert_eq!(
+        read_after_background_work(vec![prompt("n1", 6, &note)]),
+        ["ended toolu_1 completed @n1"]
+    );
+}
+
+#[test]
+fn an_attachment_that_tells_how_a_subagent_ended_ends_it() {
+    let status = |uuid: &str, second, attachment: Value| {
+        let mut record = queued(uuid, "", second, "");
+        record["attachment"] = attachment;
+        record
+    };
+    assert_eq!(
+        read_after_background_work(vec![
+            // Claude Code 2.0.28 to 2.0.64.
+            status(
+                "s1",
+                6,
+                json!({"type": "async_agent_status", "agentId": "abc", "status": "failed", "error": "Overloaded"}),
+            ),
+            // Later ones, which also say that one is still running.
+            status(
+                "s2",
+                7,
+                json!({"type": "task_status", "taskId": "def", "taskType": "local_agent", "status": "running"}),
+            ),
+            status(
+                "s3",
+                8,
+                json!({"type": "task_status", "taskId": "b0123", "taskType": "local_bash", "status": "completed"}),
+            ),
+            status(
+                "s4",
+                9,
+                json!({"type": "task_status", "taskId": "def", "taskType": "local_agent", "status": "killed"}),
+            ),
+        ]),
+        ["ended toolu_1 failed @s1", "ended toolu_2 stopped @s4"]
+    );
+}
+
+#[test]
+fn a_line_for_claudes_memory_or_for_a_remote_session_is_left_out() {
+    assert_eq!(
+        read_after_background_work(vec![
+            prompt("m1", 6, "<user-memory-input>Use tabs</user-memory-input>"),
+            prompt("m2", 7, "(no content)"),
+            prompt(
+                "b1",
+                8,
+                "<background-task-input>Fix it</background-task-input>"
+            ),
+            prompt(
+                "b2",
+                9,
+                "<background-task-output>This task is now running in the background.</background-task-output>",
+            ),
+        ]),
+        Vec::<String>::new()
+    );
+}
+
 #[test]
 fn workflow_agents_start_with_their_run_and_end_with_it() {
     let home = Home::new();

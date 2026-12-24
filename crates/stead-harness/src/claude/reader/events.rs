@@ -15,6 +15,7 @@ use crate::event::{
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
+use super::notification::{self, Notification};
 use super::store::Agent;
 use super::transcript::{self, Record};
 
@@ -30,6 +31,23 @@ const CONTINUATIONS: &[&str] = &[
     // `/goal` prints that the goal is set, and then Claude works towards it.
     "A session-scoped Stop hook is now active",
 ];
+
+/// How the lines begin that the user typed for something other than the conversation, and what they
+/// printed: a `!` line, a `#` line for Claude's memory, and an `&` line for a remote session. The
+/// adapter never sees any.
+const ASIDES: &[&str] = &[
+    "<bash-input>",
+    "<bash-std",
+    "<user-memory-input>",
+    "<background-task-input>",
+    "<background-task-output>",
+];
+
+/// The origin of a message that is a notification.
+const NOTIFICATION: &str = "task-notification";
+
+/// What Claude Code writes when there is nothing to say, as after a `#` line.
+const NO_CONTENT: &str = "(no content)";
 
 /// A record of the conversation that is read, or the one that shows a Subagent of it started.
 pub(super) struct Source<'a> {
@@ -169,7 +187,11 @@ impl Mapper<'_> {
             Some("user") => self.user(&at, value),
             Some("assistant") => self.assistant(&at, value),
             Some("attachment") if transcript::holds_items(value) => {
-                self.queued(&at, value);
+                if value["attachment"]["type"] == "queued_command" {
+                    self.queued(&at, value);
+                } else {
+                    self.background_status(&at, &value["attachment"]);
+                }
             }
             Some("system") if self.has_turns() && transcript::holds_items(value) => {
                 let content = value["content"].as_str().unwrap_or_default();
@@ -259,20 +281,26 @@ impl Mapper<'_> {
         if transcript::holds_tool_result(value) {
             return self.tool_results(at, content, &value["toolUseResult"]);
         }
-        let text = text_of(content);
         if transcript::is_added_by_claude(value) {
+            let text = text_of(content);
             if CONTINUATIONS.iter().any(|start| text.starts_with(start)) {
                 self.reply = None;
             }
             return;
         }
         let origin = value["origin"]["kind"].as_str();
-        if origin == Some("task-notification") || text.starts_with("<task-notification>") {
+        let (notifications, typed) = self.take_notifications(origin, content);
+        if !notifications.is_empty() || origin == Some(NOTIFICATION) {
             self.settle(at);
-            return self.notification(at, &text);
+            for notification in &notifications {
+                self.notification(at, notification);
+            }
         }
-        // A `!` line and what it printed, which the adapter never sees.
-        if text.starts_with("<bash-input>") || text.starts_with("<bash-std") {
+        let Some(content) = &typed else {
+            return;
+        };
+        let text = text_of(content);
+        if text == NO_CONTENT || ASIDES.iter().any(|start| text.starts_with(start)) {
             return;
         }
         let interrupted = text.starts_with("[Request interrupted by user");
@@ -295,6 +323,21 @@ impl Mapper<'_> {
         }
         let prompt_id = value["promptId"].as_str().map(str::to_owned);
         self.prompt(at, prompt_id, content);
+    }
+
+    /// Splits a message's content into the notifications in it and what the user typed, if
+    /// anything. `origin` says who wrote the message, where Claude Code recorded that.
+    fn take_notifications<'v>(
+        &self,
+        origin: Option<&str>,
+        content: &'v Value,
+    ) -> (Vec<Notification<'v>>, Option<Value>) {
+        match origin {
+            Some(NOTIFICATION) => (notification::take(content).0, None),
+            // Versions that joined them recorded no origin, and never sent one to a Subagent.
+            None if self.has_turns() => notification::take(content),
+            _ => (Vec::new(), Some(content.clone())),
+        }
     }
 
     /// What the user sent, which starts a Turn unless it is part of the running one.
@@ -327,18 +370,23 @@ impl Mapper<'_> {
     /// A message or notification that arrived while Claude was working.
     fn queued(&mut self, at: &At, value: &Value) {
         let attachment = &value["attachment"];
-        let prompt = &attachment["prompt"];
-        if attachment["commandMode"] == "task-notification" {
-            return self.notification(at, &text_of(prompt));
+        let origin = if attachment["commandMode"] == NOTIFICATION {
+            Some(NOTIFICATION)
+        } else {
+            attachment["origin"]["kind"].as_str()
+        };
+        let (notifications, typed) = self.take_notifications(origin, &attachment["prompt"]);
+        for notification in &notifications {
+            self.notification(at, notification);
         }
-        if !transcript::is_queued_prompt(value) {
+        let Some(prompt) = typed.filter(|_| transcript::is_queued_prompt(value)) else {
             return;
-        }
+        };
         if self.has_turns() {
             self.settle(at);
             self.start_turn(at, None);
         }
-        self.user_message(at, wire::echoed_content(prompt.clone()));
+        self.user_message(at, wire::echoed_content(prompt));
     }
 
     /// What a command that Claude Code runs itself printed, which ends its Turn unless Claude
@@ -560,25 +608,24 @@ impl Mapper<'_> {
     }
 
     /// Claude's note that something in the background ended.
-    fn notification(&mut self, at: &At, text: &str) {
-        let call = match tagged(text, "tool-use-id") {
+    fn notification(&mut self, at: &At, notification: &Notification<'_>) {
+        let call = match notification.call() {
             Some(call) => Some(ToolCallId::new(call)),
-            // Older versions only named the task, which is the Subagent if it was one.
-            None => tagged(text, "task-id").and_then(|task| self.launched.get(task).cloned()),
+            None => notification
+                .task()
+                .and_then(|task| self.launched.get(task).cloned()),
         };
         let Some(call) = call else {
             return;
         };
-        let outcome = match tagged(text, "status") {
+        let outcome = match notification.status() {
             Some("completed") => SubagentOutcome::Completed,
             Some("failed") => SubagentOutcome::Failed {
-                error: tagged(text, "summary").unwrap_or_default().to_owned(),
+                error: notification.summary().unwrap_or_default().to_owned(),
             },
             _ => SubagentOutcome::Stopped,
         };
-        let result = tagged(text, "result")
-            .filter(|result| !result.is_empty())
-            .map(str::to_owned);
+        let result = notification.result().map(str::to_owned);
         let mut ended = vec![call_scope(&call)];
         if let Some(run) = self.runs.get(&call) {
             ended.extend(self.run_agents.get(run).into_iter().flatten().cloned());
@@ -586,6 +633,25 @@ impl Mapper<'_> {
         for subagent in ended {
             self.finish_subagent(at, subagent, outcome.clone(), result.clone());
         }
+    }
+
+    /// What became of something in the background, which Claude Code tells Claude with the next
+    /// message or tool result when it sent no notification.
+    fn background_status(&mut self, at: &At, status: &Value) {
+        let id = status["agentId"].as_str().or(status["taskId"].as_str());
+        let Some(call) = id.and_then(|id| self.launched.get(id).cloned()) else {
+            return;
+        };
+        let error = status["error"].as_str().or(status["deltaSummary"].as_str());
+        let outcome = match status["status"].as_str() {
+            Some("completed") => SubagentOutcome::Completed,
+            Some("failed") => SubagentOutcome::Failed {
+                error: error.unwrap_or_default().to_owned(),
+            },
+            Some("killed") => SubagentOutcome::Stopped,
+            _ => return,
+        };
+        self.finish_subagent(at, call_scope(&call), outcome, None);
     }
 }
 

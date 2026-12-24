@@ -26,6 +26,8 @@
 //! records into the session's own transcript. Those are left out, because nothing there tells the
 //! Subagents apart.
 //!
+//! Discovery fails as a whole when a directory under `projects/` can't be listed.
+//!
 //! # Anchors
 //!
 //! A `claude_uuid` anchor names a record of the session that is read, or the first record of an
@@ -43,9 +45,11 @@
 //! What a rewind took back is left out, once something new follows the rewind. So is a call that
 //! Claude dropped when it was resumed after dying. What a compaction summarized stays.
 //! Reading after an anchor that was taken back gives what was added after it. Lines the user ran
-//! with `!` are left out, as the adapter never sees one.
+//! with `!`, saved to Claude's memory with `#` or sent to a remote session with `&` are left out,
+//! as the adapter never sees one.
 
 mod events;
+mod notification;
 mod store;
 mod transcript;
 
