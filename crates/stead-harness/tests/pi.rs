@@ -1598,6 +1598,12 @@ fn send_next(adapter: &mut PiAdapter) {
     );
 }
 
+/// Fails unless all the adapter did was to cancel the dialog `d1`.
+fn assert_only_cancels_d1(adapter: &mut PiAdapter) {
+    let cancelled = json!({"type": "extension_ui_response", "id": "d1", "cancelled": true});
+    assert_eq!(drain(adapter), (vec![], vec![(None, cancelled)]));
+}
+
 #[test]
 fn an_interrupt_during_an_extensions_command_leaves_the_next_prompt_alone() {
     let mut adapter = interrupted_in_a_command();
@@ -1638,8 +1644,7 @@ fn a_dialog_before_any_message_sent_since_the_interrupt_is_cancelled() {
         &mut adapter,
         &[dialog("d1", "input", &json!({"title": "Name?"}))],
     );
-    let cancelled = json!({"type": "extension_ui_response", "id": "d1", "cancelled": true});
-    assert_eq!(drain(&mut adapter), (vec![], vec![(None, cancelled)]));
+    assert_only_cancels_d1(&mut adapter);
 }
 
 /// pi starts on the interrupted prompt only after the adapter gave up waiting and sent a newer one.
@@ -1651,8 +1656,7 @@ fn a_dialog_is_cancelled_while_pi_is_interrupted_although_a_newer_message_waits(
     send_next(&mut adapter);
     let name = dialog("d1", "input", &json!({"title": "Name?"}));
     feed(&mut adapter, &[disposition("cmd-1", "started"), name]);
-    let cancelled = json!({"type": "extension_ui_response", "id": "d1", "cancelled": true});
-    assert_eq!(drain(&mut adapter), (vec![], vec![(None, cancelled)]));
+    assert_only_cancels_d1(&mut adapter);
 }
 
 #[test]
