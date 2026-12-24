@@ -12,7 +12,7 @@ source: crates/stead-cli/tests/conversation.rs
  ┆
  ┆ ✓ $ ls
 
- ── Another program wrote to this session ──────────────────
+ ── Another program wrote to the Harness session ───────────
 
  ┆ External: from another program
 ~~~ next page ~~~
@@ -21,7 +21,7 @@ source: crates/stead-cli/tests/conversation.rs
  ┆
  ┆ ✓ $ ls
 
- ── Another program wrote to this session ──────────────────
+ ── Another program wrote to the Harness session ───────────
 
  ┆ External: from another program
  ┆ ✓ $ cargo test

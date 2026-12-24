@@ -20,20 +20,31 @@ const EDIT_LINES: usize = 8;
 /// How many lines of each text an edit compares, since a longer one takes too long.
 const COMPARED_LINES: usize = 400;
 
-/// The inputs that Harnesses give a command, a path, and the text an edit replaces and writes.
+// What the tools of the Harnesses call a command, a path, the text that an edit replaces, the text
+// that it writes, and a patch. The names are those in the recorded sessions of `stead-harness`, and
+// those of OpenCode's own tools.
 const COMMAND: &[&str] = &["command", "cmd", "CommandLine"];
 const PATH: &[&str] = &["file_path", "path", "notebook_path", "filePath", "Path"];
-const OLD: &[&str] = &["old_string", "old_str", "oldText", "old_text"];
+const OLD: &[&str] = &[
+    "old_string",
+    "old_str",
+    "oldText",
+    "old_text",
+    "oldString",
+    "Target",
+];
 const NEW: &[&str] = &[
     "new_string",
     "new_str",
     "newText",
     "new_text",
+    "newString",
+    "Replacement",
     "content",
     "file_text",
     "new_source",
 ];
-const PATCH: &[&str] = &["patch", "input", "diff"];
+const PATCH: &[&str] = &["patch", "input", "diff", "patchText"];
 
 /// What a tool is called with.
 #[derive(Clone, Copy)]
@@ -64,7 +75,7 @@ pub(super) fn tool_call(
 ) -> Vec<Row> {
     let mut rows = vec![call.summary(width).after(status_mark(status))];
     if call.tool_kind == ToolKind::Edit {
-        let changes = call.changes();
+        let changes = call.edit().changes;
         let hidden = changes.len().saturating_sub(EDIT_LINES);
         let shown = changes.iter().take(EDIT_LINES);
         rows.extend(shown.map(|change| change.row(width.saturating_sub(2)).after(rail())));
@@ -111,7 +122,7 @@ impl Call<'_> {
                 cut(command.trim(), Style::new(), room).after(prompt)
             }
             ToolKind::Edit => {
-                let changes = self.changes();
+                let changes = self.edit().changes;
                 let count = |sign| changes.iter().filter(|it| it.sign == sign).count();
                 let counts = [
                     (Sign::Added, "+", Color::Green),
@@ -182,10 +193,9 @@ impl Call<'_> {
         let bold = Style::new().bold();
         let command = self.command();
         let command = command.filter(|_| self.tool_kind == ToolKind::Command);
-        let changes = match self.tool_kind {
-            ToolKind::Edit => self.changes(),
-            _ => Vec::new(),
-        };
+        let edit = (self.tool_kind == ToolKind::Edit).then(|| self.edit());
+        let edit = edit.filter(|edit| !edit.changes.is_empty());
+        let is_edit = edit.is_some();
         // What the rows say already, so that no field has to repeat it.
         let mut told: Vec<&str> = Vec::new();
         let mut rows = Vec::new();
@@ -197,16 +207,16 @@ impl Call<'_> {
             let command = Piece::new(command.trim_end(), Style::new());
             rows.extend(wrapped(&[prompt, command], width));
             told.extend(field_in(self.input, COMMAND));
-        } else if !changes.is_empty() {
+        } else if let Some(edit) = edit {
             let path = text_in(self.input, PATH);
             if path.as_deref() != Some(title) && !title.is_empty() {
                 rows.extend(plain(title, Style::new(), width));
             }
             let path = path.map(|path| plain(&path, bold, width));
             rows.extend(path.into_iter().flatten());
-            rows.extend(changes.iter().flat_map(|it| it.rows(width)));
+            rows.extend(edit.changes.iter().flat_map(|it| it.rows(width)));
             told.extend(field_in(self.input, PATH));
-            told.extend(self.told_by_changes());
+            told.extend(edit.told);
         } else {
             rows.extend(plain(&self.name(), bold, width));
             if !title.is_empty() && title != self.tool_name {
@@ -216,7 +226,7 @@ impl Call<'_> {
         match self.input {
             Value::Null => {}
             // An edit's whole input can be its patch.
-            Value::String(_) if !changes.is_empty() => {}
+            Value::String(_) if is_edit => {}
             Value::Object(input) => {
                 for (name, value) in input {
                     let is_title = value.as_str().is_some_and(|text| text.trim() == title);
@@ -230,55 +240,58 @@ impl Call<'_> {
         rows
     }
 
-    /// The fields of an edit's input that [`changes`](Self::changes) shows all of.
-    fn told_by_changes(self) -> Vec<&'static str> {
-        if self.patch().is_some() {
-            return field_in(self.input, PATCH).into_iter().collect();
-        }
-        let is_whole = |edit: &Value| {
-            let shown = [field_in(edit, OLD), field_in(edit, NEW)];
-            let fields = edit.as_object().map_or(0, serde_json::Map::len);
-            fields == shown.iter().flatten().count()
-        };
-        match self.input.get("edits").and_then(Value::as_array) {
-            // One that also says something else, such as to replace every match, shows as it is.
-            Some(edits) if edits.iter().all(is_whole) => vec!["edits"],
-            Some(_) => Vec::new(),
-            None => {
-                let shown = [field_in(self.input, OLD), field_in(self.input, NEW)];
-                shown.into_iter().flatten().collect()
-            }
-        }
-    }
-
-    /// The patch in the field of an edit's input that has one.
-    fn patch(self) -> Option<String> {
-        text_in(self.input, PATCH).filter(|text| is_patch(text))
-    }
-
-    /// The lines that an edit changes, as far as its input says. Every Harness has its own names
-    /// for them.
-    fn changes(self) -> Vec<Change> {
+    /// What an edit changes, as far as its input says.
+    fn edit(self) -> Edit {
         if let Some(patch) = self.input.as_str() {
-            return patched(patch);
+            return Edit {
+                changes: patched(patch),
+                told: Vec::new(),
+            };
         }
-        if let Some(patch) = self.patch() {
-            return patched(&patch);
+        if let Some(patch) = text_in(self.input, PATCH).filter(|text| is_patch(text)) {
+            return Edit {
+                changes: patched(&patch),
+                told: field_in(self.input, PATCH).into_iter().collect(),
+            };
         }
-        let edits = self.input.get("edits").and_then(Value::as_array);
-        let edits = edits.map_or(std::slice::from_ref(self.input), Vec::as_slice);
-        let mut changes = Vec::new();
-        for edit in edits {
-            let (old, new) = (text_in(edit, OLD), text_in(edit, NEW));
-            if old.is_none() && new.is_none() {
-                continue;
+        let Some(edits) = self.input.get("edits").and_then(Value::as_array) else {
+            return Edit::replacing(self.input);
+        };
+        let mut whole = Edit {
+            changes: Vec::new(),
+            told: vec!["edits"],
+        };
+        for input in edits {
+            let edit = Edit::replacing(input);
+            // One that also says something else, such as to replace every match, shows as it is.
+            if input.as_object().map(serde_json::Map::len) != Some(edit.told.len()) {
+                whole.told.clear();
             }
-            if !changes.is_empty() {
-                changes.push(Change::skipped());
+            if !whole.changes.is_empty() && !edit.changes.is_empty() {
+                whole.changes.push(Change::skipped());
             }
-            changes.extend(compared(&old.unwrap_or_default(), &new.unwrap_or_default()));
+            whole.changes.extend(edit.changes);
         }
-        changes
+        whole
+    }
+}
+
+/// What an edit changes.
+struct Edit {
+    changes: Vec<Change>,
+    /// The fields of its input that say nothing but these changes.
+    told: Vec<&'static str>,
+}
+
+impl Edit {
+    /// The edit that replaces the old text in `input` with the new one.
+    fn replacing(input: &Value) -> Self {
+        let text = |names| text_in(input, names).unwrap_or_default();
+        let fields = [field_in(input, OLD), field_in(input, NEW)];
+        Self {
+            changes: compared(&text(OLD), &text(NEW)),
+            told: fields.into_iter().flatten().collect(),
+        }
     }
 }
 

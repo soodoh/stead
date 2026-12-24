@@ -168,6 +168,44 @@ fn messages_show_as_bubbles_and_markdown() {
 }
 
 #[test]
+fn the_smallest_messages_have_a_bubble_too() {
+    let steady = FakeSteady::new();
+    let mut files = user("m2", "");
+    files["item"]["attachments"] = json!([{ "type": "path", "path": "a.log" }]);
+    let driver = open_log(&steady, [user("m1", "y"), files]);
+    assert_shows(&driver, "│ y │");
+    // Without a text, the files come right under the border.
+    let first = find(&driver, "│ attached: a.log │");
+    assert_eq!(first.y, find(&driver, "╰───╯").y + 3);
+}
+
+#[test]
+fn a_row_that_goes_below_a_scrolled_conversation_does_not_move_it() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let lines: Vec<String> = (1..=40).map(|line| format!("line {line}.")).collect();
+    let todos = |todos: Value| patch("l1", json!({ "type": "set_todos", "todos": todos }));
+    log.append([
+        text("a1", "assistant_message", &lines.join("  \n")),
+        tool("t1", "one", "completed"),
+        create(
+            "l1",
+            json!({ "type": "todo_list", "todos": [todo("x", "pending")] }),
+        ),
+        tool("t2", "two", "completed"),
+    ]);
+    let mut driver = open(&steady);
+    driver.resize(SIZES[2]);
+    driver.key(KeyCode::PageUp);
+    let before = find(&driver, "line 30.");
+    // Without the card, no blank row sets the calls around it apart either.
+    log.stream(&mut driver, [todos(json!([]))]);
+    assert_eq!(find(&driver, "line 30."), before);
+    log.stream(&mut driver, [todos(json!([todo("x", "pending")]))]);
+    assert_eq!(find(&driver, "line 30."), before);
+}
+
+#[test]
 fn tool_calls_show_by_what_sort_of_tool_they_use() {
     let steady = FakeSteady::new();
     let old = "fn a() {\n    one();\n    two();\n    three();\n}\n";
@@ -384,6 +422,13 @@ fn a_request_shows_in_full_until_it_is_answered() {
             approval("q4", ("Wipe", "other"), "Wipe", json!("everything")),
         ],
     );
+    let agy = json!({ "Path": "src/lib.rs", "Target": "fn a", "Replacement": "fn b" });
+    let other = FakeSteady::new();
+    let agy = open_log(&other, [approval("q", ("edit_file", "edit"), "", agy)]);
+    for text in ["src/lib.rs", "- fn a", "+ fn b"] {
+        assert_shows(&agy, text);
+    }
+    assert_hides(&agy, "Target");
     for text in [
         "$ ls",
         "cmd: rm -r",
@@ -539,6 +584,25 @@ fn a_proposed_plan_can_be_implemented() {
     click_on(&mut driver, "y Implement");
     driver.wait_for(is_response);
     assert_eq!(asked(&steady)[1..], [implement.clone(), implement]);
+}
+
+#[test]
+fn only_a_plan_that_was_not_carried_out_yet_can_be_implemented() {
+    let ask = || approval("q1", ("ExitPlanMode", "other"), "ExitPlanMode", json!({}));
+    let logs = [
+        (vec![a_plan("p1"), ask(), decide("q1", "deny")], true),
+        (vec![a_plan("p1"), ask(), decide("q1", "allow_once")], false),
+        // With full access, nobody is asked.
+        (
+            vec![a_plan("p1"), tool("t1", "cargo build", "completed")],
+            false,
+        ),
+    ];
+    for (bodies, can_be) in logs {
+        let steady = FakeSteady::new();
+        let driver = open_log(&steady, bodies);
+        assert_eq!(driver.screen().contains("Space y Implement"), can_be);
+    }
 }
 
 #[test]

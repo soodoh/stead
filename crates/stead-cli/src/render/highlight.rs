@@ -76,14 +76,14 @@ thread_local! {
 /// Whether code gets its colours. Without them it takes up the same rows, so they aren't needed to
 /// see how high something is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Code {
-    Colored,
-    Plain,
+pub(super) enum Colors {
+    On,
+    Off,
 }
 
 /// The lines of `code`, coloured if `language`, such as `rust` or `ts`, is a known one.
-pub(super) fn highlight(language: &str, code: &str, colors: Code) -> Vec<Vec<Piece>> {
-    let syntax = (colors == Code::Colored).then(|| syntax(language));
+pub(super) fn highlight(language: &str, code: &str, colors: Colors) -> Vec<Vec<Piece>> {
+    let syntax = (colors == Colors::On).then(|| syntax(language));
     let Some(syntax) = syntax.flatten() else {
         return code.lines().map(uncolored).collect();
     };
@@ -195,12 +195,12 @@ fn style(scopes: &ScopeStack) -> Style {
 
 #[cfg(test)]
 mod tests {
-    use super::{Code, highlight};
+    use super::{Colors, highlight};
     use crate::render::rows::tests::dump;
     use crate::render::rows::wrapped;
 
     fn shown(language: &str, code: &str) -> String {
-        let lines = highlight(language, code, Code::Colored).into_iter();
+        let lines = highlight(language, code, Colors::On).into_iter();
         let rows: Vec<_> = lines.flat_map(|line| wrapped(&line, 200)).collect();
         dump(&rows)
     }
@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_very_long_line_has_no_colours() {
-        let line = format!("let x = \"{}\";", "x".repeat(2000));
-        assert_eq!(highlight("rust", &line, Code::Colored).concat().len(), 1);
+        let line = "let x = 1; ".repeat(100);
+        assert!(!shown("rust", &line).contains('{'));
     }
 }

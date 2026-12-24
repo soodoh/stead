@@ -8,10 +8,10 @@ use stead_protocol::thread_log::{
     Resolution, Todo, TodoStatus,
 };
 
-use super::highlight::Code;
-use super::rows::{Piece, Row, boxed, cut, marked, plain, wrapped};
+use super::highlight::Colors;
+use super::markdown;
+use super::rows::{Piece, Row, boxed, cut, gutter_of, marked, plain, wrapped};
 use super::tool_calls::Call;
-use super::{gutter, markdown};
 use crate::app::Hit;
 
 /// The columns that a box takes up around its text.
@@ -24,7 +24,10 @@ const WAITING: Color = Color::Yellow;
 pub(super) fn bubble(text: &str, attachments: &[Attachment], width: usize) -> Vec<Row> {
     let widest = (width * 4 / 5).max(20).min(width);
     let room = widest.saturating_sub(BORDERS).max(1);
-    let mut rows = plain(text.trim_end(), Style::new(), room);
+    let mut rows = Vec::new();
+    if !text.trim().is_empty() || attachments.is_empty() {
+        rows.extend(plain(text.trim_end(), Style::new(), room));
+    }
     rows.extend(attachments.iter().map(|attachment| {
         let name = match attachment {
             Attachment::Path { path } => path.as_str(),
@@ -164,19 +167,19 @@ fn answered(prompt: &QuestionPrompt, answer: Option<&PromptAnswer>, width: usize
 
 /// Wrapped text after a mark.
 fn in_list(mark: Span<'static>, pieces: &[Piece], width: usize) -> Vec<Row> {
-    let mark = Span::styled(gutter(&mark.content).content, mark.style);
+    let mark = gutter_of(mark);
     let room = width.saturating_sub(mark.width()).max(1);
     marked(mark, wrapped(pieces, room))
 }
 
 /// A plan the agent proposes. `implement` names the key that has the agent carry it out, if it
 /// can be.
-pub(super) fn plan(text: &str, code: Code, implement: Option<&str>, width: usize) -> Vec<Row> {
+pub(super) fn plan(text: &str, colors: Colors, implement: Option<&str>, width: usize) -> Vec<Row> {
     let button = implement.map(|key| {
         let label = format!(" {} ", format!("{key} Implement").trim());
         (label.cyan().reversed(), Some(Hit::ImplementPlan))
     });
-    let rows = markdown::render(text, code, width.saturating_sub(BORDERS));
+    let rows = markdown::render(text, colors, width.saturating_sub(BORDERS));
     boxed(
         "Plan".cyan().bold(),
         button,

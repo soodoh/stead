@@ -11,8 +11,8 @@ use stead_protocol::thread_log::{
     ThreadRelation, TurnOutcome,
 };
 
-use super::highlight::Code;
-use super::rows::{LINK, Row, cut, divider, marked, plain};
+use super::highlight::Colors;
+use super::rows::{LINK, Row, cut, divider, gutter_of, marked, plain};
 use super::tool_calls::{Call, status_mark, tool_call};
 use super::{GUTTER, cards, gutter, markdown};
 use crate::app::{Hit, ViewState};
@@ -46,21 +46,17 @@ pub(crate) fn height(view: &ViewState<'_>, width: u16, enough: usize) -> usize {
     count
 }
 
-/// How many rows the item with this id takes up, which is none if there is no such item.
-pub(crate) fn height_of(view: &ViewState<'_>, id: &ItemId, width: u16) -> usize {
+/// How many rows come after the item with this id, and how many there are from its first one on.
+/// Both are none if there is no such item.
+pub(crate) fn rows_from(view: &ViewState<'_>, id: &ItemId, width: u16) -> (usize, usize) {
     let conversation = Conversation::new(view, width);
-    let at = conversation.position(id);
-    at.map_or(0, |at| conversation.height_at(at))
-}
-
-/// How many rows come after the item with this id, which is none if there is no such item.
-pub(crate) fn rows_after(view: &ViewState<'_>, id: &ItemId, width: u16) -> usize {
-    let conversation = Conversation::new(view, width);
-    let Some(at) = conversation.position(id) else {
-        return 0;
-    };
-    let after = at + 1..conversation.items.len();
-    after.map(|at| conversation.height_at(at)).sum()
+    // It is nearly always among the last.
+    let at = conversation.items.iter().rposition(|it| it.id == *id);
+    at.map_or((0, 0), |at| {
+        let after = at + 1..conversation.items.len();
+        let after = after.map(|at| conversation.height_at(at)).sum();
+        (after, after + conversation.height_at(at))
+    })
 }
 
 /// What the items are drawn from.
@@ -91,7 +87,7 @@ impl<'a> Conversation<'a> {
             let below = count;
             count += self.height_at(at);
             if count > scroll {
-                let mut block = self.block(at, Code::Colored);
+                let mut block = self.block(at, Colors::On);
                 block.truncate(count - scroll.max(below));
                 blocks.push(block);
             }
@@ -102,17 +98,12 @@ impl<'a> Conversation<'a> {
     }
 
     fn height_at(&self, at: usize) -> usize {
-        self.block(at, Code::Plain).len()
-    }
-
-    fn position(&self, id: &ItemId) -> Option<usize> {
-        // It is nearly always among the last.
-        self.items.iter().rposition(|item| item.id == *id)
+        self.block(at, Colors::Off).len()
     }
 
     /// The rows of the item at `at`, with the blank one that sets it apart from the items before
     /// it, and the marks of where it came from and what became of it.
-    fn block(&self, at: usize, code: Code) -> Vec<Row> {
+    fn block(&self, at: usize, colors: Colors) -> Vec<Row> {
         let item = &self.items[at];
         let bar = origin_bar();
         let origin = origin_name(item.origin);
@@ -120,7 +111,7 @@ impl<'a> Conversation<'a> {
             Some(_) => self.width.saturating_sub(bar.width()),
             None => self.width,
         };
-        let mut rows = self.rows(item, code, width);
+        let mut rows = self.rows(item, colors, width);
         if rows.is_empty() {
             return rows;
         }
@@ -146,7 +137,7 @@ impl<'a> Conversation<'a> {
     }
 
     /// The rows of `item`, which are none if it doesn't show.
-    fn rows(&self, item: &Item, code: Code, width: usize) -> Vec<Row> {
+    fn rows(&self, item: &Item, colors: Colors, width: usize) -> Vec<Row> {
         if !shows(item) {
             return Vec::new();
         }
@@ -167,7 +158,7 @@ impl<'a> Conversation<'a> {
             }
             ItemKind::UserMessage { text, attachments } => cards::bubble(text, attachments, width),
             ItemKind::AssistantMessage { text } => {
-                in_gutter("".into(), markdown::render(text, code, text_width))
+                in_gutter("".into(), markdown::render(text, colors, text_width))
             }
             ItemKind::Reasoning { text } => {
                 let text = format!("Reasoning: {}", text.trim());
@@ -218,7 +209,7 @@ impl<'a> Conversation<'a> {
                     let key = keymap.key_for(Context::Conversation, Action::ImplementPlan);
                     key.unwrap_or_default()
                 });
-                cards::plan(text, code, key.as_deref(), width)
+                cards::plan(text, colors, key.as_deref(), width)
             }
             ItemKind::TodoList { todos } => cards::todo_list(todos, width),
             ItemKind::TurnDiff { .. } => {
@@ -241,7 +232,7 @@ impl<'a> Conversation<'a> {
                     HandoffReason::ProfileSwitch => "Handoff to the new Harness profile",
                     HandoffReason::Fork => "Handoff for the Fork",
                     HandoffReason::Rewind => "Handoff for the Rewind",
-                    HandoffReason::Recovery => "Handoff, since the session couldn't be resumed",
+                    HandoffReason::Recovery => "Handoff, since the Harness session was lost",
                 };
                 vec![divider(label, Color::Blue, width)]
             }
@@ -266,7 +257,7 @@ impl<'a> Conversation<'a> {
                 vec![divider(&label, Color::Blue, width)]
             }
             ItemKind::ExternalCatchUp => {
-                let label = "Another program wrote to this session";
+                let label = "Another program wrote to the Harness session";
                 vec![divider(label, Color::Magenta, width)]
             }
             ItemKind::ForkOrigin {
@@ -335,11 +326,6 @@ fn is_compact(item: &Item) -> bool {
             | ItemKind::Notice { .. }
             | ItemKind::Unknown { .. }
     )
-}
-
-/// `mark` as wide as the [`GUTTER`].
-fn gutter_of(mark: Span<'static>) -> Span<'static> {
-    Span::styled(gutter(&mark.content).content, mark.style)
 }
 
 /// Where an item came from, if Steady didn't record it as it happened.

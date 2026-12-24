@@ -31,7 +31,8 @@ use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    Entry as LogEntry, ItemId, ItemKind, Items, ThreadId, changed_item,
+    ApprovalAnswer, ApprovalDecision, Entry as LogEntry, ItemId, ItemKind, Items, ThreadId,
+    changed_item,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -368,7 +369,8 @@ impl ViewState<'_> {
     }
 
     /// The plan that the agent proposed and that waits for the user, if there is one: the
-    /// Thread's last, as long as nothing was said since and no Turn runs.
+    /// Thread's last, as long as no Turn runs, the user has neither said anything nor allowed
+    /// anything since, and the agent hasn't gone on to work.
     pub(crate) fn proposed_plan(&self) -> Option<&ItemId> {
         if self.status != ThreadStatus::Idle {
             return None;
@@ -376,10 +378,21 @@ impl ViewState<'_> {
         let items = self.items.as_slice().iter().rev();
         let mut of_thread = items.filter(|it| it.scope.is_none() && it.rewound_by.is_none());
         let last = of_thread.find(|item| {
-            matches!(
-                item.kind,
-                ItemKind::Plan { .. } | ItemKind::UserMessage { .. } | ItemKind::FreshSession
-            )
+            let is_allowed = || {
+                let answer = item.resolution.as_ref().map(|it| it.answer.clone());
+                let answer = answer.map(serde_json::from_value::<ApprovalAnswer>);
+                let decision = answer.and_then(Result::ok).map(|it| it.decision);
+                let allowed = [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways];
+                decision.is_some_and(|decision| allowed.contains(&decision))
+            };
+            match item.kind {
+                ItemKind::Plan { .. }
+                | ItemKind::UserMessage { .. }
+                | ItemKind::FreshSession
+                | ItemKind::ToolCall { .. } => true,
+                ItemKind::ApprovalRequest { .. } => is_allowed(),
+                _ => false,
+            }
         });
         let plan = last.filter(|item| matches!(item.kind, ItemKind::Plan { .. }));
         plan.map(|item| &item.id)
@@ -956,17 +969,17 @@ impl App {
     fn fold_entry(&mut self, entry: &LogEntry) {
         let id = changed_item(entry);
         let width = self.conversation_size().width;
-        let height = |app: &Self| conversation::height_of(&app.view(), &id, width);
-        let view = self.view();
-        let is_below = view.scroll > 0 && conversation::rows_after(&view, &id, width) < view.scroll;
-        let before = is_below.then(|| height(self));
+        let scroll = self.view().scroll;
+        // The items after it count too, since a blank row before one of them may come or go.
+        let rows = |app: &Self| conversation::rows_from(&app.view(), &id, width);
+        let before = (scroll > 0).then(|| rows(self));
         if let Some(thread) = &mut self.thread {
             thread.fold(entry);
         }
-        if let Some(before) = before {
-            let after = height(self);
+        if let Some((_, before)) = before.filter(|(after, _)| *after < scroll) {
+            let (_, now) = rows(self);
             if let Some(thread) = &mut self.thread {
-                thread.scroll = (thread.scroll + after).saturating_sub(before);
+                thread.scroll = (scroll + now).saturating_sub(before);
             }
         }
     }

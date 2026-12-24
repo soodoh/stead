@@ -5,8 +5,8 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::highlight::{Code, highlight};
-use super::rows::{LINK, Piece, Row, marked, wrapped};
+use super::highlight::{Colors, highlight};
+use super::rows::{LINK, Piece, Row, cut, marked, wrapped};
 use crate::text::{is_url, printable};
 
 /// Text gets no narrower than this, however deep it is in lists and quotes.
@@ -19,11 +19,11 @@ const NARROWEST_COLUMN: usize = 10;
 const COLUMN_GAP: &str = " │ ";
 
 /// `text` as rows at most `width` columns wide.
-pub(super) fn render(text: &str, code: Code, width: usize) -> Vec<Row> {
+pub(super) fn render(text: &str, colors: Colors, width: usize) -> Vec<Row> {
     let text = printable(text);
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
-    let mut renderer = Renderer::new(code, width.max(1));
+    let mut renderer = Renderer::new(colors, width.max(1));
     for event in Parser::new_ext(&text, options) {
         renderer.event(event);
     }
@@ -39,7 +39,7 @@ struct Prefix {
 }
 
 struct Renderer {
-    colors: Code,
+    colors: Colors,
     width: usize,
     rows: Vec<Row>,
     prefixes: Vec<Prefix>,
@@ -60,7 +60,7 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new(colors: Code, width: usize) -> Self {
+    fn new(colors: Colors, width: usize) -> Self {
         Self {
             colors,
             width,
@@ -245,7 +245,8 @@ impl Renderer {
 
     fn push(&mut self, text: &str, style: Style) {
         let piece = Piece::new(text, style);
-        self.text.push(match self.links.last() {
+        // An image in a link leads where the link does.
+        self.text.push(match self.links.first() {
             Some((url, _)) => piece.to(url),
             None => piece,
         });
@@ -258,11 +259,14 @@ impl Renderer {
             return;
         };
         let text: String = self.text[start..].iter().map(Piece::text).collect();
+        let outer = self.links.first().map(|(url, _)| url.clone());
         if text.is_empty() {
             let style = if is_url(&url) { LINK } else { Style::new() };
             let style = self.style().patch(style);
-            self.text.push(Piece::new(&url, style).to(&url));
-        } else if !is_url(&url)
+            let to = outer.as_deref().unwrap_or(&url);
+            self.text.push(Piece::new(&url, style).to(to));
+        } else if outer.is_none()
+            && !is_url(&url)
             && !url.starts_with('#')
             && !url.contains(&text)
             && !text.contains(&url)
@@ -348,10 +352,8 @@ impl Renderer {
         let width = self.room().saturating_sub(2).max(1);
         let mut rows = Vec::new();
         if !language.is_empty() {
-            rows.push(Row::from(Line::from(vec![
-                "│ ".dim(),
-                language.to_owned().dim(),
-            ])));
+            let label = cut(language, Style::new().dim(), width);
+            rows.push(label.after("│ ".dim()));
         }
         for line in highlight(language, code, self.colors) {
             let line = wrapped(&line, width).into_iter().enumerate();
@@ -461,11 +463,11 @@ fn records(table: &[Vec<Vec<Piece>>], width: usize) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::render;
-    use crate::render::highlight::Code;
+    use crate::render::highlight::Colors;
     use crate::render::rows::tests::dump;
 
     fn shown(text: &str, width: usize) -> String {
-        dump(&render(text, Code::Colored, width))
+        dump(&render(text, Colors::On, width))
     }
 
     #[test]
@@ -529,6 +531,13 @@ mod tests {
     }
 
     #[test]
+    fn an_image_in_a_link_leads_where_the_link_does() {
+        let text = "[![CI](https://x.dev/badge.svg)](https://x.dev/actions) \
+                    [![](badge.svg)](https://x.dev) ![CI](badge.svg)";
+        insta::assert_snapshot!(shown(text, 60), @r"{blue underlined}CI<https://x.dev/actions>{} {blue underlined}badge.svg<https://x.dev>{} CI{dim} (badge.svg)");
+    }
+
+    #[test]
     fn code_blocks_are_coloured_and_their_long_lines_wrap() {
         let text = "Run:\n\n```rust,ignore\nfn main() {\n    println!(\"a long string that wraps\");\n}\n```\n- item\n  ```\n  plain\n  ```\n- next\n\nAnd:\n\n    indented";
         insta::assert_snapshot!(shown(text, 30), @r#"
@@ -549,6 +558,15 @@ mod tests {
 
         {dim}│ {}indented
         "#);
+    }
+
+    #[test]
+    fn the_label_of_a_code_block_stays_on_its_row() {
+        let text = "```crates/stead-cli/src/lib.rs\nx\n```";
+        insta::assert_snapshot!(shown(text, 20), @r"
+        {dim}│ crates/stead-cli/…
+        {dim}│ {}x
+        ");
     }
 
     #[test]

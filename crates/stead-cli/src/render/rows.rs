@@ -6,6 +6,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use super::gutter;
 use super::hyperlink::{self, Link};
 use crate::app::Hit;
 use crate::text::{TAB, one_line, printable, truncate, urls, wrap_line};
@@ -46,6 +47,9 @@ impl Row {
         self.line.spans.extend(other.line.spans);
         let links = other.links.into_iter().map(|link| link.shifted(by));
         self.links.extend(links);
+        let click = other.click;
+        let click = click.map(|(columns, hit)| (columns.start + by..columns.end + by, hit));
+        self.click = self.click.or(click);
         self
     }
 
@@ -216,6 +220,11 @@ pub(super) fn cut(text: &str, style: Style, width: usize) -> Row {
     }
 }
 
+/// `mark` as wide as the gutter.
+pub(super) fn gutter_of(mark: Span<'static>) -> Span<'static> {
+    Span::styled(gutter(&mark.content).content, mark.style)
+}
+
 /// `rows` after a mark in the first one's gutter.
 pub(super) fn marked(mark: Span<'static>, rows: Vec<Row>) -> Vec<Row> {
     let blank = Span::raw(" ".repeat(mark.width()));
@@ -243,7 +252,7 @@ pub(super) fn boxed(
     width: usize,
 ) -> Vec<Row> {
     // A border and a space on each side, and something between them.
-    if width < 6 {
+    if width < 5 {
         return rows;
     }
     let mut boxed = vec![top_border(title, label, border, width)];
@@ -384,6 +393,6 @@ pub(super) mod tests {
              ╰──────────╯"
         );
         assert_eq!(boxed(12)[0].hit(9), None);
-        assert_eq!(dump(&boxed(5)), "ls");
+        assert_eq!(dump(&boxed(4)), "ls");
     }
 }

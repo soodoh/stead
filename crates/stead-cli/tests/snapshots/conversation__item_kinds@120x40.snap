@@ -56,7 +56,7 @@ source: crates/stead-cli/tests/conversation.rs
  ± Changes of this Turn
  ! Couldn't fetch origin/main.
 
- ── Another program wrote to this session ──────────────────────────────────────────────────────────────────────────────
+ ── Another program wrote to the Harness session ───────────────────────────────────────────────────────────────────────
 
  ┆ External: from another program
  ┆                                                                                              ╭──────────────────────╮
