@@ -3,9 +3,10 @@
 //! The epoch must change when the database is replaced, even by an older copy of itself,
 //! which carries the epoch it had. Two things that a copy gets wrong give it away:
 //!
-//! - **Its progress**: how many commits have changed a Thread's log. Steady counts them in
-//!   the database, and after each one notes the epoch and the count in a file in the state
-//!   directory. A copy put back is behind that note, unless no log has changed since.
+//! - **Its progress**: how many commits have changed a Thread's log or the Environment index.
+//!   Steady counts them in the database, and after each one notes the epoch and the count in a
+//!   file in the state directory. A copy put back is behind that note, unless neither has
+//!   changed since.
 //! - **Its file**, by inode and birth time, for when the state directory was put back along
 //!   with the data directory. The copy is then another file, unless its bytes were written
 //!   over the original's.
@@ -92,7 +93,8 @@ impl Identity {
     }
 }
 
-/// How far a database had got: its epoch, and how many commits had changed a Thread's log.
+/// How far a database had got: its epoch, and how many commits had changed a Thread's log or
+/// the Environment index.
 #[derive(Clone, Copy, Debug)]
 struct Note {
     epoch: Ulid,
@@ -110,7 +112,8 @@ impl Note {
     }
 }
 
-/// Counts the commits that change a Thread's log, in the database and in the note.
+/// Counts the commits that change a Thread's log or the Environment index, in the database and
+/// in the note.
 #[derive(Debug)]
 pub struct Progress {
     note: File,

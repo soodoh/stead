@@ -35,11 +35,14 @@ enum Input {
     Broken(ProtocolError),
     /// The log of this Thread changed.
     LogChanged(ThreadId),
+    /// The Environment index changed.
+    IndexChanged,
     /// The connection closed.
     Closed,
 }
 
-/// The open connections, which hear of every change to a Thread's log.
+/// The open connections, which hear of every change to a Thread's log and to the Environment
+/// index.
 #[derive(Clone, Default)]
 pub struct OpenConnections(Arc<Mutex<Registry>>);
 
@@ -57,6 +60,14 @@ impl OpenConnections {
                 // It fails only when the connection is closing.
                 let _ = inputs.send(Input::LogChanged(thread_id.clone()));
             }
+        }
+    }
+
+    /// Tells every session that the Environment index changed. It never blocks.
+    pub fn index_changed(&self) {
+        for (inputs, _) in self.registry().open.values() {
+            // It fails only when the connection is closing.
+            let _ = inputs.send(Input::IndexChanged);
         }
     }
 
@@ -150,7 +161,8 @@ impl Sessions {
         let upgrader = Arc::clone(&self.upgrader);
         let stream = Arc::new(stream);
         let (inputs, inbox) = mpsc::channel();
-        // Registered before the session reads any log, so it hears of every later change.
+        // Registered before the session reads any log or the index, so it hears of every later
+        // change.
         let registered = self
             .connections
             .register(inputs.clone(), Arc::clone(&stream));
@@ -211,6 +223,7 @@ fn run_session(
         match inbox.recv().unwrap_or(Input::Closed) {
             Input::Frame(frame) => session.handle_frame(frame, clock()),
             Input::LogChanged(thread_id) => session.thread_log_changed(&thread_id),
+            Input::IndexChanged => session.environment_index_changed(),
             Input::Broken(error) => {
                 tracing::warn!(%error, "a client broke the protocol");
                 return send(stream, &Frame::Control(error.closing_frame()));
