@@ -348,10 +348,11 @@ struct V1Row {
 /// What became of a compaction that 1.x started itself after a step.
 enum Compaction {
     /// It wrote its summary after the step overflowed the context, which explains why the step
-    /// records no end. One written after another step says nothing of that step.
+    /// records neither a `finish` nor an error. One written after another step says nothing of
+    /// that step.
     SummarizedOverflow,
     /// Its summary step ended without writing one, which ended the run. `overflow` says whether
-    /// the step overflowed the context, rather than filled it and went on to call a tool.
+    /// the step overflowed the context, rather than recorded a `finish`.
     Stopped {
         overflow: bool,
         at: i64,

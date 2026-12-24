@@ -2575,25 +2575,40 @@ fn an_imported_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() 
     }
 }
 
-/// A history of the prompt `first`, sent at `time`, and the step that `filled` the context, which
-/// was over at most 5 ms later.
-fn filled_home(filled: Filled, layout: Layout, time: i64) -> (Home, NativeSessionId) {
-    let (home, main) = match layout {
+/// A history in `layout` to add to.
+fn empty_home(layout: Layout) -> (Home, NativeSessionId) {
+    match layout {
         Layout::V1 => {
             let home = Home::recorded(V1);
             let (main, _) = home.main_and_child();
             (home, main)
         }
         Layout::Imported => imported_home(),
-    };
-    if filled == Filled::CalledTool {
-        match layout {
-            Layout::V1 => say_in_1x(&home, &main, "first", time, &json!({"role": "user"})),
-            Layout::Imported => say_in_both(&home, &main, "first", time),
-        }
-        add_last_step(&home, &main, LastStep::CalledTool, time + 1, layout);
-        return (home, main);
     }
+}
+
+fn say(home: &Home, session: &NativeSessionId, id: &str, time: i64, layout: Layout) {
+    match layout {
+        Layout::V1 => say_in_1x(home, session, id, time, &json!({"role": "user"})),
+        Layout::Imported => say_in_both(home, session, id, time),
+    }
+}
+
+/// A history of the prompt `first`, sent at `time`, and its step, which ended as `last` says.
+fn stepped_home(last: LastStep, layout: Layout, time: i64) -> (Home, NativeSessionId) {
+    let (home, main) = empty_home(layout);
+    say(&home, &main, "first", time, layout);
+    add_last_step(&home, &main, last, time + 1, layout);
+    (home, main)
+}
+
+/// A history of the prompt `first`, sent at `time`, and the step that `filled` the context, which
+/// was over at most 5 ms later.
+fn filled_home(filled: Filled, layout: Layout, time: i64) -> (Home, NativeSessionId) {
+    if filled == Filled::CalledTool {
+        return stepped_home(LastStep::CalledTool, layout, time);
+    }
+    let (home, main) = empty_home(layout);
     end_without_finish_in_1x(&home, &main, "overflowed", time + 1);
     match layout {
         Layout::V1 => say_in_1x(&home, &main, "first", time, &json!({"role": "user"})),
@@ -2643,10 +2658,7 @@ fn turns_after_compaction(
 fn an_imported_compaction_that_wrote_no_summary_ends_its_turn_as_the_compaction_did() {
     let time = now();
     for (error, outcome) in unwritten_summaries() {
-        let outcome = match outcome {
-            TurnOutcome::Failed { .. } => "failed",
-            _ => "interrupted",
-        };
+        let outcome = in_turns_notation(&outcome);
         // Nothing, or what was sent while the compaction ran, and the prompts its Turn then has.
         for (sent, prompts) in [
             (None, "first"),
@@ -2692,6 +2704,14 @@ fn an_imported_compaction_that_wrote_no_summary_ends_its_turn_as_the_compaction_
                 assert_eq!(read, expected, "{case}");
             }
         }
+    }
+}
+
+/// How `turns` writes the outcome of a Turn that stopped short of completing.
+fn in_turns_notation(outcome: &TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Failed { .. } => "failed",
+        _ => "interrupted",
     }
 }
 
@@ -2759,7 +2779,7 @@ fn a_compaction_after_a_tool_call_that_was_written_or_asked_for_does_not_end_the
         let read = turns_after_compaction(&home, &main, time, true, layout);
         assert_eq!(read, "first: completed | next: completed", "{layout:?}");
 
-        // Asked for, so the next prompt goes on with the run that called the tool.
+        // Asked for, so it ends no run, and the next prompt joins the Turn of the tool call.
         for (error, _) in unwritten_summaries() {
             let (home, main) = filled_home(Filled::CalledTool, layout, time);
             let part = json!({"type": "compaction", "auto": false});
@@ -2780,32 +2800,11 @@ fn a_later_runs_compaction_leaves_an_imported_step_that_stopped_opencode_as_it_e
     let time = now() - 1000;
     for last in [LastStep::CutOff, LastStep::Rejected] {
         for (error, outcome) in unwritten_summaries() {
-            let outcome = match outcome {
-                TurnOutcome::Failed { .. } => "failed",
-                _ => "interrupted",
-            };
+            let outcome = in_turns_notation(&outcome);
             for layout in [Layout::V1, Layout::Imported] {
                 let case = format!("{last:?}, {error:?}, {layout:?}");
-                let (home, main) = match layout {
-                    Layout::V1 => {
-                        let home = Home::recorded(V1);
-                        let (main, _) = home.main_and_child();
-                        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-                        (home, main)
-                    }
-                    Layout::Imported => {
-                        let (home, main) = imported_home();
-                        say_in_both(&home, &main, "first", time);
-                        (home, main)
-                    }
-                };
-                add_last_step(&home, &main, last, time + 1, layout);
-                match layout {
-                    Layout::V1 => {
-                        say_in_1x(&home, &main, "next", time + 70, &json!({"role": "user"}));
-                    }
-                    Layout::Imported => say_in_both(&home, &main, "next", time + 70),
-                }
+                let (home, main) = stepped_home(last, layout, time);
+                say(&home, &main, "next", time + 70, layout);
                 let filled = Filled::CalledTool;
                 auto_compaction(&home, &main, filled, time + 80, None, error, layout);
 
@@ -3295,8 +3294,8 @@ fn an_imported_subtask_command_that_a_revert_in_2x_cut_short_ends_as_interrupted
     }
 }
 
-/// The compaction after a step says how its run went on or ended, unless the revert took
-/// that compaction back too.
+/// The compaction after a step can say how its run went on or ended, unless the revert took that
+/// compaction back too.
 #[test]
 fn a_revert_in_2x_takes_back_the_compaction_of_an_imported_step() {
     let time = now() - 1000;
