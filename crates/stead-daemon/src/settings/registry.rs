@@ -31,7 +31,8 @@ pub(super) const PROFILES: &str = "profiles";
 /// - `#[schemars(extend("x-project" = "overridable"))]`: a Project can override it;
 /// - `#[schemars(extend("x-project" = "only"))]`: only a Project has it;
 /// - `#[schemars(extend("x-sensitive" = true))]`: its value, or each value in its table, is a
-///   secret. It has to be a [`SecretValue`](super::sections::SecretValue).
+///   secret. It has to be a [`SecretValue`](super::sections::SecretValue). Steady moves one that is
+///   in the file itself into the [secret store](super::secrets), but doesn't look inside arrays.
 ///
 /// A Project overrides whole keys: a key whose value is a table is replaced, not merged.
 ///
@@ -87,6 +88,14 @@ pub(super) fn parse<T: DeserializeOwned>(
 pub(super) struct KeyPath {
     pub(super) table: Option<&'static str>,
     pub(super) key: &'static str,
+}
+
+impl KeyPath {
+    /// The names on the way to it, and its own.
+    pub(super) fn names(self) -> Vec<String> {
+        let names = self.table.into_iter().chain([self.key]);
+        names.map(str::to_owned).collect()
+    }
 }
 
 impl From<&'static str> for KeyPath {
