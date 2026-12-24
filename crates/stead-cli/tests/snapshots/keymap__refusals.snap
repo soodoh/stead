@@ -2,7 +2,7 @@
 source: crates/stead-cli/tests/keymap.rs
 expression: "refusals.join(\"\\n\")"
 ---
-[sidebar]
+[keys.sidebar]
 'j' = 'select_next'
 'q' = 'frobnicate'
 => TOML parse error at line 3, column 7
@@ -11,7 +11,7 @@ expression: "refusals.join(\"\\n\")"
      |       ^^^^^^^^^^^^
    unknown action `frobnicate`
 
-[global]
+[keys.global]
 'A-0' = 'open_thread_10'
 => TOML parse error at line 2, column 9
      |
@@ -19,19 +19,19 @@ expression: "refusals.join(\"\\n\")"
      |         ^^^^^^^^^^^^^^^^
    unknown action `open_thread_10`
 
-[side_bar]
+[keys.side_bar]
 'j' = 'select_next'
-=> TOML parse error at line 1, column 2
+=> TOML parse error at line 1, column 7
      |
-   1 | [side_bar]
-     |  ^^^^^^^^
-   unknown field `side_bar`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `keys`
+   1 | [keys.side_bar]
+     |       ^^^^^^^^
+   unknown field `side_bar`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `command`
 
-preset = 'nano'
-=> TOML parse error at line 1, column 10
+keys.preset = 'nano'
+=> TOML parse error at line 1, column 15
      |
-   1 | preset = 'nano'
-     |          ^^^^^^
+   1 | keys.preset = 'nano'
+     |               ^^^^^^
    unknown variant `nano`, expected `vim` or `emacs`
 
 [[keys.command]]
@@ -72,59 +72,59 @@ key = 'g'
 command = 'lazygit'
 => [[keys.command]] `g`: `g` could no longer be typed
 
-[sidebar]
+[keys.sidebar]
 'Ctrl-j' = 'select_next'
-=> [sidebar] `Ctrl-j`: `Ctrl-j` is not a key
+=> [keys.sidebar] `Ctrl-j`: `Ctrl-j` is not a key
 
-[sidebar]
+[keys.sidebar]
 'S-j' = 'select_next'
-=> [sidebar] `S-j`: `S-j` has S- on a character; write the character that Shift gives, such as `J`
+=> [keys.sidebar] `S-j`: `S-j` has S- on a character; write the character that Shift gives, such as `J`
 
-[sidebar]
+[keys.sidebar]
 'C-' = 'select_next'
-=> [sidebar] `C-`: `C-` is not a key
+=> [keys.sidebar] `C-`: `C-` is not a key
 
-[sidebar]
+[keys.sidebar]
 '' = 'select_next'
-=> [sidebar] ``: it names no key
+=> [keys.sidebar] ``: it names no key
 
-[composer.insert]
+[keys.composer.insert]
 'j k' = 'normal_mode'
-=> [composer.insert] `j k`: `j` could no longer be typed
+=> [keys.composer.insert] `j k`: `j` could no longer be typed
 
-[global]
+[keys.global]
 'x' = 'close_pane'
-=> [global] `x`: `x` could no longer be typed
+=> [keys.global] `x`: `x` could no longer be typed
 
-[terminal]
+[keys.terminal]
 'q' = 'leave_terminal'
-=> [terminal] `q`: `q` could no longer be typed
+=> [keys.terminal] `q`: `q` could no longer be typed
 
-prefix = 'a'
-=> prefix `a`: `a` could no longer be typed
+keys.prefix = 'a'
+=> keys.prefix `a`: `a` could no longer be typed
 
-prefix = 'C-Space l'
-=> prefix `C-Space l`: `C-Space l` is not a key
+keys.prefix = 'C-Space l'
+=> keys.prefix `C-Space l`: `C-Space l` is not a key
 
-[conversation]
+[keys.conversation]
 'g' = 'select_first'
-=> [conversation] `g`: `g g` starts with it, so only one can be bound; set the other to "none"
+=> [keys.conversation] `g`: `g g` starts with it, so only one can be bound; set the other to "none"
 
-[conversation]
+[keys.conversation]
 'G G' = 'select_last'
-=> [conversation] `G`: `G G` starts with it, so only one can be bound; set the other to "none"
+=> [keys.conversation] `G`: `G G` starts with it, so only one can be bound; set the other to "none"
 
-prefix = 'A-a'
-=> [global] `A-a`: `A-a j` starts with it, so only one can be bound; set the other to "none"
+keys.prefix = 'A-a'
+=> [keys.global] `A-a`: `A-a j` starts with it, so only one can be bound; set the other to "none"
 
-[sidebar]
+[keys.sidebar]
 'C-A-x' = 'fold'
 'A-C-x' = 'open'
-=> [sidebar] `C-A-x`: [sidebar] `A-C-x` binds the same key
+=> [keys.sidebar] `C-A-x`: [keys.sidebar] `A-C-x` binds the same key
 
-[global]
+[keys.global]
 'prefix g' = 'new_thread'
 [[keys.command]]
 key = 'C-Space g'
 command = 'lazygit'
-=> [[keys.command]] `C-Space g`: [global] `prefix g` binds the same key
+=> [[keys.command]] `C-Space g`: [keys.global] `prefix g` binds the same key

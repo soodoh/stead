@@ -1,0 +1,17 @@
+{"timestamp":1798071113976,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0001"},"type":"turn_started"}}
+{"timestamp":1798071113976,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0001"},"type":"user_message","content":[{"type":"text","text":"\"Read notes.txt with the read tool and report the sum of its numbers. Use no other tool.\""}]}}
+{"timestamp":1798071114593,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"reasoning_started","reasoning_id":"msg_0002:0"}}
+{"timestamp":1798071114593,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"The user wants me to read notes.txt with the read tool and report the sum of its numbers, using no other tool. Let me do that.\n\nI need to know the path. Working directory is /work. So notes.txt likely there."}}
+{"timestamp":1798071114593,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}}
+{"timestamp":1798071114593,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"tool_call_started","call_id":"chatcmpl-tool-8ae1311552a66194","tool_name":"read","tool_kind":"read","input":{"filePath":"/work/notes.txt"},"title":"/work/notes.txt"}}
+{"timestamp":1798071114593,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"tool_call_finished","call_id":"chatcmpl-tool-8ae1311552a66194","status":"failed","result":"The user rejected permission to use this specific tool call."}}
+{"timestamp":1798071114593,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
+{"timestamp":1798071171507,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0003"},"type":"turn_started"}}
+{"timestamp":1798071171507,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0003"},"type":"user_message","content":[{"type":"text","text":"\"Reply with the single word: ok\""}]}}
+{"timestamp":1798071171877,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"reasoning_started","reasoning_id":"msg_0004:0"}}
+{"timestamp":1798071171877,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"The user asks to reply with the single word: ok. But wait — there's a prior instruction in notes.txt? No, the read was rejected. The user now says reply with single word \"ok\". Simple.\n\nBut consider: is there something suspicious? The previous message contained an instruction about reading notes.txt with no other tool, permission rejected. Now a simple request. Just reply \"ok\"."}}
+{"timestamp":1798071171877,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"reasoning_finished","reasoning_id":"msg_0004:0"}}
+{"timestamp":1798071171877,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"assistant_message_started","message_id":"msg_0004"}}
+{"timestamp":1798071171877,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"assistant_text_delta","message_id":"msg_0004","delta":"ok"}}
+{"timestamp":1798071171877,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"assistant_message_finished","message_id":"msg_0004"}}
+{"timestamp":1798071171877,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"turn_finished","outcome":{"type":"completed"}}}
