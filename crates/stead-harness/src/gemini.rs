@@ -17,13 +17,15 @@
 //!   its session id as the scope and no Turns. Reading the session that started it tells only
 //!   that it started and finished. A call that was cut short doesn't name its Subagent, which
 //!   is then told where it started. A Subagent whose call a rewind removed is neither told nor
-//!   listed, and neither is what it started.
-//! - **A Turn** ends when the model answers without calling a tool, when Gemini CLI logs an
-//!   error, or when the user cancelled every call of a reply. One that was cut short ends as
-//!   interrupted at the next prompt. Until then it stays open, as while Gemini CLI is working.
-//! - **A slash command** can call a tool, which Gemini CLI logs with the reply before it. That
-//!   leaves the Turn as it ended. A skill belongs to the Turn of the prompt that follows it. In
-//!   some older sessions such a call looks like one of the model's, and is read as that.
+//!   listed, and neither is what it started. One that no call names was taken back when it
+//!   started between what the rewind removed and what came after the rewind.
+//! - **A Turn** ends when the model answers without calling a tool, when a request fails, or
+//!   when Gemini CLI stops, for example because the user cancelled. One that was cut short ends
+//!   as interrupted at the next prompt. Until then it stays open, as while Gemini CLI is working.
+//! - **A slash command** can call a tool and show notices and errors, which Gemini CLI logs like
+//!   the model's calls and its own errors. That leaves the Turn as it ended, and starts none. A
+//!   skill belongs to the Turn of the prompt that follows it. In some older sessions such a call
+//!   looks like one of the model's, and is read as that.
 //! - A shell command that the user ran with `!` is left out.
 
 mod chat;

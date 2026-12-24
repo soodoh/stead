@@ -480,6 +480,22 @@ fn a_session_is_being_written_right_after_a_write_or_while_its_turn_is_open() {
     // A Gemini CLI that was killed leaves a Turn open for good.
     home.age_one(waiting, DAY);
     assert_eq!(being_written(), [false, false]);
+
+    // What Gemini CLI writes after a Turn doesn't open it again.
+    let over = [
+        vec![
+            gemini("2", "hello"),
+            user("3", "User has manually exited Plan Mode."),
+        ],
+        vec![shown_line("2", "info", "Request cancelled.")],
+    ];
+    for end in over {
+        let mut log = vec![header("answered"), user("1", "hi")];
+        log.extend(end);
+        home.log(answered, &log);
+        home.age_one(answered, ten_minutes);
+        assert_eq!(being_written(), [false, false]);
+    }
 }
 
 #[test]
@@ -652,6 +668,201 @@ fn a_subagent_that_a_rewind_took_back_is_neither_told_nor_listed() {
     let found = home.reader().discover().unwrap();
     let ids: Vec<&str> = found.iter().map(|it| it.session_id.as_str()).collect();
     assert_eq!(ids, ["a", "d"]);
+}
+
+#[test]
+fn an_unnamed_subagent_of_what_a_rewind_removed_is_neither_told_nor_listed() {
+    let removed = [
+        at("10:01:00", user("3", "research X")),
+        // Gemini CLI gives a call that the user cancelled no `agentId`.
+        at("10:01:02", calling("4", "c1", "cancelled")),
+        json!({ "$rewindTo": "3" }),
+    ];
+    let later = at("10:05:00", user("5", "research Y"));
+    for goes_on in [true, false] {
+        let home = Home::new();
+        let mut log = vec![
+            header("a"),
+            user("1", "go"),
+            calling("2", "c0", "cancelled"),
+        ];
+        log.extend(removed.clone());
+        if goes_on {
+            log.push(later.clone());
+            log.push(at("10:05:01", calling("6", "c2", "cancelled")));
+        }
+        home.log("work/chats/session-a.jsonl", &log);
+        let subagent = |id: &str, time: &str| {
+            let mut header = header(id);
+            header["startTime"] = json!(format!("2026-12-23T{time}.000Z"));
+            let path = format!("work/chats/a/{id}.jsonl");
+            home.log(&path, &[header, at(time, user("t", "look"))]);
+        };
+        subagent("before", "10:00:03");
+        subagent("removed", "10:01:03");
+        if goes_on {
+            subagent("later", "10:05:02");
+        }
+
+        let mut expected = vec!["before"];
+        expected.extend(goes_on.then_some("later"));
+        let started: Vec<String> = told(&home.read("a"))
+            .iter()
+            .filter_map(|line| Some(line.strip_prefix("subagent ")?.replace(" ?", "")))
+            .collect();
+        assert_eq!(started, expected);
+        let found = home.reader().discover().unwrap();
+        let ids: Vec<&str> = found.iter().map(|it| it.session_id.as_str()).collect();
+        assert_eq!(ids, [vec!["a"], expected].concat());
+    }
+}
+
+#[test]
+fn a_named_subagent_keeps_what_it_started_whatever_the_time() {
+    let home = Home::new();
+    let naming = |id: &str, agent: &str| {
+        let mut reply = calling(id, &format!("call-{agent}"), "success");
+        reply["toolCalls"][0]["agentId"] = json!(agent);
+        reply
+    };
+    home.log(
+        "work/chats/session-a.jsonl",
+        &[
+            header("a"),
+            user("1", "go"),
+            naming("2", "b"),
+            at("10:00:03", user("3", "more")),
+            json!({ "$rewindTo": "3" }),
+        ],
+    );
+    let mut child = header("c");
+    child["startTime"] = json!("2026-12-23T10:00:04.000Z");
+    home.log(
+        "work/chats/a/b.jsonl",
+        &[header("b"), user("4", "plan"), naming("5", "c")],
+    );
+    home.log("work/chats/a/c.jsonl", &[child, user("6", "look")]);
+
+    let found = home.reader().discover().unwrap();
+    let ids: Vec<&str> = found.iter().map(|it| it.session_id.as_str()).collect();
+    assert_eq!(ids, ["a", "b", "c"]);
+    assert_eq!(told(&home.read("a")).len(), 2);
+}
+
+/// `message` as logged at `time` that day.
+fn at(time: &str, mut message: Value) -> Value {
+    message["timestamp"] = json!(format!("2026-12-23T{time}.000Z"));
+    message
+}
+
+/// A line that Gemini CLI showed, which it logs as a message of the type `kind`.
+fn shown_line(id: &str, kind: &str, text: &str) -> Value {
+    json!({ "id": id, "timestamp": "2026-12-23T10:04:00.000Z", "type": kind, "content": text })
+}
+
+#[test]
+fn what_a_slash_command_shows_leaves_the_turn_as_it_ended() {
+    let ends: [(&str, Vec<Value>, TurnOutcome); 6] = [
+        (
+            "answered",
+            vec![gemini("2", "done")],
+            TurnOutcome::Completed,
+        ),
+        (
+            "cancelled calls",
+            vec![calling("2", "c", "cancelled")],
+            TurnOutcome::Interrupted,
+        ),
+        (
+            "cancelled before an answer",
+            vec![shown_line("2", "info", "Request cancelled.")],
+            TurnOutcome::Interrupted,
+        ),
+        (
+            "stopped by a hook",
+            vec![
+                calling("2", "c", "success"),
+                shown_line("2b", "info", "Agent execution stopped: enough"),
+            ],
+            TurnOutcome::Interrupted,
+        ),
+        (
+            "failed",
+            vec![shown_line("2", "error", "[API Error: quota]")],
+            TurnOutcome::Failed {
+                error: "[API Error: quota]".to_owned(),
+            },
+        ),
+        (
+            "answer that was cut off",
+            vec![
+                gemini("2", "do"),
+                shown_line("2b", "error", "[API Error: no finish reason]"),
+            ],
+            TurnOutcome::Failed {
+                error: "[API Error: no finish reason]".to_owned(),
+            },
+        ),
+    ];
+    for (name, end, outcome) in ends {
+        for kind in ["info", "warning", "error"] {
+            for next in [None, Some(user("4", "next"))] {
+                let home = Home::new();
+                let mut log = vec![header("a"), user("1", "go")];
+                log.extend(end.clone());
+                log.push(shown_line("3", kind, "File not found: x.json"));
+                log.extend(next.clone());
+                home.log("work/chats/session-a.jsonl", &log);
+
+                let events = home.read("a");
+
+                let case = format!("{name}, then {kind}");
+                assert_eq!(outcomes(&events), std::slice::from_ref(&outcome), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_slash_command_shows_before_the_first_prompt_starts_no_turn() {
+    for kind in ["info", "warning", "error"] {
+        let home = Home::new();
+        let line = shown_line("1", kind, "Please provide at least one path to add.");
+        let mut log = vec![header("a"), line];
+        home.log("work/chats/session-a.jsonl", &log);
+        assert_eq!(home.read("a"), []);
+
+        log.push(user("2", "go"));
+        home.log("work/chats/session-a.jsonl", &log);
+        assert_eq!(
+            lines(&home.read("a")),
+            ["turn_started", r#"user [{"type":"text","text":"go"}]"#],
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn a_call_is_still_running_after_a_notice_but_not_after_a_stop() {
+    let running = |notice: &str| {
+        let home = Home::new();
+        home.log(
+            "work/chats/session-a.jsonl",
+            &[
+                header("a"),
+                user("1", "go"),
+                calling("2", "c", "scheduled"),
+                shown_line("3", "info", notice),
+            ],
+        );
+        lines(&home.read("a"))[3..].to_vec()
+    };
+
+    assert_eq!(running("Model set to pro"), [""; 0]);
+    assert_eq!(
+        running("Request cancelled."),
+        ["called Failed ", r#"turn_finished {"type":"interrupted"}"#]
+    );
 }
 
 #[test]
@@ -1093,6 +1304,91 @@ fn a_command_that_gemini_runs_for_the_user_leaves_the_turn_as_it_ended() {
         .filter(|line| line.starts_with("call "))
         .count();
     assert_eq!(calls, 2);
+}
+
+#[test]
+fn a_command_that_runs_after_a_notice_leaves_the_turn_as_it_ended() {
+    let ends = [
+        (gemini("2", "done"), TurnOutcome::Completed),
+        (
+            shown_line("2", "info", "Request cancelled."),
+            TurnOutcome::Interrupted,
+        ),
+        (
+            shown_line("2", "error", "[API Error: quota]"),
+            TurnOutcome::Failed {
+                error: "[API Error: quota]".to_owned(),
+            },
+        ),
+    ];
+    for (end, outcome) in ends {
+        for tool in ["save_memory", "activate_skill"] {
+            for kind in ["info", "warning", "error"] {
+                for next in [None, Some(at("10:06:00", user("5", "next")))] {
+                    // The notice is the last message, so the call gets a reply of its own once
+                    // it is done.
+                    let home = Home::new();
+                    let mut own = at("10:05:01", gemini("4", ""));
+                    own["toolCalls"] = json!([slash_command_call(tool, json!({}))]);
+                    let notice = shown_line("3", kind, "Attempting to save to memory: \"x\"");
+                    let mut log = vec![header("a"), user("1", "go"), end.clone(), notice, own];
+                    log.extend(next.clone());
+                    home.log("work/chats/session-a.jsonl", &log);
+
+                    let events = home.read("a");
+
+                    let case = format!("{outcome:?}, {kind}, {tool}, {next:?}");
+                    let found = lines(&events);
+                    assert_eq!(outcomes(&events), std::slice::from_ref(&outcome), "{case}");
+                    let index = |start: &str| {
+                        let found = found.iter().position(|line| line.starts_with(start));
+                        found.unwrap_or_else(|| panic!("no {start}: {case}"))
+                    };
+                    // A skill belongs to the prompt after it.
+                    let is_in_next = tool == "activate_skill" && next.is_some();
+                    assert_eq!(
+                        index("call ") > index("turn_finished"),
+                        is_in_next,
+                        "{case}: {found:#?}"
+                    );
+                    // Reading on after the end of the Turn skips nothing.
+                    let rest = home
+                        .reader()
+                        .read(
+                            &NativeSessionId::new("a"),
+                            Some(&Anchor::gemini_message_id("2")),
+                        )
+                        .unwrap();
+                    assert_eq!(rest, events[index("turn_finished") + 1..], "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_models_call_that_follows_a_notice_in_an_older_session_is_its_own() {
+    // A notice came while the tool ran, so the call that the reply made at 10:00:01.9 got a
+    // message of its own.
+    let mut own = at("10:00:05", gemini("4", ""));
+    own["toolCalls"] = json!([older_call("run_shell_command", 1_900, "success")]);
+    let notice = shown_line("3", "info", "Model set to pro");
+    let mut messages = vec![
+        user("1", "run the tests"),
+        gemini("2", "Let me run them."),
+        notice,
+        own,
+    ];
+    let home = Home::new();
+    older_log(&home, json!(messages));
+    assert_eq!(outcomes(&home.read("a")), []);
+
+    messages.push(at("10:06:00", user("5", "next")));
+    older_log(&home, json!(messages));
+    let events = home.read("a");
+    assert_eq!(outcomes(&events), [TurnOutcome::Interrupted]);
+    let call = r#"call run_shell_command Command "run_shell_command""#;
+    assert_eq!(anchor_of(&events, call).value, "4");
 }
 
 #[test]

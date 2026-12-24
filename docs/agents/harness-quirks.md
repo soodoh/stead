@@ -118,6 +118,17 @@ agy speaks ACP v1 only.
 - **Background work:** in 1.x, a prompt sent during a run joins that run. If a step stops opencode first, nothing answers the prompt, and a later report starts a new run. **[docs]** 1.19.6
 - **Subagents:** in 1.x, a rejected call in a foreground Subagent fails the parent's `task` call, and the parent goes on. A `task` call that opencode was killed in stays `running` for good. **[tested]** 1.19.6
 
+## Gemini CLI
+
+Read in the published packages. The versions are the ones that were read, not the first to behave like this.
+
+- **Sessions:** every info, warning and error line that the UI shows is logged as a message of that type, also those of slash commands and outside a Turn. **[docs]** 0.20.0, 0.35.0, 0.74.1
+- **Sessions:** the errors of requests to the model start with `[API Error:`. 0.74.1 also shows some without it when a response is invalid. **[docs]** 0.20.0, 0.35.0, 0.74.1
+- **Sessions:** a slash command's tool call has the id `<tool>-<ms>-<random hex>`. It is added to the last message if that is a reply, and otherwise gets an empty reply of its own, such as after a notice. **[docs]** 0.35.0, 0.74.1
+- **Sessions:** the model's calls have ids of that shape too when the API sends none, up to 0.28.0. Since 0.29.0 the parts are joined with `_`. **[docs]**
+- **Sessions:** 0.20.0 and 0.35.0 log a reply before they check it, so the error of a cut-off response follows its text. 0.74.1 checks first. **[docs]**
+- **Subagents:** the call of a Subagent that the user cancelled has no `agentId`, so only the time in the Subagent's log ties the two together. **[docs]** 0.74.1
+
 ## Generic ACP
 
 - **Instructions:** `systemPrompt: {mode: "append", …}` is standard, but allowed only where the agent advertises `sessionCapabilities.systemPrompt`. `claude-agent-acp` and `codex-acp` do. OpenCode and Gemini CLI don't. **[docs]**

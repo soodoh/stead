@@ -54,8 +54,75 @@ pub(super) struct Chat {
     added: Vec<String>,
     /// The messages that compressions brought and this conversation left out.
     replaced: HashMap<String, Rewind>,
-    /// The Subagents that calls named which a rewind removed.
-    taken_back: HashSet<String>,
+    /// The Subagents that calls named before a rewind, which may have removed those calls.
+    rewound: HashSet<String>,
+    /// The times whose conversation a rewind took back.
+    rewound_spans: Vec<Span>,
+}
+
+/// From a message that a rewind removed to the next message after the rewind, which a rewind at
+/// the end of the log doesn't have.
+#[derive(Clone)]
+struct Span {
+    from: Timestamp,
+    to: Option<Timestamp>,
+}
+
+/// What a session's log says about when Subagents started and which it started.
+#[derive(Default)]
+pub(super) struct Lineage {
+    pub(super) started_at: Option<Timestamp>,
+    /// The Subagents that its calls name.
+    pub(super) named: HashSet<String>,
+    /// The Subagents named by calls that a rewind removed.
+    unnamed: HashSet<String>,
+    rewound_spans: Vec<Span>,
+}
+
+/// The Subagents among `logs` that a rewind of their main session took back, with what they
+/// started. `main` is that session, and `logs` are all the logs in its directory.
+///
+/// A call that was cancelled or cut short names no Subagent, so the time when one started has to
+/// tell that it belongs to what the rewind removed.
+pub(super) fn taken_back<'a>(
+    main: &Lineage,
+    logs: &HashMap<&'a str, &Lineage>,
+) -> HashSet<&'a str> {
+    let was_rewound = |id: &str| {
+        let by_call = main.unnamed.contains(id) || logs.values().any(|it| it.unnamed.contains(id));
+        by_call
+            || logs[id].started_at.is_some_and(|at| {
+                let mut spans = main.rewound_spans.iter();
+                spans.any(|span| span.from <= at && span.to.is_none_or(|to| at < to))
+            })
+    };
+    let is_named = |id: &str| logs.values().any(|log| log.named.contains(id));
+    let (rewound, others): (Vec<&str>, Vec<&str>) = logs.keys().partition(|id| was_rewound(id));
+    let named_by_main = rewound.iter().filter(|id| main.named.contains(**id));
+    let roots = others
+        .iter()
+        .filter(|id| main.named.contains(**id) || !is_named(id))
+        .chain(named_by_main);
+    // What a remaining session names remains.
+    let kept = with_started(roots.copied().collect(), logs, &HashSet::new());
+    let gone = rewound.into_iter().filter(|id| !kept.contains(id));
+    with_started(gone.collect(), logs, &kept)
+}
+
+/// The Subagents `ids` and all that they started, but for those in `except`.
+fn with_started<'a>(
+    mut ids: Vec<&'a str>,
+    logs: &HashMap<&'a str, &Lineage>,
+    except: &HashSet<&str>,
+) -> HashSet<&'a str> {
+    let mut found = HashSet::new();
+    while let Some(id) = ids.pop() {
+        if found.insert(id) {
+            let started = logs.keys().filter(|it| logs[id].named.contains(**it));
+            ids.extend(started.filter(|it| !except.contains(**it)));
+        }
+    }
+    found
 }
 
 impl Chat {
@@ -64,23 +131,20 @@ impl Chat {
     }
 
     /// The Subagents that its calls name.
-    pub(super) fn subagents(&self) -> impl Iterator<Item = &str> {
+    fn subagents(&self) -> impl Iterator<Item = &str> {
         self.messages()
             .flat_map(|message| message["toolCalls"].as_array().into_iter().flatten())
             .filter_map(|call| call["agentId"].as_str())
     }
 
-    /// Whether a rewind removed the call that started the Subagent `id`.
-    pub(super) fn took_back(&self, id: &str) -> bool {
-        self.taken_back.contains(id) && !self.subagents().any(|named| named == id)
-    }
-
-    /// The Subagents whose calls a rewind removed.
-    pub(super) fn taken_back(&self) -> impl Iterator<Item = &str> {
-        self.taken_back
-            .iter()
-            .map(String::as_str)
-            .filter(|id| self.took_back(id))
+    pub(super) fn lineage(&self) -> Lineage {
+        let named: HashSet<String> = self.subagents().map(str::to_owned).collect();
+        Lineage {
+            started_at: self.metadata.get("startTime").and_then(timestamp),
+            unnamed: self.rewound.difference(&named).cloned().collect(),
+            named,
+            rewound_spans: self.rewound_spans.clone(),
+        }
     }
 
     /// When something was last added to the session.
@@ -105,8 +169,18 @@ impl Chat {
         }
         if let Some(id) = record.get("$rewindTo").and_then(Value::as_str) {
             let named: Vec<String> = self.subagents().map(str::to_owned).collect();
-            self.taken_back.extend(named);
+            self.rewound.extend(named);
+            let before: Vec<(String, Option<Timestamp>)> = self
+                .messages()
+                .filter_map(|it| Some((it["id"].as_str()?.to_owned(), timestamp(&it["timestamp"]))))
+                .collect();
             self.rewind_to(id);
+            let from = before
+                .into_iter()
+                .filter(|(id, _)| !self.messages.contains_key(id))
+                .find_map(|(_, at)| at);
+            self.rewound_spans
+                .extend(from.map(|from| Span { from, to: None }));
         } else if let Some(patch) = record.get("$patch") {
             self.patch(patch);
             self.added.clear();
@@ -266,7 +340,11 @@ impl Chat {
         let Some(id) = message["id"].as_str().map(str::to_owned) else {
             return;
         };
+        let at = timestamp(&message["timestamp"]);
         if self.messages.insert(id.clone(), message).is_none() {
+            for span in &mut self.rewound_spans {
+                span.to = span.to.or(at);
+            }
             self.added.push(id.clone());
             self.order.push(id);
         }

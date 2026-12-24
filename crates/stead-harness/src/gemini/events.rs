@@ -1,10 +1,10 @@
 //! Turning a session's messages into Harness events.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::chat::{self, Chat, ChatFile, Project, timestamp};
+use super::chat::{self, Chat, ChatFile, Lineage, Project, timestamp};
 use super::tools;
 use crate::command::{Attachment, ContentBlock};
 use crate::event::{
@@ -16,6 +16,21 @@ use crate::time::Timestamp;
 
 /// What Gemini CLI writes as the model's reply when a response was cut short.
 const INTERRUPTED: &str = "[The previous response was interrupted before it completed.]";
+
+/// How the notices start that Gemini CLI logs when it stops without an answer.
+const STOPPED: &[&str] = &[
+    "Request cancelled.",
+    "User cancelled the request.",
+    // A hook stopped it.
+    "Agent execution stopped:",
+    "A potential loop was detected.",
+    "The session has reached the maximum number of turns:",
+    // The next request would be too large.
+    "Sending this message (",
+];
+
+/// How the errors of requests to the model start.
+const API_ERROR: &str = "[API Error:";
 
 /// The tool that loads a skill.
 const ACTIVATE_SKILL: &str = "activate_skill";
@@ -67,6 +82,19 @@ pub(super) fn map(project: &Project, file: &ChatFile, chat: &Chat) -> Vec<Sessio
         mapper.unnamed_subagents(chat);
     }
     mapper.events
+}
+
+/// Whether the session that `file` logs as `chat` ends with a Turn that isn't over.
+pub(super) fn has_open_turn(project: &Project, file: &ChatFile, chat: &Chat) -> bool {
+    map(project, file, chat)
+        .iter()
+        .rev()
+        .find_map(|event| match event.event.kind {
+            EventKind::TurnStarted => Some(true),
+            EventKind::TurnFinished { .. } => Some(false),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The name Gemini CLI gives the directory of a session's Subagents.
@@ -132,10 +160,8 @@ impl Mapper<'_> {
                 Some("user") if self.scope.is_some() => self.task(&source, message),
                 Some("user") => self.user_message(&source, message),
                 Some("gemini") => self.reply(&source, message, &messages[index + 1..]),
-                Some("error") if self.scope.is_none() => {
-                    let error = text(&message["content"]);
-                    self.turn_goes_on(&source, Some(TurnOutcome::Failed { error }));
-                }
+                Some("error") => self.error(&source, text(&message["content"])),
+                Some("info") => self.notice(&source, &text(&message["content"])),
                 _ => {}
             }
         }
@@ -160,6 +186,31 @@ impl Mapper<'_> {
             last_source: source.clone(),
             outcome,
         });
+    }
+
+    /// Maps an error that Gemini CLI showed. It logs those of slash commands too, which say
+    /// nothing about a Turn that is over.
+    fn error(&mut self, source: &Source, error: String) {
+        let ends_turn = self.turn.as_ref().is_some_and(|turn| match turn.outcome {
+            None => true,
+            Some(TurnOutcome::Interrupted) => false,
+            // Older versions log a reply before they find out that it was cut off.
+            Some(_) => error.starts_with(API_ERROR),
+        });
+        if ends_turn {
+            self.turn_goes_on(source, Some(TurnOutcome::Failed { error }));
+        }
+    }
+
+    /// Maps a notice that Gemini CLI showed. Most say nothing about the Turn.
+    fn notice(&mut self, source: &Source, notice: &str) {
+        let is_open = self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.outcome.is_none());
+        if is_open && says_stopped(notice) {
+            self.turn_goes_on(source, Some(TurnOutcome::Interrupted));
+        }
     }
 
     fn finish_turn(&mut self) {
@@ -245,7 +296,8 @@ impl Mapper<'_> {
             .unwrap_or_default();
         let thoughts = thoughts(message);
         let calls = calls(message);
-        let by_commands = self.slash_command_calls(source, &calls, later);
+        let is_silent = text.is_empty() && thoughts.is_empty();
+        let by_commands = self.slash_command_calls(source, is_silent, &calls, later);
         let is_by_command = |call: &Value| {
             call["id"]
                 .as_str()
@@ -260,7 +312,7 @@ impl Mapper<'_> {
         let own_calls: Vec<&Value> = calls.iter().filter(|call| !is_by_command(call)).collect();
         // Gemini CLI also logs replies that hold nothing of the model's, such as one that
         // stands for a slash command's call. They say nothing about how the Turn ends.
-        let is_empty = text.is_empty() && own_calls.is_empty() && thoughts.is_empty();
+        let is_empty = is_silent && own_calls.is_empty();
         if self.scope.is_none() && !is_empty {
             let outcome = if own_calls.is_empty() {
                 (!text.is_empty()).then_some(TurnOutcome::Completed)
@@ -273,6 +325,15 @@ impl Mapper<'_> {
             };
             self.turn_goes_on(source, outcome);
         }
+        // A slash command's call goes with the end of the Turn, which it can be logged after.
+        let ended_at = self.turn.as_ref().map(|turn| turn.last_source.clone());
+        let calls: Vec<(Source, Value)> = calls
+            .into_iter()
+            .map(|call| {
+                let ended_at = ended_at.clone().filter(|_| is_by_command(&call));
+                (ended_at.unwrap_or_else(|| source.clone()), call)
+            })
+            .collect();
         self.by_slash_commands.extend(by_commands);
         for (number, thought) in thoughts.into_iter().enumerate() {
             let reasoning_id = ReasoningId::new(format!("{id}:{number}"));
@@ -301,8 +362,8 @@ impl Mapper<'_> {
             let finished = EventKind::AssistantMessageFinished { message_id };
             self.emit(source, finished);
         }
-        for call in calls {
-            self.tool_call(source, &call, later);
+        for (source, call) in calls {
+            self.tool_call(&source, &call, later);
         }
     }
 
@@ -310,12 +371,14 @@ impl Mapper<'_> {
     /// `/setup-github` made, and not the model.
     ///
     /// Gemini CLI gives such a call the id `<tool>-<ms>-<random hex>` and adds it to the reply
-    /// before it. Versions before 0.29 gave the model's calls ids like that too, where the API
-    /// sent none, so something else has to show that a command made it. Without that it counts
-    /// as the model's.
+    /// before it, or to an empty one of its own when it logged a notice since. Versions before
+    /// 0.29 gave the model's calls ids like that too, where the API sent none, so something else
+    /// has to show that a command made it. Without that it counts as the model's. `is_silent`
+    /// tells that the reply has no text and no thoughts.
     fn slash_command_calls(
         &self,
         source: &Source,
+        is_silent: bool,
         calls: &[Value],
         later: &[&Value],
     ) -> HashSet<String> {
@@ -333,16 +396,24 @@ impl Mapper<'_> {
         // The model calls a tool while its reply streams in, before the reply is logged. Older
         // versions add the calls of the replies after it to the same message, so only the
         // first call tells.
-        let after_reply = candidates.first().is_some_and(|(_, made_at, _)| {
-            source
-                .timestamp
-                .is_some_and(|logged| *made_at > logged.unix_millis())
-        });
+        let is_after = |source: &Source| {
+            candidates
+                .first()
+                .zip(source.timestamp)
+                .is_some_and(|((_, made_at, _), logged)| *made_at > logged.unix_millis())
+        };
+        let after_reply = is_after(source);
+        // Nor does it call one after the Turn ended.
+        let after_turn = is_silent
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.outcome.is_some() && is_after(&turn.last_source));
         candidates
             .into_iter()
             .filter(|(_, _, call)| {
                 // The model only acts in a Turn.
-                self.turn.is_none() || after_reply || has_stand_in(call, later)
+                self.turn.is_none() || after_reply || after_turn || has_stand_in(call, later)
             })
             .map(|(id, _, _)| id.to_owned())
             .collect()
@@ -373,8 +444,9 @@ impl Mapper<'_> {
         }
         let status = match call["status"].as_str() {
             // It may still be running.
-            Some("scheduled" | "validating" | "executing" | "awaiting_approval") | None
-                if response.is_none() && later.is_empty() =>
+            _ if !is_finished(call)
+                && response.is_none()
+                && later.iter().all(|message| is_aside(message)) =>
             {
                 return;
             }
@@ -476,15 +548,20 @@ impl Mapper<'_> {
             .subagent_files()
             .filter_map(|file| Some((file.id.clone(), chat::load(&file.path).ok()?)))
             .collect();
+        let lineages: Vec<Lineage> = logs.iter().map(|(_, chat)| chat.lineage()).collect();
+        let by_id: HashMap<&str, &Lineage> = logs
+            .iter()
+            .zip(&lineages)
+            .map(|((id, _), lineage)| (id.as_str(), lineage))
+            .collect();
+        let taken_back = chat::taken_back(&own.lineage(), &by_id);
         // What another of them started is told in that one's session.
-        let named: HashSet<&str> = logs.iter().flat_map(|(_, chat)| chat.subagents()).collect();
+        let is_named = |id: &str| lineages.iter().any(|lineage| lineage.named.contains(id));
         let mut unnamed: Vec<(Option<Timestamp>, &str, &Chat)> = logs
             .iter()
-            .filter(|(id, _)| !named.contains(id.as_str()) && !own.took_back(id))
-            .map(|(id, chat)| {
-                let started = chat.metadata.get("startTime").and_then(timestamp);
-                (started, id.as_str(), chat)
-            })
+            .zip(&lineages)
+            .filter(|((id, _), _)| !is_named(id) && !taken_back.contains(id.as_str()))
+            .map(|((id, chat), lineage)| (lineage.started_at, id.as_str(), chat))
             .collect();
         unnamed.sort_by_key(|&(started, id, _)| (started, id));
         for (started, agent, chat) in unnamed {
@@ -594,6 +671,28 @@ fn is_stand_in(call: &Value) -> bool {
         (Some(id), Some(name)) => id.starts_with(&format!("synth_{name}_")),
         (id, _) => id.is_none(),
     }
+}
+
+/// Whether a notice says that Gemini CLI stopped without an answer.
+fn says_stopped(notice: &str) -> bool {
+    STOPPED.iter().any(|start| notice.starts_with(start))
+}
+
+/// Whether `message` is a notice that Gemini CLI can show while it works.
+fn is_aside(message: &Value) -> bool {
+    match message["type"].as_str() {
+        Some("info") => !says_stopped(&text(&message["content"])),
+        Some("warning") => true,
+        _ => false,
+    }
+}
+
+/// Whether a call is over, as its status says.
+pub(super) fn is_finished(call: &Value) -> bool {
+    matches!(
+        call["status"].as_str(),
+        Some("success" | "error" | "cancelled")
+    )
 }
 
 /// Whether a call handed a Subagent's result to the session that started it.

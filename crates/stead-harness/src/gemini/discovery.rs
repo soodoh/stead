@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use super::chat::{self, Chat, ChatFile, Project, Session, timestamp};
+use super::chat::{self, Chat, ChatFile, Lineage, Project, Session, timestamp};
 use super::events;
 use crate::event::{NativeSessionId, SubagentScope};
 use crate::reader::{DiscoveredSession, FlagReason, ParentLink, ReaderError};
@@ -24,43 +24,25 @@ const MID_TURN: Duration = Duration::from_secs(60 * 60);
 /// One session, and what links it to others.
 struct Found<'a> {
     discovered: DiscoveredSession,
+    lineage: Lineage,
     /// The directory under `chats/` that holds it, for a Subagent's log.
     parent_dir: Option<&'a str>,
 }
 
 pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredSession> {
     let mut sessions: BTreeMap<&str, Found<'_>> = BTreeMap::new();
-    // The session whose call names each Subagent.
-    let mut spawners: HashMap<String, &str> = HashMap::new();
-    // The Subagents that a rewind took back.
-    let mut taken_back: Vec<String> = Vec::new();
     for (id, session) in chat::sessions(projects) {
-        let chat = session.chat.as_ref().ok();
-        if let Some(chat) = chat {
-            spawners.extend(chat.subagents().map(|agent| (agent.to_owned(), id)));
-            taken_back.extend(chat.taken_back().map(str::to_owned));
-        }
         let mut discovered = describe(id, &session);
         discovered.being_written = session
             .copies
             .iter()
-            .any(|file| is_being_written(file, chat, now));
-        let parent_dir = session.file.parent_dir.as_deref();
-        sessions.insert(
-            id,
-            Found {
-                discovered,
-                parent_dir,
-            },
-        );
-    }
-
-    // The conversation no longer holds them, nor what they started.
-    while let Some(agent) = taken_back.pop() {
-        if sessions.remove(agent.as_str()).is_some() {
-            let started = spawners.iter().filter(|(_, by)| **by == agent);
-            taken_back.extend(started.map(|(started, _)| started.clone()));
-        }
+            .any(|file| is_being_written(file, &session, now));
+        let found = Found {
+            discovered,
+            lineage: session.chat.as_ref().map(Chat::lineage).unwrap_or_default(),
+            parent_dir: session.file.parent_dir.as_deref(),
+        };
+        sessions.insert(id, found);
     }
 
     // The session that each directory of Subagents' logs is named after.
@@ -68,6 +50,17 @@ pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredS
         .iter()
         .filter(|(_, session)| session.parent_dir.is_none())
         .map(|(&id, _)| (events::dir_name(id), id))
+        .collect();
+    for id in taken_back(&sessions, &owners) {
+        sessions.remove(id);
+    }
+    // The session whose call names each Subagent.
+    let spawners: HashMap<String, &str> = sessions
+        .iter()
+        .flat_map(|(&id, session)| {
+            let named = session.lineage.named.iter();
+            named.map(move |agent| (agent.clone(), id))
+        })
         .collect();
     // The directories in which a Subagent is at work.
     let mut busy = Vec::new();
@@ -97,6 +90,25 @@ pub(super) fn sessions(projects: &[Project], now: SystemTime) -> Vec<DiscoveredS
         .into_values()
         .map(|found| found.discovered)
         .collect()
+}
+
+/// The Subagents that a rewind took back.
+fn taken_back<'a>(
+    sessions: &BTreeMap<&'a str, Found<'_>>,
+    owners: &HashMap<String, &str>,
+) -> Vec<&'a str> {
+    let mut dirs: BTreeMap<&str, HashMap<&'a str, &Lineage>> = BTreeMap::new();
+    for (&id, session) in sessions {
+        if let Some(dir) = session.parent_dir {
+            dirs.entry(dir).or_default().insert(id, &session.lineage);
+        }
+    }
+    let gone = dirs.into_iter().flat_map(|(dir, logs)| {
+        let owner = owners.get(dir).and_then(|owner| sessions.get(owner));
+        let unknown = Lineage::default();
+        chat::taken_back(owner.map_or(&unknown, |owner| &owner.lineage), &logs)
+    });
+    gone.collect()
 }
 
 fn describe(id: &str, session: &Session<'_>) -> DiscoveredSession {
@@ -129,32 +141,30 @@ fn describe(id: &str, session: &Session<'_>) -> DiscoveredSession {
     discovered
 }
 
-fn is_being_written(file: &ChatFile, chat: Option<&Chat>, now: SystemTime) -> bool {
+fn is_being_written(file: &ChatFile, session: &Session<'_>, now: SystemTime) -> bool {
     let Ok(modified) = fs::metadata(&file.path).and_then(|metadata| metadata.modified()) else {
         return false;
     };
     // A time in the future, from a clock that was set back, counts as just now.
     let age = now.duration_since(modified).unwrap_or_default();
-    age < JUST_WRITTEN || (age < MID_TURN && chat.is_some_and(is_mid_turn))
+    age < JUST_WRITTEN || (age < MID_TURN && is_mid_turn(session))
 }
 
 /// Whether the log ends waiting for the model or for a tool.
-fn is_mid_turn(chat: &Chat) -> bool {
+fn is_mid_turn(session: &Session<'_>) -> bool {
+    let Ok(chat) = &session.chat else {
+        return false;
+    };
+    if session.file.parent_dir.is_none() {
+        return events::has_open_turn(session.project, session.file, chat);
+    }
+    // A Subagent has no Turns.
     let last = chat
         .messages()
         .rev()
         .find(|message| message["type"] == "user" || message["type"] == "gemini");
     last.is_some_and(|message| {
-        message["type"] == "user"
-            || message["toolCalls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|call| {
-                    !matches!(
-                        call["status"].as_str(),
-                        Some("success" | "error" | "cancelled")
-                    )
-                })
+        let mut calls = message["toolCalls"].as_array().into_iter().flatten();
+        message["type"] == "user" || calls.any(|call| !events::is_finished(call))
     })
 }
