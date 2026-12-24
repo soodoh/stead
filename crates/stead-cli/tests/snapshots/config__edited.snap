@@ -1,0 +1,32 @@
+---
+source: crates/stead-cli/tests/config.rs
+expression: text
+---
+# My settings.
+
+confirm_destructive = false
+
+[usage] # The Usage page
+# How much is gone.
+show = "left"   # not left
+
+[terminal] # of a newer stead
+panel = 'right'
+
+# Keys
+[keys.sidebar]
+'n' = 'new_thread'
+C-n = "new_thread"
+
+[conversation]
+tools = "list"
+output_lines = 8
+
+[harness.claude]
+icon = "C"
+
+[keys]
+preset = "emacs"
+
+[sidebar]
+hide_tagged = ["a", "b"]
