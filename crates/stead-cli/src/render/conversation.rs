@@ -114,10 +114,7 @@ pub(crate) fn placed(view: &ViewState<'_>, width: u16, enough: usize) -> (Vec<Pl
 pub(crate) fn start_of(view: &ViewState<'_>, width: u16, id: &BlockId) -> Option<usize> {
     let conversation = Conversation::new(view, width);
     let blocks = &conversation.layout.blocks;
-    let is_it =
-        |block: &Block| block.level == id.level && conversation.items[block.at].id == id.item;
-    // It is nearly always among the last.
-    let at = blocks.iter().rposition(is_it)?;
+    let at = conversation.find(id)?;
     let rows = |at| {
         let (blank, rows) = conversation.block(at, Colors::Off);
         (blank.len(), rows.len())
@@ -125,6 +122,27 @@ pub(crate) fn start_of(view: &ViewState<'_>, width: u16, id: &BlockId) -> Option
     let after = (at + 1..blocks.len()).map(rows);
     let after: usize = after.map(|(blank, rows)| blank + rows).sum();
     Some(after + rows(at).1)
+}
+
+/// The items that are in this block, if there is such a block.
+pub(crate) fn inside(view: &ViewState<'_>, id: &BlockId) -> Vec<ItemId> {
+    let conversation = Conversation::new(view, 0);
+    let block = conversation.find(id);
+    let block = block.map(|at| &conversation.layout.blocks[at]);
+    block.map_or_else(Vec::new, |block| {
+        conversation.layout.inside(block, conversation.items)
+    })
+}
+
+/// The finished Turns and the runs of calls that are open, each with the items in it.
+pub(crate) fn open_blocks(view: &ViewState<'_>) -> Vec<(BlockId, Vec<ItemId>)> {
+    let conversation = Conversation::new(view, 0);
+    let (layout, items) = (&conversation.layout, conversation.items);
+    let open = layout.open_blocks().map(|block| {
+        let id = conversation.id(block.level, block.at);
+        (id, layout.inside(block, items))
+    });
+    open.collect()
 }
 
 /// What isn't finished yet, of what the conversation has a block for.
@@ -156,6 +174,13 @@ impl<'a> Conversation<'a> {
             plan,
             width: width.into(),
         }
+    }
+
+    /// Where the block with this id is.
+    fn find(&self, id: &BlockId) -> Option<usize> {
+        let is_it = |block: &Block| block.level == id.level && self.items[block.at].id == id.item;
+        // It is nearly always among the last.
+        self.layout.blocks.iter().rposition(is_it)
     }
 
     fn id(&self, level: Level, at: usize) -> BlockId {
@@ -231,7 +256,8 @@ impl<'a> Conversation<'a> {
         };
         for row in rows.iter_mut().take(clickable) {
             let hit = Hit::OpenOrFold(self.id(block.level, block.at));
-            *row = std::mem::take(row).on_click(Some(hit));
+            // The space after the text too.
+            row.click = Some((0..width - indent, hit));
         }
         if indent > 0 {
             let indented = |row: Row| row.after(" ".repeat(indent).into());
@@ -268,10 +294,10 @@ impl<'a> Conversation<'a> {
             BlockKind::Thought { live, open } => {
                 in_gutter(self.thought(block.at, *live, *open, text_width))
             }
-            BlockKind::Calls { calls, open } => {
-                let failed = calls.iter().filter(|at| has_failed(&self.items[**at]));
+            BlockKind::Calls { counted, open, .. } => {
+                let failed = counted.iter().filter(|at| has_failed(&self.items[**at]));
                 let failed = failed.count();
-                let calls = calls.iter().filter_map(|at| Call::of(&self.items[*at]));
+                let calls = counted.iter().filter_map(|at| Call::of(&self.items[*at]));
                 let summary = summary_of(&calls.collect::<Vec<_>>());
                 let ends = failures(failed).into_iter().chain([mark(*open)]);
                 in_gutter(vec![folded(&summary, ends.collect(), text_width)])
@@ -306,7 +332,7 @@ impl<'a> Conversation<'a> {
                     }
                 })
             }
-            BlockKind::Worked { work, open } => {
+            BlockKind::Worked { work, open, .. } => {
                 let mut text = "Worked".to_owned();
                 if let Some(time) = work.time {
                     text = format!("Worked for {}", duration(time));

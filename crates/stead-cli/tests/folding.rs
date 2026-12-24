@@ -11,10 +11,10 @@ use std::path::Path;
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
 use common::open_thread::*;
-use ratatui::crossterm::event::{KeyCode, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier};
-use serde_json::json;
+use serde_json::{Value, json};
 use stead_client::ClientEvent;
 use stead_protocol::thread_log::{Entry, ThreadId};
 
@@ -272,6 +272,140 @@ fn what_is_open_stays_open_until_the_user_leaves_the_thread() {
     assert_hides(&driver, "test case_1");
 }
 
+/// The start of a Subagent, which calls itself `Help`.
+fn helper(id: &str) -> Value {
+    let kind = json!({
+        "type": "subagent_started",
+        "subagent_id": "s",
+        "description": "Help",
+        "harness_ids": [],
+        "status": "in_progress",
+    });
+    create(id, kind)
+}
+
+/// `body` as something that the Subagent does.
+fn by_helper(mut body: Value) -> Value {
+    body["item"]["scope"] = json!("s");
+    body
+}
+
+fn read(id: &str, path: &str) -> Value {
+    let input = json!({ "file_path": path });
+    call(id, ("Read", "read"), path, input, "completed")
+}
+
+#[test]
+fn a_run_of_calls_opens_without_the_ones_after_it() {
+    let steady = FakeSteady::new();
+    let mut driver = open_after(&steady, ALL);
+    driver.resize(Size::new(100, 60));
+    for config in [ZEN, "conversation.thinking = 'hide'"] {
+        driver.save_config(config);
+        click_on(&mut driver, "Worked for 38s");
+        assert_shows(&driver, "Edited 1 file, ran 1 command ›");
+        click_on(&mut driver, "Read 2 files");
+        assert_shows(
+            &driver,
+            "Read 2 files, searched once, ran 1 command · 1 failed ⌄",
+        );
+        assert_shows(&driver, "Edited 1 file, ran 1 command ›");
+        click_on(&mut driver, "Edited 1 file");
+        click_on(&mut driver, "Read 2 files");
+        assert_shows(
+            &driver,
+            "Read 2 files, searched once, ran 1 command · 1 failed ›",
+        );
+        assert_shows(&driver, "Edited 1 file, ran 1 command ⌄");
+        click_on(&mut driver, "Worked for 38s");
+    }
+
+    // Nor in a Subagent.
+    let steady = FakeSteady::new();
+    Log::new(&steady).append([
+        started(),
+        helper("h1"),
+        by_helper(read("t1", "a.rs")),
+        by_helper(text("r1", "reasoning", "Hm.")),
+        by_helper(text("a1", "assistant_message", "Then this")),
+        by_helper(tool("t2", "ls", "completed")),
+    ]);
+    let mut driver = open(&steady);
+    driver.save_config("conversation = { thinking = 'hide', messages = 'hide' }");
+    click_on(&mut driver, "● Help");
+    click_on(&mut driver, "Read 1 file");
+    assert_shows(&driver, "Read 1 file ⌄");
+    assert_shows(&driver, "Ran 1 command ›");
+}
+
+#[test]
+fn a_call_that_is_open_opens_the_run_it_joins_although_that_was_folded() {
+    let lines: Vec<String> = (1..=20).map(|line| format!("line {line}.")).collect();
+    for reads_back in [false, true] {
+        let steady = FakeSteady::new();
+        let mut log = Log::new(&steady);
+        log.append([
+            started(),
+            read("t1", "a.rs"),
+            tool("t2", "ls", "in_progress"),
+            append_output("t2", "Cargo.toml"),
+        ]);
+        let mut driver = open(&steady);
+        driver.resize(SIZES[2]);
+        click_on(&mut driver, "Read 1 file ›");
+        click_on(&mut driver, "Read 1 file ⌄");
+        click_on(&mut driver, "● $ ls");
+        if reads_back {
+            log.stream(
+                &mut driver,
+                [text("a1", "assistant_message", &lines.join("  \n"))],
+            );
+            driver.key(KeyCode::PageUp);
+        }
+        log.stream(&mut driver, [set_status("t2", "completed")]);
+        if reads_back {
+            assert_shows(&driver, "Read 1 file ›");
+            driver.key(KeyCode::PageDown);
+            driver.key(KeyCode::PageDown);
+            assert_hides(&driver, "more below");
+            driver.key(KeyCode::PageUp);
+        }
+        assert_shows(&driver, "Read 1 file, ran 1 command ⌄");
+        assert_shows(&driver, "✓ $ ls");
+        assert_shows(&driver, "│ Cargo.toml");
+    }
+}
+
+#[test]
+fn what_was_open_in_a_folded_block_does_not_keep_the_turn_open() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    log.append([
+        started(),
+        read("t1", "a.rs"),
+        helper("h1"),
+        by_helper(tool("t2", "ls", "completed")),
+    ]);
+    let mut driver = open(&steady);
+    click_on(&mut driver, "Read 1 file ›");
+    click_on(&mut driver, "✓ Read a.rs");
+    click_on(&mut driver, "Read 1 file ⌄");
+    click_on(&mut driver, "● Help");
+    click_on(&mut driver, "Ran 1 command ›");
+    click_on(&mut driver, "✓ $ ls");
+    click_on(&mut driver, "● Help");
+    assert_hides(&driver, "⌄");
+    log.stream(
+        &mut driver,
+        [text("a1", "assistant_message", "Done"), completed("f1")],
+    );
+    assert_shows(&driver, "Worked · 1 Subagent ›");
+    // It opens by one level again.
+    click_on(&mut driver, "Worked · 1 Subagent");
+    assert_shows(&driver, "Read 1 file ›");
+    assert_hides(&driver, "✓ Read a.rs");
+}
+
 #[test]
 fn nothing_folds_while_the_user_reads_back() {
     let steady = FakeSteady::new();
@@ -435,6 +569,15 @@ fn a_click_on_any_row_opens_what_is_folded() {
     driver.resize(Size::new(100, 60));
     click_on(&mut driver, "Waiting for Check the tests");
     assert_shows(&driver, "Read 1 file ›");
+    // The space after the text counts too.
+    let row = find(&driver, "Worked for 12s ›").y;
+    driver.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 90,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_shows(&driver, "Worked for 12s ⌄");
 }
 
 #[test]

@@ -33,35 +33,30 @@ pub(crate) struct BlockId {
     pub(crate) item: ItemId,
 }
 
-/// What the user has opened and folded by hand.
+/// What the user has opened and folded by hand. In a block that is folded, nothing is open.
 #[derive(Debug, Default)]
 struct Opened {
-    turns: HashMap<ItemId, bool>,
-    calls: HashMap<ItemId, bool>,
+    /// The Turns that are open.
+    turns: HashSet<ItemId>,
+    /// The calls of each run that is open. One that joins another run, or stays in a part of it, has
+    /// that open too.
+    calls: HashSet<ItemId>,
+    /// The items that were opened or folded.
     items: HashMap<ItemId, bool>,
 }
 
 impl Opened {
-    fn at(&self, level: Level) -> &HashMap<ItemId, bool> {
-        match level {
-            Level::Turn => &self.turns,
-            Level::Calls => &self.calls,
-            Level::Item => &self.items,
-        }
-    }
-
-    /// Whether something that starts with this item is open, but for a whole Turn.
+    /// Whether the item is open, or the run of calls that it is in.
     fn has(&self, id: &ItemId) -> bool {
-        [&self.calls, &self.items]
-            .map(|opened| opened.get(id))
-            .contains(&Some(&true))
+        self.calls.contains(id) || self.items.get(id) == Some(&true)
     }
 
-    fn at_mut(&mut self, level: Level) -> &mut HashMap<ItemId, bool> {
-        match level {
-            Level::Turn => &mut self.turns,
-            Level::Calls => &mut self.calls,
-            Level::Item => &mut self.items,
+    fn fold_all(&mut self, items: &[ItemId]) {
+        for id in items {
+            self.calls.remove(id);
+            if self.items.get(id) == Some(&true) {
+                self.items.remove(id);
+            }
         }
     }
 }
@@ -81,14 +76,39 @@ pub(crate) struct Folds {
 }
 
 impl Folds {
-    /// Opens or folds a block. The ones `around` it, which are open, stay as they are.
-    pub(crate) fn set(&mut self, block: &BlockId, around: &[BlockId], open: bool) {
-        for outer in around {
-            let opened = self.opened.at_mut(outer.level);
-            opened.entry(outer.item.clone()).or_insert(true);
+    /// Opens or folds a block, which has these items `inside`. What is in it folds with it.
+    pub(crate) fn set(&mut self, block: &BlockId, inside: &[ItemId], open: bool) {
+        let opened = &mut self.opened;
+        if !open {
+            opened.fold_all(inside);
         }
-        let opened = self.opened.at_mut(block.level);
-        opened.insert(block.item.clone(), open);
+        match (block.level, open) {
+            (Level::Turn, true) => {
+                opened.turns.insert(block.item.clone());
+            }
+            (Level::Turn, false) => {
+                opened.turns.remove(&block.item);
+            }
+            (Level::Calls, true) => opened.calls.extend(inside.iter().cloned()),
+            (Level::Calls, false) => {}
+            (Level::Item, _) => {
+                opened.items.insert(block.item.clone(), open);
+            }
+        }
+    }
+
+    /// Whether the user has opened anything that is still open.
+    pub(crate) fn has_open(&self) -> bool {
+        let opened = &self.opened;
+        let of_items = opened.items.values().any(|open| *open);
+        of_items || !opened.turns.is_empty() || !opened.calls.is_empty()
+    }
+
+    /// Keeps the blocks open that are, whatever becomes of what they are open for.
+    pub(crate) fn keep_open(&mut self, open: Vec<(BlockId, Vec<ItemId>)>) {
+        for (block, inside) in open {
+            self.set(&block, &inside, true);
+        }
     }
 
     pub(super) fn is_held(&self, id: &ItemId) -> bool {
@@ -115,14 +135,22 @@ pub(super) enum BlockKind {
     Plain,
     /// A thought, which is `live` while the agent has it or it is held as if it did.
     Thought { live: bool, open: bool },
-    /// The line for a run of calls, where these are the ones it counts.
-    Calls { calls: Vec<usize>, open: bool },
+    /// The line for a run of calls, and which of them it counts.
+    Calls {
+        run: Vec<usize>,
+        counted: Vec<usize>,
+        open: bool,
+    },
     /// A tool call, which is `live` while it runs or is held as if it did.
     Call { live: bool, open: bool },
     /// A Subagent, in a box or on a line.
     Subagent { boxed: bool, open: bool },
-    /// How long the agent worked, which opens unless there is nothing in it.
-    Worked { work: Work, open: Option<bool> },
+    /// How long the agent worked, and what it did, which opens unless there is nothing in it.
+    Worked {
+        work: Work,
+        items: Vec<usize>,
+        open: Option<bool>,
+    },
 }
 
 impl Block {
@@ -213,6 +241,41 @@ impl<'a> Layout<'a> {
         };
         builder.conversation(&main);
         builder.layout
+    }
+
+    /// The finished Turns and the runs of calls that are open.
+    pub(super) fn open_blocks(&self) -> impl Iterator<Item = &Block> {
+        let holds_others = |level| matches!(level, Level::Turn | Level::Calls);
+        let blocks = self.blocks.iter();
+        blocks.filter(move |block| holds_others(block.level) && block.open() == Some(true))
+    }
+
+    /// The items that are in a block, however deep.
+    pub(super) fn inside(&self, block: &Block, items: &[Item]) -> Vec<ItemId> {
+        let mut rest = match &block.kind {
+            BlockKind::Worked { items, .. } => items.clone(),
+            BlockKind::Calls { run, .. } => run.clone(),
+            _ => self.started_by(&items[block.at]).to_vec(),
+        };
+        // A log in which a Subagent started itself has an end too.
+        let mut inside = HashSet::new();
+        while let Some(at) = rest.pop() {
+            if inside.insert(at) {
+                rest.extend(self.started_by(&items[at]));
+            }
+        }
+        let ids = inside.into_iter().map(|at| items[at].id.clone());
+        ids.collect()
+    }
+
+    /// Where the items of the Subagent are that `item` started, if it did start one.
+    fn started_by(&self, item: &Item) -> &[usize] {
+        match &item.kind {
+            ItemKind::SubagentStarted { subagent_id, .. } => {
+                self.scopes.get(subagent_id).map_or(&[], Vec::as_slice)
+            }
+            _ => &[],
+        }
     }
 }
 
@@ -396,7 +459,11 @@ impl<'a> Builder<'a> {
             let before = self.layout.blocks.len();
             self.body(&shown.collect::<Vec<_>>(), &within);
             if over && (stretch.is_last || self.layout.blocks.len() > before) {
-                let worked = BlockKind::Worked { work, open: None };
+                let worked = BlockKind::Worked {
+                    work,
+                    items: items.to_vec(),
+                    open: None,
+                };
                 self.push(Level::Turn, stretch.key, &within, worked);
             }
             return;
@@ -410,11 +477,16 @@ impl<'a> Builder<'a> {
         let folds = |at: usize| reply != Some(at) && !self.stays(at) && self.is_visible(at, &all);
         let folded: Vec<usize> = items.iter().copied().filter(|at| folds(*at)).collect();
         let open = (!folded.is_empty()).then(|| {
-            let inside = folded.iter().any(|at| self.was_opened(*at));
-            self.is_open(Level::Turn, stretch.key, inside)
+            let is_open = |at: &usize| self.was_opened(*at);
+            let key = &self.items[stretch.key].id;
+            self.folds.opened.turns.contains(key) || folded.iter().any(is_open)
         });
         if open.is_some() || stretch.in_all.is_some() {
-            let worked = BlockKind::Worked { work, open };
+            let worked = BlockKind::Worked {
+                work,
+                items: items.to_vec(),
+                open,
+            };
             self.push(Level::Turn, stretch.key, &within, worked);
         }
         // What stays in place when the rest is folded comes after it once that is open, unless it
@@ -515,35 +587,14 @@ impl<'a> Builder<'a> {
         !within.over && !is_done(item) || self.folds.is_held(&item.id)
     }
 
-    /// Whether the user opened the item, the run of calls that starts with it, or something that is
-    /// in it.
+    /// Whether the user opened the item, the run of calls it was in, or something that is in it.
     fn was_opened(&self, at: usize) -> bool {
         let id = &self.items[at].id;
         self.folds.opened.has(id) || self.opened_inside.contains(id)
     }
 
-    /// Whether the call at `at` was in an open run before what is hidden between its calls showed.
-    fn was_in_open_run(&self, at: usize) -> bool {
-        let scope = &self.items[at].scope;
-        for before in (0..at).rev().filter(|it| self.items[*it].scope == *scope) {
-            let item = &self.items[before];
-            match &item.kind {
-                ItemKind::ToolCall { .. } => {
-                    if self.folds.opened.calls.get(&item.id) == Some(&true) {
-                        return true;
-                    }
-                }
-                ItemKind::AssistantMessage { .. } if self.settings.messages == Messages::Hide => {}
-                ItemKind::TurnStarted | ItemKind::TurnFinished { .. } => return false,
-                _ if self.is_visible(before, &Within::default()) => return false,
-                _ => {}
-            }
-        }
-        false
-    }
-
-    fn is_open(&self, level: Level, at: usize, by_default: bool) -> bool {
-        let chosen = self.folds.opened.at(level).get(&self.items[at].id);
+    fn is_open(&self, at: usize, by_default: bool) -> bool {
+        let chosen = self.folds.opened.items.get(&self.items[at].id);
         chosen.copied().unwrap_or(by_default)
     }
 
@@ -592,7 +643,7 @@ impl<'a> Builder<'a> {
             self.layout.unfinished.push(&item.id);
         }
         let shown = self.settings.thinking == Thinking::Show;
-        let open = self.is_open(Level::Item, at, shown);
+        let open = self.is_open(at, shown);
         self.push(Level::Item, at, within, BlockKind::Thought { live, open });
     }
 
@@ -624,11 +675,15 @@ impl<'a> Builder<'a> {
         }
         // One that failed keeps its own line, so the run needn't be open for it.
         let failed = |at: &usize| has_failed(&self.items[*at]);
-        let inside = past.iter().any(|at| !failed(at) && self.was_opened(*at))
-            || within.all && self.was_in_open_run(first);
-        let open = self.is_open(Level::Calls, first, inside);
+        let was_in_open = |at: &usize| self.folds.opened.calls.contains(&self.items[*at].id);
+        let hides_open = |at: &usize| !failed(at) && self.is_open(*at, false);
+        let open = run.iter().any(was_in_open) || past.iter().any(hides_open);
         let own_lines: Vec<usize> = past.iter().copied().filter(failed).chain(running).collect();
-        let kind = BlockKind::Calls { calls: past, open };
+        let kind = BlockKind::Calls {
+            run: run.to_vec(),
+            counted: past,
+            open,
+        };
         self.push(Level::Calls, first, within, kind);
         if open {
             let inner = within.inside(Level::Calls, first, true);
@@ -647,7 +702,7 @@ impl<'a> Builder<'a> {
         if live {
             self.layout.unfinished.push(&self.items[at].id);
         }
-        let open = self.is_open(Level::Item, at, false);
+        let open = self.is_open(at, false);
         self.push(Level::Item, at, within, BlockKind::Call { live, open });
     }
 
@@ -658,7 +713,7 @@ impl<'a> Builder<'a> {
         if live {
             self.layout.unfinished.push(&item.id);
         }
-        let open = self.is_open(Level::Item, at, false);
+        let open = self.is_open(at, false);
         let boxed = live && !is_nested && self.settings.subagents == Subagents::Cards;
         let kind = BlockKind::Subagent { boxed, open };
         self.push(Level::Item, at, within, kind);
@@ -848,6 +903,20 @@ mod tests {
         json!({ "type": "turn_finished", "outcome": { "type": "completed" } })
     }
 
+    /// The start of the Subagent that calls itself `Help`.
+    fn helper() -> Value {
+        json!({
+            "type": "subagent_started", "subagent_id": "s", "description": "Help",
+            "harness_ids": [], "status": "in_progress",
+        })
+    }
+
+    /// `item` as something that this Subagent does.
+    fn by_helper(mut item: Value) -> Value {
+        item["scope"] = "s".into();
+        item
+    }
+
     /// The blocks as an outline: `›` is folded, `⌄` is open, and `…` still shows its last lines.
     fn outline(items: &Items, settings: &Settings, folds: &Folds) -> String {
         let items = items.as_slice();
@@ -869,7 +938,7 @@ mod tests {
                     let parts: String = parts.into_iter().flatten().collect();
                     format!("Worked{parts}")
                 }
-                (BlockKind::Calls { calls, .. }, _) => format!("{} calls", calls.len()),
+                (BlockKind::Calls { counted, .. }, _) => format!("{} calls", counted.len()),
                 (
                     _,
                     ItemKind::ToolCall {
@@ -1239,6 +1308,30 @@ mod tests {
         assert_outline(&items, &Settings::default(), &folds, &["Worked ›"]);
     }
 
+    /// Opens or folds a block of the conversation, as the app does.
+    fn set(items: &Items, settings: &Settings, folds: &mut Folds, block: &BlockId, open: bool) {
+        keep_open(items, settings, folds);
+        let items = items.as_slice();
+        let layout = Layout::new(items, settings, folds, None);
+        let is_it = |it: &&Block| it.level == block.level && items[it.at].id == block.item;
+        let found = layout.blocks.iter().find(is_it).expect("the block shows");
+        let inside = layout.inside(found, items);
+        folds.set(block, &inside, open);
+    }
+
+    /// Notes what is open, as the app does after every change.
+    fn keep_open(items: &Items, settings: &Settings, folds: &mut Folds) {
+        let items = items.as_slice();
+        let layout = Layout::new(items, settings, folds, None);
+        let open = layout.open_blocks().map(|block| {
+            let item = items[block.at].id.clone();
+            let level = block.level;
+            (BlockId { level, item }, layout.inside(block, items))
+        });
+        let open = open.collect();
+        folds.keep_open(open);
+    }
+
     fn named(items: &Items, level: Level, at: usize) -> BlockId {
         let item = items.as_slice()[at].id.clone();
         BlockId { level, item }
@@ -1263,7 +1356,7 @@ mod tests {
         ]);
         let mut folds = Folds::default();
         let work = named(&items, Level::Turn, 0);
-        folds.set(&work, &[], true);
+        set(&items, &zen, &mut folds, &work, true);
         let opened = [
             "Worked ⌄",
             "  Thought ›",
@@ -1275,9 +1368,9 @@ mod tests {
         assert_outline(&items, &zen, &folds, &opened);
 
         let calls = named(&items, Level::Calls, 3);
-        folds.set(&calls, std::slice::from_ref(&work), true);
+        set(&items, &zen, &mut folds, &calls, true);
         let read = named(&items, Level::Item, 3);
-        folds.set(&read, &[work.clone(), calls], true);
+        set(&items, &zen, &mut folds, &read, true);
         let opened = [
             "Worked ⌄",
             "  Thought ›",
@@ -1288,8 +1381,19 @@ mod tests {
             "\"Last\"",
         ];
         assert_outline(&items, &zen, &folds, &opened);
-        folds.set(&work, &[], false);
+        set(&items, &zen, &mut folds, &work, false);
         assert_outline(&items, &zen, &folds, &["Worked ›", "\"Last\""]);
+        // What was in it folded with it.
+        set(&items, &zen, &mut folds, &work, true);
+        let opened = [
+            "Worked ⌄",
+            "  Thought ›",
+            "  \"First\"",
+            "  2 calls ›",
+            "  ✗ command ›",
+            "\"Last\"",
+        ];
+        assert_outline(&items, &zen, &folds, &opened);
     }
 
     #[test]
@@ -1304,7 +1408,7 @@ mod tests {
         let mut folds = Folds::default();
         let settings = Settings::default();
         let command = named(&items, Level::Item, 3);
-        folds.set(&command, &[], true);
+        set(&items, &settings, &mut folds, &command, true);
         let expected = ["Thought ›", "1 calls ›", "command … ⌄"];
         assert_outline(&items, &settings, &folds, &expected);
 
@@ -1322,11 +1426,7 @@ mod tests {
         ];
         assert_outline(&items, &settings, &folds, &expected);
         // Folding it leaves what it is in as it is.
-        let around = [
-            named(&items, Level::Turn, 0),
-            named(&items, Level::Calls, 2),
-        ];
-        folds.set(&command, &around, false);
+        set(&items, &settings, &mut folds, &command, false);
         let expected = expected.map(|line| line.replace("command ⌄", "command ›"));
         let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
         assert_outline(&items, &settings, &folds, &expected);
@@ -1335,14 +1435,15 @@ mod tests {
     #[test]
     fn what_is_open_in_a_subagent_keeps_the_turn_open() {
         let mut folds = Folds::default();
-        let nested = steered(47);
-        let nested = nested.as_slice().iter().rfind(|item| {
+        let running = steered(47);
+        let nested = running.as_slice().iter().rfind(|item| {
             matches!(&item.kind, ItemKind::SubagentStarted { description, .. }
                 if description == "Check the tests")
         });
         let item = nested.unwrap().id.clone();
         let level = Level::Item;
-        folds.set(&BlockId { level, item }, &[], true);
+        let block = BlockId { level, item };
+        set(&running, &Settings::default(), &mut folds, &block, true);
         let shown = outline(&steered(ALL), &Settings::default(), &folds);
         let expected = "Worked 15s, 1 Subagent, 53s in all ⌄\n  Subagent Review the change ›\n    \
                         Subagent Check the tests ⌄\n      1 calls ›";
@@ -1363,7 +1464,8 @@ mod tests {
         ];
         let items = turn(log.clone());
         let mut folds = Folds::default();
-        folds.set(&named(&items, Level::Calls, 1), &[], true);
+        let run = named(&items, Level::Calls, 1);
+        set(&items, &settings, &mut folds, &run, true);
         let expected = ["2 calls ⌄", "  read ›", "  command ›"];
         assert_outline(&items, &settings, &folds, &expected);
         log.extend([
@@ -1382,6 +1484,174 @@ mod tests {
             "  1 calls ›",
         ];
         assert_outline(&turn(log), &settings, &folds, &expected);
+    }
+
+    /// Hides what is between two runs of calls.
+    fn only_calls() -> Settings {
+        Settings {
+            thinking: Thinking::Hide,
+            messages: Messages::Hide,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_call_that_joined_an_open_run_stays_open_when_a_thought_splits_it_off() {
+        let settings = only_calls();
+        let mut log = vec![started(), call("read", "completed")];
+        let mut folds = Folds::default();
+        let items = turn(log.clone());
+        let run = named(&items, Level::Calls, 1);
+        set(&items, &settings, &mut folds, &run, true);
+        log.extend([text("reasoning", "Hm."), call("command", "completed")]);
+        keep_open(&turn(log.clone()), &settings, &mut folds);
+        log.push(finished());
+        let items = turn(log);
+        let expected = [
+            "Worked ⌄",
+            "  1 calls ⌄",
+            "    read ›",
+            "  Thought ›",
+            "  1 calls ⌄",
+            "    command ›",
+        ];
+        assert_outline(&items, &settings, &folds, &expected);
+        // The two are runs of their own now.
+        set(&items, &settings, &mut folds, &run, false);
+        let expected = [
+            "Worked ⌄",
+            "  1 calls ›",
+            "  Thought ›",
+            "  1 calls ⌄",
+            "    command ›",
+        ];
+        assert_outline(&items, &settings, &folds, &expected);
+    }
+
+    #[test]
+    fn a_run_opens_without_the_ones_after_it() {
+        let work = [
+            call("read", "completed"),
+            text("reasoning", "Hm."),
+            text("assistant_message", "Then this"),
+            call("command", "completed"),
+        ];
+        let runs = [
+            "  1 calls ⌄",
+            "    read ›",
+            "  Thought ›",
+            "  \"Then this\"",
+            "  1 calls ›",
+        ];
+        let settings = only_calls();
+        let mut log = vec![started()];
+        log.extend(work.clone());
+        log.extend([text("assistant_message", "Done"), finished()]);
+        let items = turn(log);
+        let mut folds = Folds::default();
+        let first = named(&items, Level::Turn, 0);
+        set(&items, &settings, &mut folds, &first, true);
+        let run = named(&items, Level::Calls, 1);
+        set(&items, &settings, &mut folds, &run, true);
+        let expected = [&["Worked ⌄"], &runs[..], &["\"Done\""]].concat();
+        assert_outline(&items, &settings, &folds, &expected);
+
+        let mut log = vec![started(), helper()];
+        log.extend(work.map(by_helper));
+        let items = turn(log);
+        let mut folds = Folds::default();
+        let subagent = named(&items, Level::Item, 1);
+        set(&items, &settings, &mut folds, &subagent, true);
+        let run = named(&items, Level::Calls, 2);
+        set(&items, &settings, &mut folds, &run, true);
+        let expected = [&["Subagent Help ⌄"], &runs[..]].concat();
+        assert_outline(&items, &settings, &folds, &expected);
+    }
+
+    #[test]
+    fn a_folded_run_does_not_hide_a_call_that_was_opened_since() {
+        let settings = Settings::default();
+        let log = |status| {
+            turn([
+                started(),
+                call("read", "completed"),
+                call("command", status),
+            ])
+        };
+        let items = log("in_progress");
+        let mut folds = Folds::default();
+        let run = named(&items, Level::Calls, 1);
+        set(&items, &settings, &mut folds, &run, true);
+        set(&items, &settings, &mut folds, &run, false);
+        let command = named(&items, Level::Item, 2);
+        set(&items, &settings, &mut folds, &command, true);
+        let done = log("completed");
+        folds.held = Some(HashSet::from([command.item.clone()]));
+        let held = ["1 calls ›", "command … ⌄"];
+        assert_outline(&done, &settings, &folds, &held);
+        folds.held = None;
+        let joined = ["2 calls ⌄", "  read ›", "  command ⌄"];
+        assert_outline(&done, &settings, &folds, &joined);
+        // Now it is in the run that folds.
+        set(&done, &settings, &mut folds, &run, false);
+        assert_outline(&done, &settings, &folds, &["2 calls ›"]);
+    }
+
+    #[test]
+    fn what_was_open_in_a_folded_block_does_not_keep_the_turn_open() {
+        let settings = Settings::default();
+        let mut nested = helper();
+        nested["subagent_id"] = "n".into();
+        let mut in_nested = call("read", "completed");
+        in_nested["scope"] = "n".into();
+        let mut log = vec![
+            started(),
+            call("read", "completed"),
+            helper(),
+            by_helper(call("command", "completed")),
+            by_helper(nested),
+            in_nested,
+        ];
+        let running = turn(log.clone());
+        log.push(finished());
+        let over = turn(log);
+        let run = |at| named(&running, Level::Calls, at);
+        let item = |at| named(&running, Level::Item, at);
+        // What is opened, from the outermost, and the one that is folded then.
+        for (opened, folded) in [
+            (vec![run(1), item(1)], run(1)),
+            (vec![item(2), run(3), item(3)], item(2)),
+            (vec![item(4), run(5), item(5)], item(4)),
+            (vec![item(2), item(4), run(5), item(5)], item(2)),
+        ] {
+            let mut folds = Folds::default();
+            for block in &opened {
+                set(&running, &settings, &mut folds, block, true);
+            }
+            assert!(outline(&over, &settings, &folds).starts_with("Worked, 1 Subagent ⌄"));
+            set(&running, &settings, &mut folds, &folded, false);
+            assert!(!folds.has_open(), "{opened:?}");
+            let expected = ["Worked, 1 Subagent ›"];
+            assert_outline(&over, &settings, &folds, &expected);
+        }
+    }
+
+    #[test]
+    fn a_turn_folds_whatever_the_settings_were_when_something_in_it_opened() {
+        let items = turn([started(), call("read", "completed"), finished()]);
+        let mut folds = Folds::default();
+        let group = Settings::default();
+        let work = named(&items, Level::Turn, 0);
+        set(&items, &group, &mut folds, &work, true);
+        let run = named(&items, Level::Calls, 1);
+        set(&items, &group, &mut folds, &run, true);
+        let list = Settings {
+            tools: ToolCalls::List,
+            ..Settings::default()
+        };
+        assert_outline(&items, &list, &folds, &["Worked ⌄", "  read ›"]);
+        set(&items, &list, &mut folds, &work, false);
+        assert_outline(&items, &list, &folds, &["Worked ›"]);
     }
 
     #[test]

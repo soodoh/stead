@@ -35,7 +35,7 @@ C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
-z                       Fold or unfold the group
+z                       Fold, or unfold a group
 D                       Archive or delete the Thread
 
 [conversation]
@@ -49,7 +49,7 @@ k, Up                   Up
 g g                     To the top
 G                       To the bottom
 Enter                   Open or choose
-z                       Fold or unfold the group
+z                       Fold, or unfold a group
 /                       Find in the Thread
 y                       Copy the item
 Y                       Copy the Thread id
@@ -65,7 +65,7 @@ C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
-z                       Fold or unfold the group
+z                       Fold, or unfold a group
 
 [page.usage]
 C-w w                   Focus the next region
@@ -78,7 +78,7 @@ C-c                     Leave INSERT, stop, clear or quit
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
-z                       Fold or unfold the group
+z                       Fold, or unfold a group
 Esc                     Close
 
 [popup]

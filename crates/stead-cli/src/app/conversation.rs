@@ -164,7 +164,7 @@ impl App {
         if let Some(block) = self.block_at_cursor()
             && let Some(open) = block.open
         {
-            self.set_open(block.id, &block.around, !open);
+            self.set_open(block.id, !open);
         }
     }
 
@@ -174,20 +174,23 @@ impl App {
             return;
         };
         if block.open == Some(true) {
-            self.set_open(block.id, &block.around, false);
+            self.set_open(block.id, false);
         } else if let Some(outer) = block.around.pop() {
-            self.set_open(outer, &block.around, false);
+            self.set_open(outer, false);
         }
     }
 
     /// Opens or folds a block, which gets the cursor and stays on its row of the screen.
-    fn set_open(&mut self, block: BlockId, around: &[BlockId], open: bool) {
+    fn set_open(&mut self, block: BlockId, open: bool) {
         let screen = self.screen();
         let placed = screen.blocks.iter().find(|placed| placed.id == block);
         // It may start above the screen.
         let row = placed.map_or(0, |placed| screen.row_of(placed).max(0));
+        let inside = conversation::inside(&self.view(), &block);
+        // What it is in stays open, even if it was only open for this block.
+        self.keep_open();
         if let Some(thread) = &mut self.thread {
-            thread.folds.set(&block, around, open);
+            thread.folds.set(&block, &inside, open);
         }
         self.keep(&[(block.clone(), row)]);
         self.set_cursor(Some(block));
@@ -197,7 +200,8 @@ impl App {
     /// back.
     pub(super) fn in_place(&mut self, change: impl FnOnce(&mut Self)) {
         if self.view().folds.held.is_none() {
-            return change(self);
+            change(self);
+            return self.keep_open();
         }
         let screen = self.screen();
         let shown = screen.blocks.iter().rev().filter(|it| screen.shows(it));
@@ -205,8 +209,20 @@ impl App {
         // What starts above the screen may change there.
         let (starts_here, starts_above): (Vec<_>, Vec<_>) = rows.partition(|(_, row)| *row >= 0);
         change(self);
+        self.keep_open();
         self.keep(&[starts_here, starts_above].concat());
         self.hold();
+    }
+
+    /// Notes which blocks are open, so that they stay open when what is in them changes.
+    fn keep_open(&mut self) {
+        if !self.view().folds.has_open() {
+            return;
+        }
+        let open = conversation::open_blocks(&self.view());
+        if let Some(thread) = &mut self.thread {
+            thread.folds.keep_open(open);
+        }
     }
 
     /// Scrolls to where the first of these blocks that is still there has the row it had.

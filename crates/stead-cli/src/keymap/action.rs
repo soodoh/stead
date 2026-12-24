@@ -104,7 +104,7 @@ actions! {
         SelectFirst "select_first" "To the top",
         SelectLast "select_last" "To the bottom",
         Open "open" "Open or choose",
-        Fold "fold" "Fold or unfold the group",
+        Fold "fold" "Fold, or unfold a group",
         Close "close" "Close",
         ArchiveOrDeleteThread "archive_or_delete_thread" "Archive or delete the Thread",
         Find "find" "Find in the Thread",
