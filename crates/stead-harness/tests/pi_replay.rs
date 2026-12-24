@@ -14,7 +14,7 @@ use stead_harness::event::{
 use stead_harness::launch::HeadlessSession;
 use stead_harness::pi::PiAdapter;
 
-use replay::{Fixtures, Record, assistant_text, echoes_by_turn, outcomes};
+use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes};
 
 const SCENARIOS: [&str; 6] = [
     "dialogs",
@@ -46,12 +46,12 @@ fn every_version_records_every_scenario() {
 
 #[test]
 fn recorded_events_and_wire_bytes_match() {
-    replay::assert_pinned_events(transcripts(), launch);
+    replay::assert_pinned_events(transcripts(), launch, Writes::Every);
 }
 
 #[test]
 fn every_record_boundary_resumes_to_the_same_output() {
-    replay::assert_every_cut_resumes(&transcripts(), launch);
+    replay::assert_every_cut_resumes(&transcripts(), launch, Writes::Every);
 }
 
 fn notices(events: &[Event]) -> Vec<&str> {
@@ -122,7 +122,7 @@ fn each_scenario_shows_what_it_was_recorded_for() {
     use TurnOutcome::{Completed, Interrupted};
     for transcript in transcripts() {
         let name = &transcript.name;
-        let events = replay::replayed_events(&transcript, launch);
+        let events = replay::replayed_events(&transcript, launch, Writes::Every);
         check_events(&transcript, &events);
         let has = |matches: fn(&EventKind) -> bool| events.iter().any(|e| matches(&e.kind));
         let failures = outcomes(&events)

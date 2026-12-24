@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob};
-use stead_harness::capabilities::{Capability, VersionCheck};
+use stead_harness::capabilities::{AccessLevel, Capability, VersionCheck};
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
@@ -107,6 +107,28 @@ fn a_launch_needs_steadys_state_directory_and_the_adapters_own_session() {
             adapter.headless_launch_spec(&request),
             Err(LaunchError::InvalidRequest(_))
         ));
+    }
+}
+
+/// pi never asks, so a launch that wants it to must not go ahead.
+#[test]
+fn a_launch_with_less_than_full_access_is_refused() {
+    let adapter = PiAdapter::new(new_session());
+    let launch = |level| {
+        let request = request(new_session()).with_access_level(level);
+        adapter.headless_launch_spec(&request)
+    };
+    assert!(launch(AccessLevel::FullAccess).is_ok());
+    for level in [
+        AccessLevel::Supervised,
+        AccessLevel::AutoAcceptEdits,
+        AccessLevel::Auto,
+    ] {
+        let refused = launch(level);
+        assert!(
+            matches!(refused, Err(LaunchError::Unsupported(_))),
+            "{level:?}: {refused:?}"
+        );
     }
 }
 

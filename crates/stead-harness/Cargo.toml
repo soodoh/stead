@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # `bundled` compiles SQLite in, so reading a Harness's database never depends on the host's.
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 # Codex compresses the session files it hasn't touched for a while.

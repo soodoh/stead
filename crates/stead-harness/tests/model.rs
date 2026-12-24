@@ -459,18 +459,21 @@ fn launch_spec_and_headless_requests_are_plain_data_and_roundtrip() {
         &new_req,
         json!({
             "cwd": "/workspace/repo",
-            "session": { "type": "new", "session_id": "sess-new" }
+            "session": { "type": "new", "session_id": "sess-new" },
+            "access_level": "full_access"
         }),
     );
 
     let resume_req =
         HeadlessLaunchRequest::resume("/workspace/repo", NativeSessionId::new("sess-old"))
+            .with_access_level(AccessLevel::Supervised)
             .with_state_dir("/state");
     assert_json_roundtrip(
         &resume_req,
         json!({
             "cwd": "/workspace/repo",
             "session": { "type": "resume", "session_id": "sess-old" },
+            "access_level": "supervised",
             "state_dir": "/state"
         }),
     );
@@ -971,12 +974,17 @@ fn a_fork_launch_names_the_parent_session_and_the_anchor() {
                 "parent_session_id": "sess-old",
                 "at": { "kind": "claude_uuid", "value": "uuid-9" },
                 "session_id": "sess-new"
-            }
+            },
+            "access_level": "full_access"
         }),
     );
     assert_json_roundtrip(
         &HeadlessLaunchRequest::fork("/repo", parent, None),
-        json!({ "cwd": "/repo", "session": { "type": "fork", "parent_session_id": "sess-old" } }),
+        json!({
+            "cwd": "/repo",
+            "session": { "type": "fork", "parent_session_id": "sess-old" },
+            "access_level": "full_access"
+        }),
     );
 }
 
