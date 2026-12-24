@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use stead_harness::ContentBlock;
+use stead_harness::Timestamp;
 use stead_harness::event::{
     Anchor, Event, EventKind, NativeSessionId, SubagentOutcome, SubagentScope, ToolCallStatus,
     ToolKind, TurnOutcome,
@@ -2122,6 +2123,47 @@ fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
                 check_home(&home.reader());
             }
         }
+    }
+}
+
+/// The same holds after an imported answer: how the marker's run ended says nothing of it.
+#[test]
+fn a_compaction_2x_then_ran_leaves_an_imported_answer_ending_its_turn_as_completed() {
+    let time = 1_798_100_000_000_i64;
+    let failed = json!({"type": "unknown", "message": "Compaction failed"});
+    for marker in [
+        json!({"outcome": "succeeded"}),
+        json!({"outcome": "failed", "error": failed}),
+        json!({"outcome": "interrupted"}),
+    ] {
+        let (home, main) = imported_home();
+        let before = home.read(&main).len();
+        say_in_both(&home, &main, "first", time);
+        answer_in_both(&home, &main, "answer", time + 1);
+        let compaction = json!({"time": {"created": time + 45}});
+        add_to_2x(
+            &home,
+            &main,
+            "compacted",
+            "compaction",
+            time + 45,
+            &compaction,
+        );
+        add_to_2x(&home, &main, "idle", "idle", time + 100, &marker);
+
+        let events = home.read(&main);
+        let ends: Vec<_> = events[before..]
+            .iter()
+            .filter(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
+            .map(|told| (told.event.anchor.clone(), told.timestamp, &told.event.kind))
+            .collect();
+        let completed = EventKind::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        };
+        let answer = Some(Anchor::opencode_message_id("msg_answer"));
+        let answered = Some(Timestamp::from_unix_millis(time + 1));
+        assert_eq!(ends, [(answer, answered, &completed)], "{marker}");
+        check_home(&home.reader());
     }
 }
 
