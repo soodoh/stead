@@ -59,6 +59,10 @@ pub enum AnchorKind {
     CopilotEventId,
     /// An opencode message identifier, as in its database.
     OpencodeMessageId,
+    /// The place of a record in a Codex rollout: its ordinal, or its line number where Codex
+    /// numbers no records. A revert's records have its rollout's id before it, and a
+    /// Subagent's records read in its parent have the Subagent's session id before that.
+    CodexOrdinal,
 }
 
 /// A Harness-native pointer to an item in a Harness session, serialized as `{kind, value}`.
@@ -92,6 +96,11 @@ impl Anchor {
     /// Creates a [`AnchorKind::AgyStepIndex`] anchor.
     pub fn agy_step_index(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::AgyStepIndex, value)
+    }
+
+    /// Creates a [`AnchorKind::CodexOrdinal`] anchor.
+    pub fn codex_ordinal(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::CodexOrdinal, value)
     }
 
     /// Creates a [`AnchorKind::AcpMessageId`] anchor.
