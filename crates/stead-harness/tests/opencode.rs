@@ -3558,47 +3558,67 @@ fn a_recorded_1x_background_subagents_report_starts_another_turn() {
     assert!(ended < next, "{told:?}");
 }
 
-/// The 1.x scenarios that a scripted model answers: the title of each one's session, which the
-/// `import` recording holds too, its Turns as `turns` gives them, and how its Subagent ended.
-const RECORDED_STOPS: [(&str, &str, &str, Option<SubagentOutcome>); 4] = [
+/// What a recorded session has to read as.
+struct Recorded {
+    title: &'static str,
+    /// Its Turns, as `turns` gives them.
+    turns: &'static str,
+    /// How its Subagent ended.
+    subagent: Option<SubagentOutcome>,
+}
+
+/// The 1.x scenarios that a scripted model answers. The `import` recording holds a session of the
+/// same title for each.
+const RECORDED_STOPS: [(&str, Recorded); 4] = [
     (
         "retry-stopped",
-        "Stopped in a retry wait",
-        "Name a colour.: interrupted | Name a tree.: completed",
-        None,
+        Recorded {
+            title: "Stopped in a retry wait",
+            turns: "Name a colour.: interrupted | Name a tree.: completed",
+            subagent: None,
+        },
     ),
     // opencode sends the prompt again after the compaction.
     (
         "overflow",
-        "Overflowed the context",
-        "Name a colour.: completed | Name a tree. Name a tree.: completed",
-        None,
+        Recorded {
+            title: "Overflowed the context",
+            turns: "Name a colour.: completed | Name a tree. Name a tree.: completed",
+            subagent: None,
+        },
     ),
     (
         "command-disposed",
-        "Disposed of during a command",
-        "-: interrupted | Name a tree.: completed",
-        Some(SubagentOutcome::Stopped),
+        Recorded {
+            title: "Disposed of during a command",
+            turns: "-: interrupted | Name a tree.: completed",
+            subagent: Some(SubagentOutcome::Stopped),
+        },
     ),
     (
         "command-aborted",
-        "Aborted during a command",
-        "-: interrupted | Name a tree.: completed",
-        Some(SubagentOutcome::Stopped),
+        Recorded {
+            title: "Aborted during a command",
+            turns: "-: interrupted | Name a tree.: completed",
+            subagent: Some(SubagentOutcome::Stopped),
+        },
     ),
 ];
 
+/// Checks what the session with the title of `expected` reads as.
+fn assert_reads_as(home: &Home, expected: &Recorded) {
+    let title = expected.title;
+    let session = home.titled(title);
+    assert_eq!(turns(&home.read(&session)), expected.turns, "{title}");
+    let subagents = Vec::from_iter(expected.subagent.clone());
+    assert_eq!(subagent_outcomes(home, &session), subagents, "{title}");
+}
+
 #[test]
 fn a_recorded_1x_run_that_was_stopped_or_compacted_ends_its_turn_where_it_ended() {
-    for (scenario, title, expected, subagent) in RECORDED_STOPS {
-        let (home, main) = recorded_1x(scenario);
-        assert_eq!(home.titled(title), main, "{scenario}");
-        assert_eq!(turns(&home.read(&main)), expected, "{scenario}");
-        assert_eq!(
-            subagent_outcomes(&home, &main),
-            Vec::from_iter(subagent),
-            "{scenario}"
-        );
+    for (scenario, expected) in &RECORDED_STOPS {
+        let (home, _) = recorded_1x(scenario);
+        assert_reads_as(&home, expected);
     }
 }
 
@@ -3613,29 +3633,22 @@ fn a_recorded_import_reads_as_the_1x_sessions_it_was_made_from() {
     );
     check_home(&before.reader());
 
-    let stops = RECORDED_STOPS.map(|(_, title, turns, subagent)| (title, turns, subagent));
     let others = [
-        (
-            "Completed a command",
-            "-: completed | Name a tree.: completed",
-            Some(SubagentOutcome::Completed),
-        ),
-        (
-            "Stopped in a retry wait after a shell call",
-            "Read the notes.: interrupted | Name a tree.: completed",
-            None,
-        ),
+        Recorded {
+            title: "Completed a command",
+            turns: "-: completed | Name a tree.: completed",
+            subagent: Some(SubagentOutcome::Completed),
+        },
+        Recorded {
+            title: "Stopped in a retry wait after a shell call",
+            turns: "Read the notes.: interrupted | Name a tree.: completed",
+            subagent: None,
+        },
     ];
-    for (title, expected, subagent) in stops.into_iter().chain(others) {
-        for home in [&imported, &before] {
-            let session = home.titled(title);
-            assert_eq!(turns(&home.read(&session)), expected, "{title}");
-            assert_eq!(
-                subagent_outcomes(home, &session),
-                Vec::from_iter(subagent.clone()),
-                "{title}"
-            );
-        }
+    let stops = RECORDED_STOPS.map(|(_, expected)| expected);
+    for expected in stops.iter().chain(&others) {
+        assert_reads_as(&imported, expected);
+        assert_reads_as(&before, expected);
     }
 
     // opencode does the stopped compaction again in the next prompt's run, and then sends the

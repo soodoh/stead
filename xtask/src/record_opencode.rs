@@ -68,6 +68,9 @@ use crate::scrub::{self, Literal};
 /// A free model of opencode's own provider.
 const MODEL: &str = "opencode/big-pickle";
 
+/// The opencode that is recorded.
+const ON_PATH: &str = "opencode";
+
 /// Names the 1.x executable for the `import` scenario.
 const EXECUTABLE_1X: &str = "OPENCODE_RECORD_1X";
 
@@ -448,8 +451,8 @@ const JSON_COLUMNS: &[&str] = &[
 
 pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
     let scenario = find(scenario)?;
-    let recorded = Path::new("opencode");
-    let version = version(recorded)?;
+    let on_path = Path::new(ON_PATH);
+    let version = version(on_path)?;
     let is_1x = version.starts_with("1.");
     let (layout, driven) = match scenario.from {
         Origin::Import => (&IMPORT, executable_1x(&version)?),
@@ -459,7 +462,7 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
                 scenario.name
             ));
         }
-        Origin::V1 | Origin::Either => (if is_1x { &V1 } else { &V2 }, recorded.to_owned()),
+        Origin::V1 | Origin::Either => (if is_1x { &V1 } else { &V2 }, on_path.to_owned()),
     };
 
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
@@ -562,7 +565,7 @@ fn record_in(
     };
     (scenario.drive)(&opencode)?;
     if scenario.from == Origin::Import {
-        opencode.executable = PathBuf::from("opencode");
+        opencode.executable = PathBuf::from(ON_PATH);
         opencode.import()?;
     }
     let rows = export(scenario, layout, &opencode.database())?;
@@ -703,9 +706,7 @@ fn dispose_of_a_command(server: &mut Scripted<'_>) -> Result<(), String> {
         .request("POST", "/instance/dispose", &json!({}))?
         .finish()?;
     // opencode answers before it stops anything.
-    server
-        .opencode
-        .wait_for(&COMMAND_DISPOSED, &mut server.process.process)?;
+    server.wait_for(&COMMAND_DISPOSED)?;
     command.abandon();
     server.model.add([Reply::text("Oak.")]);
     server.prompt(&session, "Name a tree.")
@@ -771,7 +772,7 @@ impl Drop for Server {
 struct Scripted<'a> {
     opencode: &'a Opencode,
     model: ScriptedModel,
-    process: Server,
+    server: Server,
 }
 
 /// A request that the server may still be working on.
@@ -809,10 +810,10 @@ impl Scripted<'_> {
             .args(["--silent", "--show-error", "--fail-with-body"])
             .args(["--noproxy", "*", "--request", method])
             .args(["--max-time", &DEADLINE.as_secs().to_string()])
-            .args(["--user", &format!("opencode:{}", self.process.password)])
+            .args(["--user", &format!("opencode:{}", self.server.password)])
             .args(["--header", "Content-Type: application/json"])
             .args(["--data", &body.to_string()])
-            .arg(format!("{}{path}", self.process.url))
+            .arg(format!("{}{path}", self.server.url))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -875,6 +876,10 @@ impl Scripted<'_> {
         self.abort(session)
     }
 
+    fn wait_for(&mut self, ending: &Ending) -> Result<(), String> {
+        self.opencode.wait_for(ending, &mut self.server.process)
+    }
+
     /// Waits until the model has got a call for every reply in its script.
     fn wait_until_called(&self) -> Result<(), String> {
         poll("opencode did not call the model", || {
@@ -884,7 +889,7 @@ impl Scripted<'_> {
 }
 
 /// Waits until `is_so`, and says `otherwise` if it isn't in time.
-fn poll(otherwise: &str, is_so: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+fn poll(otherwise: &str, mut is_so: impl FnMut() -> Result<bool, String>) -> Result<(), String> {
     let deadline = Instant::now() + DEADLINE;
     while Instant::now() < deadline {
         if is_so()? {
@@ -1007,18 +1012,18 @@ impl Opencode {
                 "subtask": true,
             }},
         });
-        let process = self.serve(&[
+        let server = self.serve(&[
             ("OPENCODE_CONFIG_CONTENT", &config.to_string()),
             ("OPENCODE_DISABLE_AUTOUPDATE", "true"),
             ("OPENCODE_DISABLE_MODELS_FETCH", "true"),
         ])?;
-        let mut server = Scripted {
+        let mut scripted = Scripted {
             opencode: self,
             model,
-            process,
+            server,
         };
-        make(&mut server)?;
-        server.model.finish()
+        make(&mut scripted)?;
+        scripted.model.finish()
     }
 
     /// Has this opencode, a 2.x, import the sessions that a 1.x made in the same home.
@@ -1046,8 +1051,7 @@ impl Opencode {
     /// Waits until the database holds `ending`, while `process` runs.
     fn wait_for(&self, ending: &Ending, process: &mut Child) -> Result<(), String> {
         let Ending { query, missing } = ending;
-        let deadline = Instant::now() + DEADLINE;
-        while Instant::now() < deadline {
+        poll(missing, || {
             // opencode may not have made the database or its tables yet.
             let found = open(&self.database()).ok().and_then(|database| {
                 database
@@ -1055,16 +1059,15 @@ impl Opencode {
                     .ok()
             });
             if found.is_some_and(|rows| rows > 0) {
-                return Ok(());
+                return Ok(true);
             }
-            if let Ok(Some(status)) = process.try_wait() {
-                return Err(format!(
+            match process.try_wait() {
+                Ok(Some(status)) => Err(format!(
                     "{missing} before opencode exited with {status}; record again"
-                ));
+                )),
+                _ => Ok(false),
             }
-            thread::sleep(Duration::from_millis(100));
-        }
-        Err(format!("{missing} in time; record again"))
+        })
     }
 }
 
@@ -1166,15 +1169,20 @@ mod tests {
     use rusqlite::{Connection, params_from_iter};
     use serde_json::{Map, Value};
 
-    use super::{IMPORT, Origin, SCENARIOS, V1, check_endings, find};
+    use super::{IMPORT, Layout, Origin, SCENARIOS, Scenario, V1, check_endings, find};
 
-    /// The database that the committed recording of `scenario` came from, which is 1.x's unless
-    /// 2.x imported it.
+    /// The version and layout of a scenario's committed recording, which is 1.x's unless 2.x
+    /// imported it.
+    fn committed(scenario: &Scenario) -> (&'static str, &'static Layout) {
+        match scenario.from {
+            Origin::Import => ("2.6.7", &IMPORT),
+            Origin::V1 | Origin::Either => ("1.19.6", &V1),
+        }
+    }
+
+    /// The database that `scenario`'s committed recording came from.
     fn recorded(scenario: &str) -> Connection {
-        let version = match find(scenario).unwrap().from {
-            Origin::Import => "2.6.7",
-            Origin::V1 | Origin::Either => "1.19.6",
-        };
+        let (version, _) = committed(find(scenario).unwrap());
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../crates/stead-harness/fixtures/opencode")
             .join(version)
@@ -1213,10 +1221,7 @@ mod tests {
     fn each_scenario_finds_its_ending_in_its_recording_and_not_in_one_that_succeeded() {
         let succeeded = recorded("session");
         for scenario in SCENARIOS {
-            let layout = match scenario.from {
-                Origin::Import => &IMPORT,
-                Origin::V1 | Origin::Either => &V1,
-            };
+            let (_, layout) = committed(scenario);
             let own = check_endings(scenario, layout, &recorded(scenario.name));
             assert_eq!(own, Ok(()), "{}", scenario.name);
             if scenario.name == "session" {
@@ -1229,13 +1234,49 @@ mod tests {
 
     #[test]
     fn a_1x_scenario_does_not_find_its_ending_in_the_recording_of_another() {
-        let stopped = || SCENARIOS.iter().filter(|known| known.from == Origin::V1);
-        for scenario in stopped() {
-            for other in stopped().filter(|other| other.name != scenario.name) {
+        let from_1x = || SCENARIOS.iter().filter(|known| known.from == Origin::V1);
+        for scenario in from_1x() {
+            for other in from_1x().filter(|other| other.name != scenario.name) {
                 let found = check_endings(scenario, &V1, &recorded(other.name));
                 assert!(found.is_err(), "{} in {}", scenario.name, other.name);
             }
         }
+    }
+
+    #[test]
+    fn an_import_that_lacks_any_of_its_sessions_or_did_not_complete_is_refused() {
+        let import = find("import").unwrap();
+        let missing_without = |sql: &str| {
+            let database = recorded("import");
+            database.execute_batch(sql).unwrap();
+            check_endings(import, &IMPORT, &database).unwrap_err()
+        };
+        for (title, missing) in [
+            ("Completed a command", "no command's Subagent completed"),
+            ("Stopped in a retry wait", "followed by a prompt"),
+            ("Overflowed the context", "no run overflowed"),
+            ("Disposed of during a command", "disposing of the instance"),
+            ("Aborted during a command", "no command was aborted"),
+            (
+                "Stopped in a retry wait after a shell call",
+                "after a call of bash",
+            ),
+            (
+                "Stopped in a compaction''s retry wait",
+                "no compaction was stopped",
+            ),
+        ] {
+            let session = format!("(SELECT id FROM session WHERE title = '{title}')");
+            let found = missing_without(&format!(
+                "DELETE FROM part WHERE session_id = {session}; \
+                 DELETE FROM message WHERE session_id = {session}"
+            ));
+            assert!(found.contains(missing), "{title}: {found}");
+        }
+        let unfinished = missing_without("UPDATE kv SET value = '{\"phase\":\"sessions\"}'");
+        assert!(unfinished.contains("did not complete"), "{unfinished}");
+        let empty = missing_without("DELETE FROM session_message");
+        assert!(empty.contains("imported no message"), "{empty}");
     }
 
     #[test]
