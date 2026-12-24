@@ -108,10 +108,20 @@ fn prompts(events: &[SessionEvent]) -> Vec<&str> {
 }
 
 fn outcomes(events: &[SessionEvent]) -> Vec<TurnOutcome> {
+    turn_ends(events)
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect()
+}
+
+/// Where each Turn of `events` ended, and how.
+fn turn_ends(events: &[SessionEvent]) -> Vec<(Option<Anchor>, TurnOutcome)> {
     events
         .iter()
-        .filter_map(|SessionEvent { event, .. }| match &event.kind {
-            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
+        .filter_map(|told| match &told.event.kind {
+            EventKind::TurnFinished { outcome } => {
+                Some((told.event.anchor.clone(), outcome.clone()))
+            }
             _ => None,
         })
         .collect()
@@ -1939,19 +1949,6 @@ fn an_imported_prompt_that_nothing_answers_after_a_failed_or_aborted_step_stays_
     }
 }
 
-/// Where each Turn of `events` ended, and how.
-fn turn_ends(events: &[SessionEvent]) -> Vec<(Option<Anchor>, TurnOutcome)> {
-    events
-        .iter()
-        .filter_map(|told| match &told.event.kind {
-            EventKind::TurnFinished { outcome } => {
-                Some((told.event.anchor.clone(), outcome.clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// A run of 2.x's that only compacts a session adds no prompt or step, and still writes a marker.
 /// The import writes none, so that marker says nothing of how the imported Turn ended: it ends at
 /// the step that stopped opencode, or at a prompt that joined its run.
@@ -1995,8 +1992,11 @@ fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
                 } else {
                     import_a_failed_call(&home, &main, "stopped", time + 1, time + 40, REJECTED);
                 }
+                // With 1.x's row, after the call ended and before the step did. Without it, only
+                // the call, which ended at `time + 3`, says when the run did.
+                let during = if kept { time + 10 } else { time + 2 };
                 for id in &sent[1..] {
-                    say_in_2x(&home, &main, id, time + 2);
+                    say_in_2x(&home, &main, id, during);
                 }
                 let compaction = json!({"time": {"created": time + 45}});
                 add_to_2x(
@@ -2203,12 +2203,12 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
         }))],
     });
     // A step the model's API failed.
+    let error = json!({"type": "provider.error", "message": "Overloaded"});
     let failed = json!({
         "time": {"created": time + 1, "completed": time + 3},
-        "error": {"type": "provider.error", "message": "Overloaded"},
+        "error": error,
         "content": [],
     });
-    let error = json!({"type": "provider.error", "message": "Overloaded"});
     for (step, queued, marker, ended) in [
         (
             &answered,
