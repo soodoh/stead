@@ -7,6 +7,9 @@
 //! [`ProtocolError`], and the connection closes with its reason.
 
 use std::fmt;
+use std::io;
+
+use serde::Serialize;
 
 use crate::ControlFrame;
 
@@ -51,6 +54,35 @@ impl Frame {
                 bytes: bytes.to_vec(),
             })
     }
+
+    /// How many bytes the frame takes in the length-prefixed framing, after its length field.
+    /// This is what [`MAX_FRAME_LEN`] limits, and a WebSocket message is one byte shorter.
+    pub(crate) fn encoded_len(&self) -> usize {
+        1 + match self {
+            Self::Control(frame) => json_len(frame),
+            Self::Stream { bytes, .. } => STREAM_ID_LEN + bytes.len(),
+        }
+    }
+}
+
+/// How many bytes `value` takes as JSON.
+pub(crate) fn json_len(value: &impl Serialize) -> usize {
+    struct Counter(usize);
+
+    impl io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).expect("a protocol value always serializes");
+    counter.0
 }
 
 /// A frame broke the protocol. The connection can't continue, and it closes with

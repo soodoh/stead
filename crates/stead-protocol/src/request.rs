@@ -57,7 +57,8 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RequestBody {
-    /// Checks that the connection is alive. The server answers [`ResponseBody::Pong`].
+    /// Checks that the connection is alive. The server answers [`ResponseBody::Pong`]. Clients
+    /// send it when they are otherwise quiet: see [`keepalive`](crate::keepalive).
     Ping,
     /// Subscribes to a [`Stream`] under an id the client picks. The server answers
     /// [`ResponseBody::Subscribed`], or [`ResponseBody::TerminalAttached`] for a Terminal,

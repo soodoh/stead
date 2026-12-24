@@ -13,11 +13,12 @@ use stead_protocol::request::{
     DEDUPE_WINDOW, ErrorCode, Outcome, RequestBody, RequestError, ResponseBody,
 };
 use stead_protocol::server::{
-    BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
-    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, EnvironmentIndexHead,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
+    RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig, ServerSession,
+    TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot,
+    ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -296,6 +297,19 @@ impl TerminalSource for InMemorySteady {
         storage.show(terminal_id, &bytes);
     }
 
+    fn resync_terminal_view(
+        &mut self,
+        view: TerminalViewId,
+        renewed: TerminalViewId,
+        terminal_id: &TerminalId,
+    ) -> Option<TerminalSnapshot> {
+        let mut storage = self.storage.borrow_mut();
+        let terminal = storage.terminal(terminal_id);
+        let size = terminal.views.remove(&view)?;
+        terminal.views.insert(renewed, size);
+        Some(terminal.snapshot())
+    }
+
     fn detach_terminal(&mut self, view: TerminalViewId, terminal_id: &TerminalId) {
         let mut storage = self.storage.borrow_mut();
         storage.terminal(terminal_id).views.remove(&view);
@@ -446,6 +460,9 @@ pub fn run(script: &Script) -> Result<(), String> {
         snapshot_chunk_bytes: setup
             .snapshot_chunk_bytes
             .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_BYTES),
+        outbound_queue_bytes: setup
+            .outbound_queue_bytes
+            .unwrap_or(DEFAULT_OUTBOUND_QUEUE_BYTES),
     };
     let storage = Rc::new(RefCell::new(Storage {
         thread_logs: script
@@ -477,18 +494,23 @@ pub fn run(script: &Script) -> Result<(), String> {
     };
     let mut session = connect();
     let mut now = script.setup.now;
+    let mut client_reads = true;
 
     for (index, step) in script.steps.iter().enumerate() {
         // Line 1 is the setup.
         let line = index + 2;
         let expected = match step {
-            Step::Server { frame } => Observed::Sent(frame.clone()),
+            Step::Server { frame } => {
+                client_reads = true;
+                Observed::Sent(frame.clone())
+            }
             Step::ServerStream { stream_id, bytes } => {
+                client_reads = true;
                 Observed::SentStream(*stream_id, bytes.clone())
             }
             Step::ServerCloses => Observed::Closed,
             Step::Client { .. } | Step::ClientStream { .. } => {
-                if let Some(output) = session.poll_output() {
+                if client_reads && let Some(output) = session.poll_output() {
                     return Err(format!(
                         "line {line}: the server did {:?} before the client's frame",
                         observe(output)
@@ -496,6 +518,10 @@ pub fn run(script: &Script) -> Result<(), String> {
                 }
                 session.handle_frame(client_frame(step, line)?, now);
                 deliver_terminal_events(&storage, &mut session);
+                continue;
+            }
+            Step::ClientStopsReading => {
+                client_reads = false;
                 continue;
             }
             Step::TerminalOutput { terminal_id, bytes } => {

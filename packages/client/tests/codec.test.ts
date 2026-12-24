@@ -119,6 +119,22 @@ describe("wire codec", () => {
 		});
 	});
 
+	test("rejects a terminal_attached response without a size and a snapshot length", () => {
+		for (const result of [
+			{ type: "terminal_attached", snapshot_len: 1 },
+			{ type: "terminal_attached", size: { columns: 0, rows: 24 } },
+			{
+				type: "terminal_attached",
+				size: { columns: 80, rows: 24 },
+				snapshot_len: -1,
+			},
+		]) {
+			expect(() =>
+				decodeFrame(JSON.stringify({ type: "response", id: 1, result })),
+			).toThrow(CodecError);
+		}
+	});
+
 	test("decodes the items of a thread_log_page response", () => {
 		const page = (items: unknown, hasOlder: unknown) =>
 			JSON.stringify({

@@ -102,6 +102,14 @@ impl Pty {
         }
     }
 
+    /// Waits until the screen no longer shows `text`.
+    #[track_caller]
+    pub fn wait_until_hidden(&self, text: &str) {
+        if wait_for(|| (!self.screen().contents().contains(text)).then_some(())).is_none() {
+            panic!("{text:?} still shows:\n{}", self.screen().contents());
+        }
+    }
+
     /// Types `keys`, as the bytes a terminal sends for them.
     pub fn send(&mut self, keys: &str) {
         self.controller.write_all(keys.as_bytes()).unwrap();

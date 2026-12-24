@@ -94,6 +94,17 @@ fn the_required_fixtures_exist() {
         ("fold", &["patches", "rewind", "item_kinds"]),
         ("tail", &["snapshot", "page", "patches_outside_the_window"]),
         ("terminals", &["attach", "input", "resize", "detach"]),
+        (
+            "backpressure",
+            &[
+                "terminal_resync",
+                "resync_in_place_of_an_attach_snapshot",
+                "lagging_thread_log",
+                "lagging_environment_index",
+                "lagging_past_pruned_changes",
+                "page_while_lagging",
+            ],
+        ),
     ];
     for (area, names) in required {
         for name in *names {

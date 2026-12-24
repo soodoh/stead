@@ -30,6 +30,10 @@
 //! cursor with them. A snapshot can arrive at any point, not only first, for example when
 //! Steady's database is restored and the epoch changes.
 //!
+//! A client that reads slowly misses nothing. The server [stops
+//! queueing](crate::server#backpressure) for it, and later carries on from the last cursor it
+//! sent, or with a snapshot if that can no longer resume.
+//!
 //! An item or entry that is too large for one frame arrives [cut
 //! short](crate::thread_log::limit), and an entry keeps its cursor, so the stream never has a
 //! gap.
@@ -89,8 +93,14 @@
 //! Whenever the Terminal's own size changes, every attached View gets a [`TerminalResync`]
 //! with the new size, followed by a snapshot taken after the resize, then live output from
 //! there. The client replaces its mirror with one built from it, so it applies the resize at
-//! the same point in the output as the Terminal did. A resync can arrive at any point after
-//! the answer, and replaces whatever came before it.
+//! the same point in the output as the Terminal did.
+//!
+//! A View whose client reads too slowly gets one too, usually with the size it already had: the
+//! server [drops the output](crate::server#backpressure) it couldn't send, and the snapshot
+//! takes its place.
+//!
+//! A resync can arrive at any point after the answer, and replaces whatever came before it. That
+//! includes a snapshot of which only some bytes, or none, have arrived: the rest never does.
 //!
 //! Unsubscribing detaches the View, as does losing the connection. Neither stops the
 //! Terminal.
@@ -232,8 +242,9 @@ pub struct EnvironmentIndexChange {
     pub change: IndexChange,
 }
 
-/// A Terminal's size changed, so the View starts over from a fresh snapshot, whose bytes
-/// follow in binary frames.
+/// The View starts over from a fresh snapshot, whose bytes follow in binary frames. Either the
+/// Terminal's size changed, or the client fell behind and the server dropped output, in which
+/// case the size can be the same as before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TerminalResync {

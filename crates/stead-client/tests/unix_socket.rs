@@ -15,11 +15,12 @@ use stead_protocol::codec::{Frame, length_prefixed};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::server::{
-    BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
-    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
-    ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
-    ThreadLogSnapshot, ThreadLogSource,
+    BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_OUTBOUND_QUEUE_BYTES,
+    DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey, DedupeStore, EnvironmentIndexHead,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener, Output, Principal,
+    RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig, ServerSession,
+    TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead, ThreadLogSnapshot,
+    ThreadLogSource,
 };
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -108,6 +109,15 @@ impl TerminalSource for Steady {
 
     fn terminal_input(&mut self, _: TerminalViewId, _: &TerminalId, _: Vec<u8>) {}
 
+    fn resync_terminal_view(
+        &mut self,
+        _: TerminalViewId,
+        _: TerminalViewId,
+        _: &TerminalId,
+    ) -> Option<TerminalSnapshot> {
+        None
+    }
+
     fn detach_terminal(&mut self, _: TerminalViewId, _: &TerminalId) {}
 }
 
@@ -169,6 +179,7 @@ fn serve(mut stream: UnixStream, steady: Steady, drop_answers: bool) {
         capabilities: Capabilities::new(),
         listener: Listener::Local,
         snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+        outbound_queue_bytes: DEFAULT_OUTBOUND_QUEUE_BYTES,
     };
     let mut session = ServerSession::new(config, Nonce::from_bytes([7; Nonce::LEN]), steady);
     let mut decoder = length_prefixed::Decoder::new();
