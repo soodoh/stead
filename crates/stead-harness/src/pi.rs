@@ -9,6 +9,11 @@
 //! version, the session pi is in and the id of each message's session entry, none of which pi's
 //! own wire has, and it carries out a Rewind. pi refuses to start when it can't load it.
 //!
+//! It also gives the agent `ask_user_question`, because pi has no tool to ask the user with. One
+//! call asks all its questions in one `input` dialog, as JSON, so that it is one request here. In
+//! a Thread it takes the place of another extension's tool of that name. pi's own TUI, as in a
+//! Takeover, doesn't get it.
+//!
 //! # Anchors
 //!
 //! A `pi_entry_id` anchor names an entry of the Harness session. pi adds a message to the session
@@ -79,7 +84,8 @@ use crate::version_notice::SessionVersionNotice;
 
 pub use reader::{PiEntries, PiReader};
 
-use wire::{Dialog, StopReason, WireEvent};
+use dialog::Ask;
+use wire::{StopReason, WireEvent};
 
 /// Drives one pi process.
 ///
@@ -418,7 +424,8 @@ struct OpenCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OpenDialog {
     id: String,
-    dialog: Dialog,
+    #[serde(rename = "dialog")]
+    ask: Ask,
     /// When pi stops waiting. A dialog with a timeout gets it with the first tick after it opened.
     expires_at: Option<ClockTick>,
 }
@@ -919,8 +926,8 @@ impl PiAdapter {
     }
 
     fn handle_ui_request(&mut self, id: String, raw: Value) {
-        if let Ok(dialog) = Dialog::deserialize(&raw) {
-            return self.open_dialog(id, dialog);
+        if let Some(ask) = Ask::read(&raw) {
+            return self.open_dialog(id, ask);
         }
         match wire::UiRequest::deserialize(&raw) {
             Ok(wire::UiRequest::Notify {
@@ -951,15 +958,15 @@ impl PiAdapter {
         }
     }
 
-    fn open_dialog(&mut self, id: String, dialog: Dialog) {
+    fn open_dialog(&mut self, id: String, ask: Ask) {
         // An aborted tool may go on to its next question, and pi can't stop before it is answered.
         if self.interrupting || !self.interrupted.is_empty() {
             return self.write_own(&wire::cancel_dialog(&id));
         }
-        self.emit(None, dialog.question(&id));
+        self.emit(None, ask.event(&id));
         self.dialogs.push(OpenDialog {
             id,
-            dialog,
+            ask,
             expires_at: None,
         });
     }
@@ -979,8 +986,8 @@ impl PiAdapter {
         let answer = match answers {
             Some(answers) => self
                 .check_answers(request_id, answers)
-                .map(|()| open.dialog.answer(&open.id, answers)),
-            None => Ok(Some(wire::cancel_dialog(&open.id))),
+                .map(|()| open.ask.answer(&open.id, answers)),
+            None => Ok(Some(open.ask.dismiss(&open.id))),
         };
         let problem = match answer {
             Ok(Some(answer)) => {
@@ -1353,6 +1360,13 @@ impl PiAdapter {
             self.emit_output(call_id, format!("\n{output}"));
         }
         self.open_calls.remove(call_id);
+        // One that the user didn't answer or stop was ended by pi or another extension.
+        let asked_by_it =
+            |open: &mut OpenDialog| open.ask.call_id().is_some_and(|id| id.as_str() == call_id);
+        let unanswered: Vec<OpenDialog> = self.dialogs.extract_if(.., asked_by_it).collect();
+        for open in unanswered {
+            self.withdraw_dialog(&open.id);
+        }
         let status = if is_error {
             ToolCallStatus::Failed
         } else {
@@ -1715,7 +1729,7 @@ impl Adapter for PiAdapter {
     fn open_requests(&self) -> Vec<Event> {
         self.dialogs
             .iter()
-            .map(|open| Event::new(open.dialog.question(&open.id)))
+            .map(|open| Event::new(open.ask.event(&open.id)))
             .collect()
     }
 
@@ -1783,7 +1797,7 @@ impl Adapter for PiAdapter {
             }
         }
         for open in &mut self.dialogs {
-            if let Some(timeout) = open.dialog.timeout()
+            if let Some(timeout) = open.ask.timeout()
                 && open.expires_at.is_none()
             {
                 let timeout = Duration::from_millis(timeout);
@@ -1806,7 +1820,7 @@ impl Adapter for PiAdapter {
             .then(|| self.answer_deadline.unwrap_or(AT_ONCE));
         self.dialogs
             .iter()
-            .filter(|open| open.dialog.timeout().is_some())
+            .filter(|open| open.ask.timeout().is_some())
             .map(|open| open.expires_at.unwrap_or(AT_ONCE))
             .chain(answer)
             .min()

@@ -4,7 +4,8 @@
  * into pi's own config.
  *
  * pi's RPC wire doesn't name its version or the entries it adds to a session, and has no way to
- * rewind. So in RPC mode this reports the first two and provides the third.
+ * rewind. So in RPC mode this reports the first two and provides the third. pi has no tool to ask
+ * the user with either, so in RPC mode the agent also gets one from here.
  *
  * `src/pi/wire.rs` reads what this writes in RPC mode, so change them together.
  */
@@ -14,6 +15,7 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 	type SessionManager,
+	type ToolDefinition,
 	VERSION,
 } from "@earendil-works/pi-coding-agent";
 
@@ -24,6 +26,31 @@ type Report =
 
 /** The status key and custom entry type that are Stead's. */
 const KEY = "stead";
+
+/** The tool that asks the user. Another extension can have one of the same name. */
+const ASK_TOOL = "ask_user_question";
+/** The title of the dialog that holds all the questions of a call. */
+const QUESTIONS_DIALOG = "stead:questions";
+
+/** What the model calls the question tool with, as it does Claude's `AskUserQuestion`. */
+interface AskInput {
+	questions: {
+		question: string;
+		header: string;
+		multiSelect?: boolean;
+		options: { label: string; description: string; preview?: string }[];
+	}[];
+}
+
+/** What Stead answers the dialog with. A cancelled one means that the Turn is stopped. */
+type Reply = { type: "answered"; answers: Answer[] } | { type: "dismissed" };
+
+interface Answer {
+	question_id: string;
+	selected?: string[];
+	text?: string;
+}
+
 export default function stead(pi: ExtensionAPI): void {
 	/** The entries that were reported or were there before. */
 	const known = new Set<string>();
@@ -35,6 +62,7 @@ export default function stead(pi: ExtensionAPI): void {
 		if (ctx.mode === "rpc") {
 			const id = ctx.sessionManager.getSessionId();
 			report(ctx, { type: "session", id, version: VERSION });
+			provideQuestionTool(pi);
 		}
 	});
 
@@ -149,4 +177,165 @@ function lastToKeep(session: SessionManager, target: string): string {
 		}
 	}
 	return last;
+}
+
+/**
+ * Gives the agent the question tool, in place of another extension's.
+ *
+ * Of the tools with one name, pi takes the one whose extension comes first, and Stead launches pi
+ * with this one before any other. It is registered only once the session starts, because pi says
+ * only then which mode it is in, and refuses to start if two extensions have registered the same
+ * name by then.
+ */
+function provideQuestionTool(pi: ExtensionAPI): void {
+	pi.registerTool(QUESTION_TOOL);
+	// pi keeps the name inactive if it is in a session that another extension's was turned off in.
+	const active = pi.getActiveTools();
+	if (!active.includes(ASK_TOOL)) {
+		pi.setActiveTools([...active, ASK_TOOL]);
+	}
+}
+
+const QUESTION_TOOL: ToolDefinition<AskInput> = {
+	name: ASK_TOOL,
+	label: "Ask the user",
+	description: `Ask the user one or more questions and wait for the answers. Use it when you need a decision that is the user's to make and that you can't settle from the request, the code or a sensible default.
+
+- Ask everything you need to know at once: one call takes up to 4 questions.
+- The user can always answer in their own words, so don't add an option like "Other". They can also skip a question.
+- If you recommend an option, put it first and add "(Recommended)" to its label.
+- Give an option a preview when the user has to compare something concrete, such as mockups, code or configuration.`,
+	promptSnippet: "Ask the user questions and wait for the answers",
+	// pi's "model-only" is for tools that ask the user. The model has it declared even where
+	// codemode's "only" setting hides the "direct" ones.
+	exposure: "model-only",
+	parameters: {
+		type: "object",
+		required: ["questions"],
+		properties: {
+			questions: {
+				type: "array",
+				minItems: 1,
+				maxItems: 4,
+				description: "The questions to ask",
+				items: {
+					type: "object",
+					required: ["question", "header", "options"],
+					properties: {
+						question: {
+							type: "string",
+							description:
+								"The complete question, clear and specific, ending with a question mark",
+						},
+						header: {
+							type: "string",
+							description:
+								'A very short label for the question, at most 12 characters, such as "Library"',
+						},
+						multiSelect: {
+							type: "boolean",
+							default: false,
+							description: "Whether the user can select more than one option",
+						},
+						options: {
+							type: "array",
+							minItems: 2,
+							maxItems: 4,
+							description: "The distinct choices to offer",
+							items: {
+								type: "object",
+								required: ["label", "description"],
+								properties: {
+									label: {
+										type: "string",
+										description: "The choice itself, in 1 to 5 words",
+									},
+									description: {
+										type: "string",
+										description:
+											"What it means or what happens if it is chosen",
+									},
+									preview: {
+										type: "string",
+										description:
+											"What choosing it would give, such as a mockup or some code, as Markdown",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	},
+	async execute(callId, { questions }, signal, _onUpdate, ctx) {
+		const asked = JSON.stringify({
+			call_id: callId,
+			questions: questions.map(toStead),
+		});
+		// It has no timeout: the user can take as long as they want.
+		const reply = await ctx.ui.input(QUESTIONS_DIALOG, asked, { signal });
+		if (reply === undefined) {
+			throw new Error("The user stopped you before answering the questions.");
+		}
+		const details: Reply = JSON.parse(reply);
+		const text =
+			details.type === "dismissed"
+				? "The user closed the questions without answering them and will reply in chat instead. " +
+					"Don't ask them again. End your turn and wait for the user's message."
+				: describeAnswers(questions, details.answers);
+		return { content: [{ type: "text", text }], details };
+	},
+};
+
+/** The id of a question or an option, which the model gives none: its position, from 1. */
+function idAt(index: number): string {
+	return String(index + 1);
+}
+
+/** A question the way Stead's `Question` has it. */
+function toStead(
+	{ question, header, multiSelect, options }: AskInput["questions"][number],
+	index: number,
+) {
+	return {
+		id: idAt(index),
+		header,
+		text: question,
+		options: options.map(({ label, description, preview }, index) => ({
+			id: idAt(index),
+			label,
+			description,
+			preview,
+		})),
+		multi_select: multiSelect ?? false,
+		free_text: true,
+		required: false,
+	};
+}
+
+/** What the model reads about the user's answers, in the order of the questions. */
+function describeAnswers(
+	questions: AskInput["questions"],
+	answers: Answer[],
+): string {
+	const described = questions.map(({ question, options }, index) => {
+		const answer = answers.find((answer) => answer.question_id === idAt(index));
+		const selected = options.filter((_option, index) =>
+			answer?.selected?.includes(idAt(index)),
+		);
+		const lines = [`Question: ${question}`];
+		if (selected.length > 0) {
+			const labels = selected.map(({ label }) => label);
+			lines.push(`Selected: ${labels.join(", ")}`);
+		}
+		if (answer?.text?.trim()) {
+			lines.push(`In the user's own words: ${answer.text}`);
+		}
+		if (lines.length === 1) {
+			lines.push("Skipped: the user chose not to answer this one.");
+		}
+		return lines.join("\n");
+	});
+	return ["The user replied to your questions.", ...described].join("\n\n");
 }

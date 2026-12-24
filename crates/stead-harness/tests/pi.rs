@@ -82,16 +82,19 @@ fn a_launch_applies_the_profile_without_letting_it_override_the_wire() {
     let mut request = request(new_session())
         .with_binary("/opt/pi")
         .with_home_dir("/homes/work");
-    request.profile.extra_args = vec!["--mode".to_owned(), "json".to_owned()];
+    let own = ["--mode", "json", "--extension", "own.ts"];
+    request.profile.extra_args = own.map(str::to_owned).to_vec();
     request.profile.env.insert("FOO".to_owned(), "bar".into());
     let spec = PiAdapter::new(new_session())
         .headless_launch_spec(&request)
         .unwrap();
 
     assert_eq!(spec.binary, PathBuf::from("/opt/pi"));
-    // pi lets the last repeated flag win.
-    assert_eq!(spec.args[..2], ["--mode", "json"]);
-    assert_eq!(spec.args[4..6], ["--mode", "rpc"]);
+    // pi lets the last repeated flag win, but of two tools with the same name it takes the one of
+    // the first extension.
+    assert_eq!(spec.args[..2], EXTENSION_FLAGS);
+    assert_eq!(spec.args[2..6], own);
+    assert_eq!(spec.args[6..8], ["--mode", "rpc"]);
     assert_eq!(spec.env["FOO"], "bar");
     assert_eq!(spec.env["PI_CODING_AGENT_DIR"], "/homes/work");
 }
@@ -2473,7 +2476,12 @@ fn a_dialog_can_be_asked_again_and_answered_after_a_restart() {
         (
             dialog("d1", "editor", &json!({"title": "Edit", "prefill": "a\nb"})),
             answer("d1", None, Some("a\nc")),
-            json!({"text": "Edit\n\na\nb", "options": [], "free_text": true}),
+            json!({
+                "text": "Edit",
+                "options": [],
+                "free_text": true,
+                "default": {"type": "text", "text": "a\nb"},
+            }),
             json!({"value": "a\nc"}),
         ),
         (
@@ -2510,10 +2518,12 @@ fn a_dialog_can_be_asked_again_and_answered_after_a_restart() {
             .map(|option| option.label.as_str())
             .collect();
         let question = &questions[0];
-        assert_eq!(
-            json!({"text": question.text, "options": options, "free_text": question.free_text}),
-            shown
-        );
+        let mut seen =
+            json!({"text": question.text, "options": options, "free_text": question.free_text});
+        if let Some(default) = &question.default {
+            seen["default"] = json!(default);
+        }
+        assert_eq!(seen, shown);
 
         let mut adapter = restart(&adapter);
         assert_eq!(adapter.open_requests(), asked);
@@ -2633,6 +2643,155 @@ fn a_dialog_is_withdrawn_once_pi_stops_waiting() {
     adapter.tick(deadline);
     assert_eq!(events(&mut adapter), [withdrawn("d1")]);
     assert_eq!(adapter.next_tick(), None);
+}
+
+// --- The question tool --------------------------------------------------------------------
+
+/// The dialog in which the Stead pi extension asks the questions of the tool call `call`.
+fn questions_dialog(id: &str) -> Value {
+    let asked = json!({"call_id": "call", "questions": asked_questions()});
+    let fields = json!({"title": "stead:questions", "placeholder": asked.to_string()});
+    dialog(id, "input", &fields)
+}
+
+fn asked_questions() -> Value {
+    json!([
+        {
+            "id": "1",
+            "header": "Color",
+            "text": "Which color?",
+            "options": [
+                {"id": "1", "label": "Red", "description": "Stands out", "preview": "`#f00`"},
+                {"id": "2", "label": "Blue", "description": "Fits the logo"},
+            ],
+            "multi_select": false,
+            "free_text": true,
+            "required": false,
+        },
+        {
+            "id": "2",
+            "header": "Sizes",
+            "text": "Which sizes?",
+            "options": [
+                {"id": "1", "label": "Small", "description": "16 px"},
+                {"id": "2", "label": "Large", "description": "64 px"},
+            ],
+            "multi_select": true,
+            "free_text": true,
+            "required": false,
+        },
+    ])
+}
+
+/// An adapter whose agent waits for the answers to two questions.
+fn asked() -> PiAdapter {
+    let mut adapter = in_turn();
+    let args = json!({"questions": []});
+    let start = json!({"type": "tool_execution_start", "toolCallId": "call",
+        "toolName": "ask_user_question", "args": args});
+    feed(&mut adapter, &[start]);
+    let _ = adapter.drain_outputs();
+    feed(&mut adapter, &[questions_dialog("q1")]);
+    adapter
+}
+
+/// What the extension is told about the questions.
+fn reply(id: &str, reply: &Value) -> Value {
+    let mut reply = reply.clone();
+    reply.sort_all_objects();
+    json!({"type": "extension_ui_response", "id": id, "value": reply.to_string()})
+}
+
+#[test]
+fn a_call_of_the_question_tool_is_one_request_that_survives_a_restart() {
+    let mut adapter = asked();
+    let asked = events(&mut adapter);
+    let request_id = RequestId::new("q1");
+    let expected = event(EventKind::QuestionAsked {
+        request_id: request_id.clone(),
+        call_id: Some(ToolCallId::new("call")),
+        questions: serde_json::from_value(asked_questions()).unwrap(),
+        blocking: true,
+    });
+    assert_eq!(asked, [expected]);
+    assert_eq!(adapter.next_tick(), None, "it has no timeout");
+
+    let mut adapter = restart(&adapter);
+    assert_eq!(adapter.open_requests(), asked);
+    let answers = json!([
+        {"question_id": "1", "selected": ["2"]},
+        {"question_id": "2", "selected": ["1", "2"], "text": "and 128 px"},
+    ]);
+    let body = CommandBody::AnswerQuestion {
+        request_id,
+        answers: serde_json::from_value(answers.clone()).unwrap(),
+    };
+    let told = reply("q1", &json!({"type": "answered", "answers": answers}));
+    assert_eq!(send(&mut adapter, "cmd-2", body), [told]);
+    assert!(adapter.open_requests().is_empty());
+}
+
+#[test]
+fn the_user_can_skip_a_question_of_the_question_tool_but_not_leave_it_out() {
+    let mut adapter = asked();
+    let _ = adapter.drain_outputs();
+    let request_id = RequestId::new("q1");
+    let answer = |answers: &Value| CommandBody::AnswerQuestion {
+        request_id: request_id.clone(),
+        answers: serde_json::from_value(answers.clone()).unwrap(),
+    };
+    let incomplete = answer(&json!([{"question_id": "1", "selected": ["2"]}]));
+    adapter.handle_command(Command::new(CommandId::new("cmd-2"), incomplete));
+    let (refused, records) = drain(&mut adapter);
+    assert!(matches!(
+        refused[..],
+        [Event {
+            kind: EventKind::Notice { .. },
+            ..
+        }]
+    ));
+    assert_eq!(records, []);
+    assert_eq!(adapter.open_requests().len(), 1);
+
+    let skipped = json!([{"question_id": "1", "selected": ["2"]}, {"question_id": "2"}]);
+    let told = reply("q1", &json!({"type": "answered", "answers": skipped}));
+    assert_eq!(send(&mut adapter, "cmd-3", answer(&skipped)), [told]);
+}
+
+#[test]
+fn dismissing_the_question_tool_is_told_apart_from_stopping_it() {
+    let mut adapter = asked();
+    let _ = adapter.drain_outputs();
+    let request_id = RequestId::new("q1");
+    let dismiss = CommandBody::DismissQuestion { request_id };
+    let told = reply("q1", &json!({"type": "dismissed"}));
+    assert_eq!(send(&mut adapter, "cmd-2", dismiss), [told]);
+
+    let mut adapter = asked();
+    let _ = adapter.drain_outputs();
+    adapter.handle_command(Command::interrupt(CommandId::new("stop")));
+    let (events, records) = drain(&mut adapter);
+    assert_eq!(events, [withdrawn("q1")]);
+    let cancelled = json!({"type": "extension_ui_response", "id": "q1", "cancelled": true});
+    let records: Vec<Value> = records.into_iter().map(|(_, record)| record).collect();
+    assert_eq!(records, [cancelled, abort("stop")]);
+}
+
+/// An extension can abort the agent without Stead, which ends the call.
+#[test]
+fn a_question_is_withdrawn_when_its_tool_call_ends_without_an_answer() {
+    let mut adapter = asked();
+    let _ = adapter.drain_outputs();
+    let end = |id: &str| {
+        json!({"type": "tool_execution_end", "toolCallId": id, "result": {"content": []},
+            "isError": true})
+    };
+    feed(&mut adapter, &[end("another")]);
+    assert_eq!(adapter.open_requests().len(), 1);
+    let _ = adapter.drain_outputs();
+    feed(&mut adapter, &[end("call")]);
+    assert_eq!(events(&mut adapter)[0], withdrawn("q1"));
+    assert!(adapter.open_requests().is_empty());
 }
 
 // --- Everything else ----------------------------------------------------------------------
