@@ -1,0 +1,33 @@
+---
+source: crates/stead-cli/tests/config.rs
+expression: read(file.path())
+---
+{
+  "folds": {
+    "archived": false
+  },
+  "last_project": "01ARZ3NDEKTSV4RRFFQ69G5FAV/stead",
+  "last_views": {
+    "all": {
+      "kind": "needs_you"
+    },
+    "01ARZ3NDEKTSV4RRFFQ69G5FAV/stead": {
+      "kind": "thread",
+      "environment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "thread_id": "thread-1"
+    }
+  },
+  "sidebar_hidden": true,
+  "hints_shown": [
+    "option_as_alt"
+  ],
+  "welcome_done": true,
+  "pending_click": {
+    "view": {
+      "kind": "thread",
+      "environment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "thread_id": "thread-1"
+    },
+    "clicked_at": "2026-12-23T10:00:00.000Z"
+  }
+}

@@ -5,27 +5,12 @@ import { parseScript, playScriptAgainstClient } from "./fixture-runner.ts";
 
 const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
 
-const ENVIRONMENT_INDEX = "the Environment index stream is #337";
-
 /**
  * Scripts that cover features built in later tickets, with the reason each is skipped.
  * Nothing here may be a server-only (`skip_client_run`) script or an M1 script,
  * and every entry must name an existing fixture file.
  */
 const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
-	"environment_index/beside_a_thread_log.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/cursor_ahead.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/empty_index.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/epoch_mismatch.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/epoch_replaced_while_subscribed.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/idle_past_retention.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/no_duplicates.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/not_served.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/pruned_changes.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/reconnect_mid_snapshot.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/resume_after_reconnect.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/retention_expiry.jsonl": ENVIRONMENT_INDEX,
-	"environment_index/snapshot_then_changes.jsonl": ENVIRONMENT_INDEX,
 	"terminals/attach.jsonl": "Terminal streams are #338",
 	"terminals/detach.jsonl": "Terminal streams are #338",
 	"terminals/input.jsonl": "Terminal streams are #338",
@@ -83,6 +68,19 @@ describe("protocol fixtures (client mode)", () => {
 			"auth/local_auth_not_allowed.jsonl",
 			"dedupe/expires_after_24h.jsonl",
 			"dedupe/resend_after_reconnect.jsonl",
+			"environment_index/beside_a_thread_log.jsonl",
+			"environment_index/cursor_ahead.jsonl",
+			"environment_index/empty_index.jsonl",
+			"environment_index/epoch_mismatch.jsonl",
+			"environment_index/epoch_replaced_while_subscribed.jsonl",
+			"environment_index/idle_past_retention.jsonl",
+			"environment_index/no_duplicates.jsonl",
+			"environment_index/not_served.jsonl",
+			"environment_index/pruned_changes.jsonl",
+			"environment_index/reconnect_mid_snapshot.jsonl",
+			"environment_index/resume_after_reconnect.jsonl",
+			"environment_index/retention_expiry.jsonl",
+			"environment_index/snapshot_then_changes.jsonl",
 			"fold/item_kinds.jsonl",
 			"fold/patches.jsonl",
 			"fold/rewind.jsonl",

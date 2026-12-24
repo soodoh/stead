@@ -20,10 +20,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
+use stead_harness::capabilities::AccessLevel;
 use stead_harness::claude::ClaudeAdapter;
-use stead_harness::command::{Command, CommandId};
+use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{EventKind, NativeSessionId, TurnOutcome};
 use stead_harness::launch::HeadlessLaunchRequest;
+use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
 use uuid::Uuid;
 
 use crate::record_copilot;
@@ -34,37 +36,94 @@ struct Scenario {
     name: &'static str,
     /// Files put in the working directory, as name and contents.
     files: &'static [(&'static str, &'static str)],
+    /// Claude's own tools that it may use.
+    tools: &'static str,
+    access_level: AccessLevel,
     /// The Turns of each process. The first starts a session and the others resume it.
     processes: &'static [&'static [Turn]],
-    /// Flags for this scenario, after [`CLAUDE_ARGS`].
+    /// More flags for this scenario.
     args: &'static [&'static str],
     /// Whether the session's files are the recording, rather than the wire.
     keeps_session: bool,
 }
 
-const SCENARIO: Scenario = Scenario {
+const BASIC: Scenario = Scenario {
     name: "",
     files: &[],
+    tools: "Read",
+    access_level: AccessLevel::FullAccess,
     processes: &[],
-    args: &["--tools", "Read"],
+    args: &[],
     keeps_session: false,
 };
 
 struct Turn {
+    /// What is changed before the prompt.
+    settings: &'static [Setting],
     prompt: &'static str,
+    /// Files that go into the prompt itself, as media type and contents.
+    attachments: &'static [(&'static str, &'static [u8])],
     /// Whether to interrupt as soon as the reply starts.
     interrupt: bool,
-    /// A second prompt, sent mid-Turn once a tool call starts.
-    steer: Option<&'static str>,
+    /// A second message, sent mid-Turn once a tool call starts.
+    follow_up: Option<FollowUp>,
+    /// The answers to what Claude asks, in order.
+    answers: &'static [Answer],
+}
+
+enum FollowUp {
+    Prompt(&'static str),
+    Steer(&'static str),
+}
+
+enum Setting {
+    AccessLevel(AccessLevel),
+    PlanMode(bool),
+    Model(&'static str),
+    Effort(&'static str),
+}
+
+enum Answer {
+    /// The option of an approval request, and a message with it.
+    Approval(&'static str, Option<&'static str>),
+    /// For each question, the positions of the selected options and the user's own text.
+    Question(&'static [(&'static [&'static str], Option<&'static str>)]),
+    /// Dismisses the question and sends this message instead.
+    Message(&'static str),
+    /// Interrupts the Turn instead of answering.
+    Interrupt,
 }
 
 const fn turn(prompt: &'static str) -> Turn {
     Turn {
+        settings: &[],
         prompt,
+        attachments: &[],
         interrupt: false,
-        steer: None,
+        follow_up: None,
+        answers: &[],
     }
 }
+
+/// A red square of 32 by 32 pixels.
+const RED_PNG: &[u8] =
+    b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00 \x00\x00\x00 \x08\x02\x00\
+    \x00\x00\xfc\x18\xed\xa3\x00\x00\x00'IDATx\xda\xed\xcd\xb1\x09\x00\x00\x08\xc0\xb0\
+    \xfe\xff\xb4^\xe1 \x04\xb2\xa7\xa9S\x09\x04\x02\x81@ \x10\x08\x04\x82/\xc1\x022\xc3\
+    \xfc.p\xfd#=\x00\x00\x00\x00IEND\xaeB`\x82";
+
+/// A page that says "The word is heron".
+const HERON_PDF: &[u8] = b"%PDF-1.4
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R\
+/Resources<</Font<</F1 5 0 R>>>>>>endobj
+4 0 obj<</Length 48>>stream
+BT /F1 24 Tf 40 100 Td (The word is heron) Tj ET
+endstream endobj
+5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj
+trailer<</Size 6/Root 1 0 R>>
+%%EOF";
 
 const SCENARIOS: &[Scenario] = &[
     // Visible reasoning, a tool call and streamed text.
@@ -76,12 +135,11 @@ const SCENARIOS: &[Scenario] = &[
              subtracting and multiplying them, using each operation at most once, gets closest \
              to 100? Then answer in two sentences.",
         )]],
-        ..SCENARIO
+        ..BASIC
     },
     // An interrupted Turn, and one more to show the session still works.
     Scenario {
         name: "interrupt",
-        files: &[],
         processes: &[&[
             Turn {
                 interrupt: true,
@@ -89,12 +147,11 @@ const SCENARIOS: &[Scenario] = &[
             },
             turn("Reply with the single word: ok"),
         ]],
-        ..SCENARIO
+        ..BASIC
     },
     // A second process that resumes the session and knows what the first was told.
     Scenario {
         name: "resume",
-        files: &[],
         processes: &[
             &[turn(
                 "Remember this word for later: heron. Reply with the single word: ok",
@@ -103,29 +160,169 @@ const SCENARIOS: &[Scenario] = &[
                 "Which word did I ask you to remember? Reply with that word only.",
             )],
         ],
-        ..SCENARIO
+        ..BASIC
     },
     // A message sent while the agent works.
     Scenario {
         name: "steer",
         files: &[("notes.txt", "12\n7\n30\n")],
         processes: &[&[Turn {
-            steer: Some("Also end your reply with the word: heron"),
+            follow_up: Some(FollowUp::Prompt("Also end your reply with the word: heron")),
             ..turn("Read notes.txt, then reply with the sum of its numbers.")
         }]],
-        ..SCENARIO
+        ..BASIC
+    },
+    // The same with a message that asks to be taken at the next step.
+    Scenario {
+        name: "steer_priority",
+        files: &[("notes.txt", "12\n7\n30\n")],
+        processes: &[&[Turn {
+            follow_up: Some(FollowUp::Steer("Also end your reply with the word: heron")),
+            ..turn("Read notes.txt, then reply with the sum of its numbers.")
+        }]],
+        ..BASIC
+    },
+    // Three approval requests: allowed once, always allowed and denied with a message.
+    Scenario {
+        name: "approvals",
+        tools: "Bash",
+        access_level: AccessLevel::Supervised,
+        processes: &[&[Turn {
+            answers: &[
+                Answer::Approval("allow", None),
+                Answer::Approval("allow_always", None),
+                Answer::Approval("deny", Some("Skip this one.")),
+            ],
+            ..turn(
+                "Run these bash commands, one call at a time and each exactly as written: \
+                 `touch one.txt`, then `touch two.txt`, then `touch three.txt`. If one is \
+                 rejected, don't try it again. Then reply with the single word: done",
+            )
+        }]],
+        ..BASIC
+    },
+    // An approval request that Claude takes back because the user interrupts the Turn.
+    Scenario {
+        name: "withdrawn",
+        tools: "Bash",
+        access_level: AccessLevel::Supervised,
+        processes: &[&[
+            Turn {
+                answers: &[Answer::Interrupt],
+                ..turn("Run the bash command `touch one.txt`.")
+            },
+            turn("Reply with the single word: ok"),
+        ]],
+        ..BASIC
+    },
+    // Two questions answered with options and text, and one that the user answers with a message.
+    Scenario {
+        name: "questions",
+        tools: "AskUserQuestion",
+        processes: &[&[
+            Turn {
+                answers: &[Answer::Question(&[
+                    (&["2"], None),
+                    (&["1"], Some("kumquat")),
+                ])],
+                ..turn(
+                    "Ask me two questions in one call of your question tool: which color I \
+                     want (Red or Blue, one answer), and which fruits (Apple, Pear or Fig, \
+                     several answers). Then reply with my answers and nothing else.",
+                )
+            },
+            Turn {
+                answers: &[Answer::Message(
+                    "Never mind the size. Reply with the word: heron",
+                )],
+                ..turn("Now ask me with the question tool which size I want: Small or Large.")
+            },
+        ]],
+        ..BASIC
+    },
+    // A plan that is sent back once and then approved, at a level set while planning.
+    Scenario {
+        name: "plan_mode",
+        tools: "Write,Edit,ExitPlanMode",
+        access_level: AccessLevel::AutoAcceptEdits,
+        processes: &[&[Turn {
+            settings: &[
+                Setting::PlanMode(true),
+                Setting::AccessLevel(AccessLevel::Supervised),
+            ],
+            answers: &[
+                Answer::Approval("deny", Some("Name the file heron.txt instead.")),
+                Answer::Approval("allow", None),
+                Answer::Approval("allow", None),
+            ],
+            ..turn(
+                "Plan how to create hello.txt, containing the word hi. Don't explore and don't \
+                 ask questions: write a plan of one line and hand it over for approval at once. \
+                 After the approval, create the file and reply with the single word: done",
+            )
+        }]],
+        ..BASIC
+    },
+    // Another access level, effort and model for the second Turn, and an unknown effort, which
+    // Claude ignores.
+    Scenario {
+        name: "settings",
+        processes: &[&[
+            turn("Reply with the single word: ok"),
+            Turn {
+                settings: &[
+                    Setting::AccessLevel(AccessLevel::Supervised),
+                    Setting::Effort("low"),
+                    Setting::Effort("enormous"),
+                    Setting::Model("sonnet"),
+                ],
+                ..turn("Reply with the single word: ok")
+            },
+        ]],
+        ..BASIC
+    },
+    // An image and a PDF inside the prompt.
+    Scenario {
+        name: "attachments",
+        processes: &[&[Turn {
+            attachments: &[("image/png", RED_PNG), ("application/pdf", HERON_PDF)],
+            ..turn(
+                "Which color is the image, and which word does the PDF name? Reply with those \
+                 two words only.",
+            )
+        }]],
+        ..BASIC
+    },
+    // A conversation compacted with instructions, which still knows what it was told.
+    Scenario {
+        name: "compact",
+        processes: &[&[
+            turn("Remember this word for later: heron. Reply with the single word: ok"),
+            turn("/compact Keep the word I asked you to remember."),
+            turn("Which word did I ask you to remember? Reply with that word only."),
+        ]],
+        ..BASIC
+    },
+    // A goal, which Claude works towards in the same Turn.
+    Scenario {
+        name: "goal",
+        files: &[("notes.txt", "12\n7\n30\n")],
+        processes: &[&[turn(
+            "/goal The sum of the numbers in notes.txt has been stated in the conversation",
+        )]],
+        ..BASIC
     },
     // A slash command that Claude Code answers itself, and then a prompt for the model.
     Scenario {
         name: "slash_command",
-        files: &[],
         processes: &[&[turn("/context"), turn("Reply with the single word: ok")]],
-        ..SCENARIO
+        ..BASIC
     },
     // A session with reasoning, tool calls, a Subagent and a resume, as Claude stores it.
     Scenario {
         name: "session",
         files: &[("notes.txt", "12\n7\n30\n")],
+        tools: "Read,Agent",
         processes: &[
             &[turn(
                 "Use the Agent tool once to have a general-purpose subagent read notes.txt and \
@@ -135,8 +332,9 @@ const SCENARIOS: &[Scenario] = &[
             &[turn("Reply with the single word: ok")],
         ],
         // Claude generates no title of its own in print mode.
-        args: &["--tools", "Read,Agent", "--name", "Sum of the notes"],
+        args: &["--name", "Sum of the notes"],
         keeps_session: true,
+        ..BASIC
     },
 ];
 
@@ -152,9 +350,10 @@ const CLAUDE_ARGS: &[&str] = &[
     // The model's own window. Otherwise one saved in user settings shows up in `/context`.
     "--autocompact",
     "1m",
-    // Safe mode still loads plugin directories that user settings name.
+    // Safe mode still loads plugin directories that user settings name. Plans would be left
+    // behind in the user's configuration directory.
     "--settings",
-    r#"{"env":{"CLAUDE_CODE_PLUGIN_DIRS":""}}"#,
+    r#"{"env":{"CLAUDE_CODE_PLUGIN_DIRS":""},"plansDirectory":"plans"}"#,
     "--system-prompt",
     "You are a concise assistant. Work only in the current directory.",
 ];
@@ -330,13 +529,8 @@ fn record(scenario: &Scenario, work: &Path) -> Result<String, String> {
     let mut transcript = String::new();
     let mut commands = 0;
     for (number, turns) in scenario.processes.iter().enumerate() {
-        let mut process = Recording::start(
-            work,
-            &session_id,
-            number > 0,
-            scenario.args,
-            &mut transcript,
-        )?;
+        let resume = number > 0;
+        let mut process = Recording::start(scenario, work, &session_id, resume, &mut transcript)?;
         for turn in *turns {
             process.turn(turn, &mut commands)?;
         }
@@ -356,10 +550,10 @@ struct Recording<'a> {
 
 impl<'a> Recording<'a> {
     fn start(
+        scenario: &Scenario,
         work: &Path,
         session_id: &NativeSessionId,
         resume: bool,
-        args: &[&str],
         transcript: &'a mut String,
     ) -> Result<Self, String> {
         let adapter = ClaudeAdapter::new(session_id.clone());
@@ -368,9 +562,12 @@ impl<'a> Recording<'a> {
         } else {
             HeadlessLaunchRequest::new_session(work)
         };
+        request.access_level = scenario.access_level;
+        let tools = ["--tools", scenario.tools];
         request.profile.extra_args = CLAUDE_ARGS
             .iter()
-            .chain(args)
+            .chain(&tools)
+            .chain(scenario.args)
             .map(ToString::to_string)
             .collect();
         let spec = adapter
@@ -417,11 +614,43 @@ impl<'a> Recording<'a> {
         Ok(recording)
     }
 
-    fn send(&mut self, command: Command) -> Result<(), String> {
+    fn send(&mut self, command: Command) -> Result<Vec<EventKind>, String> {
         let recorded = serde_json::to_string(&command).map_err(|err| err.to_string())?;
         push(self.transcript, "command", &recorded);
         self.adapter.handle_command(command);
-        self.drain()?;
+        self.drain()
+    }
+
+    /// Changes a setting and reads until Claude reports what applies now.
+    fn set(&mut self, id: CommandId, setting: &Setting) -> Result<(), String> {
+        let body = match *setting {
+            Setting::AccessLevel(level) => CommandBody::SetAccessLevel { level },
+            Setting::PlanMode(enabled) => CommandBody::SetPlanMode { enabled },
+            Setting::Model(model) => CommandBody::SetModel {
+                model: model.to_owned(),
+            },
+            Setting::Effort(effort) => CommandBody::SetEffort {
+                effort: effort.to_owned(),
+            },
+        };
+        let mut events = self.send(Command::new(id, body))?;
+        let is_report = |event: &EventKind| {
+            matches!(
+                event,
+                EventKind::ModeChanged { .. } | EventKind::ModelChanged { .. }
+            )
+        };
+        while !events.iter().any(is_report) {
+            if let Some(notice) = events
+                .iter()
+                .find(|event| matches!(event, EventKind::Notice { .. }))
+            {
+                return Err(format!("a setting was refused: {notice:?}"));
+            }
+            events = self
+                .read()?
+                .ok_or("claude's output ended while a setting changed")?;
+        }
         Ok(())
     }
 
@@ -467,9 +696,21 @@ impl<'a> Recording<'a> {
             *commands += 1;
             CommandId::new(format!("cmd-{commands}"))
         };
-        self.send(Command::prompt_text(next_id(), turn.prompt))?;
+        for setting in turn.settings {
+            self.set(next_id(), setting)?;
+        }
+        let mut content = vec![ContentBlock::text(turn.prompt)];
+        for (media_type, contents) in turn.attachments {
+            let attachment = self
+                .adapter
+                .native_attachment(media_type, contents)
+                .ok_or_else(|| format!("the adapter takes no {media_type} natively"))?;
+            content.push(ContentBlock::attachment(attachment));
+        }
+        self.send(Command::prompt(next_id(), content))?;
         let mut interrupted = false;
-        let mut steer = turn.steer;
+        let mut follow_up = turn.follow_up.as_ref();
+        let mut answers = turn.answers.iter();
         loop {
             let events = self.read()?.ok_or("claude's output ended during a Turn")?;
             for event in events {
@@ -479,18 +720,35 @@ impl<'a> Recording<'a> {
                         self.send(Command::interrupt(next_id()))?;
                     }
                     EventKind::ToolCallStarted { .. } => {
-                        if let Some(prompt) = steer.take() {
-                            self.send(Command::prompt_text(next_id(), prompt))?;
+                        let body = match follow_up.take() {
+                            Some(FollowUp::Prompt(text)) => CommandBody::Prompt {
+                                content: vec![ContentBlock::text(*text)],
+                            },
+                            Some(FollowUp::Steer(text)) => steer(text),
+                            None => continue,
+                        };
+                        self.send(Command::new(next_id(), body))?;
+                    }
+                    EventKind::ApprovalRequested { request_id, .. }
+                    | EventKind::QuestionAsked { request_id, .. } => {
+                        let answer = answers.next().ok_or("claude asked once too often")?;
+                        for body in answer.commands(&request_id) {
+                            self.send(Command::new(next_id(), body))?;
                         }
                     }
+                    EventKind::Notice { text, .. } => return Err(format!("a notice: {text}")),
                     EventKind::TurnFinished { outcome } => {
-                        let expected = if turn.interrupt {
+                        let gave_up = matches!(turn.answers.last(), Some(Answer::Interrupt));
+                        let expected = if turn.interrupt || gave_up {
                             TurnOutcome::Interrupted
                         } else {
                             TurnOutcome::Completed
                         };
-                        if steer.is_some() {
+                        if follow_up.is_some() {
                             return Err("the Turn ended without a tool call to steer at".to_owned());
+                        }
+                        if answers.next().is_some() {
+                            return Err("the Turn ended before claude asked everything".to_owned());
                         }
                         // An error from the API could name the account, so it isn't kept.
                         return if outcome == expected {
@@ -527,6 +785,42 @@ impl Drop for Recording<'_> {
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+    }
+}
+
+fn steer(text: &str) -> CommandBody {
+    CommandBody::Steer {
+        content: vec![ContentBlock::text(text)],
+    }
+}
+
+impl Answer {
+    /// The commands that answer a request this way.
+    fn commands(&self, request_id: &RequestId) -> Vec<CommandBody> {
+        let request_id = request_id.clone();
+        match *self {
+            Self::Approval(option, message) => vec![CommandBody::AnswerApproval {
+                request_id,
+                option_id: OptionId::new(option),
+                message: message.map(str::to_owned),
+            }],
+            Self::Question(answers) => vec![CommandBody::AnswerQuestion {
+                request_id,
+                answers: answers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (selected, text))| QuestionAnswer {
+                        question_id: QuestionId::new((index + 1).to_string()),
+                        selected: selected.iter().copied().map(OptionId::new).collect(),
+                        text: text.map(str::to_owned),
+                    })
+                    .collect(),
+            }],
+            Self::Message(text) => {
+                vec![CommandBody::DismissQuestion { request_id }, steer(text)]
+            }
+            Self::Interrupt => vec![CommandBody::Interrupt],
         }
     }
 }

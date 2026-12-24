@@ -1,9 +1,10 @@
-//! The keymap: what each key comes to in each context, in both presets and under a `keys.toml`.
+//! The keymap: what each key comes to in each context, in both presets and under a `config.toml`.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use stead_cli::config::{ConfigError, LoadedConfig};
 use stead_cli::keymap::{
-    Action, ComposerMode, Context, KeyCommand, Keymap, KeysConfig, KeysError, OnExit, OptionHint,
-    Pending, Preset, Resolution, RunIn,
+    Action, ComposerMode, Context, KeyCommand, Keymap, KeysConfig, OnExit, OptionHint, Pending,
+    Preset, Resolution, RunIn,
 };
 
 const INSERT: Context = Context::Composer(ComposerMode::Insert);
@@ -22,8 +23,9 @@ const CONTEXTS: [Context; 9] = [
     Context::Terminal,
 ];
 
-fn keymap(keys_toml: &str) -> Keymap {
-    Keymap::new(&keys_toml.parse().expect("it parses")).expect("its keys are fine")
+fn keymap(config_toml: &str) -> Keymap {
+    let loaded: LoadedConfig = config_toml.parse().expect("it is fine");
+    loaded.keymap
 }
 
 fn vim() -> Keymap {
@@ -31,16 +33,13 @@ fn vim() -> Keymap {
 }
 
 fn emacs() -> Keymap {
-    keymap("preset = 'emacs'")
+    keymap("keys.preset = 'emacs'")
 }
 
-/// Why a `keys.toml` is refused.
-fn refusal(keys_toml: &str) -> String {
-    let config: Result<KeysConfig, KeysError> = keys_toml.parse();
-    config
-        .and_then(|config| Keymap::new(&config))
-        .expect_err("it is refused")
-        .to_string()
+/// Why a `config.toml` is refused.
+fn refusal(config_toml: &str) -> String {
+    let loaded: Result<LoadedConfig, ConfigError> = config_toml.parse();
+    loaded.expect_err("it is refused").to_string()
 }
 
 /// The event a terminal without enhanced keys sends for `key`, such as `C-Space`.
@@ -259,7 +258,7 @@ fn the_prefix_twice_sends_the_prefix_key() {
     for (keymap, prefix) in [
         (vim(), "C-Space"),
         (emacs(), "C-z"),
-        (keymap("prefix = 'C-b'"), "C-b"),
+        (keymap("keys.prefix = 'C-b'"), "C-b"),
     ] {
         let twice = resolve(&keymap, Context::Terminal, &format!("{prefix} {prefix}"));
         assert_eq!(twice, passed(prefix));
@@ -269,8 +268,8 @@ fn the_prefix_twice_sends_the_prefix_key() {
 #[test]
 fn a_key_goes_to_the_global_layer_then_the_focused_region_then_through() {
     let keymap = keymap(
-        "[global]\n'C-t' = 'new_thread'\n\
-         [conversation]\n'C-t' = 'find'\n'x' = 'fork_thread'\n'prefix x' = 'find'\n'prefix y' = 'find'",
+        "[keys.global]\n'C-t' = 'new_thread'\n\
+         [keys.conversation]\n'C-t' = 'find'\n'x' = 'fork_thread'\n'prefix x' = 'find'\n'prefix y' = 'find'",
     );
     let action = |keys, focus| match resolve(&keymap, focus, keys) {
         Resolution::Action(action) => Some(action),
@@ -417,14 +416,14 @@ fn keys_with_other_modifiers_are_other_keys() {
 }
 
 #[test]
-fn keys_toml_remaps_per_context_over_the_preset() {
+fn the_file_remaps_per_context_over_the_preset() {
     let keymap = keymap(
-        "prefix = 'C-a'\n\
-         [global]\n'A-w' = 'none'\n'A-n' = 'pick_thread'\n'A-z' = 'zoom_pane'\n\
-         [sidebar]\n'n' = 'new_thread'\n\
-         [composer.insert]\n'C-s' = 'send'\n\
-         [composer.normal]\n'Esc' = 'none'\n\
-         [terminal]\n'C-\\ C-n' = 'none'\n'C-\\' = 'leave_terminal'",
+        "keys.prefix = 'C-a'\n\
+         [keys.global]\n'A-w' = 'none'\n'A-n' = 'pick_thread'\n'A-z' = 'zoom_pane'\n\
+         [keys.sidebar]\n'n' = 'new_thread'\n\
+         [keys.composer.insert]\n'C-s' = 'send'\n\
+         [keys.composer.normal]\n'Esc' = 'none'\n\
+         [keys.terminal]\n'C-\\ C-n' = 'none'\n'C-\\' = 'leave_terminal'",
     );
     assert_global(
         &keymap,
@@ -453,7 +452,7 @@ fn keys_toml_remaps_per_context_over_the_preset() {
 #[test]
 fn every_action_can_be_bound_by_its_name() {
     for action in Action::all().filter(|it| *it != Action::SendPrefix) {
-        let keymap = keymap(&format!("[page]\n'F5' = '{}'", action.name()));
+        let keymap = keymap(&format!("[keys.page]\n'F5' = '{}'", action.name()));
         // `F5` isn't one of the keys that `press` knows.
         let event = KeyEvent::from(KeyCode::F(5));
         let resolution = keymap.resolve(&mut Pending::default(), Context::Page, event);
@@ -494,31 +493,31 @@ fn keys_commands_parse_with_their_defaults_and_run_from_anywhere() {
 }
 
 #[test]
-fn a_keys_toml_with_anything_wrong_is_refused_whole() {
+fn a_file_with_anything_wrong_is_refused_whole() {
     let wrong = [
-        "[sidebar]\n'j' = 'select_next'\n'q' = 'frobnicate'",
-        "[global]\n'A-0' = 'open_thread_10'",
-        "[side_bar]\n'j' = 'select_next'",
-        "preset = 'nano'",
+        "[keys.sidebar]\n'j' = 'select_next'\n'q' = 'frobnicate'",
+        "[keys.global]\n'A-0' = 'open_thread_10'",
+        "[keys.side_bar]\n'j' = 'select_next'",
+        "keys.preset = 'nano'",
         "[[keys.command]]\nkey = 'prefix g'",
         "[[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'\nrun = 'window'",
         "[[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'\nonexit = 'keep'",
         "[[keys.command]]\nkey = 'prefix g'\ncommand = ' '",
         "[[keys.command]]\nkey = 'g'\ncommand = 'lazygit'",
-        "[sidebar]\n'Ctrl-j' = 'select_next'",
-        "[sidebar]\n'S-j' = 'select_next'",
-        "[sidebar]\n'C-' = 'select_next'",
-        "[sidebar]\n'' = 'select_next'",
-        "[composer.insert]\n'j k' = 'normal_mode'",
-        "[global]\n'x' = 'close_pane'",
-        "[terminal]\n'q' = 'leave_terminal'",
-        "prefix = 'a'",
-        "prefix = 'C-Space l'",
-        "[conversation]\n'g' = 'select_first'",
-        "[conversation]\n'G G' = 'select_last'",
-        "prefix = 'A-a'",
-        "[sidebar]\n'C-A-x' = 'fold'\n'A-C-x' = 'open'",
-        "[global]\n'prefix g' = 'new_thread'\n[[keys.command]]\nkey = 'C-Space g'\ncommand = 'lazygit'",
+        "[keys.sidebar]\n'Ctrl-j' = 'select_next'",
+        "[keys.sidebar]\n'S-j' = 'select_next'",
+        "[keys.sidebar]\n'C-' = 'select_next'",
+        "[keys.sidebar]\n'' = 'select_next'",
+        "[keys.composer.insert]\n'j k' = 'normal_mode'",
+        "[keys.global]\n'x' = 'close_pane'",
+        "[keys.terminal]\n'q' = 'leave_terminal'",
+        "keys.prefix = 'a'",
+        "keys.prefix = 'C-Space l'",
+        "[keys.conversation]\n'g' = 'select_first'",
+        "[keys.conversation]\n'G G' = 'select_last'",
+        "keys.prefix = 'A-a'",
+        "[keys.sidebar]\n'C-A-x' = 'fold'\n'A-C-x' = 'open'",
+        "[keys.global]\n'prefix g' = 'new_thread'\n[[keys.command]]\nkey = 'C-Space g'\ncommand = 'lazygit'",
     ];
     let refusals: Vec<String> = wrong
         .iter()
@@ -568,10 +567,10 @@ fn the_help_lists_what_each_focus_can_do() {
 }
 
 #[test]
-fn the_help_follows_keys_toml_and_leaves_out_keys_that_cannot_act() {
+fn the_help_follows_the_file_and_leaves_out_keys_that_cannot_act() {
     let keymap = keymap(
-        "[global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'zoom_pane'\n\
-         [composer.normal]\n'Esc' = 'none'\n'Q' = 'stop_turn'\n\
+        "[keys.global]\n'C-o' = 'new_thread'\n'A-w' = 'none'\n'A-z' = 'zoom_pane'\n\
+         [keys.composer.normal]\n'Esc' = 'none'\n'Q' = 'stop_turn'\n\
          [[keys.command]]\nkey = 'prefix g'\ncommand = 'lazygit'",
     );
     let help = help(&keymap, NORMAL);
@@ -643,13 +642,13 @@ fn a_character_that_option_composed_carries_a_hint() {
     assert_eq!(hint_of(&vim, Context::Conversation, "∫"), None);
     assert_eq!(hint_of(&vim, Context::Conversation, "日"), None);
     assert_eq!(hint_of(&emacs(), EMACS, "∆"), None);
-    let freed = keymap("[global]\n'A-j' = 'none'\n'prefix Up' = 'none'");
+    let freed = keymap("[keys.global]\n'A-j' = 'none'\n'prefix Up' = 'none'");
     assert_eq!(hint_of(&freed, INSERT, "∆"), None);
     assert_eq!(hint_of(&freed, INSERT, "˚"), hint('˚', "A-k", None));
 }
 
 #[test]
-fn the_schema_describes_keys_toml() {
+fn the_schema_describes_the_keys() {
     let schema = schemars::schema_for!(KeysConfig).to_value();
     let actions = schema["$defs"]["Action"]["oneOf"]
         .as_array()
@@ -669,6 +668,7 @@ fn the_schema_describes_keys_toml() {
         "page",
         "popup",
         "terminal",
+        "command",
     ] {
         assert!(schema["properties"][table].is_object(), "{table}");
     }
