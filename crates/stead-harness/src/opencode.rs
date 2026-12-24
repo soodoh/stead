@@ -26,6 +26,11 @@
 //!   a failed one does, and its Turn ends as interrupted. A stream that ends without a finish
 //!   leaves one too, so a read made before the next step is stored tells the Turn as ended. This
 //!   doesn't hold for a session that 2.x has imported.
+//! - In 1.x, a compaction that opencode starts itself is part of the Turn. Until it writes its
+//!   summary, its summary step ends or holds open the Turn as another step would, with none of
+//!   its text told. One that the user asked for is part of no Turn, unless a later run does it
+//!   again for a prompt, as 1.x does with one that was stopped. 2.x's import drops a compaction
+//!   without a summary, so this doesn't hold for a session that 2.x has imported.
 //! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
 //!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
