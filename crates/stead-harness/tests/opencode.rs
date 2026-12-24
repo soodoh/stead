@@ -1400,7 +1400,7 @@ fn add_to_2x(
 ) {
     home.execute(&format!(
         "INSERT INTO session_message \
-         SELECT 'msg_{id}', '{session}', '{kind}', max(seq) + 1, {time}, {time}, '{data}' \
+         SELECT 'msg_{id}', '{session}', '{kind}', coalesce(max(seq), 0) + 1, {time}, {time}, '{data}' \
          FROM session_message WHERE session_id = '{session}'"
     ));
 }
@@ -2177,6 +2177,330 @@ fn an_imported_synthetic_row_that_is_no_report_splits_no_turn() {
         );
         check_home(&home.reader());
     }
+}
+
+/// A 2.x session with 1.x's tables beside it, as a complete import leaves them. A history that 2.x
+/// imported has rows in both, under the same ids, except for what the import dropped.
+fn imported_home() -> (Home, NativeSessionId) {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    home.load(V1, "session");
+    set_import_phase(&home, "completed");
+    (home, main)
+}
+
+fn say_in_both(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    say_in_1x(home, session, id, time, &json!({"role": "user"}));
+    say_in_2x(home, session, id, time);
+}
+
+fn answer_in_both(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    answer_in_1x(home, session, id, time);
+    answer_in_2x(home, session, id, time);
+}
+
+/// The message that has the model go on after a command's Subagent, which the import keeps.
+fn summarize_in_both(home: &Home, session: &NativeSessionId, time: i64) {
+    add_synthetic_to_1x(home, session, "summarize", time, SUMMARIZE);
+    add_synthetic_to_2x(home, session, "summarize", time, SUMMARIZE);
+}
+
+/// The texts of each Turn of `events`, which start at a Turn.
+fn texts_by_turn(events: &[SessionEvent]) -> Vec<Vec<&str>> {
+    events
+        .split_inclusive(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
+        .map(texts)
+        .collect()
+}
+
+#[test]
+fn a_1x_subtask_command_starts_a_turn_of_its_own_once_2x_has_imported_it() {
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    say_in_both(&home, &main, "first", time);
+    answer_in_both(&home, &main, "answer", time + 1);
+    // The import drops the command and the step that ran its Subagent.
+    command_in_1x(&home, &main, "command", time + 10);
+    run_a_subtask_in_1x(&home, &main, "ran", time + 11, None);
+    summarize_in_both(&home, &main, time + 13);
+    answer_in_both(&home, &main, "reviewed", time + 14);
+
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    assert_eq!(prompts_by_turn(&events[before..]), [vec!["first"], vec![]]);
+    assert_eq!(texts_by_turn(&events[before..]), [["answer"], ["reviewed"]]);
+    assert_eq!(
+        shape(&events[before..])[6..],
+        [
+            "turn_started",
+            "tool_call_started",
+            "tool_call_finished",
+            "assistant_message_started",
+            "assistant_text_delta",
+            "assistant_message_finished",
+            "turn_finished",
+        ]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn an_imported_subtask_command_leaves_a_stopped_turn_its_outcome() {
+    for outcome in stopped_outcomes() {
+        let (home, main) = imported_home();
+        let before = home.read(&main).len();
+        let time = 1_798_100_000_000_i64;
+        stop_in_1x(&home, &main, time, &outcome);
+        say_in_2x(&home, &main, "first", time);
+        if outcome == TurnOutcome::Interrupted {
+            import_a_failed_call(&home, &main, "stopped", time + 1, time + 3, REJECTED);
+        } else {
+            let none = json!([]);
+            let kind = "provider.error";
+            add_errored_step(&home, &main, "stopped", time + 1, time + 3, kind, &none);
+        }
+        command_in_1x(&home, &main, "command", time + 10);
+        run_a_subtask_in_1x(&home, &main, "ran", time + 11, None);
+        summarize_in_both(&home, &main, time + 13);
+        answer_in_both(&home, &main, "reviewed", time + 14);
+
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [outcome, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
+}
+
+/// The Summarize row is dated after the step that ran the Subagent, so only 1.x's row says that
+/// the command was sent before the step ahead of it was over.
+#[test]
+fn an_imported_subtask_command_sent_while_a_step_ran_or_answered_stays_in_its_turn() {
+    for finish in ["tool-calls", "stop"] {
+        let (home, main) = imported_home();
+        let before = home.read(&main).len();
+        let time = 1_798_100_000_000_i64;
+        say_in_both(&home, &main, "first", time);
+        let ran = json!({"created": time + 1, "completed": time + 3});
+        let step = json!({"role": "assistant", "finish": finish, "time": ran});
+        say_in_1x(&home, &main, "working", time + 1, &step);
+        let step = json!({"finish": finish, "time": ran, "content": []});
+        add_to_2x(&home, &main, "working", "assistant", time + 1, &step);
+        command_in_1x(&home, &main, "command", time + 2);
+        run_a_subtask_in_1x(&home, &main, "ran", time + 4, None);
+        summarize_in_both(&home, &main, time + 6);
+        answer_in_both(&home, &main, "reviewed", time + 7);
+
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Completed],
+            "{finish}"
+        );
+        check_home(&home.reader());
+    }
+}
+
+/// An interrupted command gets no Summarize message, so the import leaves no trace of it.
+#[test]
+fn an_imported_subtask_command_that_opencode_was_interrupted_in_ends_as_interrupted() {
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    command_in_1x(&home, &main, "command", time);
+    run_a_subtask_in_1x(&home, &main, "stopped", time + 1, Some(CANCELLED));
+    // It only joined the run that the interrupt then ended.
+    say_in_both(&home, &main, "meanwhile", time + 2);
+    say_in_both(&home, &main, "next", time + 10);
+    answer_in_both(&home, &main, "answer", time + 11);
+
+    let events = home.read(&main);
+    assert_eq!(
+        prompts_by_turn(&events[before..]),
+        [["meanwhile"], ["next"]]
+    );
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+/// 2.x's revert deletes its own rows and leaves 1.x's, so a command after what it still has must
+/// not come back.
+#[test]
+fn a_subtask_command_that_2x_reverted_stays_gone() {
+    for staged in [true, false] {
+        let (home, main) = imported_home();
+        let before = home.read(&main).len();
+        let time = 1_798_100_000_000_i64;
+        say_in_both(&home, &main, "first", time);
+        answer_in_both(&home, &main, "answer", time + 1);
+        say_in_both(&home, &main, "second", time + 5);
+        answer_in_both(&home, &main, "answered", time + 6);
+        command_in_1x(&home, &main, "command", time + 10);
+        run_a_subtask_in_1x(&home, &main, "ran", time + 11, None);
+        summarize_in_both(&home, &main, time + 13);
+        answer_in_both(&home, &main, "reviewed", time + 14);
+        if staged {
+            home.execute(&format!(
+                "UPDATE session_v2 SET revert = '{{\"messageID\":\"msg_second\"}}' \
+                 WHERE id = '{main}'"
+            ));
+        } else {
+            home.execute(&format!(
+                "DELETE FROM session_message WHERE session_id = '{main}' AND seq >= \
+                 (SELECT seq FROM session_message WHERE id = 'msg_second')"
+            ));
+            // What 2.x then ran itself is not in 1.x's tables.
+            say_in_2x(&home, &main, "again", time + 30);
+            answer_in_2x(&home, &main, "fresh", time + 31);
+        }
+
+        let events = home.read(&main);
+        let kept: &[&str] = if staged {
+            &["answer"]
+        } else {
+            &["answer", "fresh"]
+        };
+        assert_eq!(texts(&events[before..]), kept, "staged: {staged}");
+        assert_eq!(
+            outcomes(&events[before..]),
+            vec![TurnOutcome::Completed; kept.len()],
+            "staged: {staged}"
+        );
+        check_home(&home.reader());
+    }
+}
+
+/// Only what follows a command that opened the session can show that 2.x still has it.
+#[test]
+fn an_imported_subtask_command_that_opened_the_session_is_told_unless_reverted() {
+    let (home, main) = imported_home();
+    home.execute(&format!(
+        "DELETE FROM session_part WHERE session_id = '{main}'; \
+         DELETE FROM session_message WHERE session_id = '{main}'"
+    ));
+    let time = 1_798_100_000_000_i64;
+    command_in_1x(&home, &main, "command", time);
+    run_a_subtask_in_1x(&home, &main, "ran", time + 1, None);
+    summarize_in_both(&home, &main, time + 3);
+    answer_in_both(&home, &main, "reviewed", time + 4);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
+    assert!(shape(&events).contains(&"tool_call_started".to_owned()));
+    check_home(&home.reader());
+
+    home.execute(&format!(
+        "DELETE FROM session_message WHERE session_id = '{main}'"
+    ));
+    assert_eq!(outcomes(&home.read(&main)), []);
+    assert_eq!(texts(&home.read(&main)), [""; 0]);
+    check_home(&home.reader());
+}
+
+/// 2.x can have no row of its own after an interrupted command: the message before it then says
+/// whether a revert took it back.
+#[test]
+fn a_revert_after_an_imported_subtask_command_keeps_it() {
+    // A compaction has a row in 2.x only if it wrote its summary.
+    for compacted in [None, Some(true), Some(false)] {
+        for staged in [true, false] {
+            let (home, main) = imported_home();
+            let before = home.read(&main).len();
+            let time = 1_798_100_000_000_i64;
+            say_in_both(&home, &main, "first", time);
+            answer_in_both(&home, &main, "answer", time + 1);
+            if let Some(succeeded) = compacted {
+                let part = json!({"type": "compaction", "auto": false});
+                send_part_in_1x(&home, &main, "compact", time + 3, &part);
+                let summary = json!({
+                    "role": "assistant", "finish": "stop", "summary": true,
+                    "time": {"created": time + 4, "completed": time + 5},
+                });
+                say_in_1x(&home, &main, "summary", time + 4, &summary);
+                if succeeded {
+                    let row = json!({"status": "completed", "time": {"created": time + 3}});
+                    add_to_2x(&home, &main, "compact", "compaction", time + 3, &row);
+                }
+            }
+            command_in_1x(&home, &main, "command", time + 10);
+            run_a_subtask_in_1x(&home, &main, "stopped", time + 11, Some(CANCELLED));
+            say_in_both(&home, &main, "next", time + 20);
+            if staged {
+                home.execute(&format!(
+                    "UPDATE session_v2 SET revert = '{{\"messageID\":\"msg_next\"}}' \
+                     WHERE id = '{main}'"
+                ));
+            } else {
+                home.execute("DELETE FROM session_message WHERE id = 'msg_next'");
+            }
+
+            let events = home.read(&main);
+            assert_eq!(
+                outcomes(&events[before..]),
+                [TurnOutcome::Completed, TurnOutcome::Interrupted],
+                "compacted: {compacted:?}, staged: {staged}"
+            );
+            check_home(&home.reader());
+        }
+    }
+}
+
+/// The import keeps a message that holds text beside its subtask, and still drops the step that
+/// called `task` for it.
+#[test]
+fn a_prompt_with_text_and_a_subtask_gets_back_the_step_the_import_dropped() {
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    say_in_both(&home, &main, "command", time);
+    let part = json!({"type": "subtask", "prompt": "review", "agent": "general"});
+    home.execute(&format!(
+        "INSERT INTO part VALUES \
+         ('prt_subtask', 'msg_command', '{main}', {time}, {time}, '{part}')"
+    ));
+    run_a_subtask_in_1x(&home, &main, "ran", time + 1, None);
+    answer_in_both(&home, &main, "reviewed", time + 4);
+
+    let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [["command"]]);
+    assert_eq!(
+        shape(&events[before..])[..4],
+        [
+            "turn_started",
+            "user_message",
+            "tool_call_started",
+            "tool_call_finished",
+        ]
+    );
+    check_home(&home.reader());
+}
+
+/// The import skips a row that it can't read, so one doesn't flag an imported session.
+#[test]
+fn an_unreadable_1x_row_leaves_an_imported_session_readable() {
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_bad', '{main}', {time}, {time}, 'not json'); \
+         INSERT INTO part VALUES ('prt_bad', 'msg_bad', '{main}', {time}, {time}, 'not json')"
+    ));
+    command_in_1x(&home, &main, "command", time + 1);
+    run_a_subtask_in_1x(&home, &main, "ran", time + 2, None);
+    summarize_in_both(&home, &main, time + 5);
+    answer_in_both(&home, &main, "reviewed", time + 6);
+
+    let events = home.read(&main);
+    assert_eq!(texts(&events[before..]), ["reviewed"]);
+    check_home(&home.reader());
 }
 
 #[test]
@@ -3390,19 +3714,29 @@ fn a_1x_report_that_is_yet_to_be_answered_marks_the_session_as_being_written() {
     assert!(is_listed_as_being_written(&home, &main));
 }
 
-/// Adds the step that runs the Subagent of a command, made at `time` and over at `time + 2`,
-/// whose `task` call failed with `error`.
-fn run_a_subtask_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, error: &str) {
+/// Adds the step that runs the Subagent of the command `msg_command`, made at `time` and over at
+/// `time + 2`, whose `task` call failed with `error`, if it did.
+fn run_a_subtask_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    time: i64,
+    error: Option<&str>,
+) {
     let step = json!({
-        "role": "assistant", "finish": "tool-calls",
+        "role": "assistant", "parentID": "msg_command", "finish": "tool-calls",
         "time": {"created": time, "completed": time + 2},
     });
+    let mut state = json!({
+        "status": "completed", "input": {"prompt": "review"}, "output": "done",
+        "time": {"start": time, "end": time + 2},
+    });
+    if let Some(error) = error {
+        state["status"] = "error".into();
+        state["error"] = error.into();
+    }
     let call = json!({
-        "type": "tool", "tool": "task", "callID": format!("call_{id}"),
-        "state": {
-            "status": "error", "input": {"prompt": "review"}, "error": error,
-            "time": {"start": time, "end": time + 2},
-        },
+        "type": "tool", "tool": "task", "callID": format!("call_{id}"), "state": state,
     });
     home.execute(&format!(
         "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{step}'); \
@@ -3421,7 +3755,7 @@ fn a_1x_subtask_command_that_opencode_was_interrupted_in_ends_as_interrupted() {
     let before = home.read(&main).len();
     let time = now();
     command_in_1x(&home, &main, "command", time);
-    run_a_subtask_in_1x(&home, &main, "stopped", time + 1, CANCELLED);
+    run_a_subtask_in_1x(&home, &main, "stopped", time + 1, Some(CANCELLED));
     set_1x_updated(&home, time);
 
     let events = home.read(&main);
@@ -3449,7 +3783,7 @@ fn what_was_sent_while_an_interrupted_1x_subtask_command_ran_stays_in_its_turn()
         let before = home.read(&main).len();
         let time = now();
         command_in_1x(&home, &main, "command", time);
-        run_a_subtask_in_1x(&home, &main, "stopped", time + 1, CANCELLED);
+        run_a_subtask_in_1x(&home, &main, "stopped", time + 1, Some(CANCELLED));
         // It only joined the run that the interrupt then ended.
         if command {
             command_in_1x(&home, &main, "meanwhile", time + 2);
@@ -3483,7 +3817,7 @@ fn a_1x_subtask_command_whose_task_failed_does_not_end_its_turn() {
     command_in_1x(&home, &main, "command", time);
     // How the call reads when its Subagent was cancelled, as `/abort` does first. The run goes on.
     let error = "Tool execution failed: Task cancelled";
-    run_a_subtask_in_1x(&home, &main, "ran", time + 1, error);
+    run_a_subtask_in_1x(&home, &main, "ran", time + 1, Some(error));
     set_1x_updated(&home, time);
 
     let events = home.read(&main);

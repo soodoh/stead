@@ -19,6 +19,10 @@ use crate::sqlite;
 /// How long a read waits for a lock opencode holds.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The place of a message that 2.x's import dropped, so that only 1.x's rows hold it. No place in
+/// a 2.x session is negative, so no fork holds a copy of it.
+const DROPPED_SEQ: i64 = -1;
+
 pub(super) struct Database<'a> {
     connection: &'a Connection,
     /// Whether it has 1.x's tables, which 2.x keeps and no longer writes.
@@ -53,6 +57,20 @@ pub(super) struct Fork {
     /// Whether the fork ends before that message rather than with it.
     pub(super) before: bool,
 }
+
+/// A message's row, before its data and parts are decoded.
+struct MessageRow {
+    id: String,
+    seq: i64,
+    created: i64,
+    updated: i64,
+    data: String,
+    /// Its type in 2.x's table, or `None` for a row of 1.x's.
+    kind: Option<String>,
+}
+
+/// The parts of one message: when the last of them changed, and each one's data.
+type Parts = (i64, Vec<String>);
 
 pub(super) struct Message {
     pub(super) id: String,
@@ -342,7 +360,8 @@ impl<'a> Database<'a> {
         })
     }
 
-    /// A session's own messages, in order, up to the one a staged revert starts at.
+    /// A session's own messages, in order, up to the one a staged revert starts at. A session
+    /// that 2.x imported also gets back, from 1.x's rows, what the import dropped.
     pub(super) fn messages(&self, session: &Session) -> Result<Vec<Message>, ReaderError> {
         let (messages, parts) = if session.is_v1 {
             (
@@ -360,18 +379,7 @@ impl<'a> Database<'a> {
             )
         };
 
-        let mut parts_of: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
-        for (message, updated, data) in self.rows(parts, params![session.id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
-            let (latest, parts) = parts_of.entry(message).or_default();
-            *latest = (*latest).max(updated);
-            parts.push(data);
-        }
+        let mut parts_of = self.parts(parts, params![session.id])?;
 
         let v1_step_ends = if session.is_v1 {
             BTreeMap::new()
@@ -379,18 +387,36 @@ impl<'a> Database<'a> {
             self.v1_step_ends(session)?
         };
 
-        let rows = self.rows(messages, params![session.id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ))
+        let mut rows = self.rows(messages, params![session.id], |row| {
+            Ok(MessageRow {
+                id: row.get(0)?,
+                seq: row.get(1)?,
+                created: row.get(2)?,
+                updated: row.get(3)?,
+                data: row.get(4)?,
+                kind: row.get(5)?,
+            })
         })?;
+        if !session.is_v1 {
+            for (row, parts) in self.dropped_by_import(session, &rows)? {
+                parts_of.insert(row.id.clone(), parts);
+                // The import keeps 1.x's order, by when a message was made.
+                let at = rows
+                    .iter()
+                    .position(|other| (other.created, &other.id) > (row.created, &row.id));
+                rows.insert(at.unwrap_or(rows.len()), row);
+            }
+        }
         let mut messages = Vec::new();
-        for (index, (id, seq, created, updated, data, kind)) in (0..).zip(rows) {
+        for (index, row) in (0..).zip(rows) {
+            let MessageRow {
+                id,
+                seq,
+                created,
+                updated,
+                data,
+                kind,
+            } = row;
             if session.revert.as_deref() == Some(id.as_str()) {
                 break;
             }
@@ -416,7 +442,18 @@ impl<'a> Database<'a> {
                     seq,
                     v2_body(kind, data, parts, v1_step_ends.contains_key(&id)),
                 ),
-                None => (index, v1_body(data, parts)),
+                None if session.is_v1 => (index, v1_body(data, parts)),
+                // What the import dropped. A step of it that stopped opencode reads as an
+                // imported one does.
+                None => {
+                    let mut body = v1_body(data, parts);
+                    if let Body::Assistant(step) = &mut body {
+                        step.imported_stop = (step.turned_down_at.is_some()
+                            || step.error.is_some())
+                        .then_some(ImportedStop::ByStep);
+                    }
+                    (seq, body)
+                }
             };
             messages.push(Message {
                 seq,
@@ -453,6 +490,123 @@ impl<'a> Database<'a> {
             .into_iter()
             .filter_map(|(id, ended)| Some((id, ended?)))
             .collect())
+    }
+
+    fn parts(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<BTreeMap<String, Parts>, ReaderError> {
+        let mut parts_of: BTreeMap<String, Parts> = BTreeMap::new();
+        for (message, updated, data) in self.rows(sql, params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })? {
+            let (latest, parts) = parts_of.entry(message).or_default();
+            *latest = (*latest).max(updated);
+            parts.push(data);
+        }
+        Ok(parts_of)
+    }
+
+    /// What 2.x's import left out of an imported session's history, as 1.x's rows with their
+    /// parts, in order: a message that holds only a subtask, as a command such as `/review` sends
+    /// it, and the step that called `task` for it. `imported` is what 2.x's table holds.
+    ///
+    /// 2.x's revert deletes its own rows and leaves 1.x's. It takes all of a session from one
+    /// message on, so a row counts as dropped by the import only if 2.x still has the message
+    /// before it that the import keeps, or, for a row that opened the session, the one after it.
+    fn dropped_by_import(
+        &self,
+        session: &Session,
+        imported: &[MessageRow],
+    ) -> Result<Vec<(MessageRow, Parts)>, ReaderError> {
+        if !self.has_v1 {
+            return Ok(Vec::new());
+        }
+        let mut commands = BTreeSet::new();
+        let mut compactions = BTreeSet::new();
+        for (message, kind) in self.rows(
+            "SELECT message_id, data ->> '$.type' FROM part WHERE session_id = ?1 \
+             AND CASE WHEN json_valid(data) THEN data ->> '$.type' END \
+             IN ('subtask', 'compaction')",
+            params![session.id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )? {
+            if kind == "subtask" {
+                commands.insert(message);
+            } else {
+                compactions.insert(message);
+            }
+        }
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ids = Value::from_iter(commands.iter().cloned()).to_string();
+        let mut parts_of = self.parts(
+            "SELECT message_id, time_updated, data FROM part WHERE session_id = ?1 \
+             AND message_id IN (SELECT id FROM message WHERE session_id = ?1 AND (\
+             id IN (SELECT value FROM json_each(?2)) OR \
+             CASE WHEN json_valid(data) THEN data ->> '$.parentID' END \
+             IN (SELECT value FROM json_each(?2)))) ORDER BY message_id, id",
+            params![session.id, ids],
+        )?;
+        let rows = self.rows(
+            "SELECT id, time_created, time_updated, data FROM message \
+             WHERE session_id = ?1 ORDER BY time_created, id",
+            params![session.id],
+            |row| {
+                Ok(MessageRow {
+                    id: row.get(0)?,
+                    seq: DROPPED_SEQ,
+                    created: row.get(1)?,
+                    updated: row.get(2)?,
+                    data: row.get(3)?,
+                    kind: None,
+                })
+            },
+        )?;
+
+        let kept: BTreeSet<&str> = imported.iter().map(|row| row.id.as_str()).collect();
+        let mut dropped = Vec::new();
+        // Whether 2.x still has the last message so far that the import keeps.
+        let mut before = None;
+        // What was dropped ahead of any such message.
+        let mut opening = Vec::new();
+        for row in rows {
+            // The import skips what it can't read.
+            let data: Value = serde_json::from_str(&row.data).unwrap_or_default();
+            let parts = parts_of.get(&row.id).map(|(_, parts)| parts.as_slice());
+            if is_dropped(&row.id, &data, parts.unwrap_or_default(), &commands) {
+                let parts = parts_of.remove(&row.id).unwrap_or_default();
+                match before {
+                    Some(true) => dropped.push((row, parts)),
+                    Some(false) => {}
+                    None => opening.push((row, parts)),
+                }
+                continue;
+            }
+            let is_kept = kept.contains(row.id.as_str());
+            // 2.x never has a row for a compaction's summary, nor for a request whose compaction
+            // failed, so those say nothing of a revert.
+            if !is_kept && (data["summary"] == true || compactions.contains(&row.id)) {
+                continue;
+            }
+            if before.is_none() {
+                if is_kept {
+                    dropped.append(&mut opening);
+                } else {
+                    opening.clear();
+                }
+            }
+            before = Some(is_kept);
+        }
+        dropped.append(&mut opening);
+        Ok(dropped)
     }
 
     /// The place of a message in its 2.x session, if the session still has it.
@@ -538,6 +692,32 @@ struct Boundary {
 struct Revert {
     #[serde(rename = "messageID")]
     message_id: String,
+}
+
+/// Whether 2.x's import leaves a 1.x message out for being part of a command that runs a
+/// Subagent. `commands` are the messages that hold a subtask. Such a message keeps its row if it
+/// also holds text that isn't ignored, a file, an agent or a compaction request.
+fn is_dropped(id: &str, data: &Value, parts: &[String], commands: &BTreeSet<String>) -> bool {
+    let mut parts = parts
+        .iter()
+        .filter_map(|part| serde_json::from_str::<Value>(part).ok());
+    match data["role"].as_str() {
+        Some("user") => {
+            commands.contains(id)
+                && !parts.any(|part| match part["type"].as_str() {
+                    Some("text") => part["ignored"] != true,
+                    Some("compaction" | "file" | "agent") => true,
+                    _ => false,
+                })
+        }
+        Some("assistant") => {
+            data["parentID"]
+                .as_str()
+                .is_some_and(|parent| commands.contains(parent))
+                && parts.any(|part| part["type"] == "tool" && part["tool"] == "task")
+        }
+        _ => false,
+    }
 }
 
 /// Marks the steps of a 1.x session that were cut off. A step that overflowed the context is
