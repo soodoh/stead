@@ -10,22 +10,22 @@ source: crates/stead-cli/tests/conversation.rs
  ┆
  ┆   Two.
  ┆
- ┆ ✓ $ ls
+ ┆   Ran 1 command ›
 
  ── Another program wrote to the Harness session ───────────
 
  ┆ External: from another program
 ~~~ next page ~~~
+ ┆   One.
  ┆
  ┆   Two.
  ┆
- ┆ ✓ $ ls
+ ┆   Ran 1 command ›
 
  ── Another program wrote to the Harness session ───────────
 
  ┆ External: from another program
- ┆ ✓ $ cargo test
- ┆ ✓ $ cargo build
+ ┆   Ran 2 commands ›
 
                                                ╭───────────╮
                                                │ From here │

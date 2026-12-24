@@ -63,8 +63,14 @@ fn request(title: &'static str, outcome: Option<String>, rows: Vec<Row>, width: 
     )
 }
 
-/// An approval request. What it would do shows in full until it is answered.
-pub(super) fn approval(call: Call<'_>, resolution: Option<&Resolution>, width: usize) -> Vec<Row> {
+/// An approval request. What it would do shows in full until it is answered, or longer if it is
+/// `held`.
+pub(super) fn approval(
+    call: Call<'_>,
+    resolution: Option<&Resolution>,
+    held: bool,
+    width: usize,
+) -> Vec<Row> {
     let room = width.saturating_sub(BORDERS).max(1);
     let Some(resolution) = resolution else {
         return request("Approval", None, call.detail(room), width);
@@ -77,15 +83,21 @@ pub(super) fn approval(call: Call<'_>, resolution: Option<&Resolution>, width: u
         Ok(ApprovalDecision::Cancelled) => "withdrawn",
         Err(_) => "answered",
     };
-    let rows = vec![call.summary(room)];
+    let rows = if held {
+        call.detail(room)
+    } else {
+        vec![call.summary(room)]
+    };
     request("Approval", Some(outcome.to_owned()), rows, width)
 }
 
-/// A question. `by` names the Thread that answered it, if one did instead of the user.
+/// A question. `by` names the Thread that answered it, if one did instead of the user. What can be
+/// answered shows until it is, or longer if it is `held`.
 pub(super) fn question(
     prompts: &[QuestionPrompt],
     resolution: Option<&Resolution>,
     by: Option<&str>,
+    held: bool,
     width: usize,
 ) -> Vec<Row> {
     let room = width.saturating_sub(BORDERS).max(1);
@@ -111,11 +123,12 @@ pub(super) fn question(
         let text = Piece::new(prompt.text.trim(), Style::new().bold());
         let asked: Vec<_> = header.into_iter().chain([text]).collect();
         rows.extend(wrapped(&asked, room));
+        if held || outcome.is_none() {
+            rows.extend(choices(prompt, room));
+        }
         if let Some(answers) = &answers {
             let answer = answers.iter().find(|answer| answer.prompt_id == prompt.id);
             rows.extend(answered(prompt, answer, room));
-        } else if outcome.is_none() {
-            rows.extend(choices(prompt, room));
         }
     }
     request("Question", outcome, rows, width)

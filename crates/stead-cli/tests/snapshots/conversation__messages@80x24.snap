@@ -12,7 +12,7 @@ source: crates/stead-cli/tests/conversation.rs
                  │ attached: screenshot.png                                    │
                  ╰─────────────────────────────────────────────────────────────╯
 
- · Reasoning: The user wants a green build. I should run it first.
+   Worked ›
 
    The build
 
@@ -20,6 +20,8 @@ source: crates/stead-cli/tests/conversation.rs
 
    │ rust
 ~~~ next page ~~~
+
+   │ rust
    │ let x: u32 = "no"; // here
 
    1. Fix the type
@@ -32,8 +34,6 @@ source: crates/stead-cli/tests/conversation.rs
    stead-vt  │ builds
 
    ▎ Nothing else is wrong.
-
- ── Turn completed ─────────────────────────────────────────────────────────────
 
                                                                       ╭────────╮
                                                                       │ Thanks │
