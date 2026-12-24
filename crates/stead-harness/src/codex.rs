@@ -10,8 +10,8 @@
 //!
 //! The files are only ever read. Sessions that Codex moved to `archived_sessions/` are not
 //! listed. They are read only for the history that a session in `sessions/` continues, to
-//! tell what an older Subagent copied from its parent, to tell whether an archived parent took
-//! a listed Subagent back, and for archived Subagents.
+//! tell what an older Subagent, or a fork of one, copied from the Subagent's parent, to tell
+//! whether an archived parent took a listed Subagent back, and for archived Subagents.
 //!
 //! An anchor names the record an event comes from: its ordinal, or in a session whose records
 //! Codex doesn't number, its line number. A revert numbers the records of its new rollout
@@ -136,7 +136,7 @@ impl CodexReader {
                 Some(known) if known.len == len && known.modified == modified => known.clone(),
                 _ => {
                     // A file that can't be read is nobody's Subagent; discovery flags it.
-                    let meta = rollout::meta(file).ok();
+                    let meta = rollout::first_record_meta(file).ok();
                     let known = CachedParent {
                         len,
                         modified,

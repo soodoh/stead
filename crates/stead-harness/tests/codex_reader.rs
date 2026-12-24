@@ -1742,6 +1742,113 @@ fn a_failed_script_is_a_failed_tool_call() {
     );
 }
 
+#[test]
+fn a_call_that_only_its_output_says_failed_is_a_failed_tool_call() {
+    use ToolCallStatus::{Completed, Failed};
+    let home = tempfile::tempdir().unwrap();
+    let cases = [
+        // A command that ran, in the header before what it printed.
+        (
+            "shell_command",
+            "Exit code: 1\nWall time: 0.1 seconds\nOutput:\nboom",
+            Failed,
+        ),
+        (
+            "shell_command",
+            "Exit code: 0\nWall time: 0.1 seconds\nOutput:\nExit code: 1\nOutput:\n",
+            Completed,
+        ),
+        (
+            "container.exec",
+            r#"{"output":"no","metadata":{"exit_code":2}}"#,
+            Failed,
+        ),
+        (
+            "exec_command",
+            "Wall time: 0.1 seconds\nProcess exited with code 2\nOutput:\n",
+            Failed,
+        ),
+        // One that is still running.
+        (
+            "exec_command",
+            "Wall time: 1.0 seconds\nProcess running with session ID 7\nOutput:\n",
+            Completed,
+        ),
+        // One that didn't run, or was stopped.
+        ("shell_command", "exec command rejected by user", Failed),
+        (
+            "shell_command",
+            "`rm -rf /` rejected: blocked by policy",
+            Failed,
+        ),
+        ("shell_command", "execution error: Io(NotFound)", Failed),
+        (
+            "shell_command",
+            "Wall time: 2.5 seconds\naborted by user",
+            Failed,
+        ),
+        ("exec_command", "aborted by user after 2.5s", Failed),
+        ("exec_command", "exec_command failed: CreateProcess", Failed),
+        (
+            "exec_command",
+            "exec_command failed for `ls`: CreateProcess",
+            Failed,
+        ),
+        (
+            "write_stdin",
+            "write_stdin failed: Unknown process id 7",
+            Failed,
+        ),
+        (
+            "apply_patch",
+            "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess.",
+            Completed,
+        ),
+        ("apply_patch", "patch rejected by user", Failed),
+        (
+            "apply_patch",
+            "apply_patch verification failed: no such file",
+            Failed,
+        ),
+        // Another of Codex's own tools.
+        ("wait_agent", "aborted by user after 2.5s", Failed),
+        // An MCP tool can say any of this about something else.
+        (
+            "mcp__ci__log",
+            "Exit code: 1\nWall time: 0.1 seconds\nOutput:\nboom",
+            Completed,
+        ),
+        ("mcp__ci__log", "exec command rejected by user", Completed),
+        ("mcp__ci__log", "aborted by user after 2.5s", Completed),
+    ];
+    let mut records = vec![meta(ONE), turn_started(), said("Go")];
+    for (index, (name, output, _)) in cases.iter().enumerate() {
+        let id = format!("c{index}");
+        records.push(response(json!({
+            "type": "function_call", "call_id": id, "name": name, "arguments": "{}",
+        })));
+        records.push(response(json!({
+            "type": "function_call_output", "call_id": id, "output": output,
+        })));
+    }
+    write_legacy(&rollout_path(home.path(), "10-00-00", ONE), &records);
+    let reader = CodexReader::new(home.path());
+
+    let read: Vec<ToolCallStatus> = read(&reader, ONE)
+        .iter()
+        .filter_map(|event| match &event.event.kind {
+            EventKind::ToolCallFinished { status, .. } => Some(*status),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(read.len(), cases.len());
+    for ((name, output, expected), status) in cases.iter().zip(read) {
+        assert_eq!(status, *expected, "{name}: {output}");
+    }
+    check_home(&reader);
+}
+
 /// What Codex records of a command that the user ran with `!`: the command, which older
 /// versions leave out, and what the model is told of it.
 fn shell_command(command: &str) -> [(&'static str, Value); 2] {

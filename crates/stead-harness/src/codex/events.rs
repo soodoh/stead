@@ -13,7 +13,7 @@
 //! A rollback counts the prompts that the user saw, as Codex's TUI does. Core and app-server
 //! also count the message that a `/review` leaves for the model.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use serde_json::{Value, json};
@@ -38,6 +38,7 @@ pub(super) struct Mapped {
 pub(super) fn map(records: &[Record]) -> Mapped {
     let mut mapper = Mapper {
         failed: records.iter().filter_map(failed_call).collect(),
+        tools: BTreeMap::new(),
         events: Vec::new(),
         open: None,
         prompts: Vec::new(),
@@ -55,6 +56,8 @@ pub(super) fn map(records: &[Record]) -> Mapped {
 struct Mapper {
     /// The calls that a record says failed.
     failed: BTreeSet<String>,
+    /// The name of each call's tool.
+    tools: BTreeMap<String, String>,
     events: Vec<SessionEvent>,
     open: Option<Turn>,
     /// The user's messages, by which Codex counts what a rollback drops.
@@ -246,7 +249,7 @@ impl Mapper {
                 // The command doesn't show a Turn that holds nothing else.
                 let turn = self.open.take();
                 let input = json!({"command": item["command"]});
-                self.call(index, record, Some(id), "user_shell".to_owned(), input);
+                self.call(index, record, Some(id), tools::USER_SHELL.to_owned(), input);
                 let output = item["aggregated_output"].as_str().unwrap_or_default();
                 self.result(index, record, id, Some(Value::String(output.to_owned())));
                 self.open = turn;
@@ -437,6 +440,7 @@ impl Mapper {
         let Some(call_id) = call_id else {
             return;
         };
+        self.tools.insert(call_id.to_owned(), name.clone());
         let kind = EventKind::ToolCallStarted {
             call_id: ToolCallId::new(call_id),
             tool_kind: tools::kind(&name),
@@ -449,7 +453,9 @@ impl Mapper {
 
     fn result(&mut self, index: usize, record: &Record, call_id: &str, result: Option<Value>) {
         let output = result.as_ref().and_then(Value::as_str);
-        let failed = self.failed.contains(call_id) || output.is_some_and(tools::says_it_failed);
+        let name = self.tools.get(call_id).map_or("", String::as_str);
+        let failed = self.failed.contains(call_id)
+            || output.is_some_and(|output| tools::says_it_failed(name, output));
         let status = if failed {
             ToolCallStatus::Failed
         } else {
