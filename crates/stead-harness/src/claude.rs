@@ -53,6 +53,7 @@ use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
 };
 use crate::request::{OptionId, RequestId};
+use crate::tool_output::output_text;
 use crate::version_notice::SessionVersionNotice;
 
 use modes::Modes;
@@ -927,7 +928,7 @@ impl ClaudeAdapter {
             }
         });
         // Claude reports a tool's output only once the tool is done.
-        let delta = result.as_ref().map(tools::output_text).unwrap_or_default();
+        let delta = result.as_ref().map(output_text).unwrap_or_default();
         if !delta.is_empty() {
             let call_id = call_id.clone();
             let delta = delta.clone();

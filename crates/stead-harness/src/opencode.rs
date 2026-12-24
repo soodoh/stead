@@ -16,6 +16,13 @@
 //!   after the call ended, starts its own Turn. With `experimental.continue_loop_on_deny`,
 //!   opencode makes another step instead, and the Turn goes on. The database doesn't record
 //!   that setting, so a read made before the next step is stored tells the Turn as ended.
+//! - In 1.x, a step that failed or was aborted stops opencode too. A prompt that nothing
+//!   answers, sent before the step ended, stays in its Turn, also once 2.x has imported it. A
+//!   2.x fork's copy of an imported step has no 1.x row, so there it starts its own Turn.
+//! - In 1.x, a command that runs a Subagent, such as `/review`, is stored as a message that
+//!   holds only a `subtask` part. It is told with no user message, and otherwise counts as a
+//!   prompt, so one sent after opencode stopped starts a new Turn. One sent while the model
+//!   writes its answer stays in that Turn, as the same run goes on to it.
 //! - In 1.x, a background Subagent's report wakes the session that started it. One that comes
 //!   after the model answered starts a new Turn, with no user message. One that comes during a
 //!   step doesn't end the Turn, which ends as it would without the report. But a step that failed

@@ -37,7 +37,9 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
     let mut waiting = None;
     for message in messages.iter().rev() {
         match turn_part(message) {
-            Some(Body::Report | Body::User(_)) => waiting = waiting.max(Some(message.created)),
+            Some(body) if is_prompt(body) || matches!(body, Body::Report) => {
+                waiting = waiting.max(Some(message.created));
+            }
             Some(Body::Assistant(step)) => {
                 return match stopped_at(step) {
                     // What was sent before a step stopped opencode counts as unanswered until a
@@ -57,23 +59,26 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
 pub(super) fn last_prompt(messages: &[Message]) -> Option<i64> {
     messages
         .iter()
-        .filter(|message| matches!(message.body, Body::User(_)))
+        .filter(|message| is_prompt(&message.body))
         .map(|message| message.created)
         .max()
 }
 
+/// Whether the message counts as a prompt. A 1.x command that runs a Subagent does everywhere,
+/// though it is told without a user message.
+fn is_prompt(body: &Body) -> bool {
+    matches!(body, Body::User(_) | Body::Subtask)
+}
+
 /// Whether a message is a prompt or a step of the answer to one.
 fn is_in_turn(body: &Body) -> bool {
-    matches!(body, Body::User(_) | Body::Assistant(_))
+    is_prompt(body) || matches!(body, Body::Assistant(_))
 }
 
 /// The body of a message that belongs to a Turn.
 fn turn_part(message: &Message) -> Option<&Body> {
-    matches!(
-        message.body,
-        Body::User(_) | Body::Report | Body::Assistant(_) | Body::Idle(_)
-    )
-    .then_some(&message.body)
+    let body = &message.body;
+    (is_in_turn(body) || matches!(body, Body::Report | Body::Idle(_))).then_some(body)
 }
 
 /// Whether the model had nothing more to do after this step.
@@ -125,6 +130,15 @@ fn is_unanswered<'a>(end: i64, sent: i64, mut later: impl Iterator<Item = &'a Me
     let answer_or_past =
         later.find(|next| matches!(next.body, Body::Assistant(_)) || next.created >= end);
     sent < end && !answer_or_past.is_some_and(|next| matches!(next.body, Body::Assistant(_)))
+}
+
+/// Whether `next` is a command that runs a Subagent, sent while opencode wrote `step`, an
+/// answer. The same run goes on to run it, unless the step failed.
+fn joins_run(next: &Message, step: &Assistant) -> bool {
+    // A step can record why it finished before it records that it ended.
+    matches!(next.body, Body::Subtask)
+        && step.error.is_none()
+        && step.completed_at.is_none_or(|end| next.created < end)
 }
 
 /// How a Turn with no end-of-Turn marker ended, going by its last step.
@@ -349,7 +363,7 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
-                Body::Report | Body::Quiet => {}
+                Body::Report | Body::Subtask | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),
                     raw: raw.clone(),
@@ -396,9 +410,12 @@ impl Teller<'_> {
                         step.imported_stop_at()
                     }
                 });
+                // Whether this is a prompt sent before the run ended that no step has followed.
+                let unanswered =
+                    is_prompt(&message.body) && run_end.is_some_and(|end| message.created < end);
                 let ends = woken
                     || match next_in_turn {
-                        Some(next) if matches!(next.body, Body::User(_)) => {
+                        Some(next) if is_prompt(&next.body) => {
                             let next_unanswered = run_end
                                 .is_some_and(|end| is_unanswered(end, next.created, later.clone()));
                             // A prompt sent after the user turned a call down starts a Turn of
@@ -406,19 +423,26 @@ impl Teller<'_> {
                             match last_step.and_then(|step| step.turned_down_at) {
                                 Some(stopped) => next.created >= stopped && !next_unanswered,
                                 // An answer ends the Turn, unless the prompt only joined the run
-                                // of a step that failed and nothing answers it. The last clause
-                                // ends a Turn that kept such a prompt.
+                                // of a step that failed and nothing answers it, or it is a command
+                                // that the answer's run goes on to. The last clause ends a Turn
+                                // that kept a prompt nothing answers.
                                 None => {
                                     abandoned
-                                        || answered && !next_unanswered
+                                        || answered
+                                            && !next_unanswered
+                                            && !answer.is_some_and(|step| joins_run(next, step))
                                         || run_end.is_some_and(|end| next.created >= end)
                                 }
                             }
                         }
+                        // The import writes no marker, so one after a prompt that joined the run
+                        // of a step that failed or was aborted is from a later run of 2.x's that
+                        // added no prompt or step, such as a manual compaction.
+                        Some(next) if matches!(next.body, Body::Idle(_)) => {
+                            unanswered && last_step.is_some_and(|step| step.error.is_some())
+                        }
                         Some(_) => false,
                         None => {
-                            let unanswered = matches!(message.body, Body::User(_))
-                                && run_end.is_some_and(|end| message.created < end);
                             self.is_over()
                                 || !self.source.being_written
                                     && (answered || unanswered || self.is_prompted_past())

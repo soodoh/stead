@@ -33,27 +33,20 @@ pub(super) fn choose(
     state: &ClientState,
     settings: &config::Sidebar,
 ) -> Start {
-    let view_of = |(thread_id, _): (&ThreadId, _)| View::Thread {
-        environment_id,
-        thread_id: thread_id.clone(),
-    };
-    let active = |project: &ProjectKey| {
-        let mut threads = index.threads_of(project);
-        threads.retain(|(_, thread)| !thread.archived && !is_hidden(thread, settings));
-        threads
-    };
     if let Some((project_id, directory)) = index.project_at(cwd) {
         let name = index.project_name(&project_id);
         let project = ProjectKey::One {
             environment_id,
             project_id,
         };
-        let threads = active(&project);
+        let threads = active(index, &project, settings);
         // A blank Draft is as good as a new one, and taking it keeps every start from leaving
         // another one behind.
         let thread = newest(&threads).or(threads.first().copied());
         return Start {
-            open: thread.map_or(Open::NewDraft(directory), |it| Open::View(view_of(it))),
+            open: thread.map_or(Open::NewDraft(directory), |it| {
+                Open::View(view_of(environment_id, it))
+            }),
             project,
             announcement: format!("Opened {name}, the Project of this directory"),
         };
@@ -71,26 +64,59 @@ pub(super) fn choose(
     });
     let (project, announcement) =
         last.unwrap_or_else(|| (ProjectKey::All, "Opened All Projects".to_owned()));
-    let last_view = state.last_views.get(&project).filter(|view| match view {
+    let view = landing(index, environment_id, &project, state, settings);
+    Start {
+        project,
+        open: Open::View(view),
+        announcement,
+    }
+}
+
+/// The View that a Project which isn't the current directory's opens on: the one last used in it,
+/// or else its newest active Thread, or else Needs you.
+pub(super) fn landing(
+    index: &Index,
+    environment_id: Ulid,
+    project: &ProjectKey,
+    state: &ClientState,
+    settings: &config::Sidebar,
+) -> View {
+    let last_view = state.last_views.get(project).filter(|view| match view {
         View::Thread {
             environment_id: on,
             thread_id,
         } => {
-            let mut threads = index.threads_of(&project).into_iter();
+            let mut threads = index.threads_of(project).into_iter();
             let is_usable =
                 |(id, it): (_, &ThreadRecord)| id == thread_id && !it.archived && !it.is_blank();
             *on == environment_id && threads.any(is_usable)
         }
         view => **view == View::NeedsYou,
     });
-    let view = last_view
-        .cloned()
-        .or_else(|| newest(&active(&project)).map(view_of));
-    Start {
-        project,
-        open: Open::View(view.unwrap_or(View::NeedsYou)),
-        announcement,
+    let newest_active = || {
+        let threads = active(index, project, settings);
+        newest(&threads).map(|it| view_of(environment_id, it))
+    };
+    let view = last_view.cloned().or_else(newest_active);
+    view.unwrap_or(View::NeedsYou)
+}
+
+fn view_of(environment_id: Ulid, (thread_id, _): (&ThreadId, &ThreadRecord)) -> View {
+    View::Thread {
+        environment_id,
+        thread_id: thread_id.clone(),
     }
+}
+
+/// The Threads of `project` that could be opened, the newest first.
+fn active<'a>(
+    index: &'a Index,
+    project: &ProjectKey,
+    settings: &config::Sidebar,
+) -> Vec<(&'a ThreadId, &'a ThreadRecord)> {
+    let mut threads = index.threads_of(project);
+    threads.retain(|(_, thread)| !thread.archived && !is_hidden(thread, settings));
+    threads
 }
 
 /// The first of `threads`, which are the newest first, that isn't a Draft, or else the first Draft

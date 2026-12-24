@@ -16,6 +16,24 @@ export interface TestBinary {
 	root: string;
 }
 
+/** A binary's package and name, which together are unique in the workspace. */
+type BinaryName = Pick<TestBinary, "package" | "name">;
+
+/** A test that the stress run leaves out, named with the binary it is in. */
+export type PureTest = BinaryName & { test: string };
+
+// Tests that are pure computation, so that running one again can't end differently: no threads,
+// processes, sockets, files that change, or clock. Each still runs once in check:test and once in
+// check:test-musl. These replay transcripts through an in-memory adapter, cutting at every record,
+// and grow slower with each fixture.
+const PURE_TESTS: PureTest[] = ["acp_replay", "claude_replay", "pi_replay"].map(
+	(name) => ({
+		package: "stead-harness",
+		name,
+		test: "every_record_boundary_resumes_to_the_same_output",
+	}),
+);
+
 const PATH_ATTRIBUTE = /#\[path\s*=\s*"([^"]+)"\]/g;
 
 /**
@@ -57,6 +75,24 @@ export function selectTestBinaries(
 	return binaries.filter((b) => selected.has(b));
 }
 
+// Binary names repeat across crates, so each is named with its package.
+const binaryId = (binary: BinaryName): string =>
+	`binary_id(${binary.package}::${binary.name})`;
+
+/** The nextest filterset matching the tests of `binaries` that are worth repeating. */
+export function stressFilterset(
+	binaries: TestBinary[],
+	pureTests: PureTest[] = PURE_TESTS,
+): string {
+	const selected = binaries.map(binaryId);
+	const leftOut = pureTests
+		.filter((pure) =>
+			binaries.some((b) => b.package === pure.package && b.name === pure.name),
+		)
+		.map((pure) => ` - (${binaryId(pure)} & test(=${pure.test}))`);
+	return `(${selected.join(" + ")})${leftOut.join("")}`;
+}
+
 function capture(...command: string[]): string {
 	const { success, stdout } = Bun.spawnSync(command, { stderr: "inherit" });
 	if (!success) throw new Error(`\`${command.join(" ")}\` failed`);
@@ -69,7 +105,9 @@ const captureLines = (...command: string[]): string[] =>
 		.filter((line) => line !== "");
 
 function run(...command: string[]): void {
-	console.log(`$ ${command.join(" ")}`);
+	// Quoted where a shell would need it, so that the line can be pasted into one.
+	const shown = command.map((arg) => (/[\s()&]/.test(arg) ? `'${arg}'` : arg));
+	console.log(`$ ${shown.join(" ")}`);
 	const { exitCode } = Bun.spawnSync(command, {
 		stdio: ["inherit", "inherit", "inherit"],
 	});
@@ -153,26 +191,25 @@ function main(): void {
 		);
 		return;
 	}
-	// The end-to-end tests run `steady` and `stead-fake-harness` from beside `stead`.
-	run("cargo", "build", "--workspace", "--bins", "--locked");
-	for (const binary of selected) {
-		run(
-			"cargo",
-			"nextest",
-			"run",
-			"-p",
-			binary.package,
-			"--test",
-			binary.name,
-			"--locked",
-			`--stress-count=${ITERATIONS}`,
-			// One failure already proves a race. The cap in .config/nextest.toml starts over in each
-			// iteration, so without this a test that keeps failing runs all of them.
-			"--fail-fast",
-			// A binary can be empty on one platform.
-			"--no-tests=pass",
-		);
-	}
+	// One command for all of them, so that they share the cores instead of each waiting for its own
+	// slowest test. The whole workspace is built, as in check:test, so that no crate is compiled
+	// again for another feature set, and `steady` and `stead-fake-harness` are beside `stead` for
+	// the end-to-end tests.
+	run(
+		"cargo",
+		"nextest",
+		"run",
+		"--workspace",
+		"--locked",
+		"--filterset",
+		stressFilterset(selected),
+		`--stress-count=${ITERATIONS}`,
+		// One failure already proves a race. The cap in .config/nextest.toml starts over in each
+		// iteration, so without this a test that keeps failing runs all of them.
+		"--fail-fast",
+		// The selected binaries can all be empty on one platform.
+		"--no-tests=pass",
+	);
 }
 
 if (import.meta.main) main();

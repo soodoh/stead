@@ -1,7 +1,7 @@
 //! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what
 //! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
-//! `copilot` is recorded from its session files, in `record_copilot.rs`, and `opencode`
-//! from its database, in `record_opencode.rs`.
+//! `codex`'s session files are recorded, in `record_codex.rs`, `copilot`'s in
+//! `record_copilot.rs`, and `opencode` is recorded from its database, in `record_opencode.rs`.
 //!
 //! Claude is driven through its adapter. The adapter writes everything that goes to the
 //! Harness, so a replay of the transcript must write the same bytes. The format is
@@ -25,6 +25,7 @@ use stead_harness::launch::HeadlessLaunchRequest;
 use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
 use uuid::Uuid;
 
+use crate::record_codex;
 use crate::record_copilot;
 use crate::record_opencode;
 use crate::scrub::{self, Literal};
@@ -513,17 +514,18 @@ const CLAUDE_ARGS: &[&str] = &[
     "You are a concise assistant. Work only in the current directory.",
 ];
 
-/// How long a recording waits before it is abandoned: for Claude's next line, and for each
-/// whole Copilot process or answer.
+/// How long a recording waits before it is abandoned: for Claude's and Codex's next line, and
+/// for each whole Copilot process or answer.
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     match harness {
         "claude" => run_claude(root, scenario),
+        "codex" => record_codex::run(root, scenario),
         "copilot" => record_copilot::run(root, scenario),
         "opencode" => record_opencode::run(root, scenario),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, copilot, opencode"
+            "unknown harness {harness:?}; known: claude, codex, copilot, opencode"
         )),
     }
 }
@@ -1111,7 +1113,7 @@ pub fn literals(
     literals
 }
 
-/// Writes the Harness events of the new transcript beside it, through `name`, the test in
+/// Writes the Harness events of the new recording beside it, through `name`, the test in
 /// `tests/<test>.rs` that pins them.
 pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());

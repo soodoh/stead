@@ -5,6 +5,7 @@
 #[path = "agy_reader/home.rs"]
 #[allow(dead_code)]
 mod agy_home;
+mod codex_home;
 mod impl_scan;
 #[allow(dead_code)]
 mod opencode_home;
@@ -26,10 +27,14 @@ use crate::session_checks::{check_growth, check_home};
 /// One entry per reader, which runs the checks on its pinned sessions. Add a new reader here,
 /// with [`check_reader_and_growth`] when it is a `GrowthCheck` and [`check_reader`] when it
 /// isn't.
-const READERS: &[fn() -> Checked] = &[agy, copilot, opencode, pi];
+const READERS: &[fn() -> Checked] = &[agy, codex, copilot, opencode, pi];
 
 fn agy() -> Checked {
     check_reader_and_growth(&agy_home::Home::pinned().reader())
+}
+
+fn codex() -> Checked {
+    check_reader(&codex_home::recorded())
 }
 
 fn copilot() -> Checked {
