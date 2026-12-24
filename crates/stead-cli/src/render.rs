@@ -12,6 +12,7 @@ mod filter_bar;
 pub(crate) mod folding;
 mod highlight;
 mod hyperlink;
+pub(crate) mod item_text;
 mod markdown;
 pub mod outline;
 mod popup;

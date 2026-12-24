@@ -12,6 +12,7 @@ use super::{App, Effect, Focus};
 use crate::render;
 use crate::render::conversation::{self, Placed};
 use crate::render::folding::BlockId;
+use crate::text::printable;
 
 /// The blocks on the screen, and one or more around them, in rows from the end of the conversation.
 struct Screen {
@@ -223,6 +224,24 @@ impl App {
         {
             self.set_open(block.id, !open);
         }
+    }
+
+    /// Puts what the block at the cursor says on the clipboard.
+    pub(super) fn copy_item(&mut self) -> Option<Effect> {
+        let block = self.block_at_cursor()?;
+        let Some(text) = conversation::text_of(&self.view(), &block.id) else {
+            self.inform("There is nothing to copy there".to_owned());
+            return None;
+        };
+        self.inform("Copied".to_owned());
+        // What is pasted into a terminal mustn't act on it.
+        Some(Effect::Copy(printable(&text)))
+    }
+
+    pub(super) fn copy_thread_id(&mut self) -> Option<Effect> {
+        let id = self.thread.as_ref()?.id.to_string();
+        self.inform("Copied the Thread id".to_owned());
+        Some(Effect::Copy(id))
     }
 
     /// Folds what the cursor is in: the block that has it, or else the innermost open one around.

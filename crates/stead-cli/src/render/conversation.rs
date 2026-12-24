@@ -15,9 +15,11 @@ use stead_protocol::thread_log::{
 };
 
 use super::folding::{
-    Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, thought_end,
+    Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, is_done,
+    thought_end,
 };
 use super::highlight::Colors;
+use super::item_text::item_text;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, plain};
 use super::subagents::Subagent;
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
@@ -143,6 +145,51 @@ pub(crate) fn open_blocks(view: &ViewState<'_>) -> Vec<(BlockId, Vec<ItemId>)> {
         (id, layout.inside(block, items))
     });
     open.collect()
+}
+
+/// What there is to copy of the block: what its item says, or what everything says that is folded
+/// into it.
+pub(crate) fn text_of(view: &ViewState<'_>, id: &BlockId) -> Option<String> {
+    let conversation = Conversation::new(view, 0);
+    let (layout, items) = (&conversation.layout, conversation.items);
+    let block = &layout.blocks[conversation.find(id)?];
+    let in_it: Vec<usize> = match &block.kind {
+        BlockKind::Worked {
+            work: _,
+            items,
+            open,
+        } => {
+            // The reply, and what else shows apart from it, has a block of its own outside.
+            let around = (Level::Turn, block.at);
+            let outside = layout.blocks.iter().filter(|it| {
+                open.is_some() && it.level == Level::Item && !it.around.contains(&around)
+            });
+            let outside: HashSet<usize> = outside.map(|it| it.at).collect();
+            let inside = items.iter().copied();
+            inside.filter(|at| !outside.contains(at)).collect()
+        }
+        BlockKind::Calls { run, .. } => run.clone(),
+        _ => vec![block.at],
+    };
+    let mut texts: Vec<String> = in_it
+        .iter()
+        .filter_map(|at| item_text(&items[*at]))
+        .collect();
+    // A Subagent's row shows what it reported too.
+    if let ItemKind::SubagentStarted { subagent_id, .. } = &items[block.at].kind
+        && block.level == Level::Item
+        && is_done(&items[block.at])
+    {
+        let mut own = items
+            .iter()
+            .rev()
+            .filter(|item| item.scope.as_ref() == Some(subagent_id));
+        texts.extend(own.find_map(|item| match &item.kind {
+            ItemKind::AssistantMessage { .. } => item_text(item),
+            _ => None,
+        }));
+    }
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
 /// The items in each finished Turn that is open.

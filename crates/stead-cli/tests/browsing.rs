@@ -219,3 +219,40 @@ fn a_thread_is_not_marked_read_while_its_head_cannot_be_seen() {
     wait_to_read(&mut driver);
     assert_eq!(marked_up_to(&steady, 62), [60, 62]);
 }
+
+#[test]
+fn y_copies_the_item_under_the_cursor_and_capital_y_the_thread_id() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let answer = "Use **this**:\n\n```sh\nmake\n```";
+    let bodies = vec![
+        user("u", "How do I build?"),
+        set_turn("u"),
+        started(),
+        text("r", "reasoning", "Look first."),
+        tool("c", "cargo build", "completed"),
+        append_output("c", "Finished\n"),
+        text("a", "assistant_message", answer),
+        completed("end"),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+
+    press(&mut driver, "y");
+    assert_shows(&driver, "Copied");
+    press(&mut driver, "ky");
+    // The folded work, with everything in it.
+    press(&mut driver, "kky");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "Y");
+    assert_shows(&driver, "Copied the Thread id");
+
+    assert_eq!(
+        driver.copied(),
+        [
+            answer,
+            "Look first.\n\ncargo build\nFinished",
+            "How do I build?",
+            THREAD,
+        ]
+    );
+}

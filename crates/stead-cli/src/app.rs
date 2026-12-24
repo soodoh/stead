@@ -100,6 +100,8 @@ pub enum Effect {
     Remember(Memory),
     /// Open this web address in the user's browser.
     OpenUrl(String),
+    /// Put this on the user's clipboard.
+    Copy(String),
     /// Leave the TUI.
     Exit(Exit),
 }
@@ -651,6 +653,11 @@ impl App {
     /// Tells the app that an [`Effect::Remember`] couldn't be carried out, for this reason.
     pub fn not_remembered(&mut self, reason: &str) {
         self.fail(format!("client-state.json can't be written: {reason}"));
+    }
+
+    /// Tells the app that an [`Effect::Copy`] couldn't be carried out, for this reason.
+    pub fn not_copied(&mut self, reason: &str) {
+        self.fail(format!("The clipboard can't be written: {reason}"));
     }
 
     /// Tells the app that an [`Effect::OpenUrl`] couldn't be carried out, for this reason.
@@ -1250,6 +1257,8 @@ impl App {
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),
+            Action::CopyItem => return self.copy_item().into_iter().collect(),
+            Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),
         }
         Vec::new()

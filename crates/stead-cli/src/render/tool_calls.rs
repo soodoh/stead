@@ -247,6 +247,24 @@ impl Call<'_> {
         self.summary_with(&self.changes(), width)
     }
 
+    /// The call in plain text: the command it runs or else what its row says, and the lines of
+    /// an edit.
+    pub(super) fn in_words(self) -> String {
+        let command = self.command();
+        let command = command.filter(|_| self.tool_kind == ToolKind::Command);
+        let head = command.map_or_else(
+            || {
+                let row = self.summary(usize::MAX);
+                row.line.spans.iter().map(|span| &*span.content).collect()
+            },
+            |command| command.trim().to_owned(),
+        );
+        let changes = self.changes().into_iter();
+        let changes = changes.map(|change| format!("{}{}", change.look().0, change.text));
+        let lines = std::iter::once(head).chain(changes);
+        lines.collect::<Vec<_>>().join("\n")
+    }
+
     /// The call on one row, where `changes` are those of an edit.
     fn summary_with(self, changes: &[Change], width: usize) -> Row {
         let title = one_line(self.title.trim());
