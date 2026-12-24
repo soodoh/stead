@@ -43,13 +43,16 @@ enum Input {
     Broken(ProtocolError),
     /// The log of this Thread changed.
     LogChanged(ThreadId),
+    /// The Environment index changed.
+    IndexChanged,
     /// The client closed its side of the connection, or all of it.
     Closed,
     /// The writer wrote what it was given last, or failed to.
     Written(io::Result<()>),
 }
 
-/// The open connections, which hear of every change to a Thread's log.
+/// The open connections, which hear of every change to a Thread's log and to the Environment
+/// index.
 #[derive(Clone, Default)]
 pub struct OpenConnections(Arc<Mutex<Registry>>);
 
@@ -67,6 +70,14 @@ impl OpenConnections {
                 // It fails only when the connection is closing.
                 let _ = inputs.send(Input::LogChanged(thread_id.clone()));
             }
+        }
+    }
+
+    /// Tells every session that the Environment index changed. It never blocks.
+    pub fn index_changed(&self) {
+        for (inputs, _) in self.registry().open.values() {
+            // It fails only when the connection is closing.
+            let _ = inputs.send(Input::IndexChanged);
         }
     }
 
@@ -165,7 +176,8 @@ impl Sessions {
         let upgrader = Arc::clone(&self.upgrader);
         let stream = Arc::new(stream);
         let (inputs, inbox) = mpsc::channel();
-        // Registered before the session reads any log, so it hears of every later change.
+        // Registered before the session reads any log or the index, so it hears of every later
+        // change.
         let registered = self
             .connections
             .register(inputs.clone(), Arc::clone(&stream));
@@ -341,8 +353,9 @@ fn run_session(
                 session.handle_frame(frame, clock());
             }
             // A client that closed its side is owed only what came before that.
-            Input::LogChanged(_) if reader == Reader::Done => {}
+            Input::LogChanged(_) | Input::IndexChanged if reader == Reader::Done => {}
             Input::LogChanged(thread_id) => session.thread_log_changed(&thread_id),
+            Input::IndexChanged => session.environment_index_changed(),
             Input::Broken(error) => {
                 tracing::warn!(%error, "a client broke the protocol");
                 reader = Reader::Done;

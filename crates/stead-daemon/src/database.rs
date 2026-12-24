@@ -23,12 +23,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior};
 use stead_protocol::stream::Epoch;
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, Ulid};
 
 pub mod dedupe;
+pub mod environment_index;
 pub mod harness_sessions;
 pub mod holders;
 mod identity;
@@ -104,8 +105,18 @@ impl From<io::Error> for OpenError {
 pub struct Changes {
     /// The Threads whose logs gained entries.
     pub logs: BTreeSet<ThreadId>,
+    /// Whether the Environment index changed.
+    pub index: bool,
     /// The Threads whose Harnesses were sent commands.
     pub outboxes: BTreeSet<ThreadId>,
+}
+
+impl Changes {
+    /// Whether clients have something new to resume from: a Thread's log or the Environment
+    /// index changed.
+    fn moved_a_cursor(&self) -> bool {
+        self.index || !self.logs.is_empty()
+    }
 }
 
 /// A transaction on the writer. It commits when the work it was handed to succeeds, and
@@ -153,7 +164,7 @@ impl Writer {
             changes: Changes::default(),
         };
         let result = work(&mut tx)?;
-        if tx.changes.logs.is_empty() {
+        if !tx.changes.moved_a_cursor() {
             tx.transaction.commit()?;
             return Ok((result, tx.changes));
         }
@@ -406,6 +417,13 @@ impl Drop for Reader<'_> {
         self.pool.idle().extend(self.connection.take());
         self.pool.returned.notify_one();
     }
+}
+
+/// The time in a column of Unix milliseconds.
+fn get_timestamp(row: &Row<'_>, column: usize) -> rusqlite::Result<Timestamp> {
+    let millis = row.get(column)?;
+    Timestamp::from_unix_millis(millis)
+        .ok_or(rusqlite::Error::IntegralValueOutOfRange(column, millis))
 }
 
 /// The path whose file name is `path`'s followed by `suffix`.

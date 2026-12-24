@@ -260,9 +260,12 @@ impl Recovery for Steady {
             &self.paths.progress_note(),
             &self.options.migrations,
             (self.options.clock)(),
-            move |Changes { logs, outboxes }| {
-                connections.logs_changed(logs);
-                for thread_id in outboxes {
+            move |changes: &Changes| {
+                connections.logs_changed(&changes.logs);
+                if changes.index {
+                    connections.index_changed();
+                }
+                for thread_id in &changes.outboxes {
                     notifier.command_accepted(thread_id);
                 }
             },

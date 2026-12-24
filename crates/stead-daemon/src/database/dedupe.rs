@@ -5,7 +5,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::request::{DEDUPE_WINDOW, Outcome};
 use stead_protocol::server::{DedupeKey, Principal, RecordedResponse};
 
-use super::{WriteTx, json};
+use super::{WriteTx, get_timestamp, json};
 
 /// The response recorded for `key`, however long ago.
 pub fn recorded(
@@ -20,10 +20,8 @@ pub fn recorded(
         .query_row(
             params![principal(key), key.client_request_id.to_string()],
             |row| {
-                let millis = row.get(0)?;
                 Ok(RecordedResponse {
-                    recorded_at: Timestamp::from_unix_millis(millis)
-                        .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, millis))?,
+                    recorded_at: get_timestamp(row, 0)?,
                     outcome: json::get(row, 1)?,
                 })
             },
