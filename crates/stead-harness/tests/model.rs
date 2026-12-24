@@ -164,6 +164,7 @@ fn all_anchor_kinds_serialize_as_kind_and_value() {
         (Anchor::agy_step_index("42"), "agy_step_index", "42"),
         (Anchor::acp_message_id("m-9"), "acp_message_id", "m-9"),
         (Anchor::codex_ordinal("7"), "codex_ordinal", "7"),
+        (Anchor::copilot_event_id("ev-3"), "copilot_event_id", "ev-3"),
         (
             Anchor::opencode_message_id("msg_1"),
             "opencode_message_id",

@@ -1,7 +1,7 @@
 //! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what
 //! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
-//! `codex`'s session files are recorded, in `record_codex.rs`, and `opencode` is recorded
-//! from its database, in `record_opencode.rs`.
+//! `codex`'s session files are recorded, in `record_codex.rs`, `copilot`'s in
+//! `record_copilot.rs`, and `opencode` is recorded from its database, in `record_opencode.rs`.
 //!
 //! Claude is driven through its adapter. The adapter writes everything that goes to the
 //! Harness, so a replay of the transcript must write the same bytes. The format is
@@ -24,6 +24,7 @@ use stead_harness::launch::HeadlessLaunchRequest;
 use uuid::Uuid;
 
 use crate::record_codex;
+use crate::record_copilot;
 use crate::record_opencode;
 use crate::scrub::{self, Literal};
 
@@ -125,16 +126,18 @@ const CLAUDE_ARGS: &[&str] = &[
     "You are a concise assistant. Work only in the current directory.",
 ];
 
-/// How long the Harness may stay silent before the recording is abandoned.
+/// How long a recording waits before it is abandoned: for Claude's and Codex's next line, and
+/// for each whole Copilot process or answer.
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     match harness {
         "claude" => run_claude(root, scenario),
         "codex" => record_codex::run(root, scenario),
+        "copilot" => record_copilot::run(root, scenario),
         "opencode" => record_opencode::run(root, scenario),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, codex, opencode"
+            "unknown harness {harness:?}; known: claude, codex, copilot, opencode"
         )),
     }
 }
@@ -187,12 +190,6 @@ fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
         "recorded_events_and_wire_bytes_match",
         &format!("{version}/{}", scenario.name),
     )
-}
-
-/// The environment variables that could appear on the wire, which is JSON: the UTF-8 ones.
-pub(crate) fn environment() -> impl Iterator<Item = (String, String)> {
-    std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 }
 
 /// The version `claude --version` reports, such as `2.1.348`.
@@ -441,6 +438,12 @@ fn forget_sessions(work: &Path) {
         // The working directory's name is unique to this recording, and so is this one.
         let _ = std::fs::remove_dir_all(config.join("projects").join(project_dir_name(work)));
     }
+}
+
+/// The environment variables that could appear on the wire, which is JSON: the UTF-8 ones.
+pub(crate) fn environment() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
 }
 
 /// What this machine would put on the wire: the working directory, the user's home and
