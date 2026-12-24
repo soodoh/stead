@@ -30,7 +30,7 @@ pub enum Rule {
 impl Rule {
     /// What is wrong, in words that hold nothing from the session.
     #[allow(dead_code)] // Only the `session_check` example prints it.
-    pub fn broken(self) -> &'static str {
+    pub fn description(self) -> &'static str {
         match self {
             Self::SubagentTurn => "a Subagent has a Turn",
             Self::TurnOrder => "Turns overlap, or one ends that never started",
@@ -87,8 +87,9 @@ pub fn check_home(reader: &dyn SessionReader) {
 }
 
 /// Checks that each Subagent's conversation comes back from only one session of a home, with
-/// the scope its parent's read gives it. The first check leaves out a Fork without a known fork
-/// point, because what it inherited can't be told from its own items.
+/// the scope its parent's read gives it, and that its parent tells it started it. The first leaves
+/// out a Fork without a known fork point, because what it inherited can't be told from its own
+/// items.
 #[derive(Default)]
 #[allow(dead_code)] // As `check_home`.
 pub struct HomeRules {
@@ -123,6 +124,8 @@ impl HomeRules {
         let events = try_read(reader, id, inherited)?;
         let scopes: BTreeSet<Option<SubagentScope>> =
             events.into_iter().map(|event| event.event.scope).collect();
+        // Every scope is noted even so, for the sessions that come after.
+        let mut broken = None;
         let parent = session.parent.as_ref();
         if let Some(subagent) = parent.and_then(|parent| parent.subagent.as_ref())
             && (scopes.contains(&None)
@@ -130,16 +133,16 @@ impl HomeRules {
         {
             let detail =
                 format!("{id} is a Subagent's session, but its events have the scopes {scopes:?}");
-            return Err(Broken::new(id, Rule::SubagentSession, detail));
+            broken = Some(Broken::new(id, Rule::SubagentSession, detail));
         }
         for scope in scopes.into_iter().flatten() {
             if let Some(other) = self.told_by.insert(scope.clone(), id.clone()) {
                 let detail =
                     format!("{other} and {id} both return the conversation of Subagent {scope}");
-                return Err(Broken::new(id, Rule::SubagentTwice, detail));
+                broken.get_or_insert_with(|| Broken::new(id, Rule::SubagentTwice, detail));
             }
         }
-        Ok(())
+        broken.map_or(Ok(()), Err)
     }
 
     /// What only shows once every session is added.

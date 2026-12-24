@@ -7,7 +7,9 @@
 //!
 //! `<harness>` is `agy`, `codex`, `copilot`, `opencode` or `pi`, and `home` is that Harness's
 //! own unless given. It reads every session that the reader lists and never writes to the home.
-//! What it prints holds no text, title, path or id of a session, so it can go into a PR. Add each
+//! What it prints holds no text, title, path or id of a session, so it can go into a PR. The one
+//! string it takes from a session is the wire type of an unrecognized record, and only when that
+//! looks like the name of a type. Add each
 //! quirk it turns up to the reader's tests as a made-up case, never as a copy of the real session.
 //!
 //! The entities and tags it counts are leads to look into, not failures: a Harness may store
@@ -34,10 +36,10 @@ use stead_harness::reader::{
     DiscoveredSession, FlagReason, GrowthCheck, ReaderError, SessionEvent, SessionReader,
 };
 use stead_harness::{
-    Anchor, ContentBlock, EventKind, NativeSessionId, SubagentOutcome, TurnOutcome,
+    Anchor, ContentBlock, EventKind, NativeSessionId, NoticeLevel, SubagentOutcome, TurnOutcome,
 };
 
-use session_checks::{Broken, HomeRules, anchors, growth_rule, session_rules};
+use session_checks::{Broken, HomeRules, growth_rule, session_rules};
 
 /// How many anchors of a session the rules read on from. Each takes a read of the session, so
 /// checking all of a long one would take hours.
@@ -69,7 +71,7 @@ pub const HARNESSES: &[Harness] = &[
     Harness {
         name: "opencode",
         default_home: || {
-            let data = variable("XDG_DATA_HOME").filter(|data| data.is_absolute());
+            let data = env_path("XDG_DATA_HOME").filter(|data| data.is_absolute());
             let data = data.or_else(|| Some(env::home_dir()?.join(".local/share")));
             Some(data?.join("opencode"))
         },
@@ -82,7 +84,7 @@ pub const HARNESSES: &[Harness] = &[
             let is_own = pi_home().as_ref() == Some(&home);
             let mut reader = PiReader::new(home);
             // The variable says where pi keeps the sessions of its own home only.
-            if let Some(dir) = variable("PI_CODING_AGENT_SESSION_DIR").filter(|_| is_own) {
+            if let Some(dir) = env_path("PI_CODING_AGENT_SESSION_DIR").filter(|_| is_own) {
                 reader = reader.with_session_dir(dir);
             }
             Reader::growing(reader)
@@ -91,11 +93,11 @@ pub const HARNESSES: &[Harness] = &[
 ];
 
 fn pi_home() -> Option<PathBuf> {
-    variable("PI_CODING_AGENT_DIR").or_else(|| Some(env::home_dir()?.join(".pi/agent")))
+    env_path("PI_CODING_AGENT_DIR").or_else(|| Some(env::home_dir()?.join(".pi/agent")))
 }
 
 /// The path in an environment variable that is set to something.
-fn variable(name: &str) -> Option<PathBuf> {
+fn env_path(name: &str) -> Option<PathBuf> {
     let value = env::var_os(name).filter(|value| !value.is_empty())?;
     Some(value.into())
 }
@@ -309,7 +311,7 @@ impl Summary {
             return;
         }
 
-        let anchors = anchors(&events);
+        let anchors = anchors_in_order(&events);
         self.over_anchor_limit += usize::from(anchors.len() > ANCHOR_LIMIT);
         let anchors = spread(anchors);
         let mut checks = vec![
@@ -328,7 +330,7 @@ impl Summary {
 
     fn breaks(&mut self, broken: Broken) {
         let rules = self.broken.entry(broken.session).or_default();
-        rules.insert(broken.rule.broken());
+        rules.insert(broken.rule.description());
     }
 
     /// Counts what the whole read of a session holds.
@@ -376,6 +378,11 @@ impl Summary {
                         self.errors.add(&[error]);
                     }
                 }
+                // Such as an error that agy records.
+                EventKind::Notice {
+                    level: NoticeLevel::Error,
+                    text,
+                } => self.errors.add(&[text]),
                 EventKind::Unrecognized { wire_type, .. } => {
                     self.unrecognized.add(type_name_of(wire_type.as_deref()));
                 }
@@ -430,7 +437,7 @@ impl fmt::Display for Summary {
         writeln!(f, "leads to look into, not failures:")?;
         writeln!(f, "  user messages: {}", self.user_messages)?;
         writeln!(f, "  Subagent results: {}", self.subagent_results)?;
-        writeln!(f, "  Turn and Subagent errors: {}", self.errors)
+        writeln!(f, "  errors: {}", self.errors)
     }
 }
 
@@ -440,9 +447,17 @@ fn guarded<T>(read: impl FnOnce() -> T) -> Option<T> {
     panic::catch_unwind(AssertUnwindSafe(read)).ok()
 }
 
+/// The anchors of the events, each once, in the order of the conversation.
+fn anchors_in_order(events: &[SessionEvent]) -> Vec<&Anchor> {
+    let mut seen = BTreeSet::new();
+    let anchors = events
+        .iter()
+        .filter_map(|event| event.event.anchor.as_ref());
+    anchors.filter(|&anchor| seen.insert(anchor)).collect()
+}
+
 /// At most [`ANCHOR_LIMIT`] of the anchors, spread over all of them, the first and last included.
-fn spread(anchors: BTreeSet<&Anchor>) -> Vec<&Anchor> {
-    let all: Vec<&Anchor> = anchors.into_iter().collect();
+fn spread(all: Vec<&Anchor>) -> Vec<&Anchor> {
     if all.len() <= ANCHOR_LIMIT {
         return all;
     }
@@ -463,7 +478,7 @@ fn type_name_of(wire_type: Option<&str>) -> String {
             part.starts_with(|c: char| c.is_ascii_alphabetic())
                 && part
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
         });
     if is_name {
         name.to_owned()
