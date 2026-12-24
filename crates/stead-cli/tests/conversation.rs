@@ -972,3 +972,27 @@ fn a_turns_changes_open_the_diff_and_a_link_opens_its_thread() {
     driver.wait_for(is_snapshot);
     assert_shows(&driver, "/ Review the diff ");
 }
+
+#[test]
+fn the_card_of_a_subagent_links_what_it_fetches_as_a_whole() {
+    let steady = FakeSteady::new();
+    // Half-width brackets take one column each.
+    let url = "https://a.dev/｢x｣";
+    let helper = json!({
+        "type": "subagent_started",
+        "subagent_id": "s",
+        "description": "Help",
+        "harness_ids": [],
+        "status": "in_progress",
+    });
+    let input = json!({ "url": url });
+    let fetch = call("t1", ("WebFetch", "read"), url, input, "in_progress");
+    let fetch = with(fetch, "scope", json!("s"));
+    let mut driver = open_log(&steady, [started(), create("h1", helper), fetch]);
+    driver.save_config("conversation.subagents = 'cards'");
+    let link = (
+        url.to_owned(),
+        "https://a.dev/%EF%BD%A2x%EF%BD%A3".to_owned(),
+    );
+    assert!(driver.links().contains(&link), "{:?}", driver.links());
+}

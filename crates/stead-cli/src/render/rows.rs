@@ -291,7 +291,7 @@ pub(super) fn cut_address(address: &str, style: Style, width: usize) -> Row {
 }
 
 /// One line of `text`, which has these `links`, cut off like [`cut`] has it.
-fn cut_linked(text: &str, links: Vec<Link>, style: Style, width: usize) -> Row {
+pub(super) fn cut_linked(text: &str, links: Vec<Link>, style: Style, width: usize) -> Row {
     let shown = truncate(text, width);
     // The ellipsis isn't part of the address it cuts.
     let whole = shown.trim_end_matches('…').width();
