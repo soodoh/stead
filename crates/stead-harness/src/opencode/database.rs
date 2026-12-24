@@ -19,6 +19,10 @@ use crate::sqlite;
 /// How long a read waits for a lock opencode holds.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The place of a message that 2.x's import dropped, so that only 1.x's rows hold it. No place in
+/// a 2.x session is negative, so no fork holds a copy of it.
+const DROPPED_SEQ: i64 = -1;
+
 pub(super) struct Database<'a> {
     connection: &'a Connection,
     /// Whether it has 1.x's tables, which 2.x keeps and no longer writes.
@@ -54,6 +58,20 @@ pub(super) struct Fork {
     pub(super) before: bool,
 }
 
+/// A message's row, before its data and parts are decoded.
+struct MessageRow {
+    id: String,
+    seq: i64,
+    created: i64,
+    updated: i64,
+    data: String,
+    /// Its type in 2.x's table, or `None` for a row of 1.x's.
+    kind: Option<String>,
+}
+
+/// The parts of one message: when the last of them changed, and each one's data.
+type Parts = (i64, Vec<String>);
+
 pub(super) struct Message {
     pub(super) id: String,
     /// Its place in its session.
@@ -73,6 +91,9 @@ pub(super) enum Body {
     /// sent it, but it holds the command's prompt for the Subagent rather than a message they
     /// wrote.
     Subtask,
+    /// What 1.x writes to compact a session after a step overflowed the model's context, before
+    /// its run goes on. It has no event.
+    OverflowCompaction,
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -97,6 +118,7 @@ pub(super) struct Assistant {
     pub(super) completed_at: Option<i64>,
     /// Why the step ended, such as `stop` or `tool-calls`.
     pub(super) finish: Option<String>,
+    /// Why it failed or was aborted, including a 1.x abort that only its `task` call records.
     pub(super) error: Option<Failure>,
     /// When the last call ended that failed with 1.x's words for one the user turned down.
     /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
@@ -105,6 +127,11 @@ pub(super) struct Assistant {
     /// user turned down, or, where 1.x's row shows that it was imported, one that failed or was
     /// aborted.
     pub(super) imported_stop: Option<ImportedStop>,
+    /// Set on a 1.x step that was cut off before it recorded why it ended: it has neither a
+    /// `finish` nor an error, and no context overflow explains that. A stop while opencode waits
+    /// to retry a request leaves one, and so does a stream that ends without a finish, after
+    /// which opencode goes on. Filled in once all of a session's messages are read.
+    pub(super) cut_off: bool,
 }
 
 /// What says when such an imported step ended.
@@ -124,6 +151,11 @@ impl Assistant {
             ImportedStop::ByCall => self.turned_down_at,
         }
     }
+}
+
+/// The imported stop of a step whose end 1.x's row dates.
+fn stop_dated_by_1x(turned_down_at: Option<i64>, failed: bool) -> Option<ImportedStop> {
+    (turned_down_at.is_some() || failed).then_some(ImportedStop::ByStep)
 }
 
 pub(super) struct Failure {
@@ -333,7 +365,8 @@ impl<'a> Database<'a> {
         })
     }
 
-    /// A session's own messages, in order, up to the one a staged revert starts at.
+    /// A session's own messages, in order, up to the one a staged revert starts at. A session
+    /// that 2.x imported also gets back, from 1.x's rows, what the import dropped.
     pub(super) fn messages(&self, session: &Session) -> Result<Vec<Message>, ReaderError> {
         let (messages, parts) = if session.is_v1 {
             (
@@ -351,18 +384,7 @@ impl<'a> Database<'a> {
             )
         };
 
-        let mut parts_of: BTreeMap<String, (i64, Vec<String>)> = BTreeMap::new();
-        for (message, updated, data) in self.rows(parts, params![session.id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
-            let (latest, parts) = parts_of.entry(message).or_default();
-            *latest = (*latest).max(updated);
-            parts.push(data);
-        }
+        let mut parts_of = self.parts(parts, params![session.id])?;
 
         let v1_step_ends = if session.is_v1 {
             BTreeMap::new()
@@ -370,18 +392,36 @@ impl<'a> Database<'a> {
             self.v1_step_ends(session)?
         };
 
-        let rows = self.rows(messages, params![session.id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ))
+        let mut rows = self.rows(messages, params![session.id], |row| {
+            Ok(MessageRow {
+                id: row.get(0)?,
+                seq: row.get(1)?,
+                created: row.get(2)?,
+                updated: row.get(3)?,
+                data: row.get(4)?,
+                kind: row.get(5)?,
+            })
         })?;
+        if !session.is_v1 {
+            for (row, parts) in self.dropped_by_import(session, &rows)? {
+                parts_of.insert(row.id.clone(), parts);
+                // The import keeps 1.x's order, by when a message was made.
+                let at = rows
+                    .iter()
+                    .position(|other| (other.created, &other.id) > (row.created, &row.id));
+                rows.insert(at.unwrap_or(rows.len()), row);
+            }
+        }
         let mut messages = Vec::new();
-        for (index, (id, seq, created, updated, data, kind)) in (0..).zip(rows) {
+        for (index, row) in (0..).zip(rows) {
+            let MessageRow {
+                id,
+                seq,
+                created,
+                updated,
+                data,
+                kind,
+            } = row;
             if session.revert.as_deref() == Some(id.as_str()) {
                 break;
             }
@@ -407,7 +447,17 @@ impl<'a> Database<'a> {
                     seq,
                     v2_body(kind, data, parts, v1_step_ends.contains_key(&id)),
                 ),
-                None => (index, v1_body(data, parts)),
+                None if session.is_v1 => (index, v1_body(data, parts)),
+                // What the import dropped. A step of it that stopped opencode reads as an
+                // imported one does.
+                None => {
+                    let mut body = v1_body(data, parts);
+                    if let Body::Assistant(step) = &mut body {
+                        step.imported_stop =
+                            stop_dated_by_1x(step.turned_down_at, step.error.is_some());
+                    }
+                    (seq, body)
+                }
             };
             messages.push(Message {
                 seq,
@@ -416,6 +466,9 @@ impl<'a> Database<'a> {
                 updated: updated.max(parts_updated),
                 body,
             });
+        }
+        if session.is_v1 {
+            mark_cut_off(&mut messages);
         }
         Ok(messages)
     }
@@ -441,6 +494,114 @@ impl<'a> Database<'a> {
             .into_iter()
             .filter_map(|(id, ended)| Some((id, ended?)))
             .collect())
+    }
+
+    fn parts(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<BTreeMap<String, Parts>, ReaderError> {
+        let mut parts_of: BTreeMap<String, Parts> = BTreeMap::new();
+        for (message, updated, data) in self.rows(sql, params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })? {
+            let (latest, parts) = parts_of.entry(message).or_default();
+            *latest = (*latest).max(updated);
+            parts.push(data);
+        }
+        Ok(parts_of)
+    }
+
+    /// What 2.x's import left out of an imported session's history, as 1.x's rows with their
+    /// parts, in order: a message that holds only a subtask, as a command such as `/review` sends
+    /// it, and the step that called `task` for it. `imported` is what 2.x's table holds.
+    ///
+    /// 2.x's revert deletes its own rows and leaves 1.x's. It takes all of a session from one
+    /// message on, so a row counts as dropped by the import only if 2.x still has the message
+    /// before it that the import keeps, if there is one.
+    fn dropped_by_import(
+        &self,
+        session: &Session,
+        imported: &[MessageRow],
+    ) -> Result<Vec<(MessageRow, Parts)>, ReaderError> {
+        if !self.has_v1 {
+            return Ok(Vec::new());
+        }
+        let mut commands = BTreeSet::new();
+        let mut compactions = BTreeSet::new();
+        for (message, kind) in self.rows(
+            "SELECT message_id, data ->> '$.type' FROM part WHERE session_id = ?1 \
+             AND CASE WHEN json_valid(data) THEN data ->> '$.type' END \
+             IN ('subtask', 'compaction')",
+            params![session.id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )? {
+            if kind == "subtask" {
+                commands.insert(message);
+            } else {
+                compactions.insert(message);
+            }
+        }
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ids = Value::from_iter(commands.iter().cloned()).to_string();
+        let mut parts_of = self.parts(
+            "SELECT message_id, time_updated, data FROM part WHERE session_id = ?1 \
+             AND message_id IN (SELECT id FROM message WHERE session_id = ?1 AND (\
+             id IN (SELECT value FROM json_each(?2)) OR \
+             CASE WHEN json_valid(data) THEN data ->> '$.parentID' END \
+             IN (SELECT value FROM json_each(?2)))) ORDER BY message_id, id",
+            params![session.id, ids],
+        )?;
+        let rows = self.rows(
+            "SELECT id, time_created, time_updated, data FROM message \
+             WHERE session_id = ?1 ORDER BY time_created, id",
+            params![session.id],
+            |row| {
+                Ok(MessageRow {
+                    id: row.get(0)?,
+                    seq: DROPPED_SEQ,
+                    created: row.get(1)?,
+                    updated: row.get(2)?,
+                    data: row.get(3)?,
+                    kind: None,
+                })
+            },
+        )?;
+
+        let kept: BTreeSet<&str> = imported.iter().map(|row| row.id.as_str()).collect();
+        let mut dropped = Vec::new();
+        // Whether 2.x still has the last message so far that the import keeps. Nothing comes
+        // before one that opened the session, and no revert can start at a dropped row.
+        let mut survives = true;
+        for row in rows {
+            // The import skips what it can't read.
+            let data: Value = serde_json::from_str(&row.data).unwrap_or_default();
+            let parts = parts_of.get(&row.id).map(|(_, parts)| parts.as_slice());
+            if is_dropped(&row.id, &data, parts.unwrap_or_default(), &commands) {
+                if survives {
+                    let (updated, mut parts) = parts_of.remove(&row.id).unwrap_or_default();
+                    parts.retain(|part| serde_json::from_str::<Value>(part).is_ok());
+                    dropped.push((row, (updated, parts)));
+                }
+                continue;
+            }
+            let is_kept = kept.contains(row.id.as_str());
+            // A row that the import never made says nothing of a revert: one for a message it
+            // can't read, for a compaction's summary, or for a request whose compaction failed.
+            let never_made =
+                data.is_null() || data["summary"] == true || compactions.contains(&row.id);
+            if is_kept || !never_made {
+                survives = is_kept;
+            }
+        }
+        Ok(dropped)
     }
 
     /// The place of a message in its 2.x session, if the session still has it.
@@ -528,6 +689,50 @@ struct Revert {
     message_id: String,
 }
 
+/// Whether 2.x's import leaves a 1.x message out for being part of a command that runs a
+/// Subagent. `commands` are the messages that hold a subtask. Such a message keeps its row if it
+/// also holds text that isn't ignored, a file, an agent or a compaction request.
+fn is_dropped(id: &str, data: &Value, parts: &[String], commands: &BTreeSet<String>) -> bool {
+    let mut parts = parts
+        .iter()
+        .filter_map(|part| serde_json::from_str::<Value>(part).ok());
+    match data["role"].as_str() {
+        Some("user") => {
+            commands.contains(id)
+                && !parts.any(|part| match part["type"].as_str() {
+                    Some("text") => part["ignored"] != true,
+                    Some("compaction" | "file" | "agent") => true,
+                    _ => false,
+                })
+        }
+        Some("assistant") => {
+            data["parentID"]
+                .as_str()
+                .is_some_and(|parent| commands.contains(parent))
+                && parts.any(|part| part["type"] == "tool" && part["tool"] == "task")
+        }
+        _ => false,
+    }
+}
+
+/// Marks the steps of a 1.x session that were cut off. A step that overflowed the context is
+/// stored the same way, and only the compaction that follows it tells it apart.
+fn mark_cut_off(messages: &mut [Message]) {
+    let mut overflowed = false;
+    for message in messages.iter_mut().rev() {
+        match &mut message.body {
+            Body::OverflowCompaction => overflowed = true,
+            Body::Assistant(step) => {
+                step.cut_off = !std::mem::take(&mut overflowed)
+                    && step.completed_at.is_some()
+                    && step.finish.is_none()
+                    && step.error.is_none();
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `data` as `T`, or the body that reports it as unknown.
 fn decode<T: DeserializeOwned>(kind: &str, data: &Value) -> Result<T, Body> {
     T::deserialize(data).map_err(|_| Body::Unknown {
@@ -584,7 +789,8 @@ fn completed_at(data: &Value) -> Option<i64> {
 /// The body of an assistant message: a step of the model's answer, or a command the user ran.
 /// 1.x stores a `!command` as a step that completed with neither `finish` nor `error` and holds
 /// only the shell call, and 2.x imports it in that shape. It reads as a 2.x shell command does,
-/// outside any Turn.
+/// outside any Turn. A 1.x step of the model's can be left in that shape too, but it starts with
+/// `step-start`, so it never comes here.
 fn assistant(step: Assistant) -> Body {
     if step.completed_at.is_some()
         && step.finish.is_none()
@@ -687,8 +893,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> B
                 // an error may be 2.x's own: it fails a step that it stops, also for a dismissed
                 // question, for which it keeps 1.x's words, and then writes a marker.
                 let imported_stop = if dated_by_1x {
-                    (turned_down_at.is_some() || step.error.is_some())
-                        .then_some(ImportedStop::ByStep)
+                    stop_dated_by_1x(turned_down_at, step.error.is_some())
                 } else {
                     (turned_down_at.is_some() && step.error.is_none())
                         .then_some(ImportedStop::ByCall)
@@ -696,6 +901,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> B
                 let step = Assistant {
                     turned_down_at,
                     imported_stop,
+                    cut_off: false,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
@@ -843,6 +1049,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             let mut files = Vec::new();
             let mut is_report = false;
             let mut is_subtask = false;
+            let mut is_overflow = false;
             for part in &parts {
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
@@ -851,33 +1058,44 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                     Some("file") => files.push(part.clone()),
                     Some("text") if part["synthetic"] == true => is_report |= is_task_report(part),
                     Some("subtask") => is_subtask = true,
+                    Some("compaction") => is_overflow |= part["overflow"] == true,
                     _ => {}
                 }
             }
             match content(texts.join("\n"), files) {
                 Body::Quiet if is_report => Body::Report,
                 Body::Quiet if is_subtask => Body::Subtask,
+                Body::Quiet if is_overflow => Body::OverflowCompaction,
                 body => body,
             }
         }
         Some("assistant") => match decode::<Step>("assistant", &data) {
             Ok(Step { summary: true, .. }) => Body::Quiet,
             Ok(step) => {
+                // Looked for before the parts are decoded, which drops it.
+                let by_the_model = parts.iter().any(|part| part["type"] == "step-start");
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
+                let error = step.error.map(|error| Failure {
+                    aborted: error.name == "MessageAbortedError",
+                    message: error.data["message"]
+                        .as_str()
+                        .map_or(error.name, str::to_owned),
+                });
+                let error = error.or_else(|| interrupted_subtask(step.finish.as_deref(), &parts));
                 let step = Assistant {
                     turned_down_at: turned_down_at(&data, &parts),
                     imported_stop: None,
+                    cut_off: false,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
-                    error: step.error.map(|error| Failure {
-                        aborted: error.name == "MessageAbortedError",
-                        message: error.data["message"]
-                            .as_str()
-                            .map_or(error.name, str::to_owned),
-                    }),
+                    error,
                 };
-                assistant(step)
+                if by_the_model {
+                    Body::Assistant(step)
+                } else {
+                    assistant(step)
+                }
             }
             Err(unknown) => unknown,
         },
@@ -911,6 +1129,24 @@ fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
             _ => None,
         })
         .max()
+}
+
+/// The abort that 1.x leaves unrecorded on the step that runs a command's Subagent. Interrupted
+/// during that call, as when its instance is disposed of, the step keeps `tool-calls` and no
+/// error, and only the call says `Cancelled`. After a call with another error opencode goes on,
+/// as it does when the Subagent is cancelled first.
+fn interrupted_subtask(finish: Option<&str>, parts: &[Part]) -> Option<Failure> {
+    let cancelled = parts.iter().any(|part| {
+        matches!(
+            part,
+            Part::Tool(Tool { name, state: ToolState::Failed(error), .. })
+                if name == "task" && error == "Cancelled"
+        )
+    });
+    (finish == Some("tool-calls") && cancelled).then(|| Failure {
+        aborted: true,
+        message: "Cancelled".to_owned(),
+    })
 }
 
 fn v1_part(part: Value) -> Option<Part> {

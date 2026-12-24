@@ -1,10 +1,17 @@
-//! The headless [`LaunchSpec`] for `claude -p`.
+//! The [`LaunchSpec`]s for `claude -p`, and what its one-shot prints.
 
+use std::path::Path;
+
+use serde::Deserialize;
 use uuid::Uuid;
 
 use super::modes;
 use crate::event::NativeSessionId;
-use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
+use crate::jsonl::{self, LineBuffer};
+use crate::launch::{
+    HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, LaunchSpec,
+    OneShotLaunchRequest, OutputError,
+};
 
 /// Flags every headless launch needs for the wire this adapter speaks.
 const WIRE_FLAGS: &[&str] = &[
@@ -17,6 +24,8 @@ const WIRE_FLAGS: &[&str] = &[
     "--verbose",
     "--include-partial-messages",
     "--replay-user-messages",
+    // Without it a Subagent's messages only hold its tool calls and results.
+    "--forward-subagent-text",
     // Without it Claude streams thinking blocks whose text is empty.
     "--thinking-display",
     "summarized",
@@ -56,24 +65,97 @@ pub(super) fn headless(
         )));
     }
 
-    let binary = request
-        .profile
-        .binary
-        .clone()
-        .unwrap_or_else(|| "claude".into());
-    let mut spec = LaunchSpec::new(binary, request.cwd.clone());
+    let mut spec = base(&request.cwd, &request.profile)?;
     // Claude lets the last repeated flag win, so a profile can't change the wire or the level.
-    spec.args.clone_from(&request.profile.extra_args);
     spec.args.extend(WIRE_FLAGS.iter().map(ToString::to_string));
     let mode = modes::name(request.access_level);
     spec.args
         .extend(["--permission-mode".to_owned(), mode.to_owned()]);
     spec.args.extend([flag.to_owned(), own_id.to_string()]);
-    spec.env.clone_from(&request.profile.env);
     // The question model holds Markdown, so a profile can't ask for another format.
     let (name, format) = QUESTION_PREVIEWS;
     spec.env.insert(name.to_owned(), format.to_owned());
-    if let Some(home) = &request.profile.home_dir {
+    Ok(spec)
+}
+
+/// Flags that keep a one-shot to answering its prompt: nothing set up for the project or the
+/// user, no tools, no commands and no session left behind.
+const ONE_SHOT_FLAGS: &[&str] = &[
+    "-p",
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+    "--safe-mode",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--tools",
+    "",
+];
+
+pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, LaunchError> {
+    let mut spec = base(&request.cwd, &request.profile)?;
+    spec.args
+        .extend(ONE_SHOT_FLAGS.iter().map(ToString::to_string));
+    // Claude would read a file that an `@` in the prompt names into it.
+    spec.env.insert(
+        "CLAUDE_CODE_DISABLE_FILE_MENTIONS".to_owned(),
+        "1".to_owned(),
+    );
+    // And would take one that starts with `/` for a command.
+    let prompt = if request.prompt.starts_with('/') {
+        format!(" {}", request.prompt)
+    } else {
+        request.prompt.clone()
+    };
+    spec.args.extend([
+        "--model".to_owned(),
+        request.model.clone(),
+        "--".to_owned(),
+        prompt,
+    ]);
+    Ok(spec)
+}
+
+/// The line that a one-shot prints.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename = "result")]
+struct OneShotResult {
+    #[serde(default)]
+    subtype: String,
+    #[serde(default)]
+    is_error: bool,
+    result: Option<String>,
+}
+
+pub(super) fn parse_one_shot(stdout: &[u8]) -> Result<String, OutputError> {
+    let mut lines = LineBuffer::default();
+    let mut complete = lines.push(stdout);
+    complete.push(lines.take());
+    let answer = complete
+        .iter()
+        .rev()
+        .filter_map(|line| OneShotResult::deserialize(jsonl::parse(line)?).ok())
+        .next()
+        .ok_or_else(|| OutputError::Malformed("it has no result".to_owned()))?;
+    let text = answer.result.unwrap_or_default().trim().to_owned();
+    // An API error is a `success` with `is_error` set, and the error as its text.
+    if answer.is_error || answer.subtype != "success" {
+        let error = Some(text).filter(|text| !text.is_empty());
+        return Err(OutputError::Failed(error.unwrap_or(answer.subtype)));
+    }
+    if text.is_empty() {
+        return Err(OutputError::Malformed("the answer has no text".to_owned()));
+    }
+    Ok(text)
+}
+
+/// What the profile sets. Its arguments come first.
+fn base(cwd: &Path, profile: &LaunchProfile) -> Result<LaunchSpec, LaunchError> {
+    let binary = profile.binary.clone().unwrap_or_else(|| "claude".into());
+    let mut spec = LaunchSpec::new(binary, cwd);
+    spec.args.clone_from(&profile.extra_args);
+    spec.env.clone_from(&profile.env);
+    if let Some(home) = &profile.home_dir {
         let home = home.to_str().ok_or_else(|| {
             LaunchError::InvalidRequest(format!("home directory {home:?} is not valid UTF-8"))
         })?;
