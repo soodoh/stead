@@ -2378,31 +2378,37 @@ fn a_subtask_command_that_2x_reverted_stays_gone() {
     }
 }
 
-/// Only what follows a command that opened the session can show that 2.x still has it.
+/// Nothing comes before a command that opened the session, so no revert has taken it back.
 #[test]
-fn an_imported_subtask_command_that_opened_the_session_is_told_unless_reverted() {
-    let (home, main) = imported_home();
-    home.execute(&format!(
-        "DELETE FROM session_part WHERE session_id = '{main}'; \
-         DELETE FROM session_message WHERE session_id = '{main}'"
-    ));
-    let time = 1_798_100_000_000_i64;
-    command_in_1x(&home, &main, "command", time);
-    run_a_subtask_in_1x(&home, &main, "ran", time + 1, None);
-    summarize_in_both(&home, &main, time + 3);
-    answer_in_both(&home, &main, "reviewed", time + 4);
+fn an_imported_subtask_command_that_opened_the_session_is_told() {
+    for interrupted in [false, true] {
+        let (home, main) = imported_home();
+        home.execute(&format!(
+            "DELETE FROM session_part WHERE session_id = '{main}'; \
+             DELETE FROM session_message WHERE session_id = '{main}'"
+        ));
+        let time = 1_798_100_000_000_i64;
+        command_in_1x(&home, &main, "command", time);
+        if interrupted {
+            run_a_subtask_in_1x(&home, &main, "stopped", time + 1, Some(CANCELLED));
+            // The prompt after it, which 2.x then reverts, so it has no row of 2.x's left.
+            say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+        } else {
+            run_a_subtask_in_1x(&home, &main, "ran", time + 1, None);
+            summarize_in_both(&home, &main, time + 3);
+            answer_in_both(&home, &main, "reviewed", time + 4);
+        }
 
-    let events = home.read(&main);
-    assert_eq!(outcomes(&events), [TurnOutcome::Completed]);
-    assert!(shape(&events).contains(&"tool_call_started".to_owned()));
-    check_home(&home.reader());
-
-    home.execute(&format!(
-        "DELETE FROM session_message WHERE session_id = '{main}'"
-    ));
-    assert_eq!(outcomes(&home.read(&main)), []);
-    assert_eq!(texts(&home.read(&main)), [""; 0]);
-    check_home(&home.reader());
+        let events = home.read(&main);
+        let outcome = if interrupted {
+            TurnOutcome::Interrupted
+        } else {
+            TurnOutcome::Completed
+        };
+        assert_eq!(outcomes(&events), [outcome]);
+        assert!(shape(&events).contains(&"tool_call_started".to_owned()));
+        check_home(&home.reader());
+    }
 }
 
 /// 2.x can have no row of its own after an interrupted command: the message before it then says
@@ -2483,7 +2489,8 @@ fn a_prompt_with_text_and_a_subtask_gets_back_the_step_the_import_dropped() {
     check_home(&home.reader());
 }
 
-/// The import skips a row that it can't read, so one doesn't flag an imported session.
+/// The import skips a message or a part that it can't read, so one neither flags an imported
+/// session nor says that a revert took back what follows it.
 #[test]
 fn an_unreadable_1x_row_leaves_an_imported_session_readable() {
     let (home, main) = imported_home();
@@ -2494,12 +2501,17 @@ fn an_unreadable_1x_row_leaves_an_imported_session_readable() {
          INSERT INTO part VALUES ('prt_bad', 'msg_bad', '{main}', {time}, {time}, 'not json')"
     ));
     command_in_1x(&home, &main, "command", time + 1);
+    home.execute(&format!(
+        "INSERT INTO part VALUES \
+         ('prt_worse', 'msg_command', '{main}', {time}, {time}, 'not json')"
+    ));
     run_a_subtask_in_1x(&home, &main, "ran", time + 2, None);
     summarize_in_both(&home, &main, time + 5);
     answer_in_both(&home, &main, "reviewed", time + 6);
 
     let events = home.read(&main);
     assert_eq!(texts(&events[before..]), ["reviewed"]);
+    assert!(shape(&events[before..]).contains(&"tool_call_started".to_owned()));
     check_home(&home.reader());
 }
 

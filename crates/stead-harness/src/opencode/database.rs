@@ -153,6 +153,11 @@ impl Assistant {
     }
 }
 
+/// The imported stop of a step whose end 1.x's row dates.
+fn stop_dated_by_1x(turned_down_at: Option<i64>, failed: bool) -> Option<ImportedStop> {
+    (turned_down_at.is_some() || failed).then_some(ImportedStop::ByStep)
+}
+
 pub(super) struct Failure {
     /// Whether it was interrupted rather than failed.
     pub(super) aborted: bool,
@@ -448,9 +453,8 @@ impl<'a> Database<'a> {
                 None => {
                     let mut body = v1_body(data, parts);
                     if let Body::Assistant(step) = &mut body {
-                        step.imported_stop = (step.turned_down_at.is_some()
-                            || step.error.is_some())
-                        .then_some(ImportedStop::ByStep);
+                        step.imported_stop =
+                            stop_dated_by_1x(step.turned_down_at, step.error.is_some());
                     }
                     (seq, body)
                 }
@@ -518,7 +522,7 @@ impl<'a> Database<'a> {
     ///
     /// 2.x's revert deletes its own rows and leaves 1.x's. It takes all of a session from one
     /// message on, so a row counts as dropped by the import only if 2.x still has the message
-    /// before it that the import keeps, or, for a row that opened the session, the one after it.
+    /// before it that the import keeps, if there is one.
     fn dropped_by_import(
         &self,
         session: &Session,
@@ -573,39 +577,30 @@ impl<'a> Database<'a> {
 
         let kept: BTreeSet<&str> = imported.iter().map(|row| row.id.as_str()).collect();
         let mut dropped = Vec::new();
-        // Whether 2.x still has the last message so far that the import keeps.
-        let mut before = None;
-        // What was dropped ahead of any such message.
-        let mut opening = Vec::new();
+        // Whether 2.x still has the last message so far that the import keeps. Nothing comes
+        // before one that opened the session, and no revert can start at a dropped row.
+        let mut survives = true;
         for row in rows {
             // The import skips what it can't read.
             let data: Value = serde_json::from_str(&row.data).unwrap_or_default();
             let parts = parts_of.get(&row.id).map(|(_, parts)| parts.as_slice());
             if is_dropped(&row.id, &data, parts.unwrap_or_default(), &commands) {
-                let parts = parts_of.remove(&row.id).unwrap_or_default();
-                match before {
-                    Some(true) => dropped.push((row, parts)),
-                    Some(false) => {}
-                    None => opening.push((row, parts)),
+                if survives {
+                    let (updated, mut parts) = parts_of.remove(&row.id).unwrap_or_default();
+                    parts.retain(|part| serde_json::from_str::<Value>(part).is_ok());
+                    dropped.push((row, (updated, parts)));
                 }
                 continue;
             }
             let is_kept = kept.contains(row.id.as_str());
-            // 2.x never has a row for a compaction's summary, nor for a request whose compaction
-            // failed, so those say nothing of a revert.
-            if !is_kept && (data["summary"] == true || compactions.contains(&row.id)) {
-                continue;
+            // A row that the import never made says nothing of a revert: one for a message it
+            // can't read, for a compaction's summary, or for a request whose compaction failed.
+            let never_made =
+                data.is_null() || data["summary"] == true || compactions.contains(&row.id);
+            if is_kept || !never_made {
+                survives = is_kept;
             }
-            if before.is_none() {
-                if is_kept {
-                    dropped.append(&mut opening);
-                } else {
-                    opening.clear();
-                }
-            }
-            before = Some(is_kept);
         }
-        dropped.append(&mut opening);
         Ok(dropped)
     }
 
@@ -898,8 +893,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> B
                 // an error may be 2.x's own: it fails a step that it stops, also for a dismissed
                 // question, for which it keeps 1.x's words, and then writes a marker.
                 let imported_stop = if dated_by_1x {
-                    (turned_down_at.is_some() || step.error.is_some())
-                        .then_some(ImportedStop::ByStep)
+                    stop_dated_by_1x(turned_down_at, step.error.is_some())
                 } else {
                     (turned_down_at.is_some() && step.error.is_none())
                         .then_some(ImportedStop::ByCall)
