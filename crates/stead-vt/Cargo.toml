@@ -14,5 +14,7 @@ publish = false
 # limit and the VT continuation that snapshots need. Go back to crates.io, and drop the source
 # exception in deny.toml, once a release has them.
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", version = "0.2.1", default-features = false, features = [
+    # Only for the setting that turns kitty graphics off. The library has them either way.
+    "kitty-graphics",
     "vendored",
 ] }

@@ -66,20 +66,37 @@ impl Emulator {
         terminal.set_scrollback_max_bytes(Some(usize::MAX))?;
         terminal.set_scrollback_max_lines(Some(MAX_SCROLLBACK_LINES))?;
         terminal.set_continuation_max_bytes(MAX_UNFINISHED_BYTES)?;
+        // Ignores kitty graphics, whose images a snapshot couldn't carry. The alternate screen
+        // takes the limit over from the primary one.
+        terminal.set_kitty_image_storage_limit(Some(0))?;
         Ok(Self { terminal })
     }
 
     /// Feeds the program's output to the emulator. A chunk can end anywhere, even inside an escape
     /// sequence or a character.
+    ///
+    /// A program can change the width itself, with `DECCOLM` once it has set mode 40. The emulator
+    /// is then no longer the size its owner last gave it.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.terminal.vt_write(bytes);
     }
 
     /// Changes the size of the screen. Soft-wrapped lines on the primary screen wrap again at the
-    /// new width. Fails, and changes nothing, when `cols` or `rows` is 0.
+    /// new width, also while a program is on the alternate screen or has autowrap off. Fails, and
+    /// changes nothing, when `cols` or `rows` is 0.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
+        // With autowrap off, libghostty-vt would cut the primary screen and its scrollback at the
+        // new width instead of wrapping their lines again.
+        let autowrap = self.terminal.mode(Mode::WRAPAROUND)?;
+        if !autowrap {
+            self.terminal.set_mode(Mode::WRAPAROUND, true)?;
+        }
         // Stead has no use for the size of a cell in pixels.
-        Ok(self.terminal.resize(cols, rows, 0, 0)?)
+        let resized = self.terminal.resize(cols, rows, 0, 0);
+        if !autowrap {
+            self.terminal.set_mode(Mode::WRAPAROUND, false)?;
+        }
+        Ok(resized?)
     }
 
     /// Takes a snapshot: opaque bytes that give a fresh emulator of the same size the same screen.
@@ -98,7 +115,9 @@ impl Emulator {
     /// - the character that `REP` would repeat;
     /// - the pointer shape (`OSC 22`) and whether the program wants Shift with the mouse
     ///   (`XTSHIFTESCAPE`);
-    /// - `OSC 133` prompt marks.
+    /// - `OSC 133` prompt marks;
+    /// - which characters `DECSCA` protects from erasing;
+    /// - that the program sent its output to the status line (`DECSASD`), which hides it.
     ///
     /// A soft-wrapped line that was partly erased since may not reflow after a replay, and joined
     /// emoji may change width in a row where the program turned grapheme clustering on or off

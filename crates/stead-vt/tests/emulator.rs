@@ -503,6 +503,19 @@ fn leaving_the_alternate_screen_with_another_mode_than_it_was_entered_with_is_un
     }
 }
 
+#[test]
+fn kitty_graphics_are_ignored_on_both_screens() {
+    // Placing an image would move the cursor past it.
+    let image = "\x1b_Ga=T,f=24,s=1,v=1,i=1,c=4,r=2;AAAA\x1b\\X";
+    for screen in ["", "\x1b[?1049h", "\x1bc", "\x1bc\x1b[?1049h"] {
+        let mut emulator = emulator(20, 4, format!("{screen}{image}").as_bytes());
+
+        let replayed = replay(&mut emulator, 20, 4);
+
+        assert_eq!(text(&replayed), "X", "after {screen:?}");
+    }
+}
+
 /// `count` coloured log lines, numbered from 0, each ending in a newline.
 fn log_lines(count: usize) -> Vec<u8> {
     let mut lines = String::new();
@@ -620,9 +633,32 @@ fn resizing_on_the_alternate_screen_reflows_the_primary_screen_behind_it() {
 }
 
 #[test]
+fn resizing_with_autowrap_off_still_reflows_the_primary_screen() {
+    // Programs such as lazygit turn autowrap off while they are on the alternate screen.
+    let mut emulator = emulator(
+        20,
+        4,
+        b"a line of 20 columns\x1b[?1049h\x1b[?7l\x1b[Heditor",
+    );
+
+    emulator.resize(10, 4).unwrap();
+    let replayed = replay(&mut emulator, 10, 4);
+    assert_eq!(text(&replayed), "editor");
+    assert!(!replayed.mode(Mode::WRAPAROUND).unwrap());
+
+    emulator.feed(b"\x1b[?7h\x1b[?1049l");
+    let replayed = replay(&mut emulator, 10, 4);
+    assert_eq!(text(&replayed), "a line of\n20 columns");
+
+    emulator.resize(20, 4).unwrap();
+    let replayed = replay(&mut emulator, 20, 4);
+    assert_eq!(text(&replayed), "a line of 20 columns");
+}
+
+#[test]
 fn a_size_without_cells_is_an_error_and_changes_nothing() {
     assert!(Emulator::new(0, 24).is_err());
-    let mut emulator = emulator(20, 3, b"text");
+    let mut emulator = emulator(20, 3, b"text\x1b[?7l");
     let before = emulator.snapshot().unwrap();
     assert!(emulator.resize(0, 3).is_err());
     assert!(emulator.resize(20, 0).is_err());
