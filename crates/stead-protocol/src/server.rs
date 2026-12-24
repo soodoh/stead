@@ -17,8 +17,9 @@
 //! - It answers a mutating request whose [`DedupeKey`] the [`DedupeStore`] has a response
 //!   for, recorded within [`DEDUPE_WINDOW`], with that response, and doesn't apply it.
 //! - It answers `subscribe` and `unsubscribe` itself, and delivers each subscription's
-//!   [stream](crate::stream), reading through the stream kind's cursor source, such as the
-//!   [`ThreadLogSource`], or, for a Terminal, through the [`TerminalSource`].
+//!   [stream](crate::stream), reading through the stream kind's cursor source, the
+//!   [`ThreadLogSource`] or the [`EnvironmentIndexSource`], or, for a Terminal, through the
+//!   [`TerminalSource`].
 //! - It answers `thread_log_page` itself, reading through the [`ThreadLogSource`].
 //! - It answers `terminal_resize` itself, and passes it and the client's input on to the
 //!   [`TerminalSource`].
@@ -28,7 +29,10 @@
 //! [`thread_log_changed`](ServerSession::thread_log_changed) on every session, and each
 //! session sends its subscribers the entries after the last cursor it sent them. So a
 //! subscriber gets every entry exactly once, however its resume and the live entries
-//! interleave. An item or entry too large for a frame is sent [cut
+//! interleave. The Environment index works the same way, through
+//! [`environment_index_changed`](ServerSession::environment_index_changed).
+//!
+//! An item or entry of a Thread's log that is too large for a frame is sent [cut
 //! short](crate::thread_log::limit), so it can't end the connection.
 //!
 //! A Terminal's bytes come from Steady core instead. While a View is attached, Steady core
@@ -37,8 +41,10 @@
 //! [`terminal_resync`](ServerSession::terminal_resync) when the Terminal's size changes.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use crate::codec::{Frame, MAX_STREAM_BYTES};
+use crate::environment_index::{INDEX_RETENTION, IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
 };
@@ -46,7 +52,8 @@ use crate::request::{
     DEDUPE_WINDOW, ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
 };
 use crate::stream::{
-    Cursor, Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
+    Cursor, EnvironmentIndexChange, EnvironmentIndexSnapshotChunk, EnvironmentIndexSnapshotEnd,
+    Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
     ThreadLogSnapshotEnd,
 };
 use crate::terminal::{TerminalId, TerminalSize};
@@ -57,8 +64,8 @@ use crate::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
 /// The default for [`ServerConfig::snapshot_chunk_bytes`]: 1 MiB.
 pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 
-/// How many entries the session reads from a cursor source at a time.
-const ENTRIES_PER_READ: usize = 256;
+/// How many events the session reads from a cursor source at a time.
+const EVENTS_PER_READ: usize = 256;
 
 /// What the server session needs to know about Steady and about the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,8 +78,8 @@ pub struct ServerConfig {
     pub capabilities: Capabilities,
     /// The listener the client connected through.
     pub listener: Listener,
-    /// How many bytes of items, as JSON, a Thread log snapshot's chunk or a page holds at most,
-    /// unless one item is larger on its own, and how many bytes of a Terminal's snapshot a binary
+    /// How many bytes of items or records, as JSON, a snapshot chunk or a page holds at most,
+    /// unless one is larger on its own, and how many bytes of a Terminal's snapshot a binary
     /// frame holds at most. [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] suits Steady; fixtures use less
     /// to show chunking.
     pub snapshot_chunk_bytes: usize,
@@ -219,6 +226,62 @@ pub trait ThreadLogSource {
     fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items>;
 }
 
+/// Where the Environment index stands, from its [`EnvironmentIndexSource`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentIndexHead {
+    /// The index's epoch and the seq of its last change, or 0 when there has been none.
+    pub cursor: Cursor,
+    /// The seq of the oldest change Steady still has, or one past the head when it has none.
+    /// A client that missed an older change can't resume.
+    pub retained_from_seq: u64,
+}
+
+/// One change to the Environment index, as its [`EnvironmentIndexSource`] recorded it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedIndexChange {
+    /// The change's position among all changes to the index, whatever their record kind. Seqs
+    /// start at 1 and have no gaps.
+    pub seq: u64,
+    /// When Steady made the change.
+    pub recorded_at: Timestamp,
+    /// The change.
+    pub change: IndexChange,
+}
+
+/// The whole Environment index at one point, from its [`EnvironmentIndexSource`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentIndexSnapshot {
+    /// The cursor of the last change the records include.
+    pub cursor: Cursor,
+    /// Every record.
+    pub records: IndexRecords,
+}
+
+/// Steady core's cursor source for the Environment index, which the session reads every
+/// index subscription through.
+///
+/// The session itself refuses to resume a client that missed a change recorded
+/// [`INDEX_RETENTION`] or longer ago, and sends it a snapshot. So Steady core may prune the
+/// changes that old, oldest first, whenever it likes, and must keep the newer ones.
+pub trait EnvironmentIndexSource {
+    /// Where the index stands, or `None` when Steady keeps no index, in which case the session
+    /// refuses to stream it.
+    fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead>;
+
+    /// Up to `limit` changes after `cursor`, in seq order and with no gaps, or as many as
+    /// there are. `None` when the index's epoch is no longer the cursor's, or a change after
+    /// the cursor has been pruned.
+    fn environment_index_changes_after(
+        &mut self,
+        cursor: &Cursor,
+        limit: usize,
+    ) -> Option<Vec<RecordedIndexChange>>;
+
+    /// A snapshot of the index, or `None` when Steady keeps none. It must include every change
+    /// that has been pruned, because the session catches up from its cursor.
+    fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot>;
+}
+
 /// One View of a Terminal, attached through one session. Two attaches never share an id, even
 /// under the same subscription id, so output meant for a View that has since detached can't
 /// reach the one that took its place.
@@ -300,7 +363,7 @@ enum State {
 /// An open subscription.
 #[derive(Debug)]
 enum Subscription {
-    ThreadLog(ThreadLogSubscription),
+    Resumable(ResumableSubscription),
     Terminal(TerminalSubscription),
 }
 
@@ -311,13 +374,22 @@ struct TerminalSubscription {
     terminal_id: TerminalId,
 }
 
-/// An open Thread log subscription.
-#[derive(Debug)]
-struct ThreadLogSubscription {
-    thread_id: ThreadId,
-    /// How many of the last items a snapshot holds, or `None` for all of them.
-    tail: Option<u32>,
-    /// The cursor of the last thing sent, a snapshot's end or an entry, or `None` when the
+/// What a resumable subscription streams.
+#[derive(Clone, Debug)]
+enum Source {
+    ThreadLog {
+        thread_id: ThreadId,
+        /// How many of the last items a snapshot holds, or `None` for all of them.
+        tail: Option<u32>,
+    },
+    EnvironmentIndex,
+}
+
+/// An open subscription to a stream that resumes from a cursor.
+#[derive(Clone, Debug)]
+struct ResumableSubscription {
+    source: Source,
+    /// The cursor of the last thing sent, a snapshot's end or an event, or `None` when the
     /// subscription needs a snapshot.
     sent: Option<Cursor>,
 }
@@ -336,7 +408,12 @@ pub struct ServerSession<S> {
 
 impl<S> ServerSession<S>
 where
-    S: BuildMismatchPolicy + DedupeStore + RequestHandler + ThreadLogSource + TerminalSource,
+    S: BuildMismatchPolicy
+        + DedupeStore
+        + RequestHandler
+        + ThreadLogSource
+        + EnvironmentIndexSource
+        + TerminalSource,
 {
     /// Starts a session for a new connection. The server speaks first, so its
     /// `server_hello` is already waiting in [`poll_output`](Self::poll_output).
@@ -397,17 +474,16 @@ where
     /// the change, and the session sends each subscriber to that log what it hasn't seen.
     /// A call with nothing new sends nothing.
     pub fn thread_log_changed(&mut self, thread_id: &ThreadId) {
-        let subscribers: Vec<SubscriptionId> = self
-            .subscriptions
-            .iter()
-            .filter(|(_, subscription)| {
-                matches!(subscription, Subscription::ThreadLog(log) if &log.thread_id == thread_id)
-            })
-            .map(|(&subscription_id, _)| subscription_id)
-            .collect();
-        for subscription_id in subscribers {
-            self.catch_up(subscription_id);
-        }
+        self.source_changed(
+            |source| matches!(source, Source::ThreadLog { thread_id: it, .. } if it == thread_id),
+        );
+    }
+
+    /// Tells the session that the Environment index has changed, as
+    /// [`thread_log_changed`](Self::thread_log_changed) does for a Thread's log. Steady core
+    /// calls it on every session after committing the change.
+    pub fn environment_index_changed(&mut self) {
+        self.source_changed(|source| matches!(source, Source::EnvironmentIndex));
     }
 
     /// Sends `view` the live output of its Terminal, which follows what the View was sent last.
@@ -485,7 +561,7 @@ where
             RequestBody::Subscribe {
                 subscription_id,
                 stream,
-            } => return self.subscribe(id, subscription_id, stream),
+            } => return self.subscribe(id, subscription_id, stream, now),
             RequestBody::Unsubscribe { subscription_id } => {
                 match self.subscriptions.remove(&subscription_id) {
                     Some(subscription) => {
@@ -551,13 +627,19 @@ where
             client_request_id,
         };
         match self.steady.recorded_response(&key) {
-            Some(recorded) if within_dedupe_window(recorded.recorded_at, now) => recorded.outcome,
+            Some(recorded) if within(DEDUPE_WINDOW, recorded.recorded_at, now) => recorded.outcome,
             _ => self.steady.handle_request(principal, body, Some(key), now),
         }
     }
 
     /// Answers a `subscribe` request, then starts delivering the stream.
-    fn subscribe(&mut self, id: u64, subscription_id: SubscriptionId, stream: Stream) {
+    fn subscribe(
+        &mut self,
+        id: u64,
+        subscription_id: SubscriptionId,
+        stream: Stream,
+        now: Timestamp,
+    ) {
         if self.subscriptions.contains_key(&subscription_id) {
             return self.respond(
                 id,
@@ -567,47 +649,79 @@ where
                 ),
             );
         }
-        let (thread_id, cursor, tail) = match stream {
+        // Without a cursor it can resume from, the subscription starts with a snapshot.
+        let subscription = match stream {
             Stream::ThreadLog {
                 thread_id,
                 cursor,
                 tail,
-            } => (thread_id, cursor, tail),
+            } => self
+                .steady
+                .thread_log_head(&thread_id)
+                .map(|head| ResumableSubscription {
+                    source: Source::ThreadLog { thread_id, tail },
+                    sent: cursor
+                        .filter(|cursor| can_resume(cursor, &head.cursor, head.retained_from_seq)),
+                })
+                .ok_or((ErrorCode::UnknownThread, "there is no such Thread")),
+            Stream::EnvironmentIndex { cursor } => self
+                .steady
+                .environment_index_head()
+                .map(|head| ResumableSubscription {
+                    source: Source::EnvironmentIndex,
+                    sent: cursor.filter(|cursor| {
+                        can_resume(cursor, &head.cursor, head.retained_from_seq)
+                            && self.missed_index_changes_are_recent(cursor, now)
+                    }),
+                })
+                .ok_or((
+                    ErrorCode::UnknownStream,
+                    "this Steady keeps no Environment index",
+                )),
             Stream::Terminal { terminal_id, size } => {
                 return self.attach_terminal(id, subscription_id, terminal_id, size);
             }
-            Stream::Unsupported => {
-                return self.respond(
-                    id,
-                    request_error(
-                        ErrorCode::UnknownStream,
-                        "this build doesn't know the stream type",
-                    ),
-                );
+            Stream::Unsupported => Err((
+                ErrorCode::UnknownStream,
+                "this build doesn't know the stream type",
+            )),
+        };
+        match subscription {
+            Ok(subscription) => {
+                self.respond(id, Outcome::Result(ResponseBody::Subscribed));
+                self.subscriptions
+                    .insert(subscription_id, Subscription::Resumable(subscription));
+                self.catch_up(subscription_id);
             }
-        };
-        let Some(head) = self.steady.thread_log_head(&thread_id) else {
-            return self.respond(
-                id,
-                request_error(ErrorCode::UnknownThread, "there is no such Thread"),
-            );
-        };
-        // Without a cursor it can resume from, the subscription starts with a snapshot.
-        let sent = cursor.filter(|cursor| {
-            cursor.epoch == head.cursor.epoch
-                && cursor.seq <= head.cursor.seq
-                && cursor.seq.saturating_add(1) >= head.retained_from_seq
-        });
-        self.respond(id, Outcome::Result(ResponseBody::Subscribed));
-        self.subscriptions.insert(
-            subscription_id,
-            Subscription::ThreadLog(ThreadLogSubscription {
-                thread_id,
-                tail,
-                sent,
-            }),
-        );
-        self.catch_up(subscription_id);
+            Err((code, message)) => self.respond(id, request_error(code, message)),
+        }
+    }
+
+    /// Whether every change to the Environment index after `cursor` is within
+    /// [`INDEX_RETENTION`]. The first one is the oldest.
+    fn missed_index_changes_are_recent(&mut self, cursor: &Cursor, now: Timestamp) -> bool {
+        self.steady
+            .environment_index_changes_after(cursor, 1)
+            .is_some_and(|missed| {
+                missed
+                    .iter()
+                    .all(|change| within(INDEX_RETENTION, change.recorded_at, now))
+            })
+    }
+
+    /// Catches up every subscription whose source `has_changed`.
+    fn source_changed(&mut self, has_changed: impl Fn(&Source) -> bool) {
+        let subscribers: Vec<SubscriptionId> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, subscription)| {
+                matches!(subscription, Subscription::Resumable(it) if has_changed(&it.source))
+            })
+            .map(|(&subscription_id, _)| subscription_id)
+            .collect();
+        for subscription_id in subscribers {
+            self.catch_up(subscription_id);
+        }
     }
 
     /// Answers a `thread_log_page` request.
@@ -621,15 +735,18 @@ where
         before: &ItemId,
         limit: u32,
     ) -> Outcome {
-        let Some(Subscription::ThreadLog(log)) = self.subscriptions.get(&subscription_id) else {
+        let Some(Subscription::Resumable(ResumableSubscription {
+            source: Source::ThreadLog { thread_id, .. },
+            sent,
+        })) = self.subscriptions.get(&subscription_id)
+        else {
             return request_error(
                 ErrorCode::UnknownSubscription,
                 "no Thread log is subscribed to under this id",
             );
         };
-        let items = log
-            .sent
-            .and_then(|sent| self.steady.thread_log_items_at(&log.thread_id, &sent))
+        let items = sent
+            .and_then(|sent| self.steady.thread_log_items_at(thread_id, &sent))
             .unwrap_or_default();
         let Some(at) = items.as_slice().iter().position(|item| &item.id == before) else {
             return request_error(ErrorCode::UnknownItem, "the Thread log has no such item");
@@ -692,111 +809,155 @@ where
             .is_some_and(|terminal| terminal.view == view)
     }
 
-    /// Sends a Thread log subscription every entry after the last cursor it was sent, starting
-    /// with a snapshot when it has no cursor to resume from or that cursor's epoch has gone.
+    /// Sends a resumable subscription every event after the last cursor it was sent, starting
+    /// with a snapshot when it has no cursor to resume from or that cursor can no longer resume.
     ///
-    /// It sends at most one snapshot per call, so a cursor source whose snapshots and
-    /// entries disagree about the epoch can't keep it looping; the next call tries again.
+    /// It sends at most one snapshot per call, so a cursor source whose snapshots and events
+    /// disagree about the epoch can't keep it looping; the next call tries again.
     fn catch_up(&mut self, subscription_id: SubscriptionId) {
+        let Some(Subscription::Resumable(subscription)) = self.subscriptions.get(&subscription_id)
+        else {
+            return;
+        };
+        let mut subscription = subscription.clone();
+        let source = &subscription.source;
         let mut snapshot_sent = false;
-        while let Some(Subscription::ThreadLog(subscription)) =
-            self.subscriptions.get_mut(&subscription_id)
-        {
-            let thread_id = subscription.thread_id.clone();
-            let tail = subscription.tail;
+        loop {
             let Some(sent) = subscription.sent else {
                 if snapshot_sent {
-                    return;
+                    break;
                 }
                 snapshot_sent = true;
-                match self.steady.thread_log_snapshot(&thread_id) {
-                    Some(snapshot) => {
-                        let sent = self.send_snapshot(subscription_id, snapshot, tail);
-                        self.subscriptions.insert(
-                            subscription_id,
-                            Subscription::ThreadLog(ThreadLogSubscription {
-                                thread_id,
-                                tail,
-                                sent: Some(sent),
-                            }),
-                        );
-                    }
-                    // Steady no longer has the Thread, so there is nothing to deliver.
-                    None => {
-                        self.subscriptions.remove(&subscription_id);
-                    }
+                subscription.sent = self.send_snapshot(subscription_id, source);
+                if subscription.sent.is_none() {
+                    // Steady no longer has what it streams, so there is nothing to deliver.
+                    self.subscriptions.remove(&subscription_id);
+                    return;
                 }
                 continue;
             };
-            let Some(entries) =
-                self.steady
-                    .thread_log_entries_after(&thread_id, &sent, ENTRIES_PER_READ)
-            else {
-                // The log's storage was replaced, so the subscription starts over.
-                subscription.sent = None;
-                continue;
-            };
-            let complete = entries.len() < ENTRIES_PER_READ;
-            let mut last = sent;
-            for entry in entries {
-                last.seq = entry.seq;
-                self.send(ControlFrame::ThreadLogEntry(Box::new(ThreadLogEntry {
-                    subscription_id,
-                    cursor: last,
-                    entry: cut_entry(entry),
-                })));
-            }
-            if let Some(Subscription::ThreadLog(subscription)) =
-                self.subscriptions.get_mut(&subscription_id)
-            {
-                subscription.sent = Some(last);
-            }
-            if complete {
-                return;
+            match self.send_events_after(subscription_id, source, sent) {
+                Some((last, count)) => {
+                    subscription.sent = Some(last);
+                    if count < EVENTS_PER_READ {
+                        break;
+                    }
+                }
+                // The storage was replaced or pruned, so the subscription starts over.
+                None => subscription.sent = None,
             }
         }
+        self.subscriptions
+            .insert(subscription_id, Subscription::Resumable(subscription));
     }
 
-    /// Sends the last `tail` items of `snapshot`, or all of them, in chunks, then its end, and
-    /// returns its cursor.
+    /// Sends up to [`EVENTS_PER_READ`] of the events after `sent`, and returns the cursor of
+    /// the last one and how many there were. `None` when `sent` can't be resumed from.
+    fn send_events_after(
+        &mut self,
+        subscription_id: SubscriptionId,
+        source: &Source,
+        sent: Cursor,
+    ) -> Option<(Cursor, usize)> {
+        let mut last = sent;
+        let count = match source {
+            Source::ThreadLog { thread_id, .. } => {
+                let entries =
+                    self.steady
+                        .thread_log_entries_after(thread_id, &sent, EVENTS_PER_READ)?;
+                let count = entries.len();
+                for entry in entries {
+                    last.seq = entry.seq;
+                    self.send(ControlFrame::ThreadLogEntry(Box::new(ThreadLogEntry {
+                        subscription_id,
+                        cursor: last,
+                        entry: cut_entry(entry),
+                    })));
+                }
+                count
+            }
+            Source::EnvironmentIndex => {
+                let changes = self
+                    .steady
+                    .environment_index_changes_after(&sent, EVENTS_PER_READ)?;
+                let count = changes.len();
+                for RecordedIndexChange { seq, change, .. } in changes {
+                    last.seq = seq;
+                    self.send(ControlFrame::EnvironmentIndexChange(
+                        EnvironmentIndexChange {
+                            subscription_id,
+                            cursor: last,
+                            change,
+                        },
+                    ));
+                }
+                count
+            }
+        };
+        Some((last, count))
+    }
+
+    /// Sends a snapshot of `source` in chunks, then its end, and returns its cursor. `None`
+    /// when Steady no longer has the source. For a tail window of a Thread's log, the snapshot
+    /// holds only the last items.
     ///
-    /// An item larger than the chunk budget goes in a chunk of its own, cut short if it is
-    /// too large even for that.
+    /// An item or record larger than the chunk budget goes in a chunk of its own. An item is cut
+    /// short if it is too large even for that. A record isn't: one whose JSON alone is over
+    /// [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) can't be sent.
     fn send_snapshot(
         &mut self,
         subscription_id: SubscriptionId,
-        snapshot: ThreadLogSnapshot,
-        tail: Option<u32>,
-    ) -> Cursor {
-        let before_the_tail =
-            tail.map_or(0, |tail| snapshot.items.len().saturating_sub(tail as usize));
+        source: &Source,
+    ) -> Option<Cursor> {
         let budget = self.config.snapshot_chunk_bytes;
-        let mut chunks: Vec<Vec<Item>> = Vec::new();
-        let mut chunk_bytes = 0;
-        for item in snapshot.items.into_iter().skip(before_the_tail) {
-            let (item, item_bytes) = cut_item(item, MAX_SENT_LEN);
-            match chunks.last_mut() {
-                Some(chunk) if chunk_bytes + item_bytes <= budget => chunk.push(item),
-                _ => {
-                    chunks.push(vec![item]);
-                    chunk_bytes = 0;
+        match source {
+            Source::ThreadLog { thread_id, tail } => {
+                let ThreadLogSnapshot { cursor, items } =
+                    self.steady.thread_log_snapshot(thread_id)?;
+                let before_the_tail =
+                    tail.map_or(0, |tail| items.len().saturating_sub(tail as usize));
+                let items = items
+                    .into_iter()
+                    .skip(before_the_tail)
+                    .map(|item| cut_item(item, MAX_SENT_LEN));
+                for items in chunks(items, budget) {
+                    self.send(ControlFrame::ThreadLogSnapshotChunk(
+                        ThreadLogSnapshotChunk {
+                            subscription_id,
+                            items,
+                        },
+                    ));
                 }
-            }
-            chunk_bytes += item_bytes;
-        }
-        for items in chunks {
-            self.send(ControlFrame::ThreadLogSnapshotChunk(
-                ThreadLogSnapshotChunk {
+                self.send(ControlFrame::ThreadLogSnapshotEnd(ThreadLogSnapshotEnd {
                     subscription_id,
-                    items,
-                },
-            ));
+                    cursor,
+                }));
+                Some(cursor)
+            }
+            Source::EnvironmentIndex => {
+                let EnvironmentIndexSnapshot { cursor, records } =
+                    self.steady.environment_index_snapshot()?;
+                let records = records.into_iter().map(|record| {
+                    let len = json_len(&record);
+                    (record, len)
+                });
+                for records in chunks(records, budget) {
+                    self.send(ControlFrame::EnvironmentIndexSnapshotChunk(
+                        EnvironmentIndexSnapshotChunk {
+                            subscription_id,
+                            records,
+                        },
+                    ));
+                }
+                self.send(ControlFrame::EnvironmentIndexSnapshotEnd(
+                    EnvironmentIndexSnapshotEnd {
+                        subscription_id,
+                        cursor,
+                    },
+                ));
+                Some(cursor)
+            }
         }
-        self.send(ControlFrame::ThreadLogSnapshotEnd(ThreadLogSnapshotEnd {
-            subscription_id,
-            cursor: snapshot.cursor,
-        }));
-        snapshot.cursor
     }
 
     fn respond(&mut self, id: u64, outcome: Outcome) {
@@ -839,8 +1000,15 @@ fn terminal(
 ) -> Option<&TerminalSubscription> {
     match subscriptions.get(&subscription_id)? {
         Subscription::Terminal(terminal) => Some(terminal),
-        Subscription::ThreadLog(_) => None,
+        Subscription::Resumable(_) => None,
     }
+}
+
+/// How many bytes `record` takes as JSON.
+fn json_len(record: &IndexRecord) -> usize {
+    serde_json::to_vec(record)
+        .expect("a record always encodes")
+        .len()
 }
 
 fn request_error(code: ErrorCode, message: &str) -> Outcome {
@@ -850,9 +1018,35 @@ fn request_error(code: ErrorCode, message: &str) -> Outcome {
     })
 }
 
-/// Whether a response recorded at `recorded_at` still answers a repeat at `now`. A
-/// response recorded in the future, after the clock stepped back, still does.
-fn within_dedupe_window(recorded_at: Timestamp, now: Timestamp) -> bool {
+/// Whether a stream at `head`, which still has its events from `retained_from_seq` on, can
+/// resume from `cursor`.
+fn can_resume(cursor: &Cursor, head: &Cursor, retained_from_seq: u64) -> bool {
+    cursor.epoch == head.epoch
+        && cursor.seq <= head.seq
+        && cursor.seq.saturating_add(1) >= retained_from_seq
+}
+
+/// Splits `values`, which each come with the bytes they take as JSON, into chunks of at most
+/// `budget` bytes, or of one larger value.
+fn chunks<T>(values: impl Iterator<Item = (T, usize)>, budget: usize) -> Vec<Vec<T>> {
+    let mut chunks: Vec<Vec<T>> = Vec::new();
+    let mut chunk_bytes = 0;
+    for (value, value_bytes) in values {
+        match chunks.last_mut() {
+            Some(chunk) if chunk_bytes + value_bytes <= budget => chunk.push(value),
+            _ => {
+                chunks.push(vec![value]);
+                chunk_bytes = 0;
+            }
+        }
+        chunk_bytes += value_bytes;
+    }
+    chunks
+}
+
+/// Whether something recorded at `recorded_at` is less than `window` old at `now`. Something
+/// recorded in the future, after the clock stepped back, is.
+fn within(window: Duration, recorded_at: Timestamp, now: Timestamp) -> bool {
     let age = i128::from(now.unix_millis()) - i128::from(recorded_at.unix_millis());
-    age < DEDUPE_WINDOW.as_millis() as i128
+    age < window.as_millis() as i128
 }

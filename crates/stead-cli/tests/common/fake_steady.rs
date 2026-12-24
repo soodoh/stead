@@ -1,10 +1,10 @@
 //! A scripted fake Steady: `stead-protocol`'s server session over in-memory storage.
 //!
 //! A test seeds it, connects to it with [`FakeSteady::client`] (in memory) or through a Unix
-//! socket ([`FakeSteady::listen`]), appends to Thread logs while clients watch, and asserts
-//! on the [requests](FakeSteady::requests) it received.
+//! socket ([`FakeSteady::listen`]), appends to Thread logs and changes Environment index
+//! records while clients watch, and asserts on the [requests](FakeSteady::requests) it received.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -20,11 +20,13 @@ use serde_json::Value;
 use stead_cli::build;
 use stead_client::{Backoff, Client, ClientConfig, Connection};
 use stead_protocol::codec::{Frame, length_prefixed};
+use stead_protocol::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestError};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, Listener, Output, Principal, RecordedResponse, RequestHandler, ServerConfig,
+    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
+    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
     ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
     ThreadLogSnapshot, ThreadLogSource,
 };
@@ -37,29 +39,8 @@ use stead_protocol::{ControlFrame, Nonce, Timestamp};
 use super::PATIENCE;
 
 pub const ENVIRONMENT_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-/// The epoch of every Thread log.
+/// The epoch of every Thread log and of the Environment index.
 const EPOCH: &str = "01KCRT0000EP0CH00000000001";
-
-/// The Environment index records a test seeded, keyed by kind and key.
-///
-/// The protocol has no index stream yet (#111), so clients can't subscribe to them. Until it
-/// does, they reach a client only through [`FakeSteady::respond_with`].
-#[derive(Default)]
-pub struct IndexRecords(BTreeMap<(String, String), Value>);
-
-impl IndexRecords {
-    pub fn get(&self, kind: &str, key: &str) -> Option<&Value> {
-        self.0.get(&(kind.to_owned(), key.to_owned()))
-    }
-
-    /// The key and record of every record of `kind`, in key order.
-    pub fn of_kind<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = (&'a str, &'a Value)> {
-        self.0
-            .iter()
-            .filter(move |((of, _), _)| of == kind)
-            .map(|((_, key), record)| (key.as_str(), record))
-    }
-}
 
 type Responder = Box<dyn FnMut(&RequestBody, &IndexRecords) -> Option<Outcome> + Send>;
 
@@ -68,6 +49,8 @@ type Responder = Box<dyn FnMut(&RequestBody, &IndexRecords) -> Option<Outcome> +
 struct Storage {
     thread_logs: HashMap<ThreadId, Vec<Entry>>,
     index: IndexRecords,
+    /// Every change made to `index`, numbered from seq 1.
+    index_changes: Vec<RecordedIndexChange>,
     responders: Vec<Responder>,
     recorded_responses: HashMap<DedupeKey, RecordedResponse>,
     requests: Vec<Request>,
@@ -189,6 +172,34 @@ impl ThreadLogSource for Core {
     }
 }
 
+impl EnvironmentIndexSource for Core {
+    fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
+        Some(EnvironmentIndexHead {
+            cursor: end_of_index(&self.lock().index_changes),
+            retained_from_seq: 1,
+        })
+    }
+
+    fn environment_index_changes_after(
+        &mut self,
+        cursor: &Cursor,
+        limit: usize,
+    ) -> Option<Vec<RecordedIndexChange>> {
+        let storage = self.lock();
+        let changes = storage.index_changes.iter();
+        let after = changes.filter(|change| change.seq > cursor.seq);
+        (cursor.epoch == epoch()).then(|| after.take(limit).cloned().collect())
+    }
+
+    fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot> {
+        let storage = self.lock();
+        Some(EnvironmentIndexSnapshot {
+            cursor: end_of_index(&storage.index_changes),
+            records: storage.index.clone(),
+        })
+    }
+}
+
 fn epoch() -> Epoch {
     Epoch(EPOCH.parse().unwrap())
 }
@@ -198,6 +209,14 @@ fn end_of(entries: &[Entry]) -> Cursor {
     Cursor {
         epoch: epoch(),
         seq: entries.last().map_or(0, |entry| entry.seq),
+    }
+}
+
+/// The cursor of the last of the Environment index's `changes`.
+fn end_of_index(changes: &[RecordedIndexChange]) -> Cursor {
+    Cursor {
+        epoch: epoch(),
+        seq: changes.last().map_or(0, |change| change.seq),
     }
 }
 
@@ -421,13 +440,41 @@ impl FakeSteady {
         self.shared.core.lock().thread_logs.remove(thread_id);
     }
 
-    /// Upserts an Environment index record. See [`IndexRecords`] for how clients see it.
-    pub fn seed_index_record(&self, kind: &str, key: &str, record: Value) {
-        let mut storage = self.shared.core.lock();
-        storage
-            .index
-            .0
-            .insert((kind.to_owned(), key.to_owned()), record);
+    /// Upserts an Environment index record, and delivers the change to the index's
+    /// subscribers.
+    pub fn upsert_index_record(&self, kind: &str, key: &str, value: Value) {
+        self.change_index(IndexChange::Upsert {
+            record: IndexRecord {
+                kind: kind.to_owned(),
+                key: key.to_owned(),
+                value,
+            },
+        });
+    }
+
+    /// Deletes an Environment index record, and delivers the change to the index's
+    /// subscribers.
+    pub fn delete_index_record(&self, kind: &str, key: &str) {
+        self.change_index(IndexChange::Delete {
+            kind: kind.to_owned(),
+            key: key.to_owned(),
+        });
+    }
+
+    fn change_index(&self, change: IndexChange) {
+        {
+            let mut storage = self.shared.core.lock();
+            let seq = end_of_index(&storage.index_changes).seq + 1;
+            storage.index.apply(change.clone());
+            storage.index_changes.push(RecordedIndexChange {
+                seq,
+                recorded_at: now(),
+                change,
+            });
+        }
+        for (served, _) in lock(&self.shared.connections).iter().flatten() {
+            served.drive(ServerSession::environment_index_changed);
+        }
     }
 
     /// Answers the next request equal to `body` with `outcome`, once.
