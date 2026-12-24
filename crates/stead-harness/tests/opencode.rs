@@ -4669,12 +4669,7 @@ fn a_1x_prompt_whose_run_was_stopped_redoing_a_compaction_ends_as_the_compaction
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
         let time = now();
-        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-        answer_in_1x(&home, &main, "answered", time + 1);
-        // The user asked for a compaction and stopped it, so 1.x still has it to do.
-        let part = json!({"type": "compaction", "auto": false});
-        send_part_in_1x(&home, &main, "compact", time + 10, &part);
-        summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, None, None);
+        stop_an_asked_compaction_in_1x(&home, &main, time);
         say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
         summarize_in_1x(&home, &main, ("again", "next"), time + 21, None, error);
         set_1x_updated(&home, time);
@@ -4817,6 +4812,48 @@ fn a_1x_report_whose_run_only_redid_a_compaction_leaves_the_session_idle() {
     assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
     assert!(!is_listed_as_being_written(&home, &main));
     check_home(&home.reader());
+}
+
+/// The run that started a compaction itself goes on, also when the user asks for another one
+/// before its summary step is made.
+#[test]
+fn a_1x_compaction_asked_for_while_an_automatic_one_started_leaves_its_turn_whole() {
+    // Whether the automatic one is done again, in the run of a later prompt.
+    for redone in [false, true] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        answer_in_1x(&home, &main, "filled", time + 1);
+        let part = json!({"type": "compaction", "auto": true});
+        send_part_in_1x(&home, &main, "compact", time + 10, &part);
+        let mut parent = "compact";
+        if redone {
+            summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, None, None);
+            say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
+            parent = "next";
+        }
+        let part = json!({"type": "compaction", "auto": false});
+        send_part_in_1x(&home, &main, "asked", time + 21, &part);
+        let finish = Some("stop");
+        summarize_in_1x(&home, &main, ("again", parent), time + 22, finish, None);
+        set_1x_updated(&home, time);
+        if redone {
+            assert!(is_listed_as_being_written(&home, &main));
+        }
+
+        add_synthetic_to_1x(&home, &main, "continue", time + 24, "Continue");
+        answer_in_1x(&home, &main, "answer", time + 25);
+        let events = home.read(&main);
+        let expected = if redone {
+            vec![vec!["filled"], vec!["answer"]]
+        } else {
+            vec![vec!["filled", "answer"]]
+        };
+        assert_eq!(texts_by_turn(&events[before..]), expected, "{redone}");
+        check_home(&home.reader());
+    }
 }
 
 /// The redone summary step is one that 1.x made after the step it died in.

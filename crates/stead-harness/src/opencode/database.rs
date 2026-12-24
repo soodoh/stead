@@ -107,7 +107,8 @@ pub(super) enum Body {
     /// its run goes on. It has no event.
     OverflowCompaction,
     /// The summary step of a 1.x compaction that the user asked for, done again in the run of a
-    /// later prompt or report. That run ends with it, without answering. It has no event.
+    /// later prompt or report. That run ends with it, without answering. It tells nothing of its
+    /// own.
     RedoneCompaction {
         /// The message its run took it on.
         parent: String,
@@ -516,9 +517,11 @@ impl<'a> Database<'a> {
             v1_rows = self.v1_rows(session, reverted_from.as_ref().map(|from| from.id.as_str()))?;
         }
         let mut messages: Vec<Message> = Vec::new();
-        // The 1.x requests so far for a compaction that the user asked for, and whether the
-        // latest request for any is one of them, which is the one 1.x does again.
+        // The 1.x requests so far for a compaction that the user asked for. And the messages
+        // that aren't requests and came when the latest request was one of those: a run that
+        // takes such a message does that compaction again, if it wrote no summary.
         let mut asked_compactions = BTreeSet::new();
+        let mut sent_after_asked = BTreeSet::new();
         let mut latest_is_asked = false;
         for (index, row) in rows.into_iter().enumerate() {
             let MessageRow {
@@ -561,22 +564,23 @@ impl<'a> Database<'a> {
                         if latest_is_asked {
                             asked_compactions.insert(id.clone());
                         }
+                    } else if latest_is_asked {
+                        sent_after_asked.insert(id.clone());
                     }
-                    let is_summary = data["summary"] == true;
-                    let parent = data["parentID"].as_str();
-                    let body = if is_summary
-                        && parent.is_some_and(|parent| asked_compactions.contains(parent))
-                    {
+                    let parent = data["parentID"]
+                        .as_str()
+                        .filter(|_| data["summary"] == true)
+                        .map(str::to_owned);
+                    let body = match parent {
                         // Such a compaction is part of no Turn, however its summary step ended.
-                        Body::Quiet
-                    } else if is_summary
-                        && latest_is_asked
-                        && let Some(ended_at) = run_end_after_summary(&data)
-                    {
-                        let parent = parent.unwrap_or_default().to_owned();
-                        Body::RedoneCompaction { parent, ended_at }
-                    } else {
-                        v1_body(data, parts)
+                        Some(parent) if asked_compactions.contains(&parent) => Body::Quiet,
+                        Some(parent)
+                            if sent_after_asked.contains(&parent)
+                                && let Some(ended_at) = run_end_after_summary(&data) =>
+                        {
+                            Body::RedoneCompaction { parent, ended_at }
+                        }
+                        _ => v1_body(data, parts),
                     };
                     (i64::try_from(index).unwrap_or(i64::MAX), body)
                 }
@@ -944,8 +948,8 @@ fn is_asked_compaction(part: &Value) -> bool {
     part["type"] == "compaction" && part["auto"] == false
 }
 
-/// When a 1.x summary step ended, if it wrote its summary with a finish that stops a run whose
-/// last message is the step's parent. opencode goes on after the others.
+/// When a 1.x summary step ended, if it wrote its summary. Not if it finished to call a tool or
+/// for an unknown reason, as opencode then goes on.
 fn run_end_after_summary(data: &Value) -> Option<i64> {
     let finish = data["finish"].as_str()?;
     let stops = data["error"].is_null() && !["tool-calls", "unknown"].contains(&finish);
