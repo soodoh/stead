@@ -3593,6 +3593,25 @@ fn a_1x_subtask_command_sent_while_a_step_answered_stays_in_its_turn() {
 }
 
 #[test]
+fn a_1x_subtask_command_that_opencode_died_before_running_leaves_no_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    // Long enough ago that the session isn't being written.
+    let time = now() - 24 * 60 * 60 * 1000;
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    let step = json!({"role": "assistant", "finish": "stop", "time": {"created": time + 1}});
+    say_in_1x(&home, &main, "working", time + 1, &step);
+    command_in_1x(&home, &main, "command", time + 2);
+    set_1x_updated(&home, time);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+    check_home(&home.reader());
+}
+
+#[test]
 fn a_1x_subtask_command_that_nothing_answers_after_a_stopped_step_leaves_no_turn_open() {
     for outcome in stopped_outcomes() {
         let home = Home::recorded(V1);
