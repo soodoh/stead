@@ -427,7 +427,8 @@ impl Teller<'_> {
                                 // An answer ends the Turn, unless the prompt only joined the run
                                 // of a step that failed and nothing answers it, or it is a command
                                 // that the answer's run goes on to. The last clause ends a Turn
-                                // that kept a prompt nothing answers.
+                                // whose last step was cut off, or that kept a prompt nothing
+                                // answers.
                                 None => {
                                     abandoned
                                         || answered

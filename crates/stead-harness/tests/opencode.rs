@@ -2594,8 +2594,8 @@ fn a_1x_report_that_came_during_a_step_that_stopped_opencode_leaves_the_turn_ove
     check_home(&home.reader());
 }
 
-/// The outcomes of the two kinds of step that stop opencode: one whose call the user rejected,
-/// and one that the model's API failed.
+/// The outcomes of two kinds of step that stop opencode: one whose call the user rejected, and
+/// one that the model's API failed.
 fn stopped_outcomes() -> [TurnOutcome; 2] {
     let error = "Overloaded".to_owned();
     [TurnOutcome::Interrupted, TurnOutcome::Failed { error }]
@@ -3212,6 +3212,51 @@ fn a_1x_turn_that_the_user_stopped_during_a_retry_wait_ends_at_the_next_prompt()
         [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
     check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_step_that_only_called_the_shell_before_the_user_stopped_a_retry_wait_is_no_command() {
+    // What the call is left with, by whether it was over when the user stopped.
+    for call_state in [
+        json!({"status": "completed", "input": {"command": "ls"}, "output": "notes.txt"}),
+        json!({"status": "error", "input": {"command": "ls"}, "error": "Tool execution aborted"}),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        let step =
+            json!({"role": "assistant", "time": {"created": time + 1, "completed": time + 5}});
+        // A step of the model's starts with `step-start`, which a `!command` has none of.
+        let start = json!({"type": "step-start"});
+        let call =
+            json!({"type": "tool", "tool": "bash", "callID": "call_cut", "state": call_state});
+        home.execute(&format!(
+            "INSERT INTO message VALUES ('msg_stopped', '{main}', {time} + 1, {time} + 1, '{step}'); \
+             INSERT INTO part VALUES \
+             ('prt_stopped_0', 'msg_stopped', '{main}', {time}, {time}, '{start}'), \
+             ('prt_stopped_1', 'msg_stopped', '{main}', {time}, {time}, '{call}')"
+        ));
+
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+        assert!(!is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+
+        say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+        answer_in_1x(&home, &main, "answer", time + 11);
+        let events = home.read(&main);
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [vec!["first"], vec!["next"]]
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Interrupted, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
 }
 
 #[test]

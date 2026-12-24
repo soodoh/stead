@@ -613,7 +613,8 @@ fn completed_at(data: &Value) -> Option<i64> {
 /// The body of an assistant message: a step of the model's answer, or a command the user ran.
 /// 1.x stores a `!command` as a step that completed with neither `finish` nor `error` and holds
 /// only the shell call, and 2.x imports it in that shape. It reads as a 2.x shell command does,
-/// outside any Turn.
+/// outside any Turn. A 1.x step of the model's can be left in that shape too, but it starts with
+/// `step-start`, so it never comes here.
 fn assistant(step: Assistant) -> Body {
     if step.completed_at.is_some()
         && step.finish.is_none()
@@ -896,6 +897,8 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
         Some("assistant") => match decode::<Step>("assistant", &data) {
             Ok(Step { summary: true, .. }) => Body::Quiet,
             Ok(step) => {
+                // Looked for before the parts are decoded, which drops it.
+                let by_the_model = parts.iter().any(|part| part["type"] == "step-start");
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
                 let step = Assistant {
                     turned_down_at: turned_down_at(&data, &parts),
@@ -911,7 +914,11 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                             .map_or(error.name, str::to_owned),
                     }),
                 };
-                assistant(step)
+                if by_the_model {
+                    Body::Assistant(step)
+                } else {
+                    assistant(step)
+                }
             }
             Err(unknown) => unknown,
         },
