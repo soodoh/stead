@@ -37,7 +37,7 @@ fn look_back(messages: &[Message]) -> (Option<(usize, &Body)>, Option<i64>) {
     let mut waiting = None;
     for (index, message) in messages.iter().enumerate().rev() {
         match turn_part(message) {
-            Some(body) if is_prompt(body) || matches!(body, Body::Report) => {
+            Some(body) if awaits_answer(body) => {
                 waiting = waiting.max(Some(message.created));
             }
             Some(body) => return (Some((index, body)), waiting),
@@ -75,11 +75,16 @@ pub(super) enum OpenTurn {
 }
 
 /// The Turn that the run of a compaction asked for at `asked_at` had going, if it had one, going
-/// by the `messages` before its summary step. It did if it took the request while it was still
-/// going, or if a prompt or report was left unanswered. Not one left by a run that was over when
-/// the compaction was asked for, nor one sent during a step that failed or whose call the user
-/// turned down, as that ended its run.
-pub(super) fn open_turn_at_compaction(messages: &[Message], asked_at: i64) -> Option<OpenTurn> {
+/// by the `messages` before its summary step, which the run took on the message `parent`. It did if
+/// it took the request while it was still going, or if a prompt or report was left unanswered. Not
+/// one left by a run that was over when the compaction was asked for, nor one sent during a step
+/// that failed or whose call the user turned down, as that ended its run, unless that prompt or
+/// report is the `parent`: it then started this run.
+pub(super) fn open_turn_at_compaction(
+    messages: &[Message],
+    asked_at: i64,
+    parent: &str,
+) -> Option<OpenTurn> {
     let unanswered = OpenTurn::Unanswered { completes: false };
     let (last, waiting) = look_back(messages);
     let Some((index, Body::Assistant(step))) = last else {
@@ -95,8 +100,8 @@ pub(super) fn open_turn_at_compaction(messages: &[Message], asked_at: i64) -> Op
     let summarized = after
         .iter()
         .take_while(|message| {
-            let sent = is_prompt(&message.body) || matches!(message.body, Body::Report);
-            !(sent && step.completed_at.is_some_and(|end| message.created >= end))
+            !(awaits_answer(&message.body)
+                && step.completed_at.is_some_and(|end| message.created >= end))
         })
         .filter_map(|message| match message.body {
             Body::SummaryInRun { ended_at } => Some(ended_at),
@@ -121,8 +126,18 @@ pub(super) fn open_turn_at_compaction(messages: &[Message], asked_at: i64) -> Op
             return Some(unanswered);
         }
         // A step that failed, or whose call the user turned down, ended its run.
-        let goes_on = step.error.is_none() && step.turned_down_at.is_none();
-        return goes_on.then_some(OpenTurn::Answered);
+        let ended_its_run = step.error.is_some() || step.turned_down_at.is_some();
+        // So did one that recorded no end, as opencode died in it. A summary step taken after any
+        // of these on a prompt or report is of a run that this one started, even if it is dated
+        // before the step ended.
+        let started_a_run = (ended_its_run || step.completed_at.is_none())
+            && after
+                .iter()
+                .any(|message| message.id == parent && awaits_answer(&message.body));
+        if started_a_run {
+            return Some(unanswered);
+        }
+        return (!ended_its_run).then_some(OpenTurn::Answered);
     }
     // The step stopped short of an answer. A prompt sent before its run was last seen was left
     // with it, unless the compaction was asked for while it still ran. One that recorded no end
@@ -144,6 +159,11 @@ pub(super) fn last_prompt(messages: &[Message]) -> Option<i64> {
 /// though it is told without a user message.
 fn is_prompt(body: &Body) -> bool {
     matches!(body, Body::User(_) | Body::Subtask)
+}
+
+/// Whether a message is one that a run answers: a prompt or a report.
+fn awaits_answer(body: &Body) -> bool {
+    is_prompt(body) || matches!(body, Body::Report)
 }
 
 /// Whether a message is a prompt or a step of the answer to one.
@@ -203,12 +223,22 @@ fn is_woken<'a>(step: &Assistant, later: impl Iterator<Item = &'a Message>) -> b
                 .is_some_and(|next| matches!(next.body, Body::Assistant(_)))
 }
 
-/// Whether no step answers a prompt sent at `sent`, which only joined the run of a step that
-/// stopped opencode at `end`. `later` is what follows the prompt.
-fn is_unanswered<'a>(end: i64, sent: i64, mut later: impl Iterator<Item = &'a Message>) -> bool {
-    let answer_or_past =
-        later.find(|next| matches!(next.body, Body::Assistant(_)) || next.created >= end);
-    sent < end && !answer_or_past.is_some_and(|next| matches!(next.body, Body::Assistant(_)))
+/// Whether no step follows a prompt sent at `sent`, which only joined the run of `stopped`, a step
+/// that stopped opencode at `end`. `later` is what follows the prompt.
+fn is_unanswered<'a>(
+    stopped: &Assistant,
+    end: i64,
+    sent: i64,
+    mut later: impl Iterator<Item = &'a Message>,
+) -> bool {
+    let is_step = |next: &Message| match next.body {
+        Body::Assistant(_) => true,
+        // A failed step ended its run, so a compaction after it is of one that the prompt started.
+        Body::CompactionEnd { .. } => stopped.error.is_some(),
+        _ => false,
+    };
+    let step_or_past = later.find(|next| is_step(next) || next.created >= end);
+    sent < end && !step_or_past.is_some_and(is_step)
 }
 
 /// Whether `message` is a prompt, or a command that runs a Subagent, that 1.x got while it wrote
@@ -565,8 +595,10 @@ impl Teller<'_> {
                 let ends = woken
                     || match next_in_turn {
                         Some(next) if is_prompt(&next.body) => {
-                            let next_unanswered = run_end
-                                .is_some_and(|end| is_unanswered(end, next.created, later.clone()));
+                            let next_unanswered =
+                                last_step.zip(run_end).is_some_and(|(step, end)| {
+                                    is_unanswered(step, end, next.created, later.clone())
+                                });
                             // A prompt sent after the user turned a call down starts a Turn of
                             // its own, even before the step ended, if a step answers it.
                             match last_step.and_then(|step| step.turned_down_at) {

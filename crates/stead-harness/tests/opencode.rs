@@ -4913,6 +4913,117 @@ fn a_1x_compaction_stopped_during_a_call_and_redone_leaves_the_next_prompt_a_tur
     }
 }
 
+/// How the run before a prompt's own was over by the time the prompt's run made its first step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RunBefore {
+    /// Its step has the error named, and the prompt is dated before it records that it ended.
+    StepFailed(&'static str),
+    /// The same for the summary step of a compaction that the user asked for during a call.
+    SummaryFailed(&'static str),
+    /// opencode died before its answer recorded that it ended, and the user asked for a compaction
+    /// before that, or once opencode ran again.
+    DiedAnswering { asked_after: bool },
+}
+
+/// The user sends the next prompt as soon as a run is over, and it starts a run of its own. That
+/// one does the compaction asked for earlier, so the prompt's Turn ends as the compaction does.
+#[test]
+fn a_1x_compaction_redone_for_a_prompt_sent_as_the_run_before_it_ended_is_of_the_prompts_turn() {
+    use RunBefore::{DiedAnswering, StepFailed, SummaryFailed};
+
+    let failed = |name| match name {
+        "APIError" => TurnOutcome::Failed {
+            error: "Overloaded".to_owned(),
+        },
+        _ => TurnOutcome::Interrupted,
+    };
+    for (run_before, first) in [
+        (
+            StepFailed("MessageAbortedError"),
+            failed("MessageAbortedError"),
+        ),
+        (StepFailed("APIError"), failed("APIError")),
+        (
+            SummaryFailed("MessageAbortedError"),
+            failed("MessageAbortedError"),
+        ),
+        (SummaryFailed("APIError"), failed("APIError")),
+        (DiedAnswering { asked_after: false }, TurnOutcome::Completed),
+        (DiedAnswering { asked_after: true }, TurnOutcome::Completed),
+    ] {
+        for (finish, error, outcome) in summary_endings() {
+            let case = format!("{run_before:?}, {finish:?}, {error:?}");
+            let home = Home::recorded(V1);
+            let (main, _) = home.main_and_child();
+            let before = home.read(&main).len();
+            let time = now();
+            let user = json!({"role": "user"});
+            let sent = match run_before {
+                StepFailed(name) => {
+                    say_in_1x(&home, &main, "first", time, &user);
+                    let step = json!({
+                        "role": "assistant",
+                        "error": {"name": name, "data": {"message": "Overloaded"}},
+                        "time": {"created": time + 1, "completed": time + 10},
+                    });
+                    say_in_1x(&home, &main, "stopped", time + 1, &step);
+                    ask_for_compaction_in_1x(&home, &main, "compact", time + 5);
+                    time + 9
+                }
+                SummaryFailed(name) => {
+                    ask_for_compaction_during_a_1x_call(&home, &main, time);
+                    let (ids, times) = (("summary", "compact"), (time + 11, time + 20));
+                    summarize_until_in_1x(&home, &main, ids, times, (None, Some(name)));
+                    time + 19
+                }
+                DiedAnswering { asked_after } => {
+                    say_in_1x(&home, &main, "first", time, &user);
+                    let step = json!({
+                        "role": "assistant", "finish": "stop", "time": {"created": time + 1},
+                    });
+                    say_in_1x(&home, &main, "answered", time + 1, &step);
+                    let asked = time + if asked_after { 50 } else { 5 };
+                    ask_for_compaction_in_1x(&home, &main, "compact", asked);
+                    time + 100
+                }
+            };
+            say_in_1x(&home, &main, "next", sent, &user);
+            let summary = json!({
+                "role": "assistant", "parentID": "msg_next", "summary": true,
+                "time": {"created": sent + 2},
+            });
+            say_in_1x(&home, &main, "again", sent + 2, &summary);
+            set_1x_updated(&home, time);
+
+            // While the compaction runs.
+            let events = home.read(&main);
+            let prompts = [vec!["first"], vec!["next"]];
+            assert_eq!(prompts_by_turn(&events[before..]), prompts, "{case}");
+            assert_eq!(
+                outcomes(&events[before..]),
+                std::slice::from_ref(&first),
+                "{case}"
+            );
+            assert!(is_listed_as_being_written(&home, &main), "{case}");
+
+            home.execute("DELETE FROM part WHERE id = 'prt_again'");
+            home.execute("DELETE FROM message WHERE id = 'msg_again'");
+            let ids = ("again", "next");
+            summarize_until_in_1x(&home, &main, ids, (sent + 2, sent + 9), (finish, error));
+            set_1x_updated(&home, time);
+            let events = home.read(&main);
+            assert_eq!(prompts_by_turn(&events[before..]), prompts, "{case}");
+            assert_eq!(
+                outcomes(&events[before..]),
+                [first.clone(), left_unanswered(outcome)],
+                "{case}"
+            );
+            assert!(!is_listed_as_being_written(&home, &main), "{case}");
+            check_home(&home.reader());
+        }
+    }
+}
+
 #[test]
 fn a_1x_compaction_still_running_after_a_call_leaves_its_turn_open() {
     let home = Home::recorded(V1);

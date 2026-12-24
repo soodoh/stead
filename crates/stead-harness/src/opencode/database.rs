@@ -223,7 +223,7 @@ impl AskedSummary {
     /// Its body, going by the messages `before` it, already read, and by all that 1.x goes by.
     fn read(self, before: &[Message], v1_messages: &[V1Message]) -> Body {
         // It opens no Turn, however its summary step ended.
-        let Some(turn) = open_turn_at_compaction(before, self.asked_at) else {
+        let Some(turn) = open_turn_at_compaction(before, self.asked_at, &self.parent) else {
             return Body::Quiet;
         };
         let (ended_at, completes) = match turn {
