@@ -8,11 +8,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::command::{Attachment, ContentBlock};
+use crate::event::ToolCallId;
+use crate::request::{Question, QuestionAnswer};
 
 /// The status key the Stead pi extension reports under.
 pub(super) const REPORT_KEY: &str = "stead";
 /// The extension's Rewind command.
 const REWIND_COMMAND: &str = "stead-rewind";
+/// The title of the `input` dialog in which the extension's question tool asks everything at once.
+pub(super) const QUESTIONS_DIALOG: &str = "stead:questions";
 
 /// One line pi writes to stdout.
 #[derive(Deserialize)]
@@ -247,6 +251,22 @@ pub(super) enum Dialog {
     },
 }
 
+/// What a call of the Stead pi extension's question tool asks. `pi-extension/stead.ts` writes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ToolQuestions {
+    pub(super) call_id: ToolCallId,
+    pub(super) questions: Vec<Question>,
+}
+
+/// What the question tool is told, which `pi-extension/stead.ts` reads. A cancelled dialog tells
+/// it that the Turn is stopped.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ToolReply<'a> {
+    Answered { answers: &'a [QuestionAnswer] },
+    Dismissed,
+}
+
 /// What the Stead pi extension reports. `pi-extension/stead.ts` writes it.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -351,6 +371,14 @@ pub(super) fn rewind(id: &str, entry_id: &str) -> Value {
 /// Whether an extension error is about the extension's Rewind command.
 pub(super) fn is_rewind_error(extension_path: &str) -> bool {
     extension_path.strip_prefix("command:") == Some(REWIND_COMMAND)
+}
+
+/// Answers the dialog of the question tool.
+pub(super) fn reply_to_tool(id: &str, reply: &ToolReply<'_>) -> Value {
+    let mut value = json!(reply);
+    // As `jsonl::line` does for the line around it.
+    value.sort_all_objects();
+    json!({"type": "extension_ui_response", "id": id, "value": value.to_string()})
 }
 
 pub(super) fn cancel_dialog(id: &str) -> Value {
