@@ -32,17 +32,22 @@ impl App {
         }
     }
 
-    /// Goes on to the next Thread that waits on the user, in whichever Project it is.
+    /// Goes on to the next Thread that waits on the user, in whichever Project it is, and
+    /// whether or not the sidebar shows it.
     pub(super) fn step_needs_you(&mut self, back: bool) -> Vec<Effect> {
         if self.project.is_none() {
             return Vec::new();
         }
         let open = self.view().open_thread().cloned();
-        let threads = self.cards(&ProjectKey::All);
+        // The ones that the sidebar lists come first, in its order, and then the others by id.
+        let listed = self.cards(&ProjectKey::All);
+        let others = self.index.thread_ids().filter(|id| !listed.contains(id));
         // The open Thread keeps its place, though it may not wait for anything.
-        let waiting: Vec<ThreadId> = threads
-            .into_iter()
-            .filter(|id| Some(id) == open.as_ref() || self.is_waiting(id))
+        let waiting: Vec<ThreadId> = listed
+            .iter()
+            .chain(others)
+            .filter(|id| Some(*id) == open.as_ref() || self.is_waiting(id))
+            .cloned()
             .collect();
         let at = waiting.iter().position(|id| Some(id) == open.as_ref());
         match step(&waiting, at, back) {

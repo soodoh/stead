@@ -55,6 +55,28 @@ impl App {
         Vec::new()
     }
 
+    /// Takes the question back, if one is out, so that the next press asks again.
+    pub(super) fn withdraw_quit_question(&mut self) {
+        if self.quit_asked.take().is_some() {
+            self.notice = None;
+        }
+    }
+
+    /// Takes the question back once its key would do something else than quit, as when a Turn
+    /// has started or the focus has moved on its own.
+    pub(super) fn check_quit_question(&mut self) {
+        let still_quits = match self.quit_asked {
+            None => return,
+            Some(Action::Cancel) => self.view().cancel_step() == CancelStep::Quit,
+            Some(_) => {
+                matches!(self.context(), Context::Composer(_)) && self.composer.text().is_empty()
+            }
+        };
+        if !still_quits {
+            self.withdraw_quit_question();
+        }
+    }
+
     /// Quits on the second press of the key for `action`, and asks for it on the first.
     fn confirm_quit(&mut self, action: Action, asked: Option<Action>) -> Vec<Effect> {
         if asked == Some(action) {

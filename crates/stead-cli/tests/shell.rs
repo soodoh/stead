@@ -1927,3 +1927,134 @@ fn a_tight_bottom_bar_keeps_the_help_key() {
     let bar = bottom_bar(&driver);
     assert!(bar.contains(" PREFIX ") && bar.contains("F1 keys"), "{bar}");
 }
+
+#[test]
+fn the_needs_you_keys_reach_threads_that_the_sidebar_leaves_out() {
+    for (config, waiting) in [
+        ("sidebar.hide_tagged = ['workflow']", "run"),
+        ("sidebar.groups = ['drafts']", "run"),
+        ("", "spike"),
+    ] {
+        let steady = a_busy_steady();
+        steady.delete_index_record("needs_you", "n1");
+        let tagged = json!({ "tags": ["workflow"] });
+        add_thread(&steady, "run", "Nightly run", "01:00", tagged);
+        steady.upsert_index_record("needs_you", "n3", json!({ "thread_id": waiting }));
+        // Its record says that "release" waits on the user too.
+        steady.upsert_index_record("thread", "release", json!({ "state": "idle" }));
+        let mut driver = start(&steady, STEAD, ClientState::default());
+        driver.wait_for(is_log);
+        driver.save_config(config);
+        assert_open(&driver, "Fix the build");
+        let title = if waiting == "run" {
+            "Nightly run"
+        } else {
+            "Try a spike"
+        };
+        for key in ['a', 'A'] {
+            // From a Thread, and from a page.
+            driver.key(alt(key));
+            assert_open(&driver, title);
+            driver.key(alt(key));
+            assert!(bottom_bar(&driver).contains("No other Thread needs you"));
+            click_on(&mut driver, "◆ 2  F1");
+            driver.key(alt(key));
+            assert_open(&driver, title);
+            driver.key(alt('L'));
+        }
+    }
+}
+
+#[test]
+fn the_needs_you_keys_take_the_listed_threads_first_and_then_the_rest() {
+    let steady = a_busy_steady();
+    let tagged = json!({ "tags": ["workflow"] });
+    add_thread(&steady, "run", "Nightly run", "01:00", tagged);
+    for (key, id) in [("n3", "run"), ("n4", "spike")] {
+        steady.upsert_index_record("needs_you", key, json!({ "thread_id": id }));
+    }
+    let mut driver = start(&steady, STEAD, ClientState::default());
+    driver.wait_for(is_log);
+    driver.save_config("sidebar.hide_tagged = ['workflow']");
+    // The one that the sidebar lists, then the ones it doesn't by their ids, and around.
+    assert_open(&driver, "Fix the build");
+    for title in ["Nightly run", "Try a spike", "Cut the first", "Nightly run"] {
+        driver.key(alt('a'));
+        assert_open(&driver, title);
+    }
+    driver.key(alt('A'));
+    assert_open(&driver, "Cut the first");
+}
+
+/// Whether the bottom bar asks for a second press.
+fn asks_to_quit(driver: &Driver) -> bool {
+    bottom_bar(driver).contains("again to quit")
+}
+
+#[test]
+fn a_paste_takes_the_quit_question_off_the_screen() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(control('d'));
+    assert!(asks_to_quit(&driver));
+    driver.paste("abc");
+    assert!(!asks_to_quit(&driver));
+    driver.key(control('d'));
+    assert_eq!(driver.app().exit, None);
+
+    // Where the paste goes nowhere, it takes the question back all the same.
+    driver.key(KeyCode::Esc);
+    driver.key(control('c'));
+    driver.key(control('c'));
+    assert!(asks_to_quit(&driver));
+    driver.paste("abc");
+    assert!(!asks_to_quit(&driver));
+    driver.key(control('c'));
+    assert_eq!(driver.app().exit, None);
+}
+
+#[test]
+fn the_quit_question_goes_once_its_key_would_do_something_else() {
+    // A Turn that starts meanwhile is what C-c would stop.
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(KeyCode::Esc);
+    driver.key(control('c'));
+    assert!(asks_to_quit(&driver));
+    start_a_turn(&steady);
+    driver.wait_for(|event| matches!(event, ClientEvent::ThreadLogEntry { .. }));
+    assert!(!asks_to_quit(&driver));
+
+    // A new Thread that opens takes the focus to its composer, where C-c leaves INSERT.
+    let steady = a_busy_steady();
+    answer_create(&steady);
+    let mut driver = open(&steady);
+    driver.key(alt('n'));
+    driver.key(control('c'));
+    driver.key(control('c'));
+    assert!(asks_to_quit(&driver));
+    driver.wait_for(is_response);
+    assert!(!asks_to_quit(&driver));
+
+    // Another config may give the key another meaning.
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(control('d'));
+    driver.save_config("keys.composer.insert.C-d = 'none'");
+    assert!(!asks_to_quit(&driver));
+}
+
+#[test]
+fn the_quit_question_stays_while_its_key_still_quits() {
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    driver.key(control('d'));
+    driver.tick();
+    driver.resize(Size::new(80, 24));
+    mouse_at(&mut driver, MouseEventKind::ScrollUp, (60, 10));
+    add_thread(&steady, "ci", "Harden CI", "03:00", json!({}));
+    driver.wait_for(is_index_change);
+    assert!(asks_to_quit(&driver));
+    driver.key(control('d'));
+    assert_eq!(driver.app().exit, Some(Exit::Quit));
+}

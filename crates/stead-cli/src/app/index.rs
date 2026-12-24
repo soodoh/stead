@@ -280,6 +280,11 @@ impl Index {
         self.threads.get(id)
     }
 
+    /// The id of every Thread, in the ids' own order.
+    pub(crate) fn thread_ids(&self) -> impl Iterator<Item = &ThreadId> {
+        self.threads.keys()
+    }
+
     /// The Threads of `project`, with the one that something happened in last first.
     pub(crate) fn threads_of(&self, project: &ProjectKey) -> Vec<(&ThreadId, &ThreadRecord)> {
         let mut threads: Vec<_> = self

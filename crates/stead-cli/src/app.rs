@@ -478,7 +478,7 @@ impl App {
 
     /// Handles one input, and returns what to do about it, in order.
     pub fn handle(&mut self, input: AppInput) -> Vec<Effect> {
-        match input {
+        let effects = match input {
             AppInput::Environment(event) => {
                 self.environment = event.environment;
                 self.client_event(event.event)
@@ -490,8 +490,10 @@ impl App {
                 effects
             }
             AppInput::Config { loaded, error } => {
-                // The keys pressed so far may mean something else now.
+                // The keys pressed so far may mean something else now, and so may the one that
+                // was asked for.
                 self.pending = Pending::default();
+                self.withdraw_quit_question();
                 self.loaded = *loaded;
                 self.config_error = error;
                 Vec::new()
@@ -508,7 +510,9 @@ impl App {
                 }
                 Vec::new()
             }
-        }
+        };
+        self.check_quit_question();
+        effects
     }
 
     /// Records the id that the request of an [`Effect::Request`] was sent under.
@@ -886,7 +890,7 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
             Event::Paste(text) => {
-                self.quit_asked = None;
+                self.withdraw_quit_question();
                 if self.popup.is_some() {
                     self.paste_in_popup(&text);
                 } else if self.focus == Focus::Composer {
