@@ -231,6 +231,15 @@ impl TerminalSource for SteadyCore {
 
     fn terminal_input(&mut self, _: TerminalViewId, _: &TerminalId, _: Vec<u8>) {}
 
+    fn resync_terminal_view(
+        &mut self,
+        _: TerminalViewId,
+        _: TerminalViewId,
+        _: &TerminalId,
+    ) -> Option<TerminalSnapshot> {
+        None
+    }
+
     fn detach_terminal(&mut self, _: TerminalViewId, _: &TerminalId) {}
 }
 

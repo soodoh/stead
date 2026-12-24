@@ -2,14 +2,14 @@
 //! reconnects before draining every output, what the Environment index cache holds between
 //! events, a server that repeats itself, a snapshot that overtakes a page of older items, a
 //! load that asks for nothing, a resync in the middle of a Terminal's snapshot, an empty
-//! snapshot, and input too long for one frame.
+//! snapshot, input too long for one frame, and keepalive pings.
 
 use serde_json::{Value, json};
 use stead_protocol::client::{ClientConfig, ClientEvent, ClientSession, Output};
 use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind, PROTOCOL_MAJOR, ServerHello};
 use stead_protocol::request::{
-    ErrorCode, Outcome, RequestBody, RequestError, Response, ResponseBody,
+    ErrorCode, Outcome, Request, RequestBody, RequestError, Response, ResponseBody,
 };
 use stead_protocol::stream::{
     Cursor, Epoch, SubscriptionId, TerminalResync, ThreadLogSnapshotChunk, ThreadLogSnapshotEnd,
@@ -63,6 +63,44 @@ fn a_request_queued_when_the_connection_drops_waits_for_the_next_handshake() {
         matches!(
             outputs.as_slice(),
             [Output::Send(Frame::Control(ControlFrame::Hello(_)))]
+        ),
+        "{outputs:?}"
+    );
+}
+
+/// Whether a ping is due is the owner's business, and so is what comes of it: the app sees
+/// nothing, and the next connection has its own.
+#[test]
+fn a_keepalive_ping_is_answered_unseen_and_never_sent_again() {
+    let mut session = open_session();
+    session.ping();
+    let ping = |id| {
+        Output::Send(Frame::Control(ControlFrame::Request(Request {
+            id,
+            client_request_id: None,
+            body: RequestBody::Ping,
+        })))
+    };
+    assert_eq!(drain(&mut session), [ping(1)]);
+    let pong = json!({ "type": "response", "id": 1, "result": { "type": "pong" } });
+    assert_eq!(receive(&mut session, pong), []);
+
+    session.ping();
+    assert_eq!(drain(&mut session), [ping(2)]);
+    session.disconnected();
+    drain(&mut session);
+    session.ping();
+    session.connected();
+    session.handle_frame(server_hello());
+    session.handle_frame(Frame::Control(ControlFrame::Welcome {}));
+    let outputs = drain(&mut session);
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [
+                Output::Send(Frame::Control(ControlFrame::Hello(_))),
+                Output::Event(ClientEvent::Connected { .. })
+            ]
         ),
         "{outputs:?}"
     );
