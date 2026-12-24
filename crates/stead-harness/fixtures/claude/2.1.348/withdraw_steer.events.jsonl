@@ -1,0 +1,82 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the bash command `sleep 4`, then reply with every word I gave you."}]}
+{"type":"reasoning_started","reasoning_id":"msg_0001:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I need"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" to run `"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"sleep 4` first"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":", and then I'll repe"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"at back"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" the user's message word"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" for word. The attribution re"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"minder in"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"side the user turn is about comm"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"its and PRs, so it"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" doesn't apply here and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" I can"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" sk"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ip it."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'm"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" running the bash command now."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000060"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 4","description":"Pause for 4 seconds"},"title":"Pause for 4 seconds"}
+{"type":"steer_withdrawal_finished","steer":"cmd-3","outcome":"withdrawn"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000070"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"(Bash completed with no output)"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000070"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"(Bash completed with no output)"}
+{"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Word: heron"}]}
+{"anchor":{"kind":"claude_uuid","value":"0685ed75-d5d8-5e20-9f6f-b8cda5b5a482"},"type":"user_message","command_id":"cmd-4","content":[{"type":"text","text":"Word: maple"}]}
+{"type":"reasoning_started","reasoning_id":"msg_0002:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm checking whether this"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" new message is genuine user input"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" or"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" something"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" embedded in a tool result"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":", and it loo"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ks like the user's own"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" turn, so I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"'ll treat it as real."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" The user wants me to resp"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ond to the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" words \"heron\" and \"ma"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ple\" and also"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" return every word they origin"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ally gave me."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm we"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ighing whether to"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" list"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" just"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the words"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"heron\" and \"maple\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" or also the words"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" of"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the original request, since \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"every word I gave you\" could"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" mean either. I'll include"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" both, keeping the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" answ"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"er short."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000142"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"The `"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"sleep 4"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"` command finished with"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" no output."}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"\n\nYour mid-tur"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"n messages gave"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" me two words: **"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"heron** and **"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"maple**."}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"\n\nYour original request,"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" word for word:"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" Run the bash command"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" `sleep "}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"4`, then reply with every"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" word I gave you."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000160"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"turn_finished","outcome":{"type":"completed"}}

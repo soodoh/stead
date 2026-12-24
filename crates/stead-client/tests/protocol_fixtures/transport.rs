@@ -7,7 +7,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use serde_json::Value;
-use stead_client::Connection;
+use stead_client::{Connection, Keepalive};
+
+/// The scripts have no pings, and say themselves when a connection dies. So the client must not
+/// act on its own, however long a busy machine takes to play one.
+const NO_KEEPALIVE: Keepalive = Keepalive {
+    ping_after: Duration::MAX,
+    dead_after: Duration::MAX,
+};
 
 /// The client's side of a connection, read as a byte stream. An empty chunk is end of
 /// file, which is how either end closes it.
@@ -174,13 +181,12 @@ pub fn dialer() -> (
             chunk: Vec::new(),
             at: 0,
         };
-        Ok(Connection::new(
-            reader,
-            ChannelWriter(client_writes),
-            move || {
+        Ok(
+            Connection::new(reader, ChannelWriter(client_writes), move || {
                 let _ = closer.send(Vec::new());
-            },
-        ))
+            })
+            .with_keepalive(NO_KEEPALIVE),
+        )
     };
     (dial, connections)
 }

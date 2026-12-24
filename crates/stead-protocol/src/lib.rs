@@ -19,7 +19,7 @@
 //! Thread's metadata, [`terminal`] holds what names and measures a Terminal, and [`server`]
 //! holds the server session, the sans-IO state machine that Steady core runs for each
 //! connection. [`client`] holds its counterpart, the client session core that `stead-client`
-//! wraps.
+//! wraps. [`keepalive`] says how both ends notice a dead connection.
 //!
 //! [`layout`] holds the document that arranges a Thread's Terminals in Tabs and Panes, and the
 //! operations that Steady and every client edit it with.
@@ -37,6 +37,7 @@ pub mod codec;
 mod control;
 pub mod environment_index;
 pub mod handshake;
+pub mod keepalive;
 pub mod layout;
 pub mod request;
 pub mod server;

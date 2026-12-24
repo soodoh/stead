@@ -70,6 +70,10 @@ All of these are **[docs]**.
 
 - `priority: "now"` with a `uuid` and `origin: {"kind": "human"}` moves a running command to the background, and Claude reads the message in the same Turn. Without the origin, it waits for the command and the Turn ends as aborted. **[tested]** 2.1.353, with a command but not a Subagent
 - `priority: "next"` is read at the next tool boundary of the running Turn, as a message without a priority is. `later` waits for the next Turn. **[tested]** 2.1.348
+- `command_lifecycle` names a sent message by its uuid: `queued`, then `started` once Claude takes it, then `completed` or `cancelled`. T3 also handles `discarded` and `refused` **[T3]**. A message read in the middle of a Turn is echoed before its `started`, and one that starts a Turn after it. **[tested]** 2.1.348
+- After an interrupt, a message that was already read gets `cancelled` too. **[tested]** 2.1.348
+- `cancel_async_message` withdraws one unread message, with a `cancelled` frame before the answer. `cancelled: false` doesn't always mean that the message was read: one withdrawn right after it was sent is still dropped, with the `cancelled` frame after the answer. **[tested]** 2.1.348
+- Unread messages that start a Turn together are joined: each is echoed under its own uuid, but the last echo holds the text of them all. **[tested]** 2.1.348
 - `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353
 - An interrupt leaves background commands running. `/clear` leaves them running inside the new session. **[tested]** 2.1.353
 - When a background task ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353
@@ -102,6 +106,16 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 - **Questions:** a dialog can have a timeout, after which pi answers it itself. **[docs]**
 - **Turns:** wait for `agent_settled`. Retries, compaction and queued messages can follow `agent_end`. **[docs]**
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
+- **Steering:** pi handles RPC lines concurrently, so `clear_queue` or `abort` overtakes a prompt it hasn't acknowledged. **[tested]** 1.10.0
+- **Steering:** an `abort` while a tool runs adds the next queued steer to the session, and pi stops without answering it. A prompt sent before `agent_settled` ends up the same way. **[tested]** 1.10.0
+- **Steering:** pi queues steers while it still prepares a prompt, such as by compacting the context, and answers that prompt only once it is prepared. An `abort` meanwhile is carried out when the run starts, after pi has taken a queued steer. **[tested]** 1.10.0. One that arrives before the preparation, such as during an extension's `input` handler, is forgotten. **[docs]** 1.10.0
+- **Steering:** pi answers a `prompt` that is an extension's command only once the handler returns. One that calls `ctx.waitForIdle()` is answered after the Turn. **[tested]** 1.10.0
+- **Steering:** pi takes steers when a run starts and right after `turn_end`, and announces them one by one before the model's `message_start`. In between, `clear_queue` returns the ones it hasn't announced although the model still gets them. **[tested]** 1.10.0 with a compaction and with an image to resize, **[docs]** for an extension's slow `turn_start` or `message_start` handler
+- **Steering:** when a steer is queued after `agent_end`, such as during a compaction, pi goes on by itself and takes it before it writes `agent_start`. An extension's slow `agent_start` handler delays that line, and until then `clear_queue` returns messages that the model still gets. Nothing on the wire shows it. **[docs]** 1.10.0
+- **Steering:** with `steeringMode: "all"` in the user's settings, pi takes every steer at once rather than one per step. **[tested]** 1.10.0
+- **Steering:** after a failed response, pi takes no steer until it tries again. **[docs]** 1.10.0
+- **Steering:** when pi resizes an image, it adds a note to the message's text, so the text no longer equals what was sent. **[tested]** 1.10.0
+- **Steering:** `clear_queue` returns only text, and drops an extension's queued custom messages (`pi.sendMessage`) without returning them. **[docs]** 1.10.0
 - **Compaction:** pi refuses a prompt while it compacts. Keep the message and send it again. **[T3]** 1.4.0
 
 ## Copilot
@@ -146,6 +160,8 @@ agy speaks ACP v1 only.
 - **Background work:** 1.x's `opencode run` exits once its session is idle, even with a background Subagent still to report. A run attached to `opencode serve` leaves it running. **[docs]** 1.19.6 for the exit, **[tested]** for the server
 - **Background work:** in 1.x, a background Subagent's report is a user message of synthetic text that begins `<task id=`, and it starts a new Turn in an idle session. **[tested]** 1.19.6
 - **Background work:** in 1.x, a report that arrives during a step is answered by a later step of the same Turn, unless that step stops opencode. **[docs]** 1.19.6
+- **Background work:** 1.x frees its runner before an aborted step records `time.completed`, so a report or prompt that arrives meanwhile starts a new run and is dated before the step's end. Read from the source (`Runner.cancel` in `effect/runner.ts`, `cleanup` in `session/processor.ts`), not recorded. **[docs]** 1.19.6
+- **Background work:** 1.x ends its run after a step with an error, even with `experimental.continue_loop_on_deny`. It dates a prompt or report before it saves it and joins or starts a run, so one dated before a failed step ended can start the next run. Read from the source (`process` in `session/processor.ts`, `createUserMessage` and `runLoop` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
 - **Background work:** in 1.x, a prompt sent during a run joins that run. If a step stops opencode first, nothing answers the prompt, and a later report starts a new run. **[docs]** 1.19.6
 - **Background work:** 2.x words its own background reports as `synthetic` rows that begin `<background-result`, not `<task id=`. **[docs]** 2.6.7
 - **Subagents:** in 1.x, a rejected call in a foreground Subagent fails the parent's `task` call, and the parent goes on. A `task` call that opencode was killed in stays `running` for good. **[tested]** 1.19.6
