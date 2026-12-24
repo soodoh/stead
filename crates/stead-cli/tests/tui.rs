@@ -444,7 +444,7 @@ fn a_long_conversation_scrolls_and_stays_put_while_its_end_grows() {
     // Sending goes back to the end.
     type_text(&mut driver, "More");
     driver.key(KeyCode::Enter);
-    assert_shows(&driver, "Turn completed");
+    assert_hides(&driver, "more below");
     assert_shows(&driver, "line 52.");
 }
 

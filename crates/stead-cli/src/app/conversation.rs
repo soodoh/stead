@@ -1,0 +1,245 @@
+//! Reading the open Thread's conversation: scrolling, the cursor, and what the user opens and folds.
+//!
+//! Scrolled up, the conversation stays where it is. What was on the screen keeps its form too, until
+//! the user is back at the end.
+
+use ratatui::layout::Size;
+
+use super::pointer::WHEEL_LINES;
+use super::{App, Focus};
+use crate::render;
+use crate::render::conversation::{self, Placed};
+use crate::render::folding::Fold;
+
+/// The blocks on the screen, and one or more around them, in rows from the end of the conversation.
+struct Screen {
+    /// From the last one up.
+    blocks: Vec<Placed>,
+    /// How many rows there are from the first one that shows on.
+    top: usize,
+    /// How many rows are below the last one that shows.
+    scroll: usize,
+    height: usize,
+}
+
+impl Screen {
+    fn shows(&self, block: &Placed) -> bool {
+        block.end < self.top && block.start > self.scroll
+    }
+
+    /// Where the block that has the cursor is: the one it was put on, or else the last that shows.
+    fn cursor(&self, chosen: Option<&Fold>) -> Option<usize> {
+        let mut shown = (0..self.blocks.len()).filter(|at| self.shows(&self.blocks[*at]));
+        let is_chosen = |at: &usize| Some(&self.blocks[*at].fold) == chosen;
+        shown.clone().find(is_chosen).or_else(|| shown.next())
+    }
+
+    /// How many rows below the top of the screen a block starts.
+    fn row_of(&self, block: &Placed) -> isize {
+        self.top.cast_signed() - block.start.cast_signed()
+    }
+}
+
+impl App {
+    fn conversation_size(&self) -> Size {
+        render::conversation_size(&self.view(), self.size)
+    }
+
+    pub(super) fn page_height(&self) -> usize {
+        usize::from(self.conversation_size().height).max(1)
+    }
+
+    fn screen(&self) -> Screen {
+        let size = self.conversation_size();
+        let view = self.view();
+        let height = usize::from(size.height);
+        let end = view.scroll.saturating_add(height);
+        let (blocks, total) = conversation::placed(&view, size.width, end);
+        Screen {
+            blocks,
+            top: end.min(total),
+            scroll: view.scroll,
+            height,
+        }
+    }
+
+    /// The block that has the cursor.
+    fn block_at_cursor(&self) -> Option<Placed> {
+        let mut screen = self.screen();
+        let at = screen.cursor(self.view().folds.cursor.as_ref())?;
+        Some(screen.blocks.swap_remove(at))
+    }
+
+    pub(super) fn put_cursor_on(&mut self, block: Fold) {
+        self.set_focus(Focus::Conversation);
+        self.set_cursor(Some(block));
+    }
+
+    fn set_cursor(&mut self, block: Option<Fold>) {
+        if let Some(thread) = &mut self.thread {
+            thread.folds.cursor = block;
+        }
+    }
+
+    fn scroll_to(&mut self, scroll: usize) {
+        if let Some(thread) = &mut self.thread {
+            thread.scroll = scroll;
+        }
+        self.clamp_scroll();
+    }
+
+    pub(super) fn scroll_up(&mut self, lines: usize) {
+        self.scroll_to(self.view().scroll.saturating_add(lines));
+    }
+
+    pub(super) fn scroll_down(&mut self, lines: usize) {
+        self.scroll_to(self.view().scroll.saturating_sub(lines));
+    }
+
+    /// Keeps the conversation from scrolling past its first line.
+    pub(super) fn clamp_scroll(&mut self) {
+        let view = self.view();
+        if view.scroll == 0 {
+            return;
+        }
+        let size = self.conversation_size();
+        let height = usize::from(size.height);
+        let enough = view.scroll.saturating_add(height);
+        let rows = conversation::height(&view, size.width, enough);
+        let scroll = view.scroll.min(rows.saturating_sub(height));
+        if let Some(thread) = &mut self.thread {
+            thread.scroll = scroll;
+        }
+    }
+
+    /// Moves the cursor down. What doesn't fit on the screen scrolls first.
+    pub(super) fn next_block(&mut self) {
+        let screen = self.screen();
+        let Some(at) = screen.cursor(self.view().folds.cursor.as_ref()) else {
+            return;
+        };
+        if screen.blocks[at].end < screen.scroll {
+            return self.scroll_down(WHEEL_LINES);
+        }
+        let Some(next) = at.checked_sub(1).map(|at| &screen.blocks[at]) else {
+            return self.last_block();
+        };
+        self.set_cursor(Some(next.fold.clone()));
+        let starts_at_top = next.start.saturating_sub(screen.height);
+        self.scroll_to(screen.scroll.min(next.end.max(starts_at_top)));
+    }
+
+    /// Moves the cursor up. What doesn't fit on the screen scrolls first.
+    pub(super) fn previous_block(&mut self) {
+        let screen = self.screen();
+        let Some(at) = screen.cursor(self.view().folds.cursor.as_ref()) else {
+            return;
+        };
+        if screen.blocks[at].start > screen.top {
+            return self.scroll_up(WHEEL_LINES);
+        }
+        let Some(next) = screen.blocks.get(at + 1) else {
+            return self.first_block();
+        };
+        self.set_cursor(Some(next.fold.clone()));
+        let starts_at_top = next.start.saturating_sub(screen.height);
+        self.scroll_to(screen.scroll.max(next.end.min(starts_at_top)));
+    }
+
+    pub(super) fn first_block(&mut self) {
+        self.scroll_up(usize::MAX);
+        let mut screen = self.screen();
+        self.set_cursor(screen.blocks.pop().map(|block| block.fold));
+    }
+
+    pub(super) fn last_block(&mut self) {
+        self.scroll_to(0);
+        // Without one it is on the last, whichever comes.
+        self.set_cursor(None);
+    }
+
+    /// Opens the block that has the cursor by one level, or folds it.
+    pub(super) fn open_or_fold_block(&mut self) {
+        if let Some(block) = self.block_at_cursor()
+            && let Some(open) = block.open
+        {
+            self.set_open(block.fold, &block.around, !open);
+        }
+    }
+
+    /// Folds what the cursor is in: the block that has it, or else the innermost open one around.
+    pub(super) fn fold_around_cursor(&mut self) {
+        let Some(mut block) = self.block_at_cursor() else {
+            return;
+        };
+        if block.open == Some(true) {
+            self.set_open(block.fold, &block.around, false);
+        } else if let Some(outer) = block.around.pop() {
+            self.set_open(outer, &block.around, false);
+        }
+    }
+
+    /// Opens or folds a block, which gets the cursor and stays on its row of the screen.
+    fn set_open(&mut self, block: Fold, around: &[Fold], open: bool) {
+        let screen = self.screen();
+        let placed = screen.blocks.iter().find(|placed| placed.fold == block);
+        // It may start above the screen.
+        let row = placed.map_or(0, |placed| screen.row_of(placed).max(0));
+        if let Some(thread) = &mut self.thread {
+            thread.folds.set(&block, around, open);
+        }
+        self.keep(&[(block.clone(), row)]);
+        self.set_cursor(Some(block));
+    }
+
+    /// Makes a change to what the conversation shows, which stays where it is if the user is reading
+    /// back.
+    pub(super) fn in_place(&mut self, change: impl FnOnce(&mut Self)) {
+        if self.view().folds.held.is_none() {
+            return change(self);
+        }
+        let screen = self.screen();
+        let shown = screen.blocks.iter().rev().filter(|it| screen.shows(it));
+        let rows = shown.map(|block| (block.fold.clone(), screen.row_of(block)));
+        // What starts above the screen may change there.
+        let (starts_here, starts_above): (Vec<_>, Vec<_>) = rows.partition(|(_, row)| *row >= 0);
+        change(self);
+        self.keep(&[starts_here, starts_above].concat());
+        self.hold();
+    }
+
+    /// Scrolls to where the first of these blocks that is still there has the row it had.
+    fn keep(&mut self, rows: &[(Fold, isize)]) {
+        let size = self.conversation_size();
+        let view = self.view();
+        let mut starts = rows.iter().filter_map(|(block, row)| {
+            let start = conversation::start_of(&view, size.width, block)?;
+            Some(start.saturating_add_signed(*row))
+        });
+        if let Some(top) = starts.next() {
+            self.scroll_to(top.saturating_sub(size.height.into()));
+        }
+    }
+
+    /// Holds what is on the screen in its form while the user reads back, and lets go of it once
+    /// they are at the end again.
+    pub(super) fn hold_or_let_go(&mut self) {
+        let is_at_end = self.view().scroll == 0;
+        let is_held = self.view().folds.held.is_some();
+        if is_at_end {
+            if let Some(thread) = &mut self.thread {
+                thread.folds.held = None;
+            }
+        } else if !is_held {
+            self.hold();
+        }
+    }
+
+    fn hold(&mut self) {
+        let unfinished = conversation::unfinished(&self.view());
+        if let Some(thread) = &mut self.thread {
+            let held = thread.folds.held.get_or_insert_default();
+            held.extend(unfinished);
+        }
+    }
+}

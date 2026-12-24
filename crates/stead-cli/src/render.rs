@@ -9,6 +9,7 @@ mod bars;
 mod cards;
 pub(crate) mod conversation;
 mod filter_bar;
+pub(crate) mod folding;
 mod highlight;
 mod hyperlink;
 mod markdown;
@@ -16,6 +17,7 @@ pub mod outline;
 mod popup;
 mod rows;
 mod sidebar;
+mod subagents;
 mod tool_calls;
 
 use ratatui::Frame;
@@ -256,9 +258,13 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                 Some(Hit::Composer)
             } else if areas.conversation.contains(at) {
                 let rows = conversation::window(view, areas.conversation.as_size());
-                let row = rows.get(usize::from(at.y - areas.conversation.y));
-                let hit = row.and_then(|row| row.hit((at.x - areas.conversation.x).into()));
-                Some(hit.cloned().unwrap_or(Hit::Conversation))
+                let shown = rows.into_iter().nth((at.y - areas.conversation.y).into());
+                let column = usize::from(at.x - areas.conversation.x);
+                let hit = shown.map(|shown| match shown.row.hit(column) {
+                    Some(hit) => hit.clone(),
+                    None => shown.block.map_or(Hit::Conversation, Hit::Block),
+                });
+                Some(hit.unwrap_or(Hit::Conversation))
             } else if areas.edge.contains(at) {
                 Some(Hit::Conversation)
             } else {
@@ -332,8 +338,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
 
 fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let areas = ThreadAreas::new(view.composer, area);
-    draw_edge(frame, areas.edge, view.focus == Focus::Conversation);
-    draw_conversation(frame, view, areas.conversation);
+    draw_conversation(frame, view, &areas);
     let has_focus = view.focus == Focus::Composer;
     frame.render_widget(horizontal(areas.border, has_focus), areas.border);
     // Under a popup, the cursor is the popup's.
@@ -342,8 +347,20 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     draw_status(frame, view, areas.status);
 }
 
-fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
-    let rows = conversation::window(view, area.as_size()).into_iter();
+/// Draws the conversation, and the cursor as a thicker part of the line at its left.
+fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, areas: &ThreadAreas) {
+    let area = areas.conversation;
+    let shown = conversation::window(view, area.as_size());
+    if view.focus == Focus::Conversation {
+        draw_edge(frame, areas.edge, true);
+        let cursor = conversation::cursor(view, &shown);
+        for (row, shown) in areas.edge.rows().zip(&shown) {
+            if cursor.is_some() && shown.block.as_ref() == cursor {
+                frame.render_widget(Line::from("█").style(border(true)), row);
+            }
+        }
+    }
+    let rows = shown.into_iter().map(|shown| shown.row);
     hyperlink::draw_lines(frame, rows.map(|row| (row.line, row.links)), area);
 }
 

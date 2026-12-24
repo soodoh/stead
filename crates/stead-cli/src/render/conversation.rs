@@ -1,28 +1,60 @@
 //! The conversation: Thread log items in, rows out.
 //!
-//! Every item is a block of rows, most with a mark in the first column. A long Thread is drawn
-//! many times a second while a Turn streams, so only the blocks that show, and those below them,
-//! are built.
+//! [`folding`](super::folding) says which blocks there are, and each one is some rows here, most
+//! with a mark in the first column. A long Thread is drawn many times a second while a Turn
+//! streams, so only the blocks that show, and those below them, are drawn.
+
+use std::collections::HashSet;
 
 use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use stead_protocol::thread_log::{
     HandoffReason, Item, ItemId, ItemKind, NoticeLevel, Origin, ProfileSwitch, ThreadId,
-    ThreadRelation, TurnOutcome,
+    ThreadRelation, ToolKind, TurnOutcome,
 };
 
+use super::folding::{
+    Block, BlockKind, Fold, Layout, Level, between, created, has_failed, thought_end,
+};
 use super::highlight::Colors;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, plain};
-use super::tool_calls::{Call, status_mark, tool_call};
+use super::subagents::Subagent;
+use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown};
 use crate::app::{Hit, ViewState};
+use crate::config::CommandOutput;
 use crate::keymap::{Action, Context};
-use crate::text::{one_line, outcome_name};
+use crate::text::{counted, duration, one_line, outcome_name};
+
+/// How far what is in an open block is from its left.
+const INDENT: usize = 2;
+
+/// How many lines of a thought show while the agent has it.
+const LIVE_THOUGHT_LINES: usize = 3;
+
+/// A row of the conversation, and the block it is in. A blank one between two blocks is in none.
+pub(crate) struct Shown {
+    pub(crate) row: Row,
+    pub(crate) block: Option<Fold>,
+}
+
+/// Where a block is, counted in rows from the end of the conversation.
+pub(crate) struct Placed {
+    pub(crate) fold: Fold,
+    /// The open blocks it is in, from the outermost.
+    pub(crate) around: Vec<Fold>,
+    /// Whether it is open, if it can be.
+    pub(crate) open: Option<bool>,
+    /// How many rows there are from its first one on.
+    pub(crate) start: usize,
+    /// How many rows come after it.
+    pub(crate) end: usize,
+}
 
 /// The rows of the conversation that show in an area of this size, from its top. Only their code
 /// gets its colours, which take the longest to find.
-pub(crate) fn window(view: &ViewState<'_>, size: Size) -> Vec<Row> {
+pub(crate) fn window(view: &ViewState<'_>, size: Size) -> Vec<Shown> {
     let conversation = Conversation::new(view, size.width);
     let height = usize::from(size.height);
     let (rows, total) = conversation.window(view.scroll, height);
@@ -33,126 +65,325 @@ pub(crate) fn window(view: &ViewState<'_>, size: Size) -> Vec<Row> {
     rows
 }
 
+/// The block that has the cursor while these rows show: the one it was put on, or else the last.
+pub(crate) fn cursor<'s>(view: &ViewState<'_>, shown: &'s [Shown]) -> Option<&'s Fold> {
+    let mut blocks = shown.iter().rev().filter_map(|shown| shown.block.as_ref());
+    let chosen = blocks
+        .clone()
+        .find(|it| Some(*it) == view.folds.cursor.as_ref());
+    chosen.or_else(|| blocks.next())
+}
+
 /// How many rows the conversation has at this width, but no more than it takes to count to
 /// `enough`.
 pub(crate) fn height(view: &ViewState<'_>, width: u16, enough: usize) -> usize {
+    let (_, total) = placed(view, width, enough);
+    total
+}
+
+/// The blocks from the last one up, until they have `enough` rows, and one more. The number of rows
+/// they have comes with them.
+pub(crate) fn placed(view: &ViewState<'_>, width: u16, enough: usize) -> (Vec<Placed>, usize) {
     let conversation = Conversation::new(view, width);
+    let mut placed = Vec::new();
     let mut count = 0;
-    for at in (0..conversation.items.len()).rev() {
-        if count >= enough {
+    for at in (0..conversation.layout.blocks.len()).rev() {
+        let is_enough = count >= enough;
+        let (blank, rows) = conversation.block(at, Colors::Off);
+        if !rows.is_empty() {
+            let block = &conversation.layout.blocks[at];
+            let around = block.around.iter();
+            placed.push(Placed {
+                fold: conversation.fold(block.level, block.at),
+                around: around
+                    .map(|(level, at)| conversation.fold(*level, *at))
+                    .collect(),
+                open: block.open(),
+                start: count + rows.len(),
+                end: count,
+            });
+        }
+        count += blank.len() + rows.len();
+        if is_enough {
             break;
         }
-        count += conversation.height_at(at);
     }
-    count
+    (placed, count)
 }
 
-/// How many rows come after the item with this id, and how many there are from its first one on.
-/// Both are none if there is no such item.
-pub(crate) fn rows_from(view: &ViewState<'_>, id: &ItemId, width: u16) -> (usize, usize) {
+/// How many rows there are from the first one of this block on, if there is such a block.
+pub(crate) fn start_of(view: &ViewState<'_>, width: u16, fold: &Fold) -> Option<usize> {
     let conversation = Conversation::new(view, width);
+    let blocks = &conversation.layout.blocks;
+    let is_it =
+        |block: &Block| block.level == fold.level && conversation.items[block.at].id == fold.item;
     // It is nearly always among the last.
-    let at = conversation.items.iter().rposition(|it| it.id == *id);
-    at.map_or((0, 0), |at| {
-        let after = at + 1..conversation.items.len();
-        let after = after.map(|at| conversation.height_at(at)).sum();
-        (after, after + conversation.height_at(at))
-    })
+    let at = blocks.iter().rposition(is_it)?;
+    let rows = |at| {
+        let (blank, rows) = conversation.block(at, Colors::Off);
+        (blank.len(), rows.len())
+    };
+    let after = (at + 1..blocks.len()).map(rows);
+    let after: usize = after.map(|(blank, rows)| blank + rows).sum();
+    Some(after + rows(at).1)
 }
 
-/// What the items are drawn from.
+/// What isn't finished yet, of what the conversation has a block for.
+pub(crate) fn unfinished(view: &ViewState<'_>) -> HashSet<ItemId> {
+    let conversation = Conversation::new(view, 0);
+    let unfinished = conversation.layout.unfinished.into_iter();
+    unfinished.cloned().collect()
+}
+
+/// What the blocks are drawn from.
 struct Conversation<'a> {
     view: &'a ViewState<'a>,
     items: &'a [Item],
+    layout: Layout<'a>,
+    /// The plan that waits for the user.
+    plan: Option<&'a ItemId>,
     width: usize,
 }
 
 impl<'a> Conversation<'a> {
     fn new(view: &'a ViewState<'a>, width: u16) -> Self {
+        let items = view.items.as_slice();
+        let plan = view.proposed_plan();
+        let settings = &view.loaded.config.conversation;
         Self {
             view,
-            items: view.items.as_slice(),
+            items,
+            layout: Layout::new(items, settings, view.folds, plan),
+            plan,
             width: width.into(),
         }
     }
 
+    fn fold(&self, level: Level, at: usize) -> Fold {
+        let item = self.items[at].id.clone();
+        Fold { level, item }
+    }
+
     /// The `height` rows above the last `scroll` ones, and how many rows it went through for them.
-    fn window(&self, scroll: usize, height: usize) -> (Vec<Row>, usize) {
+    fn window(&self, scroll: usize, height: usize) -> (Vec<Shown>, usize) {
         let end = scroll.saturating_add(height);
         let mut blocks = Vec::new();
         let mut count = 0;
-        for at in (0..self.items.len()).rev() {
+        for at in (0..self.layout.blocks.len()).rev() {
             if count >= end {
                 break;
             }
             let below = count;
             // What is wholly below what shows only counts, so it needs no colours.
             let shows = below >= scroll;
-            let mut block = self.block(at, if shows { Colors::On } else { Colors::Off });
-            count += block.len();
+            let colors = if shows { Colors::On } else { Colors::Off };
+            let (mut blank, mut rows) = self.block(at, colors);
+            count += blank.len() + rows.len();
             if count > scroll {
                 if !shows {
-                    block = self.block(at, Colors::On);
+                    (blank, rows) = self.block(at, Colors::On);
                 }
-                block.truncate(count - scroll.max(below));
-                blocks.push(block);
+                let block = &self.layout.blocks[at];
+                let fold = self.fold(block.level, block.at);
+                let blank = blank.into_iter().map(|row| Shown { row, block: None });
+                let rows = rows.into_iter().map(|row| Shown {
+                    row,
+                    block: Some(fold.clone()),
+                });
+                let mut shown: Vec<Shown> = blank.chain(rows).collect();
+                shown.truncate(count - scroll.max(below));
+                blocks.push(shown);
             }
         }
-        let mut rows: Vec<Row> = blocks.into_iter().rev().flatten().collect();
+        let mut rows: Vec<Shown> = blocks.into_iter().rev().flatten().collect();
         rows.drain(..rows.len().saturating_sub(height));
         (rows, count)
     }
 
-    fn height_at(&self, at: usize) -> usize {
-        self.block(at, Colors::Off).len()
-    }
-
-    /// The rows of the item at `at`, with the blank one that sets it apart from the items before
-    /// it, and the marks of where it came from and what became of it.
-    fn block(&self, at: usize, colors: Colors) -> Vec<Row> {
-        let item = &self.items[at];
+    /// The rows of the block at `at`, with the marks of where it came from and what became of it,
+    /// after the blank ones that set it apart from the block before it.
+    fn block(&self, at: usize, colors: Colors) -> (Vec<Row>, Vec<Row>) {
+        let block = &self.layout.blocks[at];
+        let item = &self.items[block.at];
         let bar = origin_bar();
         let origin = origin_name(item.origin);
         let width = match origin {
             Some(_) => self.width.saturating_sub(bar.width()),
             None => self.width,
         };
-        let mut rows = self.rows(item, colors, width);
+        // However deep it is, half of the width is for what it says.
+        let indent = (block.depth * INDENT).min(width / 2);
+        let mut rows = self.rows(block, colors, width - indent);
         if rows.is_empty() {
-            return rows;
+            return (Vec::new(), rows);
         }
-        if item.rewound_by.is_some() {
+        let is_rewound = match &block.kind {
+            BlockKind::Worked { work, .. } => work.is_rewound,
+            _ => item.rewound_by.is_some(),
+        };
+        if is_rewound {
             rows = rows.into_iter().map(left_behind).collect();
         }
-        let previous = self.items[..at].iter().rfind(|item| shows(item));
-        let goes_on = previous.is_some_and(|previous| previous.origin == item.origin);
-        let is_apart = previous.is_some_and(|previous| !(is_compact(previous) && is_compact(item)));
-        if goes_on && is_apart {
-            rows.insert(0, Row::default());
+        if block.open().is_some()
+            && let Some(first) = rows.first_mut()
+        {
+            let hit = Hit::Fold(self.fold(block.level, block.at));
+            *first = std::mem::take(first).on_click(Some(hit));
         }
+        if indent > 0 {
+            let indented = |row: Row| row.after(" ".repeat(indent).into());
+            rows = rows.into_iter().map(indented).collect();
+        }
+        let previous = at.checked_sub(1).map(|at| &self.layout.blocks[at]);
+        let goes_on = previous.is_some_and(|it| self.items[it.at].origin == item.origin);
+        let is_apart = previous.is_some_and(|it| !(self.is_compact(it) && self.is_compact(block)));
+        let mut blank = Vec::new();
         if let Some(origin) = origin {
+            if goes_on && is_apart {
+                blank.push(Row::from(Line::from(bar.clone())));
+            }
             if !goes_on {
                 rows.insert(0, cut(origin, Style::new().magenta(), width));
             }
             rows = rows.into_iter().map(|row| row.after(bar.clone())).collect();
+        } else if goes_on && is_apart {
+            blank.push(Row::default());
         }
         if previous.is_some() && !goes_on {
-            rows.insert(0, Row::default());
+            blank.push(Row::default());
+        }
+        (blank, rows)
+    }
+
+    fn rows(&self, block: &Block, colors: Colors, width: usize) -> Vec<Row> {
+        let item = &self.items[block.at];
+        let settings = &self.view.loaded.config.conversation;
+        let text_width = width.saturating_sub(GUTTER.into());
+        let in_gutter = |rows| marked(gutter(""), rows);
+        match &block.kind {
+            BlockKind::Plain => self.item(item, colors, width),
+            BlockKind::Thought { live, open } => {
+                in_gutter(self.thought(block.at, *live, *open, text_width))
+            }
+            BlockKind::Calls { calls, open } => {
+                let failed = calls.iter().filter(|at| has_failed(&self.items[**at]));
+                let failed = failed.count();
+                let calls = calls.iter().filter_map(|at| Call::of(&self.items[*at]));
+                let summary = summary_of(&calls.collect::<Vec<_>>());
+                in_gutter(vec![folded(
+                    &summary,
+                    failed,
+                    None,
+                    Some(*open),
+                    text_width,
+                )])
+            }
+            BlockKind::Call { live, open } => {
+                let (Some(call), ItemKind::ToolCall { output, status, .. }) =
+                    (Call::of(item), &item.kind)
+                else {
+                    return Vec::new();
+                };
+                let lines = usize::from(settings.output_lines);
+                // `panel` has no box to show the output in yet (#486).
+                let shows_output = settings.output != CommandOutput::Hide;
+                let detail = if *open {
+                    Detail::Open(lines)
+                } else if *live && call.tool_kind == ToolKind::Command && shows_output {
+                    Detail::Output(lines)
+                } else {
+                    Detail::Row
+                };
+                tool_call(call, output, *status, detail, text_width)
+            }
+            BlockKind::Subagent { boxed, .. } => {
+                let ended = self.view.folds.ended.get(&item.id).copied();
+                let now = self.view.now;
+                let subagent = Subagent::new(item, self.items, &self.layout, ended, now);
+                subagent.map_or_else(Vec::new, |subagent| {
+                    if *boxed {
+                        subagent.card(width)
+                    } else {
+                        vec![subagent.row(width)]
+                    }
+                })
+            }
+            BlockKind::Worked { work, open } => {
+                let mut text = "Worked".to_owned();
+                if let Some(time) = work.time {
+                    text = format!("Worked for {}", duration(time));
+                }
+                if work.subagents > 0 {
+                    text = format!("{text} · {}", counted(work.subagents, "Subagent"));
+                }
+                let in_all = work
+                    .in_all
+                    .map(|time| format!(" · {} in all", duration(time)));
+                let in_all = in_all.as_deref();
+                in_gutter(vec![folded(&text, work.failed, in_all, *open, text_width)])
+            }
+        }
+    }
+
+    /// A thought: how long it took, and its text or, while it is `live`, the last lines of it.
+    fn thought(&self, at: usize, live: bool, open: bool, width: usize) -> Vec<Row> {
+        let item = &self.items[at];
+        let ItemKind::Reasoning { text } = &item.kind else {
+            return Vec::new();
+        };
+        let end = thought_end(self.items, at);
+        let now = || self.view.now.map(|now| now.unix_millis());
+        let time = between(created(item), end.map_or_else(now, created));
+        let time = time.filter(|time| *time >= 1000).map(duration);
+        let label = match (end, time) {
+            (None, Some(time)) if live => format!("Thinking · {time}"),
+            (None, None) if live => "Thinking".to_owned(),
+            (_, Some(time)) => format!("Thought for {time}"),
+            (_, None) => "Thought".to_owned(),
+        };
+        let mut rows = vec![folded(&label, 0, None, Some(open), width)];
+        if open || live {
+            let indent = Span::raw(" ".repeat(INDENT));
+            let room = width.saturating_sub(INDENT).max(1);
+            let mut text = plain(text.trim(), Style::new().dim().italic(), room);
+            if !open {
+                text.retain(|row| row.line.width() > 0);
+                text.drain(..text.len().saturating_sub(LIVE_THOUGHT_LINES));
+            }
+            rows.extend(text.into_iter().map(|row| row.after(indent.clone())));
         }
         rows
     }
 
-    /// The rows of `item`, which are none if it doesn't show.
-    fn rows(&self, item: &Item, colors: Colors, width: usize) -> Vec<Row> {
-        if !shows(item) {
-            return Vec::new();
+    /// Whether a block needs no space between it and another such block.
+    fn is_compact(&self, block: &Block) -> bool {
+        match &block.kind {
+            BlockKind::Plain => matches!(
+                self.items[block.at].kind,
+                ItemKind::ThreadLink { .. }
+                    | ItemKind::TurnDiff { .. }
+                    | ItemKind::Notice { .. }
+                    | ItemKind::Unknown { .. }
+            ),
+            BlockKind::Subagent { boxed, .. } => !boxed,
+            BlockKind::Worked { open, .. } => open.is_some(),
+            BlockKind::Thought { .. } | BlockKind::Calls { .. } | BlockKind::Call { .. } => true,
         }
+    }
+
+    /// The rows of an item that doesn't fold.
+    fn item(&self, item: &Item, colors: Colors, width: usize) -> Vec<Row> {
         let text_width = width.saturating_sub(GUTTER.into());
         let in_gutter = |mark: Span<'static>, rows| marked(gutter_of(mark), rows);
         let dim = Style::new().dim();
         match &item.kind {
-            // The statusline has the place for the context window.
-            ItemKind::TurnStarted | ItemKind::ContextUsage { .. } => Vec::new(),
+            // The statusline has the place for the context window, and the others have blocks of
+            // their own.
+            ItemKind::TurnStarted
+            | ItemKind::ContextUsage { .. }
+            | ItemKind::Reasoning { .. }
+            | ItemKind::ToolCall { .. }
+            | ItemKind::SubagentStarted { .. } => Vec::new(),
             ItemKind::TurnFinished { outcome } => {
                 let color = match outcome {
                     TurnOutcome::Completed => Color::Reset,
@@ -166,41 +397,9 @@ impl<'a> Conversation<'a> {
             ItemKind::AssistantMessage { text } => {
                 in_gutter("".into(), markdown::render(text, colors, text_width))
             }
-            ItemKind::Reasoning { text } => {
-                let text = format!("Reasoning: {}", text.trim());
-                vec![cut(&text, dim, text_width).after(gutter_of("·".dim()))]
-            }
-            ItemKind::ToolCall {
-                tool_name,
-                tool_kind,
-                input,
-                title,
-                output,
-                status,
-                ..
-            } => {
-                let call = Call {
-                    tool_name,
-                    tool_kind: *tool_kind,
-                    input,
-                    title,
-                };
-                tool_call(call, output, *status, text_width)
-            }
-            ItemKind::ApprovalRequest {
-                tool_name,
-                tool_kind,
-                input,
-                title,
-                ..
-            } => {
-                let call = Call {
-                    tool_name,
-                    tool_kind: *tool_kind,
-                    input,
-                    title,
-                };
-                cards::approval(call, item.resolution.as_ref(), width)
+            ItemKind::ApprovalRequest { .. } => {
+                let approval = |call| cards::approval(call, item.resolution.as_ref(), width);
+                Call::of(item).map_or_else(Vec::new, approval)
             }
             ItemKind::Question { prompts, .. } => {
                 let resolution = item.resolution.as_ref();
@@ -209,7 +408,7 @@ impl<'a> Conversation<'a> {
                 cards::question(prompts, resolution, by.as_deref(), width)
             }
             ItemKind::Plan { text } => {
-                let is_open = self.view.proposed_plan() == Some(&item.id);
+                let is_open = self.plan == Some(&item.id);
                 let key = is_open.then(|| {
                     let keymap = &self.view.loaded.keymap;
                     let key = keymap.key_for(Context::Conversation, Action::ImplementPlan);
@@ -222,16 +421,6 @@ impl<'a> Conversation<'a> {
                 let text = "Changes of this Turn";
                 let row = cut(text, LINK, text_width).on_click(Some(Hit::TurnDiff));
                 vec![row.after(gutter_of("±".cyan()))]
-            }
-            ItemKind::SubagentStarted {
-                description,
-                status,
-                ..
-            } => {
-                let label = "Subagent  ".dim();
-                let room = text_width.saturating_sub(label.width());
-                let row = cut(description, Style::new(), room).after(label);
-                vec![row.after(status_mark(*status))]
             }
             ItemKind::Handoff { reason, .. } => {
                 let label = match reason {
@@ -308,30 +497,15 @@ impl<'a> Conversation<'a> {
     }
 }
 
-/// Whether an item shows at all. Text that hasn't started streaming doesn't.
-fn shows(item: &Item) -> bool {
-    match &item.kind {
-        ItemKind::TurnStarted | ItemKind::ContextUsage { .. } => false,
-        ItemKind::AssistantMessage { text }
-        | ItemKind::Reasoning { text }
-        | ItemKind::Plan { text } => !text.trim().is_empty(),
-        ItemKind::TodoList { todos } => !todos.is_empty(),
-        _ => true,
-    }
-}
-
-/// Whether an item needs no space between it and another such item.
-fn is_compact(item: &Item) -> bool {
-    matches!(
-        item.kind,
-        ItemKind::Reasoning { .. }
-            | ItemKind::ToolCall { .. }
-            | ItemKind::SubagentStarted { .. }
-            | ItemKind::ThreadLink { .. }
-            | ItemKind::TurnDiff { .. }
-            | ItemKind::Notice { .. }
-            | ItemKind::Unknown { .. }
-    )
+/// The one line that something folds to, with a mark that says whether it is open.
+fn folded(text: &str, failed: usize, then: Option<&str>, open: Option<bool>, width: usize) -> Row {
+    let failed = (failed > 0).then(|| format!(" · {failed} failed").red());
+    let then = then.map(|then| then.to_owned().dim());
+    let mark = open.map(|open| if open { " ⌄" } else { " ›" }.dim());
+    let ends: Vec<Span<'static>> = failed.into_iter().chain(then).chain(mark).collect();
+    let used: usize = ends.iter().map(Span::width).sum();
+    let start = cut(text, Style::new().dim(), width.saturating_sub(used));
+    ends.into_iter().fold(start, Row::then)
 }
 
 /// Where an item came from, if Steady didn't record it as it happened.
@@ -348,7 +522,8 @@ fn origin_bar() -> Span<'static> {
     "┆ ".magenta()
 }
 
-/// A row of an item that a Rewind left behind: its text is dimmed and struck through.
+/// A row of an item that a Rewind left behind: its text is dimmed and struck through, and a click
+/// on it does nothing.
 fn left_behind(mut row: Row) -> Row {
     row.click = None;
     for span in &mut row.line.spans {

@@ -6,53 +6,12 @@ mod common;
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::{FakeSteady, whole_fixture_thread_log};
 use common::open_thread::*;
-use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
-use ratatui::layout::Position;
+use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style};
 use serde_json::{Value, json};
 use stead_protocol::request::RequestBody;
 use stead_protocol::thread_log::ThreadId;
-
-/// Every page of the conversation, from its first row to its last, without the shell around it.
-/// The last two pages can have rows in common.
-fn pages(driver: &mut AppDriver<SteadTui>) -> String {
-    let rows = |driver: &AppDriver<SteadTui>| -> Vec<String> {
-        let screen = driver.screen();
-        let rows: Vec<&str> = screen.lines().collect();
-        // The header and its rule; and the composer with its border, the status and the bar.
-        let rows = &rows[2..rows.len() - 4];
-        let rows = rows.iter().map(|row| row.trim_matches('"').trim_end());
-        rows.map(str::to_owned).collect()
-    };
-    for _ in 0..50 {
-        driver.key(KeyCode::PageUp);
-    }
-    let mut pages = vec![rows(driver)];
-    while driver.screen().contains("more below") {
-        driver.key(KeyCode::PageDown);
-        pages.push(rows(driver));
-    }
-    let pages: Vec<String> = pages.iter().map(|page| page.join("\n")).collect();
-    pages.join("\n~~~ next page ~~~\n")
-}
-
-/// Asserts the pages of the conversation at each of the supported sizes.
-macro_rules! assert_pages {
-    ($driver:expr, $name:expr) => {
-        // The sidebar would take a part of the width.
-        $driver.key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT));
-        for size in SIZES {
-            $driver.resize(size);
-            let suffix = format!("{}x{}", size.width, size.height);
-            insta::with_settings!({ snapshot_suffix => suffix, omit_expression => true }, {
-                insta::assert_snapshot!($name, pages(&mut $driver));
-            });
-        }
-        $driver.resize(SIZES[0]);
-    };
-}
 
 /// The TUI with a Thread open whose log is these entries. It also knows the Thread `other`.
 fn open_log(steady: &FakeSteady, bodies: impl IntoIterator<Item = Value>) -> AppDriver<SteadTui> {
@@ -79,35 +38,20 @@ fn open_beside(steady: &FakeSteady, id: &str, other: &str) -> AppDriver<SteadTui
     driver
 }
 
+/// Opens the last blocks of the conversation, this many.
+fn open_from_the_end(driver: &mut AppDriver<SteadTui>, count: usize) {
+    driver.key(KeyCode::Esc);
+    driver.key(KeyCode::Char('G'));
+    for _ in 0..count {
+        driver.key(KeyCode::Enter);
+        driver.key(KeyCode::Char('k'));
+    }
+}
+
 /// `body` with this field on its item.
 fn with(mut body: Value, field: &str, value: Value) -> Value {
     body["item"][field] = value;
     body
-}
-
-/// Where `text` starts on the screen.
-#[track_caller]
-fn find(driver: &AppDriver<SteadTui>, text: &str) -> Position {
-    let screen = driver.screen();
-    for (y, row) in screen.lines().enumerate() {
-        if let Some(at) = row.find(text) {
-            // The first column is the quote that the row starts with.
-            let x = row[..at].chars().count() - 1;
-            return Position::new(x.try_into().unwrap(), y.try_into().unwrap());
-        }
-    }
-    panic!("no {text:?} in:\n{screen}");
-}
-
-#[track_caller]
-fn click_on(driver: &mut AppDriver<SteadTui>, text: &str) {
-    let at = find(driver, text);
-    driver.mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: at.x,
-        row: at.y,
-        modifiers: KeyModifiers::NONE,
-    });
 }
 
 /// How the first character of `text` looks.
@@ -301,11 +245,17 @@ fn tool_calls_show_by_what_sort_of_tool_they_use() {
             ),
         ],
     );
+    // The output of a running command shows.
     let link = ("https://a.dev".to_owned(), "https://a.dev".to_owned());
     assert!(driver.links().contains(&link), "{:?}", driver.links());
+    // Each call has a line of its own, which says no more until it is open.
+    driver.save_config("conversation.tools = 'list'");
+    assert_pages!(driver, "tool_calls");
+    open_from_the_end(&mut driver, 13);
+    driver.resize(Size::new(120, 80));
     assert_eq!(style_of(&driver, "- old").fg, Some(Color::Red));
     assert_eq!(style_of(&driver, "+ new").fg, Some(Color::Green));
-    assert_pages!(driver, "tool_calls");
+    assert_pages!(driver, "open_tool_calls");
 }
 
 /// The titles are the ones that the Harness's adapter gives a call with this input.
@@ -421,7 +371,8 @@ fn the_row_of_a_call_says_what_it_is_about() {
         .map(|(at, (tool, title, input, _))| {
             call(&format!("c{at}"), *tool, title, input.clone(), "completed")
         });
-    let driver = open_log(&steady, bodies.collect::<Vec<_>>());
+    let mut driver = open_log(&steady, bodies.collect::<Vec<_>>());
+    driver.save_config("conversation.tools = 'list'");
     for (.., shown) in &calls {
         assert_shows(&driver, &format!("│ ✓ {shown} "));
     }
@@ -694,8 +645,10 @@ fn an_added_line_that_starts_with_pluses_is_no_header() {
         json!(patch),
         "completed",
     );
-    let driver = open_log(&steady, [patch]);
+    let mut driver = open_log(&steady, [patch]);
+    driver.save_config("conversation.tools = 'list'");
     assert_shows(&driver, "apply_patch +2");
+    open_from_the_end(&mut driver, 1);
     assert_shows(&driver, "│ + ++i;");
 }
 
@@ -887,7 +840,7 @@ fn what_a_rewind_left_behind_is_struck_through() {
 
     let steady = FakeSteady::new();
     let mark = |id| patch(id, json!({ "type": "mark_rewound", "rewind_id": "w1" }));
-    let driver = open_log(
+    let mut driver = open_log(
         &steady,
         [
             user("m1", "Question"),
@@ -902,6 +855,7 @@ fn what_a_rewind_left_behind_is_struck_through() {
             mark("t1"),
         ],
     );
+    driver.save_config("conversation.tools = 'list'");
     for text in ["Question", "A ", "reply", "code", "cargo test"] {
         assert!(has(&driver, text, rewound), "{text}");
     }

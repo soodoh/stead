@@ -7,31 +7,11 @@ source: crates/stead-cli/tests/conversation.rs
 
    Fixed.
 
- ── Turn completed ─────────────────────────────────────────────────────────────
-
                                                                ╭───────────────╮
                                                                │ Now delete it │
                                                                ╰───────────────╯
 
    Deleted.
-
- ── Turn completed ─────────────────────────────────────────────────────────────
-
- ── Rewind: what is struck through was left behind ─────────────────────────────
-
-~~~ next page ~~~
-
-   Fixed.
-
- ── Turn completed ─────────────────────────────────────────────────────────────
-
-                                                               ╭───────────────╮
-                                                               │ Now delete it │
-                                                               ╰───────────────╯
-
-   Deleted.
-
- ── Turn completed ─────────────────────────────────────────────────────────────
 
  ── Rewind: what is struck through was left behind ─────────────────────────────
 
