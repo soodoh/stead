@@ -1,10 +1,13 @@
 //! What Claude used: how full its context window is, the tokens and cost of each Turn, and the
 //! account's usage limit.
 //!
-//! `result.usage` counts one Turn's tokens, without Subagents'. `total_cost_usd` is a running
-//! total of the whole session, Subagents included, which `--resume` restores and a new
-//! conversation restarts. So the adapter asks for the total before the first prompt, and each
-//! Turn's cost is what it added.
+//! `result.usage` counts one Turn's tokens, without Subagents', except on interrupted and
+//! `/compact` Turns, where Claude writes all zeros while `model_usage_since_last_result` has
+//! the counts (including Subagents'). `total_cost_usd` is a running total of the whole session,
+//! Subagents included, which `--resume` restores and a new conversation restarts. So the adapter
+//! asks for the total before the first prompt, and each Turn's cost is what it added.
+//! Because `turn_usage` reads `result.usage`, interrupted and `/compact` Turns report zero tokens
+//! alongside their cost.
 
 use std::collections::BTreeMap;
 

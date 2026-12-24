@@ -540,6 +540,123 @@ fn listing_the_tasks_restores_the_todo_list() {
 }
 
 #[test]
+fn a_resumed_process_waits_for_task_list_after_seeing_a_later_create() {
+    let mut adapter = ready();
+
+    assert_eq!(
+        create(&mut adapter, 3, "gamma"),
+        Vec::<Vec<TodoItem>>::new()
+    );
+    let mut adapter = restart(&adapter);
+    assert_eq!(
+        update(
+            &mut adapter,
+            json!({"taskId": "3", "status": "in_progress"}),
+            "Updated task #3 status"
+        ),
+        Vec::<Vec<TodoItem>>::new()
+    );
+
+    // Even when TaskList matches the only task this process saw, listing completes it and emits.
+    let listed = json!({"tasks": [
+        {"id": "3", "subject": "gamma", "status": "in_progress", "blockedBy": []},
+    ]});
+    let events = todo_call(
+        &mut adapter,
+        "toolu_list",
+        "TaskList",
+        json!({}),
+        "#3 [in_progress] gamma",
+        Some(listed),
+    );
+    assert_eq!(todos(events), [vec![todo("gamma", TodoStatus::InProgress)]]);
+
+    // Subsequent creates resume reporting immediately.
+    assert_eq!(
+        create(&mut adapter, 4, "delta"),
+        [vec![
+            todo("gamma", TodoStatus::InProgress),
+            todo("delta", TodoStatus::Pending)
+        ]]
+    );
+}
+
+#[test]
+fn a_resumed_process_waits_for_task_list_after_updating_an_unknown_task() {
+    let mut adapter = ready();
+
+    assert_eq!(
+        update(
+            &mut adapter,
+            json!({"taskId": "1", "status": "completed"}),
+            "Updated task #1 status"
+        ),
+        Vec::<Vec<TodoItem>>::new()
+    );
+    assert_eq!(
+        create(&mut adapter, 1, "alpha"),
+        Vec::<Vec<TodoItem>>::new()
+    );
+
+    let listed = json!({"tasks": [
+        {"id": "1", "subject": "alpha", "status": "completed", "blockedBy": []},
+        {"id": "2", "subject": "beta", "status": "pending", "blockedBy": []},
+    ]});
+    let events = todo_call(
+        &mut adapter,
+        "toolu_list",
+        "TaskList",
+        json!({}),
+        "#1 [completed] alpha\n#2 [pending] beta",
+        Some(listed),
+    );
+    assert_eq!(
+        todos(events),
+        [vec![
+            todo("alpha", TodoStatus::Completed),
+            todo("beta", TodoStatus::Pending)
+        ]]
+    );
+}
+
+#[test]
+fn resetting_the_conversation_makes_an_incomplete_task_list_complete_and_empty() {
+    let mut adapter = ready();
+    assert_eq!(
+        create(&mut adapter, 3, "gamma"),
+        Vec::<Vec<TodoItem>>::new()
+    );
+
+    let events = after(&mut adapter, &[conversation_reset(&Value::Null)]);
+    assert_eq!(todos(events), [Vec::new()]);
+    assert_eq!(
+        create(&mut adapter, 1, "alpha"),
+        [vec![todo("alpha", TodoStatus::Pending)]]
+    );
+}
+
+#[test]
+fn deleting_a_known_task_keeps_later_creates_complete() {
+    let mut adapter = ready();
+    assert_eq!(
+        create(&mut adapter, 1, "alpha"),
+        [vec![todo("alpha", TodoStatus::Pending)]]
+    );
+    assert_eq!(
+        update(
+            &mut adapter,
+            json!({"taskId": "1", "status": "deleted"}),
+            "Updated task #1 deleted"
+        ),
+        [Vec::new()]
+    );
+    assert_eq!(
+        create(&mut adapter, 2, "beta"),
+        [vec![todo("beta", TodoStatus::Pending)]]
+    );
+}
+
+#[test]
 fn todo_write_reports_the_whole_list() {
     let mut adapter = ready();
     let input = json!({"todos": [
@@ -957,14 +1074,77 @@ fn a_fresh_session_clears_the_conversation_and_follows_claude_to_the_new_one() {
 fn a_reset_that_stead_didnt_ask_for_moved_by_itself() {
     let mut adapter = ready();
     command(&mut adapter, "cmd-1", CommandBody::FreshSession);
-    adapter.drain_outputs();
+    let (_, clear_line) = written(&mut adapter);
 
     let events = after(
         &mut adapter,
         &[conversation_reset(&Value::Null), init_of(NEW_SESSION)],
     );
-
     assert_eq!(switches(events), [switched(SwitchCause::Harness)]);
+
+    // A queued Fresh session keeps its cause after an unrelated reset (with or without a uuid).
+    let third = "011e12ed-6901-4937-a931-662e125eb9d7";
+    let events = after(
+        &mut adapter,
+        &[
+            conversation_reset(&json!("other-user-clear")),
+            init_of(SESSION),
+        ],
+    );
+    assert_eq!(
+        switches(events),
+        [Event::new(EventKind::SessionSwitched {
+            from: NativeSessionId::new(NEW_SESSION),
+            to: NativeSessionId::new(SESSION),
+            cause: SwitchCause::Harness,
+        })]
+    );
+
+    let events = after(
+        &mut adapter,
+        &[conversation_reset(&clear_line["uuid"]), init_of(third)],
+    );
+    assert_eq!(
+        switches(events),
+        [Event::new(EventKind::SessionSwitched {
+            from: NativeSessionId::new(SESSION),
+            to: NativeSessionId::new(third),
+            cause: SwitchCause::FreshSession,
+        })]
+    );
+}
+
+#[test]
+fn two_queued_fresh_sessions_both_report_fresh_session() {
+    let mut adapter = ready();
+    command(&mut adapter, "cmd-1", CommandBody::FreshSession);
+    let (_, first_clear) = written(&mut adapter);
+    command(&mut adapter, "cmd-2", CommandBody::FreshSession);
+    let (_, second_clear) = written(&mut adapter);
+    let third = "011e12ed-6901-4937-a931-662e125eb9d7";
+
+    let events = after(
+        &mut adapter,
+        &[
+            conversation_reset(&first_clear["uuid"]),
+            init_of(NEW_SESSION),
+        ],
+    );
+    assert_eq!(switches(events), [switched(SwitchCause::FreshSession)]);
+
+    let mut adapter = restart(&adapter);
+    let events = after(
+        &mut adapter,
+        &[conversation_reset(&second_clear["uuid"]), init_of(third)],
+    );
+    assert_eq!(
+        switches(events),
+        [Event::new(EventKind::SessionSwitched {
+            from: NativeSessionId::new(NEW_SESSION),
+            to: NativeSessionId::new(third),
+            cause: SwitchCause::FreshSession,
+        })]
+    );
 }
 
 #[test]

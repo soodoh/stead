@@ -60,7 +60,7 @@ All of these are **[docs]**.
 
 ### Usage, limits and sessions
 
-- `result.usage` counts one Turn's tokens without its Subagents'. `modelUsage` and `total_cost_usd` include them, and are running totals that `--resume` restores and `/clear` restarts. **[tested]** 2.1.348
+- `result.usage` counts one Turn's tokens without its Subagents', except on interrupted and `/compact` Turns, where it is all zeros while `model_usage_since_last_result` has the counts. `modelUsage` and `total_cost_usd` include Subagents' tokens, and are running totals that `--resume` restores and `/clear` restarts. **[tested]** 2.1.348
 - `get_usage` gives the total so far in `session.total_cost_usd`. **[tested]** 2.1.348 Without `skip_behaviors`, a later message waits for its answer. **[docs]** 2.1.348
 - `rate_limit_event` comes when the account's state changes, so a second refused Turn gets none. The `assistant` message of every refused request has `api_error: "usage_limit_reached"` and `api_error_params.rate_limit_info`. **[tested]** 2.1.348, against a fake API
 - `autoContinueAtUsageLimit`, on by default in interactive sessions, waits for a usage limit to reset and goes on. **[docs]** 2.1.348. `apply_flag_settings` turns it off. **[tested]** 2.1.348
@@ -72,8 +72,8 @@ All of these are **[docs]**.
 
 - A Subagent's text is forwarded only with `--forward-subagent-text`, as whole messages rather than a stream. **[tested]** 2.1.348
 - `SendMessage` to a finished Subagent sends a `task_started` that names the `SendMessage` call, while the Subagent's messages still name the first call as their parent. Both carry its task id. **[tested]** 2.1.348
-- Subagents share the session's task list. **[tested]** 2.1.348
-- A Subagent's messages have no `tool_use_result`. **[tested]** 2.1.348
+- Subagents share the session's task list. **[tested]** 2.1.348 The task list survives `--resume`. **[docs]** The task tools don't repeat the whole list except on `TaskList` (in `tool_use_result.tasks`). **[tested]** 2.1.348
+- A foreground Subagent's tool results have no `tool_use_result`; a backgrounded Subagent's completed result and a stopped Subagent's rejected result do. **[tested]** 2.1.348
 - A `task_notification` without a report, such as a stopped Subagent's, has the task's description as its `summary`. **[tested]** 2.1.348
 - `TaskUpdate` of a missing task is no error: its result says "Task not found", without `is_error`. **[tested]** 2.1.348
 - Print mode on Haiku offers no todo tool unless `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, which gives the task tools, or `TodoWrite` with `CLAUDE_CODE_ENABLE_TASKS=0`. **[tested]** 2.1.348

@@ -222,8 +222,8 @@ pub(super) struct User {
     local_command_run: Option<Value>,
     /// The task of the Subagent whose message this is.
     pub(super) agent_id: Option<String>,
-    /// A tool's whole result, which the block in `message` sums up in text. Claude leaves it
-    /// out of a Subagent's messages.
+    /// A tool's whole result, which the block in `message` sums up in text. A foreground
+    /// Subagent's tool results omit it.
     pub(super) tool_use_result: Option<Value>,
 }
 

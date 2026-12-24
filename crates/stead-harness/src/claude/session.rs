@@ -3,6 +3,8 @@
 //! `/clear` discards the conversation. Claude says so with `conversation_reset`, and names the
 //! new session on the `init` that follows. The reset's own `new_conversation_id` is not it.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::{ClaudeAdapter, wire};
@@ -17,8 +19,8 @@ const CLEAR: &str = "/clear";
 pub(super) struct Identity {
     /// The title as last reported.
     title: Option<String>,
-    /// The uuid of the `/clear` that a Fresh session command sent.
-    fresh_prompt: Option<String>,
+    /// The uuids of `/clear` prompts that pending Fresh session commands sent.
+    fresh_prompts: BTreeSet<String>,
     /// Why the next `init` names another session, once the conversation was discarded.
     switching: Option<SwitchCause>,
 }
@@ -33,14 +35,15 @@ impl ClaudeAdapter {
 
     /// The bytes that start a Fresh session, once the running Turn ends.
     pub(super) fn fresh_session(&mut self, command_id: &CommandId) -> Vec<u8> {
-        self.identity.fresh_prompt = Some(wire::prompt_uuid(command_id));
+        self.identity
+            .fresh_prompts
+            .insert(wire::prompt_uuid(command_id));
         self.text_prompt(command_id, CLEAR.to_owned())
     }
 
     /// Claude discarded the conversation, for the user message `prompt` if one asked for it.
     pub(super) fn reset_conversation(&mut self, prompt: Option<&str>) {
-        let ours = prompt.is_some() && prompt == self.identity.fresh_prompt.as_deref();
-        self.identity.fresh_prompt = None;
+        let ours = prompt.is_some_and(|uuid| self.identity.fresh_prompts.remove(uuid));
         self.identity.switching = Some(if ours {
             SwitchCause::FreshSession
         } else {
