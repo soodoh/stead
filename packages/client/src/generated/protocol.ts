@@ -883,7 +883,43 @@ text: string, } | { "type": "thread_interrupt",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "settings_schema" } | { "type": "settings_text" } | { "type": "settings_edit", 
+thread_id: ThreadId, } | { "type": "thread_mark_read", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The seq of the last entry that was read.
+ */
+seq: number, } | { "type": "subagent_stop", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The Subagent.
+ */
+subagent_id: SubagentId, } | { "type": "subagent_background", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The Subagent.
+ */
+subagent_id: SubagentId, } | { "type": "subagent_steer", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, 
+/**
+ * The Subagent.
+ */
+subagent_id: SubagentId, 
+/**
+ * The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
+ */
+text: string, } | { "type": "settings_schema" } | { "type": "settings_text" } | { "type": "settings_edit", 
 /**
  * The revision that the edits are for.
  */
@@ -1013,7 +1049,7 @@ threads: Array<Thread>, } | { "type": "thread_sent",
 /**
  * The `user_message` item the message became.
  */
-item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "settings_schema", 
+item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "thread_marked_read" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "settings_schema", 
 /**
  * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
  *

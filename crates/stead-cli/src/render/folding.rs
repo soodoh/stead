@@ -43,17 +43,20 @@ struct Opened {
     calls: HashSet<ItemId>,
     /// The items that were opened or folded.
     items: HashMap<ItemId, bool>,
+    /// The Subagents whose last activity shows under them.
+    peeked: HashSet<ItemId>,
 }
 
 impl Opened {
-    /// Whether the item is open, or the run of calls that it is in.
+    /// Whether the item is open, or the run of calls that it is in, or it is peeked at.
     fn has(&self, id: &ItemId) -> bool {
-        self.calls.contains(id) || self.items.get(id) == Some(&true)
+        self.calls.contains(id) || self.items.get(id) == Some(&true) || self.peeked.contains(id)
     }
 
     fn fold_all(&mut self, items: &[ItemId]) {
         for id in items {
             self.calls.remove(id);
+            self.peeked.remove(id);
             if self.items.get(id) == Some(&true) {
                 self.items.remove(id);
             }
@@ -61,21 +64,35 @@ impl Opened {
     }
 }
 
-/// What the conversation of an open Thread shows by more than its log and the settings. It lasts
-/// until the user leaves the Thread.
+/// What a View of a Thread log shows by more than the log and the settings. The conversation's
+/// lasts until the user leaves the Thread, and a Subagent View's until they leave that.
 #[derive(Debug, Default)]
 pub(crate) struct Folds {
     opened: Opened,
     /// While the user reads back, what was unfinished at some point since they scrolled up. It
     /// keeps the form that it had then.
     pub(crate) held: Option<HashSet<ItemId>>,
+    /// The Turns that were running then, which count while `held` is there. They are known by
+    /// their ids, since loading older items changes which item a Turn starts with.
+    pub(crate) held_turns: HashSet<TurnId>,
     /// When each Subagent ended, as far as it was seen to.
     pub(crate) ended: HashMap<ItemId, Timestamp>,
     /// The block that the cursor was put on.
     pub(crate) cursor: Option<BlockId>,
+    /// The item that find went to, and the Subagents it is in. No setting hides them, and all of
+    /// the item shows once it is open.
+    pub(crate) found: HashSet<ItemId>,
 }
 
 impl Folds {
+    /// With nothing opened yet, what a View starts with that has seen these Subagents end.
+    pub(crate) fn that_saw_end(ended: HashMap<ItemId, Timestamp>) -> Self {
+        Self {
+            ended,
+            ..Self::default()
+        }
+    }
+
     /// Opens or folds a block, which has these items `inside`. What is in it folds with it.
     pub(crate) fn set(&mut self, block: &BlockId, inside: &[ItemId], open: bool) {
         let opened = &mut self.opened;
@@ -100,7 +117,7 @@ impl Folds {
     /// Whether the user has opened anything that is still open.
     pub(crate) fn has_open(&self) -> bool {
         let opened = &self.opened;
-        let of_items = opened.items.values().any(|open| *open);
+        let of_items = opened.items.values().any(|open| *open) || !opened.peeked.is_empty();
         of_items || !opened.turns.is_empty() || !opened.calls.is_empty()
     }
 
@@ -111,8 +128,25 @@ impl Folds {
         }
     }
 
+    /// Shows the last activity of the Subagent under it, or with `peek` false no longer.
+    pub(crate) fn set_peek(&mut self, subagent: &ItemId, peek: bool) {
+        if peek {
+            self.opened.peeked.insert(subagent.clone());
+        } else {
+            self.opened.peeked.remove(subagent);
+        }
+    }
+
+    pub(crate) fn is_peeked(&self, subagent: &ItemId) -> bool {
+        self.opened.peeked.contains(subagent)
+    }
+
     pub(super) fn is_held(&self, id: &ItemId) -> bool {
         self.held.as_ref().is_some_and(|held| held.contains(id))
+    }
+
+    fn is_turn_held(&self, id: &TurnId) -> bool {
+        self.held.is_some() && self.held_turns.contains(id)
     }
 }
 
@@ -143,8 +177,8 @@ pub(super) enum BlockKind {
     },
     /// A tool call, which is `live` while it runs or is held as if it did.
     Call { live: bool, open: bool },
-    /// A Subagent, in a box or on a line.
-    Subagent { boxed: bool, open: bool },
+    /// A Subagent, in a box or on a line, which may show the last of what it did under that.
+    Subagent { boxed: bool, open: bool, peek: bool },
     /// How long the agent worked, and what it did, which opens unless there is nothing in it.
     Worked {
         work: Work,
@@ -187,6 +221,8 @@ pub(super) struct Layout<'a> {
     pub(super) blocks: Vec<Block>,
     /// What isn't finished yet, or is held as if it weren't.
     pub(super) unfinished: Vec<&'a ItemId>,
+    /// The Turns that are running, or are held as if they were.
+    pub(super) unfinished_turns: Vec<&'a TurnId>,
     /// Where the items of each Subagent are.
     pub(super) scopes: HashMap<&'a SubagentId, Vec<usize>>,
 }
@@ -198,6 +234,28 @@ impl<'a> Layout<'a> {
         settings: &'a Settings,
         folds: &'a Folds,
         plan: Option<&'a ItemId>,
+    ) -> Self {
+        Self::build(items, settings, folds, plan, None)
+    }
+
+    /// The blocks of the Subagent's View: what it did, with all of it showing whatever the
+    /// settings hide.
+    pub(super) fn of_subagent(
+        items: &'a [Item],
+        settings: &'a Settings,
+        folds: &'a Folds,
+        subagent: &'a SubagentId,
+    ) -> Self {
+        Self::build(items, settings, folds, None, Some(subagent))
+    }
+
+    /// The blocks of the Thread's conversation, or with a `root` of that Subagent's View.
+    fn build(
+        items: &'a [Item],
+        settings: &'a Settings,
+        folds: &'a Folds,
+        plan: Option<&'a ItemId>,
+        root: Option<&'a SubagentId>,
     ) -> Self {
         let mut scopes: HashMap<&SubagentId, Vec<usize>> = HashMap::new();
         let mut starts: HashMap<&SubagentId, &Item> = HashMap::new();
@@ -220,7 +278,13 @@ impl<'a> Layout<'a> {
         // it started, there is nothing to show it in.
         let mut main = Vec::new();
         for (at, item) in items.iter().enumerate() {
-            let inside = item.scope.as_ref().and_then(|scope| scopes.get_mut(scope));
+            // In a Subagent's View only what it did shows, whoever in it did that.
+            if root.is_some_and(|root| !is_within(item, root, &starts)) {
+                continue;
+            }
+            let is_own = item.scope.as_ref() == root;
+            let inside = item.scope.as_ref().filter(|_| !is_own);
+            let inside = inside.and_then(|scope| scopes.get_mut(scope));
             match inside {
                 Some(_) if always_shows(item) => main.push(at),
                 Some(inside) => inside.push(at),
@@ -236,10 +300,22 @@ impl<'a> Layout<'a> {
             layout: Self {
                 blocks: Vec::new(),
                 unfinished: Vec::new(),
+                unfinished_turns: Vec::new(),
                 scopes,
             },
         };
-        builder.conversation(&main);
+        match root {
+            None => builder.conversation(&main),
+            Some(root) => {
+                let start = starts.get(root);
+                let all = Within {
+                    all: true,
+                    over: start.is_some_and(|start| is_done(start)),
+                    ..Within::default()
+                };
+                builder.body(&main, &all);
+            }
+        }
         builder.layout
     }
 
@@ -277,6 +353,27 @@ impl<'a> Layout<'a> {
             _ => &[],
         }
     }
+}
+
+/// Whether the item is something that the Subagent did, or one that it started, however deep.
+/// `starts` has the items that started them.
+pub(crate) fn is_within(
+    item: &Item,
+    subagent: &SubagentId,
+    starts: &HashMap<&SubagentId, &Item>,
+) -> bool {
+    let mut scope = item.scope.as_ref();
+    // A log in which a Subagent started itself has an end too.
+    let mut seen = HashSet::new();
+    while let Some(it) = scope
+        && seen.insert(it)
+    {
+        if it == subagent {
+            return true;
+        }
+        scope = starts.get(it).and_then(|start| start.scope.as_ref());
+    }
+    false
 }
 
 /// A Turn, as the items of the conversation between its start and its end.
@@ -401,12 +498,17 @@ impl<'a> Builder<'a> {
 
     fn turn(&mut self, turn: &Turn<'a>) {
         let first = turn.items[0];
-        let is_held = self.folds.is_held(&self.items[first].id);
-        if turn.finished.is_none() || is_held {
-            self.layout.unfinished.push(&self.items[first].id);
+        let is_held = turn.id.is_some_and(|id| self.folds.is_turn_held(id));
+        if let Some(id) = turn.id
+            && (turn.finished.is_none() || is_held)
+        {
+            self.layout.unfinished_turns.push(id);
         }
         let over = turn.finished.is_some() && !is_held;
-        let started = created(&self.items[first]);
+        // Without the item that started it, such as before the tail window, how long it took isn't
+        // known.
+        let is_start = self.items[first].kind == ItemKind::TurnStarted;
+        let started = is_start.then(|| created(&self.items[first])).flatten();
         let ended = turn.finished.and_then(|at| created(&self.items[at]));
         let mut rest = 0;
         let mut steer = None;
@@ -454,7 +556,9 @@ impl<'a> Builder<'a> {
         if !over || self.settings.finished != FinishedTurns::Fold {
             let shown = items.iter().copied().filter(|at| {
                 let is_message = matches!(self.items[*at].kind, ItemKind::AssistantMessage { .. });
-                self.settings.messages == Messages::Show || !is_message || reply == Some(*at)
+                let is_found = self.folds.found.contains(&self.items[*at].id);
+                let is_hidden = self.settings.messages == Messages::Hide && is_message;
+                !is_hidden || reply == Some(*at) || is_found
             });
             let before = self.layout.blocks.len();
             self.body(&shown.collect::<Vec<_>>(), &within);
@@ -578,7 +682,7 @@ impl<'a> Builder<'a> {
             },
             _ => true,
         };
-        shows(item) && (within.all || by_setting)
+        shows(item) && (within.all || by_setting || self.folds.found.contains(&item.id))
     }
 
     /// Whether a call is running, or is held as if it were.
@@ -715,7 +819,8 @@ impl<'a> Builder<'a> {
         }
         let open = self.is_open(at, false);
         let boxed = live && !is_nested && self.settings.subagents == Subagents::Cards;
-        let kind = BlockKind::Subagent { boxed, open };
+        let peek = !open && self.folds.is_peeked(&item.id);
+        let kind = BlockKind::Subagent { boxed, open, peek };
         self.push(Level::Item, at, within, kind);
         // Taken out while it is drawn, so that a log in which one started itself has an end too.
         let Some(items) = self.layout.scopes.remove(id) else {
@@ -1664,8 +1769,10 @@ mod tests {
         let mut folds = Folds::default();
         let layout = Layout::new(running.as_slice(), &settings, &folds, None);
         let unfinished = layout.unfinished.into_iter().cloned().collect();
+        let turns = layout.unfinished_turns.into_iter().cloned().collect();
         let before = outline(&running, &settings, &folds);
         folds.held = Some(unfinished);
+        folds.held_turns = turns;
         assert_eq!(outline(&running, &settings, &folds), before);
         let after = outline(&steered(ALL), &settings, &folds);
         // The commit began and ended afterwards.

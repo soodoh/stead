@@ -20,7 +20,7 @@ use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::TerminalSize;
 use crate::thread::Thread;
-use crate::thread_log::{Item, ItemId, ThreadId};
+use crate::thread_log::{Item, ItemId, SubagentId, ThreadId};
 use crate::{Timestamp, UuidV7};
 
 /// How long the server remembers the response to a mutating request, for dedupe: 24 hours.
@@ -129,6 +129,45 @@ pub enum RequestBody {
         /// The Thread.
         thread_id: ThreadId,
     },
+    /// Says that the user has read a Thread's log as far as `seq`. Steady moves the Thread's
+    /// read watermark, which every Device shares, up to it: never back, and never past the end
+    /// of the log. It answers [`ResponseBody::ThreadMarkedRead`].
+    ThreadMarkRead {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The seq of the last entry that was read.
+        seq: u64,
+    },
+    /// Stops one of a Thread's running Subagents, where its Harness's live capabilities include
+    /// that. Steady answers [`ResponseBody::SubagentStopRequested`]. One that doesn't carry
+    /// these requests out yet answers [`ErrorCode::UnknownRequest`].
+    SubagentStop {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Subagent.
+        subagent_id: SubagentId,
+    },
+    /// Moves a running Subagent to the background, so that the Turn goes on without waiting
+    /// for it, where the Harness's live capabilities include that. Steady answers
+    /// [`ResponseBody::SubagentBackgroundRequested`].
+    SubagentBackground {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Subagent.
+        subagent_id: SubagentId,
+    },
+    /// Sends a running Subagent a message, where the Harness's live capabilities include that.
+    /// Steady answers [`ResponseBody::SubagentSteerRequested`]. Without that capability, the
+    /// client asks the parent Thread to pass the message on, with a
+    /// [`ThreadSend`](Self::ThreadSend).
+    SubagentSteer {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// The Subagent.
+        subagent_id: SubagentId,
+        /// The message: not blank, and at most [`MAX_MESSAGE_LEN`] long.
+        text: String,
+    },
     /// Asks for the JSON Schema of `steady.toml`, the file with Steady's settings. Steady answers
     /// [`ResponseBody::SettingsSchema`].
     SettingsSchema,
@@ -228,6 +267,10 @@ impl RequestBody {
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
             | Self::ThreadInterrupt { .. }
+            | Self::ThreadMarkRead { .. }
+            | Self::SubagentStop { .. }
+            | Self::SubagentBackground { .. }
+            | Self::SubagentSteer { .. }
             | Self::SettingsEdit { .. }
             | Self::SettingsReplace { .. }
             | Self::SecretSet { .. }
@@ -378,6 +421,14 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ThreadInterrupt`].
     ThreadInterruptRequested,
+    /// The answer to [`RequestBody::ThreadMarkRead`].
+    ThreadMarkedRead,
+    /// The answer to [`RequestBody::SubagentStop`].
+    SubagentStopRequested,
+    /// The answer to [`RequestBody::SubagentBackground`].
+    SubagentBackgroundRequested,
+    /// The answer to [`RequestBody::SubagentSteer`].
+    SubagentSteerRequested,
     /// The answer to [`RequestBody::SettingsSchema`].
     SettingsSchema {
         /// The JSON Schema. Besides the standard keywords, a setting's own schema can have:

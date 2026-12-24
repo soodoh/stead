@@ -68,7 +68,8 @@ pub(super) fn hit_header(
     toggles.find_map(|(toggle, _, area)| area.contains(at).then_some(Hit::Toggle(toggle)))
 }
 
-/// The button, `Project / parent Thread / title`, and the toggles.
+/// The button, `Project / parent Thread / title` or in a Subagent View
+/// `Project / title / Subagent`, and the toggles.
 pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &Shell, area: Rect) {
     let toggles = toggles(view, shell);
     let end = toggles.first().map_or(area.right(), |(.., first)| first.x);
@@ -76,14 +77,18 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
     let taken = Span::raw(SIDEBAR_BUTTON).width() + 1;
     let width = usize::from(end.saturating_sub(area.x)).saturating_sub(taken);
     let mut names = Vec::new();
+    let subagent = view.open_subagent();
     if let Some(id) = view.open_thread() {
         let thread = view.index.thread(id);
         let project = thread.and_then(|thread| view.index.project_id(thread));
         names.extend(project.map(|id| view.index.project_name(id)));
         let parent = thread.and_then(|thread| thread.parent_id.as_ref());
         let parent = parent.and_then(|id| view.index.thread(id));
+        // In a Subagent View, the Thread is what the Subagent belongs to.
+        let parent = parent.filter(|_| subagent.is_none());
         names.extend(parent.map(|parent| parent.name().to_owned()));
         names.push(thread.map_or("", |thread| thread.name()).to_owned());
+        names.extend(subagent.as_ref().map(|it| it.description.to_owned()));
     } else {
         names.extend(view.project_name());
         names.extend(view.view.map(|page| page.title().to_owned()));
@@ -91,11 +96,10 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
     let mut names: Vec<String> = names.iter().map(|name| one_line(name)).collect();
     // Without room for all of it, the title is what counts.
     let wide = |names: &[String]| Span::raw(names.join(" / ")).width() > width;
-    if names.len() == 3 && wide(&names) {
-        names.remove(1);
-    }
-    if names.len() == 2 && wide(&names) {
-        names.remove(0);
+    while names.len() > 1 && wide(&names) {
+        // A parent Thread gives way first, and else the Project.
+        let has_parent = names.len() == 3 && subagent.is_none();
+        names.remove(usize::from(has_parent));
     }
     let title = names.pop().unwrap_or_default();
     let before: String = names.iter().map(|name| format!("{name} / ")).collect();

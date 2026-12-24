@@ -52,6 +52,8 @@ pub struct SteadTui {
     _directory: Scratch,
     /// The web addresses it opened in the browser.
     pub opened: RefCell<Vec<String>>,
+    /// What it put on the clipboard.
+    pub copied: RefCell<Vec<String>>,
     /// Why the browser can't be opened, if it can't.
     pub no_browser: Option<String>,
     pub exit: Option<Exit>,
@@ -74,6 +76,7 @@ impl SteadTui {
             config: ConfigFile::open(directory.root.join("config.toml")),
             _directory: directory,
             opened: RefCell::default(),
+            copied: RefCell::default(),
             no_browser: None,
             exit: None,
         }
@@ -89,6 +92,10 @@ impl SteadTui {
                     self.opened.borrow_mut().push(url.to_owned());
                     Ok(())
                 }
+            },
+            copy: &|text| {
+                self.copied.borrow_mut().push(text.to_owned());
+                Ok(())
             },
         };
         self.exit = tui::carry_out(&mut self.app, effects, outside);
@@ -302,6 +309,11 @@ impl AppDriver<SteadTui> {
     /// The web addresses that were opened in the browser.
     pub fn opened(&self) -> Vec<String> {
         self.app.opened.borrow().clone()
+    }
+
+    /// What was put on the clipboard.
+    pub fn copied(&self) -> Vec<String> {
+        self.app.copied.borrow().clone()
     }
 
     /// Has the browser fail to open from here on, for this reason.

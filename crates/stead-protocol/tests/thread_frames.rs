@@ -1,5 +1,6 @@
-//! Golden JSON for the Thread requests: `thread_create`, `thread_list`, `thread_send` and
-//! `thread_interrupt`, with their responses and errors.
+//! Golden JSON for the Thread requests: `thread_create`, `thread_list`, `thread_send`,
+//! `thread_interrupt`, `thread_mark_read` and the Subagent controls, with their responses and
+//! errors.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -7,10 +8,11 @@ use serde_json::{Value, json};
 use std::fmt::Debug;
 use stead_protocol::request::{ErrorCode, RequestBody, ResponseBody};
 use stead_protocol::thread::{Thread, ThreadState};
-use stead_protocol::thread_log::{ItemId, ThreadId};
+use stead_protocol::thread_log::{ItemId, SubagentId, ThreadId};
 
 const THREAD_ID: &str = "01KCRT0000THREAD0000000001";
 const ITEM_ID: &str = "01KCRT00000000TEM000000001";
+const SUBAGENT_ID: &str = "01KCRT0000SVBAGENT00000001";
 
 /// Asserts that `value` is exactly `golden` on the wire, both ways.
 fn assert_golden<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: T, golden: Value) {
@@ -55,6 +57,63 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
 }
 
 #[test]
+fn a_read_watermark_is_a_seq_and_a_subagent_control_names_the_subagent() {
+    let thread_id = ThreadId::new(THREAD_ID);
+    let subagent_id = SubagentId::new(SUBAGENT_ID);
+    assert_golden(
+        RequestBody::ThreadMarkRead {
+            thread_id: thread_id.clone(),
+            seq: 7,
+        },
+        json!({ "type": "thread_mark_read", "thread_id": THREAD_ID, "seq": 7 }),
+    );
+    assert_golden(
+        RequestBody::SubagentStop {
+            thread_id: thread_id.clone(),
+            subagent_id: subagent_id.clone(),
+        },
+        json!({ "type": "subagent_stop", "thread_id": THREAD_ID, "subagent_id": SUBAGENT_ID }),
+    );
+    assert_golden(
+        RequestBody::SubagentBackground {
+            thread_id: thread_id.clone(),
+            subagent_id: subagent_id.clone(),
+        },
+        json!({
+            "type": "subagent_background", "thread_id": THREAD_ID, "subagent_id": SUBAGENT_ID,
+        }),
+    );
+    assert_golden(
+        RequestBody::SubagentSteer {
+            thread_id,
+            subagent_id,
+            text: "Hello".to_owned(),
+        },
+        json!({
+            "type": "subagent_steer", "thread_id": THREAD_ID, "subagent_id": SUBAGENT_ID,
+            "text": "Hello",
+        }),
+    );
+    for (response, name) in [
+        (ResponseBody::ThreadMarkedRead, "thread_marked_read"),
+        (
+            ResponseBody::SubagentStopRequested,
+            "subagent_stop_requested",
+        ),
+        (
+            ResponseBody::SubagentBackgroundRequested,
+            "subagent_background_requested",
+        ),
+        (
+            ResponseBody::SubagentSteerRequested,
+            "subagent_steer_requested",
+        ),
+    ] {
+        assert_golden(response, json!({ "type": name }));
+    }
+}
+
+#[test]
 fn only_thread_list_is_a_plain_request() {
     let thread_id = ThreadId::new(THREAD_ID);
     assert!(!RequestBody::ThreadList.mutates());
@@ -67,7 +126,26 @@ fn only_thread_list_is_a_plain_request() {
             thread_id: thread_id.clone(),
             text: "Hello".to_owned(),
         },
-        RequestBody::ThreadInterrupt { thread_id },
+        RequestBody::ThreadInterrupt {
+            thread_id: thread_id.clone(),
+        },
+        RequestBody::ThreadMarkRead {
+            thread_id: thread_id.clone(),
+            seq: 1,
+        },
+        RequestBody::SubagentStop {
+            thread_id: thread_id.clone(),
+            subagent_id: SubagentId::new(SUBAGENT_ID),
+        },
+        RequestBody::SubagentBackground {
+            thread_id: thread_id.clone(),
+            subagent_id: SubagentId::new(SUBAGENT_ID),
+        },
+        RequestBody::SubagentSteer {
+            thread_id,
+            subagent_id: SubagentId::new(SUBAGENT_ID),
+            text: "Hello".to_owned(),
+        },
     ] {
         assert!(body.mutates(), "{body:?}");
     }
