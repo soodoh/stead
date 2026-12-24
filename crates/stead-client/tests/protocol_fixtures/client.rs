@@ -130,6 +130,11 @@ pub fn run(script: &Script) -> Result<(), String> {
                 };
             }
             Step::Action {
+                action: Action::SubscribeEnvironmentIndex,
+            } => {
+                client.subscribe_environment_index();
+            }
+            Step::Action {
                 action:
                     Action::LoadOlder {
                         subscription_id,
@@ -160,6 +165,9 @@ pub fn run(script: &Script) -> Result<(), String> {
             } => client.resize_terminal(*subscription_id, *size),
             Step::Append { .. }
             | Step::ReplaceThreadLog { .. }
+            | Step::ChangeEnvironmentIndex { .. }
+            | Step::PruneEnvironmentIndex { .. }
+            | Step::ReplaceEnvironmentIndex { .. }
             | Step::TerminalOutput { .. }
             | Step::OtherViewResizes { .. }
             | Step::Action {

@@ -72,7 +72,7 @@ export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": 
 /**
  * Why the server refused it.
  */
-reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "terminal_resync" } & TerminalResync | { "type": "protocol_error", 
+reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "environment_index_snapshot_chunk" } & EnvironmentIndexSnapshotChunk | { "type": "environment_index_snapshot_end" } & EnvironmentIndexSnapshotEnd | { "type": "environment_index_change" } & EnvironmentIndexChange | { "type": "terminal_resync" } & TerminalResync | { "type": "protocol_error", 
 /**
  * Why the connection is closing, for people rather than programs.
  */
@@ -150,6 +150,50 @@ item_id: ItemId,
 patch: Patch, };
 
 /**
+ * One change to the Environment index, delivered when a subscription resumes or as it
+ * happens.
+ */
+export type EnvironmentIndexChange = { 
+/**
+ * The subscription it belongs to.
+ */
+subscription_id: number, 
+/**
+ * The change's cursor: the index's epoch and the change's seq.
+ */
+cursor: Cursor, 
+/**
+ * The change.
+ */
+change: IndexChange, };
+
+/**
+ * One chunk of an Environment index snapshot.
+ */
+export type EnvironmentIndexSnapshotChunk = { 
+/**
+ * The subscription it belongs to.
+ */
+subscription_id: number, 
+/**
+ * The next records.
+ */
+records: Array<IndexRecord>, };
+
+/**
+ * The end of an Environment index snapshot.
+ */
+export type EnvironmentIndexSnapshotEnd = { 
+/**
+ * The subscription it belongs to.
+ */
+subscription_id: number, 
+/**
+ * The cursor of the last change the snapshot's records include.
+ */
+cursor: Cursor, };
+
+/**
  * A stream's epoch: an opaque id Steady assigns when the stream's storage is created,
  * which changes when that storage is replaced, for example by a database restore. Seqs
  * from two epochs can't be compared.
@@ -209,6 +253,40 @@ client_kind: ClientKind,
  * How the client proves who it is.
  */
 auth: Auth, };
+
+/**
+ * A change to one record of the Environment index.
+ */
+export type IndexChange = { "type": "upsert", 
+/**
+ * The record as it now is.
+ */
+record: IndexRecord, } | { "type": "delete", 
+/**
+ * The record's kind.
+ */
+kind: string, 
+/**
+ * The record's key.
+ */
+key: string, };
+
+/**
+ * One record of the Environment index.
+ */
+export type IndexRecord = { 
+/**
+ * What sort of record it is. The feature that defines the kind names it, in snake_case.
+ */
+kind: string, 
+/**
+ * Which record of its kind it is, unique within the kind.
+ */
+key: string, 
+/**
+ * What the record says, shaped by its kind.
+ */
+value: JsonValue, };
 
 /**
  * What interrupted a Turn.
@@ -873,7 +951,7 @@ children: Array<SplitChild>, };
 /**
  * What a client subscribes to.
  *
- * Later work adds the Environment index, so matches outside this crate need a wildcard arm.
+ * Later work may add more, so matches outside this crate need a wildcard arm.
  */
 export type Stream = { "type": "thread_log", 
 /**
@@ -889,7 +967,11 @@ cursor?: Cursor | null,
  * subscription that resumes gets every entry after its cursor all the same. See
  * [tail windows](self#tail-windows).
  */
-tail?: number | null, } | { "type": "terminal", 
+tail?: number | null, } | { "type": "environment_index", 
+/**
+ * Where the client stopped, or `None` for a snapshot.
+ */
+cursor?: Cursor | null, } | { "type": "terminal", 
 /**
  * The Terminal.
  */

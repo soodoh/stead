@@ -12,7 +12,8 @@ use stead_protocol::Timestamp;
 use stead_protocol::handshake::Build;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError};
 use stead_protocol::server::{
-    BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, Principal,
+    BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, EnvironmentIndexHead,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal, RecordedIndexChange,
     RecordedResponse, RequestHandler, TerminalSnapshot, TerminalSource, TerminalViewId,
     ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
@@ -273,5 +274,24 @@ impl ThreadLogSource for SteadyCore {
             return None;
         }
         self.read(|connection| thread_log::items_at(connection, thread_id, cursor.seq).map(Some))
+    }
+}
+
+/// Steady keeps no Environment index yet (#181), so the session refuses to stream it.
+impl EnvironmentIndexSource for SteadyCore {
+    fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
+        None
+    }
+
+    fn environment_index_changes_after(
+        &mut self,
+        _: &Cursor,
+        _: usize,
+    ) -> Option<Vec<RecordedIndexChange>> {
+        None
+    }
+
+    fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot> {
+        None
     }
 }
