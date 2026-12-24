@@ -222,22 +222,23 @@ struct AskedSummary {
 impl AskedSummary {
     /// Its body, going by the messages `before` it, already read, and by all that 1.x goes by.
     fn read(self, before: &[Message], v1_messages: &[V1Message]) -> Body {
-        let turn = open_turn_at_compaction(before, self.asked_at);
-        let ended_at = match turn {
-            // It opens no Turn, however its summary step ended.
-            None => return Body::Quiet,
+        // It opens no Turn, however its summary step ended.
+        let Some(turn) = open_turn_at_compaction(before, self.asked_at) else {
+            return Body::Quiet;
+        };
+        let (ended_at, completes) = match turn {
             // The Turn ends as its answer did, however the compaction ended.
-            Some(OpenTurn::Answered) => completed_at(&self.data),
-            Some(OpenTurn::Unanswered) => run_end_after_summary(&self.data),
+            OpenTurn::Answered => (completed_at(&self.data), false),
+            OpenTurn::Unanswered { completes } => (run_end_after_summary(&self.data), completes),
         };
         match ended_at {
-            Some(ended_at) if self.went_on_to_answer(ended_at, v1_messages) => Body::Quiet,
-            Some(_) => Body::CompactionEnd {
-                asked_at: self.asked_at,
-            },
+            Some(ended_at) if self.went_on_to_answer(ended_at, v1_messages) => {
+                Body::SummaryInRun { ended_at }
+            }
+            Some(_) => Body::CompactionEnd { completes },
             // One that still runs, or wrote no summary, is a step of the Turn: it says that the
             // run goes on, or how it ended.
-            None if turn == Some(OpenTurn::Unanswered) => v1_body(self.data, self.parts),
+            None if matches!(turn, OpenTurn::Unanswered { .. }) => v1_body(self.data, self.parts),
             None => Body::Quiet,
         }
     }
@@ -290,11 +291,18 @@ pub(super) enum Body {
     /// its run goes on. It has no event.
     OverflowCompaction,
     /// The summary step of a 1.x compaction that the user asked for, where a run that had a Turn
-    /// going ended: one that took the request during a tool call, or that leaves a prompt or
+    /// going ended: one that took the request while it was still going, or that leaves a prompt or
     /// report unanswered, as one does that redoes the compaction for it. A run can also go on to a
-    /// further compaction and end with that one. It tells nothing of its own. One whose run went
-    /// on to answer reads as `Quiet`, as does one with no such Turn.
-    CompactionEnd { asked_at: i64 },
+    /// further compaction and end with that one. It tells nothing of its own. One with no such
+    /// Turn reads as `Quiet`.
+    CompactionEnd {
+        /// Whether it completes the Turn, rather than leaves it as its last step says.
+        completes: bool,
+    },
+    /// A summary step of a 1.x compaction that wrote its summary inside a run: one that opencode
+    /// started itself, or one that the user asked for after which the run went on. It has no
+    /// event, and shows that the run was still going when it ended.
+    SummaryInRun { ended_at: i64 },
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -436,19 +444,12 @@ impl Assistant {
     }
 
     /// Whether it ended and records no reason: neither a `finish` nor an error.
-    fn ended_without_a_reason(&self) -> bool {
+    pub(super) fn ended_without_a_reason(&self) -> bool {
         self.completed_at.is_some() && self.finish.is_none() && self.error.is_none()
     }
 
-    /// Whether a compaction asked for at `asked_at` joined its run: one asked for before it
-    /// ended, if the run goes on once its tool calls are done. It only says so of a compaction
-    /// that wasn't done before this step.
-    pub(super) fn takes_compaction(&self, asked_at: i64) -> bool {
-        self.goes_on_after_its_calls() && self.completed_at.is_some_and(|end| asked_at < end)
-    }
-
     /// Whether its run goes on once its tool calls are done.
-    fn goes_on_after_its_calls(&self) -> bool {
+    pub(super) fn goes_on_after_its_calls(&self) -> bool {
         self.finish.as_deref() == Some("tool-calls")
             && self.error.is_none()
             && self.turned_down_at.is_none()
@@ -1543,7 +1544,9 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 summary: true,
                 finish: Some(_),
                 error: None,
-            }) => Body::Quiet,
+            }) => {
+                completed_at(&data).map_or(Body::Quiet, |ended_at| Body::SummaryInRun { ended_at })
+            }
             Ok(step) => {
                 // A summary step without one is a step of the Turn all the same: it says how the
                 // run ended, or that it still goes on. What it wrote isn't told.

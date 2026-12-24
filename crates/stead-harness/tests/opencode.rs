@@ -4933,27 +4933,46 @@ fn a_1x_compaction_still_running_after_a_call_leaves_its_turn_open() {
     check_home(&home.reader());
 }
 
-/// opencode died between the call and the compaction, which the next prompt's run then does, and
-/// ends without answering.
+/// opencode died after the call, and the next prompt's run ends at a compaction that the user asked
+/// for without answering: the one asked for during the call, which it does then, or one asked for
+/// while it runs a compaction of its own.
 #[test]
-fn a_1x_compaction_asked_for_during_a_call_but_done_for_a_later_prompt_does_not_complete_it() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    ask_for_compaction_during_a_1x_call(&home, &main, time);
-    say_in_1x(&home, &main, "next", time + 100, &json!({"role": "user"}));
-    let finish = Some("stop");
-    summarize_in_1x(&home, &main, ("again", "next"), time + 101, finish, None);
-    set_1x_updated(&home, time);
+fn a_1x_compaction_that_a_later_prompts_run_ends_at_does_not_complete_the_turn() {
+    for compacts_first in [false, true] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        ask_for_compaction_during_a_1x_call(&home, &main, time);
+        say_in_1x(&home, &main, "next", time + 100, &json!({"role": "user"}));
+        let mut parent = "next";
+        if compacts_first {
+            home.execute("DELETE FROM message WHERE id = 'msg_compact'");
+            let part = json!({"type": "compaction", "auto": true});
+            send_part_in_1x(&home, &main, "own", time + 101, &part);
+            let written = (Some("stop"), None);
+            let ids = ("summary", "own");
+            summarize_until_in_1x(&home, &main, ids, (time + 102, time + 104), written);
+            ask_for_compaction_in_1x(&home, &main, "asked", time + 103);
+            add_synthetic_to_1x(&home, &main, "continue", time + 104, "Continue");
+            parent = "continue";
+        }
+        let finish = Some("stop");
+        summarize_in_1x(&home, &main, ("again", parent), time + 105, finish, None);
+        set_1x_updated(&home, time);
 
-    let events = home.read(&main);
-    assert_eq!(
-        outcomes(&events[before..]).last(),
-        Some(&TurnOutcome::Interrupted)
-    );
-    assert!(!is_listed_as_being_written(&home, &main));
-    check_home(&home.reader());
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]).last(),
+            Some(&TurnOutcome::Interrupted),
+            "{compacts_first}"
+        );
+        assert!(
+            !is_listed_as_being_written(&home, &main),
+            "{compacts_first}"
+        );
+        check_home(&home.reader());
+    }
 }
 
 /// The run takes the request on the last user message it has, so a prompt sent during the call
@@ -5005,6 +5024,159 @@ fn a_1x_prompt_sent_around_a_compaction_asked_for_during_a_call_joins_its_turn()
             "{sent}"
         );
         check_home(&home.reader());
+    }
+}
+
+/// Sets when the 1.x message `id` records that it ended.
+fn end_in_1x(home: &Home, id: &str, time: i64) {
+    home.execute(&format!(
+        "UPDATE message SET data = json_set(data, '$.time.completed', {time}) WHERE id = 'msg_{id}'"
+    ));
+}
+
+/// Adds to a 1.x session the summary step `id`, which its run took on `parent`, made at `made` and
+/// over at `over`, with `finish` and an error named `error`.
+fn summarize_until_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    (id, parent): (&str, &str),
+    (made, over): (i64, i64),
+    (finish, error): (Option<&str>, Option<&str>),
+) {
+    summarize_in_1x(home, session, (id, parent), made, finish, error);
+    end_in_1x(home, id, over);
+}
+
+/// How the run of a prompt went on to another compaction, during which the user sent `/compact`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CompactedMidTurn {
+    /// opencode's own, after a step that called a tool.
+    AfterACall,
+    /// opencode's own, after a step that overflowed the context, with no prompt to send again.
+    AfterAnOverflow,
+    /// opencode's own, after a step that called a tool, with a plugin turning auto-continue off.
+    WithoutContinuing,
+    /// One the user asked for during the call. A message of only synthetic text, as the TUI's
+    /// `/move` sends, lets the run go on past it.
+    Asked,
+}
+
+#[test]
+fn a_1x_compaction_asked_for_while_an_earlier_one_runs_mid_turn_ends_its_turn() {
+    use CompactedMidTurn::{AfterACall, AfterAnOverflow, Asked, WithoutContinuing};
+
+    for mid_turn in [AfterACall, AfterAnOverflow, WithoutContinuing, Asked] {
+        for (finish, error, outcome) in summary_endings() {
+            let case = format!("{mid_turn:?}, {finish:?}, {error:?}");
+            let home = Home::recorded(V1);
+            let (main, _) = home.main_and_child();
+            let before = home.read(&main).len();
+            let time = now();
+            say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+            let step = json!({
+                "role": "assistant",
+                "finish": (mid_turn != AfterAnOverflow).then_some("tool-calls"),
+                "time": {"created": time + 1, "completed": time + 10},
+            });
+            say_in_1x(&home, &main, "called", time + 1, &step);
+            if mid_turn == Asked {
+                ask_for_compaction_in_1x(&home, &main, "earlier", time + 5);
+            } else {
+                let overflow = mid_turn == AfterAnOverflow;
+                let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
+                send_part_in_1x(&home, &main, "earlier", time + 10, &part);
+            }
+            let ids = ("summary", "earlier");
+            let written = (Some("stop"), None);
+            summarize_until_in_1x(&home, &main, ids, (time + 11, time + 20), written);
+            ask_for_compaction_in_1x(&home, &main, "asked", time + 15);
+            let parent = match mid_turn {
+                AfterACall | AfterAnOverflow => {
+                    add_synthetic_to_1x(&home, &main, "continue", time + 20, "Continue");
+                    "continue"
+                }
+                WithoutContinuing => "asked",
+                Asked => {
+                    add_synthetic_to_1x(&home, &main, "moved", time + 16, "The session moved.");
+                    "moved"
+                }
+            };
+            let ids = ("last", parent);
+            summarize_until_in_1x(&home, &main, ids, (time + 21, time + 30), (finish, error));
+            set_1x_updated(&home, time);
+
+            let events = home.read(&main);
+            assert_eq!(
+                outcomes(&events[before..]),
+                std::slice::from_ref(&outcome),
+                "{case}"
+            );
+            assert!(!is_listed_as_being_written(&home, &main), "{case}");
+
+            say_in_1x(&home, &main, "next", time + 40, &json!({"role": "user"}));
+            answer_in_1x(&home, &main, "answer", time + 41);
+            let events = home.read(&main);
+            assert_eq!(
+                prompts_by_turn(&events[before..]),
+                [vec!["first"], vec!["next"]],
+                "{case}"
+            );
+            assert_eq!(
+                outcomes(&events[before..]),
+                [outcome, TurnOutcome::Completed],
+                "{case}"
+            );
+            check_home(&home.reader());
+        }
+    }
+}
+
+/// A prompt was sent during a step that stopped short of an answer, and nothing ran after it. A
+/// compaction asked for later, while opencode was idle, is no part of that run.
+#[test]
+fn a_1x_compaction_asked_for_after_a_run_stopped_leaves_its_turn_as_it_was() {
+    // The step: stopped while it waited to retry, or one opencode died after, or died in.
+    for (finish, completed) in [(None, true), (Some("tool-calls"), true), (None, false)] {
+        for (summary, error, _) in summary_endings() {
+            let case = format!("{finish:?}, completed: {completed}, {summary:?}, {error:?}");
+            let home = Home::recorded(V1);
+            let (main, _) = home.main_and_child();
+            let before = home.read(&main).len();
+            let time = now();
+            say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+            let step = json!({
+                "role": "assistant", "finish": finish,
+                "time": {"created": time + 1, "completed": completed.then_some(time + 14)},
+            });
+            say_in_1x(&home, &main, "stopped", time + 1, &step);
+            say_in_1x(&home, &main, "queued", time + 5, &json!({"role": "user"}));
+            ask_for_compaction_in_1x(&home, &main, "compact", time + 30);
+            let ids = ("summary", "compact");
+            summarize_until_in_1x(&home, &main, ids, (time + 31, time + 40), (summary, error));
+            set_1x_updated(&home, time);
+            // opencode last wrote the step after the prompt that waited for it.
+            home.execute(&format!(
+                "UPDATE message SET time_updated = {} WHERE id = 'msg_stopped'",
+                time + 14
+            ));
+
+            say_in_1x(&home, &main, "next", time + 50, &json!({"role": "user"}));
+            answer_in_1x(&home, &main, "answer", time + 51);
+            let events = home.read(&main);
+            let ended = outcomes(&events[before..]);
+            // A call's step that records its end doesn't say that opencode stopped, so the next
+            // prompt joins its Turn.
+            if finish.is_some() {
+                assert_eq!(ended, [TurnOutcome::Completed], "{case}");
+            } else {
+                assert_eq!(
+                    ended,
+                    [TurnOutcome::Interrupted, TurnOutcome::Completed],
+                    "{case}"
+                );
+            }
+            check_home(&home.reader());
+        }
     }
 }
 
