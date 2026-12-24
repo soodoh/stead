@@ -6,6 +6,12 @@ export interface TransportConnection {
 	send(message: WireMessage): void;
 	/** Closes this connection. */
 	close(): void;
+	/**
+	 * How many bytes of sent messages have yet to go out, as `WebSocket.bufferedAmount` counts
+	 * them. With it, keepalive sees that a long message still going out is alive, although
+	 * Steady has nothing to answer until it has all of it.
+	 */
+	readonly bufferedAmount?: number;
 }
 
 /** Callbacks a transport invokes for one connection's lifecycle. */
@@ -25,9 +31,9 @@ export type TransportDialer = (
 	callbacks: TransportCallbacks,
 ) => TransportConnection;
 
-/** Monotonic clock and timer abstraction so reconnect backoff works with real or fake time. */
+/** Monotonic clock and timer abstraction so backoff and keepalive work with real or fake time. */
 export interface Clock {
-	/** Returns a monotonic timestamp in milliseconds for reconnect scheduling. */
+	/** Returns a monotonic timestamp in milliseconds for reconnect and keepalive timing. */
 	now(): number;
 	/** Schedules `callback` after `delayMs` milliseconds and returns a cancel function. */
 	setTimeout(callback: () => void, delayMs: number): () => void;

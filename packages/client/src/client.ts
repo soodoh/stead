@@ -8,6 +8,8 @@ import {
 import type {
 	Cursor,
 	RequestBody,
+	TerminalId,
+	TerminalSize,
 	ThreadId,
 	UuidV7,
 } from "./generated/protocol.ts";
@@ -16,7 +18,9 @@ import {
 	type ClientConfig,
 	type ClientEvent,
 	ClientSession,
+	DEAD_AFTER_MS,
 	isMutatingRequest,
+	PING_AFTER_MS,
 	type RequestId,
 	type SubscriptionId,
 	type ThreadLogState,
@@ -101,11 +105,17 @@ interface LiveConnection {
 	generation: number;
 	connection: TransportConnection;
 	opened: boolean;
+	/** When the connection last showed that it isn't dead. */
+	heardAt: number;
+	/** When the client last sent on it, which the next ping counts from. */
+	sentAt: number;
+	/** The transport's `bufferedAmount` when last looked at. */
+	buffered: number;
 }
 
 /**
- * Protocol client wrapping the sans-IO `ClientSession` with a transport, reconnect clock,
- * and in-memory synced caches of Thread logs and the Environment index.
+ * Protocol client wrapping the sans-IO `ClientSession` with a transport, a clock for
+ * reconnect and keepalive, and in-memory synced caches of Thread logs and the Environment index.
  *
  * The public interface is small: connect over a transport, send requests, subscribe to
  * Thread logs and the Environment index, read the synced caches, and consume one stream of
@@ -126,6 +136,7 @@ export class Client {
 	private generation = 0;
 	private live: LiveConnection | null = null;
 	private cancelTick: (() => void) | null = null;
+	private cancelKeepalive: (() => void) | null = null;
 	private flushing = false;
 
 	private constructor(options: ClientOptions) {
@@ -203,6 +214,29 @@ export class Client {
 		const subscriptionId = this.session.subscribeEnvironmentIndex();
 		this.flushOutputs();
 		return subscriptionId;
+	}
+
+	/**
+	 * Attaches a View of `size` to a Terminal. Its snapshot and output come as
+	 * `terminal_attached`, `terminal_resync` and `terminal_output` events, for the app to keep
+	 * a mirror from; `unsubscribe` detaches it. See `ClientSession.attachTerminal`.
+	 */
+	attachTerminal(terminalId: TerminalId, size: TerminalSize): SubscriptionId {
+		const subscriptionId = this.session.attachTerminal(terminalId, size);
+		this.flushOutputs();
+		return subscriptionId;
+	}
+
+	/** Sends input to an attached Terminal, or drops it while there is no connection. */
+	terminalInput(subscriptionId: SubscriptionId, bytes: Uint8Array): void {
+		this.session.terminalInput(subscriptionId, bytes);
+		this.flushOutputs();
+	}
+
+	/** Changes the size of a View of a Terminal; see `ClientSession.resizeTerminal`. */
+	resizeTerminal(subscriptionId: SubscriptionId, size: TerminalSize): void {
+		this.session.resizeTerminal(subscriptionId, size);
+		this.flushOutputs();
 	}
 
 	/**
@@ -305,7 +339,16 @@ export class Client {
 			return;
 		}
 		dialing = false;
-		this.live = { generation, connection, opened: false };
+		const now = this.clock.now();
+		this.live = {
+			generation,
+			connection,
+			opened: false,
+			heardAt: now,
+			sentAt: now,
+			buffered: 0,
+		};
+		this.armKeepalive();
 		if (openedSync) {
 			this.handleOpen(generation);
 		}
@@ -327,6 +370,8 @@ export class Client {
 		if (this.live === null || this.live.generation !== generation) {
 			return;
 		}
+		// Whatever arrives counts, not only a `pong` or a frame that decodes.
+		this.live.heardAt = this.clock.now();
 		let frame: ReturnType<typeof decodeFrame>;
 		try {
 			frame = decodeFrame(message);
@@ -347,8 +392,13 @@ export class Client {
 			this.flushOutputs();
 			return;
 		}
+		const wasOpen = this.session.isOpen();
 		this.session.handleFrame(frame);
 		this.flushOutputs();
+		// Pings start once the handshake succeeds.
+		if (!wasOpen && this.session.isOpen()) {
+			this.armKeepalive();
+		}
 	}
 
 	private handleClose(generation: number): void {
@@ -358,6 +408,7 @@ export class Client {
 		const wasOpened = this.live.opened;
 		this.live = null;
 		this.generation++;
+		this.clearKeepaliveTimer();
 		if (wasOpened) {
 			this.session.transportDisconnected(this.clock.now());
 		} else {
@@ -377,18 +428,24 @@ export class Client {
 			// A frame over the 16 MiB limit cannot be sent; Steady would refuse it.
 			return;
 		}
+		const live = this.live;
+		this.noteDrain(live);
 		try {
-			this.live.connection.send(encoded);
+			live.connection.send(encoded);
 		} catch {
 			this.closeLive();
 			this.session.transportDisconnected(this.clock.now());
+			return;
 		}
+		live.sentAt = this.clock.now();
+		live.buffered = live.connection.bufferedAmount ?? 0;
 	}
 
 	private closeLive(): void {
 		const live = this.live;
 		this.live = null;
 		this.generation++;
+		this.clearKeepaliveTimer();
 		if (live !== null) {
 			try {
 				live.connection.close();
@@ -411,6 +468,68 @@ export class Client {
 				this.scheduleTick(remainingAt);
 			}
 		}, delayMs);
+	}
+
+	/**
+	 * Wakes when the live connection is next due a ping or is to be taken for dead. What is
+	 * sent or received meanwhile only moves those later, so the timer needs no resetting.
+	 */
+	private armKeepalive(): void {
+		this.clearKeepaliveTimer();
+		const live = this.live;
+		if (live === null) {
+			return;
+		}
+		let atMs = live.heardAt + DEAD_AFTER_MS;
+		if (this.session.isOpen()) {
+			atMs = Math.min(atMs, live.sentAt + PING_AFTER_MS);
+		}
+		this.cancelKeepalive = this.clock.setTimeout(
+			() => {
+				this.cancelKeepalive = null;
+				this.keepAlive(live);
+			},
+			Math.max(0, atMs - this.clock.now()),
+		);
+	}
+
+	/** Drops `live` if it is dead, and otherwise pings over it if it is due. */
+	private keepAlive(live: LiveConnection): void {
+		if (this.live !== live) {
+			return;
+		}
+		this.noteDrain(live);
+		const now = this.clock.now();
+		if (now - live.heardAt >= DEAD_AFTER_MS) {
+			this.closeLive();
+			if (live.opened) {
+				this.session.transportDisconnected(now);
+			} else {
+				this.session.transportConnectFailed(now);
+			}
+			this.flushOutputs();
+			return;
+		}
+		if (this.session.isOpen() && now - live.sentAt >= PING_AFTER_MS) {
+			this.session.ping();
+			this.flushOutputs();
+		}
+		// A failed send drops the connection, which then has no keepalive to arm.
+		if (this.live === live) {
+			this.armKeepalive();
+		}
+	}
+
+	/**
+	 * Counts a long message that is still going out as a sign of life. The end of one doesn't
+	 * count, and so a ping doesn't: a dead connection takes that much too.
+	 */
+	private noteDrain(live: LiveConnection): void {
+		const buffered = live.connection.bufferedAmount ?? 0;
+		if (buffered > 0 && buffered < live.buffered) {
+			live.heardAt = this.clock.now();
+		}
+		live.buffered = buffered;
 	}
 
 	private syncCacheForEvent(event: ClientEvent): void {
@@ -451,6 +570,11 @@ export class Client {
 		if (state !== undefined) {
 			this.environmentIndex.syncSubscription(state);
 		}
+	}
+
+	private clearKeepaliveTimer(): void {
+		this.cancelKeepalive?.();
+		this.cancelKeepalive = null;
 	}
 
 	private clearTickTimer(): void {

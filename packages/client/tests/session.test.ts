@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Frame } from "../src/codec.ts";
+import { encodeFrame, type Frame, MAX_FRAME_LEN } from "../src/codec.ts";
 import type {
 	Build,
 	ControlFrame,
@@ -9,6 +9,7 @@ import type {
 import {
 	ClientSession,
 	isMutatingRequest,
+	localClientConfig,
 	PROTOCOL_MAJOR,
 	type SessionOutput,
 } from "../src/session.ts";
@@ -916,5 +917,80 @@ describe("ClientSession tail windows", () => {
 				body: { type: "thread_log_page", before: "c", limit: 5 },
 			},
 		]);
+	});
+});
+
+describe("ClientSession Terminal streams", () => {
+	const TERMINAL_ID = "01KCRT0000TERM000000000001";
+	const SIZE = { columns: 80, rows: 24 };
+
+	function attach(snapshotLength: number) {
+		const session = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(session);
+		const view = session.attachTerminal(TERMINAL_ID, SIZE);
+		session.handleFrame(
+			control({
+				type: "response",
+				id: 1,
+				result: {
+					type: "terminal_attached",
+					size: SIZE,
+					snapshot_len: snapshotLength,
+				},
+			}),
+		);
+		return { session, view, outputs: session.drainOutputs() };
+	}
+
+	test("attaches at once when the snapshot is empty", () => {
+		const { view, outputs } = attach(0);
+		expect(outputs).toContainEqual({
+			kind: "event",
+			event: {
+				type: "terminal_attached",
+				subscription_id: view,
+				size: SIZE,
+				snapshot: new Uint8Array(0),
+			},
+		});
+	});
+
+	test("splits input that is over one frame's limit, and copies it", () => {
+		const { session, view } = attach(0);
+		const input = new Uint8Array(MAX_FRAME_LEN).fill(7);
+		session.terminalInput(view, input);
+		input.fill(0);
+
+		const sent = session.drainOutputs().map((output) => {
+			if (output.kind !== "send" || output.frame.kind !== "stream") {
+				throw new Error(`not a stream frame: ${output.kind}`);
+			}
+			// Each one is within the 16 MiB cap.
+			expect(encodeFrame(output.frame).length).toBeLessThanOrEqual(
+				MAX_FRAME_LEN,
+			);
+			return output.frame;
+		});
+		expect(sent.map((frame) => [frame.streamId, frame.bytes.length])).toEqual([
+			[view, MAX_FRAME_LEN - 5],
+			[view, 5],
+		]);
+		expect(sent.every((frame) => frame.bytes.every((byte) => byte === 7))).toBe(
+			true,
+		);
+	});
+
+	test("drops binary frames for ids with no Terminal attached", () => {
+		const { session, view } = attach(0);
+		const log = session.subscribeThreadLog("01KCRT0000THREAD0000000001");
+		session.drainOutputs();
+		for (const streamId of [log, view + 10]) {
+			session.handleFrame({
+				kind: "stream",
+				streamId,
+				bytes: new Uint8Array([1]),
+			});
+		}
+		expect(session.drainOutputs()).toEqual([]);
 	});
 });
