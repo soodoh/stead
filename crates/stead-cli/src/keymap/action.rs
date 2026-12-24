@@ -1,4 +1,4 @@
-//! Every action a key can have, with its name in `keys.toml` and its line in the help.
+//! Every action a key can have, with its name in `config.toml` and its line in the help.
 
 /// Declares [`Action`] from one table, so that no action can lack a name or a description.
 macro_rules! actions {
@@ -27,7 +27,7 @@ macro_rules! actions {
                     .chain((1..=9).map(Self::ShowTab))
             }
 
-            /// Its name in `keys.toml`.
+            /// Its name in `config.toml`.
             pub fn name(self) -> String {
                 match self {
                     $(Self::$own => $own_name.to_owned(),)+

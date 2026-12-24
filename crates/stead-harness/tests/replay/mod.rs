@@ -143,23 +143,36 @@ fn save_and_restore<A: Adapter>(adapter: &mut A) {
     *adapter = A::restore_state(&StateBlob::from_bytes(&bytes).unwrap()).unwrap();
 }
 
+/// Whether every recorded command must write to stdin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Each replay binary uses one variant.
+pub enum Writes {
+    /// Every command writes once, even if later (pi).
+    Every,
+    /// A command may write nothing (as when Claude defers an access level until plan mode
+    /// ends); any write for a command must name the latest one.
+    MayBeSilent,
+}
+
 /// Replays a transcript, asserting that the adapter writes exactly the recorded stdin lines,
-/// each at its place, with one write for each command, and returns everything it put out.
+/// each at its place, and returns everything it put out.
 fn replay_with<A: Adapter, L>(
     transcript: &Transcript<L>,
     launch: impl Fn(&L) -> A,
     cut: Option<Cut>,
+    expected_writes: Writes,
 ) -> Vec<AdapterOutput> {
     let context = format!("{} cut {cut:?}", transcript.name);
     let mut adapter: Option<A> = None;
     let mut outputs = Vec::new();
-    // Lines the transcript hasn't shown yet.
-    let mut unwritten = VecDeque::new();
+    // Lines the transcript hasn't shown yet, with the command that caused each write.
+    let mut unwritten: VecDeque<(Option<CommandId>, Vec<u8>)> = VecDeque::new();
     let mut commands: Vec<CommandId> = Vec::new();
+    let mut last_command: Option<CommandId> = None;
     for (number, record) in transcript.records.iter().enumerate() {
         let context = format!("{context}, record {}", number + 1);
         if let Record::Stdin(recorded) = record {
-            let line: Vec<u8> = unwritten
+            let (writer, line) = unwritten
                 .pop_front()
                 .unwrap_or_else(|| panic!("{context}: the adapter wrote nothing"));
             assert_eq!(
@@ -167,12 +180,22 @@ fn replay_with<A: Adapter, L>(
                 String::from_utf8_lossy(recorded),
                 "{context}"
             );
+            if expected_writes == Writes::MayBeSilent
+                && let Some(writer) = writer
+            {
+                assert_eq!(
+                    Some(&writer),
+                    last_command.as_ref(),
+                    "{context}: write named another command"
+                );
+            }
         } else {
             assert!(unwritten.is_empty(), "{context}: unrecorded {unwritten:?}");
             match record {
                 Record::Launch(launched) => adapter = Some(launch(launched)),
                 Record::Command(command) => {
                     commands.push(command.id.clone());
+                    last_command = Some(command.id.clone());
                     adapter.as_mut().unwrap().handle_command(command.clone());
                 }
                 Record::Stdout(line) => {
@@ -197,7 +220,7 @@ fn replay_with<A: Adapter, L>(
             for output in &drained {
                 if let AdapterOutput::WriteBytes(write) = output {
                     let lines = write.bytes.split_inclusive(|&byte| byte == b'\n');
-                    unwritten.extend(lines.map(<[u8]>::to_vec));
+                    unwritten.extend(lines.map(|line| (write.command_id.clone(), line.to_vec())));
                 }
             }
             outputs.extend(drained);
@@ -214,7 +237,20 @@ fn replay_with<A: Adapter, L>(
             _ => None,
         })
         .collect();
-    assert_eq!(written, commands, "{context}: the commands of the writes");
+    match expected_writes {
+        Writes::Every => {
+            assert_eq!(written, commands, "{context}: the commands of the writes");
+        }
+        Writes::MayBeSilent => {
+            let mut remaining = commands.iter();
+            for id in &written {
+                assert!(
+                    remaining.any(|command| command == id),
+                    "{context}: unexpected or repeated write for {id:?}"
+                );
+            }
+        }
+    }
     outputs
 }
 
@@ -222,8 +258,9 @@ fn replay_with<A: Adapter, L>(
 pub fn replayed_events<A: Adapter, L>(
     transcript: &Transcript<L>,
     launch: impl Fn(&L) -> A,
+    writes: Writes,
 ) -> Vec<Event> {
-    replay_with(transcript, launch, None)
+    replay_with(transcript, launch, None, writes)
         .into_iter()
         .filter_map(|output| match output {
             AdapterOutput::Event { event } => Some(event),
@@ -237,9 +274,10 @@ pub fn replayed_events<A: Adapter, L>(
 pub fn assert_pinned_events<A: Adapter, L>(
     mut transcripts: Vec<Transcript<L>>,
     launch: impl Fn(&L) -> A,
+    writes: Writes,
 ) {
     let event_lines = |transcript: &Transcript<L>| -> String {
-        replayed_events(transcript, &launch)
+        replayed_events(transcript, &launch, writes)
             .iter()
             .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
             .collect()
@@ -266,9 +304,10 @@ pub fn assert_pinned_events<A: Adapter, L>(
 pub fn assert_every_cut_resumes<A: Adapter, L>(
     transcripts: &[Transcript<L>],
     launch: impl Fn(&L) -> A,
+    writes: Writes,
 ) {
     for transcript in transcripts {
-        let uninterrupted = replay_with(transcript, &launch, None);
+        let uninterrupted = replay_with(transcript, &launch, None, writes);
         for (number, record) in transcript.records.iter().enumerate() {
             let mut cuts = vec![Cut::After(number)];
             if matches!(record, Record::Stdout(_)) {
@@ -276,7 +315,7 @@ pub fn assert_every_cut_resumes<A: Adapter, L>(
             }
             for cut in cuts {
                 assert_eq!(
-                    replay_with(transcript, &launch, Some(cut)),
+                    replay_with(transcript, &launch, Some(cut), writes),
                     uninterrupted,
                     "{} cut {cut:?}",
                     transcript.name

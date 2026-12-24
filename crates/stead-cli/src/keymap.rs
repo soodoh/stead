@@ -1,6 +1,6 @@
 //! Which key does what. Key events go in; actions, or "pass through", come out.
 //!
-//! A [`Keymap`] is built from a [`Preset`] and the user's `keys.toml` ([`KeysConfig`]).
+//! A [`Keymap`] is built from a [`Preset`] and `[keys]` in the user's `config.toml` ([`KeysConfig`]).
 //! [`Keymap::resolve`] looks a key up in the global layer, then in the focused region's context,
 //! and passes it through if neither has it. [`Keymap::help`] lists what is bound. Nothing here
 //! touches a terminal or a file.
@@ -17,12 +17,11 @@ use ratatui::crossterm::event::KeyEvent;
 
 pub use action::Action;
 pub use config::{
-    Bindings, ComposerBindings, KeyCommand, KeysConfig, KeysError, KeysTable, OnExit, Preset,
-    Remap, RunIn,
+    Bindings, ComposerBindings, KeyCommand, KeysConfig, KeysError, OnExit, Preset, Remap, RunIn,
 };
 use key::Key;
 
-/// Where a binding acts. It shows as the name of its table in `keys.toml`.
+/// Where a binding acts. It shows as the name of its table under `[keys]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Context {
     /// The global layer, which acts whatever has the focus. As the focus itself, it means that
@@ -202,8 +201,8 @@ impl Keymap {
                     Some(typed) => Err(format!("`{typed}` could no longer be typed")),
                     None => Ok(prefix),
                 })
-                .map_err(|problem| KeysError::Key {
-                    place: "prefix".to_owned(),
+                .map_err(|problem| KeysError {
+                    place: "keys.prefix".to_owned(),
                     key: key.clone(),
                     problem,
                 })?,
@@ -229,10 +228,10 @@ impl Keymap {
                     Remap::Action(action) => Some(Target::Action(*action)),
                     Remap::None => None,
                 };
-                (context, format!("[{context}]"), keys, target)
+                (context, format!("[keys.{context}]"), keys, target)
             })
         });
-        let commands = config.keys.command.iter().map(|command| {
+        let commands = config.command.iter().map(|command| {
             (
                 Context::Global,
                 "[[keys.command]]".to_owned(),
@@ -250,7 +249,7 @@ impl Keymap {
         }
         let mut seen: Vec<Seen<'_>> = Vec::new();
         for (context, place, written, target) in tables.chain(commands) {
-            let refused = |problem| KeysError::Key {
+            let refused = |problem| KeysError {
                 place: place.clone(),
                 key: written.clone(),
                 problem,
@@ -283,8 +282,8 @@ impl Keymap {
                     && it.keys.starts_with(&short.keys)
             });
             if let Some(longer) = longer {
-                return Err(KeysError::Key {
-                    place: format!("[{}]", short.context),
+                return Err(KeysError {
+                    place: format!("[keys.{}]", short.context),
                     key: shown(&short.keys),
                     problem: format!(
                         "`{}` starts with it, so only one can be bound; set the other to \"none\"",
@@ -458,7 +457,7 @@ impl Keymap {
     }
 }
 
-/// `keys` as `keys.toml` writes them, with the prefix key by its own name.
+/// `keys` as `config.toml` writes them, with the prefix key by its own name.
 fn shown(keys: &[Key]) -> String {
     let keys: Vec<String> = keys.iter().map(Key::to_string).collect();
     keys.join(" ")

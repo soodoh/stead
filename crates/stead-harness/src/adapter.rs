@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::capabilities::{
     Capabilities, HarnessVersion, NativeSessionSynthesis, TestedVersionRange,
 };
-use crate::command::{Command, CommandId};
+use crate::command::{Attachment, Command, CommandId};
 use crate::event::Event;
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
@@ -403,14 +403,24 @@ pub trait Adapter: Sized {
         }
     }
 
+    /// Encodes a file's contents as an attachment that goes into a prompt itself, or returns
+    /// `None` for a media type that the Harness only takes as a path.
+    ///
+    /// The adapter reads no files, so the caller does. An adapter can declare
+    /// [`Capability::NativeAttachments`](crate::capabilities::Capability::NativeAttachments)
+    /// for blocks made elsewhere and encode none itself, as pi's does so far.
+    fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
+        let _ = (media_type, contents);
+        None
+    }
+
     /// The approval requests and questions still waiting for an answer, oldest first, as the
     /// events that opened them.
     ///
     /// They are part of the [saved state](Self::save_state), so Steady can ask the user again
-    /// after a restart even when the Harness doesn't.
-    fn open_requests(&self) -> Vec<Event> {
-        Vec::new()
-    }
+    /// after a restart even when the Harness doesn't. An adapter without approvals or questions
+    /// returns an empty list.
+    fn open_requests(&self) -> Vec<Event>;
 
     /// Feeds raw bytes read from the Harness process's stdout or stderr.
     fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]);
