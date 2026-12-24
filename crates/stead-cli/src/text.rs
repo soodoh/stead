@@ -94,19 +94,28 @@ pub(crate) fn exact(text: &str) -> String {
     out
 }
 
-/// Whether a character takes up no place, or changes the order of those around it.
+/// Whether a character shows nothing, or changes the order of those around it: those that Unicode
+/// has as `Default_Ignorable_Code_Point`, its line separators and its annotation marks.
 fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'
+            | '\u{34f}'
             | '\u{61c}'
-            | '\u{180e}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0000}'..='\u{e007f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
     )
 }
 
@@ -305,6 +314,7 @@ mod tests {
         assert_eq!(exact("a\tb\nc"), "a\tb\nc");
         assert_eq!(exact("\u{1b}]0;x\u{7}\r\u{7f}y"), "␛]0;x␇␍␡y");
         assert_eq!(exact("\u{9b}1m\u{202e}é"), "\\u{9b}1m\\u{202e}é");
+        assert_eq!(exact("a\u{3164}\u{fe0f}"), "a\\u{3164}\\u{fe0f}");
     }
 
     #[test]

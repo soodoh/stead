@@ -41,12 +41,20 @@ const MARKERS: [char; 3] = ['_', '*', '~'];
 /// `text` with the emphasis markers inside its web addresses escaped. An address that isn't in
 /// `<…>` is only text to the parser, which would take the underscores out of `/__init__.py`.
 fn with_literal_urls(text: String) -> String {
-    if !urls(&text).into_iter().any(|at| text[at].contains(MARKERS)) {
+    let found = urls(&text);
+    let has_markers = |at: &Range<usize>| {
+        text[at.clone()].contains(MARKERS) || punctuation_after(&text[at.end..]).contains(MARKERS)
+    };
+    if !found.iter().any(has_markers) {
         return text;
     }
-    // Where an escape would show, where a table's cells end, and what is emphasized.
+    // Where an escape would show, where an address ends at the latest, and what is emphasized.
     let mut verbatim: Vec<Range<usize>> = Vec::new();
     let mut edges = vec![0, text.len()];
+    for url in found {
+        let ends = ends_of_address(&text[url.clone()]).into_iter();
+        edges.extend(ends.map(|at| url.start + at));
+    }
     let mut emphasized: Vec<Range<usize>> = Vec::new();
     for (event, at) in Parser::new_ext(&text, OPTIONS).into_offset_iter() {
         match event {
@@ -60,15 +68,24 @@ fn with_literal_urls(text: String) -> String {
             )
             | Event::Code(_)
             | Event::InlineHtml(_) => verbatim.push(at),
-            Event::Start(Tag::TableCell) => edges.extend([at.start, at.end]),
-            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => emphasized.push(at),
+            Event::Start(Tag::TableCell | Tag::Link { .. } | Tag::Image { .. }) => {
+                edges.extend([at.start, at.end]);
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
+                // Text without spaces, such as Chinese, can go on right after an address.
+                let before = text[..at.start].chars().next_back();
+                if before.is_some_and(|c| !c.is_ascii()) {
+                    edges.push(at.start);
+                }
+                emphasized.push(at);
+            }
             _ => {}
         }
     }
     edges.sort_unstable();
 
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut done = 0;
+    // Where the markers to escape are, in order.
+    let mut escaped: Vec<usize> = Vec::new();
     for edges in edges.windows(2) {
         let (from, to) = (edges[0], edges[1]);
         for url in urls(&text[from..to]) {
@@ -76,29 +93,102 @@ fn with_literal_urls(text: String) -> String {
             if verbatim.iter().any(|it| it.start < end && start < it.end) {
                 continue;
             }
-            let end = end_in_emphasis(&text, start..end, &emphasized);
-            for (at, _) in text[start..end].match_indices(MARKERS) {
-                let at = start + at;
-                // One that is escaped already stays so.
-                if !text[..at].ends_with('\\') {
-                    out.push_str(&text[done..at]);
-                    out.push('\\');
-                    done = at;
-                }
-            }
+            // What a marker in an address before this one opens isn't emphasis.
+            let around = emphasized.iter().filter(|it| it.start < start);
+            let around = around.filter(|it| escaped.binary_search(&it.start).is_err());
+            let around: Vec<_> = around.cloned().collect();
+            let stars = end..end + punctuation_after(&text[end..to]).len();
+            let end = end_in_emphasis(&text, start..end, &around);
+            let markers = text[start..end].match_indices(MARKERS);
+            escaped.extend(markers.map(|(at, _)| start + at));
+            escaped.extend(stars_of_address(&text, stars, &around));
+        }
+    }
+
+    let mut out = String::with_capacity(text.len() + escaped.len());
+    let mut done = 0;
+    for at in escaped {
+        // One that is escaped already stays so.
+        if !text[..at].ends_with('\\') {
+            out.push_str(&text[done..at]);
+            out.push('\\');
+            done = at;
         }
     }
     out.push_str(&text[done..]);
     out
 }
 
+/// The punctuation that `text` starts with and that [`urls`] leaves out at the end of an address.
+fn punctuation_after(text: &str) -> &str {
+    let rest = text.trim_start_matches(|c| ".,;:!?'*)]".contains(c));
+    &text[..text.len() - rest.len()]
+}
+
+/// Where in `url` the text around an address can go on, as [`urls`] only ends one at a space: at a
+/// bracket that closes one before the address, and at the punctuation of a sentence that
+/// addresses hardly ever have in them.
+fn ends_of_address(url: &str) -> Vec<usize> {
+    let (mut round, mut square) = (0_usize, 0_usize);
+    let mut ends = Vec::new();
+    for (at, c) in url.char_indices() {
+        // Without a space in between, another address can follow.
+        if url[at..].starts_with("http://") || url[at..].starts_with("https://") {
+            (round, square) = (0, 0);
+        }
+        let open = match c {
+            '(' | ')' => &mut round,
+            '[' | ']' => &mut square,
+            '—' | '…' | '‘'..='”' | '、' | '。' | '〈'..='】' | '！'..='／' | '：'..='＠' =>
+            {
+                ends.push(at);
+                continue;
+            }
+            _ => continue,
+        };
+        if matches!(c, '(' | '[') {
+            *open += 1;
+        } else if *open > 0 {
+            *open -= 1;
+        } else {
+            ends.push(at);
+        }
+    }
+    ends
+}
+
+/// The stars that are part of an address, such as `https://a.dev/*`, in the `punctuation` that
+/// [`urls`] left out at its end. `around` is the emphasized text that starts before the address.
+fn stars_of_address(
+    text: &str,
+    punctuation: Range<usize>,
+    around: &[Range<usize>],
+) -> impl Iterator<Item = usize> {
+    let all = &text[punctuation.clone()];
+    // After a comma, the last ones begin what follows, as in `https://a.dev:**`x`**`.
+    let before_last = all.trim_end_matches('*');
+    let own = if before_last.ends_with([',', ';', ':', '!', '?', '\'', ')', ']']) {
+        before_last
+    } else {
+        all
+    };
+    let stars = own.match_indices('*');
+    let stars = stars.map(move |(at, _)| punctuation.start + at);
+    stars.filter(move |at| {
+        let closes = |it: &Range<usize>| {
+            it.end > *at && text[*at..it.end].chars().all(|c| MARKERS.contains(&c))
+        };
+        !around.iter().any(closes)
+    })
+}
+
 /// Where the address at `url` ends if it is the last thing in emphasized text, whose closing
-/// markers aren't part of it.
-fn end_in_emphasis(text: &str, url: Range<usize>, emphasized: &[Range<usize>]) -> usize {
+/// markers aren't part of it. `around` is the emphasized text that starts before it.
+fn end_in_emphasis(text: &str, url: Range<usize>, around: &[Range<usize>]) -> usize {
     let mut end = url.end;
     // The innermost ends first.
-    for span in emphasized.iter().rev() {
-        if span.start >= url.start || span.end <= url.start || span.end > end {
+    for span in around.iter().rev() {
+        if span.end <= url.start || span.end > end {
             continue;
         }
         let marker = text[..span.end].chars().next_back().unwrap_or_default();
@@ -644,6 +734,46 @@ mod tests {
         {blue underlined struck}https://c.dev/_z_/<https://c.dev/_z_/>{} {blue bold underlined}https://d.dev<https://d.dev>{}, not {blue bold italic underlined}https://e.dev/_<https://e.dev/_>
         {blue bold underlined}https://f.dev<https://f.dev>{}foo
         ");
+    }
+
+    #[test]
+    fn emphasis_after_an_address_is_not_part_of_it() {
+        let text = "See [the guide](https://a.dev/g)—*especially* this\n\n\
+                    请看[文档](https://a.dev/x)和**重要**说明\n\n\
+                    [v1](https://a.dev/v1)→**[v2](https://a.dev/v2)**\n\n\
+                    https://a.dev/x，**重要**说明，https://a.dev/_y_/z\n\n\
+                    https://a.dev/_x_/y和**重要**说明，(https://a.dev/x)**b**\n\n\
+                    https://a.dev/x:**`c`** ![i](https://a.dev/i)*d*";
+        insta::assert_snapshot!(shown(text, 60), @r"
+        See {blue underlined}the guide<https://a.dev/g>{}—{italic}especially{} this
+
+        请看{blue underlined}文档<https://a.dev/x>{}和{bold}重要{}说明
+
+        {blue underlined}v1<https://a.dev/v1>{}→{blue bold underlined}v2<https://a.dev/v2>
+
+        {blue underlined}https://a.dev/x，<https://a.dev/x，>{bold}重要{}说明，{blue underlined}https://a.dev/_y_/z<https://a.dev/_y_/z>
+
+        {blue underlined}https://a.dev/_x_/y和<https://a.dev/_x_/y和>{bold}重要{}说明，({blue underlined}https://a.dev/x<https://a.dev/x>{}){bold}b
+
+        {blue underlined}https://a.dev/x<https://a.dev/x>{}:{yellow bold}c{} {blue underlined}i<https://a.dev/i>{italic}d
+        ");
+    }
+
+    #[test]
+    fn an_address_keeps_the_stars_at_its_end() {
+        let text = "Allow https://a.dev/*, https://b.dev/*.\n\n\
+                    **Allow https://a.dev/*, https://b.dev/*.** *Not https://c.dev/x.*\n\n\
+                    \"https://a.dev/*\", \"https://b.dev/x.*\" [https://c.dev/*](https://c.dev), *d*\n\n\
+                    ***https://a.dev/x***, **_https://b.dev/y_**";
+        insta::assert_snapshot!(shown(text, 70), @r#"
+        Allow {blue underlined}https://a.dev/<https://a.dev/>{}*, {blue underlined}https://b.dev/<https://b.dev/>{}*.
+
+        {bold}Allow {blue bold underlined}https://a.dev/<https://a.dev/>{bold}*, {blue bold underlined}https://b.dev/<https://b.dev/>{bold}*.{} {italic}Not {blue italic underlined}https://c.dev/x<https://c.dev/x>{italic}.
+
+        "{blue underlined}https://a.dev/<https://a.dev/>{}*", "{blue underlined}https://b.dev/x<https://b.dev/x>{}.*" {blue underlined}https://c.dev/*<https://c.dev>{}, {italic}d
+
+        {blue bold italic underlined}https://a.dev/x<https://a.dev/x>{}, {blue bold italic underlined}https://b.dev/y<https://b.dev/y>
+        "#);
     }
 
     #[test]

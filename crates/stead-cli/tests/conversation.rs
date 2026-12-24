@@ -571,6 +571,63 @@ fn a_request_shows_in_full_until_it_is_answered() {
 }
 
 #[test]
+fn an_edit_says_when_only_one_text_ends_with_a_newline() {
+    let note = "\\ No newline at the end";
+    let steady = FakeSteady::new();
+    let edits = json!([
+        { "old_string": "a", "new_string": "b" },
+        { "old_string": "# c\n", "new_string": "# c" },
+    ]);
+    let same = json!([
+        { "old_string": "k", "new_string": "l" },
+        { "old_string": "same", "new_string": "same" },
+    ]);
+    let edit = |path: &str, old: &str, new: &str| json!({ "file_path": path, "old_string": old, "new_string": new });
+    let mut driver = open_log(
+        &steady,
+        [
+            approval(
+                "q1",
+                ("Edit", "edit"),
+                "",
+                edit("one.rs", "x = 1 # c\n", "x = 2 # c"),
+            ),
+            approval(
+                "q2",
+                ("MultiEdit", "edit"),
+                "",
+                json!({ "file_path": "two.rs", "edits": edits }),
+            ),
+            approval(
+                "q3",
+                ("MultiEdit", "edit"),
+                "",
+                json!({ "file_path": "three.rs", "edits": same }),
+            ),
+            approval("q4", ("Edit", "edit"), "", edit("four.rs", "p", "q")),
+            approval("q5", ("Edit", "edit"), "", edit("five.rs", "", "r\ns")),
+        ],
+    );
+    let shown = pages(&mut driver);
+    let after = |path: &str, lines: &[&str]| {
+        let from = shown.rsplit_once(path).expect("the card shows").1;
+        let mut rows = from.lines().skip(1);
+        for line in lines {
+            let row = rows.next().unwrap_or_default();
+            assert!(row.contains(line), "no {line:?} in {row:?} of:\n{shown}");
+        }
+    };
+    after("one.rs", &["- x = 1 # c", "+ x = 2 # c", note]);
+    after("two.rs", &["- a", "+ b", "⋮", "- # c", "+ # c", note]);
+    after(
+        "three.rs",
+        &["- k", "+ l", "edits:", "\"new_string\":\"same\"}]"],
+    );
+    after("four.rs", &["- p", "+ q", "╰"]);
+    after("five.rs", &["+ r", "+ s", note]);
+}
+
+#[test]
 fn an_open_approval_hides_nothing_that_would_run() {
     let title = "\u{1b}]0;";
     let requests = [

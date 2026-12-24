@@ -82,8 +82,15 @@ pub(super) fn tool_call(
     let summary = call.summary_with(&changes, width);
     let mut rows = vec![summary.after(status_mark(status))];
     if !changes.is_empty() {
-        let hidden = changes.len().saturating_sub(EDIT_LINES);
-        let shown = changes.iter().take(EDIT_LINES);
+        let hidden = changes.iter().skip(EDIT_LINES);
+        let hidden = hidden.filter(|it| it.sign != Sign::NoNewline).count();
+        // What is said about the last line that shows has room too.
+        let shown = if hidden > 0 {
+            EDIT_LINES
+        } else {
+            changes.len()
+        };
+        let shown = changes.iter().take(shown);
         rows.extend(shown.map(|change| change.row(width.saturating_sub(2)).after(rail())));
         rows.extend(more(hidden, "more").map(|row| row.after(rail())));
     }
@@ -325,8 +332,10 @@ impl Call<'_> {
         };
         for input in edits {
             let edit = Edit::replacing(input);
-            // One that also says something else, such as to replace every match, shows as it is.
-            if input.as_object().map(serde_json::Map::len) != Some(edit.told.len()) {
+            // One that also says something else, such as to replace every match, shows as it is, and
+            // so does one that changes nothing.
+            let fields = input.as_object().map(serde_json::Map::len);
+            if fields != Some(edit.told.len()) || edit.changes.is_empty() {
                 whole.told.clear();
             }
             if !whole.changes.is_empty() && !edit.changes.is_empty() {
@@ -437,6 +446,8 @@ enum Sign {
     Kept,
     /// It isn't a line of the file, but says where the ones after it are.
     Place,
+    /// It isn't a line either, but says that no newline ends the one before it.
+    NoNewline,
 }
 
 /// A line of an edit.
@@ -464,7 +475,7 @@ impl Change {
             Sign::Added => ("+ ", Style::new().fg(Color::Green)),
             Sign::Removed => ("- ", Style::new().fg(Color::Red)),
             Sign::Kept => ("  ", Style::new().dim()),
-            Sign::Place => ("", Style::new().dim()),
+            Sign::Place | Sign::NoNewline => ("", Style::new().dim()),
         }
     }
 
@@ -528,11 +539,26 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.split_terminator('\n')
 }
 
-/// What is different between two texts, with a line around it.
+/// What is different between two texts, with a line around it. If only one of them has a last line
+/// that no newline ends, that is a difference too.
 fn compared(old: &str, new: &str) -> Vec<Change> {
-    let (old, new): (Vec<&str>, Vec<&str>) = (lines(old).collect(), lines(new).collect());
-    let all = |sign, lines: &[&str]| -> Vec<Change> {
-        lines.iter().map(|line| Change::new(sign, line)).collect()
+    let is_open = |text: &str| !text.is_empty() && !text.ends_with('\n');
+    let differ = is_open(old) != is_open(new);
+    // Each line, and whether to say that it has no newline.
+    let lines_of = |text| -> Vec<(&str, bool)> {
+        let mut lines: Vec<_> = lines(text).map(|line| (line, false)).collect();
+        if let Some((_, says_so)) = lines.last_mut() {
+            *says_so = differ && is_open(text);
+        }
+        lines
+    };
+    let (old, new) = (lines_of(old), lines_of(new));
+    let all = |sign, lines: &[(&str, bool)]| -> Vec<Change> {
+        let changes = lines.iter().flat_map(|(line, says_so)| {
+            let note = says_so.then(|| Change::new(Sign::NoNewline, "\\ No newline at the end"));
+            std::iter::once(Change::new(sign, line)).chain(note)
+        });
+        changes.collect()
     };
     if old.len().max(new.len()) > COMPARED_LINES || old.is_empty() || new.is_empty() {
         let mut changes = all(Sign::Removed, &old);
