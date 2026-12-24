@@ -341,16 +341,22 @@ struct V1Row {
     ended: Option<i64>,
     /// Whether it holds `step-start`, as a step of the model's does and a `!command` doesn't.
     by_the_model: bool,
-    /// What became of the compaction, if it is a step that overflowed the context.
+    /// What became of the compaction, if it is a step that 1.x started one after.
     compaction: Option<Compaction>,
 }
 
-/// What became of the compaction that 1.x started after a step overflowed the context.
+/// What became of a compaction that 1.x started itself after a step.
 enum Compaction {
-    /// It wrote its summary, so the run went on.
-    Summarized,
-    /// Its summary step ended without writing one, which ended the run.
-    Stopped { at: i64, error: Option<Failure> },
+    /// It wrote its summary after the step overflowed the context, which explains why the step
+    /// records no end. One written after another step says nothing of that step.
+    SummarizedOverflow,
+    /// Its summary step ended without writing one, which ended the run. `overflow` says whether
+    /// the step overflowed the context, rather than filled it and went on to call a tool.
+    Stopped {
+        overflow: bool,
+        at: i64,
+        error: Option<Failure>,
+    },
 }
 
 /// A summary step of a 1.x compaction.
@@ -376,14 +382,24 @@ impl Assistant {
     /// and the reader gets back, going by what 1.x's rows keep of it. `completed_at` is 1.x's.
     fn stop_as_1x_did(&mut self, row: &V1Row) {
         // The run went on to the compaction, and ended with its summary step, which the import
-        // leaves out. So the step ends when and as that one did.
-        if let Some(Compaction::Stopped { at, error }) = &row.compaction
-            && self.ended_without_a_reason()
+        // leaves out. So the step ends when and as that one did. A later run can start one too,
+        // after a step that stopped opencode, which says nothing of that step.
+        if let Some(Compaction::Stopped {
+            overflow,
+            at,
+            error,
+        }) = &row.compaction
+            && if *overflow {
+                self.ended_without_a_reason()
+            } else {
+                self.goes_on_after_its_calls()
+            }
         {
             self.completed_at = Some(*at);
+            self.finish = None;
             self.error = error.clone();
         }
-        let went_on = matches!(row.compaction, Some(Compaction::Summarized));
+        let went_on = matches!(row.compaction, Some(Compaction::SummarizedOverflow));
         self.cut_off = !went_on && self.ended_without_a_reason();
         let ended_badly = self.error.is_some() || self.cut_off;
         self.imported_stop = stop_dated_by_1x(self.turned_down_at, ended_badly);
@@ -392,6 +408,13 @@ impl Assistant {
     /// Whether it ended and records no reason: neither a `finish` nor an error.
     fn ended_without_a_reason(&self) -> bool {
         self.completed_at.is_some() && self.finish.is_none() && self.error.is_none()
+    }
+
+    /// Whether its run goes on once its tool calls are done.
+    fn goes_on_after_its_calls(&self) -> bool {
+        self.finish.as_deref() == Some("tool-calls")
+            && self.error.is_none()
+            && self.turned_down_at.is_none()
     }
 
     /// When an imported step that stopped opencode ended.
@@ -779,18 +802,26 @@ impl<'a> Database<'a> {
             return Ok(BTreeMap::new());
         }
         let mut by_the_model = BTreeSet::new();
-        let mut overflow_requests = BTreeSet::new();
-        for (message, kind) in self.rows(
-            "SELECT message_id, data ->> '$.type' FROM part WHERE session_id = ?1 \
+        // Whether each compaction that 1.x started itself was for an overflow, by its request.
+        let mut auto_requests = BTreeMap::new();
+        for (message, kind, overflow) in self.rows(
+            "SELECT message_id, data ->> '$.type', data ->> '$.overflow' IS 1 FROM part \
+             WHERE session_id = ?1 \
              AND CASE WHEN json_valid(data) THEN data ->> '$.type' = 'step-start' \
-             OR (data ->> '$.type' = 'compaction' AND data ->> '$.overflow') END",
+             OR (data ->> '$.type' = 'compaction' AND data ->> '$.auto') END",
             params![session.id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )? {
             if kind == "step-start" {
                 by_the_model.insert(message);
             } else {
-                overflow_requests.insert(message);
+                auto_requests.insert(message, overflow);
             }
         }
 
@@ -826,24 +857,28 @@ impl<'a> Database<'a> {
                 ))
             },
         )?;
-        // What became of each overflow's compaction, by its request.
+        // What became of each such compaction, by its request.
         let mut compactions = BTreeMap::new();
         for (_, ended, _, summary) in &messages {
             let Some(summary) = summary else { continue };
-            if !overflow_requests.contains(&summary.parent) {
+            let Some(&overflow) = auto_requests.get(&summary.parent) else {
                 continue;
-            }
-            let compaction = if summary.written {
-                Compaction::Summarized
-            } else if let Some(at) = *ended {
-                let error = summary.error.clone();
-                Compaction::Stopped { at, error }
-            } else {
-                continue;
+            };
+            let compaction = match *ended {
+                _ if summary.written && overflow => Compaction::SummarizedOverflow,
+                Some(at) if !summary.written => {
+                    let error = summary.error.clone();
+                    Compaction::Stopped {
+                        overflow,
+                        at,
+                        error,
+                    }
+                }
+                _ => continue,
             };
             compactions.insert(&summary.parent, compaction);
         }
-        let mut after_overflow = BTreeMap::new();
+        let mut after_step = BTreeMap::new();
         let mut last_step = None;
         for (id, _, is_step, _) in &messages {
             // A revert, committed or staged, takes back every compaction asked for from there on.
@@ -855,7 +890,7 @@ impl<'a> Database<'a> {
             } else if let Some(compaction) = compactions.remove(id)
                 && let Some(step) = last_step
             {
-                after_overflow.insert(step.clone(), compaction);
+                after_step.insert(step.clone(), compaction);
             }
         }
 
@@ -865,7 +900,7 @@ impl<'a> Database<'a> {
                 let row = V1Row {
                     ended: *ended,
                     by_the_model: by_the_model.contains(id),
-                    compaction: after_overflow.remove(id),
+                    compaction: after_step.remove(id),
                 };
                 (id.clone(), row)
             })

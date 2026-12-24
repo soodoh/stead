@@ -2489,19 +2489,30 @@ fn an_imported_step_that_only_called_the_shell_before_the_user_stopped_a_retry_w
     }
 }
 
-/// Adds 1.x's rows of a compaction that opencode started after a step overflowed the context:
-/// the request with an `overflow` part, made at `time`, and its summary step, made a moment later,
-/// which ended with `finish` and an error named `error`. For an import, adds what 2.x keeps of
-/// them too: no summary step, and the request as a `compaction` row unless that step failed.
-fn overflow_compaction(
+/// What filled the context, so that opencode started a compaction after it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Filled {
+    /// A step that overflowed it, and so was stored with no `finish`.
+    Overflowed,
+    /// A step that called a tool, after which the run goes on.
+    CalledTool,
+}
+
+/// Adds 1.x's rows of a compaction that opencode started after the context was `filled`: the
+/// request, made at `time`, and its summary step, made a moment later, which ended with `finish`
+/// and an error named `error`. For an import, adds what 2.x keeps of them too: no summary step,
+/// and the request as a `compaction` row unless that step failed.
+fn auto_compaction(
     home: &Home,
     session: &NativeSessionId,
+    filled: Filled,
     time: i64,
     finish: Option<&str>,
     error: Option<&str>,
     layout: Layout,
 ) {
-    let part = json!({"type": "compaction", "auto": true, "overflow": true});
+    let overflow = filled == Filled::Overflowed;
+    let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
     send_part_in_1x(home, session, "compact", time, &part);
     summarize_in_1x(
         home,
@@ -2543,7 +2554,16 @@ fn an_imported_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() 
             prompts.push("meanwhile");
         }
         let finish = Some("stop");
-        overflow_compaction(&home, &main, time + 10, finish, None, Layout::Imported);
+        let overflowed = Filled::Overflowed;
+        auto_compaction(
+            &home,
+            &main,
+            overflowed,
+            time + 10,
+            finish,
+            None,
+            Layout::Imported,
+        );
         say_in_both(&home, &main, "replayed", time + 13);
         answer_in_both(&home, &main, "answer", time + 14);
         prompts.push("replayed");
@@ -2555,8 +2575,9 @@ fn an_imported_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() 
     }
 }
 
-/// A history whose first step overflowed the context, at `time`, and was over at `time + 5`.
-fn overflowed_home(layout: Layout, time: i64) -> (Home, NativeSessionId) {
+/// A history of the prompt `first`, sent at `time`, and the step that `filled` the context, which
+/// was over at most 5 ms later.
+fn filled_home(filled: Filled, layout: Layout, time: i64) -> (Home, NativeSessionId) {
     let (home, main) = match layout {
         Layout::V1 => {
             let home = Home::recorded(V1);
@@ -2565,6 +2586,14 @@ fn overflowed_home(layout: Layout, time: i64) -> (Home, NativeSessionId) {
         }
         Layout::Imported => imported_home(),
     };
+    if filled == Filled::CalledTool {
+        match layout {
+            Layout::V1 => say_in_1x(&home, &main, "first", time, &json!({"role": "user"})),
+            Layout::Imported => say_in_both(&home, &main, "first", time),
+        }
+        add_last_step(&home, &main, LastStep::CalledTool, time + 1, layout);
+        return (home, main);
+    }
     end_without_finish_in_1x(&home, &main, "overflowed", time + 1);
     match layout {
         Layout::V1 => say_in_1x(&home, &main, "first", time, &json!({"role": "user"})),
@@ -2579,9 +2608,9 @@ fn overflowed_home(layout: Layout, time: i64) -> (Home, NativeSessionId) {
     (home, main)
 }
 
-/// The Turns of the history that `overflowed_home` starts, once `next` has been sent and answered
+/// The Turns of the history that `filled_home` starts, once `next` has been sent and answered
 /// if `answered`.
-fn turns_after_overflow(
+fn turns_after_compaction(
     home: &Home,
     session: &NativeSessionId,
     time: i64,
@@ -2606,11 +2635,12 @@ fn turns_after_overflow(
     turns_from(&check_session(&home.reader(), session), "first")
 }
 
-/// A compaction that never wrote its summary explains no step: the run stopped there, when its
-/// summary step ended and as that one did. So the Turn holds what was sent while it ran, and ends
-/// as it does in 1.x's own layout, though the import leaves the summary step out.
+/// A compaction that never wrote its summary ends the run, when its summary step ended and as that
+/// one did, whether a step overflowed the context or called a tool before it. So the Turn holds
+/// what was sent while it ran, and ends as it does in 1.x's own layout, though the import leaves
+/// the summary step out.
 #[test]
-fn an_imported_context_overflow_whose_compaction_wrote_no_summary_ends_as_the_compaction_did() {
+fn an_imported_compaction_that_wrote_no_summary_ends_its_turn_as_the_compaction_did() {
     let time = now();
     for (error, outcome) in unwritten_summaries() {
         let outcome = match outcome {
@@ -2624,46 +2654,55 @@ fn an_imported_context_overflow_whose_compaction_wrote_no_summary_ends_as_the_co
             (Some(Next::Report), "first"),
             (Some(Next::Command), "first"),
         ] {
-            for answered in [true, false] {
-                for layout in [Layout::V1, Layout::Imported] {
-                    let case = format!("{error:?}, {sent:?}, answered: {answered}, {layout:?}");
-                    println!("{case}");
-                    let (home, main) = overflowed_home(layout, time);
-                    overflow_compaction(&home, &main, time + 10, None, error, layout);
-                    // The summary step takes a while.
-                    home.execute(&format!(
-                        "UPDATE message SET data = json_set(data, '$.time.completed', {}) \
+            for (filled, answered, layout) in compaction_cases() {
+                let case =
+                    format!("{filled:?}, {error:?}, {sent:?}, answered: {answered}, {layout:?}");
+                println!("{case}");
+                let (home, main) = filled_home(filled, layout, time);
+                auto_compaction(&home, &main, filled, time + 10, None, error, layout);
+                // The summary step takes a while.
+                home.execute(&format!(
+                    "UPDATE message SET data = json_set(data, '$.time.completed', {}) \
                              WHERE id = 'msg_summary'",
-                        time + 60
-                    ));
-                    match sent {
-                        None => {}
-                        Some(Next::Prompt) if layout == Layout::Imported => {
-                            say_in_both(&home, &main, "meanwhile", time + 20);
-                        }
-                        Some(Next::Prompt) => {
-                            let user = json!({"role": "user"});
-                            say_in_1x(&home, &main, "meanwhile", time + 20, &user);
-                        }
-                        Some(Next::Report) => {
-                            report_in_1x(&home, &main, "report", time + 20);
-                            if layout == Layout::Imported {
-                                add_synthetic_to_2x(&home, &main, "report", time + 20, REPORT);
-                            }
-                        }
-                        Some(Next::Command) => command_in_1x(&home, &main, "command", time + 20),
+                    time + 60
+                ));
+                match sent {
+                    None => {}
+                    Some(Next::Prompt) if layout == Layout::Imported => {
+                        say_in_both(&home, &main, "meanwhile", time + 20);
                     }
-
-                    let read = turns_after_overflow(&home, &main, time, answered, layout);
-                    let mut expected = format!("{prompts}: {outcome}");
-                    if answered {
-                        expected.push_str(" | next: completed");
+                    Some(Next::Prompt) => {
+                        let user = json!({"role": "user"});
+                        say_in_1x(&home, &main, "meanwhile", time + 20, &user);
                     }
-                    assert_eq!(read, expected, "{case}");
+                    Some(Next::Report) => {
+                        report_in_1x(&home, &main, "report", time + 20);
+                        if layout == Layout::Imported {
+                            add_synthetic_to_2x(&home, &main, "report", time + 20, REPORT);
+                        }
+                    }
+                    Some(Next::Command) => command_in_1x(&home, &main, "command", time + 20),
                 }
+
+                let read = turns_after_compaction(&home, &main, time, answered, layout);
+                let mut expected = format!("{prompts}: {outcome}");
+                if answered {
+                    expected.push_str(" | next: completed");
+                }
+                assert_eq!(read, expected, "{case}");
             }
         }
     }
+}
+
+/// Each way the context filled, with and without a later prompt's answer, in each layout.
+fn compaction_cases() -> impl Iterator<Item = (Filled, bool, Layout)> {
+    [Filled::Overflowed, Filled::CalledTool]
+        .into_iter()
+        .flat_map(|filled| [true, false].map(|answered| (filled, answered)))
+        .flat_map(|(filled, answered)| {
+            [Layout::V1, Layout::Imported].map(|layout| (filled, answered, layout))
+        })
 }
 
 /// Without a summary step that ended, nothing says when the compaction did, so the Turn ends where
@@ -2672,7 +2711,7 @@ fn an_imported_context_overflow_whose_compaction_wrote_no_summary_ends_as_the_co
 fn an_imported_context_overflow_whose_compaction_never_ended_ends_at_its_step() {
     let time = now();
     for has_summary in [false, true] {
-        let (home, main) = overflowed_home(Layout::Imported, time);
+        let (home, main) = filled_home(Filled::Overflowed, Layout::Imported, time);
         let part = json!({"type": "compaction", "auto": true, "overflow": true});
         send_part_in_1x(&home, &main, "compact", time + 10, &part);
         if has_summary {
@@ -2683,11 +2722,102 @@ fn an_imported_context_overflow_whose_compaction_never_ended_ends_at_its_step() 
             say_in_1x(&home, &main, "summary", time + 11, &summary);
         }
 
-        let read = turns_after_overflow(&home, &main, time, true, Layout::Imported);
+        let read = turns_after_compaction(&home, &main, time, true, Layout::Imported);
         assert_eq!(
             read, "first: interrupted | next: completed",
             "{has_summary}"
         );
+    }
+}
+
+/// After a step that called a tool, the run goes on past a compaction that wrote its summary. One
+/// that the user asked for is no part of that run, however it ended.
+#[test]
+fn a_compaction_after_a_tool_call_that_was_written_or_asked_for_does_not_end_the_turn() {
+    let time = now() - 1000;
+    for layout in [Layout::V1, Layout::Imported] {
+        // Written, so opencode tells the model to go on, and it answers.
+        let (home, main) = filled_home(Filled::CalledTool, layout, time);
+        let finish = Some("stop");
+        auto_compaction(
+            &home,
+            &main,
+            Filled::CalledTool,
+            time + 10,
+            finish,
+            None,
+            layout,
+        );
+        add_synthetic_to_1x(&home, &main, "continue", time + 13, "Continue");
+        match layout {
+            Layout::V1 => answer_in_1x(&home, &main, "continued", time + 14),
+            Layout::Imported => {
+                add_synthetic_to_2x(&home, &main, "continue", time + 13, "Continue");
+                answer_in_both(&home, &main, "continued", time + 14);
+            }
+        }
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first: completed | next: completed", "{layout:?}");
+
+        // Asked for, so the next prompt goes on with the run that called the tool.
+        for (error, _) in unwritten_summaries() {
+            let (home, main) = filled_home(Filled::CalledTool, layout, time);
+            let part = json!({"type": "compaction", "auto": false});
+            send_part_in_1x(&home, &main, "compact", time + 10, &part);
+            let ids = ("summary", "compact");
+            summarize_in_1x(&home, &main, ids, time + 11, None, error);
+            let read = turns_after_compaction(&home, &main, time, true, layout);
+            assert_eq!(read, "first next: completed", "{error:?}, {layout:?}");
+        }
+    }
+}
+
+/// Only an overflow explains a step with no `finish`, and a step whose call the user turned down
+/// stopped opencode by itself. A compaction that a later prompt's run then starts and that writes
+/// no summary does not date their end.
+#[test]
+fn a_later_runs_compaction_leaves_an_imported_step_that_stopped_opencode_as_it_ended() {
+    let time = now() - 1000;
+    for last in [LastStep::CutOff, LastStep::Rejected] {
+        for (error, outcome) in unwritten_summaries() {
+            let outcome = match outcome {
+                TurnOutcome::Failed { .. } => "failed",
+                _ => "interrupted",
+            };
+            for layout in [Layout::V1, Layout::Imported] {
+                let case = format!("{last:?}, {error:?}, {layout:?}");
+                let (home, main) = match layout {
+                    Layout::V1 => {
+                        let home = Home::recorded(V1);
+                        let (main, _) = home.main_and_child();
+                        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+                        (home, main)
+                    }
+                    Layout::Imported => {
+                        let (home, main) = imported_home();
+                        say_in_both(&home, &main, "first", time);
+                        (home, main)
+                    }
+                };
+                add_last_step(&home, &main, last, time + 1, layout);
+                match layout {
+                    Layout::V1 => {
+                        say_in_1x(&home, &main, "next", time + 70, &json!({"role": "user"}));
+                    }
+                    Layout::Imported => say_in_both(&home, &main, "next", time + 70),
+                }
+                let filled = Filled::CalledTool;
+                auto_compaction(&home, &main, filled, time + 80, None, error, layout);
+
+                let read = turns_after_compaction(&home, &main, time, false, layout);
+                let (first, later) = read.split_once(" | ").unwrap();
+                assert_eq!(first, "first: interrupted", "{case}");
+                // The import keeps no summary step to end the later Turn as 1.x does.
+                if layout == Layout::V1 {
+                    assert_eq!(later, format!("next: {outcome}"), "{case}");
+                }
+            }
+        }
     }
 }
 
@@ -3165,18 +3295,22 @@ fn an_imported_subtask_command_that_a_revert_in_2x_cut_short_ends_as_interrupted
     }
 }
 
-/// The compaction of an overflowed context says how its run went on or ended, unless the revert took
+/// The compaction after a step says how its run went on or ended, unless the revert took
 /// that compaction back too.
 #[test]
-fn a_revert_in_2x_takes_back_the_compaction_of_an_imported_context_overflow() {
+fn a_revert_in_2x_takes_back_the_compaction_of_an_imported_step() {
     let time = now() - 1000;
     let written = (Some("stop"), None);
     let unwritten = unwritten_summaries().map(|(error, _)| (None, error));
     for (finish, error) in unwritten.into_iter().chain([written]) {
-        for revert in [Revert::Staged, Revert::Committed] {
-            let (home, main) = overflowed_home(Layout::Imported, time);
+        for (filled, revert) in [Filled::Overflowed, Filled::CalledTool]
+            .into_iter()
+            .flat_map(|filled| [Revert::Staged, Revert::Committed].map(|revert| (filled, revert)))
+        {
+            let (home, main) = filled_home(filled, Layout::Imported, time);
             say_in_both(&home, &main, "meanwhile", time + 2);
-            overflow_compaction(&home, &main, time + 10, finish, error, Layout::Imported);
+            let imported = Layout::Imported;
+            auto_compaction(&home, &main, filled, time + 10, finish, error, imported);
             if finish.is_some() {
                 say_in_both(&home, &main, "replayed", time + 13);
                 answer_in_both(&home, &main, "answer", time + 14);
@@ -3186,7 +3320,7 @@ fn a_revert_in_2x_takes_back_the_compaction_of_an_imported_context_overflow() {
             assert_eq!(
                 read,
                 with_the_next_turn("first: interrupted", revert),
-                "{finish:?}, {error:?}, {revert:?}"
+                "{filled:?}, {finish:?}, {error:?}, {revert:?}"
             );
         }
     }
