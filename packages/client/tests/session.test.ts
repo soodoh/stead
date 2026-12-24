@@ -356,6 +356,15 @@ describe("ClientSession (sans-IO core)", () => {
 		expect(isMutatingRequest({ type: "thread_interrupt", thread_id })).toBe(
 			true,
 		);
+		const subagent_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+		for (const body of [
+			{ type: "thread_mark_read", thread_id, seq: 7 },
+			{ type: "subagent_stop", thread_id, subagent_id },
+			{ type: "subagent_background", thread_id, subagent_id },
+			{ type: "subagent_steer", thread_id, subagent_id, text: "Hello" },
+		] satisfies RequestBody[]) {
+			expect(isMutatingRequest(body)).toBe(true);
+		}
 		expect(
 			isMutatingRequest({ type: "steady_restart", path: "/bin/steady" }),
 		).toBe(true);

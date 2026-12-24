@@ -11,7 +11,8 @@ use super::GUTTER;
 use super::folding::{Layout, between, created, is_done, is_request};
 use super::hyperlink::{self, Link};
 use super::rows::{Row, boxed, cut, cut_linked};
-use super::tool_calls::{Call, status_mark};
+use super::tool_calls::{Call, more, rail, status_mark};
+use crate::config::{Conversation as Settings, Thinking};
 use crate::text::{duration, one_line, truncate};
 
 /// How short the activity gets before the model makes room for it.
@@ -139,8 +140,76 @@ impl Subagent {
         let (style, links) = (Style::new().dim(), self.links.clone());
         let activity = cut_linked(&self.activity, links, style, width.saturating_sub(4));
         let border = Style::new().fg(Color::Yellow);
-        boxed(name, label, vec![activity], border, width)
+        // What it does is said by the items in it.
+        let mut rows = boxed(name, label, vec![activity.label()], border, width);
+        // The name is after the corner and a dash.
+        if let Some(top) = rows.first_mut() {
+            *top = std::mem::take(top).saying(2);
+        }
+        rows
     }
+}
+
+/// The last `output_lines` lines of what the Subagent that `item` started has done, which show
+/// under it while the user peeks, `width` columns wide.
+pub(super) fn peek_at(
+    item: &Item,
+    items: &[Item],
+    layout: &Layout<'_>,
+    settings: &Settings,
+    width: usize,
+) -> Vec<Row> {
+    let ItemKind::SubagentStarted { subagent_id, .. } = &item.kind else {
+        return Vec::new();
+    };
+    let room = width.saturating_sub(rail().width());
+    let dim = Style::new().dim();
+    let mut lines = Vec::new();
+    for at in layout.scopes.get(subagent_id).into_iter().flatten() {
+        let item = &items[*at];
+        let said = |text: &str, style| {
+            let said = text.lines().filter(|line| !line.trim().is_empty());
+            said.map(|line| cut(line, style, room)).collect::<Vec<_>>()
+        };
+        match &item.kind {
+            ItemKind::ToolCall { status, .. } => {
+                let call = Call::of(item);
+                let row = call.map(|call| {
+                    let mark = status_mark(*status);
+                    call.summary(room.saturating_sub(mark.width())).after(mark)
+                });
+                lines.extend(row);
+            }
+            ItemKind::AssistantMessage { text } => lines.extend(said(text, Style::new())),
+            ItemKind::Reasoning { text } if settings.thinking != Thinking::Hide => {
+                lines.extend(said(text, dim.italic()));
+            }
+            ItemKind::Notice { text, .. } => lines.extend(said(text, dim)),
+            // One that it started is something it did, too.
+            ItemKind::SubagentStarted {
+                description,
+                status,
+                ..
+            } => {
+                let mark = status_mark(*status);
+                let room = room.saturating_sub(mark.width());
+                lines.push(cut(description.trim(), Style::new(), room).after(mark));
+            }
+            _ => {}
+        }
+    }
+    let shown = usize::from(settings.output_lines);
+    if shown == 0 {
+        return Vec::new();
+    }
+    if lines.is_empty() {
+        lines.push(cut("Nothing yet", dim, room));
+    }
+    let hidden = lines.len().saturating_sub(shown);
+    lines.drain(..hidden);
+    let lines = more(hidden, "earlier").into_iter().chain(lines);
+    // All of it is said by the items themselves.
+    lines.map(|row| row.after(rail()).label()).collect()
 }
 
 /// `text`, and the links to the web addresses that it says.

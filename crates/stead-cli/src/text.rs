@@ -148,6 +148,33 @@ pub(crate) fn one_line(text: &str) -> String {
     printable(text).replace(['\n', '\t'], " ")
 }
 
+/// Where `query` is in `text`, without overlaps. It ignores case unless the query has a capital.
+pub(crate) fn matches_of(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if query.chars().any(char::is_uppercase) {
+        let found = text.match_indices(query);
+        return found.map(|(at, it)| at..at + it.len()).collect();
+    }
+    let is_same = |(a, b): (char, char)| a.to_lowercase().eq(b.to_lowercase());
+    let length = query.chars().count();
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for (at, _) in text.char_indices() {
+        if found.last().is_some_and(|last| at < last.end) {
+            continue;
+        }
+        let rest = &text[at..];
+        let pairs = rest.chars().zip(query.chars());
+        let same = pairs.take_while(|pair| is_same(*pair)).count();
+        if same == length {
+            let end = rest.char_indices().nth(length);
+            found.push(at..end.map_or(text.len(), |(end, _)| at + end));
+        }
+    }
+    found
+}
+
 /// How a tab shows, since a terminal cell can't hold one.
 pub(crate) const TAB: &str = "    ";
 

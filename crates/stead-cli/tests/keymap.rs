@@ -453,7 +453,8 @@ fn the_file_remaps_per_context_over_the_preset() {
     ] {
         assert_eq!(resolve(&keymap, focus, key), Resolution::Action(action));
     }
-    assert_eq!(resolve(&keymap, Context::Conversation, "n"), passed("n"));
+    let next = Resolution::Action(Action::FindNext);
+    assert_eq!(resolve(&keymap, Context::Conversation, "n"), next);
     // A freed key reaches the program, and so does the preset's prefix.
     assert_eq!(resolve(&keymap, Context::Terminal, "A-w"), passed("A-w"));
     let old_prefix = resolve(&keymap, Context::Terminal, "C-Space");

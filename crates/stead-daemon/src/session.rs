@@ -78,6 +78,9 @@ impl Requests for SteadyRequests {
             RequestBody::ThreadCreate { cwd, title } => threads::create(tx, cwd, title, now),
             RequestBody::ThreadSend { thread_id, text } => threads::send(tx, &thread_id, text, now),
             RequestBody::ThreadInterrupt { thread_id } => threads::interrupt(tx, &thread_id, now),
+            RequestBody::ThreadMarkRead { thread_id, seq } => {
+                threads::mark_read(tx, &thread_id, seq)
+            }
             _ => Ok(unknown_request()),
         }
     }

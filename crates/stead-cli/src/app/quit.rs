@@ -39,7 +39,7 @@ impl App {
             CancelStep::LeaveInsert => self.set_focus(Focus::Conversation),
             CancelStep::Interrupt => return self.interrupt().into_iter().collect(),
             CancelStep::ClearComposer => {
-                self.composer.take();
+                self.composer_mut().take();
             }
             CancelStep::Quit => return self.confirm_quit(Action::Cancel, asked),
         }
@@ -48,10 +48,10 @@ impl App {
 
     /// `C-d`: it asks to quit on an empty composer, and otherwise deletes forward.
     pub(super) fn quit_if_empty(&mut self, asked: Option<Action>) -> Vec<Effect> {
-        if self.composer.text().is_empty() {
+        if self.shown_composer().text().is_empty() {
             return self.confirm_quit(Action::QuitIfEmpty, asked);
         }
-        self.composer.delete();
+        self.composer_mut().delete();
         Vec::new()
     }
 
@@ -70,7 +70,7 @@ impl App {
         };
         let still_quits = match action {
             Action::Cancel => self.view().cancel_step() == CancelStep::Quit,
-            _ => self.composer.text().is_empty(),
+            _ => self.shown_composer().text().is_empty(),
         };
         if !still_quits || self.context() != asked_in {
             self.withdraw_quit_question();
