@@ -93,6 +93,31 @@ fn env_and_device_config_and_secret_extraction_work_end_to_end() {
     );
     assert!(env_schema["properties"]["worktree"]["properties"]["branch_prefix"].is_object());
 
+    // Defaults resolve cleanly on an empty steady.toml, and null defaults report unset (exit 1).
+    let project_path = e2e.home().canonicalize().unwrap();
+    let project_arg = project_path.to_str().unwrap();
+    assert_eq!(
+        stdout(&run(stead(&e2e, &["config", "get", "log.level"]), 0)),
+        "info\n"
+    );
+    run(stead(&e2e, &["config", "get", "keep_awake"]), 1);
+    assert_eq!(
+        stdout(&run(
+            stead(
+                &e2e,
+                &[
+                    "config",
+                    "get",
+                    "worktree.branch_prefix",
+                    "--project",
+                    project_arg
+                ]
+            ),
+            0
+        )),
+        "stead\n"
+    );
+
     // Set and get Environment and Project overrides.
     run(stead(&e2e, &["config", "set", "log.level", "debug"]), 0);
     assert_eq!(
@@ -100,8 +125,6 @@ fn env_and_device_config_and_secret_extraction_work_end_to_end() {
         "debug\n"
     );
 
-    let project_path = e2e.home().canonicalize().unwrap();
-    let project_arg = project_path.to_str().unwrap();
     run(
         stead(&e2e, &["config", "set", "worktree.branch_prefix", "env/"]),
         0,

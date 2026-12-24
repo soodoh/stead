@@ -170,15 +170,30 @@ pub(super) fn run_env(
             let project_path = project.as_deref().map(thread::absolute).transpose()?;
             let (lookup, raw_value) = if let Some(repo_path) = &project_path {
                 let info = require_schema_key(&schema, &segments, key, true)?;
-                let mut project_path_segments = vec!["projects".to_owned(), repo_path.clone()];
+                let project_root = ["projects", repo_path.as_str()];
+                let mut project_path_segments: Vec<String> =
+                    project_root.iter().map(|s| (*s).to_owned()).collect();
                 project_path_segments.extend(segments.iter().cloned());
                 let overridden = lookup_toml_json(doc.as_item(), &project_path_segments);
-                let value = match overridden {
-                    Some(value) => Some(value),
-                    None if info.project_only => None,
-                    None => lookup_toml_json(doc.as_item(), &segments),
-                };
-                (Some(info), value)
+                let table_overridden = info.override_depth.is_some_and(|depth| {
+                    depth < segments.len() && {
+                        let mut prefix: Vec<String> =
+                            project_root.iter().map(|s| (*s).to_owned()).collect();
+                        prefix.extend(segments[..depth].iter().cloned());
+                        has_toml_path(doc.as_item(), &prefix)
+                    }
+                });
+                match overridden {
+                    Some(value) => (Some(info), Some(value)),
+                    None if info.project_only || table_overridden => (Some(info), None),
+                    None => match lookup_toml_json(doc.as_item(), &segments) {
+                        Some(value) => (Some(info), Some(value)),
+                        None => {
+                            let env_lookup = schema_lookup(&schema, &segments, false);
+                            (env_lookup.or(Some(info)), None)
+                        }
+                    },
+                }
             } else {
                 let info = schema_lookup(&schema, &segments, false);
                 let value = lookup_toml_json(doc.as_item(), &segments);
@@ -250,9 +265,17 @@ pub(super) fn run_env(
             Ok(ExitStatus::Ok)
         }
         ConfigAction::Edit => {
-            let mut target = EnvSettingsTarget { link };
-            let outcome = edit_with_editor(&mut target, &EditorOptions::toml("steady"))
-                .map_err(|error| Failure::request(error.to_string()))?;
+            let mut target = EnvSettingsTarget {
+                link,
+                failure: None,
+            };
+            let outcome =
+                edit_with_editor(&mut target, &EditorOptions::toml("steady")).map_err(|error| {
+                    target
+                        .failure
+                        .take()
+                        .unwrap_or_else(|| Failure::request(error.to_string()))
+                })?;
             match outcome {
                 EditOutcome::Saved(revision) => {
                     report_edit(cli, stdout, true, Some(&revision), "steady.toml")?
@@ -302,6 +325,7 @@ impl CasTarget for DeviceConfigTarget<'_> {
 
 struct EnvSettingsTarget<'a, 'c> {
     link: &'a mut Link<'c>,
+    failure: Option<Failure>,
 }
 
 impl CasTarget for EnvSettingsTarget<'_, '_> {
@@ -309,11 +333,12 @@ impl CasTarget for EnvSettingsTarget<'_, '_> {
 
     fn load(&mut self) -> Result<(Self::Revision, String), EditorError> {
         fetch_text(self.link).map_err(|failure| {
-            EditorError::Target(
-                failure
-                    .message
-                    .unwrap_or_else(|| "can't read steady.toml".to_owned()),
-            )
+            let message = failure
+                .message
+                .clone()
+                .unwrap_or_else(|| "can't read steady.toml".to_owned());
+            self.failure = Some(failure);
+            EditorError::Target(message)
         })
     }
 
@@ -327,19 +352,23 @@ impl CasTarget for EnvSettingsTarget<'_, '_> {
             text: text.to_owned(),
         };
         let outcome = self.link.request_outcome(body, |_| {}).map_err(|failure| {
-            EditorError::Target(
-                failure
-                    .message
-                    .unwrap_or_else(|| "can't update steady.toml".to_owned()),
-            )
+            let message = failure
+                .message
+                .clone()
+                .unwrap_or_else(|| "can't update steady.toml".to_owned());
+            self.failure = Some(failure);
+            EditorError::Target(message)
         })?;
         match outcome {
             Outcome::Result(ResponseBody::SettingsWritten { revision }) => {
                 Ok(SubmitResult::Saved(revision))
             }
-            Outcome::Result(_) => Err(EditorError::Target(
-                unexpected_response().message.unwrap_or_default(),
-            )),
+            Outcome::Result(_) => {
+                let failure = unexpected_response();
+                let message = failure.message.clone().unwrap_or_default();
+                self.failure = Some(failure);
+                Err(EditorError::Target(message))
+            }
             Outcome::Error(error) => match error.code {
                 ErrorCode::SettingsConflict => Ok(SubmitResult::Conflict {
                     message: format!("{} {SECRET_STORE_CAVEAT}", error.message),
@@ -399,11 +428,10 @@ fn parse_value(raw: &str) -> Result<Json, Failure> {
         }
         return Ok(value);
     }
-    if let Ok(doc) = Document::parse(format!("v = {raw}"))
-        && let Some(item) = doc.get("v")
-        && let Some(value) = toml_item_to_json(item)
+    if let Ok(value) = raw.parse::<TomlValue>()
+        && let Some(json) = toml_value_to_json(&value)
     {
-        return Ok(value);
+        return Ok(json);
     }
     Ok(Json::String(raw.to_owned()))
 }
@@ -500,6 +528,17 @@ fn lookup_json<'a>(root: &'a Json, segments: &[String]) -> Option<&'a Json> {
     Some(current)
 }
 
+fn has_toml_path(root: &Item, segments: &[String]) -> bool {
+    let mut current = root;
+    for segment in segments {
+        let Some(next) = current.as_table_like().and_then(|table| table.get(segment)) else {
+            return false;
+        };
+        current = next;
+    }
+    true
+}
+
 fn lookup_toml_json(root: &Item, segments: &[String]) -> Option<Json> {
     let mut current = root;
     for segment in segments {
@@ -513,6 +552,7 @@ struct SchemaKeyInfo {
     default: Option<Json>,
     sensitive: bool,
     project_only: bool,
+    override_depth: Option<usize>,
 }
 
 fn require_schema_key(
@@ -538,14 +578,14 @@ fn missing_or_default(
     key: &str,
     lookup: Option<&SchemaKeyInfo>,
 ) -> Result<ExitStatus, Failure> {
-    match lookup.and_then(|info| info.default.clone()) {
-        Some(default) => {
-            print_value(stdout, cli.json, &default)?;
-            Ok(ExitStatus::Ok)
-        }
-        None if lookup.is_some() => report_unset(cli, stdout, key),
-        None => Err(Failure::request(format!("unknown setting `{key}`"))),
+    let Some(info) = lookup else {
+        return Err(Failure::request(format!("unknown setting `{key}`")));
+    };
+    if let Some(default) = info.default.as_ref().filter(|value| !value.is_null()) {
+        print_value(stdout, cli.json, default)?;
+        return Ok(ExitStatus::Ok);
     }
+    report_unset(cli, stdout, key)
 }
 
 fn is_secret_reference(map: &Map<String, Json>) -> bool {
@@ -554,26 +594,100 @@ fn is_secret_reference(map: &Map<String, Json>) -> bool {
             || map.get("env").is_some_and(Json::is_string))
 }
 
+fn is_sensitive_node(node: &Json) -> bool {
+    node.get("x-sensitive").and_then(Json::as_bool) == Some(true)
+}
+
+fn deref_once<'a>(root: &'a Json, node: &'a Json) -> Option<&'a Json> {
+    let reference = node.get("$ref")?.as_str()?;
+    let pointer = reference.strip_prefix('#')?;
+    root.pointer(pointer)
+}
+
+fn schema_alternatives<'a>(root: &'a Json, node: &'a Json, depth: usize) -> Vec<&'a Json> {
+    if depth > 32 {
+        return Vec::new();
+    }
+    let mut all = vec![node];
+    if let Some(target) = deref_once(root, node) {
+        all.extend(schema_alternatives(root, target, depth + 1));
+    }
+    for combiner in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = node.get(combiner).and_then(Json::as_array) {
+            for branch in branches {
+                all.extend(schema_alternatives(root, branch, depth + 1));
+            }
+        }
+    }
+    all
+}
+
+fn redact_all_strings(value: &Json) -> Json {
+    match value {
+        Json::String(_) => Json::String("<redacted>".to_owned()),
+        Json::Array(items) => Json::Array(items.iter().map(redact_all_strings).collect()),
+        Json::Object(map) => Json::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_all_strings(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn redact_value(root: &Json, node: &Json, value: &Json, inherited_sensitive: bool) -> Json {
-    let node = resolve_ref(root, node);
-    let sensitive =
-        inherited_sensitive || node.get("x-sensitive").and_then(Json::as_bool) == Some(true);
+    let mut sensitive = inherited_sensitive || is_sensitive_node(node);
+    if !sensitive {
+        let mut cur = node;
+        for _ in 0..16 {
+            let Some(target) = deref_once(root, cur) else {
+                break;
+            };
+            if is_sensitive_node(target) {
+                sensitive = true;
+                break;
+            }
+            cur = target;
+        }
+    }
+    let alts = schema_alternatives(root, node, 0);
+    let is_map = alts.iter().any(|alt| {
+        alt.get("additionalProperties")
+            .is_some_and(|ap| ap.is_object() || ap.as_bool() == Some(true))
+    });
     match value {
         Json::String(_) if sensitive => Json::String("<redacted>".to_owned()),
         Json::Object(map) => {
-            if sensitive && is_secret_reference(map) {
+            if sensitive && !is_map && is_secret_reference(map) {
                 return value.clone();
             }
             let mut out = Map::new();
             for (k, v) in map {
-                let child = node
-                    .get("properties")
-                    .and_then(|p| p.get(k))
-                    .or_else(|| node.get("additionalProperties").filter(|a| a.is_object()))
-                    .unwrap_or(node);
-                out.insert(k.clone(), redact_value(root, child, v, sensitive));
+                let child_nodes: Vec<&Json> = alts
+                    .iter()
+                    .filter_map(|alt| {
+                        alt.get("properties")
+                            .and_then(|p| p.get(k))
+                            .or_else(|| alt.get("additionalProperties").filter(|a| a.is_object()))
+                    })
+                    .collect();
+                let redacted = if child_nodes.is_empty() {
+                    if sensitive {
+                        redact_all_strings(v)
+                    } else {
+                        v.clone()
+                    }
+                } else {
+                    child_nodes.iter().fold(v.clone(), |acc, child| {
+                        redact_value(root, child, &acc, sensitive)
+                    })
+                };
+                out.insert(k.clone(), redacted);
             }
             Json::Object(out)
+        }
+        Json::Array(items) if sensitive => {
+            Json::Array(items.iter().map(redact_all_strings).collect())
         }
         other => other.clone(),
     }
@@ -587,67 +701,77 @@ fn schema_lookup(root: &Json, segments: &[String], project_scope: bool) -> Optio
     } else {
         root
     };
-    schema_walk(root, start, segments, false, false, None, 0)
+    schema_walk(root, start, segments, false, false, None, None, 0, 0)
 }
 
-fn resolve_ref<'a>(root: &'a Json, mut node: &'a Json) -> &'a Json {
-    for _ in 0..16 {
-        let Some(reference) = node.get("$ref").and_then(Json::as_str) else {
-            return node;
-        };
-        let Some(name) = reference.strip_prefix("#/$defs/") else {
-            return node;
-        };
-        let Some(target) = root.get("$defs").and_then(|defs| defs.get(name)) else {
-            return node;
-        };
-        node = target;
-    }
-    node
-}
-
+#[allow(clippy::too_many_arguments)]
 fn schema_walk(
     root: &Json,
     node: &Json,
     segments: &[String],
     mut sensitive: bool,
     mut project_only: bool,
+    mut override_depth: Option<usize>,
     inherited_default: Option<&Json>,
-    depth: usize,
+    current_depth: usize,
+    recursion_depth: usize,
 ) -> Option<SchemaKeyInfo> {
-    if depth > 32 {
+    if recursion_depth > 32 {
         return None;
     }
-    let node = resolve_ref(root, node);
-    if node.get("x-sensitive").and_then(Json::as_bool) == Some(true) {
+    // Read Draft 2020-12 sibling keywords before following `$ref`.
+    let mut default = node.get("default").or(inherited_default);
+    if is_sensitive_node(node) {
         sensitive = true;
     }
-    if node.get("x-project").and_then(Json::as_str) == Some("only") {
-        project_only = true;
+    match node.get("x-project").and_then(Json::as_str) {
+        Some("only") => project_only = true,
+        Some("overridable") => override_depth = override_depth.or(Some(current_depth)),
+        _ => {}
     }
-    let default = node.get("default").or(inherited_default);
+    let mut resolved = node;
+    for _ in 0..16 {
+        let Some(target) = deref_once(root, resolved) else {
+            break;
+        };
+        if is_sensitive_node(target) {
+            sensitive = true;
+        }
+        match target.get("x-project").and_then(Json::as_str) {
+            Some("only") => project_only = true,
+            Some("overridable") => override_depth = override_depth.or(Some(current_depth)),
+            _ => {}
+        }
+        if default.is_none() {
+            default = target.get("default");
+        }
+        resolved = target;
+    }
     let Some((first, rest)) = segments.split_first() else {
         return Some(SchemaKeyInfo {
             node: node.clone(),
             default: default.cloned(),
             sensitive,
             project_only,
+            override_depth,
         });
     };
     let next_default = default.and_then(|value| value.as_object()?.get(first));
 
-    if let Some(child) = node.get("properties").and_then(|p| p.get(first)) {
+    if let Some(child) = resolved.get("properties").and_then(|p| p.get(first)) {
         return schema_walk(
             root,
             child,
             rest,
             sensitive,
             project_only,
+            override_depth,
             next_default,
-            depth + 1,
+            current_depth + 1,
+            recursion_depth + 1,
         );
     }
-    if let Some(additional) = node.get("additionalProperties") {
+    if let Some(additional) = resolved.get("additionalProperties") {
         if additional.is_object() {
             return schema_walk(
                 root,
@@ -655,8 +779,10 @@ fn schema_walk(
                 rest,
                 sensitive,
                 project_only,
+                override_depth,
                 next_default,
-                depth + 1,
+                current_depth + 1,
+                recursion_depth + 1,
             );
         }
         if additional.as_bool() == Some(true) {
@@ -665,11 +791,12 @@ fn schema_walk(
                 default: next_default.and_then(|d| lookup_json(d, rest)).cloned(),
                 sensitive,
                 project_only,
+                override_depth,
             });
         }
     }
     for combiner in ["anyOf", "oneOf", "allOf"] {
-        if let Some(branches) = node.get(combiner).and_then(Json::as_array) {
+        if let Some(branches) = resolved.get(combiner).and_then(Json::as_array) {
             for branch in branches {
                 if let Some(info) = schema_walk(
                     root,
@@ -677,8 +804,10 @@ fn schema_walk(
                     segments,
                     sensitive,
                     project_only,
+                    override_depth,
                     default,
-                    depth + 1,
+                    current_depth,
+                    recursion_depth + 1,
                 ) {
                     return Some(info);
                 }

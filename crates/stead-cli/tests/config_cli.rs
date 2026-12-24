@@ -8,18 +8,21 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use common::pty::Pty;
 use common::{FakeSteady, Scratch, wait_for, write_script};
 use serde_json::{Value, json};
+use stead_cli::AutoStartPolicy;
 use stead_cli::build;
+use stead_cli::cli::{Cli, ExitStatus as CliExitStatus, run_parsed};
+use stead_cli::connect::LocalConnectConfig;
 use stead_cli::editor::{
     CasTarget, EditOutcome, EditorError, EditorOptions, NoteKind, ReopenNote, SubmitResult,
-    resolve_editor, run_cas_edit,
+    resolve_editor, run_cas_edit, spawn_editor,
 };
+use stead_protocol::handshake::Build;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::settings::{
     MAX_SECRET_LEN, SecretText, SettingsEdit, SettingsRevision, SettingsScope,
@@ -64,10 +67,6 @@ impl World {
             .unwrap();
         child.stdin.take().unwrap().write_all(input).unwrap();
         child.wait_with_output().unwrap()
-    }
-
-    fn config_path(&self) -> PathBuf {
-        self.scratch.home().join("config").join("config.toml")
     }
 
     fn bodies(&self) -> Vec<RequestBody> {
@@ -795,7 +794,481 @@ esac
     // Remote --env fails with exit 2.
     assert_exit(&world.stead(&["config", "--env", "prod", "schema"]), 2);
     assert_exit(&world.stead(&["secret", "--env", "prod", "list"]), 2);
-    let _ = world.config_path();
+}
+
+fn real_schema() -> Value {
+    serde_json::from_str(include_str!(
+        "../../stead-daemon/tests/golden/settings/schema.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn secret_redaction_covers_webhook_single_entry_maps_and_ref_siblings() {
+    let world = World::new("cfg-redact");
+    let mut schema = real_schema();
+    // Inject a synthetic Draft 2020-12 `$ref` with sibling `x-sensitive` to test sibling handling.
+    schema["properties"]["sibling_secret"] = json!({
+        "$ref": "#/$defs/SecretValue",
+        "x-sensitive": true
+    });
+    let file_text = r#"
+[notifications.webhook]
+url = "https://example.test/hook"
+headers = { Authorization = "Bearer sk-hook", secret = "plaintext-secret-header" }
+
+[usage.sources.acme]
+url = "https://example.test/quota"
+headers = { secret = "plaintext-usage-secret" }
+
+[profiles.work]
+api_key = "sk-profile-plain"
+"#;
+    world.steady.respond_with(move |body, _| match body {
+        RequestBody::SettingsSchema => Some(Outcome::Result(ResponseBody::SettingsSchema {
+            schema: schema.clone(),
+        })),
+        RequestBody::SettingsText => Some(Outcome::Result(ResponseBody::SettingsText {
+            revision: SettingsRevision::new("r1"),
+            text: file_text.to_owned(),
+        })),
+        RequestBody::SettingsEdit { .. } => Some(Outcome::Result(ResponseBody::SettingsWritten {
+            revision: SettingsRevision::new("r2"),
+        })),
+        _ => None,
+    });
+
+    // `get` redacts notifications.webhook, notifications, usage.sources.acme.headers, and api_key.
+    for (args, forbidden) in [
+        (
+            vec!["config", "get", "notifications.webhook", "--json"],
+            "sk-hook",
+        ),
+        (
+            vec!["config", "get", "notifications.webhook"],
+            "plaintext-secret-header",
+        ),
+        (vec!["config", "get", "notifications", "--json"], "sk-hook"),
+        (
+            vec!["config", "get", "usage.sources.acme.headers", "--json"],
+            "plaintext-usage-secret",
+        ),
+        (
+            vec!["config", "get", "profiles.work.api_key"],
+            "sk-profile-plain",
+        ),
+    ] {
+        let out = world.stead(&args);
+        assert_exit(&out, 0);
+        assert!(
+            !stdout(&out).contains(forbidden),
+            "{args:?}: {}",
+            stdout(&out)
+        );
+        assert!(
+            stdout(&out).contains("<redacted>"),
+            "{args:?}: {}",
+            stdout(&out)
+        );
+    }
+
+    // `set` redacts notifications.webhook, notifications, single-entry secret/env maps, and `$ref` sibling.
+    for (args, forbidden) in [
+        (
+            vec![
+                "config",
+                "set",
+                "notifications.webhook",
+                r#"{"url":"https://example.test","headers":{"Authorization":"Bearer sk-live"}}"#,
+            ],
+            "sk-live",
+        ),
+        (
+            vec![
+                "config",
+                "set",
+                "--json",
+                "notifications",
+                r#"{"webhook":{"url":"https://example.test","headers":{"Authorization":"Bearer sk-nested"}}}"#,
+            ],
+            "sk-nested",
+        ),
+        (
+            vec![
+                "config",
+                "set",
+                "--json",
+                "usage.sources.acme.headers",
+                r#"{"secret":"plaintext-token"}"#,
+            ],
+            "plaintext-token",
+        ),
+        (
+            vec![
+                "config",
+                "set",
+                "--json",
+                "notifications.webhook.headers",
+                r#"{"env":"plaintext-env"}"#,
+            ],
+            "plaintext-env",
+        ),
+        (
+            vec!["config", "set", "sibling_secret", "sk-sibling"],
+            "sk-sibling",
+        ),
+    ] {
+        let out = world.stead(&args);
+        assert_exit(&out, 0);
+        assert!(
+            !stdout(&out).contains(forbidden),
+            "{args:?}: {}",
+            stdout(&out)
+        );
+    }
+
+    // Valid `{ secret = "..." }` reference on a scalar SecretValue entry stays visible.
+    let out = world.stead(&[
+        "config",
+        "set",
+        "--json",
+        "usage.sources.acme.headers.Authorization",
+        r#"{"secret":"real-ref"}"#,
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out)["value"], json!({ "secret": "real-ref" }));
+}
+
+#[test]
+fn schema_defaults_and_whole_key_project_overrides_match_steady() {
+    let world = World::new("cfg-defaults");
+    let text = Arc::new(Mutex::new(String::new()));
+    let text_clone = Arc::clone(&text);
+    world.steady.respond_with(move |body, _| match body {
+        RequestBody::SettingsSchema => Some(Outcome::Result(ResponseBody::SettingsSchema {
+            schema: real_schema(),
+        })),
+        RequestBody::SettingsText => Some(Outcome::Result(ResponseBody::SettingsText {
+            revision: SettingsRevision::new("r1"),
+            text: text_clone.lock().unwrap().clone(),
+        })),
+        _ => None,
+    });
+
+    // Empty steady.toml: `$ref` sibling defaults resolve cleanly.
+    for (args, expected) in [
+        (vec!["config", "get", "log.level"], "info\n"),
+        (vec!["config", "get", "git.fetch_interval"], "1m\n"),
+        (vec!["config", "get", "threads.follow_up"], "steer\n"),
+        (
+            vec!["config", "get", "threads.default_workspace"],
+            "checkout\n",
+        ),
+        (vec!["config", "get", "titles.refine"], "once\n"),
+        (vec!["config", "get", "usage.sources.acme.interval"], "5m\n"),
+        (
+            vec!["config", "get", "notifications.webhook.format"],
+            "json\n",
+        ),
+        (
+            vec![
+                "config",
+                "get",
+                "worktree.branch_prefix",
+                "--project",
+                "/repo",
+            ],
+            "stead\n",
+        ),
+        (
+            vec![
+                "config",
+                "get",
+                "threads.default_workspace",
+                "--project",
+                "/repo",
+            ],
+            "checkout\n",
+        ),
+    ] {
+        let out = world.stead(&args);
+        assert_exit(&out, 0);
+        assert_eq!(stdout(&out), expected, "{args:?}");
+    }
+    let out = world.stead(&["config", "get", "--json", "profiles.work.usage"]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({ "account": null }));
+
+    // Optional properties with `"default": null` and `x-project = "only"` report unset (exit 1).
+    for args in [
+        vec!["config", "get", "keep_awake"],
+        vec!["config", "get", "environment.name"],
+        vec!["config", "get", "profiles.work.usage.account"],
+        vec![
+            "config",
+            "get",
+            "worktree.setup_command",
+            "--project",
+            "/repo",
+        ],
+    ] {
+        let out = world.stead(&args);
+        assert_exit(&out, 1);
+    }
+
+    // Whole-key table overrides replace rather than merge with Environment tables.
+    *text.lock().unwrap() = r#"
+[threads.default_model]
+profile = "claude"
+model = "opus"
+options = { effort = "high" }
+
+[text_generation]
+profile = "claude"
+model = "haiku"
+
+[projects."/repo".threads.default_model]
+profile = "pi"
+
+[projects."/repo".text_generation]
+profile = "pi"
+"#
+    .to_owned();
+
+    let out = world.stead(&[
+        "config",
+        "get",
+        "threads.default_model.profile",
+        "--project",
+        "/repo",
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "pi\n");
+
+    let out = world.stead(&[
+        "config",
+        "get",
+        "threads.default_model.options",
+        "--project",
+        "/repo",
+        "--json",
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({}));
+
+    for args in [
+        vec![
+            "config",
+            "get",
+            "threads.default_model.model",
+            "--project",
+            "/repo",
+        ],
+        vec![
+            "config",
+            "get",
+            "threads.default_model.options.effort",
+            "--project",
+            "/repo",
+        ],
+        vec![
+            "config",
+            "get",
+            "text_generation.model",
+            "--project",
+            "/repo",
+        ],
+    ] {
+        let out = world.stead(&args);
+        assert_exit(&out, 1);
+    }
+}
+
+#[test]
+fn parse_value_preserves_hash_and_multiline_strings() {
+    let world = World::new("cfg-parse-val");
+    world.steady.respond_with(|body, _| match body {
+        RequestBody::SettingsSchema => Some(Outcome::Result(ResponseBody::SettingsSchema {
+            schema: real_schema(),
+        })),
+        RequestBody::SettingsText => Some(Outcome::Result(ResponseBody::SettingsText {
+            revision: SettingsRevision::new("r1"),
+            text: String::new(),
+        })),
+        RequestBody::SettingsEdit { .. } => Some(Outcome::Result(ResponseBody::SettingsWritten {
+            revision: SettingsRevision::new("r2"),
+        })),
+        _ => None,
+    });
+
+    for (args, expected) in [
+        (
+            vec!["config", "set", "profiles.work.api_key", "'abc' #secret"],
+            json!("'abc' #secret"),
+        ),
+        (
+            vec![
+                "config",
+                "set",
+                "worktree.setup_command",
+                "--project",
+                "/repo",
+                "\"echo\" # hi",
+            ],
+            json!("\"echo\" # hi"),
+        ),
+        (
+            vec!["config", "set", "environment.name", "true\nfoo = 1"],
+            json!("true\nfoo = 1"),
+        ),
+        (
+            vec![
+                "config",
+                "set",
+                "threads.default_model",
+                r#"{ profile = "claude" }"#,
+            ],
+            json!({ "profile": "claude" }),
+        ),
+    ] {
+        let out = world.stead(&args);
+        assert_exit(&out, 0);
+        let Some(RequestBody::SettingsEdit { edits, .. }) = world.bodies().into_iter().last()
+        else {
+            panic!("missing SettingsEdit");
+        };
+        let SettingsEdit::Set { value, .. } = &edits[0] else {
+            panic!("expected SettingsEdit::Set");
+        };
+        assert_eq!(value, &expected, "{args:?}");
+    }
+}
+
+#[test]
+fn config_edit_preserves_exit_codes_3_and_4_without_double_prefix() {
+    use clap::Parser;
+    use std::time::Duration;
+
+    // Exit 4: Steady unreachable / disconnected during `load`.
+    let scratch = Scratch::new("cfg-edit-exit4");
+    let cli = Cli::try_parse_from(["stead", "config", "edit"]).unwrap();
+    let cfg = LocalConnectConfig::from_env()
+        .with_socket_path(scratch.socket())
+        .with_auto_start(AutoStartPolicy::NoAutoStart)
+        .with_start_timeout(Duration::from_millis(100));
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let status = run_parsed(&cli, cfg, &mut stdout_buf, &mut stderr_buf);
+    assert_eq!(status, CliExitStatus::SteadyUnreachable);
+
+    let world = World::new("cfg-edit-disconnect");
+    world.steady.disconnect_clients();
+    let cli = Cli::try_parse_from(["stead", "config", "edit"]).unwrap();
+    let cfg = LocalConnectConfig::from_env()
+        .with_socket_path(world.scratch.socket())
+        .with_auto_start(AutoStartPolicy::NoAutoStart)
+        .with_start_timeout(Duration::from_millis(100));
+    drop(world.steady);
+    stderr_buf.clear();
+    let status = run_parsed(&cli, cfg, &mut stdout_buf, &mut stderr_buf);
+    assert_eq!(status, CliExitStatus::SteadyUnreachable);
+    let err = String::from_utf8_lossy(&stderr_buf);
+    assert!(!err.contains("stead: stead:"), "{err}");
+
+    // Exit 3: Steady rejects with version mismatch on reconnect during `settings_replace`.
+    let scratch = Scratch::new("cfg-edit-exit3");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let steady1 = FakeSteady::listen(scratch.socket(), build::current());
+    steady1.respond_with(move |body, _| match body {
+        RequestBody::SettingsText => {
+            let _ = tx.send(());
+            Some(Outcome::Result(ResponseBody::SettingsText {
+                revision: SettingsRevision::new("r1"),
+                text: "[log]\nlevel = \"info\"\n".to_owned(),
+            }))
+        }
+        _ => None,
+    });
+    let swapped = scratch.root.join("swapped");
+    let editor = scratch.root.join("wait-and-edit.sh");
+    write_script(
+        &editor,
+        &format!(
+            "#!/bin/sh\nwhile [ ! -f \"{swapped}\" ]; do sleep 0.01; done\nprintf '%s\\n' '[log]' 'level = \"debug\"' > \"$1\"\n",
+            swapped = swapped.display()
+        ),
+    );
+    let child = std::thread::spawn({
+        let home = scratch.home();
+        let root = scratch.root.clone();
+        let editor = editor.clone();
+        move || {
+            Command::new(env!("CARGO_BIN_EXE_stead"))
+                .args(["config", "edit"])
+                .env("STEAD_HOME", home)
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_STATE_HOME")
+                .env_remove("STEAD_THREAD")
+                .env_remove("VISUAL")
+                .env("EDITOR", editor)
+                .current_dir(root)
+                .output()
+                .unwrap()
+        }
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    drop(steady1);
+    let wrong_build = Build {
+        version: "9.9.9".to_owned(),
+        git_sha: "deadbeef".to_owned(),
+    };
+    let _steady2 = FakeSteady::listen(scratch.socket(), wrong_build);
+    fs::write(&swapped, "1").unwrap();
+    let out = child.join().unwrap();
+    assert_exit(&out, 3);
+    assert!(!stderr(&out).contains("stead: stead:"), "{}", stderr(&out));
+}
+
+#[test]
+fn editor_previous_draft_never_collides_and_spawn_handles_env_prefix() {
+    // `options.name = "previous"` must not overwrite the saved conflict draft.
+    let mut target = MemoryTarget {
+        rev: 1,
+        text: "v1\n".to_owned(),
+        next_conflict: Some((2, "v2\n".to_owned())),
+        ..Default::default()
+    };
+    let options = EditorOptions {
+        name: "previous".to_owned(),
+        extension: "toml".to_owned(),
+        comment_prefix: Some("# ".to_owned()),
+    };
+    let mut calls = 0;
+    let outcome = run_cas_edit(&mut target, &options, |path, note| {
+        calls += 1;
+        if calls == 1 {
+            fs::write(path, "my-draft\n").unwrap();
+        } else {
+            let prev = note.unwrap().previous_draft.as_ref().unwrap();
+            assert_ne!(prev, path);
+            assert_eq!(prev.file_name().unwrap(), "previous.previous.toml");
+            assert_eq!(fs::read_to_string(prev).unwrap(), "my-draft\n");
+        }
+        Ok(ExitStatus::from_raw(0))
+    })
+    .unwrap();
+    assert_eq!(outcome, EditOutcome::Unchanged);
+
+    // `spawn_editor` supports env-prefixed `$EDITOR` values under POSIX `sh`.
+    let scratch = Scratch::new("editor-env");
+    let file = scratch.root.join("note.txt");
+    let status = spawn_editor(
+        "FOO=from-env /bin/sh -c 'printf \"%s\" \"$FOO\" > \"$1\"' sh",
+        &file,
+    )
+    .unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "from-env");
 }
 
 #[test]

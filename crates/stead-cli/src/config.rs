@@ -294,14 +294,7 @@ impl ConfigFile {
     /// edits were made for, and only if the result is a good `config.toml`. The file is made if
     /// it's missing.
     pub fn edit(&mut self, base: Revision, edits: &[Edit]) -> Result<(), EditError> {
-        let file = Exclusive::open(&self.path).map_err(EditError::Io)?;
-        let old = file.read().map_err(EditError::Io)?;
-        if Revision::of(old.as_deref()) != base {
-            return Err(EditError::Conflict);
-        }
-        let old = old.unwrap_or_default();
-        let new = edit::apply(&old, edits)?;
-        self.write_checked(&file, base, &old, &new)
+        self.with_exclusive_at(base, |old| edit::apply(old, edits))
     }
 
     /// Replaces the whole text of the file and takes the result over.
@@ -310,26 +303,25 @@ impl ConfigFile {
     /// new text was based on, and only if `text` is a good `config.toml`. The file is made if it's
     /// missing and `text` is non-empty.
     pub fn replace(&mut self, base: Revision, text: &str) -> Result<(), EditError> {
+        self.with_exclusive_at(base, |_| Ok(text.to_owned()))
+    }
+
+    fn with_exclusive_at(
+        &mut self,
+        base: Revision,
+        transform: impl FnOnce(&str) -> Result<String, EditError>,
+    ) -> Result<(), EditError> {
         let file = Exclusive::open(&self.path).map_err(EditError::Io)?;
         let old = file.read().map_err(EditError::Io)?;
         if Revision::of(old.as_deref()) != base {
             return Err(EditError::Conflict);
         }
         let old = old.unwrap_or_default();
-        self.write_checked(&file, base, &old, text)
-    }
-
-    fn write_checked(
-        &mut self,
-        file: &Exclusive,
-        base: Revision,
-        old: &str,
-        new: &str,
-    ) -> Result<(), EditError> {
+        let new = transform(&old)?;
         let loaded = new.parse().map_err(EditError::Refused)?;
         if new != old {
-            file.write(new).map_err(EditError::Io)?;
-            self.revision = Revision::of(Some(new));
+            file.write(&new).map_err(EditError::Io)?;
+            self.revision = Revision::of(Some(&new));
         } else {
             self.revision = base;
         }

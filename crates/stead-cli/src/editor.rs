@@ -175,12 +175,13 @@ pub fn spawn_editor(editor: &str, file: &Path) -> io::Result<ExitStatus> {
         command.arg(file);
         command
     } else {
-        // `$EDITOR` is user-controlled (as in git) and may include flags such as `code --wait`;
-        // `file` is passed as `$1` so its path is never interpreted by the shell.
+        // `$EDITOR` is user-controlled (as in git) and may include env prefixes or flags such as
+        // `TERM=xterm vim` or `code --wait`; `file` is passed as `$1` so its path is never
+        // interpreted by the shell. Avoid `exec`, which POSIX `sh` rejects before env assignments.
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg(format!("exec {editor} \"$1\""))
+            .arg(format!("{editor} \"$1\""))
             .arg("sh")
             .arg(file);
         command
@@ -277,7 +278,7 @@ pub fn run_cas_edit<T: CasTarget>(
             SubmitResult::Conflict { message } => {
                 let (new_base, latest_text) = target.load()?;
                 let previous_draft = if candidate != latest_text {
-                    let prev_path = temp.dir.join(format!("previous.{extension}"));
+                    let prev_path = temp.dir.join(format!("{stem}.previous.{extension}"));
                     write_private(&prev_path, candidate.as_bytes())
                         .ok()
                         .map(|()| prev_path)
