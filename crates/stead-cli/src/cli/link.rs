@@ -129,20 +129,28 @@ impl<'a> Link<'a> {
     pub fn call(
         &mut self,
         body: RequestBody,
-        mut meanwhile: impl FnMut(ClientEvent),
+        meanwhile: impl FnMut(ClientEvent),
     ) -> Result<ResponseBody, Failure> {
+        match self.request_outcome(body, meanwhile)? {
+            Outcome::Result(response) => Ok(response),
+            Outcome::Error(error) => Err(Failure::request(error.message)),
+        }
+    }
+
+    /// Sends `body` and returns the raw [`Outcome`], handing every event that arrives first to
+    /// `meanwhile`.
+    pub fn request_outcome(
+        &mut self,
+        body: RequestBody,
+        mut meanwhile: impl FnMut(ClientEvent),
+    ) -> Result<Outcome, Failure> {
         let sent = self.client.request(body);
         loop {
             match self.next_event()? {
                 ClientEvent::Response {
                     request_id,
                     outcome,
-                } if request_id == sent => {
-                    return match outcome {
-                        Outcome::Result(response) => Ok(response),
-                        Outcome::Error(error) => Err(Failure::request(error.message)),
-                    };
-                }
+                } if request_id == sent => return Ok(outcome),
                 event => meanwhile(event),
             }
         }

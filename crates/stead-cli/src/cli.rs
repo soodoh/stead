@@ -1,7 +1,9 @@
 //! The `stead` command-line interface: global flags, command tree and frozen exit codes.
 
+mod config;
 mod link;
 mod output;
+mod secret;
 mod thread;
 mod turn;
 
@@ -16,7 +18,9 @@ use clap::{Parser, Subcommand};
 use crate::app::Exit;
 use crate::connect::{Connections, EnvironmentName, LocalConnectConfig};
 use crate::tui;
+pub use config::{ConfigAction, ConfigArgs};
 use link::{Failure, Link};
+pub use secret::SecretCommand;
 use stead_protocol::Ulid;
 pub use thread::ThreadCommand;
 
@@ -117,6 +121,11 @@ pub enum Command {
     /// Create, list, message, interrupt and show Threads.
     #[command(subcommand)]
     Thread(ThreadCommand),
+    /// Read, change, edit or print the schema of settings.
+    Config(ConfigArgs),
+    /// Manage secrets in Steady's secret store.
+    #[command(subcommand)]
+    Secret(SecretCommand),
 }
 
 impl Cli {
@@ -164,6 +173,25 @@ pub fn run_parsed(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitStatus {
+    // Device config commands operate on the local `config.toml` directly without Steady.
+    if let Some(Command::Config(args)) = &cli.command
+        && args.device
+    {
+        if cli.env.is_some() {
+            let _ = writeln!(stderr, "stead: --device cannot be combined with --env");
+            return ExitStatus::UsageOrRequestError;
+        }
+        return match config::run_device(args, cli, stdout) {
+            Ok(status) => status,
+            Err(failure) => {
+                if let Some(message) = &failure.message {
+                    let _ = writeln!(stderr, "{message}");
+                }
+                failure.status
+            }
+        };
+    }
+
     let target = cli.target_environment();
     if !target.is_local() {
         let _ = writeln!(
@@ -209,13 +237,18 @@ fn connect_and_run(
         .wait_connected(&EnvironmentName::Local, timeout)
         .map_err(|error| Failure::connect(&error))?;
 
-    let Some(Command::Thread(command)) = &cli.command else {
+    let Some(command) = &cli.command else {
         return run_tui(&connections, environment_id);
     };
     let client = connections
         .local()
         .expect("connect_local connects the local Environment");
-    thread::run(command, cli, &mut Link::new(client, timeout), stdout)
+    let mut link = Link::new(client, timeout);
+    match command {
+        Command::Thread(command) => thread::run(command, cli, &mut link, stdout),
+        Command::Config(args) => config::run_env(args, cli, &mut link, stdout),
+        Command::Secret(command) => secret::run(command, cli, &mut link, stdout),
+    }
 }
 
 /// Runs the TUI for the current directory until the user quits.

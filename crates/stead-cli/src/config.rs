@@ -279,6 +279,14 @@ impl ConfigFile {
         true
     }
 
+    /// The raw text on disk (empty if missing) and its revision, good or not, for
+    /// [`replace`](Self::replace).
+    pub fn read_text(&self) -> io::Result<(Revision, String)> {
+        let text = files::read(&self.path)?;
+        let revision = Revision::of(text.as_deref());
+        Ok((revision, text.unwrap_or_default()))
+    }
+
     /// Makes `edits` to the file, all or none, and takes the result over. Comments, the order of
     /// the settings and everything else in the file stay as they are.
     ///
@@ -293,10 +301,35 @@ impl ConfigFile {
         }
         let old = old.unwrap_or_default();
         let new = edit::apply(&old, edits)?;
+        self.write_checked(&file, base, &old, &new)
+    }
+
+    /// Replaces the whole text of the file and takes the result over.
+    ///
+    /// It writes only if the file is still at `base`, the [`revision`](Self::revision) that the
+    /// new text was based on, and only if `text` is a good `config.toml`. The file is made if it's
+    /// missing and `text` is non-empty.
+    pub fn replace(&mut self, base: Revision, text: &str) -> Result<(), EditError> {
+        let file = Exclusive::open(&self.path).map_err(EditError::Io)?;
+        let old = file.read().map_err(EditError::Io)?;
+        if Revision::of(old.as_deref()) != base {
+            return Err(EditError::Conflict);
+        }
+        let old = old.unwrap_or_default();
+        self.write_checked(&file, base, &old, text)
+    }
+
+    fn write_checked(
+        &mut self,
+        file: &Exclusive,
+        base: Revision,
+        old: &str,
+        new: &str,
+    ) -> Result<(), EditError> {
         let loaded = new.parse().map_err(EditError::Refused)?;
         if new != old {
-            file.write(&new).map_err(EditError::Io)?;
-            self.revision = Revision::of(Some(&new));
+            file.write(new).map_err(EditError::Io)?;
+            self.revision = Revision::of(Some(new));
         } else {
             self.revision = base;
         }

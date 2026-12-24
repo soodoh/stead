@@ -1,0 +1,278 @@
+//! End-to-end tests for `stead config` and `stead secret` against a real `steady`.
+
+mod common;
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use common::e2e::E2e;
+use common::pty::Pty;
+use common::write_script;
+use serde_json::{Value, json};
+
+#[track_caller]
+fn run(mut command: Command, code: i32) -> Output {
+    let output = command.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn run_stdin(mut command: Command, input: &[u8], code: i32) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn stead(e2e: &E2e, args: &[&str]) -> Command {
+    let mut command = e2e.stead();
+    command.args(args).current_dir(e2e.home());
+    command
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn json_of(output: &Output) -> Value {
+    serde_json::from_str(&stdout(output))
+        .unwrap_or_else(|error| panic!("{error}: {:?}", stdout(output)))
+}
+
+fn steady_toml(e2e: &E2e) -> PathBuf {
+    e2e.home().join("config").join("steady.toml")
+}
+
+#[test]
+fn env_and_device_config_and_secret_extraction_work_end_to_end() {
+    let e2e = E2e::new("cfg-e2e");
+
+    // Device schema and set/get work offline without starting Steady.
+    let device_schema = json_of(&run(stead(&e2e, &["config", "--device", "schema"]), 0));
+    assert_eq!(
+        device_schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    run(
+        stead(&e2e, &["config", "--device", "set", "diff.layout", "split"]),
+        0,
+    );
+    assert_eq!(
+        stdout(&run(
+            stead(&e2e, &["config", "--device", "get", "diff.layout"]),
+            0
+        )),
+        "split\n"
+    );
+
+    // Environment schema matches Steady's own schema.
+    let env_schema = json_of(&run(stead(&e2e, &["config", "schema"]), 0));
+    assert_eq!(
+        env_schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert!(env_schema["properties"]["worktree"]["properties"]["branch_prefix"].is_object());
+
+    // Set and get Environment and Project overrides.
+    run(stead(&e2e, &["config", "set", "log.level", "debug"]), 0);
+    assert_eq!(
+        stdout(&run(stead(&e2e, &["config", "get", "log.level"]), 0)),
+        "debug\n"
+    );
+
+    let project_path = e2e.home().canonicalize().unwrap();
+    let project_arg = project_path.to_str().unwrap();
+    run(
+        stead(&e2e, &["config", "set", "worktree.branch_prefix", "env/"]),
+        0,
+    );
+    assert_eq!(
+        stdout(&run(
+            stead(
+                &e2e,
+                &[
+                    "config",
+                    "get",
+                    "worktree.branch_prefix",
+                    "--project",
+                    project_arg
+                ]
+            ),
+            0
+        )),
+        "env/\n"
+    );
+    run(
+        stead(
+            &e2e,
+            &[
+                "config",
+                "set",
+                "worktree.branch_prefix",
+                "proj/",
+                "--project",
+                project_arg,
+            ],
+        ),
+        0,
+    );
+    assert_eq!(
+        stdout(&run(
+            stead(
+                &e2e,
+                &[
+                    "config",
+                    "get",
+                    "worktree.branch_prefix",
+                    "--project",
+                    project_arg
+                ]
+            ),
+            0
+        )),
+        "proj/\n"
+    );
+
+    // Sensitive literal moves into Steady's secret store and is not left in steady.toml.
+    run(
+        stead(
+            &e2e,
+            &[
+                "config",
+                "set",
+                "usage.sources.acme.url",
+                "https://example.test/quota",
+            ],
+        ),
+        0,
+    );
+    let set_secret = run(
+        stead(
+            &e2e,
+            &[
+                "config",
+                "set",
+                "usage.sources.acme.headers.Authorization",
+                "Bearer sk-e2e-literal",
+            ],
+        ),
+        0,
+    );
+    assert!(!stdout(&set_secret).contains("sk-e2e-literal"));
+    let on_disk = fs::read_to_string(steady_toml(&e2e)).unwrap();
+    assert!(!on_disk.contains("sk-e2e-literal"), "{on_disk}");
+    let key_ref = json_of(&run(
+        stead(
+            &e2e,
+            &[
+                "config",
+                "get",
+                "usage.sources.acme.headers.Authorization",
+                "--json",
+            ],
+        ),
+        0,
+    ));
+    assert!(key_ref["secret"].is_string(), "{key_ref}");
+    let secret_name = key_ref["secret"].as_str().unwrap();
+    let listed = json_of(&run(stead(&e2e, &["secret", "list", "--json"]), 0));
+    assert!(
+        listed.as_array().unwrap().contains(&json!(secret_name)),
+        "{listed}"
+    );
+}
+
+#[test]
+fn env_config_edit_reopens_on_conflict_against_real_steady() {
+    let e2e = E2e::new("cfg-edit-e2e");
+    run(stead(&e2e, &["config", "set", "log.level", "info"]), 0);
+
+    let file = steady_toml(&e2e);
+    let editor = e2e.home().join("edit.sh");
+    let count_file = e2e.home().join("count");
+    let seen_file = e2e.home().join("seen");
+    write_script(
+        &editor,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+count=0
+if [ -f "{count}" ]; then
+  count=$(cat "{count}")
+fi
+count=$((count + 1))
+printf '%s' "$count" > "{count}"
+if [ "$count" -eq 1 ]; then
+  printf '%s\n' '[log]' 'level = "warn"' > "{file}"
+  printf '%s\n' '[log]' 'level = "debug"' > "$1"
+else
+  cp "$1" "{seen}"
+  printf '%s\n' '[log]' 'level = "error"' > "$1"
+fi
+"#,
+            count = count_file.display(),
+            file = file.display(),
+            seen = seen_file.display(),
+        ),
+    );
+    let mut cmd = stead(&e2e, &["config", "edit", "--json"]);
+    cmd.env("EDITOR", &editor);
+    let out = run(cmd, 0);
+    assert_eq!(json_of(&out)["saved"], true);
+    let seen = fs::read_to_string(&seen_file).unwrap();
+    assert!(seen.contains("# Conflict:"), "{seen}");
+    assert!(seen.contains("level = \"warn\""), "{seen}");
+    assert_eq!(
+        stdout(&run(stead(&e2e, &["config", "get", "log.level"]), 0)),
+        "error\n"
+    );
+}
+
+#[test]
+fn secret_cli_manages_steady_secret_store_end_to_end() {
+    let e2e = E2e::new("secret-e2e");
+
+    let out = run_stdin(stead(&e2e, &["secret", "set", "proxy"]), b"hunter2\n", 0);
+    assert!(!stdout(&out).contains("hunter2"));
+
+    let mut pty_cmd = stead(&e2e, &["secret", "set", "webhook"]);
+    pty_cmd.env_remove("VISUAL");
+    let mut pty = Pty::spawn(pty_cmd, false);
+    pty.wait_until_shown("Secret value for 'webhook':");
+    pty.send("tty-secret-99\n");
+    assert_eq!(pty.wait().code(), Some(0));
+    let screen = pty.screen().contents();
+    assert!(!screen.contains("tty-secret-99"), "{screen}");
+    assert!(pty.is_cooked());
+
+    assert_eq!(
+        json_of(&run(stead(&e2e, &["secret", "list", "--json"]), 0)),
+        json!(["proxy", "webhook"])
+    );
+    run(stead(&e2e, &["secret", "rm", "proxy"]), 0);
+    assert_eq!(
+        json_of(&run(stead(&e2e, &["secret", "list", "--json"]), 0)),
+        json!(["webhook"])
+    );
+    run(stead(&e2e, &["secret", "rm", "proxy"]), 2);
+}
