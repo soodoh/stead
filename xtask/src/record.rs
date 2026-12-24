@@ -1,7 +1,7 @@
 //! `cargo xtask record-harness <harness> <scenario>`: runs a real Harness and commits what
 //! it recorded, scrubbed, under `crates/stead-harness/fixtures/<harness>/<version>/`.
-//! `copilot` is recorded from its session files, in `record_copilot.rs`, and `opencode`
-//! from its database, in `record_opencode.rs`.
+//! `codex`'s session files are recorded, in `record_codex.rs`, `copilot`'s in
+//! `record_copilot.rs`, and `opencode` is recorded from its database, in `record_opencode.rs`.
 //!
 //! Claude is driven through its adapter. The adapter writes everything that goes to the
 //! Harness, so a replay of the transcript must write the same bytes. The format is
@@ -20,11 +20,12 @@ use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
 use stead_harness::capabilities::AccessLevel;
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
-use stead_harness::event::{EventKind, NativeSessionId, TurnOutcome};
+use stead_harness::event::{EventKind, NativeSessionId, SubagentScope, TurnOutcome};
 use stead_harness::launch::HeadlessLaunchRequest;
 use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
 use uuid::Uuid;
 
+use crate::record_codex;
 use crate::record_copilot;
 use crate::record_opencode;
 use crate::scrub::{self, Literal};
@@ -35,6 +36,8 @@ struct Scenario {
     files: &'static [(&'static str, &'static str)],
     /// Claude's own tools that it may use.
     tools: &'static str,
+    /// Environment variables of its processes, as a profile would set them.
+    env: &'static [(&'static str, &'static str)],
     access_level: AccessLevel,
     /// The Turns of each process. The first starts a session and the others resume it.
     processes: &'static [&'static [Turn]],
@@ -44,6 +47,7 @@ const BASIC: Scenario = Scenario {
     name: "",
     files: &[],
     tools: "Read",
+    env: &[],
     access_level: AccessLevel::FullAccess,
     processes: &[],
 };
@@ -52,6 +56,10 @@ struct Turn {
     /// What is changed before the prompt.
     settings: &'static [Setting],
     prompt: &'static str,
+    /// A command sent instead of a prompt.
+    command: Option<Control>,
+    /// What is done to a Subagent once it calls a tool.
+    subagent: Option<SubagentControl>,
     /// Files that go into the prompt itself, as media type and contents.
     attachments: &'static [(&'static str, &'static [u8])],
     /// Whether to interrupt as soon as the reply starts.
@@ -62,6 +70,19 @@ struct Turn {
     withdrawal: Option<Withdrawal>,
     /// The answers to what Claude asks, in order.
     answers: &'static [Answer],
+}
+
+enum Control {
+    Compact(&'static str),
+    /// Takes no Turn.
+    Rename(&'static str),
+    FreshSession,
+}
+
+#[derive(Clone, Copy)]
+enum SubagentControl {
+    Background,
+    Stop,
 }
 
 enum FollowUp {
@@ -101,6 +122,8 @@ const fn turn(prompt: &'static str) -> Turn {
     Turn {
         settings: &[],
         prompt,
+        command: None,
+        subagent: None,
         attachments: &[],
         interrupt: false,
         follow_up: None,
@@ -128,6 +151,20 @@ endstream endobj
 5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj
 trailer<</Size 6/Root 1 0 R>>
 %%EOF";
+
+/// A turn that sends `command` instead of a prompt.
+const fn command(command: Control) -> Turn {
+    Turn {
+        command: Some(command),
+        ..turn("")
+    }
+}
+
+/// Asks for a Subagent that is still running its command when it is controlled.
+const SLOW_SUBAGENT: &str = "Use the Agent tool once, in the foreground (run_in_background \
+     false), with the description 'slow wait'. Tell the subagent to run the bash command \
+     `sleep 25` and then reply with the word: done. When it returns, reply with the word: ok. If \
+     it was stopped, don't start another one.";
 
 const SCENARIOS: &[Scenario] = &[
     // Visible reasoning, a tool call and streamed text.
@@ -361,9 +398,83 @@ const SCENARIOS: &[Scenario] = &[
         name: "compact",
         processes: &[&[
             turn("Remember this word for later: heron. Reply with the single word: ok"),
-            turn("/compact Keep the word I asked you to remember."),
+            command(Control::Compact("Keep the word I asked you to remember.")),
             turn("Which word did I ask you to remember? Reply with that word only."),
         ]],
+        ..BASIC
+    },
+    // A Subagent that reports back, and is then started again with a message.
+    Scenario {
+        name: "subagent",
+        files: &[("notes.txt", "12\n7\n30\n")],
+        tools: "Agent,Read,SendMessage",
+        processes: &[&[
+            turn(
+                "Use the Agent tool once, in the foreground (run_in_background false), with the \
+                 description 'count'. Tell the subagent to read notes.txt and reply with the sum \
+                 of its numbers. Then reply with that sum only.",
+            ),
+            turn(
+                "Use SendMessage to tell that same agent to reply with the word: heron. Wait for \
+                 its reply, then reply with it.",
+            ),
+        ]],
+        ..BASIC
+    },
+    // A Subagent moved to the background, and one that is stopped.
+    Scenario {
+        name: "subagent_controls",
+        tools: "Agent,Bash",
+        processes: &[&[
+            Turn {
+                subagent: Some(SubagentControl::Background),
+                ..turn(SLOW_SUBAGENT)
+            },
+            Turn {
+                subagent: Some(SubagentControl::Stop),
+                ..turn(SLOW_SUBAGENT)
+            },
+        ]],
+        ..BASIC
+    },
+    // The task tools, which Claude keeps one list with.
+    Scenario {
+        name: "todos",
+        tools: "TaskCreate,TaskUpdate,TaskList",
+        env: &[("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")],
+        processes: &[&[turn(
+            "Create a task named 'alpha' and then one named 'beta'. Mark alpha in_progress, then \
+             completed. Delete beta. List the tasks. Then reply with the single word: done",
+        )]],
+        ..BASIC
+    },
+    // The tool that writes the whole todo list, which Claude has where tasks are turned off.
+    Scenario {
+        name: "todo_write",
+        tools: "TodoWrite",
+        env: &[
+            ("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1"),
+            ("CLAUDE_CODE_ENABLE_TASKS", "0"),
+        ],
+        processes: &[&[turn(
+            "Write a todo list with the items 'alpha' and 'beta', both pending. Then write it \
+             again with alpha completed. Then reply with the single word: done",
+        )]],
+        ..BASIC
+    },
+    // A renamed session that is then left for a Fresh session, and a resume of the new one,
+    // whose cost so far the second process starts from.
+    Scenario {
+        name: "fresh_session",
+        processes: &[
+            &[
+                turn("Remember this word for later: heron. Reply with the single word: ok"),
+                command(Control::Rename("Heron notes")),
+                command(Control::FreshSession),
+                turn("Reply with the single word: ok"),
+            ],
+            &[turn("Reply with the single word: ok")],
+        ],
         ..BASIC
     },
     // A goal, which Claude works towards in the same Turn.
@@ -403,17 +514,18 @@ const CLAUDE_ARGS: &[&str] = &[
     "You are a concise assistant. Work only in the current directory.",
 ];
 
-/// How long a recording waits before it is abandoned: for Claude's next line, and for each
-/// whole Copilot process or answer.
+/// How long a recording waits before it is abandoned: for Claude's and Codex's next line, and
+/// for each whole Copilot process or answer.
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     match harness {
         "claude" => run_claude(root, scenario),
+        "codex" => record_codex::run(root, scenario),
         "copilot" => record_copilot::run(root, scenario),
         "opencode" => record_opencode::run(root, scenario),
         _ => Err(format!(
-            "unknown harness {harness:?}; known: claude, copilot, opencode"
+            "unknown harness {harness:?}; known: claude, codex, copilot, opencode"
         )),
     }
 }
@@ -485,7 +597,7 @@ fn claude_version() -> Result<String, String> {
 
 /// Runs the scenario's processes and returns the unscrubbed transcript.
 fn record(scenario: &Scenario, work: &Path) -> Result<String, String> {
-    let session_id = NativeSessionId::new(Uuid::new_v4().to_string());
+    let mut session_id = NativeSessionId::new(Uuid::new_v4().to_string());
     let mut transcript = String::new();
     let mut commands = 0;
     for (number, turns) in scenario.processes.iter().enumerate() {
@@ -494,7 +606,10 @@ fn record(scenario: &Scenario, work: &Path) -> Result<String, String> {
         for turn in *turns {
             process.turn(turn, &mut commands)?;
         }
-        process.finish()?;
+        // A Fresh session moved to another one, which the next process resumes.
+        if let Some(switched) = process.finish()? {
+            session_id = switched;
+        }
     }
     Ok(transcript)
 }
@@ -506,6 +621,12 @@ struct Recording<'a> {
     stdin: Option<ChildStdin>,
     stdout: Receiver<std::io::Result<String>>,
     transcript: &'a mut String,
+    /// The session Claude moved to.
+    switched: Option<NativeSessionId>,
+    /// The Subagents that are running.
+    running: usize,
+    /// A Subagent that has called a tool.
+    working: Option<SubagentScope>,
 }
 
 impl<'a> Recording<'a> {
@@ -524,6 +645,12 @@ impl<'a> Recording<'a> {
         };
         request.access_level = scenario.access_level;
         let tools = ["--tools", scenario.tools];
+        for (name, value) in scenario.env {
+            request
+                .profile
+                .env
+                .insert((*name).to_owned(), (*value).to_owned());
+        }
         request.profile.extra_args = CLAUDE_ARGS
             .iter()
             .chain(&tools)
@@ -569,6 +696,9 @@ impl<'a> Recording<'a> {
             stdin,
             stdout,
             transcript,
+            switched: None,
+            running: 0,
+            working: None,
         };
         recording.drain()?;
         Ok(recording)
@@ -619,7 +749,18 @@ impl<'a> Recording<'a> {
         let mut events = Vec::new();
         for output in self.adapter.drain_outputs() {
             match output {
-                AdapterOutput::Event { event } => events.push(event.kind),
+                AdapterOutput::Event { event } => {
+                    match &event.kind {
+                        EventKind::SessionSwitched { to, .. } => self.switched = Some(to.clone()),
+                        EventKind::SubagentStarted { .. } => self.running += 1,
+                        EventKind::SubagentFinished { .. } => self.running -= 1,
+                        EventKind::ToolCallStarted { .. } if event.scope.is_some() => {
+                            self.working = event.scope;
+                        }
+                        _ => {}
+                    }
+                    events.push(event.kind);
+                }
                 AdapterOutput::WriteBytes(write) => {
                     let stdin = self.stdin.as_mut().expect("open until the process ends");
                     stdin
@@ -659,27 +800,56 @@ impl<'a> Recording<'a> {
         for setting in turn.settings {
             self.set(next_id(), setting)?;
         }
-        let mut content = vec![ContentBlock::text(turn.prompt)];
-        for (media_type, contents) in turn.attachments {
-            let attachment = self
-                .adapter
-                .native_attachment(media_type, contents)
-                .ok_or_else(|| format!("the adapter takes no {media_type} natively"))?;
-            content.push(ContentBlock::attachment(attachment));
-        }
-        let prompt = next_id();
-        self.send(Command::prompt(prompt.clone(), content))?;
-        if let Some(Withdrawal::OfPrompt) = turn.withdrawal {
-            let mut events = self.send(withdraw(next_id(), prompt))?;
-            let is_outcome =
-                |event: &EventKind| matches!(event, EventKind::SteerWithdrawalFinished { .. });
-            while !events.iter().any(is_outcome) {
-                events = self
-                    .read()?
-                    .ok_or("claude's output ended during a withdrawal")?;
+        match turn.command {
+            None => {
+                let mut content = vec![ContentBlock::text(turn.prompt)];
+                for (media_type, contents) in turn.attachments {
+                    let attachment = self
+                        .adapter
+                        .native_attachment(media_type, contents)
+                        .ok_or_else(|| format!("the adapter takes no {media_type} natively"))?;
+                    content.push(ContentBlock::attachment(attachment));
+                }
+                let prompt = next_id();
+                self.send(Command::prompt(prompt.clone(), content))?;
+                if let Some(Withdrawal::OfPrompt) = turn.withdrawal {
+                    let mut events = self.send(withdraw(next_id(), prompt))?;
+                    let is_outcome = |event: &EventKind| {
+                        matches!(event, EventKind::SteerWithdrawalFinished { .. })
+                    };
+                    while !events.iter().any(is_outcome) {
+                        events = self
+                            .read()?
+                            .ok_or("claude's output ended during a withdrawal")?;
+                    }
+                    return Ok(());
+                }
             }
-            return Ok(());
+            Some(Control::Compact(instructions)) => {
+                let instructions = Some(instructions.to_owned());
+                let body = CommandBody::Compact { instructions };
+                self.send(Command::new(next_id(), body))?;
+            }
+            Some(Control::FreshSession) => {
+                self.send(Command::new(next_id(), CommandBody::FreshSession))?;
+            }
+            Some(Control::Rename(title)) => {
+                let title = title.to_owned();
+                let mut events =
+                    self.send(Command::new(next_id(), CommandBody::Rename { title }))?;
+                while !events
+                    .iter()
+                    .any(|event| matches!(event, EventKind::TitleChanged { .. }))
+                {
+                    events = self
+                        .read()?
+                        .ok_or("claude's output ended during a rename")?;
+                }
+                return Ok(());
+            }
         }
+        let mut control = turn.subagent;
+        self.working = None;
         let mut steers: Vec<CommandId> = Vec::new();
         let mut too_late = false;
         let mut interrupted = false;
@@ -687,6 +857,15 @@ impl<'a> Recording<'a> {
         let mut answers = turn.answers.iter();
         loop {
             let events = self.read()?.ok_or("claude's output ended during a Turn")?;
+            if let Some(subagent) = self.working.clone()
+                && let Some(control) = control.take()
+            {
+                let body = match control {
+                    SubagentControl::Background => CommandBody::BackgroundSubagent { subagent },
+                    SubagentControl::Stop => CommandBody::StopSubagent { subagent },
+                };
+                self.send(Command::new(next_id(), body))?;
+            }
             for event in events {
                 match (&turn.withdrawal, &event) {
                     (Some(Withdrawal::OfSteer(texts, at)), EventKind::ToolCallStarted { .. })
@@ -739,6 +918,13 @@ impl<'a> Recording<'a> {
                         } else {
                             TurnOutcome::Completed
                         };
+                        // Claude starts another Turn when a Subagent left running reports.
+                        if self.running > 0 && outcome == expected {
+                            continue;
+                        }
+                        if control.is_some() {
+                            return Err("no Subagent called a tool".to_owned());
+                        }
                         if follow_up.is_some() {
                             return Err("the Turn ended without a tool call to steer at".to_owned());
                         }
@@ -774,7 +960,7 @@ impl<'a> Recording<'a> {
     }
 
     /// Closes stdin, records what Claude still writes, and waits for it to exit.
-    fn finish(mut self) -> Result<(), String> {
+    fn finish(mut self) -> Result<Option<NativeSessionId>, String> {
         self.stdin = None;
         while self.read()?.is_some() {}
         push(self.transcript, "eof", "true");
@@ -782,7 +968,7 @@ impl<'a> Recording<'a> {
         self.drain()?;
         let status = self.child.wait().map_err(|err| err.to_string())?;
         if status.success() {
-            Ok(())
+            Ok(self.switched.take())
         } else {
             Err(format!("claude exited with {status}"))
         }
@@ -927,7 +1113,7 @@ pub fn literals(
     literals
 }
 
-/// Writes the Harness events of the new transcript beside it, through `name`, the test in
+/// Writes the Harness events of the new recording beside it, through `name`, the test in
 /// `tests/<test>.rs` that pins them.
 pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Result<(), String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use stead_harness::copilot::CopilotReader;
-use stead_harness::event::{Anchor, AnchorKind, EventKind, NativeSessionId};
+use stead_harness::event::{Anchor, AnchorKind, EventKind, NativeSessionId, SubagentOutcome};
 use stead_harness::reader::{FlagReason, ParentLink, ReaderError, SessionEvent, SessionReader};
 use stead_harness::time::Timestamp;
 
@@ -983,6 +983,492 @@ fn a_subagents_task_is_its_user_message_and_what_copilot_adds_is_not() {
             "user \"a\"",
             "[s] user \"the task\"",
             "[s] user \"another task\"",
+        ]
+    );
+}
+
+/// A record of the Subagent `s`, which the call `c` started.
+fn of_subagent(number: u32, kind: &str, data: &str) -> String {
+    line(number, kind, r#""agentId":"s","#, data)
+}
+
+fn subagent_started(number: u32) -> String {
+    of_subagent(number, "subagent.started", r#"{"toolCallId":"c"}"#)
+}
+
+fn subagent_completed(number: u32) -> String {
+    of_subagent(number, "subagent.completed", r#"{"toolCallId":"c"}"#)
+}
+
+/// What Copilot logs when it cancels a Subagent, and as its server ends for one that had
+/// already finished.
+fn subagent_cancelled(number: u32) -> String {
+    let data = r#"{"toolCallId":"c","cancelled":true}"#;
+    of_subagent(number, "subagent.completed", data)
+}
+
+fn subagent_reply(number: u32, text: &str) -> String {
+    let data = format!(r#"{{"content":"{text}","toolRequests":[]}}"#);
+    of_subagent(number, "assistant.message", &data)
+}
+
+/// One call of the Subagent's model, numbered from `first`, that replies `text`.
+fn subagent_call(first: u32, turn_id: u32, text: &str) -> String {
+    let turn = format!(r#"{{"turnId":"{turn_id}"}}"#);
+    [
+        of_subagent(first, "assistant.turn_start", &turn),
+        subagent_reply(first + 1, text),
+        of_subagent(first + 2, "assistant.turn_end", &turn),
+    ]
+    .concat()
+}
+
+/// What another agent sends the Subagent for it to do.
+fn subagent_task(number: u32, text: &str) -> String {
+    let data = format!(r#"{{"content":"{text}","source":"agent-x"}}"#);
+    of_subagent(number, "user.message", &data)
+}
+
+/// The `subagent_finished` lines of the session.
+fn finishes(home: &TempHome) -> Vec<String> {
+    sketch_of(home)
+        .into_iter()
+        .filter(|line| line.contains("subagent_finished"))
+        .collect()
+}
+
+/// The finishes of a session in which the Subagent finished its first task, and then `after`
+/// was logged.
+fn finishes_after(after: &[String]) -> Vec<String> {
+    let home = TempHome::new();
+    let log = [
+        subagent_started(1),
+        subagent_task(2, "a"),
+        subagent_call(3, 0, "one"),
+        subagent_completed(6),
+        after.concat(),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    finishes(&home)
+}
+
+#[test]
+fn a_finished_subagent_that_the_shutdown_cancels_stays_completed() {
+    assert_eq!(
+        finishes_after(&[subagent_cancelled(10), shutdown(11),]),
+        ["subagent_finished s Completed"]
+    );
+}
+
+#[test]
+fn a_subagent_cancelled_before_it_finished_is_stopped() {
+    let home = TempHome::new();
+    let log = [
+        subagent_started(1),
+        subagent_task(2, "a"),
+        of_subagent(3, "assistant.turn_start", r#"{"turnId":"0"}"#),
+        of_subagent(4, "assistant.turn_end", r#"{"turnId":"0"}"#),
+        subagent_cancelled(5),
+        shutdown(6),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "subagent_started s \"\" None",
+            "[s] user \"a\"",
+            "subagent_finished s Stopped",
+        ]
+    );
+}
+
+/// The result of each finish of a Subagent in the session.
+fn results(home: &TempHome) -> Vec<Option<String>> {
+    session_checks::check_session(&home.reader(), &id(SESSION))
+        .into_iter()
+        .filter_map(|read| match read.event.kind {
+            EventKind::SubagentFinished { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect()
+}
+
+fn shutdown(number: u32) -> String {
+    line(number, "session.shutdown", "", "{}")
+}
+
+#[test]
+fn a_subagent_still_running_when_its_session_shuts_down_is_stopped() {
+    let home = TempHome::new();
+    let log = [
+        prompt(1, "a"),
+        subagent_started(2),
+        subagent_task(3, "b"),
+        subagent_call(4, 0, "one"),
+        shutdown(7),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        sketch_of(&home),
+        [
+            "turn_started",
+            "user \"a\"",
+            "subagent_started s \"\" None",
+            "[s] user \"b\"",
+            "[s] assistant \"one\"",
+            "subagent_finished s Stopped",
+            "turn_finished Interrupted",
+        ]
+    );
+    assert_eq!(results(&home), [Some("one".to_owned())]);
+}
+
+#[test]
+fn a_running_subagent_that_has_not_replied_to_its_new_task_stops_with_no_result() {
+    let home = TempHome::new();
+    let log = [
+        subagent_started(1),
+        subagent_task(2, "a"),
+        subagent_call(3, 0, "one"),
+        subagent_task(6, "b"),
+        shutdown(7),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(results(&home), [None]);
+}
+
+#[test]
+fn further_work_that_the_shutdown_cuts_off_stops_the_subagent_once() {
+    for (work, result) in [
+        // It hasn't replied to the new task.
+        (vec![subagent_task(10, "b")], None),
+        // It replied, but the call of the model that replied never ended.
+        (
+            vec![subagent_task(10, "b"), subagent_reply(11, "two")],
+            Some("two".to_owned()),
+        ),
+    ] {
+        let home = TempHome::new();
+        let log = [
+            subagent_started(1),
+            subagent_task(2, "a"),
+            subagent_call(3, 0, "one"),
+            subagent_completed(6),
+            work.concat(),
+            shutdown(20),
+            shutdown(21),
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        assert_eq!(
+            finishes(&home),
+            [
+                "subagent_finished s Completed",
+                "subagent_finished s Stopped",
+            ],
+            "{work:?}"
+        );
+        assert_eq!(results(&home), [Some("one".to_owned()), result], "{work:?}");
+    }
+}
+
+#[test]
+fn a_subagent_with_nothing_new_is_not_finished_again_by_the_shutdown() {
+    let failed = of_subagent(
+        6,
+        "subagent.failed",
+        r#"{"toolCallId":"c","error":"quota"}"#,
+    );
+    // Further work that ended with a reply, and then the stdin-closed case.
+    let more_work = [
+        subagent_completed(6),
+        subagent_task(10, "b"),
+        subagent_call(11, 0, "two"),
+        subagent_cancelled(14),
+    ]
+    .concat();
+    let completed = "subagent_finished s Completed";
+    for (log, expected) in [
+        (subagent_completed(6), vec![completed]),
+        (subagent_cancelled(6), vec!["subagent_finished s Stopped"]),
+        (
+            failed,
+            vec!["subagent_finished s Failed { error: \"quota\" }"],
+        ),
+        (more_work, vec![completed, completed]),
+    ] {
+        let home = TempHome::new();
+        let whole = [subagent_started(1), log.clone(), shutdown(20)];
+        home.write(SESSION, "events.jsonl", &whole.concat());
+        assert_eq!(finishes(&home), expected, "{log}");
+    }
+}
+
+/// A `task` call that the Subagent `outer` makes.
+fn outer_task(number: u32, call: &str) -> String {
+    let data = format!(r#"{{"toolCallId":"{call}","toolName":"task","arguments":{{}}}}"#);
+    line(
+        number,
+        "tool.execution_start",
+        r#""agentId":"outer","#,
+        &data,
+    )
+}
+
+#[test]
+fn running_subagents_stop_in_the_order_they_started_each_in_its_starters_scope() {
+    let home = TempHome::new();
+    let started = |number: u32, subagent: &str, call: &str| {
+        line(
+            number,
+            "subagent.started",
+            &format!(r#""agentId":"{subagent}","#),
+            &format!(r#"{{"toolCallId":"{call}"}}"#),
+        )
+    };
+    let log = [
+        started(1, "outer", "o"),
+        outer_task(2, "n"),
+        started(3, "nested", "n"),
+        started(4, "b", "2"),
+        started(5, "a", "1"),
+        shutdown(6),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        finishes(&home),
+        [
+            "subagent_finished outer Stopped",
+            "[outer] subagent_finished nested Stopped",
+            "subagent_finished b Stopped",
+            "subagent_finished a Stopped",
+        ]
+    );
+}
+
+#[test]
+fn a_resume_stops_running_subagents_only_if_the_earlier_process_left_nothing_running() {
+    for (data, stops) in [
+        ("{}", true),
+        (r#"{"sessionWasActive":true}"#, false),
+        (r#"{"continuePendingWork":true}"#, false),
+    ] {
+        let home = TempHome::new();
+        let log = [
+            prompt(1, "a"),
+            subagent_started(2),
+            line(3, "session.resume", "", data),
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        let lines = sketch_of(&home);
+        let expected: &[&str] = if stops {
+            &["subagent_finished s Stopped", "turn_finished Interrupted"]
+        } else {
+            &[]
+        };
+        assert_eq!(lines[3..], *expected, "{data}: {lines:?}");
+    }
+}
+
+#[test]
+fn a_finished_subagent_that_is_sent_more_work_finishes_again() {
+    // It is cut off before its reply, or between a tool call and the reply to it.
+    let tool_call = [
+        of_subagent(
+            22,
+            "assistant.message",
+            r#"{"content":"","toolRequests":[{"name":"view"}]}"#,
+        ),
+        of_subagent(
+            23,
+            "tool.execution_start",
+            r#"{"toolCallId":"v","toolName":"view","arguments":{}}"#,
+        ),
+        of_subagent(
+            24,
+            "tool.execution_complete",
+            r#"{"toolCallId":"v","success":false}"#,
+        ),
+    ]
+    .concat();
+    let turn = r#"{"turnId":"0"}"#;
+    let cut_off = |said: &str| {
+        [
+            subagent_task(20, "b"),
+            of_subagent(21, "assistant.turn_start", turn),
+            said.to_owned(),
+            of_subagent(25, "assistant.turn_end", turn),
+        ]
+        .concat()
+    };
+    let failed = of_subagent(
+        30,
+        "subagent.failed",
+        r#"{"toolCallId":"c","error":"quota"}"#,
+    );
+    for (after, expected) in [
+        (
+            [cut_off(""), subagent_cancelled(30)].concat(),
+            "subagent_finished s Stopped",
+        ),
+        (
+            [cut_off(&tool_call), subagent_cancelled(30)].concat(),
+            "subagent_finished s Stopped",
+        ),
+        // A call of the model after a reply means the reply wasn't the end of the work.
+        (
+            [
+                subagent_task(20, "b"),
+                subagent_call(21, 0, "two"),
+                of_subagent(24, "assistant.turn_start", r#"{"turnId":"1"}"#),
+                subagent_cancelled(30),
+            ]
+            .concat(),
+            "subagent_finished s Stopped",
+        ),
+        (
+            [cut_off(""), failed].concat(),
+            "subagent_finished s Failed { error: \"quota\" }",
+        ),
+        (
+            [subagent_task(20, "b"), subagent_completed(30)].concat(),
+            "subagent_finished s Completed",
+        ),
+    ] {
+        assert_eq!(
+            finishes_after(std::slice::from_ref(&after)),
+            ["subagent_finished s Completed", expected],
+            "{after}"
+        );
+    }
+}
+
+#[test]
+fn more_work_that_ends_with_a_reply_finishes_without_a_record_of_it() {
+    let home = TempHome::new();
+    let log = [
+        subagent_started(1),
+        subagent_task(2, "a"),
+        subagent_call(3, 0, "one"),
+        subagent_completed(6),
+        subagent_task(10, "b"),
+        subagent_call(11, 0, "two"),
+        subagent_task(20, "c"),
+        subagent_call(21, 0, "three"),
+        // A Copilot that did log it would say nothing new.
+        subagent_completed(30),
+        subagent_cancelled(31),
+        shutdown(32),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    let events = session_checks::check_session(&home.reader(), &id(SESSION));
+    let finishes: Vec<(&str, Option<&str>)> = events
+        .iter()
+        .filter_map(|read| match &read.event.kind {
+            EventKind::SubagentFinished {
+                outcome: SubagentOutcome::Completed,
+                result,
+                ..
+            } => Some((
+                read.event.anchor.as_ref().unwrap().value.as_str(),
+                result.as_deref(),
+            )),
+            EventKind::SubagentFinished { outcome, .. } => panic!("{outcome:?}"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        finishes,
+        [
+            ("e6", Some("one")),
+            ("e13", Some("two")),
+            ("e23", Some("three")),
+        ]
+    );
+}
+
+#[test]
+fn more_work_that_never_replied_reports_no_result() {
+    let home = TempHome::new();
+    let log = [
+        subagent_started(1),
+        subagent_call(3, 0, "one"),
+        subagent_completed(6),
+        subagent_task(10, "b"),
+        subagent_cancelled(11),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    let results: Vec<Option<String>> = session_checks::check_session(&home.reader(), &id(SESSION))
+        .into_iter()
+        .filter_map(|read| match read.event.kind {
+            EventKind::SubagentFinished { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [Some("one".to_owned()), None]);
+}
+
+#[test]
+fn more_work_does_not_end_with_a_reply_the_subagent_goes_on_from() {
+    // Its reply was cut off, or a `subagentStop` hook sent it back.
+    let cut_off = subagent_call(20, 1, "six");
+    let sent_back = [
+        line(
+            20,
+            "hook.end",
+            "",
+            r#"{"hookType":"subagentStop","output":{"decision":"block","reason":"More."}}"#,
+        ),
+        of_subagent(21, "user.message", r#"{"content":"","source":"system"}"#),
+        subagent_call(22, 0, "six"),
+    ]
+    .concat();
+    for goes_on in [cut_off, sent_back] {
+        let after = [
+            subagent_task(10, "b"),
+            subagent_call(11, 0, "five"),
+            goes_on,
+            subagent_cancelled(30),
+        ]
+        .concat();
+        let home = TempHome::new();
+        let log = [
+            subagent_started(1),
+            subagent_call(3, 0, "one"),
+            subagent_completed(6),
+            after,
+        ];
+        home.write(SESSION, "events.jsonl", &log.concat());
+        let lines = sketch_of(&home);
+        assert_eq!(
+            lines[lines.len() - 3..],
+            [
+                "[s] assistant \"five\"",
+                "[s] assistant \"six\"",
+                "subagent_finished s Completed",
+            ],
+            "{lines:?}"
+        );
+        assert_eq!(finishes(&home).len(), 2, "{lines:?}");
+    }
+}
+
+#[test]
+fn a_nested_subagents_further_work_finishes_in_the_scope_that_started_it() {
+    let home = TempHome::new();
+    let log = [
+        outer_task(1, "c"),
+        subagent_started(2),
+        subagent_call(3, 0, "one"),
+        subagent_completed(6),
+        subagent_task(10, "b"),
+        subagent_call(11, 0, "two"),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(
+        finishes(&home),
+        [
+            "[outer] subagent_finished s Completed",
+            "[outer] subagent_finished s Completed",
         ]
     );
 }

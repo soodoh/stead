@@ -76,13 +76,21 @@ exec "{binary}" --scenario "{dir}/scenario.json" --stdin-log "{dir}/stdin.jsonl"
     }
 
     /// What it was sent, over all its processes: each prompt's text and each control request's
-    /// subtype.
+    /// subtype. The two requests that follow every `initialize` are checked and left out.
     pub fn received(&self) -> Vec<String> {
-        read_stdin_log(&self.dir.join("stdin.jsonl"))
+        let mut entries = read_stdin_log(&self.dir.join("stdin.jsonl"))
             .unwrap()
             .into_iter()
-            .map(|entry| entry.prompt_text.or(entry.control_subtype).unwrap())
-            .collect()
+            .map(|entry| entry.prompt_text.or(entry.control_subtype).unwrap());
+        let mut received = Vec::new();
+        while let Some(entry) = entries.next() {
+            if entry == "initialize" {
+                let opening: Vec<String> = entries.by_ref().take(2).collect();
+                assert_eq!(opening, ["apply_flag_settings", "get_usage"]);
+            }
+            received.push(entry);
+        }
+        received
     }
 }
 

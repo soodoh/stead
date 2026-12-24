@@ -55,20 +55,51 @@ struct Mapper {
     prompts: HashMap<String, String>,
     /// The Subagent each tool call started.
     subagents: HashMap<String, SubagentScope>,
-    /// The last reply of each Subagent.
+    /// The last reply of each Subagent to what it was last asked.
     last_replies: HashMap<SubagentScope, String>,
+    /// Each Subagent that has started or finished, in the order the log first tells of it.
+    tracked: Vec<Tracked>,
     /// The tool calls of the commands the user ran, in the whole session.
     user_calls: HashSet<String>,
+}
+
+/// Where a Subagent is in its work.
+struct Tracked {
+    subagent: SubagentScope,
+    /// The scope that started it.
+    starter: Option<SubagentScope>,
+    state: State,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// It has started and never finished.
+    Running,
+    /// It has finished, and done nothing since. It may be sent more work.
+    Finished,
+    /// Work since it finished that no reply has ended.
+    Working,
+    /// Work since it finished that ends, so far, with a reply that asks for no tool.
+    Replied,
 }
 
 impl Mapper {
     fn record(&mut self, record: &Record, later: &[Record]) {
         let scope = self.scope(record);
+        if let Some(scope) = &scope {
+            // A new task, which the reply to the one before says nothing about.
+            if record.kind == "user.message" && is_from_agent(record) {
+                self.last_replies.remove(scope);
+            }
+            self.follow_finished(record, scope);
+        }
         match record.kind.as_str() {
             "user.message" => self.user_message(record, scope),
             "assistant.message" => self.assistant_message(record, scope),
             "assistant.turn_end" => {
-                if scope.is_none() && self.answered {
+                if let Some(subagent) = &scope {
+                    self.more_work_ended(record, subagent, later);
+                } else if self.answered {
                     if self.is_sent_back(later) {
                         // The next call of the model may fail before it says anything.
                         self.answered = false;
@@ -89,30 +120,31 @@ impl Mapper {
             }
             "tool.execution_complete" => self.tool_finished(record, scope),
             "subagent.started" => self.subagent_started(record),
-            "subagent.completed" => {
+            // One with nothing new to report repeats the last: as its server ends, Copilot
+            // cancels the Subagents that had already finished.
+            "subagent.completed" if !self.has_nothing_new(record) => {
                 let outcome = if record.data["cancelled"] == true {
                     SubagentOutcome::Stopped
                 } else {
                     SubagentOutcome::Completed
                 };
-                self.subagent_finished(record, outcome);
+                self.finish_from_record(record, outcome);
             }
             "subagent.failed" => {
                 let error = record.text("error").unwrap_or_default().to_owned();
-                self.subagent_finished(record, SubagentOutcome::Failed { error });
+                self.finish_from_record(record, SubagentOutcome::Failed { error });
             }
             "abort" if scope.is_none() => self.finish_turn(record, TurnOutcome::Interrupted),
             "session.error" if scope.is_none() && !self.carries_on(later) => {
                 let error = record.text("message").unwrap_or_default().to_owned();
                 self.finish_turn(record, TurnOutcome::Failed { error });
             }
-            // A process that ended or took the session over left no Turn running.
-            "session.shutdown" => self.finish_turn(record, TurnOutcome::Interrupted),
+            "session.shutdown" => self.process_ended(record),
             "session.resume"
                 if record.data["sessionWasActive"] != true
                     && record.data["continuePendingWork"] != true =>
             {
-                self.finish_turn(record, TurnOutcome::Interrupted);
+                self.process_ended(record);
             }
             "session.model_change" if scope.is_none() => {
                 if let Some(model) = record.text("newModel") {
@@ -164,6 +196,20 @@ impl Mapper {
         }
     }
 
+    /// A process that ended or took the session over left no Subagent and no Turn running.
+    fn process_ended(&mut self, record: &Record) {
+        let unfinished: Vec<_> = self
+            .tracked
+            .iter()
+            .filter(|tracked| tracked.state != State::Finished)
+            .map(|tracked| (tracked.subagent.clone(), tracked.starter.clone()))
+            .collect();
+        for (subagent, starter) in unfinished {
+            self.finish_subagent(record, subagent, starter, SubagentOutcome::Stopped);
+        }
+        self.finish_turn(record, TurnOutcome::Interrupted);
+    }
+
     fn user_message(&mut self, record: &Record, scope: Option<SubagentScope>) {
         if scope.is_none() {
             // What Copilot puts in the user's place is not shown as their message.
@@ -200,9 +246,7 @@ impl Mapper {
         let id = record.text("messageId").unwrap_or(&record.id);
         if scope.is_none() {
             self.start_turn(record);
-            self.answered = record.data["toolRequests"]
-                .as_array()
-                .is_none_or(Vec::is_empty);
+            self.answered = asks_for_no_tool(record);
             self.originating_message = record.text("originatingMessageId").map(str::to_owned);
         }
         if let Some(delta) = record.text("reasoningText") {
@@ -409,6 +453,8 @@ impl Mapper {
         if let Some(call) = call {
             self.subagents.insert(call.to_owned(), subagent.clone());
         }
+        let starter = self.starter(record);
+        self.track(subagent.clone(), starter.clone(), State::Running);
         let kind = EventKind::SubagentStarted {
             subagent,
             call_id: call.map(ToolCallId::new),
@@ -423,20 +469,122 @@ impl Mapper {
                 .map(str::to_owned),
             prompt: call.and_then(|call| self.prompts.get(call).cloned()),
         };
-        self.emit(record, self.starter(record), kind);
+        self.emit(record, starter, kind);
     }
 
-    fn subagent_finished(&mut self, record: &Record, outcome: SubagentOutcome) {
+    /// Finishes the Subagent of a `subagent.*` record.
+    fn finish_from_record(&mut self, record: &Record, outcome: SubagentOutcome) {
         let Some(subagent) = Self::subagent(record) else {
             return;
         };
+        let starter = self.starter(record);
+        self.finish_subagent(record, subagent, starter, outcome);
+    }
+
+    fn finish_subagent(
+        &mut self,
+        record: &Record,
+        subagent: SubagentScope,
+        starter: Option<SubagentScope>,
+        outcome: SubagentOutcome,
+    ) {
+        self.track(subagent.clone(), starter.clone(), State::Finished);
         let kind = EventKind::SubagentFinished {
             result: self.last_replies.get(&subagent).cloned(),
             subagent,
             outcome,
         };
-        self.emit(record, self.starter(record), kind);
+        self.emit(record, starter, kind);
     }
+
+    /// Where in `tracked` a Subagent is.
+    fn position(&self, subagent: &SubagentScope) -> Option<usize> {
+        self.tracked
+            .iter()
+            .position(|tracked| tracked.subagent == *subagent)
+    }
+
+    /// Notes where a Subagent now is, keeping its place in the order.
+    fn track(&mut self, subagent: SubagentScope, starter: Option<SubagentScope>, state: State) {
+        let position = self.position(&subagent);
+        let tracked = Tracked {
+            subagent,
+            starter,
+            state,
+        };
+        match position {
+            Some(position) => self.tracked[position] = tracked,
+            None => self.tracked.push(tracked),
+        }
+    }
+
+    /// Whether the Subagent of a `subagent.*` record has done nothing since it last finished.
+    fn has_nothing_new(&self, record: &Record) -> bool {
+        Self::subagent(record)
+            .and_then(|subagent| self.position(&subagent))
+            .is_some_and(|position| self.tracked[position].state == State::Finished)
+    }
+
+    /// Notes what a Subagent does after it has finished.
+    fn follow_finished(&mut self, record: &Record, subagent: &SubagentScope) {
+        let Some(position) = self.position(subagent) else {
+            return;
+        };
+        let tracked = &mut self.tracked[position];
+        if tracked.state == State::Running {
+            return;
+        }
+        tracked.state = match record.kind.as_str() {
+            "assistant.message" if asks_for_no_tool(record) => State::Replied,
+            // A call's completion alone can be of work from before.
+            "user.message" | "assistant.message" | "tool.execution_start" => State::Working,
+            // Another call of the model, so the reply before it wasn't the last word.
+            "assistant.turn_start" if tracked.state == State::Replied => State::Working,
+            _ => return,
+        };
+    }
+
+    /// Copilot logs no `subagent.completed` for the further work that a finished Subagent is
+    /// sent, so that work finishes with a reply the Subagent doesn't go on from.
+    fn more_work_ended(&mut self, record: &Record, subagent: &SubagentScope, later: &[Record]) {
+        let Some(position) = self.position(subagent) else {
+            return;
+        };
+        let tracked = &self.tracked[position];
+        if tracked.state == State::Replied && !self.subagent_is_sent_back(subagent, later) {
+            let starter = tracked.starter.clone();
+            self.finish_subagent(
+                record,
+                subagent.clone(),
+                starter,
+                SubagentOutcome::Completed,
+            );
+        }
+    }
+
+    /// Whether a Subagent that stopped goes on by itself, after a reply that the output limit
+    /// cut off, or because a `subagentStop` hook told it to.
+    fn subagent_is_sent_back(&self, subagent: &SubagentScope, later: &[Record]) -> bool {
+        later
+            .iter()
+            .filter(|record| self.scope(record).as_ref() == Some(subagent))
+            .find_map(|record| match record.kind.as_str() {
+                // The next call of the model counts on, where new work counts from 0 again.
+                "assistant.turn_start" => Some(record.text("turnId").is_some_and(|id| id != "0")),
+                // What a hook said is from the system, and a task is from an agent.
+                "user.message" => Some(record.text("source") == Some("system")),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Whether an `assistant.message` asks for no tool, so that nothing but being sent back to
+/// work makes another call of the model follow it.
+fn asks_for_no_tool(record: &Record) -> bool {
+    record.data["toolRequests"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
 }
 
 /// What a stop hook that blocked the agent's stop told it to go on with.

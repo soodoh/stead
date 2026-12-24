@@ -16,10 +16,26 @@
 //!   after the call ended, starts its own Turn. With `experimental.continue_loop_on_deny`,
 //!   opencode makes another step instead, and the Turn goes on. The database doesn't record
 //!   that setting, so a read made before the next step is stored tells the Turn as ended.
+//! - In 1.x, a step that failed or was aborted stops opencode too. A prompt that nothing
+//!   answers, sent before the step ended, stays in its Turn, also once 2.x has imported it. A
+//!   2.x fork's copy of an imported step has no 1.x row, so there it starts its own Turn.
+//! - A stop while 1.x waits to retry a request leaves a step with neither a `finish` nor an
+//!   error. Unless a compaction for a context overflow follows it, such a step stops opencode as
+//!   a failed one does, and its Turn ends as interrupted. A stream that ends without a finish
+//!   leaves one too, so a read made before the next step is stored tells the Turn as ended. This
+//!   doesn't hold for a session that 2.x has imported.
+//! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
+//!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
+//!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
+//!   starts its own Turn. So it does if 1.x died before it recorded that the step ended, once a
+//!   later step is stored: nothing then tells it from a prompt sent after opencode died.
 //! - In 1.x, a command that runs a Subagent, such as `/review`, is stored as a message that
 //!   holds only a `subtask` part. It is told with no user message, and otherwise counts as a
-//!   prompt, so one sent after opencode stopped starts a new Turn. One sent while the model
-//!   writes its answer stays in that Turn, as the same run goes on to it.
+//!   prompt, so one sent after opencode stopped starts a new Turn.
+//! - 2.x's import drops such a message, and the step that ran its Subagent. A session that 2.x
+//!   imported gets both back from 1.x's rows, so it reads as above, unless a revert in 2.x has
+//!   taken them back. A 2.x fork's copy of that history has no such rows: there the command's
+//!   answer joins the Turn before it, and a command that was interrupted is not told.
 //! - In 1.x, a background Subagent's report wakes the session that started it. One that comes
 //!   after the model answered starts a new Turn, with no user message. One that comes during a
 //!   step doesn't end the Turn, which ends as it would without the report. But a step that failed
@@ -32,7 +48,8 @@
 //!   its session id as the scope. Reading the session that started it tells only that it started
 //!   and finished, in the same scope. The finish has the anchor of the Subagent's message that
 //!   ended it. As a Turn stays open, a Subagent whose last message isn't an answer isn't told as
-//!   finished until something else shows that it is over. It is then told as stopped:
+//!   finished until something else shows that it is over, unless that message is a 1.x step that
+//!   was cut off as above. It is then told as stopped:
 //!   - The last tool call that named it waited for it, and either got its result or never will,
 //!     because opencode died during the call and has since begun another step in that session. A
 //!     call that left it running in the background doesn't count.
