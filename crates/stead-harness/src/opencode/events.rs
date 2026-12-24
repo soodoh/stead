@@ -343,9 +343,10 @@ impl Teller<'_> {
             // user spoke next. After a call the user turned down, a prompt from before that step
             // ended was sent while opencode worked, so only a later one ends it. A Subagent's
             // report that woke opencode after the model answered starts a Turn of its own, while
-            // one that came during a step says nothing about where the Turn ends. Where the
-            // messages end,
-            // only an answer ends it, or for a Subagent the call that waited for it or a later
+            // one that came during a step says nothing about where the Turn ends. A prompt sent
+            // while such a turned down step waited only joined the run that ended with it, so a
+            // report made after that step ends the Turn after the prompt too. Where the messages
+            // end, only an answer ends it, or for a Subagent the call that waited for it or a later
             // prompt above it: opencode may still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let mut later = messages[index + 1..]
@@ -356,7 +357,10 @@ impl Teller<'_> {
                     _ => None,
                 };
                 let answered = answer.is_some();
-                let woken = answer.is_some_and(|step| is_woken(step, later.clone()));
+                let stopped_step = || last_step.filter(|step| stopped_at(step).is_some());
+                let woken = answer
+                    .or_else(stopped_step)
+                    .is_some_and(|step| is_woken(step, later.clone()));
                 let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
                 let ends = woken
                     || match next_in_turn {
