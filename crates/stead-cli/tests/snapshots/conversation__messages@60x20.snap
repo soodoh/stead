@@ -13,7 +13,7 @@ source: crates/stead-cli/tests/conversation.rs
                │ attached: screenshot.png                  │
                ╰───────────────────────────────────────────╯
 
- · Reasoning: The user wants a green build. I should run it…
+   Worked ›
 
 ~~~ next page ~~~
    The build
@@ -31,6 +31,8 @@ source: crates/stead-cli/tests/conversation.rs
    ──────────┼───────
    stead-cli │ fails
 ~~~ next page ~~~
+   1. Fix the type
+   2. Run it again
       • with --locked
 
    Crate     │ State
@@ -39,8 +41,6 @@ source: crates/stead-cli/tests/conversation.rs
    stead-vt  │ builds
 
    ▎ Nothing else is wrong.
-
- ── Turn completed ─────────────────────────────────────────
 
                                                   ╭────────╮
                                                   │ Thanks │

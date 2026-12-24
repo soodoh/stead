@@ -1,0 +1,59 @@
+---
+source: crates/stead-cli/tests/folding.rs
+---
+                                           ╭───────────────────────────────────╮
+                                           │ Where does the archive code live? │
+                                           ╰───────────────────────────────────╯
+
+ ✓ Read crates/stead-daemon/src/archive.rs
+
+   It lives in archive.rs.
+
+   Worked for 12s
+
+                                ╭──────────────────────────────────────────────╮
+                                │ The archive test fails now and then. Fix it. │
+                                ╰──────────────────────────────────────────────╯
+
+   Thought for 7s ⌄
+     The archive path removes the directory before the holder has gone.
+     The holder then writes its spool, which makes the directory again.
+     So I should wait for the holder to exit.
+~~~ next page ~~~
+     Let me read how it says that it has.
+ ✓ Read crates/stead-daemon/src/archive.rs
+ ✓ Read crates/stead-daemon/src/holder.rs
+ ✓ Search wait_for_exit
+ ✗ $ cargo test archive
+
+   The directory goes while the holder still writes to it.
+
+   Thought for 3s ⌄
+     Waiting for the exit event is better than a sleep.
+ ✓ Edit crates/stead-daemon/src/archive.rs +1
+ ✓ $ cargo test archive
+
+   The test passes now.
+
+   Worked for 38s · 1 failed
+
+                               ╭───────────────────────────────────────────────╮
+~~~ next page ~~~
+
+                               ╭───────────────────────────────────────────────╮
+                               │ Also have the change reviewed, and commit it. │
+                               ╰───────────────────────────────────────────────╯
+
+ ✓ Review the change  The change is right.                 claude-haiku-5-5 · 7s
+   ✓ Check the tests  They all pass.                       claude-haiku-5-5 · 3s
+ ✓ $ cargo clippy
+
+ ╭─ Approval ─────────────────────────────────────────────────── allowed once ─╮
+ │ $ git commit -am 'Wait for the holder'                                      │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+
+ ✓ $ git commit -am 'Wait for the holder'
+
+   The review found nothing, and the fix is committed.
+
+   Worked for 15s · 1 Subagent · 53s in all

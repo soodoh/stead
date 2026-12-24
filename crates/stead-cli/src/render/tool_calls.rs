@@ -6,18 +6,19 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use similar::{Algorithm, DiffOp, capture_diff_slices, group_diff_ops};
-use stead_protocol::thread_log::{ItemStatus, ToolKind};
+use stead_protocol::thread_log::{Item, ItemKind, ItemStatus, ToolKind};
 use unicode_width::UnicodeWidthStr;
 
+use super::folding::has_ended;
 use super::gutter;
-use super::rows::{Piece, Row, cut, in_full, wrapped};
-use crate::text::{exact, one_line, truncate, truncate_start};
+use super::rows::{Piece, Row, cut, in_full, marked, wrapped};
+use crate::text::{counted, exact, one_line, truncate, truncate_start};
 
-/// How many lines of a call's output show, which are its last.
-const OUTPUT_LINES: usize = 5;
+/// How many lines of an edit show once the call is open, which are its first.
+const EDIT_LINES: usize = 40;
 
-/// How many lines of an edit show, which are its first.
-const EDIT_LINES: usize = 8;
+/// How many lines of its output show then, which are its last, unless the settings say more.
+const OPENED_OUTPUT_LINES: usize = 40;
 
 /// How many lines of each text an edit compares, since a longer one takes too long.
 const COMPARED_LINES: usize = 400;
@@ -60,6 +61,34 @@ pub(super) struct Call<'a> {
     pub(super) title: &'a str,
 }
 
+impl<'a> Call<'a> {
+    /// The call that an item is, or that it asks about.
+    pub(super) fn of(item: &'a Item) -> Option<Self> {
+        match &item.kind {
+            ItemKind::ToolCall {
+                tool_name,
+                tool_kind,
+                input,
+                title,
+                ..
+            }
+            | ItemKind::ApprovalRequest {
+                tool_name,
+                tool_kind,
+                input,
+                title,
+                ..
+            } => Some(Self {
+                tool_name,
+                tool_kind: *tool_kind,
+                input,
+                title,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// The mark of work that has got this far.
 pub(super) fn status_mark(status: ItemStatus) -> Span<'static> {
     let (mark, color) = match status {
@@ -71,37 +100,57 @@ pub(super) fn status_mark(status: ItemStatus) -> Span<'static> {
     gutter(mark).fg(color)
 }
 
+/// How much of a tool call shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Detail {
+    /// One row that says what it does.
+    Row,
+    /// The last lines of its output too, at most this many.
+    Output(usize),
+    /// The whole command, what it changes, and its output with more lines if the settings have more.
+    Open(usize),
+}
+
 /// The rows of a tool call in the conversation, `width` columns after the gutter.
 pub(super) fn tool_call(
     call: Call<'_>,
     output: &str,
     status: ItemStatus,
+    detail: Detail,
     width: usize,
 ) -> Vec<Row> {
     let changes = call.changes();
-    let summary = call.summary_with(&changes, width);
-    let mut rows = vec![summary.after(status_mark(status))];
-    if !changes.is_empty() {
-        let hidden = changes.iter().skip(EDIT_LINES);
-        let hidden = hidden.filter(|it| it.sign != Sign::NoNewline).count();
-        // What is said about the last line that shows has room too.
-        let shown = if hidden > 0 {
-            EDIT_LINES
-        } else {
-            changes.len()
-        };
-        let shown = changes.iter().take(shown);
-        rows.extend(shown.map(|change| change.row(width.saturating_sub(2)).after(rail())));
-        rows.extend(more(hidden, "more").map(|row| row.after(rail())));
-    }
-    let shows_output = match call.tool_kind {
-        ToolKind::Command => true,
-        ToolKind::Read | ToolKind::Search | ToolKind::Edit => status == ItemStatus::Failed,
-        ToolKind::Mcp | ToolKind::Other => status != ItemStatus::Completed,
-    };
+    let mut rows = vec![call.summary_with(&changes, width)];
     let output = output.trim_end();
-    if shows_output && !output.trim_start().is_empty() {
-        let lines: Vec<&str> = output.rsplit('\n').take(OUTPUT_LINES).collect();
+    let output_lines = match detail {
+        Detail::Row => return marked(status_mark(status), rows),
+        Detail::Output(lines) => lines,
+        Detail::Open(lines) => {
+            let command = call.command();
+            if let Some(command) = command.filter(|_| call.tool_kind == ToolKind::Command) {
+                rows = in_full_command(&command, width);
+            }
+            let hidden = changes.iter().skip(EDIT_LINES);
+            let hidden = hidden.filter(|it| it.sign != Sign::NoNewline).count();
+            // What is said about the last line that shows has room too.
+            let shown = if hidden > 0 {
+                EDIT_LINES
+            } else {
+                changes.len()
+            };
+            let shown = changes.iter().take(shown);
+            let shown = shown.map(|change| change.row(width.saturating_sub(2)).after(rail()));
+            rows.extend(shown.chain(more(hidden, "more").map(|row| row.after(rail()))));
+            let is_done = has_ended(status);
+            if output.trim_start().is_empty() && changes.is_empty() && is_done {
+                let nothing = cut("No output", Style::new().dim(), width.saturating_sub(2));
+                rows.push(nothing.after(rail()));
+            }
+            lines.max(OPENED_OUTPUT_LINES)
+        }
+    };
+    if output_lines > 0 && !output.trim_start().is_empty() {
+        let lines: Vec<&str> = output.rsplit('\n').take(output_lines).collect();
         let hidden = output.matches('\n').count() + 1 - lines.len();
         rows.extend(more(hidden, "earlier").map(|row| row.after(rail())));
         rows.extend(lines.into_iter().rev().map(|line| {
@@ -109,12 +158,81 @@ pub(super) fn tool_call(
             line.after(rail())
         }));
     }
-    rows
+    marked(status_mark(status), rows)
+}
+
+/// The whole of a command, after a prompt.
+fn in_full_command(command: &str, width: usize) -> Vec<Row> {
+    let prompt = Piece::new("$ ", Style::new().dim());
+    let command = Piece::exact(command.trim_end_matches([' ', '\n']), Style::new());
+    wrapped(&[prompt, command], width)
+}
+
+/// What a run of calls did, such as "Read 4 files, ran 2 commands".
+pub(super) fn summary_of(calls: &[Call<'_>]) -> String {
+    /// What calls are counted together as, and what they are about if only different ones count.
+    fn sort(call: Call<'_>) -> (Sort, Option<String>) {
+        match call.tool_kind {
+            ToolKind::Command => (Sort::Command, None),
+            ToolKind::Edit => (Sort::Edit, text_in(call.input, PATH)),
+            ToolKind::Read => match text_in(call.input, FETCHED) {
+                Some(address) if text_in(call.input, PATH).is_none() => {
+                    (Sort::Fetch, Some(address))
+                }
+                _ => (Sort::Read, text_in(call.input, PATH)),
+            },
+            ToolKind::Search => (Sort::Search, None),
+            ToolKind::Mcp => (Sort::Mcp, None),
+            ToolKind::Other => (Sort::Other, None),
+        }
+    }
+    let mut sorts: Vec<(Sort, Vec<Option<String>>)> = Vec::new();
+    for call in calls {
+        let (sort, about) = sort(*call);
+        let at = sorts.iter().position(|(it, _)| *it == sort);
+        let at = at.unwrap_or_else(|| {
+            sorts.push((sort, Vec::new()));
+            sorts.len() - 1
+        });
+        let ones = &mut sorts[at].1;
+        if about.is_none() || !ones.contains(&about) {
+            ones.push(about);
+        }
+    }
+    let parts = sorts.iter().map(|(sort, ones)| {
+        let count = ones.len();
+        match sort {
+            Sort::Command => format!("ran {}", counted(count, "command")),
+            Sort::Edit => format!("edited {}", counted(count, "file")),
+            Sort::Read => format!("read {}", counted(count, "file")),
+            Sort::Fetch => format!("fetched {}", counted(count, "page")),
+            Sort::Search if count == 1 => "searched once".to_owned(),
+            Sort::Search => format!("searched {}", counted(count, "time")),
+            Sort::Mcp => format!("called {}", counted(count, "MCP tool")),
+            Sort::Other => format!("used {}", counted(count, "other tool")),
+        }
+    });
+    let summary = parts.collect::<Vec<_>>().join(", ");
+    let mut letters = summary.chars();
+    let first = letters.next().map(|first| first.to_ascii_uppercase());
+    first.into_iter().chain(letters).collect()
+}
+
+/// What [`summary_of`] counts together.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sort {
+    Command,
+    Edit,
+    Read,
+    Fetch,
+    Search,
+    Mcp,
+    Other,
 }
 
 /// The line down the side of what belongs to a call.
 fn rail() -> Span<'static> {
-    Span::raw(format!("{}│ ", gutter("").content)).dim()
+    "│ ".dim()
 }
 
 /// Says how many lines don't show, if any don't.
@@ -272,9 +390,7 @@ impl Call<'_> {
             if !command.starts_with(title) {
                 rows.extend(in_full(title, bold, width));
             }
-            let prompt = Piece::new("$ ", Style::new().dim());
-            let command = Piece::exact(command.trim_end_matches([' ', '\n']), Style::new());
-            rows.extend(wrapped(&[prompt, command], width));
+            rows.extend(in_full_command(&command, width));
             told.extend(field_in(self.input, COMMAND));
         } else if let Some(edit) = edit {
             let path = text_in(self.input, PATH);

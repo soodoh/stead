@@ -9,6 +9,7 @@
 //! index has no Threads and Projects, is asked for a `thread_list` instead, and each Thread's
 //! directory stands in for its Project.
 
+mod conversation;
 pub mod filter_bar;
 mod index;
 mod navigation;
@@ -31,8 +32,7 @@ use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, Entry as LogEntry, ItemId, ItemKind, Items, ThreadId,
-    changed_item,
+    ApprovalAnswer, ApprovalDecision, ItemId, ItemKind, Items, ThreadId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -40,7 +40,8 @@ use crate::composer::Composer;
 use crate::config::{ClientState, Filters, LoadedConfig, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
-use crate::render::{self, conversation};
+use crate::render;
+use crate::render::folding::Folds;
 use crate::text::one_line;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
@@ -285,6 +286,7 @@ pub struct ViewState<'a> {
     pub(crate) items: &'a Items,
     /// How many lines the conversation is scrolled up from its end.
     pub(crate) scroll: usize,
+    pub(crate) folds: &'a Folds,
     pub(crate) composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
@@ -469,6 +471,7 @@ pub struct App {
     ticks: usize,
     /// What a View that isn't a Thread has for items.
     no_items: Items,
+    no_folds: Folds,
 }
 
 impl App {
@@ -514,6 +517,7 @@ impl App {
             now: None,
             ticks: 0,
             no_items: Items::new(),
+            no_folds: Folds::default(),
         }
     }
 
@@ -544,6 +548,7 @@ impl App {
             status: self.status(),
             items: thread.map_or(&self.no_items, |thread| &thread.items),
             scroll: thread.map_or(0, |thread| thread.scroll),
+            folds: thread.map_or(&self.no_folds, |thread| &thread.folds),
             composer: &self.composer,
             composers: &self.composers,
             sending: self.sending(),
@@ -568,6 +573,7 @@ impl App {
                 let effects = self.tty_event(event);
                 // Any of them may have changed how much of the conversation shows.
                 self.clamp_scroll();
+                self.hold_or_let_go();
                 effects
             }
             AppInput::Config { loaded, error } => {
@@ -575,7 +581,7 @@ impl App {
                 // was asked for.
                 self.pending = Pending::default();
                 self.withdraw_quit_question();
-                self.loaded = *loaded;
+                self.in_place(|app| app.loaded = *loaded);
                 self.config_error = error;
                 Vec::new()
             }
@@ -672,10 +678,13 @@ impl App {
                 items,
                 ..
             } => {
-                if let Some(thread) = self.subscriber(subscription_id) {
-                    thread.items = items;
-                    thread.loaded = true;
-                    self.clamp_scroll();
+                if self.subscriber(subscription_id).is_some() {
+                    self.in_place(|app| {
+                        if let Some(thread) = &mut app.thread {
+                            thread.items = items;
+                            thread.loaded = true;
+                        }
+                    });
                 }
             }
             ClientEvent::ThreadLogEntry {
@@ -684,7 +693,11 @@ impl App {
                 ..
             } => {
                 if self.subscriber(subscription_id).is_some() {
-                    self.fold_entry(&entry);
+                    self.in_place(|app| {
+                        if let Some(thread) = &mut app.thread {
+                            thread.fold(&entry);
+                        }
+                    });
                 }
             }
             ClientEvent::SubscribeFailed {
@@ -964,26 +977,6 @@ impl App {
         self.state.folds.get(group).copied().unwrap_or(comes_folded)
     }
 
-    /// Folds an entry in. A conversation that is scrolled up stays where it is when something
-    /// below what it shows changes height.
-    fn fold_entry(&mut self, entry: &LogEntry) {
-        let id = changed_item(entry);
-        let width = self.conversation_size().width;
-        let scroll = self.view().scroll;
-        // The items after it count too, since a blank row before one of them may come or go.
-        let rows = |app: &Self| conversation::rows_from(&app.view(), &id, width);
-        let before = (scroll > 0).then(|| rows(self));
-        if let Some(thread) = &mut self.thread {
-            thread.fold(entry);
-        }
-        if let Some((_, before)) = before.filter(|(after, _)| *after < scroll) {
-            let (_, now) = rows(self);
-            if let Some(thread) = &mut self.thread {
-                thread.scroll = (scroll + now).saturating_sub(before);
-            }
-        }
-    }
-
     fn tty_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
@@ -1203,6 +1196,8 @@ impl App {
             | Action::SelectLast => self.move_to(action),
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
+            Action::Open if self.focus == Focus::Conversation => self.open_or_fold_block(),
+            Action::Fold if self.focus == Focus::Conversation => self.fold_around_cursor(),
             Action::Close => self.page_state.sheet = None,
             // Behind a sheet, nothing folds.
             Action::Fold if self.shows_sheet() => {}
@@ -1225,7 +1220,7 @@ impl App {
 
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
-        let page = usize::from(self.conversation_size().height).max(1);
+        let page = self.page_height();
         match key.code {
             KeyCode::PageUp if self.shows_sheet() => return self.scroll_sheet(-SHEET_PAGE),
             KeyCode::PageDown if self.shows_sheet() => return self.scroll_sheet(SHEET_PAGE),
@@ -1253,7 +1248,7 @@ impl App {
         }
     }
 
-    /// Moves through the sidebar's entries, or scrolls the conversation.
+    /// Moves through the sidebar's entries, the page's or the conversation's blocks.
     fn move_to(&mut self, action: Action) {
         match (self.focus, action) {
             (Focus::Page, _) if self.shows_sheet() => self.scroll_sheet(match action {
@@ -1283,10 +1278,10 @@ impl App {
                 };
                 self.selection = entries.get(to).cloned();
             }
-            (Focus::Conversation, Action::SelectNext) => self.scroll_down(1),
-            (Focus::Conversation, Action::SelectPrevious) => self.scroll_up(1),
-            (Focus::Conversation, Action::SelectFirst) => self.scroll_up(usize::MAX),
-            (Focus::Conversation, Action::SelectLast) => self.scroll_down(usize::MAX),
+            (Focus::Conversation, Action::SelectNext) => self.next_block(),
+            (Focus::Conversation, Action::SelectPrevious) => self.previous_block(),
+            (Focus::Conversation, Action::SelectFirst) => self.first_block(),
+            (Focus::Conversation, Action::SelectLast) => self.last_block(),
             _ => {}
         }
     }
@@ -1440,38 +1435,6 @@ impl App {
         };
         let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
-    }
-
-    fn conversation_size(&self) -> Size {
-        render::conversation_size(&self.view(), self.size)
-    }
-
-    fn scroll_up(&mut self, lines: usize) {
-        if let Some(thread) = &mut self.thread {
-            thread.scroll = thread.scroll.saturating_add(lines);
-        }
-        self.clamp_scroll();
-    }
-
-    fn scroll_down(&mut self, lines: usize) {
-        if let Some(thread) = &mut self.thread {
-            thread.scroll = thread.scroll.saturating_sub(lines);
-        }
-    }
-
-    /// Keeps the conversation from scrolling past its first line.
-    fn clamp_scroll(&mut self) {
-        if self.thread.as_ref().is_none_or(|thread| thread.scroll == 0) {
-            return;
-        }
-        let size = self.conversation_size();
-        let height = usize::from(size.height);
-        let view = self.view();
-        let enough = view.scroll.saturating_add(height);
-        let rows = conversation::height(&view, size.width, enough);
-        if let Some(thread) = &mut self.thread {
-            thread.scroll = thread.scroll.min(rows.saturating_sub(height));
-        }
     }
 }
 

@@ -4,7 +4,7 @@ source: crates/stead-cli/tests/tui.rs
 " ≡ stead / Fix the build                         i   >_   ± "
 "────────────────────────────────────────────────────────────"
 "                                                            "
-" ── Turn completed ─────────────────────────────────────────"
+"   Done.                                                    "
 "                                                            "
 "                                                     ╭─────╮"
 "                                                     │ Two │"

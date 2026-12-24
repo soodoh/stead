@@ -1,7 +1,10 @@
 //! A Thread that is open in `stead`'s TUI, over a fake Steady whose Environment index is empty: the
 //! entries of its log, and what the tests ask of the screen.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Position;
 use serde_json::{Value, json};
 use stead_client::ClientEvent;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
@@ -14,6 +17,9 @@ use super::fake_steady::{self, FakeSteady};
 pub const CWD: &str = "/work/stead";
 pub const THREAD: &str = "01KCRT00000000000000000001";
 pub const TURN: &str = "01KCRT000000000000000TVRN1";
+
+/// Hides the sidebar, or shows it again.
+pub const TOGGLE_SIDEBAR: KeyEvent = KeyEvent::new(KeyCode::Char('B'), KeyModifiers::ALT);
 
 /// An idle Thread.
 pub fn a_thread(id: &str, cwd: &str, title: Option<&str>) -> Thread {
@@ -220,6 +226,74 @@ pub fn assert_shows(driver: &AppDriver<SteadTui>, text: &str) {
 pub fn assert_hides(driver: &AppDriver<SteadTui>, text: &str) {
     let screen = driver.screen();
     assert!(!screen.contains(text), "{text:?} is in:\n{screen}");
+}
+
+/// Every page of the conversation, from its first row to its last, without the shell around it.
+/// The last two pages can have rows in common.
+pub fn pages(driver: &mut AppDriver<SteadTui>) -> String {
+    let rows = |driver: &AppDriver<SteadTui>| -> Vec<String> {
+        let screen = driver.screen();
+        let rows: Vec<&str> = screen.lines().collect();
+        // The header and its rule; and the composer with its border, the status and the bar.
+        let rows = &rows[2..rows.len() - 4];
+        let rows = rows.iter().map(|row| row.trim_matches('"').trim_end());
+        rows.map(str::to_owned).collect()
+    };
+    for _ in 0..50 {
+        driver.key(KeyCode::PageUp);
+    }
+    let mut pages = vec![rows(driver)];
+    while driver.screen().contains("more below") {
+        driver.key(KeyCode::PageDown);
+        pages.push(rows(driver));
+    }
+    let pages: Vec<String> = pages.iter().map(|page| page.join("\n")).collect();
+    pages.join("\n~~~ next page ~~~\n")
+}
+
+/// Asserts the pages of the conversation at each of the supported sizes against the snapshots with
+/// this name.
+macro_rules! assert_pages {
+    ($driver:expr, $name:expr) => {
+        // The sidebar would take a part of the width.
+        if $driver.screen().contains("Command Palette") {
+            $driver.key($crate::common::open_thread::TOGGLE_SIDEBAR);
+        }
+        for size in $crate::common::app_driver::SIZES {
+            $driver.resize(size);
+            let suffix = format!("{}x{}", size.width, size.height);
+            insta::with_settings!({ snapshot_suffix => suffix, omit_expression => true }, {
+                insta::assert_snapshot!($name, $crate::common::open_thread::pages(&mut $driver));
+            });
+        }
+        $driver.resize($crate::common::app_driver::SIZES[0]);
+    };
+}
+pub(crate) use assert_pages;
+
+/// Where `text` starts on the screen.
+#[track_caller]
+pub fn find(driver: &AppDriver<SteadTui>, text: &str) -> Position {
+    let screen = driver.screen();
+    for (y, row) in screen.lines().enumerate() {
+        if let Some(at) = row.find(text) {
+            // The first column is the quote that the row starts with.
+            let x = row[..at].chars().count() - 1;
+            return Position::new(x.try_into().unwrap(), y.try_into().unwrap());
+        }
+    }
+    panic!("no {text:?} in:\n{screen}");
+}
+
+#[track_caller]
+pub fn click_on(driver: &mut AppDriver<SteadTui>, text: &str) {
+    let at = find(driver, text);
+    driver.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: at.x,
+        row: at.y,
+        modifiers: KeyModifiers::NONE,
+    });
 }
 
 /// The bodies of the requests received, without the subscription.
