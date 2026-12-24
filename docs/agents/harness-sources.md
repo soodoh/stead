@@ -23,8 +23,27 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## Claude
 
 - **Types:** npm `@anthropic-ai/claude-agent-sdk`, `sdk.d.ts` for the wire protocol and `sdk-tools.d.ts` for tool inputs and outputs. `claudeCodeVersion` in its `package.json` names the Claude Code version (0.3.348 is 2.1.348).
-- **Implementation:** the 2.1.353 binary holds its strings but no readable JS. `@anthropic-ai/claude-code` 2.1.112, the last with a `cli.js`, is minified but readable. It is older than the fixtures, so confirm what you find there by running.
+- **Implementation:** minified JS, and the newest release found readable is 2.1.337. Up to 2.1.112, the last with a `cli.js`, it is in `@anthropic-ai/claude-code`. From 2.1.113 the release is a native binary, `package/claude` in `@anthropic-ai/claude-code-linux-x64@<version>`, with the JS inside as text. This, run on 2.1.250 and 2.1.337, prints the code around a string (`command`, because the `grep` in Claude Code's own shell refuses the pattern):
+
+  ```sh
+  command grep -a -o '.\{0,200\}isSidechain:.\{0,200\}' package/claude
+  ```
+
+  No release from 2.1.339 to 2.1.358 is readable, 2.1.353 included: its binary holds strings but not the code, and `isSidechain:` matches nothing. The newest readable one is older than the fixtures, so confirm what you find by running.
 - **Record:** the recorder drives the `claude` on `PATH` and files the fixture under its version, and the default one is often newer than `fixtures/claude/`. To record an older one: `PATH="$(mise where aqua:anthropics/claude-code@<version>):$PATH" cargo xtask record-harness claude <scenario>`.
+- **No login** (2.1.353): in a throwaway `HOME`, set `ANTHROPIC_BASE_URL` to a local server that answers `POST /v1/messages` with Messages API SSE, and `ANTHROPIC_AUTH_TOKEN` to anything (with `ANTHROPIC_API_KEY` instead, the TUI first asks whether to use it). `claude -p <prompt>` needs no more. The TUI needs a pty, such as Python's `pty.fork`, since without one Claude runs as with `-p`. To get to its input box, write `~/.claude.json`, with the working directory's absolute path for `<cwd>`:
+
+  ```json
+  {"hasCompletedOnboarding":true,"hasSeenAutoDefaultNudge":true,"projects":{"<cwd>":{"hasTrustDialogAccepted":true}}}
+  ```
+
+  and `~/.claude/settings.json`:
+
+  ```json
+  {"permissions":{"allow":["Agent"],"defaultMode":"default"}}
+  ```
+
+  In `default` mode an `Agent` call ran without the `allow` rule too. Without `defaultMode`, the TUI is in auto mode, where an `Agent` call stops at "Auto mode can't check actions in this session", allow rule or not: the safety check runs on the server. With `defaultMode` set, `hasSeenAutoDefaultNudge` keeps away a dialog that offers auto mode and takes the first keys typed. The fake server gets more than the request for what you typed: one that names the session, with no tools, can come first, and the last message can have role `system`. So pick each reply by what the request holds, not by its turn.
 
 ## pi
 

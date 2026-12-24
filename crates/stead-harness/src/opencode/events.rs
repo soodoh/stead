@@ -48,6 +48,9 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
                     None => !is_answer(step) || waiting.is_some(),
                 };
             }
+            // Its run ended without answering, at this step or at a compaction it did next, so
+            // only what came after it still waits.
+            Some(Body::RedoneCompaction) => break,
             Some(_) => return true,
             None => {}
         }
@@ -75,10 +78,11 @@ fn is_in_turn(body: &Body) -> bool {
     is_prompt(body) || matches!(body, Body::Assistant(_))
 }
 
-/// The body of a message that belongs to a Turn.
+/// The body of a message that belongs to a Turn, or says where one ends.
 fn turn_part(message: &Message) -> Option<&Body> {
     let body = &message.body;
-    (is_in_turn(body) || matches!(body, Body::Report | Body::Idle(_))).then_some(body)
+    let ends_a_run = matches!(body, Body::Idle(_) | Body::RedoneCompaction);
+    (is_in_turn(body) || matches!(body, Body::Report) || ends_a_run).then_some(body)
 }
 
 /// Whether the model had nothing more to do after this step.
@@ -338,7 +342,8 @@ impl Teller<'_> {
             }
             let next_step = messages[index + 1..]
                 .iter()
-                .find(|message| matches!(message.body, Body::Assistant(_)))
+                // A redone compaction is a step that opencode made too.
+                .find(|message| matches!(message.body, Body::Assistant(_) | Body::RedoneCompaction))
                 .map(|message| message.created);
             let abandoned = matches!(&message.body, Body::Assistant(step)
                 if self.is_abandoned(step, next_step));
@@ -397,6 +402,7 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
+                Body::RedoneCompaction => ended = open.then(|| outcome_of(last_step)),
                 Body::Report | Body::Subtask | Body::OverflowCompaction | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),
@@ -425,7 +431,8 @@ impl Teller<'_> {
             // ends after it, at a later prompt or at a report that woke opencode. Where the
             // messages end, only an answer, such a prompt or a step that was cut off ends it, or
             // for a Subagent the call that waited for it or a later prompt above it: opencode may
-            // still be working on anything else.
+            // still be working on anything else. A redone compaction whose run went on to no
+            // answer ends the Turn itself.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let mut later = messages[index + 1..]
                     .iter()
