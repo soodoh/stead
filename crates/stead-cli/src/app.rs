@@ -1117,9 +1117,12 @@ impl App {
 
     fn set_focus(&mut self, focus: Focus) {
         if self.focus != focus {
+            // Find belongs to the conversation, and takes the status line while it is open.
+            if self.focus == Focus::Conversation {
+                self.close_find();
+            }
             self.focus = focus;
             self.page_state.is_searching = false;
-            self.end_find_typing();
             self.pending = Pending::default();
         }
     }

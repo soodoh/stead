@@ -27,6 +27,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::Timestamp;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{CancelStep, ConnectionState, Find, Focus, Hit, ThreadStatus, ViewState};
 use crate::composer::Composer;
@@ -473,7 +474,14 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let hint = if view.find.is_some() {
         None
     } else if let Some(subagent) = &subagent {
-        Some(subagent.hint(view))
+        // At least two spaces go between the two sides.
+        let room = usize::from(area.width).saturating_sub(width_of(&spans) + 2);
+        let hint = subagent.hint(view, false);
+        Some(if hint.width() > room {
+            subagent.hint(view, true)
+        } else {
+            hint
+        })
     } else if view.scroll > 0 {
         Some("↓ more below".to_owned())
     } else {

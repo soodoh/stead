@@ -303,7 +303,8 @@ impl App {
         let Some(block) = self.block_at_cursor() else {
             return;
         };
-        if !self.is_subagent(&block.id) {
+        // One that is open shows all that it did already.
+        if !self.is_subagent(&block.id) || block.open == Some(true) {
             return;
         }
         let peek = !self.view().folds.is_peeked(&block.id.item);

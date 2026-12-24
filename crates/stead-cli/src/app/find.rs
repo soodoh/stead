@@ -63,7 +63,7 @@ impl App {
         }
     }
 
-    pub(super) fn end_find_typing(&mut self) {
+    fn end_find_typing(&mut self) {
         if let Some(find) = self.find() {
             find.typing = false;
         }

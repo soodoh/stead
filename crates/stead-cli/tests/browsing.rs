@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::app_driver::{AppDriver, SteadTui};
+use common::app_driver::{AppDriver, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
 use common::open_thread::*;
 use ratatui::crossterm::event::KeyCode;
@@ -81,6 +81,7 @@ fn a_thread_opens_on_a_tail_window_and_loads_older_items_above_it() {
     press(&mut driver, "gg");
     assert_shows(&driver, "message 051");
     assert_shows(&driver, "loading earlier items");
+    assert_app_snapshots!(driver, "paging_loading");
     steady.wait_for_request(|body| matches!(body, RequestBody::ThreadLogPage { .. }));
     assert_eq!(pages_asked(&steady), [("m051".to_owned(), 200)]);
     driver.wait_for(is_page);
@@ -88,6 +89,7 @@ fn a_thread_opens_on_a_tail_window_and_loads_older_items_above_it() {
     assert_hides(&driver, "loading earlier items");
     assert_shows(&driver, "message 051");
     assert_hides(&driver, "message 001");
+    assert_app_snapshots!(driver, "paged");
     press(&mut driver, "gg");
     assert_shows(&driver, "message 001");
     // There is nothing before it, so nothing is asked for.
@@ -185,6 +187,8 @@ fn a_thread_whose_head_shows_is_marked_read_after_a_moment() {
     // Once is enough for one head.
     wait_to_read(&mut driver);
     assert_eq!(marked_up_to(&steady, 3), [3]);
+    // Nothing of it shows.
+    assert_app_snapshots!(driver, "marked_read");
 
     log.stream(&mut driver, [user("m4", "message 004")]);
     // Not at once: it may be gone before anyone saw it.
@@ -240,6 +244,7 @@ fn y_copies_the_item_under_the_cursor_and_capital_y_the_thread_id() {
 
     press(&mut driver, "y");
     assert_shows(&driver, "Copied");
+    assert_app_snapshots!(driver, "copied");
     press(&mut driver, "ky");
     // The folded work, with everything in it.
     press(&mut driver, "kky");
@@ -306,6 +311,7 @@ fn slash_finds_in_the_thread_with_smart_case_and_steps_through_the_matches() {
     press(&mut driver, "d");
     assert_eq!(status(&driver), "/build█  3 matches");
     assert_eq!(highlighted(&driver), ["Build", "build", "build"]);
+    assert_app_snapshots!(driver, "find_typing");
     driver.key(KeyCode::Enter);
     assert_eq!(status(&driver), "/build  1 of 3 · n N step · Esc close");
     let newest = find(&driver, "█").y;
@@ -330,6 +336,13 @@ fn slash_finds_in_the_thread_with_smart_case_and_steps_through_the_matches() {
     assert_eq!(status(&driver), "/Builds█  no matches");
     driver.key(KeyCode::Esc);
     assert!(status(&driver).starts_with("connected · idle"));
+
+    // It goes away with the focus.
+    press(&mut driver, "/build");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "i");
+    assert!(status(&driver).starts_with("connected · idle"));
+    assert_eq!(highlighted(&driver), [] as [&str; 0]);
 }
 
 #[test]
@@ -369,6 +382,7 @@ fn find_opens_whatever_hides_a_match() {
     // The newest is in the Subagent, whose row has it too.
     assert_shows(&driver, "The needle is in the hay.");
     assert_eq!(highlighted(&driver), ["needle", "needle"]);
+    assert_app_snapshots!(driver, "find_opened");
     press(&mut driver, "n");
     assert_shows(&driver, "needle in the output");
     press(&mut driver, "n");
@@ -521,6 +535,7 @@ fn o_peeks_at_what_a_subagent_did_last() {
             "Line four",
         ]
     );
+    assert_app_snapshots!(driver, "peek");
     // It follows along.
     log.stream(&mut driver, [inside(tool("s5", "ls third", "in_progress"))]);
     assert_shows(&driver, "│ ● $ ls third");
@@ -580,6 +595,7 @@ fn enter_opens_the_subagent_view_and_h_leaves_it() {
     let more = by_helper(text("s2", "assistant_message", "It looks right."));
     log.stream(&mut driver, [more]);
     assert_shows(&driver, "It looks right.");
+    assert_app_snapshots!(driver, "subagent_view");
 
     // On into the one that it started.
     press(&mut driver, "gg");
@@ -687,6 +703,7 @@ fn the_subagent_view_offers_what_the_live_capabilities_include() {
     let mut driver = open_with(&steady, &mut log, &capabilities);
     assert!(status(&driver).ends_with("x stop · b background · s steer · h back"));
     assert_shows(&driver, "── steer ──");
+    assert_app_snapshots!(driver, "subagent_view_controls");
 
     press(&mut driver, "xb");
     press(&mut driver, "s");

@@ -50,15 +50,15 @@ impl OpenSubagent<'_> {
         }
     }
 
-    /// The keys of what can be done in the View.
-    pub(crate) fn hint(&self, view: &ViewState<'_>) -> String {
+    /// The keys of what can be done in the View, with shorter words where there is less room.
+    pub(crate) fn hint(&self, view: &ViewState<'_>, is_tight: bool) -> String {
         let controls = self.controls;
         let offered = [
             (controls.stop, Action::StopSubagent, "stop"),
             (
                 controls.background,
                 Action::BackgroundSubagent,
-                "background",
+                if is_tight { "bg" } else { "background" },
             ),
             (controls.steer, Action::SteerSubagent, "steer"),
             (true, Action::LeaveSubagent, "back"),
@@ -144,7 +144,7 @@ impl App {
         self.put_cursor_on(block.clone());
         // Scrolled up, the View that is left keeps its place.
         let row = self.row_of(&block).filter(|_| self.view().scroll > 0);
-        self.end_find_typing();
+        self.close_find();
         if let Some(thread) = &mut self.thread {
             let folds = Folds::that_saw_end(thread.reading().folds.ended.clone());
             thread.subagents.push(SubagentReading {
