@@ -21,12 +21,13 @@ use crate::capabilities::{
     Capabilities, HarnessVersion, NativeSessionSynthesis, TestedVersionRange,
 };
 use crate::command::{Attachment, Command, CommandId};
-use crate::event::Event;
+use crate::event::{Event, EventKind};
 use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError, ProbeKind,
     ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
 };
 use crate::pi::PiEntries;
+use crate::request::{self, AnswerError, QuestionAnswer, RequestId};
 
 /// Current outer envelope version of [`StateBlob`].
 pub const STATE_BLOB_ENVELOPE_VERSION: u32 = 1;
@@ -418,9 +419,48 @@ pub trait Adapter: Sized {
     /// events that opened them.
     ///
     /// They are part of the [saved state](Self::save_state), so Steady can ask the user again
-    /// after a restart even when the Harness doesn't.
-    fn open_requests(&self) -> Vec<Event> {
-        Vec::new()
+    /// after a restart even when the Harness doesn't. An adapter without approvals or questions
+    /// returns an empty list.
+    fn open_requests(&self) -> Vec<Event>;
+
+    /// Checks answers to an open question, so that Steady can refuse them before it records
+    /// them. Whatever is wrong with them, the question stays open.
+    ///
+    /// The adapter checks a [`CommandBody::AnswerQuestion`] the same way, and only reports a
+    /// [`Notice`](EventKind::Notice) if that fails. Implementations add what only their Harness
+    /// asks for in [`check_own_rules`](Self::check_own_rules).
+    ///
+    /// [`CommandBody::AnswerQuestion`]: crate::command::CommandBody::AnswerQuestion
+    fn check_answers(
+        &self,
+        request_id: &RequestId,
+        answers: &[QuestionAnswer],
+    ) -> Result<(), AnswerError> {
+        let asked = self
+            .open_requests()
+            .into_iter()
+            .find_map(|event| match event.kind {
+                EventKind::QuestionAsked {
+                    request_id: open,
+                    questions,
+                    ..
+                } if open == *request_id => Some(questions),
+                _ => None,
+            });
+        request::check_answers(&asked.ok_or(AnswerError::NotOpen)?, answers)?;
+        self.check_own_rules(request_id, answers)
+    }
+
+    /// The part of [`check_answers`](Self::check_answers) that only this Harness asks for, such
+    /// as a text that has to be a number. It gets answers that fit the question otherwise, and
+    /// refuses one with [`AnswerError::Refused`].
+    fn check_own_rules(
+        &self,
+        request_id: &RequestId,
+        answers: &[QuestionAnswer],
+    ) -> Result<(), AnswerError> {
+        let _ = (request_id, answers);
+        Ok(())
     }
 
     /// Feeds raw bytes read from the Harness process's stdout or stderr.

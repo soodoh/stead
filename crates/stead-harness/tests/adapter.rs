@@ -19,6 +19,7 @@ use stead_harness::launch::{
     LaunchError, LaunchProfile, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest,
     ProbeReport, SignInLaunchRequest,
 };
+use stead_harness::request::{AnswerError, QuestionAnswer, QuestionId, RequestId};
 
 #[test]
 fn state_blob_roundtrips_and_validates_envelope_adapter_and_version() {
@@ -206,6 +207,37 @@ fn adapter_handles_commands_ticks_and_eof() {
             outcome: TurnOutcome::Interrupted,
         }))]
     );
+}
+
+#[test]
+fn an_answer_is_checked_against_its_open_question_and_the_adapters_own_rules() {
+    let mut adapter = TestLineAdapter::new();
+    adapter.feed_output(OutputStream::Stdout, b"ASK_NUMBER:r-1\n");
+    let question_id = QuestionId::new("count");
+    let check = |request: &str, text: Option<&str>| {
+        let answer = QuestionAnswer {
+            question_id: QuestionId::new("count"),
+            selected: Vec::new(),
+            text: text.map(str::to_owned),
+        };
+        adapter.check_answers(&RequestId::new(request), &[answer])
+    };
+    assert_eq!(check("r-1", Some("12")), Ok(()));
+    assert_eq!(check("r-2", Some("12")), Err(AnswerError::NotOpen));
+    assert_eq!(
+        check("r-1", None),
+        Err(AnswerError::Required {
+            question_id: question_id.clone()
+        })
+    );
+    assert_eq!(
+        check("r-1", Some("a dozen")),
+        Err(AnswerError::Refused {
+            question_id,
+            reason: "it isn't a number".to_owned()
+        })
+    );
+    assert_eq!(adapter.open_requests().len(), 1);
 }
 
 #[test]

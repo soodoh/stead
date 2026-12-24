@@ -1,4 +1,4 @@
-//! The streamed blocks of an assistant message, which the Claude and pi adapters report alike.
+//! The streamed blocks of an assistant message, which every adapter reports alike.
 
 use serde::{Deserialize, Serialize};
 

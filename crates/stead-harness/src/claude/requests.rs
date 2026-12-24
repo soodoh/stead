@@ -66,6 +66,7 @@ impl Ask {
                 request_id,
                 call_id,
                 questions: questions.into_iter().map(shown).collect(),
+                blocking: true,
             };
             let input = request.input;
             return (Self::Question { input }, asked);
@@ -103,8 +104,8 @@ impl Ask {
         Some(choice)
     }
 
-    /// The permission result that answers this question. `mark_unanswered` is whether Claude
-    /// takes a note on why a question has no answer.
+    /// The permission result that answers this question, with answers that were checked.
+    /// `mark_unanswered` is whether Claude takes a note on why a question has no answer.
     pub(super) fn answered(
         &self,
         answers: &[QuestionAnswer],
@@ -113,13 +114,8 @@ impl Ask {
         let Self::Question { input } = self else {
             return None;
         };
-        let questions = questions(input)?;
-        let known = |answer: &QuestionAnswer| questions.iter().any(|q| q.id == answer.question_id);
-        if !answers.iter().all(known) {
-            return None;
-        }
         let mut texts = Vec::new();
-        for question in questions {
+        for question in questions(input)? {
             let answer = answers.iter().find(|a| a.question_id == question.id);
             let mut parts = Vec::new();
             for id in answer.into_iter().flat_map(|answer| &answer.selected) {
@@ -411,10 +407,15 @@ fn questions(input: &Value) -> Option<Vec<Question>> {
                     id: OptionId::new(position(index)),
                     label: option.label,
                     description: option.description.filter(|text| !text.is_empty()),
+                    preview: option.preview.filter(|text| !text.is_empty()),
                 })
                 .collect(),
             multi_select: question.multi_select,
             free_text: true,
+            required: false,
+            default: None,
+            min_selected: None,
+            max_selected: None,
         })
         .collect();
     (!questions.is_empty()).then_some(questions)
@@ -426,6 +427,7 @@ fn shown(question: Question) -> Question {
     let options = question.options.into_iter().map(|option| QuestionOption {
         label: plain(option.label),
         description: option.description.map(plain),
+        preview: option.preview.map(plain),
         ..option
     });
     Question {
