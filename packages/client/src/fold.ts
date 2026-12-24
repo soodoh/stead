@@ -213,6 +213,9 @@ export function fold(items: readonly Item[], entry: Entry): Item[] {
 				...(patch.resolution.device_id != null
 					? { device_id: patch.resolution.device_id }
 					: {}),
+				...(patch.resolution.thread_id != null
+					? { thread_id: patch.resolution.thread_id }
+					: {}),
 			};
 			next[at] = { ...target, resolution };
 			return next;

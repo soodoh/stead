@@ -263,6 +263,10 @@ pub struct EnvironmentIndexSnapshot {
 /// The session itself refuses to resume a client that missed a change recorded
 /// [`INDEX_RETENTION`] or longer ago, and sends it a snapshot. So Steady core may prune the
 /// changes that old, oldest first, whenever it likes, and must keep the newer ones.
+///
+/// No record may take more than [`MAX_RECORD_LEN`](crate::environment_index::MAX_RECORD_LEN)
+/// bytes as JSON. The session sends records whole, and one too large for a frame would end every
+/// connection that subscribes to the index.
 pub trait EnvironmentIndexSource {
     /// Where the index stands, or `None` when Steady keeps no index, in which case the session
     /// refuses to stream it.
@@ -902,8 +906,8 @@ where
     /// holds only the last items.
     ///
     /// An item or record larger than the chunk budget goes in a chunk of its own. An item is cut
-    /// short if it is too large even for that. A record isn't: one whose JSON alone is over
-    /// [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) can't be sent.
+    /// short if it is too large even for that. A record never is, because its
+    /// [`EnvironmentIndexSource`] keeps it small enough.
     fn send_snapshot(
         &mut self,
         subscription_id: SubscriptionId,

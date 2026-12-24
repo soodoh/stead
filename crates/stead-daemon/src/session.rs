@@ -21,7 +21,7 @@ use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
-use crate::database::{Database, WriteTx, dedupe, thread_log};
+use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
 use crate::threads;
 use crate::upgrade::{self, Upgrader};
 
@@ -203,7 +203,8 @@ impl SteadyCore {
         self.failure.check(self.database.read(query)).flatten()
     }
 
-    /// The cursor of the entry `seq` of any Thread's log.
+    /// The cursor of the entry `seq` of any Thread's log, or the change `seq` of the Environment
+    /// index.
     fn cursor(&self, seq: u64) -> Cursor {
         Cursor {
             epoch: self.database.epoch(),
@@ -277,21 +278,32 @@ impl ThreadLogSource for SteadyCore {
     }
 }
 
-/// Steady keeps no Environment index yet (#181), so the session refuses to stream it.
 impl EnvironmentIndexSource for SteadyCore {
     fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
-        None
+        let head = self.read(|connection| environment_index::head(connection).map(Some))?;
+        Some(EnvironmentIndexHead {
+            cursor: self.cursor(head.last_seq),
+            retained_from_seq: head.retained_from_seq,
+        })
     }
 
     fn environment_index_changes_after(
         &mut self,
-        _: &Cursor,
-        _: usize,
+        cursor: &Cursor,
+        limit: usize,
     ) -> Option<Vec<RecordedIndexChange>> {
-        None
+        if cursor.epoch != self.database.epoch() {
+            return None;
+        }
+        self.read(|connection| environment_index::changes_after(connection, cursor.seq, limit))
     }
 
     fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot> {
-        None
+        let (last_seq, records) =
+            self.read(|connection| environment_index::snapshot(connection).map(Some))?;
+        Some(EnvironmentIndexSnapshot {
+            cursor: self.cursor(last_seq),
+            records,
+        })
     }
 }
