@@ -955,6 +955,38 @@ describe("ClientSession Terminal streams", () => {
 		});
 	});
 
+	test("keeps a View's size to whole cells that Steady accepts", () => {
+		const session = new ClientSession(localClientConfig(BUILD, "web"));
+		openSession(session);
+		// What measuring a hidden or a huge element can give.
+		const view = session.attachTerminal(TERMINAL_ID, {
+			columns: 0,
+			rows: Number.NaN,
+		});
+		session.resizeTerminal(view, { columns: 80.9, rows: 100_000 });
+
+		const sizes = session.drainOutputs().map((output) => {
+			if (output.kind !== "send" || output.frame.kind !== "control") {
+				throw new Error(`not a control frame: ${output.kind}`);
+			}
+			const { frame } = output.frame;
+			if (frame.type !== "request") {
+				throw new Error(`not a request: ${frame.type}`);
+			}
+			if (frame.body.type === "terminal_resize") {
+				return frame.body.size;
+			}
+			return frame.body.type === "subscribe" &&
+				frame.body.stream.type === "terminal"
+				? frame.body.stream.size
+				: undefined;
+		});
+		expect(sizes).toEqual([
+			{ columns: 1, rows: 1 },
+			{ columns: 80, rows: 65_535 },
+		]);
+	});
+
 	test("splits input that is over one frame's limit, and copies it", () => {
 		const { session, view } = attach(0);
 		const input = new Uint8Array(MAX_FRAME_LEN).fill(7);

@@ -45,6 +45,9 @@ export const PING_AFTER_MS = 15_000;
 /** Keepalive: how long the client receives nothing before it takes a connection for dead. */
 export const DEAD_AFTER_MS = 45_000;
 
+/** The most columns or rows a Terminal or a View of one can have. */
+const MAX_CELLS = 0xffff;
+
 /** What the client says about itself in every `hello` frame. */
 export interface ClientConfig {
 	/** Protocol major this client speaks (defaults to `PROTOCOL_MAJOR`). */
@@ -401,6 +404,16 @@ function holds(
 	);
 }
 
+/**
+ * `size` as a copy in whole cells of 1 to 65535. Steady closes the connection over any other,
+ * and a View's size is sent again on every connection.
+ */
+function cellSize({ columns, rows }: TerminalSize): TerminalSize {
+	const cells = (count: number) =>
+		Math.min(MAX_CELLS, Math.max(1, Math.trunc(count) || 1));
+	return { columns: cells(columns), rows: cells(rows) };
+}
+
 /** The stream a `subscribe` asks for, resuming from the committed cursor when there is one. */
 function streamOf(subscription: Subscription): Stream {
 	if (subscription.type === "terminal") {
@@ -658,7 +671,7 @@ export class ClientSession {
 		return this.addSubscription({
 			type: "terminal",
 			terminalId,
-			size: { columns: size.columns, rows: size.rows },
+			size: cellSize(size),
 			state: { kind: "detached" },
 		});
 	}
@@ -698,7 +711,7 @@ export class ClientSession {
 		if (terminal === undefined) {
 			return;
 		}
-		terminal.size = { columns: size.columns, rows: size.rows };
+		terminal.size = cellSize(size);
 		if (this.state.kind === "open") {
 			this.sendWire({ kind: "terminal_resize" }, undefined, {
 				type: "terminal_resize",

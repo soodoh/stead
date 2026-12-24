@@ -362,6 +362,9 @@ export class Client {
 			return;
 		}
 		this.live.opened = true;
+		// The handshake has its whole time from here, however long the dial took.
+		this.live.heardAt = this.clock.now();
+		this.armKeepalive();
 		this.session.transportConnected();
 		this.flushOutputs();
 	}
@@ -409,6 +412,11 @@ export class Client {
 		this.live = null;
 		this.generation++;
 		this.clearKeepaliveTimer();
+		this.reportLoss(wasOpened);
+	}
+
+	/** Tells the session that its connection is gone, so that it reconnects. */
+	private reportLoss(wasOpened: boolean): void {
 		if (wasOpened) {
 			this.session.transportDisconnected(this.clock.now());
 		} else {
@@ -502,12 +510,7 @@ export class Client {
 		const now = this.clock.now();
 		if (now - live.heardAt >= DEAD_AFTER_MS) {
 			this.closeLive();
-			if (live.opened) {
-				this.session.transportDisconnected(now);
-			} else {
-				this.session.transportConnectFailed(now);
-			}
-			this.flushOutputs();
+			this.reportLoss(live.opened);
 			return;
 		}
 		if (this.session.isOpen() && now - live.sentAt >= PING_AFTER_MS) {

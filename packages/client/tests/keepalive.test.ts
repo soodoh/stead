@@ -241,6 +241,22 @@ describe("Client keepalive", () => {
 		client.close();
 	});
 
+	test("a connection that is slow to open still has the whole time for its handshake", () => {
+		let open = () => {};
+		const { clock, client, accept } = connect((dial) => (callbacks) => {
+			open = callbacks.onOpen;
+			return dial({ ...callbacks, onOpen() {} });
+		});
+		const steady = accept();
+		clock.advanceBy(DEAD_AFTER_MS - 1);
+		open();
+		clock.advanceBy(DEAD_AFTER_MS - 1);
+		expect(steady.isClosed()).toBe(false);
+		clock.advanceBy(1);
+		expect(steady.isClosed()).toBe(true);
+		client.close();
+	});
+
 	test("a dial that never opens is given up", () => {
 		let dials = 0;
 		let closes = 0;
