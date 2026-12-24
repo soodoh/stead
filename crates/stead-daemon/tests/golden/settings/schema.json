@@ -22,7 +22,8 @@
 		"listen": {
 			"anyOf": [
 				{
-					"type": "string"
+					"type": "string",
+					"pattern": "^([0-9.]+|\\[[0-9A-Fa-f:.%]+\\]):[0-9]+$"
 				},
 				{
 					"$ref": "#/$defs/Listener"
@@ -72,7 +73,7 @@
 			}
 		},
 		"project": {
-			"description": "Adding a Project.",
+			"description": "Cloning a repository to make it a Project.",
 			"type": "object",
 			"properties": {
 				"clone_dir": {
@@ -221,7 +222,7 @@
 			"properties": {
 				"follow_up": {
 					"$ref": "#/$defs/FollowUp",
-					"description": "What becomes of a message that is sent while a Turn runs.",
+					"description": "What becomes of a Pending message, which is sent while a Turn runs.",
 					"default": "steer"
 				},
 				"default_model": {
@@ -530,7 +531,7 @@
 					},
 					"auth_method_id": {
 						"type": ["string", "null"],
-						"description": "The id of the sign-in method that an ACP agent is asked for.",
+						"description": "The id of the sign-in method that an ACP Harness is asked for.",
 						"default": null
 					},
 					"usage": {
@@ -550,7 +551,8 @@
 			"type": "object",
 			"properties": {
 				"address": {
-					"type": ["string", "null"],
+					"type": "string",
+					"pattern": "^([0-9.]+|\\[[0-9A-Fa-f:.%]+\\]):[0-9]+$",
 					"description": "The IP address and port to listen on.",
 					"default": null
 				},
@@ -637,7 +639,7 @@
 					"description": "It waits until the Turn ends."
 				}
 			],
-			"description": "What becomes of a message that is sent while a Turn runs."
+			"description": "What becomes of a Pending message, which is sent while a Turn runs."
 		},
 		"DefaultModel": {
 			"type": "object",

@@ -141,12 +141,15 @@ impl Registry {
             .collect()
     }
 
+    /// The section with the setting `key` in `table`, if there is one.
+    pub(super) fn entry(&self, table: Option<&str>, key: &str) -> Option<&Entry> {
+        let mut entries = self.entries.iter();
+        entries.find(|entry| entry.table == table && entry.keys.contains_key(key))
+    }
+
     /// Who can have the setting `key` in `table`, if there is one.
     pub(super) fn scope(&self, table: Option<&str>, key: &str) -> Option<Scope> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.table == table)
-            .find_map(|entry| entry.keys.get(key).copied())
+        self.entry(table, key)?.keys.get(key).copied()
     }
 }
 

@@ -1,6 +1,7 @@
 //! From the text of a `steady.toml` to the settings that apply.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::Range;
 
 use serde_ignored::Path;
@@ -27,38 +28,35 @@ impl Registry {
             None => Table::new(),
         };
         let mut overrides = loader.take_overrides(&mut environment)?;
+        let mut environment = Layer {
+            key: None,
+            table: environment,
+        };
 
-        loader.rename(&mut environment, "");
-        loader.inspect(&environment, None)?;
-        for (repo_path, table) in &mut overrides {
+        loader.rename(&mut environment)?;
+        loader.inspect(&environment)?;
+        for (repo_path, layer) in &mut overrides {
             if !projects.contains(repo_path) {
                 let repo_path = repo_path.clone();
                 loader
                     .warnings
                     .push(Warning::UnmatchedProject { repo_path });
             }
-            let prefix = under(PROJECTS, repo_path);
-            loader.rename(table, &prefix);
-            loader.inspect(table, Some(&prefix))?;
+            loader.rename(layer)?;
+            loader.inspect(layer)?;
         }
 
         let values = loader.values(&environment, None)?;
         let projects = overrides
-            .iter()
-            .map(|(repo_path, table)| {
-                let project = (under(PROJECTS, repo_path), table);
-                Ok((
-                    repo_path.clone(),
-                    loader.values(&environment, Some(project))?,
-                ))
-            })
+            .into_iter()
+            .map(|(repo_path, layer)| Ok((repo_path, loader.values(&environment, Some(&layer))?)))
             .collect::<Result<_, _>>()?;
         let profiles = profiles
             .iter()
             .map(|(slug, item)| {
-                let prefix = under(PROFILES, slug);
-                let table = loader.table(prefix.trim_end_matches('.'), item)?;
-                let profile = loader.parse(&prefix, |unknown| parse(table, unknown))?;
+                let key = dotted(PROFILES, slug);
+                let table = loader.table(&key, item)?;
+                let profile = loader.parse(&format!("{key}."), |unknown| parse(table, unknown))?;
                 Ok((slug.to_owned(), profile))
             })
             .collect::<Result<_, _>>()?;
@@ -71,9 +69,63 @@ impl Registry {
     }
 }
 
-/// What the keys under `name` in `table` start with.
-fn under(table: &str, name: &str) -> String {
-    format!("{table}.{}.", Key::new(name))
+/// The key of `name` in `table`, as TOML writes it.
+fn dotted(table: &str, name: &str) -> String {
+    format!("{table}.{}", Key::new(name))
+}
+
+/// The settings that one scope has in the file.
+struct Layer {
+    /// The key of a Project's overrides, or `None` for the Environment's settings.
+    key: Option<String>,
+    table: Table,
+}
+
+impl Layer {
+    /// What the file calls `path` in this layer.
+    fn name(&self, path: impl fmt::Display) -> String {
+        match &self.key {
+            Some(key) => format!("{key}.{path}"),
+            None => path.to_string(),
+        }
+    }
+
+    /// The value of `key` in `table`, or in the layer itself.
+    fn get(&self, table: Option<&str>, key: &str) -> Option<&Item> {
+        match table {
+            Some(table) => self.table.get(table)?.as_table_like()?.get(key),
+            None => self.table.get(key),
+        }
+    }
+
+    /// Takes the value at `path` out, and its table with it when that is then empty.
+    fn remove(&mut self, path: KeyPath) -> Option<Item> {
+        let Some(name) = path.table else {
+            return self.table.remove(path.key);
+        };
+        let table = self.table.get_mut(name)?.as_table_like_mut()?;
+        let item = table.remove(path.key)?;
+        if table.is_empty() {
+            self.table.remove(name);
+        }
+        Some(item)
+    }
+
+    /// Puts `item` at `path`. It does nothing when something else is where its table would be,
+    /// which is a mistake that [`Loader::inspect`] finds.
+    fn insert(&mut self, path: KeyPath, item: Item) {
+        let table: Option<&mut dyn TableLike> = match path.table {
+            Some(table) => self
+                .table
+                .entry(table)
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_like_mut(),
+            None => Some(&mut self.table),
+        };
+        if let Some(table) = table {
+            table.insert(path.key, item);
+        }
+    }
 }
 
 /// Loads one file.
@@ -101,14 +153,14 @@ impl Loader<'_> {
         Ok(table)
     }
 
-    /// Takes the Projects' overrides out of the Environment's settings, by their paths. The other
-    /// keys in `projects` stay there.
+    /// Takes the Projects' overrides out of the Environment's settings, by the paths of their
+    /// repositories. The other keys in `projects` stay there.
     fn take_overrides(
         &self,
         environment: &mut Table,
-    ) -> Result<Vec<(String, Table)>, SettingsError> {
+    ) -> Result<BTreeMap<String, Layer>, SettingsError> {
         let Some(item) = environment.get(PROJECTS) else {
-            return Ok(Vec::new());
+            return Ok(BTreeMap::new());
         };
         let (overrides, others) = self
             .table(PROJECTS, item)?
@@ -118,67 +170,92 @@ impl Loader<'_> {
         overrides
             .into_iter()
             .map(|(repo_path, item)| {
-                let key = under(PROJECTS, &repo_path);
-                let table = self.table(key.trim_end_matches('.'), &item)?;
-                Ok((repo_path, table))
+                let key = dotted(PROJECTS, &repo_path);
+                let table = self.table(&key, &item)?;
+                let key = Some(key);
+                Ok((repo_path, Layer { key, table }))
             })
             .collect()
     }
 
     /// Gives the keys in `layer` that have an old name their new one.
-    fn rename(&mut self, layer: &mut Table, prefix: &str) {
+    fn rename(&mut self, layer: &mut Layer) -> Result<(), SettingsError> {
         for &(old, new) in &self.registry.renames {
-            let Some(item) = remove(layer, old) else {
+            let Some(item) = layer.remove(old) else {
                 continue;
             };
-            let key = format!("{prefix}{old}");
-            let warning = if find(layer, new.table, new.key).is_some() {
-                let new = format!("{prefix}{new}");
-                Warning::ReplacedKey { key, new }
-            } else {
-                insert(layer, new, item);
-                let new = format!("{prefix}{new}");
-                Warning::RenamedKey { key, new }
-            };
-            self.warnings.push(warning);
+            let key = layer.name(old);
+            let new_key = layer.name(new);
+            self.warnings
+                .push(if layer.get(new.table, new.key).is_some() {
+                    self.check(new.table, new.key, &item)?;
+                    Warning::ReplacedKey { key, new: new_key }
+                } else {
+                    layer.insert(new, item);
+                    Warning::RenamedKey { key, new: new_key }
+                });
         }
+        Ok(())
     }
 
-    /// Warns of the keys in `layer` that do nothing there. It is the Environment's settings, or
-    /// one Project's overrides, whose keys start with `project`.
-    fn inspect(&mut self, layer: &Table, project: Option<&str>) -> Result<(), SettingsError> {
-        let prefix = project.unwrap_or_default();
+    /// Warns of the keys in `layer` that do nothing there.
+    fn inspect(&mut self, layer: &Layer) -> Result<(), SettingsError> {
         let tables = self.registry.tables();
-        for (name, item) in layer {
+        for (name, item) in &layer.table {
             if !tables.contains(name) {
-                self.inspect_key(None, name, prefix, project.is_some());
+                self.inspect_key(layer, None, name, item)?;
                 continue;
             }
-            for (key, _) in &self.table(&format!("{prefix}{name}"), item)? {
-                let prefix = format!("{prefix}{name}.");
-                self.inspect_key(Some(name), key, &prefix, project.is_some());
+            for (key, item) in &self.table(&layer.name(name), item)? {
+                self.inspect_key(layer, Some(name), key, item)?;
             }
         }
         Ok(())
     }
 
-    fn inspect_key(&mut self, table: Option<&str>, key: &str, prefix: &str, in_project: bool) {
-        let scope = self.registry.scope(table, key);
-        let key = format!("{prefix}{}", Key::new(key));
-        self.warnings.push(match scope {
-            None => Warning::UnknownKey { key },
-            Some(Scope::Environment) if in_project => Warning::EnvironmentOnly { key },
-            Some(Scope::ProjectOnly) if !in_project => Warning::ProjectOnly { key },
-            Some(_) => return,
+    fn inspect_key(
+        &mut self,
+        layer: &Layer,
+        table: Option<&str>,
+        key: &str,
+        item: &Item,
+    ) -> Result<(), SettingsError> {
+        let name = layer.name(match table {
+            Some(table) => dotted(table, key),
+            None => Key::new(key).to_string(),
         });
+        let in_project = layer.key.is_some();
+        let warning = match self.registry.scope(table, key) {
+            None => Warning::UnknownKey { key: name },
+            Some(Scope::Environment) if in_project => Warning::EnvironmentOnly { key: name },
+            Some(Scope::ProjectOnly) if !in_project => Warning::ProjectOnly { key: name },
+            Some(_) => return Ok(()),
+        };
+        self.check(table, key, item)?;
+        self.warnings.push(warning);
+        Ok(())
     }
 
-    /// Reads every section: from the `environment`'s settings, or for a `project` from its
-    /// overrides and then those. A project comes with what its keys start with.
+    /// Refuses the file when `item`, which is ignored, is not a value that the setting `key` in
+    /// `table` can have. There may be no such setting.
+    fn check(&self, table: Option<&str>, key: &str, item: &Item) -> Result<(), SettingsError> {
+        let Some(entry) = self.registry.entry(table, key) else {
+            return Ok(());
+        };
+        let mut section = Table::new();
+        section.insert(key, item.clone());
+        match (entry.parse)(section, &mut |_| {}) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(self.refuse(error.span(), error.message())),
+        }
+    }
+
+    /// Reads every section: from the `environment`, or for a `project` from its overrides and
+    /// then the `environment`.
     fn values(
         &mut self,
-        environment: &Table,
-        project: Option<(String, &Table)>,
+        environment: &Layer,
+        project: Option<&Layer>,
     ) -> Result<Values, SettingsError> {
         let registry = self.registry;
         let mut values = Values::new();
@@ -187,13 +264,12 @@ impl Loader<'_> {
             let mut inherited = BTreeSet::new();
             for (key, scope) in &entry.keys {
                 let overriding = project
-                    .as_ref()
                     .filter(|_| *scope != Scope::Environment)
-                    .and_then(|(_, table)| find(table, entry.table, key));
+                    .and_then(|project| project.get(entry.table, key));
                 let item = match overriding {
                     Some(item) => item,
                     None if *scope == Scope::ProjectOnly => continue,
-                    None => match find(environment, entry.table, key) {
+                    None => match environment.get(entry.table, key) {
                         Some(item) => item,
                         None => continue,
                     },
@@ -203,13 +279,10 @@ impl Loader<'_> {
                 }
                 section.insert(key, item.clone());
             }
-            let mut prefix = project
-                .as_ref()
-                .map_or_else(String::new, |(prefix, _)| prefix.clone());
-            if let Some(table) = entry.table {
-                prefix.push_str(table);
-                prefix.push('.');
-            }
+            let prefix = project.unwrap_or(environment).name(match entry.table {
+                Some(table) => format!("{table}."),
+                None => String::new(),
+            });
             let value = self.parse(&prefix, |unknown| {
                 (entry.parse)(section, &mut |path| {
                     // It was warned of already, among the Environment's settings.
@@ -254,40 +327,4 @@ fn names(path: &Path<'_>) -> Vec<String> {
     let mut names = names(parent);
     names.push(name);
     names
-}
-
-/// The value of `key` in the `table` of `layer`, or in `layer` itself.
-fn find<'a>(layer: &'a Table, table: Option<&str>, key: &str) -> Option<&'a Item> {
-    match table {
-        Some(table) => layer.get(table)?.as_table_like()?.get(key),
-        None => layer.get(key),
-    }
-}
-
-/// Takes the value at `path` out of `layer`, and its table with it when that is then empty.
-fn remove(layer: &mut Table, path: KeyPath) -> Option<Item> {
-    let Some(name) = path.table else {
-        return layer.remove(path.key);
-    };
-    let table = layer.get_mut(name)?.as_table_like_mut()?;
-    let item = table.remove(path.key)?;
-    if table.is_empty() {
-        layer.remove(name);
-    }
-    Some(item)
-}
-
-/// Puts `item` at `path` in `layer`. It does nothing when something else is where its table
-/// would be, which is a mistake that [`Loader::inspect`] finds.
-fn insert(layer: &mut Table, path: KeyPath, item: Item) {
-    let table: Option<&mut dyn TableLike> = match path.table {
-        Some(table) => layer
-            .entry(table)
-            .or_insert_with(|| Item::Table(Table::new()))
-            .as_table_like_mut(),
-        None => Some(layer),
-    };
-    if let Some(table) = table {
-        table.insert(path.key, item);
-    }
 }

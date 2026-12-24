@@ -65,7 +65,7 @@ impl Section for Listen {
 #[serde(default)]
 pub struct Listener {
     /// The IP address and port to listen on.
-    #[schemars(with = "Option<String>")]
+    #[schemars(schema_with = "address_schema")]
     pub address: Option<SocketAddr>,
     /// The URL that Devices reach Steady at, such as an HTTPS proxy's. Pairing links have it.
     pub public_url: Option<String>,
@@ -103,7 +103,14 @@ fn listener<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Listener, D::E
 
 fn listener_schema(generator: &mut SchemaGenerator) -> Schema {
     let table = generator.subschema_for::<Listener>();
-    json_schema!({ "anyOf": [{ "type": "string" }, table] })
+    json_schema!({ "anyOf": [address_schema(generator), table] })
+}
+
+fn address_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "string",
+        "pattern": r"^([0-9.]+|\[[0-9A-Fa-f:.%]+\]):[0-9]+$",
+    })
 }
 
 /// The web UI and other browser clients.
@@ -178,7 +185,7 @@ impl Section for Terminal {
     const TABLE: Option<&'static str> = Some("terminal");
 }
 
-/// Adding a Project.
+/// Cloning a repository to make it a Project.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ProjectClones {
@@ -255,7 +262,7 @@ impl Default for Git {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Threads {
-    /// What becomes of a message that is sent while a Turn runs.
+    /// What becomes of a Pending message, which is sent while a Turn runs.
     pub follow_up: FollowUp,
     /// The Harness profile and model of a new Thread.
     #[schemars(extend("x-project" = "overridable"))]
@@ -292,7 +299,7 @@ fn access_level_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 choices! {
-    /// What becomes of a message that is sent while a Turn runs.
+    /// What becomes of a Pending message, which is sent while a Turn runs.
     FollowUp {
         /// The agent gets it at once, where its Harness can do that.
         Steer,
@@ -617,7 +624,7 @@ pub struct Profile {
     /// Antigravity's API key.
     #[schemars(extend("x-sensitive" = true))]
     pub api_key: Option<SecretValue>,
-    /// The id of the sign-in method that an ACP agent is asked for.
+    /// The id of the sign-in method that an ACP Harness is asked for.
     pub auth_method_id: Option<String>,
     /// Whose usage it counts as.
     pub usage: ProfileUsage,

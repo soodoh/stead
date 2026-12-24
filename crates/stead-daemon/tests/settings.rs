@@ -11,9 +11,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use stead_daemon::settings::sections::{
     AgyAuth, AnsiColor, Archive, DefaultModel, EnvironmentIdentity, FollowUp, Git, KeepAwake,
-    Listen, Log, LogLevel, NewWorkspace, NotificationKind, Notifications, OptionValue,
-    ProjectRoots, Refine, SecretReference, SecretValue, Span, TextGeneration, Threads, Titles,
-    Usage, Web, WebhookFormat, Worktree,
+    Listen, Log, LogLevel, NewWorkspace, NotificationKind, Notifications, OptionValue, Profile,
+    ProfileUsage, ProjectClones, ProjectRoots, Refine, SecretReference, SecretValue, Span,
+    Terminal, TextGeneration, Threads, Titles, Usage, Web, WebhookFormat, Worktree,
 };
 use stead_daemon::settings::{Registry, Section, Settings, SettingsError, registry};
 use stead_harness::AccessLevel;
@@ -148,7 +148,7 @@ fn a_project_replaces_a_whole_setting_even_when_that_is_a_table() {
 }
 
 #[test]
-fn every_section_and_profile_key_is_read() {
+fn the_settings_of_the_environment_are_read() {
     let settings = load(
         r#"
         listen = "0.0.0.0:7333"
@@ -160,6 +160,15 @@ fn every_section_and_profile_key_is_read() {
 
         [web]
         allowed_origins = ["https://stead.example"]
+
+        [terminal]
+        shell = "/bin/fish"
+
+        [project]
+        clone_dir = "/clones"
+
+        [worktree]
+        dir = "/worktrees"
 
         [[projects.roots]]
         path = "/code"
@@ -182,16 +191,6 @@ fn every_section_and_profile_key_is_read() {
         format = "ntfy"
         headers = { Authorization = { env = "NTFY_TOKEN" }, X-Tag = "stead" }
         delay = "2m"
-
-        [profiles.work]
-        harness = "agy"
-        name = "Work"
-        color = "bright_blue"
-        enabled = false
-        env = { HTTPS_PROXY = "http://proxy", TOKEN = { env = "WORK_TOKEN" } }
-        auth_method = "api_key"
-        api_key = { secret = "agy" }
-        usage.account = "work"
         "#,
     );
     assert_eq!(warnings(&settings), [""; 0]);
@@ -203,6 +202,12 @@ fn every_section_and_profile_key_is_read() {
     assert_eq!(environment.icon.as_deref(), Some("D"));
     let origins = &settings.get::<Web>().allowed_origins;
     assert_eq!(origins, &["https://stead.example"]);
+    let shell = settings.get::<Terminal>().shell.as_deref();
+    assert_eq!(shell, Some("/bin/fish"));
+    let clone_dir = settings.get::<ProjectClones>().clone_dir.as_deref();
+    assert_eq!(clone_dir, Some("/clones"));
+    let dir = settings.get::<Worktree>().dir.as_deref();
+    assert_eq!(dir, Some("/worktrees"));
 
     let [code, work] = &settings.get::<ProjectRoots>().roots[..] else {
         panic!("there are two roots");
@@ -211,8 +216,6 @@ fn every_section_and_profile_key_is_read() {
     assert_eq!((work.path.as_str(), work.depth), ("/work", 3));
     assert_eq!(work.exclude, ["old", "*/vendor"]);
 
-    let secret = |name: &str| SecretValue::Reference(SecretReference::Secret(name.to_owned()));
-    let env = |name: &str| SecretValue::Reference(SecretReference::Env(name.to_owned()));
     let source = &settings.get::<Usage>().sources["proxy"];
     assert_eq!(source.headers["Authorization"], secret("proxy"));
     assert_eq!(source.interval.0, Duration::from_secs(3600));
@@ -228,15 +231,78 @@ fn every_section_and_profile_key_is_read() {
     assert_eq!(webhook.kinds, kinds);
     assert_eq!(webhook.delay, Some(Span::from_secs(120)));
     assert!(!webhook.include_snippet);
+}
 
-    let profile = &settings.profiles()["work"];
-    assert_eq!(profile.harness.as_deref(), Some("agy"));
-    assert_eq!(profile.color, Some(AnsiColor::BrightBlue));
-    assert!(!profile.enabled);
-    assert_eq!(profile.env["TOKEN"], env("WORK_TOKEN"));
-    assert_eq!(profile.auth_method, Some(AgyAuth::ApiKey));
-    assert_eq!(profile.api_key, Some(secret("agy")));
-    assert_eq!(profile.usage.account.as_deref(), Some("work"));
+/// `{ secret = "<name>" }`.
+fn secret(name: &str) -> SecretValue {
+    SecretValue::Reference(SecretReference::Secret(name.to_owned()))
+}
+
+/// `{ env = "<name>" }`.
+fn env(name: &str) -> SecretValue {
+    SecretValue::Reference(SecretReference::Env(name.to_owned()))
+}
+
+#[test]
+fn a_harness_profile_is_read() {
+    let settings = load(
+        r#"
+        [profiles.work]
+        harness = "agy"
+        name = "Work"
+        color = "bright_blue"
+        enabled = false
+        binary_path = "/opt/agy"
+        args = ["--verbose"]
+        env = { HTTPS_PROXY = "http://proxy", TOKEN = { env = "WORK_TOKEN" } }
+        home = "/home/me/.agy-work"
+        custom_models = ["custom"]
+        hidden_models = ["old"]
+        model_order = ["new", "custom"]
+        favorite_models = ["new"]
+        auth_method = "api_key"
+        gcp_project = "stead"
+        gcp_location = "europe-west1"
+        api_key = { secret = "agy" }
+        auth_method_id = "oauth"
+        usage.account = "me"
+
+        [profiles.claude]
+        "#,
+    );
+    assert_eq!(warnings(&settings), [""; 0]);
+    let expected = Profile {
+        harness: Some("agy".to_owned()),
+        name: Some("Work".to_owned()),
+        color: Some(AnsiColor::BrightBlue),
+        enabled: false,
+        binary_path: Some("/opt/agy".to_owned()),
+        args: vec!["--verbose".to_owned()],
+        env: [
+            (
+                "HTTPS_PROXY".to_owned(),
+                SecretValue::Plain("http://proxy".to_owned()),
+            ),
+            ("TOKEN".to_owned(), env("WORK_TOKEN")),
+        ]
+        .into(),
+        home: Some("/home/me/.agy-work".to_owned()),
+        custom_models: vec!["custom".to_owned()],
+        hidden_models: vec!["old".to_owned()],
+        model_order: vec!["new".to_owned(), "custom".to_owned()],
+        favorite_models: vec!["new".to_owned()],
+        auth_method: Some(AgyAuth::ApiKey),
+        gcp_project: Some("stead".to_owned()),
+        gcp_location: Some("europe-west1".to_owned()),
+        api_key: Some(secret("agy")),
+        auth_method_id: Some("oauth".to_owned()),
+        usage: ProfileUsage {
+            account: Some("me".to_owned()),
+        },
+    };
+    assert_eq!(settings.profiles()["work"], expected);
+    let bare = &settings.profiles()["claude"];
+    assert_eq!((bare.enabled, &bare.harness), (true, &None));
 }
 
 #[test]
@@ -435,6 +501,18 @@ fn a_mistake_anywhere_refuses_the_whole_file_and_says_where_it_is() {
             2,
             "[profiles.work]\ncolor = \"mauve\"",
             "unknown variant `mauve`",
+        ),
+        // These do nothing where they are, but still have to be good.
+        (1, "worktree.setup_command = 3", "invalid type: integer"),
+        (
+            1,
+            "projects.\"/a\".log.level = \"loud\"",
+            "unknown variant `loud`",
+        ),
+        (
+            2,
+            "archive.after_days = 1\nsettle.after_days = \"x\"",
+            "invalid type",
         ),
     ] {
         let error = refused(text);
