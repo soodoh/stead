@@ -283,6 +283,29 @@ const EMPTY_INDEX: EnvironmentIndexCacheSnapshot = {
 };
 
 /**
+ * The subscription furthest along its stream: of those in the first one's epoch, the one with
+ * the highest seq. Seqs from two epochs can't be compared.
+ */
+function furthestAlong(
+	states: Iterable<EnvironmentIndexState>,
+): EnvironmentIndexState | undefined {
+	let best: EnvironmentIndexState | undefined;
+	for (const state of states) {
+		if (state.cursor === undefined) {
+			continue;
+		}
+		if (
+			best?.cursor === undefined ||
+			(state.cursor.epoch === best.cursor.epoch &&
+				state.cursor.seq > best.cursor.seq)
+		) {
+			best = state;
+		}
+	}
+	return best;
+}
+
+/**
  * In-memory synced cache of the Environment index with the same `ExternalStore` interface as
  * `ThreadLogCache`. A kind's map keeps its reference until one of its records changes or a
  * new snapshot replaces them all, so `getSnapshot().records.get(kind)` suits
@@ -320,8 +343,8 @@ export class EnvironmentIndexCache
 	}
 
 	/**
-	 * Removes a subscription from the cache; falls back to another one, and is empty when
-	 * none is left.
+	 * Removes a subscription from the cache; falls back to the one furthest along, and is
+	 * empty when none holds a snapshot.
 	 */
 	removeSubscription(subscriptionId: SubscriptionId): void {
 		if (this.subscriptions.delete(subscriptionId)) {
@@ -337,9 +360,7 @@ export class EnvironmentIndexCache
 		let state =
 			this.shown !== undefined ? this.subscriptions.get(this.shown) : undefined;
 		if (state?.cursor === undefined) {
-			state = [...this.subscriptions.values()].find(
-				(other) => other.cursor !== undefined,
-			);
+			state = furthestAlong(this.subscriptions.values());
 		}
 		this.shown = state?.subscriptionId;
 		const next =

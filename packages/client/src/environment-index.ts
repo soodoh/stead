@@ -5,8 +5,9 @@ import type {
 } from "./generated/protocol.ts";
 
 /**
- * The records of the Environment index, by kind and then key. A change makes a new map for
- * the records as a whole and for the kind it touches, so every other kind keeps its map.
+ * The records of the Environment index, by kind and then key. The maps are in no particular
+ * order; `listIndexRecords` sorts them. A change makes a new map for the records as a whole
+ * and for the kind it touches, so every other kind keeps its map.
  */
 export type IndexRecords = ReadonlyMap<string, ReadonlyMap<string, JsonValue>>;
 

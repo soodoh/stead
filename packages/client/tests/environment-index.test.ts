@@ -106,14 +106,14 @@ function sendChange(
 	});
 }
 
-/** The values of one kind, as a UI would list them from the store snapshot. */
+/** The values of one kind, as a UI would list them from the cache snapshot. */
 function listed(client: Client, kind: string) {
 	return Object.fromEntries(
 		client.environmentIndex.getSnapshot().records.get(kind) ?? [],
 	);
 }
 
-describe("Environment index store", () => {
+describe("Environment index cache", () => {
 	test("lists Threads and Needs you records from its snapshot", () => {
 		const { client, accept } = connect();
 		const steady = accept();
@@ -150,7 +150,7 @@ describe("Environment index store", () => {
 		client.close();
 	});
 
-	test("matches the server after resuming from its cursor", () => {
+	test("matches Steady after resuming from its cursor", () => {
 		const { client, accept } = connect();
 		const first = accept();
 		client.subscribeEnvironmentIndex();
@@ -169,7 +169,7 @@ describe("Environment index store", () => {
 		};
 		sendChange(second, 4, rename);
 		sendChange(second, 5, { type: "delete", kind: "thread", key: "t2" });
-		// A change the store already holds, sent again, changes nothing.
+		// A change the cache already holds, sent again, changes nothing.
 		const resumed = client.environmentIndex.getSnapshot();
 		sendChange(second, 4, rename);
 
@@ -199,7 +199,7 @@ describe("Environment index store", () => {
 		client.close();
 	});
 
-	test("never steps back with two subscriptions, and empties once both end", () => {
+	test("keeps to one of two subscriptions while it lasts, and empties once both end", () => {
 		const { client, accept } = connect();
 		const steady = accept();
 		const first = client.subscribeEnvironmentIndex();
@@ -219,10 +219,31 @@ describe("Environment index store", () => {
 		client.close();
 	});
 
-	test("forgets a subscription that Steady refused", () => {
+	test("falls back to the subscription that is furthest along", () => {
 		const { client, accept } = connect();
 		const steady = accept();
+		const shown = client.subscribeEnvironmentIndex();
+		sendSnapshot(steady, 5, [addDocs], shown);
+		const behind = client.subscribeEnvironmentIndex();
+		sendSnapshot(steady, 3, [fixAuth, addDocs], behind);
+		const current = client.subscribeEnvironmentIndex();
+		sendSnapshot(steady, 5, [addDocs], current);
+
+		client.unsubscribe(shown);
+
+		expect(client.environmentIndex.getSnapshot().cursor?.seq).toBe(5);
+		expect(listed(client, "thread")).toEqual({ t2: { title: "Add docs" } });
+		client.close();
+	});
+
+	test("empties when Steady refuses to resume the subscription", () => {
+		const { client, accept } = connect();
+		const first = accept();
 		client.subscribeEnvironmentIndex();
+		sendSnapshot(first, 3, [fixAuth]);
+		first.close();
+
+		const steady = accept();
 		const { id } = subscribeRequest(steady);
 		steady.sendJson({
 			type: "response",
@@ -231,6 +252,7 @@ describe("Environment index store", () => {
 		});
 
 		expect(client.environmentIndex.getSnapshot().cursor).toBeUndefined();
+		expect(client.environmentIndex.getSnapshot().records.size).toBe(0);
 		client.close();
 	});
 });
