@@ -125,6 +125,7 @@ impl Progress {
     /// count for [`committed`](Self::committed).
     pub fn next(&self, transaction: &Connection) -> rusqlite::Result<u64> {
         let commits = self.last.commits + 1;
+        // The key is from before there was an index, whose changes count too.
         set(transaction, "log_commits", &commits.to_string())?;
         Ok(commits)
     }

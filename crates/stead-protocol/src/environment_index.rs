@@ -23,7 +23,7 @@ pub const INDEX_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The most bytes a record may take as JSON. The 1 KiB below [`MAX_FRAME_LEN`] is more than the
 /// frame around it takes up. A record is never cut short, because only its kind knows its shape,
-/// so whoever writes the kind keeps it below this.
+/// so whoever writes the kind keeps it within this.
 pub const MAX_RECORD_LEN: usize = MAX_FRAME_LEN - 1024;
 
 /// One record of the Environment index.

@@ -42,11 +42,15 @@ impl Publisher {
     /// Has the Steady behind `client` make `changes`.
     #[track_caller]
     fn publish(&self, client: &Client, changes: impl IntoIterator<Item = IndexChange>) {
-        assert_eq!(self.refused(client, changes), 0);
+        assert_eq!(self.publish_counting_refused(client, changes), 0);
     }
 
     /// Like [`publish`](Self::publish), but returns how many of `changes` were refused.
-    fn refused(&self, client: &Client, changes: impl IntoIterator<Item = IndexChange>) -> u64 {
+    fn publish_counting_refused(
+        &self,
+        client: &Client,
+        changes: impl IntoIterator<Item = IndexChange>,
+    ) -> u64 {
         *self.changes.lock().unwrap() = changes.into_iter().collect();
         said(outcome(client, client.request(RequestBody::TestIncrement)))
     }
@@ -308,6 +312,16 @@ fn a_client_that_missed_nothing_resumes_however_long_it_was_away() {
     assert_eq!(next_change(&away.client), (away.at(2), live));
 }
 
+/// How the publisher's Steady runs while its clock is `by` ahead of the home's.
+fn options_ahead(home: &Home, publisher: &Publisher, by: Duration) -> Options {
+    let clock = home.options().clock;
+    let by = i64::try_from(by.as_millis()).unwrap();
+    Options {
+        clock: Arc::new(move || Timestamp::from_unix_millis(clock().unix_millis() + by).unwrap()),
+        ..publisher.options(home)
+    }
+}
+
 // The session itself refuses to resume through a change that is too old. So only a clock that
 // was wrong for a while shows that Steady no longer has it.
 #[test]
@@ -318,15 +332,7 @@ fn changes_older_than_7_days_are_pruned() {
     let (writer, _) = home.connect();
     publisher.publish(&writer, [upsert("test_thread", "second", json!(2))]);
     drop(steady);
-    let wrong_clock = Home::options(&home).clock;
-    let later = move || {
-        let millis = wrong_clock().unix_millis() + i64::try_from(WEEK.as_millis()).unwrap();
-        Timestamp::from_unix_millis(millis).unwrap()
-    };
-    let steady = home.start(Options {
-        clock: Arc::new(later),
-        ..publisher.options(&home)
-    });
+    let steady = home.start(options_ahead(&home, &publisher, WEEK));
     publisher.publish(&writer, [upsert("test_thread", "third", json!(3))]);
     drop(steady);
 
@@ -337,6 +343,26 @@ fn changes_older_than_7_days_are_pruned() {
     let expected = [("first", 1), ("second", 2), ("third", 3)]
         .map(|(key, value)| record("test_thread", key, json!(value)));
     assert_eq!(records, IndexRecords::from_iter(expected));
+}
+
+// Such a change would otherwise keep every later one until its own date is 7 days past.
+#[test]
+fn a_change_from_a_clock_far_ahead_does_not_hold_up_pruning() {
+    let home = Home::new();
+    let publisher = Publisher::default();
+    let (away, steady) = Away::leave(&home, &publisher);
+    let (writer, _) = home.connect();
+    drop(steady);
+    let steady = home.start(options_ahead(&home, &publisher, 500 * WEEK));
+    publisher.publish(&writer, [upsert("test_thread", "second", json!(2))]);
+    drop(steady);
+
+    let _steady = home.start(publisher.options(&home));
+    publisher.publish(&writer, [upsert("test_thread", "third", json!(3))]);
+    away.return_home();
+    let (cursor, records) = next_snapshot(&away.client);
+    assert_eq!(cursor, away.at(3));
+    assert_eq!(records.get("test_thread", "second"), Some(&json!(2)));
 }
 
 #[test]
@@ -394,7 +420,7 @@ fn a_record_too_large_to_send_is_refused_and_the_largest_arrives() {
     let (_, cursor, _) = subscribe(&viewer);
 
     let too_large = upsert_of_len("a", MAX_RECORD_LEN + 1);
-    assert_eq!(publisher.refused(&writer, [too_large]), 1);
+    assert_eq!(publisher.publish_counting_refused(&writer, [too_large]), 1);
     let largest = upsert_of_len("b", MAX_RECORD_LEN);
     publisher.publish(&writer, [largest.clone()]);
     // The viewer is still connected, and the refused record changed nothing.

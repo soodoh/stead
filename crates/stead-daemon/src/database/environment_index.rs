@@ -82,14 +82,18 @@ fn add_change(
     )?
     .execute(params![now.unix_millis(), kind, key, value])?;
     // Only up to the first change that is newer: the clock may have stepped back, and a change
-    // must not go before an older one. The change just added is newer, so it always stays.
+    // must not go before an older one. One from a clock that was more than that far ahead
+    // doesn't count, or nothing after it would go until its date is past. The change just added
+    // is newer, so it always stays.
+    let now = now.unix_millis();
     let retention = i64::try_from(INDEX_RETENTION.as_millis()).expect("7 days fit");
     tx.prepare_cached(
         "DELETE FROM index_changes WHERE seq < (
-             SELECT seq FROM index_changes WHERE recorded_at > ?1 ORDER BY seq LIMIT 1
+             SELECT seq FROM index_changes WHERE recorded_at > ?1 AND recorded_at < ?2
+             ORDER BY seq LIMIT 1
          )",
     )?
-    .execute([now.unix_millis() - retention])?;
+    .execute([now - retention, now + retention])?;
     tx.changes.index = true;
     Ok(())
 }

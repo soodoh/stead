@@ -298,7 +298,7 @@ impl Requests for Say {
     }
 }
 
-/// Counts `left` down by one, unless there are none left.
+/// Counts `left` down by one, and returns whether there was one left.
 pub fn take_one(left: &AtomicUsize) -> bool {
     left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
         left.checked_sub(1)
