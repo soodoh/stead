@@ -15,6 +15,8 @@
 //! reader in the `READERS` list of `tests/readers.rs`, which runs those checks on its pinned
 //! sessions and fails while a reader is missing. The tests of each reader should also call them
 //! on handwritten sessions, and cover each case below that the reader's Harness can write.
+//! Where the machine has a home for that Harness, run `examples/session_check.rs` on it, and turn
+//! each quirk it finds into a made-up test case.
 //!
 //! ## Turns
 //!
