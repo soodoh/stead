@@ -608,7 +608,7 @@ pub enum EventKind {
         cache_write_tokens: u64,
         /// Output tokens, with reasoning.
         output_tokens: u64,
-        /// The Harness's name for the model that ran the Turn.
+        /// The Harness's name for the model that ran the Turn, or empty when it doesn't say.
         model: String,
         /// What the Turn cost, when the Harness reports it.
         #[serde(default, skip_serializing_if = "Option::is_none")]

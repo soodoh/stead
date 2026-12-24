@@ -121,6 +121,8 @@ agy speaks ACP v1 only.
 ## opencode
 
 - **Sessions:** 2.x's import of a 1.x step keeps `finish`, adds no `error`, keeps a failed call's message and end time, sets the step's `time.completed` from when its row was last written, and writes no `idle` rows. **[docs]** 2.6.7
+- **Sessions:** 2.x's import makes a 1.x user message of only synthetic text a `synthetic` row with the same id and creation time, and gives one that has other text too a `user` row with a `synthetic` row after it. It keeps 1.x's tables and writes them no more, so what 2.x makes itself, a fork's copies among them, has no row there. **[docs]** 2.6.7
+- **Sessions:** a 1.x fork writes the messages it copies as new rows. They keep the original's creation and completion times, but each row's `time_updated` is when it forked. **[docs]** 1.19.6
 - **Sessions:** 2.x fails a step that it stops for a declined permission or a dismissed question with an `aborted` error. A declined call's error is "The user declined this tool call", but a dismissed question keeps 1.x's words. **[docs]** 2.6.7
 - **Permissions:** 1.x's `opencode run` without `--auto` rejects every permission request. **[tested]** 1.19.6
 - **Background work:** 1.x's `task` tool runs in the background only with `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`. **[docs]** 1.19.6
@@ -128,6 +130,7 @@ agy speaks ACP v1 only.
 - **Background work:** in 1.x, a background Subagent's report is a user message of synthetic text that begins `<task id=`, and it starts a new Turn in an idle session. **[tested]** 1.19.6
 - **Background work:** in 1.x, a report that arrives during a step is answered by a later step of the same Turn, unless that step stops opencode. **[docs]** 1.19.6
 - **Background work:** in 1.x, a prompt sent during a run joins that run. If a step stops opencode first, nothing answers the prompt, and a later report starts a new run. **[docs]** 1.19.6
+- **Background work:** 2.x words its own background reports as `synthetic` rows that begin `<background-result`, not `<task id=`. **[docs]** 2.6.7
 - **Subagents:** in 1.x, a rejected call in a foreground Subagent fails the parent's `task` call, and the parent goes on. A `task` call that opencode was killed in stays `running` for good. **[tested]** 1.19.6
 
 ## Generic ACP
@@ -139,6 +142,11 @@ agy speaks ACP v1 only.
 - **Questions:** forms may never ask for secrets. **[docs]**
 - **Turns:** v2 reports `running`, `idle` and a `background` list, and work can start with no prompt. v1 defines none of this, so output can arrive after the prompt's response. **[docs]**
 - **Usage:** some older agents report totals for the whole session in `PromptResponse.usage`, which inflates each Turn's count. **[T3]**
+- **Usage:** `claude-agent-acp` and `codex-acp` leave cached tokens out of `inputTokens`, though ACP's proposal counts them in. Schema 1.26 drops `PromptResponse.usage` for a `token_usage` update per model call. **[docs]**
+- **Steering:** a v2 agent must take a prompt in any state, and either steers with it or holds it. Its answer only says that the message was added, and can come after the Turn's `idle`. **[docs]**
+- **Interrupts:** in v2, `session/cancel` covers the prompts sent before it that weren't added yet, and refuses them with `-32800`. A v1 agent should answer `cancelled`, but ACP's docs warn that an aborted call can surface as an error. **[docs]**
+- **Sessions:** in v2, a user message that the agent keeps has the same id after a resume. Other messages only should. **[docs]**
+- **Tools:** the input of a `pending` tool call may still be streaming. **[docs]**
 
 ### Particular agents
 
