@@ -2371,7 +2371,14 @@ fn import_an_overflow_compaction(
 ) {
     let part = json!({"type": "compaction", "auto": true, "overflow": true});
     send_part_in_1x(home, session, "compact", time, &part);
-    summarize_in_1x(home, session, ("summary", "compact"), time + 1, finish, error);
+    summarize_in_1x(
+        home,
+        session,
+        ("summary", "compact"),
+        time + 1,
+        finish,
+        error,
+    );
     if error.is_none() {
         let compaction = json!({"time": {"created": time}});
         add_to_2x(home, session, "compact", "compaction", time, &compaction);
@@ -2386,7 +2393,15 @@ fn an_imported_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() 
         let home = Home::recorded(V2);
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
-        keep_in_1x(&home, &main, "overflowed", time + 1, None, time + 5, time + 60);
+        keep_in_1x(
+            &home,
+            &main,
+            "overflowed",
+            time + 1,
+            None,
+            time + 5,
+            time + 60,
+        );
         say_in_2x(&home, &main, "first", time);
         let step = json!({"time": {"created": time + 1, "completed": time + 60}, "content": []});
         add_to_2x(&home, &main, "overflowed", "assistant", time + 1, &step);
@@ -2417,7 +2432,15 @@ fn an_imported_context_overflow_whose_compaction_wrote_no_summary_ends_its_turn(
         let home = Home::recorded(V2);
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
-        keep_in_1x(&home, &main, "overflowed", time + 1, None, time + 5, time + 60);
+        keep_in_1x(
+            &home,
+            &main,
+            "overflowed",
+            time + 1,
+            None,
+            time + 5,
+            time + 60,
+        );
         say_in_2x(&home, &main, "first", time);
         let step = json!({"time": {"created": time + 1, "completed": time + 60}, "content": []});
         add_to_2x(&home, &main, "overflowed", "assistant", time + 1, &step);

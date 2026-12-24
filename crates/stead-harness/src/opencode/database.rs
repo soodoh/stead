@@ -177,6 +177,11 @@ pub(super) enum ImportedStop {
 }
 
 impl Assistant {
+    /// Whether it ended and records no reason: neither a `finish` nor an error.
+    fn ended_without_a_reason(&self) -> bool {
+        self.completed_at.is_some() && self.finish.is_none() && self.error.is_none()
+    }
+
     /// When an imported step that stopped opencode ended.
     pub(super) fn imported_stop_at(&self) -> Option<i64> {
         match self.imported_stop? {
@@ -825,10 +830,7 @@ fn mark_cut_off(messages: &mut [Message]) {
         match &mut message.body {
             Body::OverflowCompaction => overflowed = true,
             Body::Assistant(step) => {
-                step.cut_off = !std::mem::take(&mut overflowed)
-                    && step.completed_at.is_some()
-                    && step.finish.is_none()
-                    && step.error.is_none();
+                step.cut_off = !std::mem::take(&mut overflowed) && step.ended_without_a_reason();
             }
             _ => {}
         }
@@ -892,11 +894,10 @@ fn completed_at(data: &Value) -> Option<i64> {
 /// 1.x stores a `!command` as a step that completed with neither `finish` nor `error` and holds
 /// only the shell call, and 2.x imports it in that shape. It reads as a 2.x shell command does,
 /// outside any Turn. A 1.x step of the model's can be left in that shape too, but it starts with
-/// `step-start`, so it never comes here, nor does its import while 1.x's rows are there.
-fn assistant(step: Assistant) -> Body {
-    if step.completed_at.is_some()
-        && step.finish.is_none()
-        && step.error.is_none()
+/// `step-start`, which `by_the_model` says of its row or, once imported, of the row 1.x keeps.
+fn assistant(step: Assistant, by_the_model: bool) -> Body {
+    if !by_the_model
+        && step.ended_without_a_reason()
         && let [Part::Tool(tool)] = step.parts.as_slice()
         && ["bash", "shell"].contains(&tool.name.as_str())
     {
@@ -992,24 +993,10 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_row: Option<V1Row>) 
                 // ends its Turn.
                 let turned_down_at = turned_down_at(&data, &parts);
                 let v1_end = v1_row.map(|row| V1End::of(row.ended));
-                // An end in 1.x's row shows that a step was imported, whatever stopped it. Without
-                // one, an error may be 2.x's own: it fails a step that it stops, also for a dismissed
-                // question, for which it keeps 1.x's words, and then writes a marker.
-                let recorded = matches!(v1_end, Some(V1End::Recorded));
-                let cut_off = recorded
-                    && !v1_row.is_some_and(|row| row.overflowed)
-                    && step.finish.is_none()
-                    && step.error.is_none();
-                let imported_stop = if recorded {
-                    stop_dated_by_1x(turned_down_at, step.error.is_some() || cut_off)
-                } else {
-                    (turned_down_at.is_some() && step.error.is_none())
-                        .then_some(ImportedStop::ByCall)
-                };
-                let step = Assistant {
+                let mut step = Assistant {
                     turned_down_at,
-                    imported_stop,
-                    cut_off,
+                    imported_stop: None,
+                    cut_off: false,
                     v1_end,
                     parts,
                     completed_at: completed_at(&data),
@@ -1019,11 +1006,18 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_row: Option<V1Row>) 
                         message: error.message,
                     }),
                 };
-                if v1_row.is_some_and(|row| row.by_the_model) {
-                    Body::Assistant(step)
-                } else {
-                    assistant(step)
+                // An end in 1.x's row shows that a step was imported, whatever stopped it. Without
+                // one, an error may be 2.x's own: it fails a step that it stops, also for a dismissed
+                // question, for which it keeps 1.x's words, and then writes a marker.
+                if matches!(v1_end, Some(V1End::Recorded)) {
+                    let overflowed = v1_row.is_some_and(|row| row.overflowed);
+                    step.cut_off = !overflowed && step.ended_without_a_reason();
+                    let ended_badly = step.error.is_some() || step.cut_off;
+                    step.imported_stop = stop_dated_by_1x(turned_down_at, ended_badly);
+                } else if turned_down_at.is_some() && step.error.is_none() {
+                    step.imported_stop = Some(ImportedStop::ByCall);
                 }
+                assistant(step, v1_row.is_some_and(|row| row.by_the_model))
             }
             "shell" => {
                 let command: Command = decode(&kind, &data)?;
@@ -1213,11 +1207,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                     finish: step.finish,
                     error,
                 };
-                if by_the_model {
-                    Body::Assistant(step)
-                } else {
-                    assistant(step)
-                }
+                assistant(step, by_the_model)
             }
             Err(unknown) => unknown,
         },
