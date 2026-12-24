@@ -30,7 +30,10 @@ use stead_client::{ClientEvent, RequestId};
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread_log::{Entry as LogEntry, Items, ThreadId, changed_item};
+use stead_protocol::thread_log::{
+    ApprovalAnswer, ApprovalDecision, Entry as LogEntry, ItemId, ItemKind, Items, ThreadId,
+    changed_item,
+};
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::composer::Composer;
@@ -54,6 +57,9 @@ const OPTION_HINT: &str = "option_as_alt";
 
 /// How many ticks the hint stays, which is 20 seconds.
 const TIP_TICKS: usize = 200;
+
+/// The message that has the agent carry out the plan it proposed.
+const IMPLEMENT: &str = "Implement the plan.";
 
 /// How many lines PageUp and PageDown move a sheet.
 const SHEET_PAGE: isize = 10;
@@ -360,6 +366,36 @@ impl ViewState<'_> {
             .find(|entry| entries.contains(entry))
             .or(entries.first())
             .cloned()
+    }
+
+    /// The plan that the agent proposed and that waits for the user, if there is one: the
+    /// Thread's last, as long as no Turn runs, the user has neither said anything nor allowed
+    /// anything since, and the agent hasn't gone on to work.
+    pub(crate) fn proposed_plan(&self) -> Option<&ItemId> {
+        if self.status != ThreadStatus::Idle {
+            return None;
+        }
+        let items = self.items.as_slice().iter().rev();
+        let mut of_thread = items.filter(|it| it.scope.is_none() && it.rewound_by.is_none());
+        let last = of_thread.find(|item| {
+            let is_allowed = || {
+                let answer = item.resolution.as_ref().map(|it| it.answer.clone());
+                let answer = answer.map(serde_json::from_value::<ApprovalAnswer>);
+                let decision = answer.and_then(Result::ok).map(|it| it.decision);
+                let allowed = [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways];
+                decision.is_some_and(|decision| allowed.contains(&decision))
+            };
+            match item.kind {
+                ItemKind::Plan { .. }
+                | ItemKind::UserMessage { .. }
+                | ItemKind::FreshSession
+                | ItemKind::ToolCall { .. } => true,
+                ItemKind::ApprovalRequest { .. } => is_allowed(),
+                _ => false,
+            }
+        });
+        let plan = last.filter(|item| matches!(item.kind, ItemKind::Plan { .. }));
+        plan.map(|item| &item.id)
     }
 
     /// What the open Project is called.
@@ -933,15 +969,18 @@ impl App {
     fn fold_entry(&mut self, entry: &LogEntry) {
         let id = changed_item(entry);
         let width = self.conversation_size().width;
-        let Some(thread) = &mut self.thread else {
-            return;
-        };
-        let height = |items: &Items| conversation::height_of(items, &id, width);
-        let is_below = conversation::lines_after(&thread.items, &id, width) < thread.scroll;
-        let before = is_below.then(|| height(&thread.items));
-        thread.fold(entry);
-        if let Some(before) = before {
-            thread.scroll = (thread.scroll + height(&thread.items)).saturating_sub(before);
+        let scroll = self.view().scroll;
+        // The items after it count too, since a blank row before one of them may come or go.
+        let rows = |app: &Self| conversation::rows_from(&app.view(), &id, width);
+        let before = (scroll > 0).then(|| rows(self));
+        if let Some(thread) = &mut self.thread {
+            thread.fold(entry);
+        }
+        if let Some((_, before)) = before.filter(|(after, _)| *after < scroll) {
+            let (_, now) = rows(self);
+            if let Some(thread) = &mut self.thread {
+                thread.scroll = (scroll + now).saturating_sub(before);
+            }
         }
     }
 
@@ -1157,6 +1196,7 @@ impl App {
             Action::StopTurn => return self.interrupt().into_iter().collect(),
             Action::Send => return self.send(),
             Action::Newline => self.composer.insert("\n"),
+            Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
             | Action::SelectPrevious
             | Action::SelectFirst
@@ -1341,17 +1381,32 @@ impl App {
 
     /// Sends the message, unless it is blank or there is no Thread to send it to yet.
     fn send(&mut self) -> Vec<Effect> {
+        if self.thread.is_none() || self.composer.text().trim().is_empty() {
+            return Vec::new();
+        }
+        let text = self.composer.take();
+        self.send_text(text)
+    }
+
+    /// Sends the open Thread a message, and goes to the end of the conversation.
+    fn send_text(&mut self, text: String) -> Vec<Effect> {
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
-        if self.composer.text().trim().is_empty() {
-            return Vec::new();
-        }
         thread.scroll = 0;
         vec![Effect::Request(RequestBody::ThreadSend {
             thread_id: thread.id.clone(),
-            text: self.composer.take(),
+            text,
         })]
+    }
+
+    /// Has the agent carry out the plan it proposed. What is in the composer stays there.
+    fn implement_plan(&mut self) -> Vec<Effect> {
+        if self.view().proposed_plan().is_none() {
+            self.inform("There is no plan to implement".to_owned());
+            return Vec::new();
+        }
+        self.send_text(IMPLEMENT.to_owned())
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.
@@ -1411,10 +1466,11 @@ impl App {
         }
         let size = self.conversation_size();
         let height = usize::from(size.height);
+        let view = self.view();
+        let enough = view.scroll.saturating_add(height);
+        let rows = conversation::height(&view, size.width, enough);
         if let Some(thread) = &mut self.thread {
-            let wanted = thread.scroll.saturating_add(height);
-            let lines = conversation::tail(&thread.items, size.width, wanted).len();
-            thread.scroll = thread.scroll.min(lines.saturating_sub(height));
+            thread.scroll = thread.scroll.min(rows.saturating_sub(height));
         }
     }
 }

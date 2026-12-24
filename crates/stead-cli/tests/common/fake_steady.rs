@@ -572,15 +572,32 @@ pub fn a_thread(id: &str, cwd: &str, title: Option<&str>, state: ThreadState) ->
 
 /// The first Thread log that the protocol fixture `fixtures/protocol/<name>.jsonl` sets up.
 pub fn fixture_thread_log(name: &str) -> (ThreadId, Vec<Entry>) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/protocol")
-        .join(format!("{name}.jsonl"));
-    let script = fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-    let setup: Value = serde_json::from_str(script.lines().next().unwrap()).unwrap();
+    let setup = &fixture_steps(name)[0];
     let log = &setup["thread_logs"][0];
     (
         serde_json::from_value(log["thread_id"].clone()).unwrap(),
         serde_json::from_value(log["entries"].clone()).unwrap(),
     )
+}
+
+/// The same Thread log, with what the fixture appends to it later.
+pub fn whole_fixture_thread_log(name: &str) -> (ThreadId, Vec<Entry>) {
+    let (thread_id, mut entries) = fixture_thread_log(name);
+    let steps = fixture_steps(name).into_iter();
+    let appended = steps.filter(|step| step["step"] == "append");
+    for step in appended.filter(|step| step["thread_id"] == thread_id.as_str()) {
+        let more: Vec<Entry> = serde_json::from_value(step["entries"].clone()).unwrap();
+        entries.extend(more);
+    }
+    (thread_id, entries)
+}
+
+fn fixture_steps(name: &str) -> Vec<Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/protocol")
+        .join(format!("{name}.jsonl"));
+    let script = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let steps = script.lines().map(serde_json::from_str);
+    steps.collect::<Result<_, _>>().unwrap()
 }

@@ -126,7 +126,7 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     // The next `stead` here opens the same Thread, in a terminal without the flags.
     let mut again = Pty::spawn(stead(&e2e), false);
     again.wait_until_shown("Turn completed");
-    again.wait_until_shown("› Count");
+    again.wait_until_shown("│ Count │");
     // The sidebar is as it was left.
     assert!(!again.screen().contents().contains("Command Palette"));
     assert!(!again.has_written(KEYBOARD[0]));

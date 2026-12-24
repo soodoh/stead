@@ -6,12 +6,17 @@
 //! panel's edge. That line is heavy and coloured, so it also shows without colours.
 
 mod bars;
+mod cards;
 pub(crate) mod conversation;
 mod filter_bar;
+mod highlight;
 mod hyperlink;
+mod markdown;
 pub mod outline;
 mod popup;
+mod rows;
 mod sidebar;
+mod tool_calls;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect, Size};
@@ -249,7 +254,12 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
             let areas = ThreadAreas::new(view.composer, body);
             if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
-            } else if areas.conversation.contains(at) || areas.edge.contains(at) {
+            } else if areas.conversation.contains(at) {
+                let rows = conversation::window(view, areas.conversation.as_size());
+                let row = rows.get(usize::from(at.y - areas.conversation.y));
+                let hit = row.and_then(|row| row.hit((at.x - areas.conversation.x).into()));
+                Some(hit.cloned().unwrap_or(Hit::Conversation))
+            } else if areas.edge.contains(at) {
                 Some(Hit::Conversation)
             } else {
                 None
@@ -333,12 +343,8 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
 }
 
 fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
-    let height = usize::from(area.height);
-    let mut lines = conversation::tail(view.items, area.width, view.scroll + height);
-    let end = lines.len().saturating_sub(view.scroll).max(height);
-    lines.truncate(end);
-    lines.drain(..lines.len().saturating_sub(height));
-    frame.render_widget(Paragraph::new(lines), area);
+    let rows = conversation::window(view, area.as_size()).into_iter();
+    hyperlink::draw_lines(frame, rows.map(|row| (row.line, row.links)), area);
 }
 
 fn draw_composer(frame: &mut Frame<'_>, composer: &Composer, has_focus: bool, area: Rect) {

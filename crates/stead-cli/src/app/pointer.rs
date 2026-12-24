@@ -2,6 +2,7 @@
 
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
+use stead_protocol::thread_log::ThreadId;
 
 use super::outline::Move;
 use super::popup::{Choice, PickerKind};
@@ -31,6 +32,12 @@ pub(crate) enum Hit {
     /// The note about the Option key.
     Tip,
     Conversation,
+    /// The button of a proposed plan that has the agent carry it out.
+    ImplementPlan,
+    /// The line about what a Turn changed.
+    TurnDiff,
+    /// A link in the conversation to this Thread.
+    Thread(ThreadId),
     Composer,
     /// A part of the outline page.
     Page(super::outline::Part),
@@ -93,6 +100,12 @@ impl App {
             Hit::Help => self.toggle_help(),
             Hit::Tip => self.tip = None,
             Hit::Conversation => self.set_focus(Focus::Conversation),
+            Hit::ImplementPlan => return self.implement_plan(),
+            Hit::TurnDiff => {
+                self.panel = true;
+                self.set_focus(Focus::Panel);
+            }
+            Hit::Thread(id) => return self.open_thread_anywhere(&id),
             Hit::Composer => self.set_focus(Focus::Composer),
             Hit::Page(part) => return self.click_page(part),
             Hit::CloseSheet => self.page_state.sheet = None,
