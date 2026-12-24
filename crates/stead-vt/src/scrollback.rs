@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 
 use libghostty_vt::fmt::{Format, Formatter};
 use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::screen::CellWide;
 
 use crate::screen::read_line;
 use crate::{Emulator, Error, Line};
@@ -49,24 +50,31 @@ impl Emulator {
     /// The plain text from the start of `range` up to and including its end.
     ///
     /// Soft-wrapped lines are joined, and the blanks at the end of each line and the blank lines at
-    /// the end of the text are left out. A range that goes past the last column or line stops there.
+    /// the end of the text are left out. A start past the last column is the start of the next line,
+    /// and an end past the last column or line stops there.
     pub fn text(&self, range: RangeInclusive<Position>) -> Result<String, Error> {
-        let (start, end) = range.into_inner();
+        let (mut start, mut end) = range.into_inner();
         let last = Position {
             line: self.line_count()?.saturating_sub(1),
             column: self.terminal.cols()?.saturating_sub(1),
         };
-        if start > end || start.line > last.line || start.column > last.column {
+        end = end.min(last);
+        end.column = end.column.min(last.column);
+        if start > end {
             return Ok(String::new());
         }
-        let end = if end.line > last.line {
-            last
-        } else {
-            Position {
-                column: end.column.min(last.column),
-                ..end
+        // The spacer before a wide character that wrapped is past the end of its line too.
+        if start.column > last.column
+            || self.cell(start.column, start.line)?.cell()?.wide()? == CellWide::SpacerHead
+        {
+            start = Position {
+                line: start.line + 1,
+                column: 0,
+            };
+            if start > end {
+                return Ok(String::new());
             }
-        };
+        }
         let mut formatter = Formatter::new(&self.terminal)?;
         formatter
             .set_format(Format::Plain)?

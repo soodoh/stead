@@ -22,11 +22,14 @@ pub enum Event {
     /// The program said which directory it is in, or took that back when this is empty.
     ///
     /// This is what it sent. For `OSC 7` that is a `file://` URL, with the name of the host and
-    /// with some characters percent-encoded.
+    /// with some characters percent-encoded. The other sequences for this (`OSC 9;9` and
+    /// `OSC 1337;CurrentDir`) send a plain path.
     WorkingDirectory(String),
     /// The program rang the bell.
     Bell,
-    /// The program wrote to the clipboard (`OSC 52`).
+    /// The program wrote to the clipboard, with `OSC 52` or one of the newer sequences for it
+    /// (`OSC 5522` and `OSC 1337;Copy`). An `OSC 52` that names several clipboards at once, such as
+    /// `pc`, isn't recognised.
     ClipboardWrite {
         /// Which clipboard it wrote to.
         target: ClipboardTarget,

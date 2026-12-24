@@ -54,8 +54,9 @@ impl Emulator {
     /// Sets the colours that queries are answered with (`OSC 4`, `10`, `11` and `12`, and
     /// `CSI ? 996 n`). Until then they are those of [`Palette::default`].
     ///
-    /// The colours a program set itself win over these until it resets them. Neither cells nor
-    /// snapshots change, because they don't hold these colours.
+    /// The colours a program set itself win over these until it resets them. Cells don't change,
+    /// because they hold what the program asked for. A snapshot holds only the colours the program
+    /// set to something else than these.
     pub fn set_palette(&mut self, palette: &Palette) -> Result<(), Error> {
         self.terminal
             .set_default_fg_color(Some(palette.foreground))?

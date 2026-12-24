@@ -292,10 +292,13 @@ fn a_read_tells_which_rows_changed_since_the_last_one() {
     assert_eq!(screen.changed, [1, 3]);
     let rows: Vec<_> = screen.rows.iter().map(characters).collect();
     assert_eq!(rows, ["one", "TWO", "", "four"]);
+
+    emulator.feed(b"\x1b[1;1H");
+    assert_eq!(changed_rows(&mut emulator), [], "moving the cursor");
 }
 
 #[test]
-fn scrolling_resizing_and_switching_screens_change_every_row() {
+fn scrolling_resizing_and_switching_screens_change_rows() {
     let mut emulator = emulator(20, 3, "one\r\ntwo\r\nthree");
     changed_rows(&mut emulator);
 
@@ -303,8 +306,41 @@ fn scrolling_resizing_and_switching_screens_change_every_row() {
     assert_eq!(changed_rows(&mut emulator), [0, 1, 2], "scrolling");
     emulator.feed(b"\x1b[?1049h");
     assert_eq!(changed_rows(&mut emulator), [0, 1, 2], "switching screens");
-    emulator.resize(20, 2).unwrap();
-    assert_eq!(changed_rows(&mut emulator), [0, 1], "resizing");
+    emulator.resize(30, 3).unwrap();
+    assert_eq!(changed_rows(&mut emulator), [0, 1, 2], "more columns");
+    emulator.resize(30, 5).unwrap();
+    assert_eq!(changed_rows(&mut emulator), [3, 4], "more rows");
+}
+
+#[test]
+fn a_combining_character_that_comes_after_a_read_changes_its_row() {
+    for character in ["e", "漢"] {
+        let mut emulator = emulator(20, 2, character);
+        changed_rows(&mut emulator);
+
+        emulator.feed("\u{301}".as_bytes());
+
+        let screen = emulator.read_screen().unwrap();
+        assert_eq!(screen.changed, [0]);
+        assert_eq!(
+            screen.rows[0].cells[0].grapheme,
+            format!("{character}\u{301}")
+        );
+    }
+}
+
+#[test]
+fn a_mark_that_comes_after_a_read_changes_its_row() {
+    let mut emulator = emulator(20, 3, "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n");
+    let rows = &emulator.read_screen().unwrap().rows;
+    assert_eq!(rows[1].mark, Some(LineMark::PromptContinuation));
+
+    // The command starts, so its first line of output is no longer part of the prompt.
+    emulator.feed(b"\x1b]133;C\x07");
+
+    let screen = emulator.read_screen().unwrap();
+    assert_eq!(screen.changed, [1]);
+    assert_eq!(screen.rows[1].mark, None);
 }
 
 #[test]
@@ -316,7 +352,7 @@ fn a_snapshot_between_two_reads_hides_no_changes() {
     emulator.snapshot().unwrap();
 
     let screen = emulator.read_screen().unwrap();
-    assert!(screen.changed.contains(&0), "{:?}", screen.changed);
+    assert_eq!(screen.changed, [0]);
     assert_eq!(characters(&screen.rows[0]), "ONE");
 }
 
@@ -386,8 +422,12 @@ fn text_joins_soft_wraps_and_drops_trailing_blanks() {
         ((0, 2), (1, 0), "long"),
         ((1, 2), (3, 0), "line\na"),
         ((0, 0), (0, 0), "a"),
-        // A place past the end of a line or of the last line is cut off there.
+        // An end past the last column or line stops there.
         ((5, 1), (9, 99), "nd"),
+        ((2, 0), (3, 99), "e\nab"),
+        // A start past the last column is the start of the next line.
+        ((2, 5), (3, 99), "ab"),
+        ((2, 5), (2, 99), ""),
         ((9, 0), (9, 1), ""),
         ((1, 0), (0, 0), ""),
     ] {
@@ -409,6 +449,7 @@ fn text_has_a_wide_character_when_the_range_has_either_half_of_it() {
     // The last column of the second row is blank, because the character after it didn't fit.
     assert_eq!(text(&emulator, (1, 0), (1, 2)), "ab");
     assert_eq!(text(&emulator, (1, 2), (2, 2)), "漢c");
+    assert_eq!(text(&emulator, (1, 2), (1, 2)), "");
 }
 
 #[test]
@@ -753,6 +794,11 @@ fn a_program_can_raise_each_event() {
             "\x1b]52;p;aGVsbG8=\x1b\\",
             clipboard_write(ClipboardTarget::Primary, "hello"),
         ),
+        // Without a name, it is the standard clipboard.
+        (
+            "\x1b]52;;aGVsbG8=\x07",
+            clipboard_write(ClipboardTarget::Standard, "hello"),
+        ),
         // An empty write clears the clipboard.
         (
             "\x1b]52;c;\x07",
@@ -979,16 +1025,22 @@ fn colour_queries_are_answered_from_the_palette() {
             "\x1b[?997;2n",
         ]
     );
+}
 
-    let no_cursor = Palette {
-        cursor: None,
-        ..light_palette()
-    };
-    emulator.set_palette(&no_cursor).unwrap();
+#[test]
+fn a_cursor_without_a_colour_has_that_of_the_text() {
+    let mut emulator = Emulator::new(20, 5).unwrap();
+    emulator.set_query_replies(true);
+    emulator
+        .set_palette(&Palette {
+            cursor: None,
+            ..light_palette()
+        })
+        .unwrap();
+
     assert_eq!(
         colour_replies(&mut emulator)[4],
-        "\x1b]12;rgb:0101/0202/0303\x07",
-        "a cursor without a colour has the text's"
+        "\x1b]12;rgb:0101/0202/0303\x07"
     );
 }
 

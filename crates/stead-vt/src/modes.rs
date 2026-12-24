@@ -7,7 +7,7 @@ use libghostty_vt::screen::Screen;
 
 use crate::{Emulator, Error, KittyKeyFlags, MouseFormat, MouseTracking};
 
-/// The modes a program set that change what a client shows it or sends it.
+/// The modes a program set that change what a client sends to the program or draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modes {
     /// Whether the program is on the alternate screen, as full-screen programs are.
@@ -25,7 +25,8 @@ pub struct Modes {
     pub focus_reporting: bool,
     /// Whether the cursor keys send their application sequences (mode 1).
     pub application_cursor: bool,
-    /// Whether the keypad sends its application sequences (mode 66).
+    /// Whether the program asked for the keypad's application sequences (mode 66). It gets them only
+    /// once it has also turned off mode 1035, which [`Emulator::encode_key`] takes into account.
     pub application_keypad: bool,
     /// The kitty keyboard protocol's flags, empty while the program doesn't use it.
     pub kitty_keyboard: KittyKeyFlags,

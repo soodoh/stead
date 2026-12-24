@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use libghostty_vt::Terminal;
 use libghostty_vt::grid_ref::GridRef;
+use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
-use libghostty_vt::render::RowIterator;
 use libghostty_vt::screen::{CellContentTag, CellSemanticContent, CellWide, RowSemanticPrompt};
 use libghostty_vt::style::{StyleColor, Underline};
 use libghostty_vt::terminal::CursorStyle;
@@ -17,9 +17,8 @@ use crate::{Emulator, Error, Rgb};
 pub struct Screen {
     /// Every row, from the top.
     pub rows: Vec<Line>,
-    /// The indexes in `rows` that may differ from the read before, in ascending order. After a
-    /// scroll, a resize or a switch between the primary and the alternate screen, that is all of
-    /// them. The rows that the cursor left and entered can be among them too.
+    /// The indexes in `rows` of those that differ from the read before, in ascending order. At the
+    /// first read that is all of them.
     pub changed: Vec<u16>,
     /// The cursor.
     pub cursor: Cursor,
@@ -42,8 +41,8 @@ pub struct Line {
 /// The part a line plays in a shell prompt (`OSC 133`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineMark {
-    /// A prompt starts here. The command typed at it is on the same line, in the cells with
-    /// [`CellContent::Input`].
+    /// A prompt starts here. The command typed at it is in the cells with [`CellContent::Input`],
+    /// on this line or on those with [`Self::PromptContinuation`] after it.
     Prompt,
     /// The prompt or the command typed at it goes on here.
     PromptContinuation,
@@ -168,40 +167,49 @@ pub enum CursorShape {
 impl Emulator {
     /// Reads the screen, and which of its rows changed since the last read.
     ///
-    /// Only the changed rows are read again, so this is cheap to call for every frame.
+    /// Every row is read when there was output or a resize since then, which takes about a
+    /// millisecond for a screen of 200 by 60. Otherwise there is nothing to do. So call this once
+    /// for each frame, not after each [`Self::feed`].
     pub fn read_screen(&mut self) -> Result<&Screen, Error> {
-        let snapshot = self.render.update(&self.terminal)?;
-        let cursor = snapshot.cursor()?;
-        self.screen.cursor = Cursor {
+        if !self.screen_is_stale {
+            self.screen.changed.clear();
+            return Ok(&self.screen);
+        }
+        let rows = (0..self.terminal.rows()?)
+            .map(|y| {
+                read_line(&self.terminal, |x| {
+                    Point::Active(Coordinate { x, y: y.into() })
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // libghostty-vt marks changed rows itself, but not for a combining character that joins one
+        // on the screen, nor for most `OSC 133` marks.
+        let changed = (0..)
+            .zip(&rows)
+            .filter(|(y, row)| self.screen.rows.get(usize::from(*y)) != Some(row))
+            .map(|(y, _)| y)
+            .collect();
+        let cursor = Cursor {
             column: self.terminal.cursor_x()?,
             row: self.terminal.cursor_y()?,
-            shape: cursor.visual_style.into(),
-            blinking: cursor.blinking,
-            visible: cursor.visible,
+            shape: self.cursor_shape()?,
+            blinking: self.terminal.mode(Mode::CURSOR_BLINKING)?,
+            visible: self.terminal.is_cursor_visible()?,
         };
-        self.screen.changed.clear();
-        self.screen
-            .rows
-            .resize(self.terminal.rows()?.into(), Line::default());
-        let mut iterator = RowIterator::new()?;
-        let mut dirty = iterator.update(&snapshot)?;
-        while let Some((y, _)) = dirty.next_dirty() {
-            self.screen.rows[usize::from(y)] = read_line(&self.terminal, |x| {
-                Point::Active(Coordinate { x, y: y.into() })
-            })?;
-            self.screen.changed.push(y);
-        }
-        // Last, so that rows an error kept from being read still count as changed.
-        snapshot.clean()?;
+        self.screen = Screen {
+            rows,
+            changed,
+            cursor,
+        };
+        self.screen_is_stale = false;
         Ok(&self.screen)
     }
 
-    /// The shape of the cursor. Rows that changed still count as changed for the next read.
+    /// The shape of the cursor.
     pub(crate) fn cursor_shape(&mut self) -> Result<CursorShape, Error> {
-        // Updating any render state takes over the terminal's marks on changed rows, so this has to
-        // be the one that `read_screen` uses.
-        let snapshot = self.render.update(&self.terminal)?;
-        Ok(snapshot.cursor_visual_style()?.into())
+        // The terminal doesn't tell it, but a render state copies it.
+        let copy = self.render.update(&self.terminal)?;
+        Ok(copy.cursor_visual_style()?.into())
     }
 }
 

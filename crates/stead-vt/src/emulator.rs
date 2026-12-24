@@ -63,10 +63,12 @@ impl From<libghostty_vt::Error> for Error {
 #[derive(Debug)]
 pub struct Emulator {
     pub(crate) terminal: Terminal<'static>,
-    /// The only render state that may ever be updated from `terminal`, because an update clears the
-    /// terminal's marks on changed rows.
+    /// Only for the shape of the cursor.
     pub(crate) render: RenderState<'static>,
+    /// The last read of the screen.
     pub(crate) screen: ScreenRead,
+    /// Whether the screen may have changed since `screen` was read.
+    pub(crate) screen_is_stale: bool,
     pub(crate) encoders: Encoders,
 }
 
@@ -86,6 +88,7 @@ impl Emulator {
             terminal,
             render: RenderState::new()?,
             screen: ScreenRead::default(),
+            screen_is_stale: true,
             encoders: Encoders::new()?,
         };
         emulator.set_palette(&Palette::default())?;
@@ -98,6 +101,7 @@ impl Emulator {
     /// A program can change the width itself, with `DECCOLM` once it has set mode 40. The emulator
     /// is then no longer the size its owner last gave it.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.screen_is_stale = true;
         self.terminal.vt_write(bytes);
     }
 
@@ -111,6 +115,7 @@ impl Emulator {
         if !autowrap {
             self.terminal.set_mode(Mode::WRAPAROUND, true)?;
         }
+        self.screen_is_stale = true;
         // Stead has no use for the size of a cell in pixels.
         let resized = self.terminal.resize(cols, rows, 0, 0);
         if !autowrap {
@@ -159,8 +164,8 @@ impl Emulator {
     /// more to compress.
     ///
     /// The emulator has no clock, so its owner calls this once the program has been quiet for a
-    /// while, until it returns `false`, and then again after the next output or snapshot has been
-    /// followed by a quiet spell. It never changes what a snapshot holds.
+    /// while, until it returns `false`, and then again once new output, a snapshot or a read of the
+    /// scrollback has been followed by a quiet spell. It never changes what a snapshot holds.
     pub fn compress_step(&mut self) -> Result<bool, Error> {
         let result = self.terminal.compress(CompressionMode::Incremental)?;
         Ok(result == CompressionResult::Pending)
@@ -214,7 +219,7 @@ impl Emulator {
 
     /// Formats every row, with all the state around them. Grapheme clustering is off afterwards.
     fn format_rows(&self) -> Result<Vec<u8>, Error> {
-        let total = u32::try_from(self.terminal.total_rows()?).unwrap_or(u32::MAX);
+        let total = self.line_count()?;
         let mut start = 0;
         let mut before = Vec::new();
         let mut clustering = false;
@@ -363,7 +368,7 @@ impl Emulator {
     }
 
     /// The cell at `x` in the row `y`, counted from the oldest row of the scrollback.
-    fn cell(&self, x: u16, y: u32) -> Result<GridRef<'_>, Error> {
+    pub(crate) fn cell(&self, x: u16, y: u32) -> Result<GridRef<'_>, Error> {
         Ok(self.terminal.grid_ref(Point::Screen(Coordinate { x, y }))?)
     }
 
