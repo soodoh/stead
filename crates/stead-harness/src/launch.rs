@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::LaunchSettings;
 use crate::capabilities::{AccessLevel, Capabilities};
 use crate::event::{Anchor, NativeSessionId};
 use crate::time::Timestamp;
@@ -31,6 +32,9 @@ pub struct LaunchProfile {
     /// Profile home directory, when isolated from the user's default home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_dir: Option<PathBuf>,
+    /// The API key, for a Harness that takes it from its settings rather than its environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
 }
 
 /// Whether a headless launch starts a new Harness session, resumes an existing one or forks one.
@@ -73,6 +77,13 @@ pub struct HeadlessLaunchRequest {
     /// its static capabilities don't have, with
     /// [`check_access_level`](Self::check_access_level).
     pub access_level: AccessLevel,
+    /// The Harness's name for the model, or `None` for the one it uses by itself. An adapter
+    /// refuses one unless its [launch settings](crate::adapter::Adapter::launch_settings) have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The Harness's name for the effort level, as for the `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Steady's state directory, where a Harness that needs files of Stead's own gets them, or
     /// `None` when the caller has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +126,8 @@ impl HeadlessLaunchRequest {
             cwd: cwd.into(),
             session,
             access_level: AccessLevel::FullAccess,
+            model: None,
+            effort: None,
             state_dir: None,
             profile: LaunchProfile::default(),
         }
@@ -169,6 +182,19 @@ impl HeadlessLaunchRequest {
             return Ok(());
         }
         Err(LaunchError::Unsupported(format!("{level:?} access")))
+    }
+
+    /// Refuses a model or an effort that isn't among an adapter's launch `settings`. A Harness
+    /// launched anyway would use another.
+    pub fn check_settings(&self, settings: LaunchSettings) -> Result<(), LaunchError> {
+        let refused = [
+            (self.model.is_some() && !settings.model, "a model"),
+            (self.effort.is_some() && !settings.effort, "an effort"),
+        ];
+        match refused.into_iter().find(|(is_refused, _)| *is_refused) {
+            Some((_, what)) => Err(LaunchError::Unsupported(format!("{what} at launch"))),
+            None => Ok(()),
+        }
     }
 }
 

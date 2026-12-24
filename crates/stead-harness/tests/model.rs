@@ -1260,6 +1260,7 @@ fn sign_in_one_shot_and_probe_requests_carry_the_profile() {
         extra_args: vec!["--verbose".to_owned()],
         env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
         home_dir: Some(PathBuf::from("/homes/work")),
+        api_key: None,
     };
     assert_json_roundtrip(
         &SignInLaunchRequest {

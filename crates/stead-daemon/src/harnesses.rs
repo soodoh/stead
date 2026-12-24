@@ -6,6 +6,8 @@
 //!
 //! - `launch` starts a process in a holder, which the registry has before the holder exists;
 //! - `runner` moves records from the holder and commands to it;
+//! - [`replacement`] decides when a process that runs with something old is replaced;
+//! - [`adapter`] is whichever adapter the process's Harness needs;
 //! - `ingest` is the transaction that commits what a batch of both changed.
 
 use std::collections::BTreeMap;
@@ -16,17 +18,18 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use stead_harness::HeadlessLaunchRequest;
-use stead_harness::launch::HeadlessSession;
 use stead_protocol::thread_log::ThreadId;
 
 use crate::connections::Clock;
 use crate::database::{Database, holders, outbox};
 use crate::paths::Paths;
+use crate::profile::ProfileSource;
 use crate::upgrade::Upgrader;
 
+pub mod adapter;
 mod ingest;
 mod launch;
+pub mod replacement;
 mod runner;
 
 use runner::{Recovering, Runner};
@@ -34,10 +37,6 @@ use runner::{Recovering, Runner};
 /// How long the start waits for the holders to be recovered. It is half of what `steady start`
 /// and `stead` wait for Steady, so one stuck holder can't keep every client out.
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How a Harness profile launches a session in a directory.
-pub type LaunchProfile =
-    Arc<dyn Fn(PathBuf, HeadlessSession) -> HeadlessLaunchRequest + Send + Sync>;
 
 /// What every runner works with.
 pub struct Context {
@@ -49,16 +48,18 @@ pub struct Context {
     pub paths: Paths,
     /// The `steady` that runs as each holder.
     pub steady_binary: PathBuf,
-    /// The Harness profile every Thread runs under.
-    pub launch_profile: LaunchProfile,
+    /// The Harness profiles.
+    pub profiles: ProfileSource,
     /// Upgrades Steady, but not while a holder is starting.
     pub upgrader: Arc<Upgrader>,
 }
 
 /// What the supervisor is told.
 enum Event {
-    /// A Thread's Harness was sent a command.
+    /// A Thread's Harness was sent a command, or is to be replaced.
     CommandAccepted(ThreadId),
+    /// The settings changed.
+    SettingsChanged,
     /// A Thread's runner is done.
     RunnerEnded(ThreadId),
     /// Steady is stopping.
@@ -74,6 +75,11 @@ impl Notifier {
     pub fn command_accepted(&self, thread_id: &ThreadId) {
         // It fails only when Steady is stopping, and then the command waits for the next one.
         let _ = self.0.send(Event::CommandAccepted(thread_id.clone()));
+    }
+
+    /// Says that the settings changed, and any Harness profile with them. It never blocks.
+    pub fn settings_changed(&self) {
+        let _ = self.0.send(Event::SettingsChanged);
     }
 }
 
@@ -176,6 +182,11 @@ impl Supervisor {
                     Some(runner) => runner.control.nudge(),
                     None => self.start_runner(thread_id, None),
                 },
+                Event::SettingsChanged => {
+                    for runner in self.runners.values() {
+                        runner.control.nudge();
+                    }
+                }
                 Event::RunnerEnded(thread_id) => self.runner_ended(thread_id),
                 Event::Stop => break,
             }

@@ -65,7 +65,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::adapter::{
-    Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError, WriteBytes,
+    Adapter, AdapterOutput, ClockTick, LaunchSettings, OutputStream, StateBlob, StateError,
+    WriteBytes,
 };
 use crate::blocks::BlockKind;
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
@@ -1701,6 +1702,13 @@ impl Adapter for PiAdapter {
         ])
     }
 
+    fn launch_settings(&self) -> LaunchSettings {
+        LaunchSettings {
+            model: true,
+            effort: true,
+        }
+    }
+
     fn tested_versions(&self) -> TestedVersionRange {
         const TESTED: HarnessVersion = HarnessVersion::new(1, 10, 0);
         TestedVersionRange::Range {
@@ -1718,6 +1726,7 @@ impl Adapter for PiAdapter {
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
         request.check_access_level(&self.static_capabilities())?;
+        request.check_settings(self.launch_settings())?;
         launch::headless(&self.launched, request)
     }
 
@@ -1790,6 +1799,19 @@ impl Adapter for PiAdapter {
                 self.notice(NoticeLevel::Warning, "Stead can't do that with pi.");
             }
         }
+    }
+
+    /// The commands that wait for something else pi does, the interrupt that waits for pi to
+    /// acknowledge messages, and the withdrawals that pi hasn't been asked about.
+    fn held_commands(&self) -> Vec<CommandId> {
+        let deferred = self.deferred.iter().map(|command| &command.id);
+        let abort = self.due_abort.iter();
+        let withdrawals = self.withdrawals.iter().filter(|w| !w.asked);
+        deferred
+            .chain(abort.filter_map(|abort| abort.command_id.as_ref()))
+            .chain(withdrawals.map(|withdrawal| &withdrawal.command_id))
+            .cloned()
+            .collect()
     }
 
     /// Withdraws the dialogs that pi has stopped waiting for, and stops waiting for messages that

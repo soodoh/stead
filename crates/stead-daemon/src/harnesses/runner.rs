@@ -15,6 +15,10 @@
 //! When anything fails, it drops what it has in memory, connects again and goes on from the
 //! database. The holder sends again what wasn't committed, and ignores the commands it
 //! already has.
+//!
+//! Between batches it also has the process [replaced](super::replacement) when the Thread runs on
+//! something else now. It only ends the process: the supervisor starts another runner for the
+//! messages that wait, and that launches the next one.
 
 use std::convert::Infallible;
 use std::io;
@@ -26,8 +30,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use stead_harness::{
-    Adapter, AdapterOutput, ApprovalOptionKind, ClaudeAdapter, Command, CommandBody, CommandId,
-    EventKind, ExitRequest,
+    AdapterOutput, ApprovalOptionKind, ClockTick, Command, CommandBody, CommandId, EventKind,
+    ExitRequest,
 };
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
 use stead_holder::paths::HolderId;
@@ -36,7 +40,9 @@ use stead_holder::spool::{self, OutputStream, Record, Seq, SpooledRecord};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::ThreadId;
 
+use super::adapter::HarnessAdapter;
 use super::ingest::{self, Batch, ProcessEnd};
+use super::replacement::{self, Agenda, Replacement};
 use super::{Context, launch};
 use crate::database::holders::HolderState;
 use crate::database::outbox::Input;
@@ -58,6 +64,11 @@ const SPAWN_GRACE: Duration = Duration::from_secs(2);
 /// How long the runner waits after a failure, doubled for each in a row up to the most.
 const FIRST_RETRY: Duration = Duration::from_millis(10);
 const LAST_RETRY: Duration = Duration::from_secs(5);
+/// How long a process may take to end once it is asked to, before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+/// The least the runner waits for the adapter's clock, so that an adapter that always wants the
+/// time can't keep it busy.
+const SHORTEST_TICK: Duration = Duration::from_millis(10);
 
 /// Held by each runner that recovers a holder when Steady starts, until it has caught up with
 /// what the holder had spooled, or has recorded that the holder is lost.
@@ -186,14 +197,10 @@ impl Runner {
             Ok((running, outbox::accepted(connection, &self.thread_id)?))
         })?;
         let (process, end_if_gone) = match running {
-            Some((holder, process)) => match ClaudeAdapter::restore_state(&process.adapter_state) {
+            Some((holder, process)) => match HarnessAdapter::restore(&process.adapter_state) {
                 Ok(adapter) => {
-                    let process = Process {
-                        holder_id: holder.id,
-                        socket: holder.paths.socket,
-                        adapter,
-                        cursor: holder.cursor,
-                    };
+                    let socket = holder.paths.socket;
+                    let process = Process::new(holder.id, socket, adapter, holder.cursor);
                     let end_if_gone = match holder.state {
                         HolderState::Spawning => ProcessEnd::NeverCameUp,
                         _ => ProcessEnd::HolderLost,
@@ -306,13 +313,17 @@ impl Runner {
                 let end = ProcessEnd::HolderLost;
                 return self.give_up(process.holder_id, &process.socket, end, &reason);
             }
-            let commands = if arrived.exited {
-                // They are for the next process.
-                Vec::new()
+            let Agenda {
+                replacement,
+                commands,
+            } = if arrived.exited || process.ending.is_some() {
+                // What there is to do is for the next process.
+                Agenda::default()
             } else {
-                database.read(|connection| outbox::accepted(connection, &self.thread_id))?
+                self.agenda()?
             };
-            if !arrived.records.is_empty() || !commands.is_empty() {
+            let is_due = process.is_due((self.context.clock)());
+            if !arrived.records.is_empty() || !commands.is_empty() || is_due {
                 self.ingest(&mut process, arrived.records, commands, writer)?;
                 progress.retry = FIRST_RETRY;
             }
@@ -325,8 +336,26 @@ impl Runner {
             if process.cursor >= spooled {
                 progress.recovering = None;
             }
-            arrived = self.arrivals(process.cursor);
+            // What was just read may have ended the Turn, or started one.
+            if replacement != Replacement::NotNeeded
+                && process.ending.is_none()
+                && self.agenda()?.replacement == Replacement::Now
+            {
+                tracing::info!(thread_id = %self.thread_id, "replacing a Harness's process");
+                process.end(writer, false, ProcessEnd::Replaced);
+            }
+            process.end_overdue(writer);
+            let wait = process.next_wake((self.context.clock)());
+            arrived = self.arrivals(process.cursor, wait);
         }
+    }
+
+    /// What to do next with the process.
+    fn agenda(&self) -> Result<Agenda, Error> {
+        let profiles = self.context.profiles.current();
+        let database = &self.context.database;
+        Ok(database
+            .read(|connection| replacement::agenda(connection, &self.thread_id, &profiles))?)
     }
 
     /// Feeds records and commands to the adapter, commits what came of them, and only then
@@ -347,7 +376,7 @@ impl Runner {
             ingest::apply(tx, &thread_id, &holder_id, &batch, now)?;
             Ok(batch)
         })?;
-        if read && writer.acknowledge(batch.cursor).is_err() && batch.exited {
+        if read && writer.acknowledge(batch.cursor).is_err() && batch.end.is_some() {
             // Any other batch is acknowledged with the next one, but this is the last.
             let _ = acknowledge_exit(&process.socket, batch.cursor);
         }
@@ -357,25 +386,24 @@ impl Runner {
         }
         if let Some(ExitRequest { reason, force }) = batch.exit_request {
             tracing::info!(thread_id = %self.thread_id, reason, force, "ending a Harness");
-            let signal = if force {
-                Signal::Kill
-            } else {
-                Signal::Terminate
-            };
-            let _ = writer.signal(signal);
+            process.end(writer, force, ProcessEnd::Exited);
         }
         Ok(())
     }
 
-    /// Waits for something to arrive, and takes what else does within the batch's limits.
-    /// Records up to `cursor` are left out: they are committed already.
-    fn arrivals(&self, cursor: Seq) -> Arrivals {
+    /// Waits for something to arrive, for as long as `wait` if there is a limit, and takes what
+    /// else does within the batch's limits. Records up to `cursor` are left out: they are
+    /// committed already.
+    fn arrivals(&self, cursor: Seq, wait: Option<Duration>) -> Arrivals {
         let mut arrived = Arrivals::default();
         let mut bytes = 0;
-        let mut next = self
-            .inbox
-            .recv()
-            .map_err(|_| RecvTimeoutError::Disconnected);
+        let mut next = match wait {
+            Some(wait) => self.inbox.recv_timeout(wait),
+            None => self
+                .inbox
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+        };
         let until = Instant::now() + BATCH_WINDOW;
         loop {
             match next {
@@ -498,13 +526,74 @@ fn stop_holder(socket: &Path) -> Result<(), ClientError> {
 
 /// A Harness process, as of the last batch.
 pub struct Process {
-    pub holder_id: HolderId,
-    pub socket: PathBuf,
-    pub adapter: ClaudeAdapter,
-    pub cursor: Seq,
+    holder_id: HolderId,
+    socket: PathBuf,
+    adapter: HarnessAdapter,
+    cursor: Seq,
+    /// Set once Steady has asked the process to end.
+    ending: Option<Ending>,
+}
+
+/// How Steady ends a process.
+struct Ending {
+    /// What its exit counts as.
+    end: ProcessEnd,
+    /// When it is killed, unless it has been.
+    kill_at: Option<Instant>,
 }
 
 impl Process {
+    pub fn new(holder_id: HolderId, socket: PathBuf, adapter: HarnessAdapter, cursor: Seq) -> Self {
+        Self {
+            holder_id,
+            socket,
+            adapter,
+            cursor,
+            ending: None,
+        }
+    }
+
+    /// Asks the process to end, or kills it if that is what `force` says. It gets no more
+    /// commands. Its exit then counts as `end`.
+    fn end(&mut self, writer: &HolderWriter, force: bool, end: ProcessEnd) {
+        let signal = if force {
+            Signal::Kill
+        } else {
+            Signal::Terminate
+        };
+        let _ = writer.signal(signal);
+        let kill_at = (!force).then(|| Instant::now() + EXIT_GRACE);
+        self.ending = Some(Ending { end, kill_at });
+    }
+
+    /// Kills the process if it has taken too long to end.
+    fn end_overdue(&mut self, writer: &HolderWriter) {
+        if let Some(ending) = &mut self.ending
+            && ending.kill_at.is_some_and(|at| at <= Instant::now())
+        {
+            tracing::warn!(holder_id = %self.holder_id, "killing a Harness that didn't end");
+            let _ = writer.signal(Signal::Kill);
+            ending.kill_at = None;
+        }
+    }
+
+    /// Whether the adapter wants to be told the time.
+    fn is_due(&self, now: Timestamp) -> bool {
+        let next = self.adapter.next_tick();
+        next.is_some_and(|tick| tick.unix_millis() <= now.unix_millis())
+    }
+
+    /// How long the runner may wait before the process needs it again, if there is a limit.
+    fn next_wake(&self, now: Timestamp) -> Option<Duration> {
+        let tick = self.adapter.next_tick().map(|tick| {
+            let left = tick.duration_since(ClockTick::from_unix_millis(now.unix_millis()));
+            left.unwrap_or_default().max(SHORTEST_TICK)
+        });
+        let kill_at = self.ending.as_ref().and_then(|ending| ending.kill_at);
+        let kill = kill_at.map(|at| at.saturating_duration_since(Instant::now()));
+        tick.into_iter().chain(kill).min()
+    }
+
     /// Feeds records and commands to the adapter, and returns what came of them.
     pub fn digest(
         &mut self,
@@ -513,7 +602,7 @@ impl Process {
         now: Timestamp,
     ) -> Result<Batch, Error> {
         let mut written = Vec::new();
-        let mut exited = false;
+        let mut end = None;
         for SpooledRecord { seq, record } in records {
             self.cursor = seq;
             match record {
@@ -523,7 +612,10 @@ impl Process {
                 }
                 Record::Exit { status } => {
                     tracing::info!(holder_id = %self.holder_id, ?status, "a Harness exited");
-                    exited = true;
+                    end = Some(match &self.ending {
+                        Some(ending) => ending.end,
+                        None => ProcessEnd::Exited,
+                    });
                     self.adapter
                         .finish_output(stead_harness::OutputStream::Stdout);
                     self.adapter
@@ -538,10 +630,13 @@ impl Process {
                 }
             }
         }
-        let mut ignored: Vec<CommandId> =
-            commands.iter().map(|command| command.id.clone()).collect();
+        let given = commands.iter().map(|command| command.id.clone()).collect();
         for command in commands {
             self.adapter.handle_command(command);
+        }
+        if self.is_due(now) {
+            let now = ClockTick::from_unix_millis(now.unix_millis());
+            self.adapter.tick(now);
         }
 
         let mut events = Vec::new();
@@ -558,10 +653,7 @@ impl Process {
                 }
                 AdapterOutput::WriteBytes(write) => {
                     let command_id = match write.command_id {
-                        Some(id) => {
-                            ignored.retain(|ignored| *ignored != id);
-                            id
-                        }
+                        Some(id) => id,
                         None => CommandId::new(random::ulid(now)?.to_string()),
                     };
                     inputs.push(Input {
@@ -576,11 +668,12 @@ impl Process {
         Ok(Batch {
             cursor: self.cursor,
             written,
-            ignored,
+            given,
+            held: self.adapter.held_commands(),
             events,
             inputs,
             adapter_state: self.adapter.save_state()?,
-            exited,
+            end,
             exit_request,
         })
     }
@@ -626,18 +719,16 @@ fn turn_down(event: &EventKind) -> Option<CommandBody> {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use stead_harness::NativeSessionId;
+    use stead_harness::{ClaudeAdapter, NativeSessionId};
 
     use super::*;
 
     /// What Steady writes back when Claude asks to use `tool`.
     fn answer_to(tool: &str, input: Value) -> Value {
-        let mut process = Process {
-            holder_id: HolderId::new("01JFQ0000000000000000000AB").unwrap(),
-            socket: PathBuf::new(),
-            adapter: ClaudeAdapter::new(NativeSessionId::new("s")),
-            cursor: 0,
-        };
+        let holder_id = HolderId::new("01JFQ0000000000000000000AB").unwrap();
+        let adapter = ClaudeAdapter::new(NativeSessionId::new("s"));
+        let adapter = HarnessAdapter::Claude(Box::new(adapter));
+        let mut process = Process::new(holder_id, PathBuf::new(), adapter, 0);
         let now = Timestamp::from_unix_millis(0).unwrap();
         process.digest(Vec::new(), Vec::new(), now).unwrap();
         let request = json!({"type": "control_request", "request_id": "r-1", "request": {

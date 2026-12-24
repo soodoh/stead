@@ -1516,6 +1516,7 @@ impl App {
         let create = Effect::Request(RequestBody::ThreadCreate {
             cwd: directory,
             title: None,
+            options: None,
         });
         left.into_iter().chain([create]).collect()
     }

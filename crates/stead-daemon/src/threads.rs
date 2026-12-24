@@ -1,6 +1,6 @@
 //! The requests on Threads. [`check`] refuses what is wrong with a request in itself. The
 //! rest runs inside the transaction that records the response, and refuses before it changes
-//! anything.
+//! anything. What a Thread runs on is in [`options`].
 
 use std::path::Path;
 
@@ -9,23 +9,30 @@ use stead_harness::{Command, CommandId};
 use stead_protocol::request::{
     ErrorCode, MAX_MESSAGE_LEN, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
 };
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::{Thread, ThreadOptions, ThreadState};
 use stead_protocol::thread_log::{EntryBody, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, Ulid};
 
+use crate::database::harness_sessions::SessionStart;
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, outbox, threads};
 use crate::mapper::MappingState;
-use crate::{profile, random};
+use crate::profile::Profiles;
+use crate::{handoff, random};
 
-/// The index of a Thread's first Harness session, which is its only one for now.
-const ONLY_SESSION: u32 = 0;
+mod options;
+
+pub use options::{rename_profile, set as set_options};
 
 /// Why `body` is wrong in itself, if it is. This looks at the filesystem, which can be slow,
 /// so it runs outside the transaction.
-pub fn check(body: &RequestBody) -> Option<RequestError> {
+pub fn check(body: &RequestBody, profiles: &Profiles) -> Option<RequestError> {
     match body {
-        RequestBody::ThreadCreate { cwd, title } => {
+        RequestBody::ThreadCreate {
+            cwd,
+            title,
+            options,
+        } => {
             let path = Path::new(cwd);
             if !path.is_absolute() || !path.is_dir() {
                 return Some(RequestError {
@@ -33,9 +40,15 @@ pub fn check(body: &RequestBody) -> Option<RequestError> {
                     message: "the cwd isn't an absolute path to a directory".to_owned(),
                 });
             }
-            let title = title.as_deref()?;
-            check_text(title, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle)
+            let title = title.as_deref();
+            title
+                .and_then(|it| check_text(it, MAX_TITLE_LEN, "title", ErrorCode::InvalidTitle))
+                .or_else(|| {
+                    let options = options.clone().unwrap_or_default();
+                    options::check_for_new_thread(options, profiles).err()
+                })
         }
+        RequestBody::ThreadSetOptions { options, .. } => options::check(options, profiles).err(),
         RequestBody::ThreadSend { text, .. } => {
             check_text(text, MAX_MESSAGE_LEN, "message", ErrorCode::InvalidMessage)
         }
@@ -55,17 +68,28 @@ pub fn create(
     tx: &mut WriteTx<'_>,
     cwd: String,
     title: Option<String>,
+    options: ThreadOptions,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
+    let options = match options::for_new_thread(options, profiles) {
+        Ok(options) => options,
+        Err(refusal) => return Ok(Outcome::Error(refusal)),
+    };
     let thread = Thread {
         id: ThreadId::new(fresh_id(now)?.to_string()),
         cwd,
         title,
         state: ThreadState::Idle,
-        profile: profile::IMPLICIT_CLAUDE.to_owned(),
+        profile: options.profile,
+        model: options.model,
+        effort: options.effort,
+        access_level: options.access_level,
+        plan_mode: options.plan_mode,
+        parent: None,
     };
     threads::create(tx, &thread)?;
-    harness_sessions::create(tx, &thread.id, ONLY_SESSION)?;
+    harness_sessions::create_first(tx, &thread.id)?;
     Ok(Outcome::Result(ResponseBody::ThreadCreated { thread }))
 }
 
@@ -81,35 +105,17 @@ pub fn send(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
-    let item_id = ItemId::new(fresh_id(now)?.to_string());
+    let kind = ItemKind::UserMessage {
+        text: text.clone(),
+        attachments: Vec::new(),
+    };
+    let session_index = next_message_session(tx, thread_id)?;
+    let item_id = add_item(tx, thread_id, session_index, kind, now)?;
     let prompt = Command::prompt_text(fresh_command_id(now)?, text.as_str());
     outbox::push(tx, thread_id, &prompt)?;
     harness_sessions::update_mapping(tx, thread_id, |mapping| {
         mapping.user_message_accepted(prompt.id, item_id.clone());
     })?;
-    let item = Item {
-        id: item_id.clone(),
-        turn_id: None,
-        scope: None,
-        session_index: ONLY_SESSION,
-        anchor: None,
-        origin: Origin::Live,
-        rewound_by: None,
-        resolution: None,
-        kind: ItemKind::UserMessage {
-            text,
-            attachments: Vec::new(),
-        },
-    };
-    thread_log::append(
-        tx,
-        thread_id,
-        NewEntry {
-            timestamp: now,
-            turn_id: None,
-            body: EntryBody::Create { item },
-        },
-    )?;
     threads::set_state(tx, thread_id, ThreadState::Working)?;
     Ok(Outcome::Result(ResponseBody::ThreadSent { item_id }))
 }
@@ -135,6 +141,80 @@ pub fn interrupt(
     outbox::push(tx, thread_id, &interrupt)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::user_interrupted)?;
     Ok(Outcome::Result(ResponseBody::ThreadInterruptRequested))
+}
+
+/// Answers `thread_fresh_session`: it marks in the Thread log that a Fresh session starts there,
+/// and has the Thread's next message go to a new Harness session.
+pub fn start_fresh_session(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<Outcome> {
+    match threads::state(tx, thread_id)? {
+        None => return Ok(unknown_thread()),
+        Some(ThreadState::Working) => {
+            return Ok(refuse(
+                ErrorCode::ThreadWorking,
+                "the Thread is working; interrupt it or wait for it first",
+            ));
+        }
+        Some(_) => {}
+    }
+    leave_session(tx, thread_id, SessionStart::Fresh)?;
+    let session_index = next_message_session(tx, thread_id)?;
+    add_item(tx, thread_id, session_index, ItemKind::FreshSession, now)?;
+    Ok(Outcome::Result(ResponseBody::ThreadFreshSessionStarted))
+}
+
+/// Has a Thread go on in another Harness session, which starts with `start`: at once, or, while a
+/// process runs the current one, once that has ended. Its runner sees to that.
+fn leave_session(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    start: SessionStart,
+) -> rusqlite::Result<()> {
+    threads::set_next_session(tx, thread_id, Some(start))?;
+    if harness_sessions::current(tx, thread_id)?.process.is_some() {
+        tx.wake_harness(thread_id);
+        return Ok(());
+    }
+    handoff::start_next_session(tx, thread_id)
+}
+
+/// The index of the Harness session that a message sent now goes to.
+fn next_message_session(tx: &WriteTx<'_>, thread_id: &ThreadId) -> rusqlite::Result<u32> {
+    let current = harness_sessions::current(tx, thread_id)?.index;
+    let is_leaving = threads::next_session(tx, thread_id)?.is_some();
+    Ok(current + u32::from(is_leaving))
+}
+
+/// Adds an item of Steady's own to the Thread log, outside any Turn.
+fn add_item(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    session_index: u32,
+    kind: ItemKind,
+    now: Timestamp,
+) -> rusqlite::Result<ItemId> {
+    let id = ItemId::new(fresh_id(now)?.to_string());
+    let item = Item {
+        id: id.clone(),
+        turn_id: None,
+        scope: None,
+        session_index,
+        anchor: None,
+        origin: Origin::Live,
+        rewound_by: None,
+        resolution: None,
+        kind,
+    };
+    let entry = NewEntry {
+        timestamp: now,
+        turn_id: None,
+        body: EntryBody::Create { item },
+    };
+    thread_log::append(tx, thread_id, entry)?;
+    Ok(id)
 }
 
 /// Answers `thread_mark_read`: it moves the Thread's read watermark up to `seq`, but not past

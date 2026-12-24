@@ -4,75 +4,59 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use stead_harness::launch::{HeadlessSession, StateFile};
-use stead_harness::{Adapter, ClaudeAdapter, LaunchError, LaunchSpec, NativeSessionId};
+use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, StateFile};
+use stead_harness::{
+    Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec, NativeSessionId,
+};
 use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{HandoffReason, ThreadId};
 
-use super::Context;
-use super::ingest::{self, ProcessEnd};
+use super::adapter::{self, HarnessAdapter};
+use super::replacement::RunsWith;
 use super::runner::{Error, Process};
-use crate::database::harness_sessions::{self, SessionProcess};
+use super::{Context, ingest};
+use crate::database::harness_sessions::{self, HarnessSession, SessionProcess};
 use crate::database::holders::{self, Holder, HolderKind, HolderState};
 use crate::database::{outbox, threads};
-use crate::random;
+use crate::profile::{ContinuationKey, Profiles};
+use crate::{handoff, random};
 
 /// Starts a process for a Thread's current Harness session: a new session until the Harness
-/// has started a Turn in it, and from then on a resumed one.
+/// has started a Turn in it, and from then on a resumed one. A session that this process can't
+/// resume goes on in another one, with a Handoff.
 ///
 /// It returns `None` when the process can't be started. The messages that were waiting for it
-/// have then failed. An `Err` means Steady couldn't tell or record what happened.
+/// have then failed, and the Thread log says why. An `Err` means Steady couldn't tell or record
+/// what happened.
 pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>, Error> {
     // To the next Steady, a holder that is registered but not started yet would be lost.
     let _launching = context.upgrader.hold_off();
-    let database = &context.database;
-    let (cwd, session) = database.read(|connection| {
-        Ok((
-            threads::cwd(connection, thread_id)?,
-            harness_sessions::current(connection, thread_id)?,
-        ))
-    })?;
-    let (native_id, session) = match session.native_id {
-        Some(session_id) if session.resumable => {
-            (session_id.clone(), HeadlessSession::Resume { session_id })
-        }
-        // The Harness may have kept the id of a session it never started a Turn in, and
-        // would refuse to start another with it.
-        _ => {
-            let session_id = NativeSessionId::new(random::uuid()?.to_string());
-            let session = HeadlessSession::New {
-                session_id: Some(session_id.clone()),
-            };
-            (session_id, session)
-        }
-    };
-
     let now = (context.clock)();
     let holder_id = HolderId::new(random::ulid(now)?.to_string())?;
     let paths = HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
-    let mut process = Process {
-        holder_id: holder_id.clone(),
-        socket: paths.socket.clone(),
-        adapter: ClaudeAdapter::new(native_id.clone()),
-        cursor: 0,
+    let Prepared {
+        adapter,
+        spawn,
+        native_id,
+        continuation_key,
+        runs_with,
+        plan_mode,
+    } = match prepare(context, thread_id)? {
+        Ok(prepared) => prepared,
+        Err(problem) => return give_up(context, thread_id, None, &*problem),
     };
-    let request = (context.launch_profile)(PathBuf::from(cwd), session)
-        .with_state_dir(context.paths.state.clone());
-    let spawn = process
-        .adapter
-        .headless_launch_spec(&request)
-        .map_err(Error::from)
-        .and_then(|mut launch| {
-            for file in std::mem::take(&mut launch.state_files) {
-                stage(&context.paths.state, &file)?;
-            }
-            Ok(spawn_spec(launch)?)
-        });
+    let mut process = Process::new(holder_id.clone(), paths.socket.clone(), adapter, 0);
 
     // What the adapter opens with is in the outbox before the holder exists, so whichever
     // Steady connects to the holder sends it.
-    let opening = process.digest(Vec::new(), Vec::new(), now)?;
+    let mut opening = Vec::new();
+    if plan_mode {
+        let id = CommandId::new(random::ulid(now)?.to_string());
+        let body = CommandBody::SetPlanMode { enabled: true };
+        opening.push(Command::new(id, body));
+    }
+    let opening = process.digest(Vec::new(), opening, now)?;
     let holder = Holder {
         id: holder_id.clone(),
         kind: HolderKind::Pipe,
@@ -83,15 +67,23 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         state: HolderState::Spawning,
         cursor: 0,
     };
+    let database = &context.database;
     database.write({
         let thread_id = thread_id.clone();
         let session_process = SessionProcess {
             holder_id: holder_id.clone(),
             adapter_state: opening.adapter_state,
+            runs_with: Some(runs_with),
         };
         move |tx| {
             holders::insert(tx, &holder)?;
-            harness_sessions::start_process(tx, &thread_id, &native_id, &session_process)?;
+            harness_sessions::start_process(
+                tx,
+                &thread_id,
+                native_id.as_ref(),
+                &continuation_key,
+                &session_process,
+            )?;
             for input in &opening.inputs {
                 outbox::record_input(tx, &thread_id, input)?;
             }
@@ -99,23 +91,114 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         }
     })?;
 
-    let spawned = spawn.and_then(|spawn| {
-        let steady = &context.steady_binary;
-        let request = HolderSpawnRequest::new(steady, holder_id.clone(), paths, spawn);
-        Ok(spawn_detached(&request)?)
-    });
-    match spawned {
+    let steady = &context.steady_binary;
+    let request = HolderSpawnRequest::new(steady, holder_id.clone(), paths, spawn);
+    match spawn_detached(&request) {
         Ok(spawned) => {
             tracing::info!(%thread_id, %holder_id, pid = spawned.pid, "started a Harness");
             database.write(move |tx| holders::started(tx, &holder_id, spawned.pid))?;
             Ok(Some(process))
         }
-        Err(error) => {
-            tracing::error!(%thread_id, %error, "cannot start a Harness");
-            ingest::end_process(context, thread_id, holder_id, ProcessEnd::NeverStarted)?;
-            Ok(None)
-        }
+        Err(error) => give_up(context, thread_id, Some(holder_id), &error),
     }
+}
+
+/// Records that a Harness couldn't be started, and why.
+fn give_up(
+    context: &Context,
+    thread_id: &ThreadId,
+    holder_id: Option<HolderId>,
+    problem: &dyn std::error::Error,
+) -> Result<Option<Process>, Error> {
+    tracing::error!(%thread_id, %problem, "cannot start a Harness");
+    let problem = format!("Stead couldn't start the Harness: {problem}");
+    ingest::fail_launch(context, thread_id, holder_id, problem)?;
+    Ok(None)
+}
+
+/// What a launch needs.
+struct Prepared {
+    adapter: HarnessAdapter,
+    spawn: SpawnSpec,
+    /// The session's id, unless the Harness is to choose it.
+    native_id: Option<NativeSessionId>,
+    continuation_key: ContinuationKey,
+    runs_with: RunsWith,
+    plan_mode: bool,
+}
+
+/// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
+fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, Error>, Error> {
+    let profiles = context.profiles.current();
+    let (thread, mut session) = context.database.read(|connection| {
+        let thread = threads::get(connection, thread_id)?;
+        Ok((
+            thread.ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+            harness_sessions::current(connection, thread_id)?,
+        ))
+    })?;
+    let profile = match profiles.find(&thread.profile) {
+        Ok(profile) => profile,
+        Err(problem) => return Ok(Err(problem.into())),
+    };
+    let continuation_key = profiles.continuation_key(&profile);
+    if session.resumable && !can_resume(&session, &continuation_key, &profiles) {
+        let thread_id = thread_id.clone();
+        session = context.database.write(move |tx| {
+            handoff::start_session(tx, &thread_id, HandoffReason::Recovery)?;
+            harness_sessions::current(tx, &thread_id)
+        })?;
+    }
+    let protocol = profile.harness.protocol;
+    let session = match session.native_id {
+        Some(session_id) if session.resumable => HeadlessSession::Resume { session_id },
+        // The Harness may have kept the id of a session it never started a Turn in, and
+        // would refuse to start another with it.
+        _ => adapter::new_session(protocol)?,
+    };
+    let native_id = match &session {
+        HeadlessSession::New { session_id } => session_id.clone(),
+        HeadlessSession::Resume { session_id } => Some(session_id.clone()),
+        HeadlessSession::Fork { session_id, .. } => session_id.clone(),
+    };
+
+    let build = || -> Result<(HarnessAdapter, SpawnSpec), Error> {
+        let cwd = PathBuf::from(&thread.cwd);
+        let adapter = HarnessAdapter::new(protocol, &cwd, &session)?;
+        let request = HeadlessLaunchRequest {
+            session: session.clone(),
+            access_level: adapter::access_level(thread.access_level),
+            model: thread.model.clone(),
+            effort: thread.effort.clone(),
+            state_dir: Some(context.paths.state.clone()),
+            profile: profiles.resolve(&profile)?,
+            ..HeadlessLaunchRequest::new_session(cwd)
+        };
+        let mut launch = adapter.headless_launch_spec(&request)?;
+        for file in std::mem::take(&mut launch.state_files) {
+            stage(&context.paths.state, &file)?;
+        }
+        Ok((adapter, spawn_spec(launch)?))
+    };
+    Ok(build().map(|(adapter, spawn)| Prepared {
+        adapter,
+        spawn,
+        native_id,
+        continuation_key,
+        runs_with: RunsWith::of(&thread, &profile),
+        plan_mode: thread.plan_mode,
+    }))
+}
+
+/// Whether a process launched with this Continuation key can go on with the session. It can't
+/// when the profile's home has changed, or when the agent said that it can't resume any.
+fn can_resume(session: &HarnessSession, key: &ContinuationKey, profiles: &Profiles) -> bool {
+    let capabilities = session.capabilities.as_ref();
+    capabilities.is_none_or(|it| it.supports(Capability::Resume))
+        && match &session.continuation_key {
+            Some(own) => own == key,
+            None => profiles.first_continuation_key() == *key,
+        }
 }
 
 /// Writes a file of Stead's own into Steady's state directory. A Harness that runs already may be

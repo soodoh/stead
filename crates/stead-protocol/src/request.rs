@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
 use crate::terminal::TerminalSize;
-use crate::thread::Thread;
+use crate::thread::{Thread, ThreadOptions};
 use crate::thread_log::{Item, ItemId, SubagentId, ThreadId};
 use crate::{Timestamp, UuidV7};
 
@@ -100,9 +100,9 @@ pub enum RequestBody {
         /// The View's new size.
         size: TerminalSize,
     },
-    /// Creates a Thread with an empty Thread log, under the implicit Claude Harness
-    /// profile. Steady answers [`ResponseBody::ThreadCreated`], and starts no Harness until
-    /// the Thread is sent a message.
+    /// Creates a Thread with an empty Thread log. Steady answers
+    /// [`ResponseBody::ThreadCreated`], and starts no Harness until the Thread is sent a
+    /// message.
     ThreadCreate {
         /// The directory the Thread's Harness runs in: an absolute path to a directory on
         /// the Environment.
@@ -111,6 +111,10 @@ pub enum RequestBody {
         /// [`MAX_TITLE_LEN`] long.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// What it runs on. Steady's settings say what it is where this doesn't, and without
+        /// them it is the Claude profile at full access.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<ThreadOptions>,
     },
     /// Asks for every Thread. Steady answers [`ResponseBody::ThreadList`].
     ThreadList,
@@ -126,6 +130,32 @@ pub enum RequestBody {
     /// [`ResponseBody::ThreadInterruptRequested`] once it has recorded the request; the
     /// Thread log says when the Turn has ended.
     ThreadInterrupt {
+        /// The Thread.
+        thread_id: ThreadId,
+    },
+    /// Changes what a Thread runs on. Steady answers [`ResponseBody::ThreadOptionsSet`].
+    ///
+    /// A change applies at once where the running Harness can make it, and otherwise from the
+    /// next Turn on: Steady then replaces the Harness's process once the running Turn has ended.
+    ///
+    /// Another Harness profile always takes a new process, and the Thread log gets a
+    /// [`ProfileChanged`](crate::thread_log::ItemKind::ProfileChanged) item at once. The Harness
+    /// session goes on when both profiles have the same Continuation key, and otherwise a
+    /// Handoff starts another. A profile of another Harness drops the model and the effort that
+    /// the request doesn't name, because each Harness has its own.
+    ThreadSetOptions {
+        /// The Thread.
+        thread_id: ThreadId,
+        /// What to change.
+        options: ThreadOptions,
+    },
+    /// Starts a Fresh session: the Thread's next message goes to a new Harness session, which
+    /// knows nothing of what came before. Steady answers
+    /// [`ResponseBody::ThreadFreshSessionStarted`] once the
+    /// [`FreshSession`](crate::thread_log::ItemKind::FreshSession) item is in the Thread log.
+    ///
+    /// A Thread that is working is refused, because its Turn belongs to the session before.
+    ThreadFreshSession {
         /// The Thread.
         thread_id: ThreadId,
     },
@@ -267,6 +297,8 @@ impl RequestBody {
             Self::ThreadCreate { .. }
             | Self::ThreadSend { .. }
             | Self::ThreadInterrupt { .. }
+            | Self::ThreadSetOptions { .. }
+            | Self::ThreadFreshSession { .. }
             | Self::ThreadMarkRead { .. }
             | Self::SubagentStop { .. }
             | Self::SubagentBackground { .. }
@@ -421,6 +453,13 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::ThreadInterrupt`].
     ThreadInterruptRequested,
+    /// The answer to [`RequestBody::ThreadSetOptions`].
+    ThreadOptionsSet {
+        /// The Thread as it is now.
+        thread: Thread,
+    },
+    /// The answer to [`RequestBody::ThreadFreshSession`].
+    ThreadFreshSessionStarted,
     /// The answer to [`RequestBody::ThreadMarkRead`].
     ThreadMarkedRead,
     /// The answer to [`RequestBody::SubagentStop`].
@@ -521,6 +560,15 @@ pub enum ErrorCode {
     InvalidMessage,
     /// A `thread_interrupt` names a Thread that has no Turn to interrupt.
     ThreadNotWorking,
+    /// A `thread_fresh_session` names a Thread that is working.
+    ThreadWorking,
+    /// A `thread_create` or `thread_set_options` comes to a Harness profile that can't run a
+    /// Thread: it is turned off, its Harness is none that Stead knows, or its binary isn't there.
+    ProfileUnavailable,
+    /// A `thread_create` or `thread_set_options` comes to a model, effort, access level or plan
+    /// mode that the profile's Harness doesn't have. That can be one the Thread has already,
+    /// which a switch to another profile would keep.
+    UnsupportedOption,
     /// `steady.toml` has changed since the revision that a `settings_edit` or `settings_replace`
     /// is for. Nothing was written, unless Steady stopped just before it could answer: then the
     /// change can be this request's own. Either way, the client asks for the text again. A
@@ -535,8 +583,9 @@ pub enum ErrorCode {
     /// A `settings_edit` adds a Harness profile that the file has already, or renames one to it.
     /// Nothing was written.
     ProfileExists,
-    /// A `settings_edit` renames or removes a Harness profile that the file doesn't have.
-    /// Nothing was written.
+    /// A `settings_edit` renames or removes a Harness profile that the file doesn't have, and
+    /// nothing was written. Or a `thread_create` or `thread_set_options` comes to one that Steady
+    /// doesn't have.
     UnknownProfile,
     /// Steady couldn't read or write `steady.toml`. A credential that the request had can be in
     /// the secret store already.

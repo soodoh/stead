@@ -113,6 +113,28 @@ fn a_launch_needs_steadys_state_directory_and_the_adapters_own_session() {
     }
 }
 
+#[test]
+fn a_launch_names_the_model_and_the_effort_after_the_profiles_own() {
+    let mut request = request(new_session());
+    request.profile.extra_args = vec!["--model".to_owned(), "haiku".to_owned()];
+    request.model = Some("anthropic/opus".to_owned());
+    request.effort = Some("high".to_owned());
+    let spec = PiAdapter::new(new_session()).headless_launch_spec(&request);
+    assert_eq!(
+        spec.unwrap().args[4..],
+        [
+            "--mode",
+            "rpc",
+            "--model",
+            "anthropic/opus",
+            "--thinking",
+            "high",
+            "--session-id",
+            SESSION
+        ]
+    );
+}
+
 /// pi never asks, so a launch that wants it to must not go ahead.
 #[test]
 fn a_launch_with_less_than_full_access_is_refused() {
@@ -1146,6 +1168,7 @@ fn an_interrupt_does_not_wait_long_for_an_extensions_command() {
     );
     assert_eq!(adapter.next_tick(), None);
     assert!(send(&mut adapter, "stop", CommandBody::Interrupt).is_empty());
+    assert_eq!(adapter.held_commands(), [CommandId::new("stop")]);
     assert!(adapter.next_tick().is_some());
     tick(&mut adapter, 10_000);
     let deadline = adapter.next_tick().unwrap().unix_millis();
@@ -1159,6 +1182,7 @@ fn an_interrupt_does_not_wait_long_for_an_extensions_command() {
     let expected = [(stop.clone(), clear("stead-2")), (stop, abort("stop"))];
     assert_eq!(written, expected);
     assert_eq!(adapter.next_tick(), None);
+    assert_eq!(adapter.held_commands(), []);
 
     // The command is still running when the Turn ends, and holds nothing up then either.
     feed(&mut adapter, &cleared("stead-2", &["wait"], &[]));
@@ -1866,6 +1890,8 @@ fn a_withdrawal_waits_until_pi_has_acknowledged_every_message() {
     send(&mut adapter, "c", steer("C"));
     assert!(send(&mut adapter, "w", withdraw("b")).is_empty());
     assert!(send(&mut adapter, "d", steer("D")).is_empty());
+    let held = ["d", "w"].map(CommandId::new);
+    assert_eq!(adapter.held_commands(), held);
     let lines = [
         queues(&["B"], &[]),
         queues(&["B", "C"], &[]),
@@ -1877,6 +1903,7 @@ fn a_withdrawal_waits_until_pi_has_acknowledged_every_message() {
     feed(&mut adapter, &[disposition("c", "queued")]);
     let (_, written) = drain(&mut adapter);
     assert_eq!(written, [(Some("w".to_owned()), clear("w"))]);
+    assert_eq!(adapter.held_commands(), [CommandId::new("d")]);
     feed(&mut adapter, &cleared("w", &["B", "C"], &[]));
     let (events, written) = drain(&mut adapter);
     assert_eq!(events, [withdrawal("b", WithdrawalOutcome::Withdrawn)]);

@@ -312,6 +312,7 @@ fn create(cwd: &str) -> RequestBody {
     RequestBody::ThreadCreate {
         cwd: cwd.to_owned(),
         title: None,
+        options: None,
     }
 }
 

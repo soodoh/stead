@@ -587,7 +587,8 @@ choices! {
 }
 
 /// `[profiles.<slug>]`: a Harness profile.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+// Serialized only for a fingerprint, since a value in `env` can be a credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Profile {
     /// The Harness it runs. Without this, the slug names it.

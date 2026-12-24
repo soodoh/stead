@@ -764,6 +764,7 @@ impl Adapter for AcpAdapter {
             )));
         }
         request.check_access_level(&self.static_capabilities())?;
+        request.check_settings(self.launch_settings())?;
         let profile = &request.profile;
         if profile.home_dir.is_some() {
             return Err(LaunchError::Unsupported(
@@ -848,6 +849,12 @@ impl Adapter for AcpAdapter {
                 self.notice(NoticeLevel::Warning, text);
             }
         }
+    }
+
+    /// The commands that came before the session was open.
+    fn held_commands(&self) -> Vec<CommandId> {
+        let waiting = self.waiting.iter();
+        waiting.map(|command| command.id.clone()).collect()
     }
 
     fn tick(&mut self, _now: ClockTick) {}

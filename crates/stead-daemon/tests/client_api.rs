@@ -17,6 +17,7 @@ use stead_client::{Client, ClientConfig, ClientEvent};
 use stead_daemon::database::thread_log::{self, NewEntry};
 use stead_daemon::database::{MIGRATIONS, WriteTx, threads};
 use stead_daemon::mapper::{MappingState, map_event};
+use stead_daemon::profile::Profiles;
 use stead_daemon::serve::{self, Options};
 use stead_daemon::session::{Requests, SteadyRequests};
 use stead_harness::{Event, EventKind, MessageId, TurnOutcome};
@@ -485,11 +486,12 @@ impl Requests for SayAndSteady {
         tx: &mut WriteTx<'_>,
         principal: Principal,
         body: RequestBody,
+        profiles: &Profiles,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         match body {
-            RequestBody::TestIncrement => self.0.apply(tx, principal, body, now),
-            _ => SteadyRequests.apply(tx, principal, body, now),
+            RequestBody::TestIncrement => self.0.apply(tx, principal, body, profiles, now),
+            _ => SteadyRequests.apply(tx, principal, body, profiles, now),
         }
     }
 }
@@ -583,6 +585,7 @@ impl Requests for WriteEntries {
         tx: &mut WriteTx<'_>,
         _: Principal,
         _: RequestBody,
+        _: &Profiles,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         create_thread(tx)?;

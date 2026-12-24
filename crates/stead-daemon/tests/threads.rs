@@ -7,9 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{Home, next_event, outcome, wait_for};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use stead_client::{Client, ClientEvent};
-use stead_daemon::database::{Database, MIGRATIONS, WriteTx};
+use stead_daemon::database::{Database, MIGRATIONS, WriteTx, threads};
+use stead_daemon::profile::Profiles;
 use stead_daemon::serve::Options;
 use stead_daemon::session::{Requests, SteadyRequests};
 use stead_harness::{Command, CommandId};
@@ -18,7 +20,7 @@ use stead_protocol::request::{
 };
 use stead_protocol::server::Principal;
 use stead_protocol::stream::Cursor;
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::{AccessLevel, RunId, Thread, ThreadParent, ThreadState};
 use stead_protocol::thread_log::{Entry, Item, ItemId, ItemKind, Origin, ThreadId};
 use stead_protocol::{Timestamp, UuidV7};
 
@@ -54,6 +56,7 @@ fn create_request(cwd: &str, title: Option<&str>) -> RequestBody {
     RequestBody::ThreadCreate {
         cwd: cwd.to_owned(),
         title: title.map(str::to_owned),
+        options: None,
     }
 }
 
@@ -167,6 +170,11 @@ fn a_new_thread_is_idle_under_the_implicit_claude_profile() {
             title: Some("Fix the build".to_owned()),
             state: ThreadState::Idle,
             profile: "claude".to_owned(),
+            model: None,
+            effort: None,
+            access_level: AccessLevel::FullAccess,
+            plan_mode: false,
+            parent: None,
         }
     );
     assert_eq!(create(&client, None).title, None);
@@ -288,6 +296,84 @@ fn a_message_sent_again_under_its_id_is_accepted_once() {
     assert_eq!(received(&home, 2), ["Hello", "Goodbye"]);
 }
 
+/// Creates a Thread with each kind of parent, whatever it is asked. No request does yet.
+struct CreatesChildren;
+
+impl Requests for CreatesChildren {
+    fn apply(
+        &self,
+        tx: &mut WriteTx<'_>,
+        _: Principal,
+        _: RequestBody,
+        _: &Profiles,
+        _: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        let parents = [
+            ThreadParent::Fork {
+                thread_id: ThreadId::new("a"),
+                item_id: ItemId::new("item"),
+            },
+            ThreadParent::Delegated {
+                thread_id: ThreadId::new("a"),
+            },
+            ThreadParent::Step {
+                run_id: RunId::new("run"),
+                step: "review".to_owned(),
+            },
+        ];
+        let mut created = Vec::new();
+        for (at, parent) in parents.into_iter().enumerate() {
+            let thread = Thread {
+                id: ThreadId::new(format!("child-{at}")),
+                cwd: "/".to_owned(),
+                title: None,
+                state: ThreadState::Idle,
+                profile: "claude".to_owned(),
+                model: None,
+                effort: None,
+                access_level: AccessLevel::Supervised,
+                plan_mode: false,
+                parent: Some(Box::new(parent)),
+            };
+            threads::create(tx, &thread)?;
+            created.push(thread);
+        }
+        let thread = created.pop().expect("there are three");
+        Ok(Outcome::Result(ResponseBody::ThreadCreated { thread }))
+    }
+
+    fn answer(
+        &self,
+        connection: &Connection,
+        principal: Principal,
+        body: RequestBody,
+    ) -> rusqlite::Result<Outcome> {
+        SteadyRequests.answer(connection, principal, body)
+    }
+}
+
+#[test]
+fn a_thread_keeps_what_it_was_started_from() {
+    let home = Home::new();
+    let _steady = home.start(Options {
+        requests: Arc::new(CreatesChildren),
+        ..options(&home)
+    });
+    let (client, _) = home.connect();
+    let step = create(&client, None);
+    let threads = list(&client);
+    assert_eq!(threads[2], step);
+    let parents: Vec<Value> = threads.iter().map(|thread| json!(thread.parent)).collect();
+    assert_eq!(
+        parents,
+        [
+            json!({ "type": "fork", "thread_id": "a", "item_id": "item" }),
+            json!({ "type": "delegated", "thread_id": "a" }),
+            json!({ "type": "step", "run_id": "run", "step": "review" }),
+        ]
+    );
+}
+
 /// Steady's requests over a database that fails once, after `thread_send` has made its
 /// changes.
 #[derive(Default)]
@@ -301,10 +387,11 @@ impl Requests for FailsOneSend {
         tx: &mut WriteTx<'_>,
         principal: Principal,
         body: RequestBody,
+        profiles: &Profiles,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let is_send = matches!(body, RequestBody::ThreadSend { .. });
-        let outcome = SteadyRequests.apply(tx, principal, body, now)?;
+        let outcome = SteadyRequests.apply(tx, principal, body, profiles, now)?;
         if is_send && !self.failed.swap(true, Ordering::SeqCst) {
             return Err(rusqlite::Error::InvalidQuery);
         }

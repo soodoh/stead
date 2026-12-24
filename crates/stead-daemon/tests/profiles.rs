@@ -1,0 +1,1065 @@
+//! What Threads run on, through `stead-client` against a real Steady: Harness profiles, models,
+//! effort, access levels, plan mode and Fresh sessions, and the processes that are replaced for
+//! them.
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::claude::{FakeClaude, Follower, outcomes, says, session_after, shape};
+use common::{Home, next_event, outcome, wait_for, write_script};
+use serde_json::{Value, json};
+use stead_client::{Client, ClientEvent};
+use stead_daemon::database::{Database, MIGRATIONS};
+use stead_daemon::serve::Options;
+use stead_daemon::session::SteadyRequests;
+use stead_fake_harness::{Action, Scenario, TurnSpec};
+use stead_protocol::Timestamp;
+use stead_protocol::environment_index::IndexChange;
+use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
+use stead_protocol::settings::{SecretText, SettingsEdit};
+use stead_protocol::thread::{AccessLevel, Thread, ThreadOptions, ThreadState};
+use stead_protocol::thread_log::{InterruptReason, Item, ItemKind, ThreadId, TurnOutcome};
+
+/// How the tests' Steady runs, answering the requests a released one does.
+fn options(home: &Home) -> Options {
+    Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    }
+}
+
+/// Makes `text` the `steady.toml`, in one step.
+fn configure(home: &Home, text: &str) {
+    let config = home.paths().config;
+    fs::create_dir_all(&config).unwrap();
+    let unfinished = config.join("unfinished");
+    fs::write(&unfinished, text).unwrap();
+    fs::rename(unfinished, config.join("steady.toml")).unwrap();
+}
+
+/// Makes `text` the `steady.toml` of a running Steady, and returns once it applies.
+fn reconfigure(home: &Home, text: &str) {
+    let (client, _) = home.connect();
+    client.subscribe_environment_index();
+    let next_change = || loop {
+        if let ClientEvent::EnvironmentIndexChange { change, .. } = next_event(&client) {
+            break change;
+        }
+    };
+    // Steady says when it refuses a file, and when a good one follows.
+    configure(home, "log = 1");
+    assert!(matches!(next_change(), IndexChange::Upsert { .. }));
+    configure(home, text);
+    assert!(matches!(next_change(), IndexChange::Delete { .. }));
+}
+
+fn on_profile(slug: &str) -> ThreadOptions {
+    ThreadOptions {
+        profile: Some(slug.to_owned()),
+        ..ThreadOptions::default()
+    }
+}
+
+/// What `options` are refused for when a new Thread is to run on them.
+fn refused_new(client: &Client, options: ThreadOptions) -> ErrorCode {
+    let request = client.request(RequestBody::ThreadCreate {
+        cwd: "/".to_owned(),
+        title: None,
+        options: Some(options),
+    });
+    refusal(outcome(client, request))
+}
+
+fn refusal(outcome: Outcome) -> ErrorCode {
+    match outcome {
+        Outcome::Error(error) => error.code,
+        Outcome::Result(result) => panic!("it wasn't refused: {result:?}"),
+    }
+}
+
+fn result(client: &Client, body: RequestBody) -> ResponseBody {
+    let request = client.request(body);
+    match outcome(client, request) {
+        Outcome::Result(result) => result,
+        Outcome::Error(error) => panic!("the request failed: {error:?}"),
+    }
+}
+
+/// Waits until no Harness runs on `home`.
+fn wait_for_no_process(home: &Home) {
+    wait_for("the end of the process", || {
+        home.holder_sockets().is_empty().then_some(())
+    });
+}
+
+/// The Harness session of each item.
+fn sessions(items: &[Item]) -> Vec<u32> {
+    items.iter().map(|item| item.session_index).collect()
+}
+
+/// Turns that say these texts.
+fn turns(texts: &[&str]) -> Scenario {
+    let texts = texts.iter();
+    texts.fold(Scenario::claude(), |scenario, text| {
+        scenario.with_turn(says(text))
+    })
+}
+
+/// A Turn that says it is working, until it is interrupted.
+fn works() -> TurnSpec {
+    says("Working").with_action(Action::wait_for_interrupt())
+}
+
+const BY_USER: TurnOutcome = TurnOutcome::Interrupted {
+    reason: InterruptReason::User,
+};
+
+#[test]
+fn a_new_thread_launches_its_harness_as_its_profile_and_options_say() {
+    let home = Home::new();
+    let own = home.claude().with_file_name("own-claude");
+    let claude = FakeClaude::install_at(&own, &turns(&["Hello"]));
+    configure(
+        &home,
+        &format!(
+            r#"
+            [profiles.work]
+            harness = "claude"
+            binary_path = "{}"
+            args = ["--no-chrome"]
+            home = "~/.claude-work"
+            env = {{ PLAIN = "text", TOKEN = {{ secret = "token" }} }}
+            "#,
+            own.display()
+        ),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let secret = RequestBody::SecretSet {
+        name: "token".to_owned(),
+        value: SecretText("t0k3n".to_owned()),
+    };
+    assert_eq!(result(&client, secret), ResponseBody::SecretSet);
+
+    let thread = Follower::of_a_new_thread_with(
+        client,
+        Some(ThreadOptions {
+            profile: Some("work".to_owned()),
+            model: Some("opus".to_owned()),
+            effort: Some("high".to_owned()),
+            access_level: Some(AccessLevel::Supervised),
+            plan_mode: Some(true),
+        }),
+    );
+    let created = thread.thread();
+    assert_eq!(created.profile, "work");
+    assert_eq!(created.model.as_deref(), Some("opus"));
+    assert_eq!(created.effort.as_deref(), Some("high"));
+    assert_eq!(created.access_level, AccessLevel::Supervised);
+    assert!(created.plan_mode);
+
+    thread.send("Hi");
+    assert_eq!(
+        shape(&thread.wait_for_turns(1)),
+        ["user: Hi", "started", "assistant: Hello", "completed"]
+    );
+    let (_, args) = &claude.launches()[0];
+    assert!(args.starts_with("--no-chrome "), "{args}");
+    for (flag, value) in [
+        ("--model", "opus"),
+        ("--effort", "high"),
+        ("--permission-mode", "default"),
+    ] {
+        assert_eq!(session_after(args, flag).as_deref(), Some(value), "{args}");
+    }
+    assert_eq!(claude.env("TOKEN").as_deref(), Some("t0k3n"));
+    assert_eq!(claude.env("PLAIN").as_deref(), Some("text"));
+    let config_dir = claude.env("CLAUDE_CONFIG_DIR").unwrap();
+    assert!(config_dir.ends_with("/user/.claude-work"), "{config_dir}");
+    assert_eq!(
+        claude.received(),
+        ["initialize", "set_permission_mode plan", "Hi"]
+    );
+}
+
+#[test]
+fn the_settings_choose_for_a_new_thread_that_does_not() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&[]));
+    configure(
+        &home,
+        r#"
+        [threads]
+        default_model = { profile = "work", model = "opus", options = { effort = "high" } }
+        default_access = "auto_accept_edits"
+
+        [profiles.work]
+        harness = "claude"
+        "#,
+    );
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home).thread();
+    assert_eq!(
+        (thread.profile.as_str(), thread.access_level),
+        ("work", AccessLevel::AutoAcceptEdits)
+    );
+    assert_eq!(thread.model.as_deref(), Some("opus"));
+    assert_eq!(thread.effort.as_deref(), Some("high"));
+    // The model is one of the other profile's.
+    let options = Some(on_profile("claude"));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, options).thread();
+    assert_eq!((thread.model, thread.effort), (None, None));
+}
+
+#[test]
+fn a_thread_only_gets_what_its_harness_has() {
+    let home = Home::new();
+    FakeClaude::install(&home, &turns(&[]));
+    write_script(&home.claude().with_file_name("gemini"), "exit 1");
+    configure(
+        &home,
+        "[profiles.off]\nharness = \"claude\"\nenabled = false",
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    for (slug, code) in [
+        ("nobody", ErrorCode::UnknownProfile),
+        ("off", ErrorCode::ProfileUnavailable),
+        // Its binary isn't there.
+        ("pi", ErrorCode::ProfileUnavailable),
+    ] {
+        assert_eq!(refused_new(&client, on_profile(slug)), code, "{slug}");
+    }
+    let gemini = on_profile("gemini");
+    for unsupported in [
+        ThreadOptions {
+            access_level: Some(AccessLevel::Supervised),
+            ..gemini.clone()
+        },
+        ThreadOptions {
+            model: Some("pro".to_owned()),
+            ..gemini.clone()
+        },
+        ThreadOptions {
+            effort: Some("high".to_owned()),
+            ..gemini.clone()
+        },
+        ThreadOptions {
+            plan_mode: Some(true),
+            ..gemini.clone()
+        },
+        ThreadOptions {
+            model: Some(" ".to_owned()),
+            ..ThreadOptions::default()
+        },
+    ] {
+        let code = refused_new(&client, unsupported.clone());
+        assert_eq!(code, ErrorCode::UnsupportedOption, "{unsupported:?}");
+    }
+
+    // A switch never gives the agent more freedom than the user chose.
+    let supervised = ThreadOptions {
+        access_level: Some(AccessLevel::Supervised),
+        model: Some("opus".to_owned()),
+        ..ThreadOptions::default()
+    };
+    let thread = Follower::of_a_new_thread_with(client, Some(supervised));
+    let before = thread.thread();
+    assert_eq!(
+        refusal(thread.try_set(gemini.clone())),
+        ErrorCode::UnsupportedOption
+    );
+    assert_eq!(thread.thread(), before);
+    let switched = thread.set(ThreadOptions {
+        access_level: Some(AccessLevel::FullAccess),
+        ..gemini
+    });
+    assert_eq!(switched.profile, "gemini");
+    assert_eq!(switched.model, None, "the model was one of Claude's");
+    let nowhere = ThreadId::new("01HF7YAT00NOSUCHTHREAD0000");
+    let nowhere = Follower::follow(home.connect().0, nowhere);
+    assert_eq!(
+        refusal(nowhere.try_set(ThreadOptions::default())),
+        ErrorCode::UnknownThread
+    );
+    assert_eq!(
+        refusal(nowhere.try_fresh_session()),
+        ErrorCode::UnknownThread
+    );
+}
+
+#[test]
+fn a_switch_within_the_continuation_key_resumes_the_session_after_the_turn() {
+    let home = Home::new();
+    let scenario = Scenario::claude().with_turn(works());
+    let claude = FakeClaude::install(&home, &scenario);
+    configure(
+        &home,
+        "[profiles.loud]\nharness = \"claude\"\nargs = [\"--no-chrome\"]",
+    );
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    claude.script(&turns(&["Loud", "Quiet"]));
+    assert_eq!(thread.set(on_profile("loud")).profile, "loud");
+    // The message is for the next process, and the interrupt for the Turn of this one.
+    thread.send("Next");
+    thread.interrupt();
+    let items = thread.wait_for_turns(2);
+    assert_eq!(outcomes(&items), [BY_USER, TurnOutcome::Completed]);
+    let said = shape(&items);
+    assert_eq!(
+        said[3..5],
+        ["profile: claude to loud (Native)", "user: Next"]
+    );
+    assert_eq!(said[6..], ["started", "assistant: Loud", "completed"]);
+    assert!(sessions(&items).iter().all(|&index| index == 0));
+    assert_eq!(
+        claude.received(),
+        ["initialize", "Go", "interrupt", "initialize", "Next"]
+    );
+    let launches = claude.launches();
+    let session = session_after(&launches[0].1, "--session-id");
+    assert_eq!(session_after(&launches[1].1, "--resume"), session);
+    assert!(launches[1].1.starts_with("--no-chrome "));
+
+    // Between Turns, the process ends at once, and nothing runs until the next message.
+    thread.set(on_profile("claude"));
+    wait_for_no_process(&home);
+    assert_eq!(claude.launches().len(), 2);
+    claude.script(&turns(&["Quiet"]));
+    thread.send("Again");
+    let items = thread.wait_for_turns(3);
+    assert_eq!(shape(&items).last().unwrap(), "completed");
+    assert_eq!(session_after(&claude.launches()[2].1, "--resume"), session);
+}
+
+#[test]
+fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(works()));
+    configure(
+        &home,
+        "[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"",
+    );
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    claude.script(&turns(&["Elsewhere"]));
+    thread.set(on_profile("work"));
+    thread.send("Next");
+    thread.interrupt();
+    let items = thread.wait_for_turns(2);
+    let said = shape(&items);
+    assert_eq!(
+        said,
+        [
+            "user: Go",
+            "started",
+            "assistant: Working",
+            "profile: claude to work (Handoff)",
+            "user: Next",
+            "interrupted: User",
+            "started",
+            "assistant: Elsewhere",
+            "completed"
+        ]
+    );
+    // The Turn that ran goes on in the old session.
+    assert_eq!(sessions(&items), [0, 0, 0, 1, 1, 0, 1, 1, 1]);
+    let launches = claude.launches();
+    let session = |launch: usize| session_after(&launches[launch].1, "--session-id");
+    assert!(session(1).is_some() && session(1) != session(0));
+
+    // Back again without a process, the session is another one too.
+    thread.set(on_profile("claude"));
+    wait_for_no_process(&home);
+    claude.script(&turns(&["Back"]));
+    thread.send("Again");
+    let items = thread.wait_for_turns(3);
+    assert_eq!(shape(&items)[9], "profile: work to claude (Handoff)");
+    assert_eq!(sessions(&items)[9..], [2; 5]);
+    let launches = claude.launches();
+    assert!(session_after(&launches[2].1, "--session-id").is_some());
+}
+
+/// A scenario whose models have levels of effort.
+fn with_effort(mut scenario: Scenario) -> Scenario {
+    scenario.initialize.models = vec![json!({ "value": "opus", "supportsEffort": true })];
+    scenario
+}
+
+#[test]
+fn a_harness_that_can_change_its_settings_does_so_at_once() {
+    let home = Home::new();
+    let scenario = with_effort(Scenario::claude().with_turn(works()).with_turn(says("Two")));
+    let claude = FakeClaude::install(&home, &scenario);
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    let changed = thread.set(ThreadOptions {
+        profile: None,
+        model: Some("opus".to_owned()),
+        effort: Some("high".to_owned()),
+        access_level: Some(AccessLevel::Supervised),
+        plan_mode: Some(true),
+    });
+    assert_eq!(thread.thread(), changed);
+    // It needs none of them again.
+    thread.set(ThreadOptions {
+        plan_mode: Some(true),
+        ..ThreadOptions::default()
+    });
+    thread.interrupt();
+    thread.wait_for_turns(1);
+    thread.send("Again");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(shape(&items).last().unwrap(), "completed");
+    let received = claude.received();
+    let received: Vec<&str> = received
+        .iter()
+        .map(String::as_str)
+        // The adapter asks for these by itself.
+        .filter(|what| *what != "get_settings")
+        .collect();
+    assert_eq!(
+        received,
+        [
+            "initialize",
+            "Go",
+            r#"apply_flag_settings {"model":"opus"}"#,
+            r#"apply_flag_settings {"effortLevel":"high"}"#,
+            "set_permission_mode default",
+            "set_permission_mode plan",
+            "interrupt",
+            "Again"
+        ]
+    );
+    assert_eq!(claude.launches().len(), 1);
+
+    // The next process is launched with them, after a restart of Steady too.
+    let thread_id = thread.stop_with(steady);
+    let (holder, _) = claude.launches()[0];
+    // SAFETY: kill(2) has no memory effects.
+    unsafe { libc::kill(holder, libc::SIGKILL) };
+    claude.script(&turns(&["Three"]));
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    let idle = Thread {
+        state: ThreadState::Idle,
+        ..changed
+    };
+    assert_eq!(thread.thread(), idle);
+    thread.send("More");
+    thread.wait_for_turns(3);
+    let (_, args) = &claude.launches()[1];
+    for (flag, value) in [
+        ("--model", "opus"),
+        ("--effort", "high"),
+        ("--permission-mode", "default"),
+    ] {
+        assert_eq!(session_after(args, flag).as_deref(), Some(value), "{args}");
+    }
+    let received = claude.received();
+    let plan = "set_permission_mode plan".to_owned();
+    assert!(received.ends_with(&["initialize".to_owned(), plan, "More".to_owned()]));
+}
+
+#[test]
+fn an_option_that_the_live_session_lacks_is_refused() {
+    let home = Home::new();
+    // Its models have no levels of effort, and no auto mode.
+    FakeClaude::install(&home, &turns(&["One"]));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    for options in [
+        ThreadOptions {
+            effort: Some("high".to_owned()),
+            ..ThreadOptions::default()
+        },
+        ThreadOptions {
+            access_level: Some(AccessLevel::Auto),
+            ..ThreadOptions::default()
+        },
+    ] {
+        assert_eq!(
+            refusal(thread.try_set(options)),
+            ErrorCode::UnsupportedOption
+        );
+    }
+}
+
+#[test]
+fn a_fresh_session_leaves_everything_before_it_behind() {
+    let home = Home::new();
+    let scenario = Scenario::claude().with_turn(works());
+    let claude = FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    assert_eq!(
+        refusal(thread.try_fresh_session()),
+        ErrorCode::ThreadWorking
+    );
+    thread.interrupt();
+    thread.wait_for_turns(1);
+
+    claude.script(&turns(&["Who are you?"]));
+    let started = Outcome::Result(ResponseBody::ThreadFreshSessionStarted);
+    assert_eq!(thread.try_fresh_session(), started);
+    // It races the end of the last process.
+    thread.send("Hi");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(
+        shape(&items)[4..],
+        [
+            "fresh session",
+            "user: Hi",
+            "started",
+            "assistant: Who are you?",
+            "completed"
+        ]
+    );
+    assert_eq!(sessions(&items), [0, 0, 0, 0, 1, 1, 1, 1, 1]);
+    let launches = claude.launches();
+    assert_eq!(launches.len(), 2);
+    let session = |launch: usize| session_after(&launches[launch].1, "--session-id");
+    assert!(session(1).is_some() && session(1) != session(0));
+
+    // Without a process, and more than once.
+    thread.try_fresh_session();
+    wait_for_no_process(&home);
+    assert_eq!(thread.try_fresh_session(), started);
+    claude.script(&turns(&["Hello"]));
+    thread.send("Hi again");
+    let items = thread.wait_for_turns(3);
+    let current = items.last().unwrap().session_index;
+    assert!(sessions(&items)[11..].iter().all(|&index| index == current));
+    assert!(session_after(&claude.launches()[2].1, "--session-id").is_some());
+}
+
+#[test]
+fn a_change_to_a_profiles_settings_replaces_its_processes_between_turns() {
+    let home = Home::new();
+    let scenario = Scenario::claude().with_turn(works()).with_turn(says("One"));
+    let claude = FakeClaude::install(&home, &scenario);
+    let _steady = home.start(options(&home));
+    let busy = Follower::of_a_new_thread(&home);
+    busy.send("Go");
+    busy.wait_for_text("Working");
+
+    // Nobody but the user sees these.
+    reconfigure(
+        &home,
+        "[profiles.claude]\nname = \"Mine\"\ncolor = \"blue\"",
+    );
+    busy.interrupt();
+    busy.wait_for_turns(1);
+    busy.send("More");
+    busy.wait_for_turns(2);
+    assert_eq!(claude.launches().len(), 1);
+
+    claude.script(&Scenario::claude().with_turn(works()));
+    reconfigure(&home, "[profiles.claude]\nargs = [\"--no-chrome\"]");
+    wait_for_no_process(&home);
+    assert_eq!(
+        claude.launches().len(),
+        1,
+        "nothing runs until it is needed"
+    );
+    busy.send("Again");
+    busy.wait_for_turns(2);
+    wait_for("the next process", || {
+        (claude.launches().len() == 2).then_some(())
+    });
+    let launches = claude.launches();
+    assert!(launches[1].1.starts_with("--no-chrome "));
+    let session = session_after(&launches[0].1, "--session-id");
+    assert_eq!(session_after(&launches[1].1, "--resume"), session);
+
+    // A Turn that runs goes on with the old settings.
+    busy.wait_until("the third Turn", |items| {
+        let texts = shape(items);
+        texts
+            .iter()
+            .filter(|it| *it == "assistant: Working")
+            .count()
+            == 2
+    });
+    claude.script(&turns(&["Done"]));
+    reconfigure(&home, "[profiles.claude]\nargs = [\"--verbose\"]");
+    assert_eq!(busy.state(), ThreadState::Working);
+    assert_eq!(claude.launches().len(), 2);
+    busy.send("And again");
+    busy.interrupt();
+    let items = busy.wait_for_turns(4);
+    assert_eq!(shape(&items).last().unwrap(), "completed");
+    assert_eq!(claude.launches().len(), 3);
+}
+
+#[test]
+fn a_change_made_while_no_steady_ran_replaces_the_process_too() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["One"]));
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    let thread_id = thread.stop_with(steady);
+    configure(&home, "[profiles.claude]\nargs = [\"--no-chrome\"]");
+
+    let _steady = home.start(options(&home));
+    wait_for_no_process(&home);
+    claude.script(&turns(&["Two"]));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    thread.send("Second");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(outcomes(&items), [TurnOutcome::Completed; 2]);
+    assert!(claude.launches()[1].1.starts_with("--no-chrome "));
+}
+
+#[test]
+fn a_profile_that_moves_its_home_starts_another_session() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["One"]));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("First");
+    thread.wait_for_turns(1);
+    reconfigure(&home, "[profiles.claude]\nhome = \"~/elsewhere\"");
+    wait_for_no_process(&home);
+    claude.script(&turns(&["Two"]));
+    thread.send("Second");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(sessions(&items)[4..], [0, 1, 1, 1]);
+    // The old home's sessions aren't there.
+    assert!(session_after(&claude.launches()[1].1, "--session-id").is_some());
+}
+
+#[test]
+fn a_renamed_profile_keeps_its_threads_and_their_processes() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["One", "Two"]));
+    configure(&home, "[profiles.work]\nharness = \"claude\"\nargs = []");
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("work")));
+    thread.send("First");
+    thread.wait_for_turns(1);
+    let ResponseBody::SettingsText { revision, .. } =
+        result(&thread.client, RequestBody::SettingsText)
+    else {
+        panic!("there is no text");
+    };
+    let rename = RequestBody::SettingsEdit {
+        base: revision,
+        edits: vec![SettingsEdit::RenameProfile {
+            from: "work".to_owned(),
+            to: "job".to_owned(),
+        }],
+    };
+    result(&thread.client, rename);
+    assert_eq!(thread.thread().profile, "job");
+    // Once it applies, a new Thread can have it.
+    wait_for("the new name", || {
+        let request = thread.client.request(RequestBody::ThreadCreate {
+            cwd: "/".to_owned(),
+            title: None,
+            options: Some(on_profile("job")),
+        });
+        matches!(outcome(&thread.client, request), Outcome::Result(_)).then_some(())
+    });
+    thread.send("Second");
+    thread.wait_for_turns(2);
+    assert_eq!(claude.launches().len(), 1);
+}
+
+#[test]
+fn a_profile_that_cannot_be_launched_says_why_in_the_thread() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["Hello"]));
+    let work = "[profiles.work]\nharness = \"claude\"\nenv.TOKEN = { secret = \"token\" }";
+    configure(&home, work);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("work")));
+    thread.send("Hi");
+    let failed = |problem: &str| {
+        let notice = format!("notice: Stead couldn't start the Harness: {problem}");
+        ["user: Hi", "started", &notice, "failed"].map(str::to_owned)
+    };
+    let missing = "`profiles.work.env.TOKEN` has no value: the secret store has no secret `token`";
+    assert_eq!(shape(&thread.wait_for_turns(1)), failed(missing));
+
+    reconfigure(&home, "");
+    thread.send("Hi");
+    let gone = "there is no Harness profile `work`";
+    assert_eq!(shape(&thread.wait_for_turns(2))[4..], failed(gone));
+    assert_eq!(claude.launches().len(), 0);
+    thread.set(on_profile("claude"));
+    thread.send("Hi");
+    let items = thread.wait_for_turns(3);
+    assert_eq!(shape(&items).last().unwrap(), "completed");
+}
+
+/// Claude moves to another session when the user types `/clear` in a message.
+#[test]
+fn a_thread_follows_its_harness_to_another_session() {
+    const OTHER: &str = "11111111-2222-4333-8444-555555555555";
+    let home = Home::new();
+    let raw = |value: Value| Action::RawJson { value };
+    let reset = json!({
+        "type": "conversation_reset", "new_conversation_id": "x", "user_message_uuid": null,
+        "uuid": "u-1", "session_id": "x",
+    });
+    let init = json!({
+        "type": "system", "subtype": "init", "session_id": OTHER, "model": "opus",
+        "permissionMode": "bypassPermissions", "claude_code_version": "2.1.348",
+    });
+    let clears = TurnSpec::new()
+        .with_action(raw(reset))
+        .with_action(raw(init))
+        .with_action(Action::text(["Cleared"]));
+    let scenario = Scenario::claude().with_turn(clears);
+    let claude = FakeClaude::install(&home, &scenario);
+    let steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("/clear");
+    let items = thread.wait_for_turns(1);
+    assert_eq!(sessions(&items), [0, 0, 1, 1]);
+
+    let thread_id = thread.stop_with(steady);
+    let (holder, _) = claude.launches()[0];
+    // SAFETY: kill(2) has no memory effects.
+    unsafe { libc::kill(holder, libc::SIGKILL) };
+    claude.script(&turns(&["Hello"]));
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, thread_id);
+    thread.send("Hi");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(sessions(&items)[4..], [1; 4]);
+    let resumed = session_after(&claude.launches()[1].1, "--resume");
+    assert_eq!(resumed.as_deref(), Some(OTHER));
+}
+
+/// A Harness that a shell script stands in for. It notes its launches and what it is sent beside
+/// itself.
+struct Scripted {
+    path: PathBuf,
+}
+
+impl Scripted {
+    /// Installs it as `name`. For each line it is sent, `answers` runs with the line in `$line`
+    /// and its id in `$id`.
+    fn install(home: &Home, name: &str, answers: &str) -> Self {
+        let scripted = Self {
+            path: home.claude().with_file_name(name),
+        };
+        scripted.script(answers);
+        scripted
+    }
+
+    /// Changes `answers` for every process launched from here on.
+    fn script(&self, answers: &str) {
+        let script = format!(
+            r#"echo "$*" >> "$0.launches"
+            say() {{ printf '%s\n' "$1"; }}
+            while IFS= read -r line; do
+                printf '%s\n' "$line" >> "$0.stdin"
+                id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+                case "$line" in
+                    {answers}
+                esac
+            done"#
+        );
+        // One that runs still reads the old file.
+        let next = self.path.with_extension("next");
+        write_script(&next, &script);
+        fs::rename(next, &self.path).unwrap();
+    }
+
+    fn beside(&self, what: &str) -> Vec<String> {
+        let path = format!("{}.{what}", self.path.display());
+        let text = fs::read_to_string(path).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    fn launches(&self) -> usize {
+        self.beside("launches").len()
+    }
+
+    /// The lines it was sent that have `what` in them.
+    fn sent(&self, what: &str) -> Vec<String> {
+        let mut lines = self.beside("stdin");
+        lines.retain(|line| line.contains(what));
+        lines
+    }
+}
+
+/// How an ACP agent answers, which can load its sessions if `loads` says so.
+fn acp_agent(loads: bool) -> String {
+    let answer =
+        |result: &str| format!(r#"say '{{"jsonrpc":"2.0","id":'"$id"',"result":{result}}}';;"#);
+    [
+        r#"*'"initialize"'*) "#.to_owned()
+            + &answer(&format!(
+                r#"{{"protocolVersion":1,"agentCapabilities":{{"loadSession":{loads}}},"authMethods":[]}}"#
+            )),
+        r#"*'"session/new"'*) "#.to_owned() + &answer(r#"{"sessionId":"s-1"}"#),
+        r#"*'"session/load"'*) "#.to_owned() + &answer("{}"),
+        r#"*'"session/prompt"'*) say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}'
+        "#
+        .to_owned()
+            + &answer(r#"{"stopReason":"end_turn"}"#),
+    ]
+    .join("\n")
+}
+
+#[test]
+fn a_message_that_an_agent_never_got_goes_to_its_next_process() {
+    let home = Home::new();
+    let agent = Scripted::install(&home, "gemini", r#"*'"initialize"'*) sleep 0.2; exit 1;;"#);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("gemini")));
+    thread.send("Hi");
+    wait_for("the first process", || {
+        (agent.launches() == 1).then_some(())
+    });
+    // The adapter keeps the message until the session is open, which it never is.
+    agent.script(&acp_agent(true));
+    let answered = ["user: Hi", "started", "assistant: Hello", "completed"];
+    assert_eq!(shape(&thread.wait_for_turns(1)), answered);
+    assert_eq!(agent.launches(), 2);
+    assert_eq!(agent.beside("launches")[1], "--acp");
+    assert_eq!(agent.sent("session/prompt").len(), 1);
+
+    // The agent named its session itself, and it is loaded again.
+    let steady_toml = "[profiles.gemini]\nargs = [\"--debug\"]";
+    reconfigure(&home, steady_toml);
+    wait_for_no_process(&home);
+    thread.send("Hi");
+    assert_eq!(shape(&thread.wait_for_turns(2))[4..], answered);
+    assert_eq!(agent.beside("launches")[2], "--acp --debug");
+    let loaded = agent.sent("session/load");
+    assert_eq!(loaded.len(), 1);
+    assert!(loaded[0].contains(r#""sessionId":"s-1""#));
+}
+
+#[test]
+fn an_agent_that_cannot_resume_goes_on_in_another_session() {
+    let home = Home::new();
+    let agent = Scripted::install(&home, "gemini", &acp_agent(false));
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("gemini")));
+    thread.send("Hi");
+    thread.wait_for_turns(1);
+    reconfigure(&home, "[profiles.gemini]\nargs = [\"--debug\"]");
+    wait_for_no_process(&home);
+    thread.send("Hi");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(shape(&items).last().unwrap(), "completed");
+    assert_eq!(items.last().unwrap().session_index, 1);
+    assert_eq!(agent.sent("session/new").len(), 2);
+}
+
+#[test]
+fn an_agent_that_refuses_a_session_says_why_in_the_thread() {
+    let home = Home::new();
+    let refuses = r#"*) say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32000,"message":"sign in first"}}';;"#;
+    Scripted::install(&home, "gemini", refuses);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("gemini")));
+    thread.send("Hi");
+    let items = thread.wait_for_turns(1);
+    let said = shape(&items);
+    assert!(
+        said.iter()
+            .any(|item| item.starts_with("notice: ") && item.contains("sign in first")),
+        "{said:?}"
+    );
+    assert_eq!(said.last().unwrap(), "failed");
+    wait_for_no_process(&home);
+}
+
+/// How pi answers: it starts on the prompt `go`, and never acknowledges a command.
+const PI: &str = r#"
+    *'"get_state"'*)
+        say '{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}"}'
+        say '{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1","sessionFile":"/s.jsonl"}}';;
+    *'/slow'*) ;;
+    *'"prompt"'*)
+        say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+        say '{"type":"agent_start"}'
+        say '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"go"}],"timestamp":1}}'
+        say '{"type":"message_start","message":{"role":"assistant","content":[],"provider":"p","model":"m","timestamp":2}}';;
+    *'"abort"'*) say '{"type":"agent_settled","aborted":true}';;
+"#;
+
+#[test]
+fn pi_takes_a_new_model_with_a_new_process_and_an_interrupt_after_a_second() {
+    let home = Home::new();
+    let pi = Scripted::install(&home, "pi", PI);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+    thread.send("go");
+    let has_started = |turns| {
+        move |items: &[Item]| {
+            let started = items.iter().filter(|it| it.kind == ItemKind::TurnStarted);
+            started.count() == turns
+        }
+    };
+    thread.wait_until("the Turn", has_started(1));
+    thread.send("/slow");
+    wait_for("the command", || {
+        (!pi.sent("/slow").is_empty()).then_some(())
+    });
+    thread.interrupt();
+    // The adapter waits for pi to acknowledge the command, by the clock it is told.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(pi.sent(r#""abort""#).len(), 0);
+    home.advance_clock(Duration::from_secs(1));
+    wait_for("the interrupt", || {
+        (pi.sent(r#""abort""#).len() == 1).then_some(())
+    });
+    assert_eq!(outcomes(&thread.wait_for_turns(1)), [BY_USER]);
+}
+
+#[test]
+fn a_harness_that_cannot_change_its_model_gets_it_with_the_next_process() {
+    let home = Home::new();
+    let pi = Scripted::install(&home, "pi", PI);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+    thread.send("go");
+    let started = |items: &[Item]| {
+        let started = items.iter().filter(|it| it.kind == ItemKind::TurnStarted);
+        started.count()
+    };
+    thread.wait_until("the Turn", |items| started(items) == 1);
+    let changed = thread.set(ThreadOptions {
+        model: Some("p/large".to_owned()),
+        effort: Some("high".to_owned()),
+        ..ThreadOptions::default()
+    });
+    assert_eq!(changed.model.as_deref(), Some("p/large"));
+    thread.send("go on");
+    assert_eq!(pi.launches(), 1);
+    assert!(pi.sent("go on").is_empty());
+    thread.interrupt();
+    thread.wait_until("the next Turn", |items| started(items) == 2);
+    let launches = pi.beside("launches");
+    assert!(!launches[0].contains("--model"));
+    let session = session_after(&launches[0], "--session-id");
+    assert!(session.is_some());
+    assert_eq!(
+        session_after(&launches[1], "--model").as_deref(),
+        Some("p/large")
+    );
+    assert_eq!(
+        session_after(&launches[1], "--thinking").as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        session_after(&launches[1], "--session").as_deref(),
+        Some("p-1")
+    );
+    assert_eq!(pi.sent("go on").len(), 1);
+}
+
+#[test]
+fn a_model_can_be_left_to_the_harness_again() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["One"]));
+    let _steady = home.start(options(&home));
+    let model = |name: &str| ThreadOptions {
+        model: Some(name.to_owned()),
+        ..ThreadOptions::default()
+    };
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(model("opus")));
+    thread.send("First");
+    thread.wait_for_turns(1);
+    assert_eq!(thread.set(model("")).model, None);
+    // No command takes a model back, so another process goes without.
+    wait_for_no_process(&home);
+    claude.script(&turns(&["Two"]));
+    thread.send("Second");
+    thread.wait_for_turns(2);
+    let launches = claude.launches();
+    assert!(launches[0].1.contains("--model opus"));
+    assert!(!launches[1].1.contains("--model"));
+}
+
+#[test]
+fn a_process_that_will_not_end_is_killed() {
+    let home = Home::new();
+    let stubborn = acp_agent(true).replacen(
+        r#"'"initialize"'*)"#,
+        r#"'"initialize"'*) trap '' TERM;"#,
+        1,
+    );
+    let agent = Scripted::install(&home, "gemini", &stubborn);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("gemini")));
+    thread.send("Hi");
+    thread.wait_for_turns(1);
+    thread.try_fresh_session();
+    thread.send("Hi");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(shape(&items).last().unwrap(), "completed");
+    assert_eq!(agent.launches(), 2);
+}
+
+#[test]
+fn a_session_from_before_profiles_is_resumed_and_belongs_to_claude() {
+    const SESSION: &str = "7b7e4b5c-5a53-4c0e-9d5a-0d8f6f0a1b2c";
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["Hello"]));
+    let paths = home.paths();
+    paths.prepare().unwrap();
+    let before = MIGRATIONS.len() - 1;
+    let old = Database::open(
+        &paths.database(),
+        &paths.progress_note(),
+        &MIGRATIONS[..before],
+        Timestamp::from_unix_millis(0).unwrap(),
+        |_| (),
+    )
+    .unwrap();
+    let rows = ["stays", "leaves"].map(|id| {
+        format!(
+            r#"INSERT INTO threads (id, cwd, state, profile) VALUES ('{id}', '/', '"idle"', 'claude');
+               INSERT INTO harness_sessions (thread_id, session_index, native_id, resumable, mapping_state)
+               VALUES ('{id}', 0, '{SESSION}', 1, '{{}}');"#
+        )
+    });
+    old.write(move |tx| tx.execute_batch(&rows.concat()))
+        .unwrap();
+    drop(old);
+    configure(
+        &home,
+        "[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"",
+    );
+
+    let _steady = home.start(options(&home));
+    let thread = Follower::follow(home.connect().0, ThreadId::new("stays"));
+    let listed = thread.thread();
+    assert_eq!(listed.access_level, AccessLevel::FullAccess);
+    assert!(!listed.plan_mode && listed.model.is_none() && listed.parent.is_none());
+    thread.send("Hi");
+    thread.wait_for_turns(1);
+    let resumed = session_after(&claude.launches()[0].1, "--resume");
+    assert_eq!(resumed.as_deref(), Some(SESSION));
+
+    let thread = Follower::follow(home.connect().0, ThreadId::new("leaves"));
+    thread.set(on_profile("work"));
+    let items = thread.wait_until("the switch", |items| !items.is_empty());
+    assert_eq!(shape(&items), ["profile: claude to work (Handoff)"]);
+}

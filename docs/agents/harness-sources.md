@@ -88,6 +88,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## ACP
 
 - **Schema:** the `agent-client-protocol-schema` crate, in `~/.cargo/registry/src/*/agent-client-protocol-schema-<version>/`, under `src/v1/` and `src/v2/`. Read the version in `Cargo.lock`, since the registry can hold others.
+- **How each agent is launched:** the registry, <https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json>, has every agent's arguments and environment under `distribution`. [`catalogue.rs`](../../crates/stead-harness/src/catalogue.rs) holds the ones Stead uses.
 - **Docs:** [v2](https://agentclientprotocol.com/protocol/v2/overview), and an [index of every page](https://agentclientprotocol.com/llms.txt).
 
 ## libghostty-vt

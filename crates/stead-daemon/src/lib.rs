@@ -11,8 +11,9 @@
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`settings`]: `steady.toml`, its schema, its hot reload and its edits, and the secret store;
 //! - [`threads`]: the requests on Threads;
-//! - [`profile`]: the implicit Harness profile;
+//! - [`profile`]: the Harness profiles;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
+//! - [`handoff`]: starting a Harness session where another can't go on;
 //! - [`database`]: the SQLite database, its migrations and its single writer;
 //! - [`random`]: fresh ids and nonces;
 //! - [`startup`]: the ordered recovery start;
@@ -26,6 +27,7 @@
 pub mod build;
 pub mod connections;
 pub mod database;
+pub mod handoff;
 pub mod harnesses;
 pub mod hold;
 pub mod listener;

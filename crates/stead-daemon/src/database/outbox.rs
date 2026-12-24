@@ -6,7 +6,8 @@
 //!    it, so a crash loses none.
 //! 2. [`record_input`] adds the bytes the adapter turned it into, with the adapter's state after it.
 //!    Only then are they sent to the holder. What the adapter writes of its own accord starts
-//!    here.
+//!    here. An adapter that [was given](give) a command can also hold it for later, and one that
+//!    has nothing to write for it ends it here.
 //! 3. [`remove`] takes it out once the holder has recorded writing it. Until then it is sent
 //!    again, under the same id, to every new connection to the holder, which writes each id
 //!    once.
@@ -54,7 +55,7 @@ pub fn push(tx: &mut WriteTx<'_>, thread_id: &ThreadId, command: &Command) -> ru
             thread_id.as_str(),
             json::encode(&command.body)?,
         ])?;
-    tx.changes.outboxes.insert(thread_id.clone());
+    tx.wake_harness(thread_id);
     Ok(())
 }
 
@@ -71,13 +72,43 @@ pub fn accepted(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resu
     connection
         .prepare_cached(
             "SELECT command_id, body FROM outbox
-             WHERE thread_id = ?1 AND bytes IS NULL ORDER BY position",
+             WHERE thread_id = ?1 AND bytes IS NULL AND NOT given ORDER BY position",
         )?
         .query_map([thread_id.as_str()], |row| {
             let id = CommandId::new(row.get::<_, String>(0)?);
             Ok(Command::new(id, json::get(row, 1)?))
         })?
         .collect()
+}
+
+/// Records that the Thread's adapter was given these commands.
+pub fn give(tx: &mut WriteTx<'_>, command_ids: &[CommandId]) -> rusqlite::Result<()> {
+    let mut give = tx.prepare_cached("UPDATE outbox SET given = 1 WHERE command_id = ?1")?;
+    for command_id in command_ids {
+        give.execute([command_id.as_str()])?;
+    }
+    Ok(())
+}
+
+/// Takes out the commands that the Thread's adapter was given and neither turned into bytes nor
+/// is among the ones it `held`: it has nothing to write for them.
+pub fn drop_ignored(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    held: &[CommandId],
+) -> rusqlite::Result<()> {
+    let given: Vec<String> = tx
+        .prepare_cached(
+            "SELECT command_id FROM outbox WHERE thread_id = ?1 AND given AND bytes IS NULL",
+        )?
+        .query_map([thread_id.as_str()], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for command_id in given.into_iter().map(CommandId::new) {
+        if !held.contains(&command_id) {
+            remove(tx, &command_id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Records what the Thread's adapter wants written to its process: for the command with the
@@ -131,7 +162,8 @@ pub fn remove(tx: &mut WriteTx<'_>, command_id: &CommandId) -> rusqlite::Result<
 ///
 /// No command outlives two processes that count, so one that no process takes can't start them
 /// forever.
-/// Nor does an interrupt outlive the message it was meant for.
+/// Nor does an interrupt outlive the message it was meant for, or a change to how the Harness
+/// runs its process: the next one is launched with what the Thread runs on.
 pub fn settle(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
@@ -148,13 +180,21 @@ pub fn settle(
     ))?
     .execute([thread_id.as_str()])?;
     tx.prepare_cached(&format!(
-        "UPDATE outbox SET bytes = NULL, send_order = NULL, retried = {retried}
+        "UPDATE outbox SET bytes = NULL, send_order = NULL, given = 0, retried = {retried}
          WHERE thread_id = ?1"
     ))?
     .execute([thread_id.as_str()])?;
     let mut kept = BTreeSet::new();
     for command in accepted(tx, thread_id)? {
-        if kept.is_empty() && command.body == CommandBody::Interrupt {
+        let is_over = match command.body {
+            CommandBody::Interrupt => kept.is_empty(),
+            CommandBody::SetAccessLevel { .. }
+            | CommandBody::SetPlanMode { .. }
+            | CommandBody::SetModel { .. }
+            | CommandBody::SetEffort { .. } => true,
+            _ => false,
+        };
+        if is_over {
             remove(tx, &command.id)?;
         } else {
             kept.insert(command.id);

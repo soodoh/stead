@@ -41,6 +41,11 @@ pub(super) fn headless(
     }
     let mut spec = with_extension(&request.cwd, &request.profile, request.state_dir.as_deref())?;
     spec.args.extend(["--mode".to_owned(), "rpc".to_owned()]);
+    for (flag, value) in [("--model", &request.model), ("--thinking", &request.effort)] {
+        if let Some(value) = value {
+            spec.args.extend([flag.to_owned(), value.clone()]);
+        }
+    }
     let session_flags = match own {
         HeadlessSession::New { session_id } => vec![("--session-id", session_id.as_ref())],
         // `--session-id` would quietly start an empty session if this one is gone.

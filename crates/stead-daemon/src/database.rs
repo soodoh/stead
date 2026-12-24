@@ -107,7 +107,7 @@ pub struct Changes {
     pub logs: BTreeSet<ThreadId>,
     /// Whether the Environment index changed.
     pub index: bool,
-    /// The Threads whose Harnesses were sent commands.
+    /// The Threads whose Harnesses were sent commands, or are to be replaced.
     pub outboxes: BTreeSet<ThreadId>,
 }
 
@@ -131,6 +131,13 @@ impl Deref for WriteTx<'_> {
 
     fn deref(&self) -> &Connection {
         &self.transaction
+    }
+}
+
+impl WriteTx<'_> {
+    /// Has the runner of a Thread's Harness look at what there is to do, once this commits.
+    pub fn wake_harness(&mut self, thread_id: &ThreadId) {
+        self.changes.outboxes.insert(thread_id.clone());
     }
 }
 
