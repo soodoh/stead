@@ -11,6 +11,9 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
  * and every entry must name an existing fixture file.
  */
 const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
+	"backpressure/resync_in_place_of_an_attach_snapshot.jsonl":
+		"Terminal streams are #338",
+	"backpressure/terminal_resync.jsonl": "Terminal streams are #338",
 	"terminals/attach.jsonl": "Terminal streams are #338",
 	"terminals/detach.jsonl": "Terminal streams are #338",
 	"terminals/input.jsonl": "Terminal streams are #338",
@@ -66,6 +69,10 @@ describe("protocol fixtures (client mode)", () => {
 	test("skips no required fixture", () => {
 		const required = [
 			"auth/local_auth_not_allowed.jsonl",
+			"backpressure/lagging_environment_index.jsonl",
+			"backpressure/lagging_past_pruned_changes.jsonl",
+			"backpressure/lagging_thread_log.jsonl",
+			"backpressure/page_while_lagging.jsonl",
 			"dedupe/expires_after_24h.jsonl",
 			"dedupe/resend_after_reconnect.jsonl",
 			"environment_index/beside_a_thread_log.jsonl",
