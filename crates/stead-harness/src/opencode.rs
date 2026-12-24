@@ -19,6 +19,8 @@
 //! - In 1.x, a step that failed or was aborted stops opencode too. A prompt that nothing
 //!   answers, sent before the step ended, stays in its Turn, also once 2.x has imported it. A
 //!   2.x fork's copy of an imported step has no 1.x row, so there it starts its own Turn.
+//! - A later run of 2.x's that adds no prompt or step, such as a manual compaction, leaves the
+//!   Turn of an imported step that stopped opencode, as the two items above tell it, as it was.
 //! - A stop while 1.x waits to retry a request leaves a step with neither a `finish` nor an
 //!   error. Unless a compaction for a context overflow follows it, such a step stops opencode as
 //!   a failed one does, and its Turn ends as interrupted. A stream that ends without a finish

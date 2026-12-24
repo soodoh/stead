@@ -108,10 +108,20 @@ fn prompts(events: &[SessionEvent]) -> Vec<&str> {
 }
 
 fn outcomes(events: &[SessionEvent]) -> Vec<TurnOutcome> {
+    turn_ends(events)
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect()
+}
+
+/// Where each Turn of `events` ended, and how.
+fn turn_ends(events: &[SessionEvent]) -> Vec<(Option<Anchor>, TurnOutcome)> {
     events
         .iter()
-        .filter_map(|SessionEvent { event, .. }| match &event.kind {
-            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
+        .filter_map(|told| match &told.event.kind {
+            EventKind::TurnFinished { outcome } => {
+                Some((told.event.anchor.clone(), outcome.clone()))
+            }
             _ => None,
         })
         .collect()
@@ -1940,14 +1950,22 @@ fn an_imported_prompt_that_nothing_answers_after_a_failed_or_aborted_step_stays_
 }
 
 /// A run of 2.x's that only compacts a session adds no prompt or step, and still writes a marker.
-/// The import writes none, so that marker says nothing of how the imported Turn ended.
+/// The import writes none, so that marker says nothing of how the imported Turn ended: it ends at
+/// the step that stopped opencode, or at a prompt that joined its run.
 #[test]
-fn a_compaction_2x_then_ran_leaves_a_joined_prompt_in_its_failed_or_aborted_turn() {
+fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
     let time = 1_798_100_000_000_i64;
     let rejected = rejected_call(time + 1);
     let failed = json!({"type": "unknown", "message": "Compaction failed"});
-    for (kind, outcome) in imported_errors() {
-        for content in [&json!([]), &rejected] {
+    let errored = imported_errors().into_iter().flat_map(|(kind, outcome)| {
+        [json!([]), rejected.clone()].map(|content| (Some(kind), content, true, outcome.clone()))
+    });
+    // A rejected call shows that a step without an error was imported, also without 1.x's row.
+    let turned_down =
+        [true, false].map(|kept| (None, rejected.clone(), kept, TurnOutcome::Interrupted));
+    for (kind, content, kept, outcome) in errored.chain(turned_down) {
+        // Alone, or with prompts sent while the step ran.
+        for sent in [&["first"][..], &["first", "meanwhile", "also"]] {
             for marker in [
                 json!({"outcome": "succeeded"}),
                 json!({"outcome": "failed", "error": failed}),
@@ -1956,43 +1974,53 @@ fn a_compaction_2x_then_ran_leaves_a_joined_prompt_in_its_failed_or_aborted_turn
                 let home = Home::recorded(V2);
                 let (main, _) = home.main_and_child();
                 let before = home.read(&main).len();
-                keep_in_1x(
-                    &home,
-                    &main,
-                    "stopped",
-                    time + 1,
-                    None,
-                    time + 40,
-                    time + 40,
-                );
-                say_in_2x(&home, &main, "first", time);
-                add_errored_step(&home, &main, "stopped", time + 1, time + 40, kind, content);
-                say_in_2x(&home, &main, "meanwhile", time + 10);
-                say_in_2x(&home, &main, "also", time + 11);
-                let compaction = json!({"time": {"created": time + 50}});
+                if kept {
+                    let finish = kind.is_none().then_some("tool-calls");
+                    keep_in_1x(
+                        &home,
+                        &main,
+                        "stopped",
+                        time + 1,
+                        finish,
+                        time + 40,
+                        time + 40,
+                    );
+                }
+                say_in_2x(&home, &main, sent[0], time);
+                if let Some(kind) = kind {
+                    add_errored_step(&home, &main, "stopped", time + 1, time + 40, kind, &content);
+                } else {
+                    import_a_failed_call(&home, &main, "stopped", time + 1, time + 40, REJECTED);
+                }
+                // With 1.x's row, after the call ended and before the step did. Without it, only
+                // the call, which ended at `time + 3`, says when the run did.
+                let during = if kept { time + 10 } else { time + 2 };
+                for id in &sent[1..] {
+                    say_in_2x(&home, &main, id, during);
+                }
+                let compaction = json!({"time": {"created": time + 45}});
                 add_to_2x(
                     &home,
                     &main,
                     "compacted",
                     "compaction",
-                    time + 50,
+                    time + 45,
                     &compaction,
                 );
-                add_to_2x(&home, &main, "idle", "idle", time + 51, &marker);
-                let case = format!("{kind}, {content}, {marker}");
+                add_to_2x(&home, &main, "idle", "idle", time + 50, &marker);
+                let case = format!("{kind:?}, {content}, kept: {kept}, {sent:?}, {marker}");
 
                 let events = home.read(&main);
+                assert_eq!(prompts_by_turn(&events[before..]), [sent], "{case}");
+                let last = match sent {
+                    [_] => "msg_stopped",
+                    _ => "msg_also",
+                };
                 assert_eq!(
-                    prompts_by_turn(&events[before..]),
-                    [["first", "meanwhile", "also"]],
+                    turn_ends(&events[before..]),
+                    [(Some(Anchor::opencode_message_id(last)), outcome.clone())],
                     "{case}"
                 );
-                assert_eq!(
-                    outcomes(&events[before..]),
-                    std::slice::from_ref(&outcome),
-                    "{case}"
-                );
-                assert_eq!(shape(&events).last().unwrap(), "turn_finished", "{case}");
                 check_home(&home.reader());
             }
         }
@@ -2174,9 +2202,34 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
             "error": {"type": "tool.execution", "message": DISMISSED},
         }))],
     });
-    for (step, queued, outcome) in [
-        (&answered, true, "succeeded"),
-        (&dismissed, false, "interrupted"),
+    // A step the model's API failed.
+    let error = json!({"type": "provider.error", "message": "Overloaded"});
+    let failed = json!({
+        "time": {"created": time + 1, "completed": time + 3},
+        "error": error,
+        "content": [],
+    });
+    for (step, queued, marker, ended) in [
+        (
+            &answered,
+            true,
+            json!({"outcome": "succeeded"}),
+            TurnOutcome::Completed,
+        ),
+        (
+            &dismissed,
+            false,
+            json!({"outcome": "interrupted"}),
+            TurnOutcome::Interrupted,
+        ),
+        (
+            &failed,
+            false,
+            json!({"outcome": "failed", "error": error}),
+            TurnOutcome::Failed {
+                error: "Overloaded".to_owned(),
+            },
+        ),
     ] {
         let home = Home::recorded(V2);
         let (main, _) = home.main_and_child();
@@ -2187,17 +2240,15 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
             say_in_2x(&home, &main, "queued", time + 10);
             answer_in_2x(&home, &main, "answer", time + 11);
         }
-        let idle = json!({"outcome": outcome});
-        add_to_2x(&home, &main, "idle", "idle", time + 12, &idle);
+        add_to_2x(&home, &main, "idle", "idle", time + 12, &marker);
 
         let events = home.read(&main);
-        let ended = if queued {
-            TurnOutcome::Completed
-        } else {
-            TurnOutcome::Interrupted
-        };
-        assert_eq!(outcomes(&events[before..]), [ended], "{outcome}");
-        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+        let at_marker = Some(Anchor::opencode_message_id("msg_idle"));
+        assert_eq!(
+            turn_ends(&events[before..]),
+            [(at_marker, ended)],
+            "{marker}"
+        );
         check_home(&home.reader());
     }
 }
