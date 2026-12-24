@@ -96,14 +96,28 @@ fn is_woken<'a>(step: &Assistant, later: impl Iterator<Item = &'a Message>) -> b
     let Some(end) = step.completed_at else {
         return false;
     };
-    let mut reports =
-        later.map_while(|next| matches!(next.body, Body::Report).then_some(next.created));
-    if stopped_at(step).is_some() {
-        reports.any(|at| at >= end)
-    } else {
+    let mut later = later.peekable();
+    let mut reports = std::iter::from_fn(|| {
+        let report = later.next_if(|next| matches!(next.body, Body::Report));
+        report.map(|report| report.created)
+    });
+    if stopped_at(step).is_none() {
         // opencode goes on to answer a report that came during the step, and with it any after.
-        reports.next().is_some_and(|at| at >= end)
+        return reports.next().is_some_and(|at| at >= end);
     }
+    let mut reported_before_end = false;
+    let reported_after_end = reports.any(|at| {
+        reported_before_end |= at < end;
+        at >= end
+    });
+    // 1.x frees its runner before an aborted step records its end, so a report dated before the
+    // end can start a run too. Only the step that answers it says that it did.
+    reported_after_end
+        || reported_before_end
+            && step.error.as_ref().is_some_and(|error| error.aborted)
+            && later
+                .next()
+                .is_some_and(|next| matches!(next.body, Body::Assistant(_)))
 }
 
 /// Whether no step answers a prompt sent at `sent`, which only joined the run of a step that

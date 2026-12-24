@@ -2545,6 +2545,55 @@ fn a_1x_prompt_sent_while_an_aborted_step_cleaned_up_and_answered_starts_its_own
 }
 
 #[test]
+fn a_1x_report_made_while_an_aborted_step_cleaned_up_and_answered_starts_its_own_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    let step = json!({
+        "role": "assistant",
+        "error": {"name": "MessageAbortedError", "data": {"message": "Aborted"}},
+        "time": {"created": time + 1, "completed": time + 40},
+    });
+    say_in_1x(&home, &main, "aborted", time + 1, &step);
+    // opencode is idle before it records that the step ended, so the report starts a run.
+    report_in_1x(&home, &main, "report", time + 20);
+    set_1x_updated(&home, time);
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+    assert!(!is_listed_as_being_written(&home, &main));
+
+    answer_in_1x(&home, &main, "answer", time + 21);
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    assert_eq!(
+        prompts_by_turn(&events[before..]),
+        [vec!["first"], vec![]]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_report_during_a_rejected_step_that_opencode_went_on_after_stays_in_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    stop_in_1x(&home, &main, time, &TurnOutcome::Interrupted);
+    report_in_1x(&home, &main, "report", time + 2);
+    // With `experimental.continue_loop_on_deny`, the same run goes on and answers both.
+    answer_in_1x(&home, &main, "answer", time + 4);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    check_home(&home.reader());
+}
+
+#[test]
 fn a_1x_prompt_sent_during_a_stopped_step_that_a_later_command_answers_starts_its_own_turn() {
     let [_, failed] = stopped_outcomes();
     let home = Home::recorded(V1);
