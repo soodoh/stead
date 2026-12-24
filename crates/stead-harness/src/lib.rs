@@ -17,6 +17,7 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
+//! - [`copilot`]: The [`CopilotReader`] of Copilot CLI's session files, for Migration.
 //! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension, and
 //!   the [`PiReader`] over pi's session tree.
 //! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
@@ -31,6 +32,7 @@ mod blocks;
 pub mod capabilities;
 pub mod claude;
 pub mod command;
+pub mod copilot;
 pub mod driver;
 pub mod event;
 mod id;
@@ -55,6 +57,7 @@ pub use capabilities::{
 };
 pub use claude::ClaudeAdapter;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
+pub use copilot::CopilotReader;
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{
     Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
