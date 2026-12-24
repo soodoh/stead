@@ -2058,3 +2058,49 @@ fn the_quit_question_stays_while_its_key_still_quits() {
     driver.key(control('d'));
     assert_eq!(driver.app().exit, Some(Exit::Quit));
 }
+
+#[test]
+fn quit_if_empty_quits_wherever_it_is_bound() {
+    let steady = a_busy_steady();
+    for (config, key, places) in [
+        ("keys.conversation.C-d = 'quit_if_empty'", 'd', 1),
+        ("keys.global.C-q = 'quit_if_empty'", 'q', 3),
+    ] {
+        // In the conversation, in the sidebar and on a page.
+        for place in 0..places {
+            let mut driver = open(&steady);
+            driver.save_config(config);
+            driver.key(KeyCode::Esc);
+            match place {
+                0 => {}
+                1 => {
+                    driver.key(control('w'));
+                    driver.key(KeyCode::Char('w'));
+                }
+                _ => click_on(&mut driver, "◆ Needs you"),
+            }
+            driver.key(control(key));
+            assert!(asks_to_quit(&driver), "{config} {place}");
+            assert_eq!(driver.app().exit, None);
+            driver.key(control(key));
+            assert_eq!(driver.app().exit, Some(Exit::Quit), "{config} {place}");
+        }
+    }
+}
+
+#[test]
+fn the_quit_question_goes_once_the_focus_is_where_its_key_is_not_bound() {
+    let steady = a_busy_steady();
+    answer_create(&steady);
+    let mut driver = open(&steady);
+    driver.save_config("keys.preset = 'emacs'\nkeys.conversation.C-g = 'cancel'");
+    driver.key(control('z'));
+    driver.key(KeyCode::Char('N'));
+    driver.key(control('x'));
+    driver.key(KeyCode::Char('o'));
+    driver.key(control('g'));
+    assert!(asks_to_quit(&driver));
+    // The new Thread opens, and takes the focus to its composer.
+    driver.wait_for(is_response);
+    assert!(!asks_to_quit(&driver));
+}

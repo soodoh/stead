@@ -63,16 +63,16 @@ impl App {
     }
 
     /// Takes the question back once its key would do something else than quit, as when a Turn
-    /// has started or the focus has moved on its own.
+    /// has started, or once the focus is elsewhere, where the key may not even be bound.
     pub(super) fn check_quit_question(&mut self) {
-        let still_quits = match self.quit_asked {
-            None => return,
-            Some(Action::Cancel) => self.view().cancel_step() == CancelStep::Quit,
-            Some(_) => {
-                matches!(self.context(), Context::Composer(_)) && self.composer.text().is_empty()
-            }
+        let Some((action, asked_in)) = self.quit_asked else {
+            return;
         };
-        if !still_quits {
+        let still_quits = match action {
+            Action::Cancel => self.view().cancel_step() == CancelStep::Quit,
+            _ => self.composer.text().is_empty(),
+        };
+        if !still_quits || self.context() != asked_in {
             self.withdraw_quit_question();
         }
     }
@@ -82,8 +82,9 @@ impl App {
         if asked == Some(action) {
             return vec![Effect::Exit(Exit::Quit)];
         }
-        self.quit_asked = Some(action);
-        if let Some(key) = self.loaded.keymap.key_for(self.context(), action) {
+        let context = self.context();
+        self.quit_asked = Some((action, context));
+        if let Some(key) = self.loaded.keymap.key_for(context, action) {
             self.ask(format!("Press {key} again to quit"));
         }
         Vec::new()

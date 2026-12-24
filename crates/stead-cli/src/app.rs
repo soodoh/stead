@@ -374,8 +374,8 @@ pub struct App {
     pending: Pending,
     popup: Option<Popup>,
     tip: Option<Tip>,
-    /// The key that asked, just before, to be pressed again to quit.
-    quit_asked: Option<Action>,
+    /// The action whose key asked, just before, to be pressed again to quit, and where that was.
+    quit_asked: Option<(Action, Context)>,
     /// The Thread opened last, and the one opened before it.
     recent: [Option<ThreadId>; 2],
     /// What the user moved to on the outline page.
@@ -999,7 +999,7 @@ impl App {
         // Only what comes next can be the second press, which may take more than one key.
         let asked = match resolution {
             Resolution::Pending => None,
-            _ => self.quit_asked.take(),
+            _ => self.quit_asked.take().map(|(action, _)| action),
         };
         match resolution {
             Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
