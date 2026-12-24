@@ -66,6 +66,7 @@ pub use event::{
     Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
     NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
     SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+    WithdrawalOutcome,
 };
 pub use launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,

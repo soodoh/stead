@@ -4,6 +4,7 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 	SessionEntry,
+	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
 mock.module("@earendil-works/pi-coding-agent", () => ({ VERSION: "1.10.0" }));
@@ -49,11 +50,29 @@ class Session {
 	}
 }
 
+interface Dialog {
+	title: string;
+	placeholder: string;
+	timeout: number | undefined;
+	answer(value: string | undefined): void;
+}
+
 type Handler = Parameters<ExtensionAPI["on"]>[1];
 
-/** pi with only this extension, in a session. */
-function start(session: Session, mode: ExtensionContext["mode"]) {
+/**
+ * pi with only this extension, in a session. `active` are the tools that are active when the
+ * extension has loaded.
+ */
+function start(
+	session: Session,
+	mode: ExtensionContext["mode"],
+	active: string[] = ["read"],
+) {
 	const handlers = new Map<string, Handler>();
+	const tools = new Map<string, ToolDefinition<never>>();
+	let toolsAtTarget: string[] | undefined;
+	/** The dialogs that wait for an answer. */
+	const dialogs: Dialog[] = [];
 	let rewind: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 	const reports: unknown[] = [];
 	const ctx = {
@@ -64,10 +83,18 @@ function start(session: Session, mode: ExtensionContext["mode"]) {
 				expect(key).toBe("stead");
 				reports.push(JSON.parse(text ?? ""));
 			},
+			input: (title, placeholder = "", { signal, timeout } = {}) =>
+				new Promise<string | undefined>((resolve) => {
+					signal?.addEventListener("abort", () => resolve(undefined));
+					dialogs.push({ title, placeholder, timeout, answer: resolve });
+				}),
 		},
 		waitForIdle: async () => {},
 		navigateTree: async (id: string): Promise<{ cancelled: boolean }> => {
 			session.leaf = id;
+			// pi goes back to the tools that were active there.
+			active = toolsAtTarget ?? active;
+			await emit("session_tree");
 			return { cancelled: false };
 		},
 	} satisfies ExtensionCommandContext;
@@ -77,14 +104,44 @@ function start(session: Session, mode: ExtensionContext["mode"]) {
 			expect(name).toBe("stead-rewind");
 			rewind = command.handler;
 		},
+		registerTool: (tool) => tools.set(tool.name, tool),
+		getActiveTools: () => [...active],
+		setActiveTools(names) {
+			active = names;
+		},
 	});
 	const emit = async (event: string) => {
 		await handlers.get(event)?.({}, ctx);
 		return reports.splice(0);
 	};
+	/** Has the model ask, and returns the dialog that this opens and the result of the call. */
+	const ask = (input: unknown, signal?: AbortSignal) => {
+		const tool = tools.get("ask_user_question");
+		if (!tool) {
+			throw new Error("there is no question tool");
+		}
+		const result = tool.execute(
+			"call-1",
+			input as never,
+			signal,
+			undefined,
+			ctx,
+		);
+		const [dialog, ...others] = dialogs.splice(0);
+		if (!dialog || others.length > 0) {
+			throw new Error("a call has to open one dialog");
+		}
+		return { dialog, result };
+	};
 	return {
 		ctx,
 		emit,
+		setToolsAtTarget(names: string[]) {
+			toolsAtTarget = names;
+		},
+		ask,
+		tools,
+		activeTools: () => active,
 		rewind: (args: string) => rewind(args, ctx),
 	};
 }
@@ -171,4 +228,163 @@ test("a rewind that fails leaves the conversation as it was", async () => {
 	pi.ctx.navigateTree = async () => ({ cancelled: true });
 	await expect(pi.rewind("e1")).rejects.toThrow("cancelled");
 	expect(session.resumed()).toEqual(["e1", "e2"]);
+});
+
+const questions = [
+	{
+		question: "Which color should the button have?",
+		header: "Color",
+		options: [
+			{ label: "Red", description: "Stands out", preview: "`#f00`" },
+			{ label: "Blue", description: "Fits the logo" },
+		],
+	},
+	{
+		question: "Which sizes do you need?",
+		header: "Sizes",
+		multiSelect: true,
+		options: [
+			{ label: "Small", description: "16 px" },
+			{ label: "Large", description: "64 px" },
+		],
+	},
+];
+
+/** pi in RPC mode, started. */
+async function running() {
+	const pi = start(new Session("s1"), "rpc");
+	await pi.emit("session_start");
+	return pi;
+}
+
+test("RPC mode has a question tool that the model calls directly", async () => {
+	const pi = start(new Session("s1"), "rpc");
+	// pi refuses to start if two extensions have registered the same tool by then.
+	expect(pi.tools.size).toBe(0);
+	await pi.emit("session_start");
+	expect([...pi.tools.keys()]).toEqual(["ask_user_question"]);
+	expect(pi.tools.get("ask_user_question")?.exposure).toBe("model-only");
+	expect(pi.activeTools()).toEqual(["read", "ask_user_question"]);
+});
+
+test("the question tool takes over the name from an active one", async () => {
+	const active = ["ask_user_question", "read"];
+	const pi = start(new Session("s1"), "rpc", active);
+	await pi.emit("session_start");
+	expect(pi.tools.has("ask_user_question")).toBe(true);
+	expect(pi.activeTools()).toEqual(active);
+});
+
+test("a rewind to where the question tool was off leaves it on", async () => {
+	const session = new Session("s1");
+	session.add("user");
+	const pi = start(session, "rpc");
+	await pi.emit("session_start");
+	pi.setToolsAtTarget(["read"]);
+	await pi.rewind("e1");
+	expect(pi.activeTools()).toEqual(["read", "ask_user_question"]);
+});
+
+test("other modes leave the question tool of another extension alone", async () => {
+	for (const mode of ["tui", "json", "print"] as const) {
+		const active = ["read", "ask_user_question"];
+		const pi = start(new Session("s1"), mode, active);
+		await pi.emit("session_start");
+		await pi.emit("session_tree");
+		expect(pi.tools.size).toBe(0);
+		expect(pi.activeTools()).toBe(active);
+	}
+});
+
+test("a call asks all its questions in one dialog without a timeout", async () => {
+	const { dialog } = (await running()).ask({ questions });
+	expect(dialog.title).toBe("stead:questions");
+	expect(dialog.timeout).toBeUndefined();
+	const free = { free_text: true, required: false };
+	expect(JSON.parse(dialog.placeholder)).toEqual({
+		call_id: "call-1",
+		questions: [
+			{
+				id: "1",
+				header: "Color",
+				text: "Which color should the button have?",
+				options: [
+					{
+						id: "1",
+						label: "Red",
+						description: "Stands out",
+						preview: "`#f00`",
+					},
+					{ id: "2", label: "Blue", description: "Fits the logo" },
+				],
+				multi_select: false,
+				...free,
+			},
+			{
+				id: "2",
+				header: "Sizes",
+				text: "Which sizes do you need?",
+				options: [
+					{ id: "1", label: "Small", description: "16 px" },
+					{ id: "2", label: "Large", description: "64 px" },
+				],
+				multi_select: true,
+				...free,
+			},
+		],
+	});
+});
+
+/** What the model reads once the user has replied. */
+async function told(reply: unknown): Promise<string | undefined> {
+	const { dialog, result } = (await running()).ask({ questions });
+	dialog.answer(JSON.stringify(reply));
+	return (await result).content[0]?.text;
+}
+
+test("the model reads each answer with its question", async () => {
+	const answers = [
+		{ question_id: "2", selected: ["1", "2"], text: "and 128 px" },
+		{ question_id: "1", selected: ["2"] },
+	];
+	expect(await told({ type: "answered", answers })).toBe(
+		[
+			"The user replied to your questions.",
+			"Question: Which color should the button have?\nSelected: Blue",
+			"Question: Which sizes do you need?\nSelected: Small, Large\nIn the user's own words: and 128 px",
+		].join("\n\n"),
+	);
+});
+
+test("the model reads which questions the user skipped", async () => {
+	const answers = [
+		{ question_id: "1", text: "Green" },
+		// Blank text says as little as none.
+		{ question_id: "2", text: " " },
+	];
+	expect(await told({ type: "answered", answers })).toBe(
+		[
+			"The user replied to your questions.",
+			"Question: Which color should the button have?\nIn the user's own words: Green",
+			"Question: Which sizes do you need?\nSkipped: the user chose not to answer this one.",
+		].join("\n\n"),
+	);
+});
+
+test("the model reads that a user who dismisses the questions replies in chat", async () => {
+	expect(await told({ type: "dismissed" })).toBe(
+		"The user closed the questions without answering them and will reply in chat instead. " +
+			"Don't ask them again. End your turn and wait for the user's message.",
+	);
+});
+
+test("a call whose Turn is stopped fails, however pi learns of it", async () => {
+	const stopped = "The user stopped you before answering the questions.";
+	const cancelled = (await running()).ask({ questions });
+	cancelled.dialog.answer(undefined);
+	await expect(cancelled.result).rejects.toThrow(stopped);
+	const abort = new AbortController();
+	const aborted = (await running()).ask({ questions }, abort.signal);
+	abort.abort();
+	await expect(aborted.result).rejects.toThrow(stopped);
 });

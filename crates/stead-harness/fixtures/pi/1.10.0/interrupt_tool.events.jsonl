@@ -1,0 +1,19 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"1.10.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","questions","full_access","compact","rename","fresh_session","rewind","fork"]}
+{"type":"turn_started"}
+{"anchor":{"kind":"pi_entry_id","value":"6c0b1100"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"SLEEP"}]}
+{"anchor":{"kind":"pi_entry_id","value":"99769068"},"type":"tool_call_started","call_id":"call_s","tool_name":"bash","tool_kind":"command","input":{"command":"echo start; sleep 2; echo end"},"title":"echo start; sleep 2; echo end"}
+{"type":"tool_output_delta","call_id":"call_s","delta":"Command aborted"}
+{"type":"tool_call_finished","call_id":"call_s","status":"failed","result":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}
+{"anchor":{"kind":"pi_entry_id","value":"1b509f3c"},"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"1b509f3c"},"type":"turn_finished","outcome":{"type":"interrupted"}}
+{"type":"turn_started"}
+{"anchor":{"kind":"pi_entry_id","value":"f9effd87"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Never mind"}]}
+{"type":"assistant_message_started","message_id":"1798082343794:0"}
+{"type":"assistant_text_delta","message_id":"1798082343794:0","delta":"ok"}
+{"anchor":{"kind":"pi_entry_id","value":"ca2fb2d0"},"type":"assistant_message_finished","message_id":"1798082343794:0"}
+{"anchor":{"kind":"pi_entry_id","value":"342413b1"},"type":"user_message","command_id":"cmd-4","content":[{"type":"text","text":"Do this instead"}]}
+{"type":"assistant_message_started","message_id":"1798082343798:0"}
+{"type":"assistant_text_delta","message_id":"1798082343798:0","delta":"ok"}
+{"anchor":{"kind":"pi_entry_id","value":"73768362"},"type":"assistant_message_finished","message_id":"1798082343798:0"}
+{"anchor":{"kind":"pi_entry_id","value":"73768362"},"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}
+{"anchor":{"kind":"pi_entry_id","value":"73768362"},"type":"turn_finished","outcome":{"type":"completed"}}
