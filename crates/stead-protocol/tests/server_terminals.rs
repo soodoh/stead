@@ -9,13 +9,14 @@ use stead_protocol::handshake::{Auth, Build, Capabilities, ClientKind, Hello, PR
 use stead_protocol::request::{Outcome, Request, RequestBody, RequestError};
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, Listener, Output, Principal, RecordedResponse, RequestHandler, ServerConfig,
+    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
+    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
     ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
     ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::{Cursor, Stream};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::{Entry, ThreadId};
+use stead_protocol::thread_log::{Entry, Items, ThreadId};
 use stead_protocol::{ControlFrame, Nonce, Timestamp};
 
 /// Steady core with one blank Terminal, which records the attaches and detaches it is told of.
@@ -84,6 +85,28 @@ impl ThreadLogSource for Steady {
     }
 
     fn thread_log_snapshot(&mut self, _: &ThreadId) -> Option<ThreadLogSnapshot> {
+        None
+    }
+
+    fn thread_log_items_at(&mut self, _: &ThreadId, _: &Cursor) -> Option<Items> {
+        None
+    }
+}
+
+impl EnvironmentIndexSource for Steady {
+    fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
+        None
+    }
+
+    fn environment_index_changes_after(
+        &mut self,
+        _: &Cursor,
+        _: usize,
+    ) -> Option<Vec<RecordedIndexChange>> {
+        None
+    }
+
+    fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot> {
         None
     }
 }

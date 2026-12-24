@@ -1,0 +1,130 @@
+---
+source: crates/stead-cli/tests/keymap.rs
+expression: "refusals.join(\"\\n\")"
+---
+[keys.sidebar]
+'j' = 'select_next'
+'q' = 'frobnicate'
+=> TOML parse error at line 3, column 7
+     |
+   3 | 'q' = 'frobnicate'
+     |       ^^^^^^^^^^^^
+   unknown action `frobnicate`
+
+[keys.global]
+'A-0' = 'open_thread_10'
+=> TOML parse error at line 2, column 9
+     |
+   2 | 'A-0' = 'open_thread_10'
+     |         ^^^^^^^^^^^^^^^^
+   unknown action `open_thread_10`
+
+[keys.side_bar]
+'j' = 'select_next'
+=> TOML parse error at line 1, column 7
+     |
+   1 | [keys.side_bar]
+     |       ^^^^^^^^
+   unknown field `side_bar`, expected one of `preset`, `prefix`, `global`, `sidebar`, `conversation`, `composer`, `page`, `popup`, `terminal`, `command`
+
+keys.preset = 'nano'
+=> TOML parse error at line 1, column 15
+     |
+   1 | keys.preset = 'nano'
+     |               ^^^^^^
+   unknown variant `nano`, expected `vim` or `emacs`
+
+[[keys.command]]
+key = 'prefix g'
+=> TOML parse error at line 1, column 1
+     |
+   1 | [[keys.command]]
+     | ^^^^^^^^^^^^^^^^
+   missing field `command`
+
+[[keys.command]]
+key = 'prefix g'
+command = 'lazygit'
+run = 'window'
+=> TOML parse error at line 4, column 7
+     |
+   4 | run = 'window'
+     |       ^^^^^^^^
+   unknown variant `window`, expected one of `popup`, `tab`, `split`
+
+[[keys.command]]
+key = 'prefix g'
+command = 'lazygit'
+onexit = 'keep'
+=> TOML parse error at line 4, column 1
+     |
+   4 | onexit = 'keep'
+     | ^^^^^^
+   unknown field `onexit`, expected one of `key`, `command`, `run`, `on_exit`
+
+[[keys.command]]
+key = 'prefix g'
+command = ' '
+=> [[keys.command]] `prefix g`: its command is empty
+
+[[keys.command]]
+key = 'g'
+command = 'lazygit'
+=> [[keys.command]] `g`: `g` could no longer be typed
+
+[keys.sidebar]
+'Ctrl-j' = 'select_next'
+=> [keys.sidebar] `Ctrl-j`: `Ctrl-j` is not a key
+
+[keys.sidebar]
+'S-j' = 'select_next'
+=> [keys.sidebar] `S-j`: `S-j` has S- on a character; write the character that Shift gives, such as `J`
+
+[keys.sidebar]
+'C-' = 'select_next'
+=> [keys.sidebar] `C-`: `C-` is not a key
+
+[keys.sidebar]
+'' = 'select_next'
+=> [keys.sidebar] ``: it names no key
+
+[keys.composer.insert]
+'j k' = 'normal_mode'
+=> [keys.composer.insert] `j k`: `j` could no longer be typed
+
+[keys.global]
+'x' = 'close_pane'
+=> [keys.global] `x`: `x` could no longer be typed
+
+[keys.terminal]
+'q' = 'leave_terminal'
+=> [keys.terminal] `q`: `q` could no longer be typed
+
+keys.prefix = 'a'
+=> keys.prefix `a`: `a` could no longer be typed
+
+keys.prefix = 'C-Space l'
+=> keys.prefix `C-Space l`: `C-Space l` is not a key
+
+[keys.conversation]
+'g' = 'select_first'
+=> [keys.conversation] `g`: `g g` starts with it, so only one can be bound; set the other to "none"
+
+[keys.conversation]
+'G G' = 'select_last'
+=> [keys.conversation] `G`: `G G` starts with it, so only one can be bound; set the other to "none"
+
+keys.prefix = 'A-a'
+=> [keys.global] `A-a`: `A-a j` starts with it, so only one can be bound; set the other to "none"
+
+[keys.sidebar]
+'C-A-x' = 'fold'
+'A-C-x' = 'open'
+=> [keys.sidebar] `C-A-x`: [keys.sidebar] `A-C-x` binds the same key
+
+[keys.global]
+'prefix g' = 'new_thread'
+[[keys.command]]
+key = 'C-Space g'
+command = 'lazygit'
+=> [[keys.command]] `C-Space g`: [keys.global] `prefix g` binds the same key

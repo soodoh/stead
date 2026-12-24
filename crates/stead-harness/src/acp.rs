@@ -13,8 +13,14 @@
 //!
 //! # Anchors
 //!
-//! An `acp_message_id` anchor is the id of a message in v2, where it stays the same when the
-//! session is resumed. The ids in v1 are optional and don't promise that.
+//! An `acp_message_id` anchor is the id of a message in v2. A user message that the agent keeps
+//! has the same id when the session is resumed, and other messages should. The ids in v1 are
+//! optional and promise nothing.
+//!
+//! # Access
+//!
+//! ACP has no launch setting for access, so the agent asks as its own settings say. Its requests
+//! for permission are refused, because the adapter can't pass them on yet.
 //!
 //! # Tool calls
 //!
@@ -38,7 +44,7 @@ use serde_json::Value;
 
 use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
 use crate::capabilities::{Capabilities, Capability, TestedVersionRange};
-use crate::command::{Command, CommandBody, CommandId, ContentBlock};
+use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{Anchor, Event, EventKind, NativeSessionId, NoticeLevel, TurnOutcome};
 use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
 
@@ -731,6 +737,7 @@ impl Adapter for AcpAdapter {
             Capability::Resume,
             Capability::PathAttachments,
             Capability::NativeAttachments,
+            Capability::FullAccess,
         ])
     }
 
@@ -756,6 +763,7 @@ impl Adapter for AcpAdapter {
                 self.cwd, request.session, request.cwd
             )));
         }
+        request.check_access_level(&self.static_capabilities())?;
         let profile = &request.profile;
         if profile.home_dir.is_some() {
             return Err(LaunchError::Unsupported(
@@ -768,6 +776,12 @@ impl Adapter for AcpAdapter {
         spec.args.clone_from(&profile.extra_args);
         spec.env.clone_from(&profile.env);
         Ok(spec)
+    }
+
+    /// Encodes images and audio for an agent that takes them, which is known once it has answered
+    /// `initialize`.
+    fn native_attachment(&self, media_type: &str, contents: &[u8]) -> Option<Attachment> {
+        wire::native_attachment(media_type, contents, self.agent.takes)
     }
 
     /// Feeds stdout, the wire. An agent's stderr holds only diagnostics and is ignored.

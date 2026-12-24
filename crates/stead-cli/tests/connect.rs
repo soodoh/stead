@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{ENVIRONMENT_ID, FakeSteady, Scratch, write_script};
 use stead_cli::cli::{AutoStartPolicy, ExitStatus};
@@ -416,6 +416,23 @@ fn reconnect_after_crash_triggers_auto_start_after_two_failed_attempts() {
 
 #[test]
 fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
+    // Steady must come back between the first and the second reconnect attempt. The waits are
+    // long so that a loaded machine can oversleep and still bring it back in time. One that
+    // wakes the test too late even so shows nothing about auto-start, so the test then tries
+    // again with longer waits.
+    let restarted_in_time = [500, 2000]
+        .into_iter()
+        .any(|millis| restart_between_reconnect_attempts(Duration::from_millis(millis)));
+    assert!(
+        restarted_in_time,
+        "the machine is too slow to restart Steady between two reconnect attempts"
+    );
+}
+
+/// Restarts Steady by hand after the first failed reconnect attempt, and asserts that
+/// nothing auto-started it. Returns `false`, having asserted nothing about auto-start, when
+/// Steady may have come back only after the second attempt.
+fn restart_between_reconnect_attempts(initial_wait: Duration) -> bool {
     let scratch = Scratch::new("reconnect-grace");
     let socket = scratch.socket();
     let first_steady = FakeSteady::listen(socket.clone(), matching_build());
@@ -433,8 +450,8 @@ fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
         .with_client_config(ClientConfig::local(matching_build(), ClientKind::Stead))
         .with_socket_path(socket.clone())
         .with_reconnect_backoff(Backoff {
-            initial: Duration::from_millis(40),
-            max: Duration::from_millis(120),
+            initial: initial_wait,
+            max: initial_wait * 2,
         })
         .with_launcher(launcher);
 
@@ -447,17 +464,17 @@ fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
         }
     );
 
-    // Drop Steady #1, let the first reconnect attempt fail (at ~40ms), then bring
-    // Steady #2 up manually before the second attempt (at ~40ms + 80ms = 120ms).
+    // The client waits `initial_wait` before the first attempt and twice that before the
+    // second. Waits never end early, so the second comes no sooner than this.
+    let second_attempt = Instant::now() + initial_wait * 3;
     drop(first_steady);
     assert_eq!(next_event(&connections).event, ClientEvent::Disconnected);
-    thread::sleep(Duration::from_millis(65));
-    assert_eq!(
-        launcher_calls.load(Ordering::SeqCst),
-        0,
-        "must not auto-start after a single failed attempt"
-    );
+    thread::sleep(initial_wait * 3 / 2);
     let second_steady = FakeSteady::listen(socket, matching_build());
+    if Instant::now() >= second_attempt {
+        return false;
+    }
+
     assert_eq!(
         next_event(&connections).event,
         ClientEvent::Connected {
@@ -467,11 +484,12 @@ fn reconnect_waits_for_two_failed_attempts_before_auto_starting() {
     assert_eq!(
         launcher_calls.load(Ordering::SeqCst),
         0,
-        "manual restart before second failure must not trigger auto-start"
+        "must not auto-start after a single failed attempt"
     );
 
     drop(connections);
     drop(second_steady);
+    true
 }
 
 #[test]

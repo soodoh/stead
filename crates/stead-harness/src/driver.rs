@@ -15,6 +15,7 @@ use crate::adapter::{
 };
 use crate::command::Command;
 use crate::event::Event;
+use crate::pi::PiEntries;
 
 /// Default read buffer size used by [`Driver::new`]: 8 KiB.
 pub const DEFAULT_READ_BUFFER_SIZE: usize = 8 * 1024;
@@ -22,15 +23,13 @@ pub const DEFAULT_READ_BUFFER_SIZE: usize = 8 * 1024;
 /// One item yielded by [`Driver::next`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "nearly every one is an event, so boxing them would cost more than it saves"
-)]
 pub enum DriverEvent {
     /// A normalized Harness [`Event`] emitted by the adapter.
     Event(Event),
     /// The adapter requested that the Harness process be terminated.
     ExitRequested(ExitRequest),
+    /// A running pi's session entries, which the pi adapter was asked for.
+    Entries(PiEntries),
 }
 
 /// Error returned by [`Driver`] operations.
@@ -238,6 +237,10 @@ where
             AdapterOutput::RequestExit(request) => {
                 self.pending_events
                     .push_back(DriverEvent::ExitRequested(request));
+                true
+            }
+            AdapterOutput::Entries(entries) => {
+                self.pending_events.push_back(DriverEvent::Entries(entries));
                 true
             }
         }

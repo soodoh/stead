@@ -12,10 +12,19 @@
 //! Fields this build doesn't know are kept in each part's `extra`, so a build that passes a
 //! document on, or edits it, doesn't drop what a newer one added. Anything a build couldn't
 //! safely ignore needs a new `version`, and a document of another version doesn't decode.
+//!
+//! A new kind of Tab doesn't need one. A build that doesn't know a Tab's `kind` keeps the whole
+//! Tab as a [`TabKind::Unknown`], which every operation leaves as it is and only
+//! [`LayoutOp::MoveTab`] moves. Only a whole Tab can be unknown: a terminal Tab holds nothing
+//! but Terminals, so a Tab that mixes Terminals with anything else will be a new kind. A
+//! client's edit may move a Tab that isn't a terminal Tab, but not add, remove or change one,
+//! which Steady checks with [`ThreadLayout::check_client_edit`].
 
+mod client_edit;
 mod op;
 mod validate;
 
+pub use client_edit::ClientEditRefusal;
 pub use op::{LayoutOp, LayoutRefusal, MoveDirection, Reapplied, TabPosition};
 pub use validate::LayoutViolation;
 
@@ -78,45 +87,19 @@ impl ThreadLayout {
         }
     }
 
-    /// Every Terminal in the layout: the conversation Pane's, then each Tab's from left to
-    /// right.
+    /// Every Terminal in the layout: the conversation Pane's, then each terminal Tab's from
+    /// left to right. It doesn't look inside a Tab of an unknown kind.
     pub fn terminals(&self) -> Vec<&TerminalId> {
-        self.placed_terminals()
-            .into_iter()
-            .map(|(terminal, _)| terminal)
-            .collect()
-    }
-
-    /// [`terminals`](Self::terminals), each with where it is.
-    fn placed_terminals(&self) -> Vec<(&TerminalId, TerminalPlace)> {
         let mut terminals: Vec<_> = self
             .conversation_pane
             .iter()
-            .map(|pane| (&pane.terminal, TerminalPlace::Pane))
+            .map(|pane| &pane.terminal)
             .collect();
-        for tab in &self.tabs {
-            match &tab.kind {
-                TabKind::Terminal { root, .. } => terminals.extend(
-                    root.panes()
-                        .into_iter()
-                        .map(|pane| (&pane.pane, TerminalPlace::Pane)),
-                ),
-                TabKind::Takeover { terminal, .. } => {
-                    terminals.push((terminal, TerminalPlace::TakeoverTab));
-                }
-            }
+        for root in self.tabs.iter().filter_map(Tab::root) {
+            terminals.extend(root.panes().into_iter().map(|pane| &pane.pane));
         }
         terminals
     }
-}
-
-/// Where a layout shows a Terminal, for [`ThreadLayout::validate`]'s caller to check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TerminalPlace {
-    /// The conversation Pane, or a Pane of a terminal Tab.
-    Pane,
-    /// The Takeover Tab.
-    TakeoverTab,
 }
 
 impl Default for ThreadLayout {
@@ -251,13 +234,31 @@ pub struct Tab {
     pub kind: TabKind,
 }
 
+impl Tab {
+    /// What a terminal Tab holds, or `None` for a Tab of any other kind.
+    fn root(&self) -> Option<&LayoutNode> {
+        match &self.kind {
+            TabKind::Terminal { root, .. } => Some(root),
+            TabKind::Unknown { .. } => None,
+        }
+    }
+
+    fn root_mut(&mut self) -> Option<&mut LayoutNode> {
+        match &mut self.kind {
+            TabKind::Terminal { root, .. } => Some(root),
+            TabKind::Unknown { .. } => None,
+        }
+    }
+}
+
 /// What a [`Tab`] shows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TabKind {
-    /// One or more Panes.
+    /// One or more Panes. Each shows a Terminal and nothing else: a Tab that mixes Terminals
+    /// with anything else will be a new kind.
     Terminal {
         /// The name the user gave the Tab, or `null` to title it by its program.
         name: Option<String>,
@@ -269,17 +270,55 @@ pub enum TabKind {
         #[cfg_attr(feature = "json-schema", schemars(skip))]
         extra: Map<String, Value>,
     },
-    /// The Harness's own TUI, during a Takeover. A layout has at most one of these, and it
-    /// never splits.
-    Takeover {
-        /// The Terminal the TUI runs in.
-        terminal: TerminalId,
-        /// The Tab's fields this build doesn't know.
+    /// A kind this build doesn't know. Its Tab encodes back to the JSON it came from, and
+    /// clients show it as a placeholder.
+    // The TypeScript type is spelled out because ts-rs gives an untagged variant with named fields
+    // the enum's tag. TypeScript has no type for "any string but `terminal`", so comparing `kind`
+    // doesn't narrow a `Tab` there; a client needs a type guard.
+    #[serde(untagged)]
+    #[cfg_attr(
+        feature = "ts",
+        ts(type = "{ kind: string, [key: string]: JsonValue, }")
+    )]
+    Unknown {
+        /// The kind name, which is none of the other kinds'.
+        #[cfg_attr(feature = "json-schema", schemars(extend("not" = { "const": "terminal" })))]
+        kind: String,
+        /// The Tab's other fields, except its id.
         #[serde(flatten)]
-        #[cfg_attr(feature = "ts", ts(skip))]
         #[cfg_attr(feature = "json-schema", schemars(skip))]
         extra: Map<String, Value>,
     },
+}
+
+// Not derived, because serde would take a malformed terminal Tab for an unknown kind, or else
+// couldn't say what is wrong with it.
+impl<'de> Deserialize<'de> for TabKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Terminal {
+            name: Option<String>,
+            root: LayoutNode,
+            #[serde(flatten)]
+            extra: Map<String, Value>,
+        }
+
+        let mut fields = Map::deserialize(deserializer)?;
+        let kind = fields
+            // `remove` would move the last key into the gap.
+            .shift_remove("kind")
+            .ok_or_else(|| de::Error::missing_field("kind"))?;
+        let kind = String::deserialize(kind).map_err(de::Error::custom)?;
+        if kind != "terminal" {
+            return Ok(Self::Unknown {
+                kind,
+                extra: fields,
+            });
+        }
+        let Terminal { name, root, extra } =
+            Terminal::deserialize(Value::Object(fields)).map_err(de::Error::custom)?;
+        Ok(Self::Terminal { name, root, extra })
+    }
 }
 
 /// A place in a terminal Tab: a Pane, told by its `pane` field, or a split, told by its

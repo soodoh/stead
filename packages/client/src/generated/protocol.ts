@@ -72,7 +72,7 @@ export type ControlFrame = { "type": "server_hello" } & ServerHello | { "type": 
 /**
  * Why the server refused it.
  */
-reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "terminal_resync" } & TerminalResync | { "type": "protocol_error", 
+reason: RejectReason, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "thread_log_snapshot_chunk" } & ThreadLogSnapshotChunk | { "type": "thread_log_snapshot_end" } & ThreadLogSnapshotEnd | { "type": "thread_log_entry" } & ThreadLogEntry | { "type": "environment_index_snapshot_chunk" } & EnvironmentIndexSnapshotChunk | { "type": "environment_index_snapshot_end" } & EnvironmentIndexSnapshotEnd | { "type": "environment_index_change" } & EnvironmentIndexChange | { "type": "terminal_resync" } & TerminalResync | { "type": "protocol_error", 
 /**
  * Why the connection is closing, for people rather than programs.
  */
@@ -150,6 +150,50 @@ item_id: ItemId,
 patch: Patch, };
 
 /**
+ * One change to the Environment index, delivered when a subscription resumes or as it
+ * happens.
+ */
+export type EnvironmentIndexChange = { 
+/**
+ * The subscription it belongs to.
+ */
+subscription_id: number, 
+/**
+ * The change's cursor: the index's epoch and the change's seq.
+ */
+cursor: Cursor, 
+/**
+ * The change.
+ */
+change: IndexChange, };
+
+/**
+ * One chunk of an Environment index snapshot.
+ */
+export type EnvironmentIndexSnapshotChunk = { 
+/**
+ * The subscription it belongs to.
+ */
+subscription_id: number, 
+/**
+ * The next records.
+ */
+records: Array<IndexRecord>, };
+
+/**
+ * The end of an Environment index snapshot.
+ */
+export type EnvironmentIndexSnapshotEnd = { 
+/**
+ * The subscription it belongs to.
+ */
+subscription_id: number, 
+/**
+ * The cursor of the last change the snapshot's records include.
+ */
+cursor: Cursor, };
+
+/**
  * A stream's epoch: an opaque id Steady assigns when the stream's storage is created,
  * which changes when that storage is replaced, for example by a database restore. Seqs
  * from two epochs can't be compared.
@@ -161,7 +205,7 @@ export type Epoch = Ulid;
  *
  * Each feature spec adds its own codes, so matches outside this crate need a wildcard arm.
  */
-export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
+export type ErrorCode = "missing_client_request_id" | "unknown_request" | "unknown_stream" | "unknown_thread" | "unknown_terminal" | "subscription_id_in_use" | "unknown_subscription" | "unknown_item" | "invalid_cwd" | "invalid_title" | "invalid_message" | "thread_not_working" | "invalid_steady_path" | "restart_failed";
 
 /**
  * Why a Handoff was needed.
@@ -209,6 +253,40 @@ client_kind: ClientKind,
  * How the client proves who it is.
  */
 auth: Auth, };
+
+/**
+ * A change to one record of the Environment index.
+ */
+export type IndexChange = { "type": "upsert", 
+/**
+ * The record as it now is.
+ */
+record: IndexRecord, } | { "type": "delete", 
+/**
+ * The record's kind.
+ */
+kind: string, 
+/**
+ * The record's key.
+ */
+key: string, };
+
+/**
+ * One record of the Environment index.
+ */
+export type IndexRecord = { 
+/**
+ * What sort of record it is. The feature that defines the kind names it, in snake_case.
+ */
+kind: string, 
+/**
+ * Which record of its kind it is, unique within the kind.
+ */
+key: string, 
+/**
+ * What the record says, shaped by its kind.
+ */
+value: JsonValue, };
 
 /**
  * What interrupted a Turn.
@@ -419,7 +497,7 @@ to_profile: ProfileSlug,
 /**
  * How its context came along.
  */
-switch: ProfileSwitch, } | { "type": "takeover_started" } | { "type": "takeover_ended" } | { "type": "external_catch_up" } | { "type": "fork_origin", 
+switch: ProfileSwitch, } | { "type": "external_catch_up" } | { "type": "fork_origin", 
 /**
  * The Thread it was forked from.
  */
@@ -450,7 +528,8 @@ text: string, } | { "type": "unknown",
 name: string, 
 /**
  * The JSON this build couldn't decode: the item's `type` field and kind-specific
- * fields, or the whole patch. The item's common fields stay on the [`Item`].
+ * fields, or the whole patch. The item's common fields stay on the [`Item`]. When it
+ * was too large to send, a text that says so.
  */
 raw: JsonValue, });
 
@@ -494,7 +573,7 @@ export type NoticeLevel = "info" | "warning" | "error";
 /**
  * How an item reached the Thread log.
  */
-export type Origin = "live" | "during_takeover" | "external" | "migrated";
+export type Origin = "live" | "external" | "migrated";
 
 /**
  * A Pane, showing one Terminal.
@@ -561,7 +640,7 @@ rewind_id: RewindId, } | { "type": "unknown",
  */
 name: string, 
 /**
- * The patch's JSON as received.
+ * The patch's JSON as received. When it was too large to send, a text that says so.
  */
 raw: JsonValue, };
 
@@ -682,7 +761,19 @@ stream: Stream, } | { "type": "unsubscribe",
 /**
  * The subscription to end.
  */
-subscription_id: number, } | { "type": "terminal_resize", 
+subscription_id: number, } | { "type": "thread_log_page", 
+/**
+ * The subscription. The page is folded as far as what it has been sent.
+ */
+subscription_id: number, 
+/**
+ * The item to page back from, usually the oldest the client holds.
+ */
+before: ItemId, 
+/**
+ * The most items to return.
+ */
+limit: number, } | { "type": "terminal_resize", 
 /**
  * The View's subscription.
  */
@@ -771,7 +862,17 @@ size: TerminalSize,
 /**
  * How many bytes of snapshot follow.
  */
-snapshot_len: number, } | { "type": "unsubscribed" } | { "type": "terminal_resized" } | { "type": "thread_created", 
+snapshot_len: number, } | { "type": "unsubscribed" } | { "type": "thread_log_page", 
+/**
+ * The items just before the one asked about, in order. There may be fewer than the
+ * limit even when there are older ones, so that the page fits in one frame, but there
+ * is always at least one if there is any, unless the limit is 0.
+ */
+items: Array<Item>, 
+/**
+ * Whether the log has items before these.
+ */
+has_older: boolean, } | { "type": "terminal_resized" } | { "type": "thread_created", 
 /**
  * The new Thread.
  */
@@ -850,13 +951,23 @@ children: Array<SplitChild>, };
 /**
  * What a client subscribes to.
  *
- * Later work adds the Environment index, so matches outside this crate need a wildcard arm.
+ * Later work may add more, so matches outside this crate need a wildcard arm.
  */
 export type Stream = { "type": "thread_log", 
 /**
  * The Thread.
  */
 thread_id: ThreadId, 
+/**
+ * Where the client stopped, or `None` for a snapshot.
+ */
+cursor?: Cursor | null, 
+/**
+ * How many of the last items each snapshot holds, or `None` for all of them. A
+ * subscription that resumes gets every entry after its cursor all the same. See
+ * [tail windows](self#tail-windows).
+ */
+tail?: number | null, } | { "type": "environment_index", 
 /**
  * Where the client stopped, or `None` for a snapshot.
  */
@@ -890,11 +1001,7 @@ name: string | null,
 /**
  * Its Pane, or the split that holds its Panes.
  */
-root: LayoutNode, } | { "kind": "takeover", 
-/**
- * The Terminal the TUI runs in.
- */
-terminal: TerminalId, });
+root: LayoutNode, } | { kind: string, [key: string]: JsonValue, });
 
 /**
  * A Tab's id, unique within its Thread's layout. Whoever adds the Tab picks it.

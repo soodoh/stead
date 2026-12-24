@@ -1,17 +1,22 @@
 //! The protocol client shared by `stead` and any later app. It never links Steady's internals (ADR 0014).
 //!
 //! A [`Client`] keeps one Steady connection up on its own. It wraps the sans-IO
-//! [`ClientSession`](stead_protocol::client::ClientSession) with a transport and a
+//! [`ClientSession`] with a transport and a
 //! background thread: it connects, reconnects with backoff whenever the connection drops,
 //! and on each new connection resubscribes from every subscription's last committed cursor
 //! and re-sends every unanswered request. A mutating request keeps its `client_request_id`,
 //! so Steady applies it once however many times it is sent.
 //!
 //! The app talks to it through a small interface: [`Client::request`],
-//! [`Client::subscribe_thread_log`], [`Client::attach_terminal`],
-//! [`Client::resize_terminal`] and [`Client::unsubscribe`] go out now or on the next
-//! connection, [`Client::terminal_input`] goes out now or never, and everything that happens
-//! comes back as [`ClientEvent`]s on [`Client::events`].
+//! [`Client::subscribe_thread_log`], [`Client::subscribe_thread_log_tail`],
+//! [`Client::load_older`], [`Client::subscribe_environment_index`],
+//! [`Client::attach_terminal`], [`Client::resize_terminal`] and [`Client::unsubscribe`] go out
+//! now or on the next connection, [`Client::terminal_input`] goes out now or never, and
+//! everything that happens comes back as [`ClientEvent`]s on [`Client::events`].
+//!
+//! The client keeps what each Thread log and Environment index subscription has received in
+//! memory, up to date with Steady: [`Client::thread_log`] reads a Thread log's items, and
+//! [`Client::environment_index`] the Environment index's records.
 //!
 //! [`Client::connect`] reaches the local Steady through its Unix socket, at
 //! [`local_socket_path`]. [`Client::with_dialer`] takes any other transport, such as the
@@ -32,6 +37,7 @@ use std::time::{Duration, Instant};
 use stead_protocol::UuidV7;
 use stead_protocol::client::{ClientSession, Output};
 use stead_protocol::codec::{Frame, ProtocolError, length_prefixed};
+use stead_protocol::environment_index::IndexRecords;
 use stead_protocol::request::RequestBody;
 use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -228,6 +234,33 @@ impl Client {
         self.with_session(|session| session.subscribe_thread_log(thread_id, cursor))
     }
 
+    /// Subscribes to a tail window of the log of `thread_id`: the snapshot holds only the last
+    /// `tail` items, so that a long Thread opens quickly, and [`load_older`](Self::load_older)
+    /// gets the ones before them. The subscription survives reconnects like any other, and keeps
+    /// the older items it has loaded, unless Steady has to send a new snapshot.
+    pub fn subscribe_thread_log_tail(&self, thread_id: ThreadId, tail: u32) -> SubscriptionId {
+        self.with_session(|session| session.subscribe_thread_log_tail(thread_id, tail))
+    }
+
+    /// Loads up to `limit` items from before the oldest that a Thread log subscription holds,
+    /// now or on the next connection. [`ClientEvent::ThreadLogPage`] reports them once the
+    /// subscription holds them, and [`ClientEvent::ThreadLogPageFailed`] that Steady refused. A
+    /// [`ClientEvent::ThreadLogSnapshot`] that comes first ends the load instead.
+    ///
+    /// It does nothing when the subscription holds no items yet or is already loading some.
+    pub fn load_older(&self, subscription_id: SubscriptionId, limit: u32) {
+        self.with_session(|session| session.load_older(subscription_id, limit));
+    }
+
+    /// Subscribes to the Environment index, starting with a snapshot. The subscription
+    /// survives reconnects as a Thread log's does, and [`environment_index`] reads what it
+    /// holds.
+    ///
+    /// [`environment_index`]: Self::environment_index
+    pub fn subscribe_environment_index(&self) -> SubscriptionId {
+        self.with_session(ClientSession::subscribe_environment_index)
+    }
+
     /// Attaches a View of `size` to a Terminal. [`ClientEvent::TerminalAttached`] brings its
     /// snapshot, then [`ClientEvent::TerminalOutput`] its live output. The View survives
     /// reconnects: each new connection attaches it again, with a fresh snapshot.
@@ -260,6 +293,18 @@ impl Client {
         let session = lock(&self.shared.session);
         let (cursor, items) = session.thread_log(subscription_id)?;
         Some((cursor, items.clone()))
+    }
+
+    /// A copy of the records an Environment index subscription holds and the cursor committed
+    /// with them, or `None` when no such subscription is open. There are no records, and no
+    /// cursor, until the first snapshot. The records stay while the client reconnects.
+    pub fn environment_index(
+        &self,
+        subscription_id: SubscriptionId,
+    ) -> Option<(Option<Cursor>, IndexRecords)> {
+        let session = lock(&self.shared.session);
+        let (cursor, records) = session.environment_index(subscription_id)?;
+        Some((cursor, records.clone()))
     }
 
     /// The client's one stream of state events, in the order they happened.

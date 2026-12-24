@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use super::usage::TokenUsage;
 use super::{v1, v2};
+use crate::blocks::BlockKind;
 use crate::command::{Attachment, CommandId, ContentBlock};
 use crate::event::{Cost, NativeSessionId, NoticeLevel, ToolCallId, ToolKind, TurnOutcome};
-use crate::text::BlockKind;
 
 /// The version of ACP a process is driven with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +366,25 @@ pub(super) fn reported_block(block: Value) -> ContentBlock {
         Some(text) => ContentBlock::text(text),
         None => ContentBlock::attachment(Attachment::native(block)),
     }
+}
+
+/// Encodes a file as a content block of a prompt, if the agent takes its kind there.
+pub(super) fn native_attachment(
+    media_type: &str,
+    contents: &[u8],
+    allowed: PromptContent,
+) -> Option<Attachment> {
+    let block_type = match media_type.split_once('/')?.0 {
+        "image" if allowed.image => "image",
+        "audio" if allowed.audio => "audio",
+        _ => return None,
+    };
+    let block = json!({
+        "type": block_type,
+        "data": BASE64_STANDARD.encode(contents),
+        "mimeType": media_type,
+    });
+    Some(Attachment::native_with_media_type(media_type, block))
 }
 
 /// Reads the content of a tool call.

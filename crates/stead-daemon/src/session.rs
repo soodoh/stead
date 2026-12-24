@@ -12,13 +12,14 @@ use stead_protocol::Timestamp;
 use stead_protocol::handshake::Build;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError};
 use stead_protocol::server::{
-    BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, Principal,
+    BuildMismatchDecision, BuildMismatchPolicy, DedupeKey, DedupeStore, EnvironmentIndexHead,
+    EnvironmentIndexSnapshot, EnvironmentIndexSource, Principal, RecordedIndexChange,
     RecordedResponse, RequestHandler, TerminalSnapshot, TerminalSource, TerminalViewId,
     ThreadLogHead, ThreadLogSnapshot, ThreadLogSource,
 };
 use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread_log::{Entry, ThreadId};
+use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, thread_log};
 use crate::threads;
@@ -266,5 +267,31 @@ impl ThreadLogSource for SteadyCore {
             cursor: self.cursor(last_seq),
             items,
         })
+    }
+
+    fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items> {
+        if cursor.epoch != self.database.epoch() {
+            return None;
+        }
+        self.read(|connection| thread_log::items_at(connection, thread_id, cursor.seq).map(Some))
+    }
+}
+
+/// Steady keeps no Environment index yet (#181), so the session refuses to stream it.
+impl EnvironmentIndexSource for SteadyCore {
+    fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
+        None
+    }
+
+    fn environment_index_changes_after(
+        &mut self,
+        _: &Cursor,
+        _: usize,
+    ) -> Option<Vec<RecordedIndexChange>> {
+        None
+    }
+
+    fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot> {
+        None
     }
 }

@@ -12,9 +12,9 @@ use super::wire::{
     self, Agent, Change, Opened, Outgoing, PromptAnswer, PromptContent, Reopen, SessionUpdate,
     Setup, ToolCallKind, ToolCallPatch, ToolCallProgress, Update,
 };
+use crate::blocks::BlockKind;
 use crate::command::ContentBlock;
 use crate::event::{NativeSessionId, ToolCallId, TurnOutcome};
-use crate::text::BlockKind;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 

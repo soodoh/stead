@@ -17,6 +17,10 @@
 //!     logs are never pruned). Snapshots fold every entry, as a snapshot Steady kept would. A log may
 //!     also set `snapshot_seq`: its snapshots then fold only the entries up to that seq, as
 //!     a snapshot Steady cached earlier would, rather than every entry.
+//!   - `environment_index` (by default none, so Steady refuses to stream it) is the
+//!     Environment index: its `epoch` (a ULID), and the `changes` made to it so far, which are
+//!     numbered from seq 1 and recorded at `now`. The protocol defines no record kinds, so
+//!     scripts use made-up ones that start with `test_`.
 //!   - `terminals` (by default none) are the Terminals Steady has, each with its
 //!     `terminal_id`, its `size` (`columns` and `rows`), and the `screen` it starts with, as
 //!     bytes. Its program echoes its input, as a shell's line editor does, and prints what
@@ -54,6 +58,14 @@
 //! - `replace_thread_log`: Steady's storage for the log of `thread_id` is replaced, as a
 //!   database restore would, with a new `epoch` and `entries` (and no `snapshot_seq`); then
 //!   Steady tells the session the log changed.
+//! - `change_environment_index`: Steady makes `changes` to the Environment index, which take
+//!   the next seqs and are recorded at the current time, then tells the session the index
+//!   changed. With no changes, it only tells the session, as a spurious wake-up would.
+//! - `prune_environment_index`: Steady drops its record of every change before the seq
+//!   `retained_from_seq`. The index's records stay as they are.
+//! - `replace_environment_index`: Steady's storage for the index is replaced, as a database
+//!   restore would, with a new `epoch` and `changes`; then Steady tells the session the index
+//!   changed.
 //! - `terminal_output`: the program in the Terminal `terminal_id` prints `bytes`.
 //! - `other_view_resizes`: a View on another connection makes the Terminal `terminal_id` this
 //!   `size`, by having its latest input.
@@ -69,7 +81,11 @@
 //!   - `request`: the app sends the request `body`, with `client_request_id` if the action
 //!     has one.
 //!   - `subscribe`: the app subscribes to the log of `thread_id`, from `cursor` if the
-//!     action has one.
+//!     action has one, or to a tail window of its last `tail` items if it has that. It never
+//!     has both.
+//!   - `load_older`: the app loads up to `limit` items from before the oldest that the
+//!     subscription `subscription_id` holds.
+//!   - `subscribe_environment_index`: the app subscribes to the Environment index.
 //!   - `unsubscribe`: the app ends the subscription `subscription_id`, which for a Terminal's
 //!     detaches the View.
 //!   - `attach_terminal`: the app attaches a View of this `size` to the Terminal
@@ -85,9 +101,9 @@
 //! client, it is the mirror image: `server` frames and closes are inputs, `client` frames
 //! and client state events are the expected outputs, and actions drive the client API.
 //! The server run skips `client_event` and `client_thread_log` steps and the actions that only
-//! drive the client; the client run skips `append`, `replace_thread_log`, `terminal_output` and
-//! `other_view_resizes`, which only drive Steady, and `advance_clock`, since the
-//! client's clock only paces its reconnects.
+//! drive the client; the client run skips `append`, `replace_thread_log`, the three
+//! `_environment_index` steps, `terminal_output` and `other_view_resizes`, which only drive
+//! Steady, and `advance_clock`, since the client's clock only paces its reconnects.
 #![allow(
     dead_code,
     reason = "the server run (stead-protocol) and the client run (stead-client) each read only their side's fields"
@@ -96,6 +112,7 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use stead_protocol::environment_index::IndexChange;
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::Outcome;
 use stead_protocol::stream::{Cursor, Epoch, SubscriptionId};
@@ -121,6 +138,8 @@ pub struct Setup {
     pub now: Timestamp,
     #[serde(default)]
     pub thread_logs: Vec<ThreadLogSetup>,
+    #[serde(default)]
+    pub environment_index: Option<EnvironmentIndexSetup>,
     #[serde(default)]
     pub terminals: Vec<TerminalSetup>,
     #[serde(default)]
@@ -154,6 +173,13 @@ pub struct ThreadLogSetup {
     #[serde(default)]
     pub snapshot_seq: Option<u64>,
     pub entries: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentIndexSetup {
+    pub epoch: Epoch,
+    pub changes: Vec<IndexChange>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -252,6 +278,16 @@ pub enum Step {
         epoch: Epoch,
         entries: Vec<Entry>,
     },
+    ChangeEnvironmentIndex {
+        changes: Vec<IndexChange>,
+    },
+    PruneEnvironmentIndex {
+        retained_from_seq: u64,
+    },
+    ReplaceEnvironmentIndex {
+        epoch: Epoch,
+        changes: Vec<IndexChange>,
+    },
     TerminalOutput {
         terminal_id: TerminalId,
         bytes: Hex,
@@ -289,7 +325,14 @@ pub enum Action {
         thread_id: ThreadId,
         #[serde(default)]
         cursor: Option<Cursor>,
+        #[serde(default)]
+        tail: Option<u32>,
     },
+    LoadOlder {
+        subscription_id: SubscriptionId,
+        limit: u32,
+    },
+    SubscribeEnvironmentIndex,
     Unsubscribe {
         subscription_id: SubscriptionId,
     },

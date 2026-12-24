@@ -6,7 +6,7 @@
 //! - [`event`]: Normalized Harness events, Subagent scopes, and Harness-native anchors.
 //! - [`command`]: Steady-assigned commands and content blocks.
 //! - [`request`]: Approval requests and questions, and their answers.
-//! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, Takeover
+//! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, sign-in
 //!   TUIs, one-shot text generation and probes.
 //! - [`capabilities`]: Static and live-narrowed capabilities, access levels, tested version
 //!   ranges, and the native session synthesis declaration seam.
@@ -18,6 +18,9 @@
 //! - [`acp`]: The generic [`AcpAdapter`] for every Harness that speaks the Agent Client Protocol.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
+//! - [`copilot`]: The [`CopilotReader`] of Copilot CLI's session files, for Migration.
+//! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension, and
+//!   the [`PiReader`] over pi's session tree.
 //! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
 //! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
@@ -27,19 +30,21 @@
 pub mod acp;
 pub mod adapter;
 pub mod agy;
+mod blocks;
 pub mod capabilities;
 pub mod claude;
 pub mod command;
+pub mod copilot;
 pub mod driver;
 pub mod event;
 mod id;
+mod jsonl;
 pub mod launch;
-mod lines;
 pub mod opencode;
+pub mod pi;
 pub mod reader;
 pub mod request;
 mod sqlite;
-mod text;
 pub mod time;
 pub mod version_notice;
 
@@ -55,6 +60,7 @@ pub use capabilities::{
 };
 pub use claude::ClaudeAdapter;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
+pub use copilot::CopilotReader;
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{
     Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
@@ -64,9 +70,10 @@ pub use event::{
 pub use launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
-    TakeoverLaunchRequest, UsageWindow,
+    SignInLaunchRequest, StateFile, UsageWindow,
 };
 pub use opencode::OpencodeReader;
+pub use pi::{PiAdapter, PiEntries, PiReader};
 pub use reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,
     SessionReader,

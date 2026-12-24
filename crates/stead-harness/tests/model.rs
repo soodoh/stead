@@ -17,8 +17,8 @@ use stead_harness::event::{
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchProfile, LaunchSpec,
-    OneShotLaunchRequest, ProbeKind, ProbeLaunchRequest, ProbeReport, TakeoverLaunchRequest,
-    UsageWindow,
+    OneShotLaunchRequest, ProbeKind, ProbeLaunchRequest, ProbeReport, SignInLaunchRequest,
+    StateFile, UsageWindow,
 };
 use stead_harness::reader::{DiscoveredSession, FlagReason, ForkOrigin, ParentLink, SessionEvent};
 use stead_harness::request::{
@@ -163,6 +163,7 @@ fn all_anchor_kinds_serialize_as_kind_and_value() {
         (Anchor::pi_entry_id("e-2"), "pi_entry_id", "e-2"),
         (Anchor::agy_step_index("42"), "agy_step_index", "42"),
         (Anchor::acp_message_id("m-9"), "acp_message_id", "m-9"),
+        (Anchor::copilot_event_id("ev-3"), "copilot_event_id", "ev-3"),
         (
             Anchor::opencode_message_id("msg_1"),
             "opencode_message_id",
@@ -421,6 +422,10 @@ fn launch_spec_and_headless_requests_are_plain_data_and_roundtrip() {
         home_files: vec![
             HomeFile::utf8(".config/settings.json", r#"{"ok":true}"#).with_mode(0o600),
         ],
+        state_files: vec![StateFile {
+            relative_path: PathBuf::from("pi/stead.ts"),
+            contents: "export default 1;".to_owned(),
+        }],
     };
     assert_json_roundtrip(
         &spec,
@@ -433,6 +438,10 @@ fn launch_spec_and_headless_requests_are_plain_data_and_roundtrip() {
                 "relative_path": ".config/settings.json",
                 "contents": r#"{"ok":true}"#.as_bytes(),
                 "mode": 0o600
+            }],
+            "state_files": [{
+                "relative_path": "pi/stead.ts",
+                "contents": "export default 1;"
             }]
         }),
     );
@@ -449,17 +458,22 @@ fn launch_spec_and_headless_requests_are_plain_data_and_roundtrip() {
         &new_req,
         json!({
             "cwd": "/workspace/repo",
-            "session": { "type": "new", "session_id": "sess-new" }
+            "session": { "type": "new", "session_id": "sess-new" },
+            "access_level": "full_access"
         }),
     );
 
     let resume_req =
-        HeadlessLaunchRequest::resume("/workspace/repo", NativeSessionId::new("sess-old"));
+        HeadlessLaunchRequest::resume("/workspace/repo", NativeSessionId::new("sess-old"))
+            .with_access_level(AccessLevel::Supervised)
+            .with_state_dir("/state");
     assert_json_roundtrip(
         &resume_req,
         json!({
             "cwd": "/workspace/repo",
-            "session": { "type": "resume", "session_id": "sess-old" }
+            "session": { "type": "resume", "session_id": "sess-old" },
+            "access_level": "supervised",
+            "state_dir": "/state"
         }),
     );
 }
@@ -721,8 +735,8 @@ fn subagent_events_name_the_subagent_apart_from_the_scope_that_started_it() {
 fn session_mode_model_command_and_notice_events_roundtrip() {
     for (cause, expected) in [
         (SwitchCause::FreshSession, "fresh_session"),
-        (SwitchCause::Takeover, "takeover"),
         (SwitchCause::Fork, "fork"),
+        (SwitchCause::Harness, "harness"),
     ] {
         assert_json_roundtrip(
             &Event::new(EventKind::SessionSwitched {
@@ -959,17 +973,22 @@ fn a_fork_launch_names_the_parent_session_and_the_anchor() {
                 "parent_session_id": "sess-old",
                 "at": { "kind": "claude_uuid", "value": "uuid-9" },
                 "session_id": "sess-new"
-            }
+            },
+            "access_level": "full_access"
         }),
     );
     assert_json_roundtrip(
         &HeadlessLaunchRequest::fork("/repo", parent, None),
-        json!({ "cwd": "/repo", "session": { "type": "fork", "parent_session_id": "sess-old" } }),
+        json!({
+            "cwd": "/repo",
+            "session": { "type": "fork", "parent_session_id": "sess-old" },
+            "access_level": "full_access"
+        }),
     );
 }
 
 #[test]
-fn takeover_one_shot_and_probe_requests_carry_the_profile() {
+fn sign_in_one_shot_and_probe_requests_carry_the_profile() {
     let profile = LaunchProfile {
         binary: Some(PathBuf::from("/opt/claude")),
         extra_args: vec!["--verbose".to_owned()],
@@ -977,25 +996,21 @@ fn takeover_one_shot_and_probe_requests_carry_the_profile() {
         home_dir: Some(PathBuf::from("/homes/work")),
     };
     assert_json_roundtrip(
-        &TakeoverLaunchRequest {
+        &SignInLaunchRequest {
             cwd: PathBuf::from("/repo"),
-            session_id: Some(NativeSessionId::new("sess-1")),
             profile: profile.clone(),
         },
         json!({
             "cwd": "/repo",
-            "session_id": "sess-1",
             "binary": "/opt/claude",
             "extra_args": ["--verbose"],
             "env": { "A": "1" },
             "home_dir": "/homes/work"
         }),
     );
-    // A sign-in Terminal has no session.
     assert_json_roundtrip(
-        &TakeoverLaunchRequest {
+        &SignInLaunchRequest {
             cwd: PathBuf::from("/repo"),
-            session_id: None,
             profile: LaunchProfile::default(),
         },
         json!({ "cwd": "/repo" }),
@@ -1005,6 +1020,7 @@ fn takeover_one_shot_and_probe_requests_carry_the_profile() {
             cwd: PathBuf::from("/tmp"),
             model: "haiku".to_owned(),
             prompt: "Write a title".to_owned(),
+            state_dir: None,
             profile: LaunchProfile::default(),
         },
         json!({ "cwd": "/tmp", "model": "haiku", "prompt": "Write a title" }),

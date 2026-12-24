@@ -88,7 +88,19 @@ fn the_client_run_skips_no_required_fixture() {
                 "no_duplicates",
             ],
         ),
+        (
+            "environment_index",
+            &[
+                "snapshot_then_changes",
+                "resume_after_reconnect",
+                "retention_expiry",
+                "pruned_changes",
+                "epoch_mismatch",
+                "cursor_ahead",
+            ],
+        ),
         ("fold", &["patches", "rewind", "item_kinds"]),
+        ("tail", &["snapshot", "page", "patches_outside_the_window"]),
         ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {

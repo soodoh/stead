@@ -3,6 +3,8 @@ import type {
 	Entry,
 	EntryBody,
 	HandoffReason,
+	IndexChange,
+	IndexRecord,
 	InterruptReason,
 	Item,
 	ItemStatus,
@@ -34,12 +36,7 @@ export const ITEM_COMMON_KEYS = new Set([
 	"resolution",
 ]);
 
-const ORIGINS = new Set<Origin>([
-	"live",
-	"during_takeover",
-	"external",
-	"migrated",
-]);
+const ORIGINS = new Set<Origin>(["live", "external", "migrated"]);
 
 const TOOL_KINDS = new Set<ToolKind>([
 	"command",
@@ -542,8 +539,6 @@ export function decodeItem(value: unknown): Item | undefined {
 					}
 				: undefined;
 		case "fresh_session":
-		case "takeover_started":
-		case "takeover_ended":
 		case "external_catch_up":
 			return { ...common, type: value.type };
 		case "fork_origin":
@@ -746,4 +741,37 @@ export function decodeEntry(value: unknown): Entry | undefined {
 		entry.turn_id = turnId.value;
 	}
 	return entry;
+}
+
+/** Validates and decodes one wire `IndexRecord`, whose value may be any JSON. */
+export function decodeIndexRecord(value: unknown): IndexRecord | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.kind !== "string" ||
+		typeof value.key !== "string" ||
+		!Object.hasOwn(value, "value") ||
+		!isJsonValue(value.value)
+	) {
+		return undefined;
+	}
+	return { kind: value.kind, key: value.key, value: cloneJson(value.value) };
+}
+
+/** Validates and decodes one wire `IndexChange`. */
+export function decodeIndexChange(value: unknown): IndexChange | undefined {
+	if (!isRecord(value)) {
+		return undefined;
+	}
+	switch (value.type) {
+		case "upsert": {
+			const record = decodeIndexRecord(value.record);
+			return record !== undefined ? { type: "upsert", record } : undefined;
+		}
+		case "delete":
+			return typeof value.kind === "string" && typeof value.key === "string"
+				? { type: "delete", kind: value.kind, key: value.key }
+				: undefined;
+		default:
+			return undefined;
+	}
 }

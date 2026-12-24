@@ -1,0 +1,30 @@
+{"timestamp":0,"event":{"type":"turn_started"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"10fa3fb4"},"type":"user_message","content":[{"type":"text","text":"Hello"}]}}
+{"timestamp":0,"event":{"type":"reasoning_started","reasoning_id":"1798046796966:0"}}
+{"timestamp":0,"event":{"type":"reasoning_delta","reasoning_id":"1798046796966:0","delta":"Thinking about it."}}
+{"timestamp":0,"event":{"type":"assistant_message_started","message_id":"1798046796966:1"}}
+{"timestamp":0,"event":{"type":"assistant_text_delta","message_id":"1798046796966:1","delta":"Answer to Hello."}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"71a0c8f4"},"type":"reasoning_finished","reasoning_id":"1798046796966:0"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"71a0c8f4"},"type":"assistant_message_finished","message_id":"1798046796966:1"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"71a0c8f4"},"type":"turn_usage","input_tokens":400,"cache_read_tokens":600,"cache_write_tokens":0,"output_tokens":20,"model":"scripted/small","cost":{"nanos":560000,"currency":"USD"}}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"71a0c8f4"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":0,"event":{"type":"turn_started"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"9bec3d95"},"type":"user_message","content":[{"type":"text","text":"Run the tools"}]}}
+{"timestamp":0,"event":{"type":"assistant_message_started","message_id":"1798046796993:0"}}
+{"timestamp":0,"event":{"type":"assistant_text_delta","message_id":"1798046796993:0","delta":"Running them."}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"0f3ac081"},"type":"assistant_message_finished","message_id":"1798046796993:0"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"0f3ac081"},"type":"tool_call_started","call_id":"call_bash","tool_name":"bash","tool_kind":"command","input":{"command":"echo hello"},"title":"echo hello"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"0f3ac081"},"type":"tool_call_started","call_id":"call_read","tool_name":"read","tool_kind":"read","input":{"path":"missing.txt"},"title":"missing.txt"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"44e6b9f4"},"type":"tool_output_delta","call_id":"call_bash","delta":"hello\n"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"44e6b9f4"},"type":"tool_call_finished","call_id":"call_bash","status":"completed","result":{"content":[{"type":"text","text":"hello\n"}]}}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"300153f9"},"type":"tool_output_delta","call_id":"call_read","delta":"ENOENT: no such file or directory, access '/work/missing.txt'"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"300153f9"},"type":"tool_call_finished","call_id":"call_read","status":"failed","result":{"content":[{"type":"text","text":"ENOENT: no such file or directory, access '/work/missing.txt'"}],"details":{}}}}
+{"timestamp":0,"event":{"type":"reasoning_started","reasoning_id":"1798046797011:0"}}
+{"timestamp":0,"event":{"type":"reasoning_delta","reasoning_id":"1798046797011:0","delta":"Thinking about it."}}
+{"timestamp":0,"event":{"type":"assistant_message_started","message_id":"1798046797011:1"}}
+{"timestamp":0,"event":{"type":"assistant_text_delta","message_id":"1798046797011:1","delta":"Answer to Run the tools."}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"561605ea"},"type":"reasoning_finished","reasoning_id":"1798046797011:0"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"561605ea"},"type":"assistant_message_finished","message_id":"1798046797011:1"}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"561605ea"},"type":"turn_usage","input_tokens":800,"cache_read_tokens":1200,"cache_write_tokens":0,"output_tokens":40,"model":"scripted/small","cost":{"nanos":1120000,"currency":"USD"}}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"561605ea"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":0,"event":{"type":"title_changed","title":"Try the tools"}}

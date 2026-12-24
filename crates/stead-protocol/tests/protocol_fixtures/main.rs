@@ -80,7 +80,19 @@ fn the_required_fixtures_exist() {
                 "no_duplicates",
             ],
         ),
+        (
+            "environment_index",
+            &[
+                "snapshot_then_changes",
+                "resume_after_reconnect",
+                "retention_expiry",
+                "pruned_changes",
+                "epoch_mismatch",
+                "cursor_ahead",
+            ],
+        ),
         ("fold", &["patches", "rewind", "item_kinds"]),
+        ("tail", &["snapshot", "page", "patches_outside_the_window"]),
         ("terminals", &["attach", "input", "resize", "detach"]),
     ];
     for (area, names) in required {
@@ -121,6 +133,35 @@ fn a_long_resume_delivers_every_entry_once() {
         let frame = json!({ "step": "server", "frame": {
             "type": "thread_log_entry", "subscription_id": 1,
             "cursor": { "epoch": "01KCRT0000EP0CH00000000001", "seq": seq }, "entry": entry(seq),
+        }});
+        script.push_str(&format!("{frame}\n"));
+    }
+    play_against_the_server(&script).unwrap();
+}
+
+/// A script that brings a client back 599 index changes later, more than the session reads
+/// from its cursor source at once: the client still gets every change, once and in order.
+#[test]
+fn a_long_index_resume_delivers_every_change_once() {
+    let header = r#"
+{"step":"setup","about":"a long index resume","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","listener":"local"},"environment_index":{"epoch":"01KCRT0000EP0CH00000000001","changes":CHANGES}}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"local"}}}
+{"step":"server","frame":{"type":"welcome"}}
+{"step":"client","frame":{"type":"request","id":1,"body":{"type":"subscribe","subscription_id":1,"stream":{"type":"environment_index","cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":1}}}}}
+{"step":"server","frame":{"type":"response","id":1,"result":{"type":"subscribed"}}}
+"#;
+    let change = |seq: u64| {
+        json!({ "type": "upsert",
+            "record": { "kind": "test_count", "key": "c1", "value": seq } })
+    };
+    let changes: Vec<_> = (1..=600).map(change).collect();
+    let mut script = header.replace("CHANGES", &Value::from(changes).to_string());
+    for seq in 2..=600 {
+        let frame = json!({ "step": "server", "frame": {
+            "type": "environment_index_change", "subscription_id": 1,
+            "cursor": { "epoch": "01KCRT0000EP0CH00000000001", "seq": seq },
+            "change": change(seq),
         }});
         script.push_str(&format!("{frame}\n"));
     }

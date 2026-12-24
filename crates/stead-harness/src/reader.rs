@@ -8,6 +8,83 @@
 //! - The Claude, pi and agy readers are also a [`GrowthCheck`], for finding what another program
 //!   added to a Thread's current session.
 //!
+//! # What every reader has to get right
+//!
+//! Harnesses store more than one plain conversation, and each of these cases has been read
+//! wrongly before. `tests/session_checks` checks what holds for any session. Register a new
+//! reader in the `READERS` list of `tests/readers.rs`, which runs those checks on its pinned
+//! sessions and fails while a reader is missing. The tests of each reader should also call them
+//! on handwritten sessions, and cover each case below that the reader's Harness can write.
+//!
+//! ## Turns
+//!
+//! A Turn lasts until the Harness stops and waits for the user. A message starts it, or the
+//! Harness itself. Turns never overlap, and only a Turn that is open can finish. A Subagent has no Turns: events
+//! with a scope never include one.
+//!
+//! - **A Harness that continues by itself** is still in the same Turn. It may get a nudge to go
+//!   on, a stop hook that blocks, or an output token limit. What looks like the last answer in
+//!   the storage doesn't end the Turn when such a continuation follows it. Work that starts
+//!   after the Harness had stopped, such as when Background work ends and wakes it, is a new
+//!   Turn, even without a message from the user.
+//! - **A process that died in the middle of a Turn** leaves it without an end. The next prompt
+//!   starts a Turn of its own, and the old one finishes before it, as
+//!   [`Interrupted`](crate::TurnOutcome::Interrupted) or, where the Harness recorded that an
+//!   error ended it, [`Failed`](crate::TurnOutcome::Failed). As the last one of a session, the
+//!   Turn stays open, because the Harness may still be working on it.
+//! - **A message sent while the Harness was working** joins the open Turn. It must not be taken
+//!   for the prompt after a process that died. Its anchor is the one the adapter gives it on the
+//!   wire, also where the storage names its record differently, and
+//!   [`read`](SessionReader::read) and [`has_grown`](GrowthCheck::has_grown) accept that anchor.
+//! - **A shell command the user ran outside a Turn** starts no Turn and leaves none open. The
+//!   next prompt starts its own.
+//!
+//! ## Messages the Harness wrote
+//!
+//! A [`UserMessage`](crate::EventKind::UserMessage) is what the user sent, once and as they wrote
+//! it. Harnesses also store text of their own in the user's place: nudges, hook output, reminders,
+//! summaries, editor context. Such text is left out or becomes a
+//! [`Notice`](crate::EventKind::Notice), and it neither starts nor ends a Turn by itself. Where
+//! the Harness has its own rule for which messages to show as the user's, follow that rule rather
+//! than a list of known texts. In a Subagent's conversation, the task it was given counts as the
+//! user's message.
+//!
+//! ## Anchors
+//!
+//! - Events come in the order of the records their anchors name. An event that a later record
+//!   reveals, such as the end of a Turn, goes with the record whose anchor it has.
+//! - So reading after the anchor of any event gives exactly the events after the last one with
+//!   that anchor, and reading after the last event's anchor gives nothing. A catch-up that goes on
+//!   from there imports nothing twice.
+//! - An anchor names one record for good. Where a Harness uses its ids again after a rewind, the
+//!   reader has to make them distinct. An anchor that the session no longer holds is
+//!   [`AnchorNotFound`](ReaderError::AnchorNotFound), never another record.
+//!
+//! ## Forks, rewinds and compactions
+//!
+//! - A session reads as the conversation it holds now. What a rewind took back is left
+//!   out, also when a compaction came in between. What a compaction summarized stays.
+//! - A forked session's read starts with what it inherited. [`ForkOrigin::at`] is the last item
+//!   the Fork really kept. That can come before the point where the user forked, when the original
+//!   was still working. It comes from the Fork's own records, because the original may have been
+//!   rewound since. Reading the Fork after it gives only the Fork's own items.
+//!
+//! ## Subagents
+//!
+//! Each Subagent's conversation comes back from exactly one of the sessions that
+//! [`discover`](SessionReader::discover) lists:
+//!
+//! - **It is listed as a session of its own**, with a [`ParentLink`]. Then that session returns
+//!   the conversation, with the link's scope on every event of the Subagent. The parent's read
+//!   holds only its [`SubagentStarted`](crate::EventKind::SubagentStarted) and
+//!   [`SubagentFinished`](crate::EventKind::SubagentFinished), which name the same scope. A caller
+//!   that wants the whole conversation reads both, each from its own last anchor.
+//! - **It is not listed.** Then the parent's read holds the conversation, with the Subagent's
+//!   scope.
+//!
+//! The same goes for a Subagent that another Subagent started. Only a Fork repeats the
+//! conversations it inherited.
+//!
 //! # Example
 //!
 //! Catching a session up from the last anchor Steady knows:
@@ -30,8 +107,10 @@
 //! ```
 
 use std::fmt;
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +124,8 @@ pub trait SessionReader {
     ///
     /// The events are the ones an adapter would emit for the same conversation, with their
     /// anchors and Subagent scopes. Several events can come from one record and share its
-    /// anchor, and `after` leaves all of them out.
+    /// anchor, and `after` leaves all of them out. The [module docs](self) say how the cases
+    /// that Harnesses store differently have to read.
     fn read(
         &self,
         session: &NativeSessionId,
@@ -55,15 +135,19 @@ pub trait SessionReader {
     /// Lists every session in the home for Migration.
     ///
     /// A session that can't be read is listed with [`DiscoveredSession::flagged`] set, so it
-    /// doesn't hide the others.
+    /// doesn't hide the others. A Subagent that is listed here is left out of its parent's
+    /// [`read`](Self::read).
     fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError>;
 }
 
 /// A [`SessionReader`] that can cheaply tell whether a session has grown.
 pub trait GrowthCheck: SessionReader {
-    /// Returns whether `session` holds anything after the record that `after` names.
+    /// Returns whether `session` holds anything after the record that `after` names, which is
+    /// whether [`read`](SessionReader::read) returns any event from there. A reader whose answer
+    /// can differ from that documents when. Both may leave out records that add nothing to the
+    /// conversation, such as a new title, until something follows them.
     ///
-    /// Steady asks before every Turn, so this must cost much less than a
+    /// Steady asks before every Turn, so while nothing was added this must cost much less than a
     /// [`read`](SessionReader::read).
     fn has_grown(&self, session: &NativeSessionId, after: &Anchor) -> Result<bool, ReaderError>;
 }
@@ -95,7 +179,8 @@ pub struct DiscoveredSession {
     /// When something was last added to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<Timestamp>,
-    /// The session that started this one as a Subagent.
+    /// The session that started this one as a Subagent, or as a helper that carries on after
+    /// it, such as Copilot's `rem-agent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<ParentLink>,
     /// The session this one was forked from.
@@ -125,12 +210,13 @@ impl DiscoveredSession {
     }
 }
 
-/// Links a Subagent's session to the session that started it.
+/// Links a Subagent's or a helper's session to the session that started it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParentLink {
     /// The parent's native session id.
     pub session_id: NativeSessionId,
-    /// The scope the Subagent has in the parent session, where the Harness records it.
+    /// The scope the Subagent has in the parent session, where the Harness records it. A
+    /// helper has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentScope>,
 }
@@ -210,4 +296,11 @@ impl std::error::Error for ReaderError {
             Self::SessionNotFound(_) | Self::AnchorNotFound(_) | Self::Flagged(_) => None,
         }
     }
+}
+
+/// Whether the file at `path` changed less than `within` ago.
+pub(crate) fn changed_within(path: &Path, within: Duration) -> bool {
+    let modified = fs::metadata(path).and_then(|file| file.modified());
+    // A time in the future is a clock that was set back, and counts as just now.
+    modified.is_ok_and(|modified| modified.elapsed().unwrap_or_default() < within)
 }

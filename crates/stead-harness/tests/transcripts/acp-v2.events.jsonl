@@ -1,4 +1,4 @@
-{"type":"session_started","session_id":"sess-v2","harness_version":"1.2.3","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments"]}
+{"type":"session_started","session_id":"sess-v2","harness_version":"1.2.3","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","full_access"]}
 {"type":"turn_started"}
 {"anchor":{"kind":"acp_message_id","value":"user-1"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the tests"}]}
 {"anchor":{"kind":"acp_message_id","value":"think-1"},"type":"reasoning_started","reasoning_id":"think-1"}
@@ -26,7 +26,7 @@
 {"anchor":{"kind":"acp_message_id","value":"user-3"},"type":"user_message","content":[{"type":"text","text":"From elsewhere"}]}
 {"type":"turn_started"}
 {"type":"turn_finished","outcome":{"type":"interrupted"}}
-{"type":"session_started","session_id":"sess-v2","harness_version":"1.2.3","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments"]}
+{"type":"session_started","session_id":"sess-v2","harness_version":"1.2.3","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","full_access"]}
 {"type":"turn_started"}
 {"anchor":{"kind":"acp_message_id","value":"agent-2"},"type":"assistant_message_started","message_id":"agent-2"}
 {"anchor":{"kind":"acp_message_id","value":"agent-2"},"type":"assistant_text_delta","message_id":"agent-2","delta":"Going"}

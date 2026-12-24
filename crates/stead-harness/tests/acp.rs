@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use stead_harness::acp::AcpAdapter;
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
-use stead_harness::capabilities::{Capabilities, Capability, VersionCheck};
+use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, VersionCheck};
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
@@ -158,6 +158,17 @@ fn a_launch_needs_a_binary_and_the_adapters_own_session() {
             Err(LaunchError::InvalidRequest(_))
         ));
     }
+}
+
+#[test]
+fn a_launch_with_less_than_full_access_is_refused() {
+    let request = HeadlessLaunchRequest::new_session("/work")
+        .with_binary("some-agent")
+        .with_access_level(AccessLevel::Supervised);
+    assert!(matches!(
+        adapter(new_session()).headless_launch_spec(&request),
+        Err(LaunchError::Unsupported(_))
+    ));
 }
 
 #[test]
@@ -406,6 +417,7 @@ fn live_capabilities_are_what_the_agent_advertises() {
         Capability::Reasoning,
         Capability::Interrupt,
         Capability::PathAttachments,
+        Capability::FullAccess,
     ]);
     assert_eq!(live_capabilities(&json!({"protocolVersion": 1})), bare);
 
@@ -1517,6 +1529,21 @@ fn a_native_block_is_sent_only_to_an_agent_that_takes_its_kind() {
     }
 }
 
+#[test]
+fn a_file_is_encoded_only_for_an_agent_that_takes_its_kind() {
+    let mut agent = v2_agent();
+    agent["capabilities"]["session"]["prompt"] = json!({"image": {}});
+    let mut adapter = ready(&agent);
+    let encoded = adapter.native_attachment("image/png", b"\x89PNG\r\n\x1a\n");
+    let encoded = encoded.expect("the agent takes images");
+    let prompt = send(&mut adapter, prompt_with(encoded));
+    assert_eq!(prompt["params"]["prompt"][1], image());
+
+    assert_eq!(adapter.native_attachment("audio/wav", b"RIFF"), None);
+    assert_eq!(adapter.native_attachment("text/plain", b"hi"), None);
+    assert_eq!(ready(&v1_agent()).native_attachment("image/png", b""), None);
+}
+
 // --- Usage --------------------------------------------------------------------------------
 
 struct Usage {
@@ -1831,6 +1858,16 @@ fn what_the_adapter_does_not_know_is_reported_as_unrecognized() {
         ] {
             assert_eq!(unrecognized(adapter, &message).as_deref(), wire_type);
         }
+        // JavaScript can cut a character of two UTF-16 units in half.
+        adapter.feed_output(
+            OutputStream::Stdout,
+            br#"{"jsonrpc":"2.0","method":"_vendor/\ud83d"}"#,
+        );
+        adapter.feed_output(OutputStream::Stdout, b"\n");
+        assert!(matches!(
+            &events(adapter)[0].kind,
+            EventKind::Unrecognized { wire_type: Some(method), .. } if method == "_vendor/\u{fffd}"
+        ));
         adapter.feed_output(OutputStream::Stdout, b"Starting up...\n");
         assert_eq!(
             events(adapter),

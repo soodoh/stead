@@ -1,24 +1,36 @@
 //! Replays the recorded Claude transcripts in `fixtures/claude/<version>/` through the
-//! adapter's public API. `cargo xtask record-harness claude <scenario>` records them, in the
-//! format that `replay` describes.
-//!
-//! `<scenario>.events.jsonl` beside it pins the Harness events. After a deliberate change to
-//! them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and review the diff.
+//! adapter's public API. `cargo xtask record-harness claude <scenario>` records them, and
+//! [`replay`] describes their format.
 
 mod replay;
 
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use replay::Record;
 use serde::Deserialize;
 use stead_harness::adapter::Adapter;
-use stead_harness::capabilities::VersionCheck;
+use stead_harness::capabilities::{AccessLevel, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::ContentBlock;
-use stead_harness::event::{Event, EventKind, NativeSessionId, ToolCallStatus, TurnOutcome};
+use stead_harness::event::{
+    Event, EventKind, NativeSessionId, PlanContent, ToolCallStatus, TurnOutcome,
+};
 
-const SCENARIOS: [&str; 5] = ["interrupt", "resume", "slash_command", "steer", "streaming"];
+use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes};
+
+const SCENARIOS: [&str; 14] = [
+    "approvals",
+    "attachments",
+    "compact",
+    "goal",
+    "interrupt",
+    "plan_mode",
+    "questions",
+    "resume",
+    "settings",
+    "slash_command",
+    "steer",
+    "steer_priority",
+    "streaming",
+    "withdrawn",
+];
 
 #[derive(Deserialize)]
 struct Launch {
@@ -27,162 +39,59 @@ struct Launch {
     resume: bool,
 }
 
-struct Transcript {
-    /// `<version>/<scenario>`.
-    name: String,
-    version: String,
-    scenario: String,
-    path: PathBuf,
-    records: Vec<Record>,
+type Transcript = replay::Transcript<Launch>;
+
+fn fixtures() -> Fixtures {
+    Fixtures::of("claude")
 }
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/claude")
-}
-
-fn versions() -> Vec<String> {
-    let mut versions: Vec<String> = fs::read_dir(fixtures())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    versions.sort();
-    assert!(!versions.is_empty(), "no recorded Claude version");
-    versions
-}
-
-fn transcript_path(version: &str, scenario: &str) -> PathBuf {
-    fixtures().join(version).join(format!("{scenario}.jsonl"))
-}
-
-/// The scenarios recorded for a version, from its files, so that none goes unchecked. A
-/// version being recorded may not have them all yet, which
-/// [`every_version_records_every_scenario`] reports on its own.
-fn scenarios(version: &str) -> Vec<String> {
-    let mut scenarios: Vec<String> = fs::read_dir(fixtures().join(version))
-        .unwrap()
-        .filter_map(|entry| {
-            let name = entry.unwrap().file_name().into_string().unwrap();
-            let scenario = name.strip_suffix(".jsonl")?;
-            (!scenario.ends_with(".events")).then(|| scenario.to_owned())
-        })
-        .collect();
-    scenarios.sort();
-    scenarios
-}
-
-/// Every recorded transcript.
 fn transcripts() -> Vec<Transcript> {
-    let mut transcripts = Vec::new();
-    for version in versions() {
-        for scenario in scenarios(&version) {
-            let path = transcript_path(&version, &scenario);
-            let text = fs::read_to_string(&path).unwrap();
-            transcripts.push(Transcript {
-                name: format!("{version}/{scenario}"),
-                version: version.clone(),
-                scenario,
-                path,
-                records: replay::records(&text),
-            });
-        }
-    }
-    transcripts
+    fixtures().transcripts()
 }
 
-fn launch(value: &str) -> ClaudeAdapter {
-    let launch: Launch = serde_json::from_str(value).unwrap();
-    ClaudeAdapter::new(launch.session_id)
-}
-
-/// What the adapter reports in a replay of the transcript.
-fn replayed_events(transcript: &Transcript) -> Vec<Event> {
-    replay::events(&replay::replay(
-        &transcript.name,
-        &transcript.records,
-        launch,
-        None,
-    ))
+fn launch(launch: &Launch) -> ClaudeAdapter {
+    ClaudeAdapter::new(launch.session_id.clone())
 }
 
 #[test]
 fn every_version_records_every_scenario() {
-    for version in versions() {
-        for scenario in SCENARIOS {
-            let path = transcript_path(&version, scenario);
-            assert!(path.exists(), "missing {}", path.display());
-        }
-    }
-}
-
-fn event_lines(transcript: &Transcript) -> String {
-    replayed_events(transcript)
-        .iter()
-        .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
-        .collect()
+    fixtures().assert_every_version_has(&SCENARIOS);
 }
 
 #[test]
 fn recorded_events_and_wire_bytes_match() {
-    let mut transcripts = transcripts();
-    // Rewriting one transcript's events leaves the others alone, stale or not.
-    if let Ok(name) = std::env::var("UPDATE_HARNESS_EVENTS") {
-        transcripts.retain(|transcript| transcript.name == name);
-        let [transcript] = transcripts.as_slice() else {
-            panic!("no transcript {name:?}");
-        };
-        let pinned = transcript.path.with_extension("events.jsonl");
-        fs::write(pinned, event_lines(transcript)).unwrap();
-    }
-    for transcript in &transcripts {
-        let pinned = transcript.path.with_extension("events.jsonl");
-        let expected =
-            fs::read_to_string(&pinned).unwrap_or_else(|err| panic!("{}: {err}", pinned.display()));
-        assert_eq!(event_lines(transcript), expected, "{}", transcript.name);
-    }
+    replay::assert_pinned_events(transcripts(), launch, Writes::MayBeSilent);
 }
 
 #[test]
 fn every_record_boundary_resumes_to_the_same_output() {
-    for transcript in transcripts() {
-        replay::assert_resumes_anywhere(&transcript.name, &transcript.records, launch);
-    }
+    replay::assert_every_cut_resumes(&transcripts(), launch, Writes::MayBeSilent);
 }
 
-fn assistant_text(events: &[Event]) -> String {
+/// How many approvals and questions the user was asked, none of which Claude took back.
+fn asked(events: &[Event]) -> usize {
     events
         .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::AssistantTextDelta { delta, .. } => Some(delta.as_str()),
+        .filter(|event| match event.kind {
+            EventKind::RequestWithdrawn { .. } => panic!("a request was withdrawn"),
+            EventKind::ApprovalRequested { .. } | EventKind::QuestionAsked { .. } => true,
+            _ => false,
+        })
+        .count()
+}
+
+/// Each access level and plan mode reported, in order.
+fn modes(events: &[Event]) -> Vec<(Option<AccessLevel>, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match event.kind {
+            EventKind::ModeChanged {
+                access_level,
+                plan_mode,
+            } => Some((access_level, plan_mode)),
             _ => None,
         })
         .collect()
-}
-
-fn outcomes(events: &[Event]) -> Vec<TurnOutcome> {
-    events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The commands whose echo is in each finished Turn.
-fn echoes_by_turn(events: &[Event]) -> Vec<Vec<&str>> {
-    let mut turns = Vec::new();
-    let mut open = Vec::new();
-    for event in events {
-        match &event.kind {
-            EventKind::UserMessage {
-                command_id: Some(id),
-                ..
-            } => open.push(id.as_str()),
-            EventKind::TurnFinished { .. } => turns.push(std::mem::take(&mut open)),
-            _ => {}
-        }
-    }
-    turns
 }
 
 /// What each scenario exists to show, stated apart from the pinned events so that a
@@ -191,7 +100,7 @@ fn echoes_by_turn(events: &[Event]) -> Vec<Vec<&str>> {
 fn each_scenario_shows_what_it_was_recorded_for() {
     for transcript in transcripts() {
         let name = &transcript.name;
-        let events = replayed_events(&transcript);
+        let events = replay::replayed_events(&transcript, launch, Writes::MayBeSilent);
         let has = |matches: fn(&EventKind) -> bool| events.iter().any(|e| matches(&e.kind));
 
         for event in &events {
@@ -259,11 +168,11 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 );
             }
             "resume" => {
-                let launches: Vec<Launch> = transcript
+                let launches: Vec<&Launch> = transcript
                     .records
                     .iter()
                     .filter_map(|record| match record {
-                        Record::Launch(launch) => Some(serde_json::from_str(launch).unwrap()),
+                        Record::Launch(launch) => Some(launch),
                         _ => None,
                     })
                     .collect();
@@ -300,7 +209,7 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     "{name}"
                 );
             }
-            "steer" => {
+            "steer" | "steer_priority" => {
                 // One Turn takes both the prompt and the message sent while it ran.
                 assert_eq!(echoes_by_turn(&events), [["cmd-1", "cmd-2"]], "{name}");
                 assert_eq!(outcomes(&events), [TurnOutcome::Completed], "{name}");
@@ -316,6 +225,141 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 // Only the second message asks for this word.
                 let reply = assistant_text(&events[steered..]).to_lowercase();
                 assert!(reply.contains("heron"), "{name}: {reply:?}");
+            }
+            "approvals" => {
+                // The user allowed the first two commands and denied the third.
+                let results: Vec<ToolCallStatus> = events
+                    .iter()
+                    .filter_map(|e| match e.kind {
+                        EventKind::ToolCallFinished { status, .. } => Some(status),
+                        _ => None,
+                    })
+                    .collect();
+                let (done, failed) = (ToolCallStatus::Completed, ToolCallStatus::Failed);
+                assert_eq!(results, [done, done, failed], "{name}");
+                assert_eq!(asked(&events), 3, "{name}");
+                assert_eq!(modes(&events), [(Some(AccessLevel::Supervised), false)]);
+            }
+            "withdrawn" => {
+                let requests: Vec<(&str, &str)> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ApprovalRequested { request_id, .. } => {
+                            Some(("asked", request_id.as_str()))
+                        }
+                        EventKind::RequestWithdrawn { request_id } => {
+                            Some(("withdrawn", request_id.as_str()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let [("asked", asked), ("withdrawn", withdrawn)] = requests.as_slice() else {
+                    panic!("{name}: {requests:?}");
+                };
+                assert_eq!(asked, withdrawn, "{name}");
+                assert_eq!(
+                    outcomes(&events),
+                    [TurnOutcome::Interrupted, TurnOutcome::Completed],
+                    "{name}"
+                );
+            }
+            "questions" => {
+                assert_eq!(asked(&events), 2, "{name}");
+                let reply = assistant_text(&events).to_lowercase();
+                for answer in ["blue", "apple", "kumquat", "heron"] {
+                    assert!(reply.contains(answer), "{name}: no {answer} in {reply:?}");
+                }
+                // The message sent instead of the second answer is part of the same Turn.
+                assert_eq!(
+                    echoes_by_turn(&events),
+                    [vec!["cmd-1"], vec!["cmd-3", "cmd-5"]],
+                    "{name}"
+                );
+            }
+            "plan_mode" => {
+                let plans: Vec<&str> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::PlanUpdated {
+                            plan: PlanContent::Markdown { text },
+                        } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let [first, second] = plans.as_slice() else {
+                    panic!("{name}: expected two plans, got {plans:?}");
+                };
+                assert!(first.contains("hello.txt"), "{name}: {first:?}");
+                assert!(second.contains("heron.txt"), "{name}: {second:?}");
+                // It was launched accepting edits, and the level set while planning applies.
+                assert_eq!(
+                    modes(&events),
+                    [
+                        (Some(AccessLevel::AutoAcceptEdits), false),
+                        (Some(AccessLevel::Supervised), true),
+                        (Some(AccessLevel::Supervised), false),
+                    ],
+                    "{name}"
+                );
+                assert_eq!(asked(&events), 3, "{name}");
+            }
+            "settings" => {
+                let models: Vec<(&str, Option<&str>)> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::ModelChanged { model, effort } => {
+                            Some((model.as_str(), effort.as_deref()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let [low, unknown, sonnet] = models.as_slice() else {
+                    panic!("{name}: expected three changes, got {models:?}");
+                };
+                assert_eq!(low.1, Some("low"), "{name}");
+                assert_eq!(
+                    unknown, low,
+                    "{name}: Claude took an effort it doesn't know"
+                );
+                assert!(low.0.contains("haiku"), "{name}: {low:?}");
+                assert!(sonnet.0.contains("sonnet"), "{name}: {sonnet:?}");
+                assert_eq!(
+                    modes(&events),
+                    [
+                        (Some(AccessLevel::FullAccess), false),
+                        (Some(AccessLevel::Supervised), false),
+                    ],
+                    "{name}"
+                );
+            }
+            "attachments" => {
+                let reply = assistant_text(&events).to_lowercase();
+                assert!(reply.contains("red"), "{name}: {reply:?}");
+                assert!(reply.contains("heron"), "{name}: {reply:?}");
+            }
+            "compact" => {
+                assert_eq!(
+                    echoes_by_turn(&events),
+                    [["cmd-1"], ["cmd-2"], ["cmd-3"]],
+                    "{name}"
+                );
+                // The summary and the command's output are no messages of the user's.
+                let messages = events
+                    .iter()
+                    .filter(|e| matches!(e.kind, EventKind::UserMessage { .. }));
+                assert_eq!(messages.count(), 3, "{name}");
+                let reply = assistant_text(&events).to_lowercase();
+                assert!(reply.contains("heron"), "{name}: {reply:?}");
+            }
+            "goal" => {
+                // Claude took the goal and worked towards it, all in one Turn.
+                assert_eq!(echoes_by_turn(&events), [["cmd-1"]], "{name}");
+                assert!(
+                    has(|k| matches!(k, EventKind::ToolCallFinished { .. })),
+                    "{name}"
+                );
+                let reply = assistant_text(&events);
+                assert!(reply.contains("49"), "{name}: {reply:?}");
             }
             other => panic!("unknown scenario {other}"),
         }

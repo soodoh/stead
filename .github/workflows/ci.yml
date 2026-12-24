@@ -17,6 +17,74 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # GitHub's macOS runners are scarce, and a PR can't merge while its job waits for one. macOS runs
+  # only for PRs that touch code whose behaviour depends on the operating system, and on dispatch.
+  # Run this workflow by hand before a release that ships a macOS build.
+  scope:
+    name: Test scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      test-os: ${{ steps.scope.outputs.test-os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # A PR's merge commit and its first parent, the base.
+          fetch-depth: 2
+
+      - name: Choose the operating systems to test on
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Processes, sockets, file locks, terminals and native code, with the tests that drive them.
+          os_paths=(
+            .github/workflows/ci.yml
+            crates/stead-cli/src/config/files.rs
+            crates/stead-cli/src/connect
+            crates/stead-cli/src/connect.rs
+            crates/stead-cli/src/terminal_io.rs
+            crates/stead-cli/tests/common/e2e.rs
+            crates/stead-cli/tests/common/pty.rs
+            crates/stead-cli/tests/config.rs
+            crates/stead-cli/tests/connect.rs
+            crates/stead-daemon/src/database/identity.rs
+            crates/stead-daemon/src/hold.rs
+            crates/stead-daemon/src/listener.rs
+            crates/stead-daemon/src/lock.rs
+            crates/stead-daemon/src/paths.rs
+            crates/stead-daemon/src/serve.rs
+            crates/stead-daemon/src/start.rs
+            crates/stead-daemon/src/upgrade
+            crates/stead-daemon/src/upgrade.rs
+            crates/stead-daemon/tests/common/process.rs
+            crates/stead-daemon/tests/durability.rs
+            crates/stead-daemon/tests/hold.rs
+            crates/stead-daemon/tests/serve.rs
+            crates/stead-daemon/tests/upgrade.rs
+            crates/stead-harness/src/copilot.rs
+            crates/stead-harness/tests/copilot_reader.rs
+            crates/stead-holder
+            crates/stead-vt # native code
+          )
+          # A path that was moved or deleted would silently stop matching.
+          for path in "${os_paths[@]}"; do
+            if [[ -z $(git ls-files -- "$path") ]]; then
+              echo "::error::$path no longer exists; update os_paths in ci.yml"
+              exit 1
+            fi
+          done
+          test_os='["ubuntu-latest", "macos-latest"]'
+          # If git can't compare the commits, macOS runs.
+          if [[ $EVENT == push ]] ||
+            { [[ $EVENT == pull_request ]] && git diff --quiet HEAD^1 HEAD -- "${os_paths[@]}"; }; then
+            test_os='["ubuntu-latest"]'
+          fi
+          echo "Testing on $test_os"
+          echo "test-os=$test_os" >> "$GITHUB_OUTPUT"
+
   skills:
     name: Vendored Skills
     runs-on: ubuntu-latest
@@ -49,18 +117,19 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Biome, docs, changesets, cargo fmt and clippy, xtask check-deps and
-      # gen-ts --check, and the TypeScript typecheck. See mise.toml.
+      # Biome, docs, changesets, cargo fmt, clippy and doc (rustdoc warnings denied), xtask
+      # check-deps and gen-ts --check, and the TypeScript typecheck. See mise.toml.
       - name: Run lint checks
         run: mise run check:lint
 
   test:
     name: Test (${{ matrix.os }})
+    needs: scope
     strategy:
       fail-fast: false
       matrix:
-        # x86_64 Linux and arm64 macOS.
-        os: [ubuntu-latest, macos-latest]
+        # x86_64 Linux, and arm64 macOS when the scope job asks for it.
+        os: ${{ fromJSON(needs.scope.outputs.test-os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -160,7 +229,7 @@ jobs:
 
   gate:
     name: CI gate
-    needs: [skills, lint, test, test-musl, supply-chain]
+    needs: [scope, skills, lint, test, test-musl, supply-chain]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -169,6 +238,7 @@ jobs:
       # the gate, which is the only CI check the ruleset requires.
       - name: Verify required jobs
         env:
+          SCOPE: ${{ needs.scope.result }}
           SKILLS: ${{ needs.skills.result }}
           LINT: ${{ needs.lint.result }}
           TEST: ${{ needs.test.result }}
@@ -176,7 +246,7 @@ jobs:
           SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
         run: |
           status=0
-          for job in "Vendored Skills=$SKILLS" "Lint=$LINT" "Test=$TEST" "Test (x86_64 musl)=$TEST_MUSL" "Supply chain=$SUPPLY_CHAIN"; do
+          for job in "Test scope=$SCOPE" "Vendored Skills=$SKILLS" "Lint=$LINT" "Test=$TEST" "Test (x86_64 musl)=$TEST_MUSL" "Supply chain=$SUPPLY_CHAIN"; do
             name=${job%%=*}
             result=${job#*=}
             if [[ $result == success ]]; then

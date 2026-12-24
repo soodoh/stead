@@ -1,0 +1,24 @@
+{"step":"setup","about":"The transport drops between two chunks of a snapshot. The client drops the chunk it had and emits nothing for it, and the next connection starts a whole snapshot, without the record deleted meanwhile.","server":{"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","listener":"local","snapshot_chunk_bytes":1},"now":"2026-01-01T00:00:00.000Z","environment_index":{"epoch":"01KCRT0000EP0CH00000000001","changes":[{"type":"upsert","record":{"kind":"test_note","key":"n1","value":{"text":"Buy milk"}}},{"type":"upsert","record":{"kind":"test_flag","key":"n1","value":true}},{"type":"upsert","record":{"kind":"test_note","key":"n2","value":{"text":"Post the letter"}}}]}}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"local"}}}
+{"step":"server","frame":{"type":"welcome"}}
+{"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
+{"step":"action","action":{"type":"subscribe_environment_index"}}
+{"step":"client","frame":{"type":"request","id":1,"body":{"type":"subscribe","subscription_id":1,"stream":{"type":"environment_index"}}}}
+{"step":"server","frame":{"type":"response","id":1,"result":{"type":"subscribed"}}}
+{"step":"client_event","event":{"type":"subscribed","subscription_id":1}}
+{"step":"server","frame":{"type":"environment_index_snapshot_chunk","subscription_id":1,"records":[{"kind":"test_flag","key":"n1","value":true}]}}
+{"step":"action","action":{"type":"drop_transport"}}
+{"step":"client_event","event":{"type":"disconnected"}}
+{"step":"change_environment_index","changes":[{"type":"delete","kind":"test_flag","key":"n1"}]}
+{"step":"server","frame":{"type":"server_hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","capabilities":[],"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}}
+{"step":"client","frame":{"type":"hello","protocol_major":0,"build":{"version":"0.1.0","git_sha":"64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be"},"capabilities":[],"client_kind":"stead","auth":{"type":"local"}}}
+{"step":"server","frame":{"type":"welcome"}}
+{"step":"client_event","event":{"type":"connected","environment_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
+{"step":"client","frame":{"type":"request","id":1,"body":{"type":"subscribe","subscription_id":1,"stream":{"type":"environment_index"}}}}
+{"step":"server","frame":{"type":"response","id":1,"result":{"type":"subscribed"}}}
+{"step":"client_event","event":{"type":"subscribed","subscription_id":1}}
+{"step":"server","frame":{"type":"environment_index_snapshot_chunk","subscription_id":1,"records":[{"kind":"test_note","key":"n1","value":{"text":"Buy milk"}}]}}
+{"step":"server","frame":{"type":"environment_index_snapshot_chunk","subscription_id":1,"records":[{"kind":"test_note","key":"n2","value":{"text":"Post the letter"}}]}}
+{"step":"server","frame":{"type":"environment_index_snapshot_end","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":4}}}
+{"step":"client_event","event":{"type":"environment_index_snapshot","subscription_id":1,"cursor":{"epoch":"01KCRT0000EP0CH00000000001","seq":4},"records":[{"kind":"test_note","key":"n1","value":{"text":"Buy milk"}},{"kind":"test_note","key":"n2","value":{"text":"Post the letter"}}]}}

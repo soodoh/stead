@@ -12,7 +12,8 @@
 //! `server_hello` with its `hello`, and the connection is open once `welcome` arrives.
 //!
 //! It tracks requests. [`request`](ClientSession::request),
-//! [`subscribe_thread_log`](ClientSession::subscribe_thread_log) and
+//! [`subscribe_thread_log`](ClientSession::subscribe_thread_log),
+//! [`subscribe_environment_index`](ClientSession::subscribe_environment_index) and
 //! [`attach_terminal`](ClientSession::attach_terminal) work whether or not a connection is
 //! open: what they send waits for the next one. Every request stays tracked until it is
 //! answered, so when a connection drops the session re-sends every unanswered request on the
@@ -21,9 +22,14 @@
 //!
 //! It keeps each subscription's stream state. For a Thread log subscription that is the
 //! [items](crate::thread_log::Items) folded so far and the cursor committed with them: a
-//! snapshot's chunks are kept aside until its end frame, and each entry is folded in and its
-//! cursor committed together. On every new connection the session subscribes again from the
-//! last committed cursor, so the server resumes from there or sends a snapshot.
+//! snapshot's chunks are kept aside until its end frame, and each entry is folded in and
+//! its cursor committed together. A subscription to a
+//! [tail window](crate::stream#tail-windows) holds only the last items, until
+//! [`load_older`](ClientSession::load_older) puts the ones before them in front. For an
+//! Environment index subscription it is the
+//! [records](crate::environment_index::IndexRecords), kept up to date the same way. On
+//! every new connection the session subscribes again from the last committed cursor, so
+//! the server resumes from there or sends a snapshot.
 //!
 //! A Terminal has no cursor. [`attach_terminal`](ClientSession::attach_terminal) attaches a
 //! View, and every new connection attaches it again, with the size it last had, for a fresh
@@ -36,12 +42,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use serde::{Serialize, Serializer};
 
 use crate::codec::{Frame, MAX_STREAM_BYTES};
+use crate::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, ClientKind, Hello, PROTOCOL_MAJOR, RejectReason,
 };
 use crate::request::{Outcome, Request, RequestBody, RequestError, Response, ResponseBody};
 use crate::stream::{
-    Cursor, Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
+    Cursor, EnvironmentIndexChange, EnvironmentIndexSnapshotChunk, EnvironmentIndexSnapshotEnd,
+    Stream, SubscriptionId, TerminalResync, ThreadLogEntry, ThreadLogSnapshotChunk,
     ThreadLogSnapshotEnd,
 };
 use crate::terminal::{TerminalId, TerminalSize};
@@ -126,7 +134,8 @@ pub enum ClientEvent {
         #[serde(flatten)]
         outcome: Outcome,
     },
-    /// The server accepted a Thread log subscription, on this connection. Its stream follows.
+    /// The server accepted a Thread log or Environment index subscription, on this connection.
+    /// Its stream follows.
     Subscribed {
         /// The subscription.
         subscription_id: SubscriptionId,
@@ -160,6 +169,23 @@ pub enum ClientEvent {
         /// The snapshot's items, which the subscription now holds.
         items: Items,
     },
+    /// Older items that [`ClientSession::load_older`] asked for were put before the ones the
+    /// subscription holds.
+    ThreadLogPage {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The older items, in order.
+        items: Items,
+        /// Whether the log has items before these.
+        has_older: bool,
+    },
+    /// The server refused to load older items for a subscription.
+    ThreadLogPageFailed {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// Why the server refused it.
+        error: RequestError,
+    },
     /// A Thread log entry was folded into a subscription's items, and its cursor committed.
     ThreadLogEntry {
         /// The subscription.
@@ -170,6 +196,26 @@ pub enum ClientEvent {
         /// subscription's items may already hold later entries. It isn't serialized.
         #[serde(skip)]
         entry: Box<Entry>,
+    },
+    /// An Environment index subscription's records were replaced by a whole snapshot, whose
+    /// cursor is now committed.
+    EnvironmentIndexSnapshot {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The snapshot's cursor.
+        cursor: Cursor,
+        /// The snapshot's records, which the subscription now holds.
+        records: IndexRecords,
+    },
+    /// A change was applied to an Environment index subscription's records, and its cursor
+    /// committed.
+    EnvironmentIndexChange {
+        /// The subscription.
+        subscription_id: SubscriptionId,
+        /// The change's cursor.
+        cursor: Cursor,
+        /// The change. The subscription's records may already hold later ones.
+        change: IndexChange,
     },
     /// A View was attached to its Terminal, on this connection. The app builds a new mirror of
     /// this size from the snapshot, in place of any it has.
@@ -246,7 +292,7 @@ struct TrackedRequest {
 /// A subscription the app holds.
 #[derive(Debug)]
 enum Subscription {
-    ThreadLog(ThreadLogSubscription),
+    Resumable(ResumableSubscription),
     Terminal(TerminalSubscription),
 }
 
@@ -286,15 +332,51 @@ enum SnapshotCause {
     Resync,
 }
 
-/// A Thread log subscription the app holds.
+/// A subscription the app holds to a stream that resumes from a cursor.
 #[derive(Debug)]
-struct ThreadLogSubscription {
-    thread_id: ThreadId,
-    /// The cursor committed with `items`, which the subscription resumes from.
+struct ResumableSubscription {
+    /// The cursor committed with the stream's state, which the subscription resumes from.
     committed: Option<Cursor>,
+    stream: StreamState,
+}
+
+impl ResumableSubscription {
+    /// Whether the state already includes the event at `cursor`.
+    fn holds(&self, cursor: &Cursor) -> bool {
+        self.committed
+            .is_some_and(|committed| committed.epoch == cursor.epoch && committed.seq >= cursor.seq)
+    }
+}
+
+/// What a resumable subscription holds of its stream. Each `snapshot` is the chunks of a
+/// snapshot whose end hasn't arrived yet.
+#[derive(Debug)]
+enum StreamState {
+    ThreadLog(ThreadLogState),
+    EnvironmentIndex {
+        records: IndexRecords,
+        snapshot: Vec<IndexRecord>,
+    },
+}
+
+/// What a Thread log subscription holds.
+#[derive(Debug)]
+struct ThreadLogState {
+    thread_id: ThreadId,
+    /// How many of the last items a snapshot holds, or `None` for all of them.
+    tail: Option<u32>,
     items: Items,
-    /// The chunks of a snapshot whose end hasn't arrived yet.
-    snapshot: Option<Vec<Item>>,
+    snapshot: Vec<Item>,
+    /// The load of older items that hasn't been answered.
+    page: Option<PageLoad>,
+}
+
+/// A load of the items before the oldest that a subscription holds.
+#[derive(Debug)]
+struct PageLoad {
+    limit: u32,
+    /// The wire id of its request on the current connection, or `None` while there is none.
+    sent_as: Option<u64>,
 }
 
 /// What a request sent on the current connection was for.
@@ -303,6 +385,7 @@ enum InFlight {
     Request(RequestId),
     Subscribe(SubscriptionId),
     Unsubscribe(SubscriptionId),
+    PageLoad(SubscriptionId),
     TerminalResize,
 }
 
@@ -353,8 +436,9 @@ impl ClientSession {
     }
 
     /// The transport dropped, or its owner closed it. Every request in flight on it stays
-    /// tracked and is re-sent on the next connection, every Thread log subscription resumes
-    /// from its committed cursor, and every View of a Terminal is attached again.
+    /// tracked and is re-sent on the next connection, every Thread log and Environment
+    /// index subscription resumes from its committed cursor, and every View of a Terminal is
+    /// attached again.
     pub fn disconnected(&mut self) {
         match self.state {
             State::Disconnected | State::Rejected => return,
@@ -375,7 +459,15 @@ impl ClientSession {
         }
         for subscription in self.subscriptions.values_mut() {
             match subscription {
-                Subscription::ThreadLog(log) => log.snapshot = None,
+                Subscription::Resumable(ResumableSubscription { stream, .. }) => match stream {
+                    StreamState::ThreadLog(log) => {
+                        log.snapshot.clear();
+                        if let Some(page) = &mut log.page {
+                            page.sent_as = None;
+                        }
+                    }
+                    StreamState::EnvironmentIndex { snapshot, .. } => snapshot.clear(),
+                },
                 Subscription::Terminal(terminal) => terminal.state = TerminalState::Detached,
             }
         }
@@ -411,6 +503,15 @@ impl ClientSession {
             }
             (State::Open, ControlFrame::ThreadLogSnapshotEnd(end)) => self.handle_snapshot_end(end),
             (State::Open, ControlFrame::ThreadLogEntry(entry)) => self.handle_entry(*entry),
+            (State::Open, ControlFrame::EnvironmentIndexSnapshotChunk(chunk)) => {
+                self.handle_index_snapshot_chunk(chunk);
+            }
+            (State::Open, ControlFrame::EnvironmentIndexSnapshotEnd(end)) => {
+                self.handle_index_snapshot_end(end);
+            }
+            (State::Open, ControlFrame::EnvironmentIndexChange(change)) => {
+                self.handle_index_change(change);
+            }
             (State::Open, ControlFrame::TerminalResync(resync)) => {
                 self.handle_terminal_resync(resync);
             }
@@ -427,8 +528,11 @@ impl ClientSession {
     ///
     /// A mutating request needs a `client_request_id`, which it keeps when it is re-sent:
     /// the caller draws a fresh UUIDv7 for each request. Without one the server refuses it.
-    /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log) and
-    /// [`attach_terminal`](Self::attach_terminal), and a View's size through
+    /// Subscriptions go through [`subscribe_thread_log`](Self::subscribe_thread_log),
+    /// [`subscribe_thread_log_tail`](Self::subscribe_thread_log_tail),
+    /// [`subscribe_environment_index`](Self::subscribe_environment_index) and
+    /// [`attach_terminal`](Self::attach_terminal), older items through
+    /// [`load_older`](Self::load_older), and a View's size through
     /// [`resize_terminal`](Self::resize_terminal), not through here.
     pub fn request(&mut self, body: RequestBody, client_request_id: Option<UuidV7>) -> RequestId {
         let request_id = RequestId(self.next_request_id);
@@ -452,11 +556,51 @@ impl ClientSession {
         thread_id: ThreadId,
         cursor: Option<Cursor>,
     ) -> SubscriptionId {
-        self.subscribe(Subscription::ThreadLog(ThreadLogSubscription {
-            thread_id,
-            committed: cursor,
-            items: Items::new(),
-            snapshot: None,
+        self.subscribe_to_log(thread_id, cursor, None)
+    }
+
+    /// Like [`subscribe_thread_log`](Self::subscribe_thread_log) without a cursor, but for a
+    /// [tail window](crate::stream#tail-windows): each snapshot holds only the last `tail`
+    /// items, and [`load_older`](Self::load_older) gets the ones before them.
+    pub fn subscribe_thread_log_tail(&mut self, thread_id: ThreadId, tail: u32) -> SubscriptionId {
+        self.subscribe_to_log(thread_id, None, Some(tail))
+    }
+
+    /// Loads up to `limit` items from before the oldest that a Thread log subscription holds,
+    /// now if the connection is open or else once it is. [`ClientEvent::ThreadLogPage`] reports
+    /// them once the subscription holds them, and [`ClientEvent::ThreadLogPageFailed`] that the
+    /// server refused.
+    ///
+    /// A [`ClientEvent::ThreadLogSnapshot`] that comes first ends the load, because the
+    /// snapshot replaces the items it was to join, and neither of those events follows. This
+    /// does nothing when the subscription holds no items yet or is already loading some.
+    pub fn load_older(&mut self, subscription_id: SubscriptionId, limit: u32) {
+        let open = self.state == State::Open;
+        let Some(log) = self.thread_log_mut(subscription_id) else {
+            return;
+        };
+        if log.items.is_empty() || log.page.is_some() {
+            return;
+        }
+        log.page = Some(PageLoad {
+            limit,
+            sent_as: None,
+        });
+        if open {
+            self.send_page_load(subscription_id);
+        }
+    }
+
+    /// Subscribes to the Environment index under the lowest subscription id that is free, now
+    /// if the connection is open or else once it is. It always starts with a snapshot, so its
+    /// records are the whole index from then on.
+    pub fn subscribe_environment_index(&mut self) -> SubscriptionId {
+        self.subscribe(Subscription::Resumable(ResumableSubscription {
+            committed: None,
+            stream: StreamState::EnvironmentIndex {
+                records: IndexRecords::new(),
+                snapshot: Vec::new(),
+            },
         }))
     }
 
@@ -474,17 +618,6 @@ impl ClientSession {
             size,
             state: TerminalState::Detached,
         }))
-    }
-
-    fn subscribe(&mut self, subscription: Subscription) -> SubscriptionId {
-        let subscription_id = (1..)
-            .find(|id| !self.subscriptions.contains_key(id) && !self.closing.contains_key(id))
-            .expect("fewer than 2^32 subscriptions are open");
-        self.subscriptions.insert(subscription_id, subscription);
-        if self.state == State::Open {
-            self.send_subscribe(subscription_id);
-        }
-        subscription_id
     }
 
     /// Sends input to the Terminal attached as `subscription_id`. It is sent at most once:
@@ -535,9 +668,26 @@ impl ClientSession {
     /// `None` when no such subscription is open. The cursor is `None` until the first
     /// snapshot or entry when the subscription started without one.
     pub fn thread_log(&self, subscription_id: SubscriptionId) -> Option<(Option<Cursor>, &Items)> {
-        match self.subscriptions.get(&subscription_id)? {
-            Subscription::ThreadLog(log) => Some((log.committed, &log.items)),
-            Subscription::Terminal(_) => None,
+        let subscription = self.resumable(subscription_id)?;
+        match &subscription.stream {
+            StreamState::ThreadLog(log) => Some((subscription.committed, &log.items)),
+            StreamState::EnvironmentIndex { .. } => None,
+        }
+    }
+
+    /// The records an Environment index subscription holds, and the cursor committed with
+    /// them, or `None` when no such subscription is open. The cursor is `None`, and there are
+    /// no records, until the first snapshot.
+    pub fn environment_index(
+        &self,
+        subscription_id: SubscriptionId,
+    ) -> Option<(Option<Cursor>, &IndexRecords)> {
+        let subscription = self.resumable(subscription_id)?;
+        match &subscription.stream {
+            StreamState::EnvironmentIndex { records, .. } => {
+                Some((subscription.committed, records))
+            }
+            StreamState::ThreadLog(_) => None,
         }
     }
 
@@ -556,6 +706,35 @@ impl ClientSession {
         self.outputs.pop_front()
     }
 
+    fn subscribe_to_log(
+        &mut self,
+        thread_id: ThreadId,
+        cursor: Option<Cursor>,
+        tail: Option<u32>,
+    ) -> SubscriptionId {
+        self.subscribe(Subscription::Resumable(ResumableSubscription {
+            committed: cursor,
+            stream: StreamState::ThreadLog(ThreadLogState {
+                thread_id,
+                tail,
+                items: Items::new(),
+                snapshot: Vec::new(),
+                page: None,
+            }),
+        }))
+    }
+
+    fn subscribe(&mut self, subscription: Subscription) -> SubscriptionId {
+        let subscription_id = (1..)
+            .find(|id| !self.subscriptions.contains_key(id) && !self.closing.contains_key(id))
+            .expect("fewer than 2^32 subscriptions are open");
+        self.subscriptions.insert(subscription_id, subscription);
+        if self.state == State::Open {
+            self.send_subscribe(subscription_id);
+        }
+        subscription_id
+    }
+
     /// The handshake succeeded: subscriptions resume, then unanswered requests are re-sent.
     fn open(&mut self, environment_id: Ulid) {
         self.state = State::Open;
@@ -563,6 +742,7 @@ impl ClientSession {
         let subscriptions: Vec<SubscriptionId> = self.subscriptions.keys().copied().collect();
         for subscription_id in subscriptions {
             self.send_subscribe(subscription_id);
+            self.send_page_load(subscription_id);
         }
         let requests = std::mem::take(&mut self.requests);
         for (request_id, request) in &requests {
@@ -571,13 +751,27 @@ impl ClientSession {
         self.requests = requests;
     }
 
-    fn thread_log_mut(
+    fn resumable(&self, subscription_id: SubscriptionId) -> Option<&ResumableSubscription> {
+        match self.subscriptions.get(&subscription_id)? {
+            Subscription::Resumable(subscription) => Some(subscription),
+            Subscription::Terminal(_) => None,
+        }
+    }
+
+    fn resumable_mut(
         &mut self,
         subscription_id: SubscriptionId,
-    ) -> Option<&mut ThreadLogSubscription> {
+    ) -> Option<&mut ResumableSubscription> {
         match self.subscriptions.get_mut(&subscription_id)? {
-            Subscription::ThreadLog(log) => Some(log),
+            Subscription::Resumable(subscription) => Some(subscription),
             Subscription::Terminal(_) => None,
+        }
+    }
+
+    fn thread_log_mut(&mut self, subscription_id: SubscriptionId) -> Option<&mut ThreadLogState> {
+        match &mut self.resumable_mut(subscription_id)?.stream {
+            StreamState::ThreadLog(log) => Some(log),
+            StreamState::EnvironmentIndex { .. } => None,
         }
     }
 
@@ -587,7 +781,7 @@ impl ClientSession {
     ) -> Option<&mut TerminalSubscription> {
         match self.subscriptions.get_mut(&subscription_id)? {
             Subscription::Terminal(terminal) => Some(terminal),
-            Subscription::ThreadLog(_) => None,
+            Subscription::Resumable(_) => None,
         }
     }
 
@@ -605,7 +799,7 @@ impl ClientSession {
             }
             InFlight::Subscribe(subscription_id) => match response.outcome {
                 Outcome::Result(ResponseBody::Subscribed) => {
-                    if self.thread_log_mut(subscription_id).is_some() {
+                    if self.resumable(subscription_id).is_some() {
                         self.event(ClientEvent::Subscribed { subscription_id });
                     }
                 }
@@ -644,6 +838,9 @@ impl ClientSession {
                     }
                 }
             }
+            InFlight::PageLoad(subscription_id) => {
+                self.handle_page(subscription_id, response);
+            }
             // A resync says when the Terminal's size changes. The server refuses a resize only
             // when the attach before it failed, which the app has already heard.
             InFlight::TerminalResize => {}
@@ -651,26 +848,24 @@ impl ClientSession {
     }
 
     fn handle_snapshot_chunk(&mut self, chunk: ThreadLogSnapshotChunk) {
-        if let Some(subscription) = self.thread_log_mut(chunk.subscription_id) {
-            subscription
-                .snapshot
-                .get_or_insert_with(Vec::new)
-                .extend(chunk.items);
+        if let Some(log) = self.thread_log_mut(chunk.subscription_id) {
+            log.snapshot.extend(chunk.items);
         }
     }
 
     fn handle_snapshot_end(&mut self, end: ThreadLogSnapshotEnd) {
-        let Some(subscription) = self.thread_log_mut(end.subscription_id) else {
+        let Some(ResumableSubscription {
+            committed,
+            stream: StreamState::ThreadLog(log),
+        }) = self.resumable_mut(end.subscription_id)
+        else {
             return;
         };
-        let items: Items = subscription
-            .snapshot
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        subscription.items = items.clone();
-        subscription.committed = Some(end.cursor);
+        log.items = std::mem::take(&mut log.snapshot).into_iter().collect();
+        *committed = Some(end.cursor);
+        // A page still on its way was to join the items that are gone.
+        log.page = None;
+        let items = log.items.clone();
         self.event(ClientEvent::ThreadLogSnapshot {
             subscription_id: end.subscription_id,
             cursor: end.cursor,
@@ -678,22 +873,105 @@ impl ClientSession {
         });
     }
 
+    /// Puts a page of older items before the ones the subscription holds. The server folded it
+    /// as far as what it had sent by then, which is what the subscription has committed now.
+    fn handle_page(&mut self, subscription_id: SubscriptionId, response: Response) {
+        let Some(log) = self.thread_log_mut(subscription_id) else {
+            return;
+        };
+        if log.page.as_ref().and_then(|page| page.sent_as) != Some(response.id) {
+            return;
+        }
+        log.page = None;
+        let event = match response.outcome {
+            Outcome::Result(ResponseBody::ThreadLogPage { items, has_older }) => {
+                let held = std::mem::take(&mut log.items);
+                log.items = items.iter().cloned().chain(held).collect();
+                ClientEvent::ThreadLogPage {
+                    subscription_id,
+                    items: items.into_iter().collect(),
+                    has_older,
+                }
+            }
+            Outcome::Result(_) => return,
+            Outcome::Error(error) => ClientEvent::ThreadLogPageFailed {
+                subscription_id,
+                error,
+            },
+        };
+        self.event(event);
+    }
+
     fn handle_entry(&mut self, entry: ThreadLogEntry) {
-        let Some(subscription) = self.thread_log_mut(entry.subscription_id) else {
+        let Some(subscription) = self.resumable_mut(entry.subscription_id) else {
             return;
         };
         // An entry the subscription already holds changes nothing.
-        if subscription.committed.is_some_and(|committed| {
-            committed.epoch == entry.cursor.epoch && committed.seq >= entry.cursor.seq
-        }) {
+        if subscription.holds(&entry.cursor) {
             return;
         }
-        subscription.items = fold(std::mem::take(&mut subscription.items), &entry.entry);
+        let StreamState::ThreadLog(log) = &mut subscription.stream else {
+            return;
+        };
+        log.items = fold(std::mem::take(&mut log.items), &entry.entry);
         subscription.committed = Some(entry.cursor);
         self.event(ClientEvent::ThreadLogEntry {
             subscription_id: entry.subscription_id,
             cursor: entry.cursor,
             entry: Box::new(entry.entry),
+        });
+    }
+
+    fn handle_index_snapshot_chunk(&mut self, chunk: EnvironmentIndexSnapshotChunk) {
+        if let Some(ResumableSubscription {
+            stream: StreamState::EnvironmentIndex { snapshot, .. },
+            ..
+        }) = self.resumable_mut(chunk.subscription_id)
+        {
+            snapshot.extend(chunk.records);
+        }
+    }
+
+    fn handle_index_snapshot_end(&mut self, end: EnvironmentIndexSnapshotEnd) {
+        let Some(ResumableSubscription {
+            committed,
+            stream: StreamState::EnvironmentIndex { records, snapshot },
+        }) = self.resumable_mut(end.subscription_id)
+        else {
+            return;
+        };
+        *records = std::mem::take(snapshot).into_iter().collect();
+        *committed = Some(end.cursor);
+        let records = records.clone();
+        self.event(ClientEvent::EnvironmentIndexSnapshot {
+            subscription_id: end.subscription_id,
+            cursor: end.cursor,
+            records,
+        });
+    }
+
+    fn handle_index_change(&mut self, change: EnvironmentIndexChange) {
+        let EnvironmentIndexChange {
+            subscription_id,
+            cursor,
+            change,
+        } = change;
+        let Some(subscription) = self.resumable_mut(subscription_id) else {
+            return;
+        };
+        // A change the subscription already holds changes nothing.
+        if subscription.holds(&cursor) {
+            return;
+        }
+        let StreamState::EnvironmentIndex { records, .. } = &mut subscription.stream else {
+            return;
+        };
+        records.apply(change.clone());
+        subscription.committed = Some(cursor);
+        self.event(ClientEvent::EnvironmentIndexChange {
+            subscription_id,
+            cursor,
+            change,
         });
     }
 
@@ -784,9 +1062,15 @@ impl ClientSession {
 
     fn send_subscribe(&mut self, subscription_id: SubscriptionId) {
         let stream = match &self.subscriptions[&subscription_id] {
-            Subscription::ThreadLog(log) => Stream::ThreadLog {
-                thread_id: log.thread_id.clone(),
-                cursor: log.committed,
+            Subscription::Resumable(ResumableSubscription { committed, stream }) => match stream {
+                StreamState::ThreadLog(log) => Stream::ThreadLog {
+                    thread_id: log.thread_id.clone(),
+                    cursor: *committed,
+                    tail: log.tail,
+                },
+                StreamState::EnvironmentIndex { .. } => {
+                    Stream::EnvironmentIndex { cursor: *committed }
+                }
             },
             Subscription::Terminal(terminal) => Stream::Terminal {
                 terminal_id: terminal.terminal_id.clone(),
@@ -800,6 +1084,27 @@ impl ClientSession {
         self.send_wire(InFlight::Subscribe(subscription_id), None, body);
     }
 
+    /// Asks for the page a subscription is loading, if it is loading one.
+    fn send_page_load(&mut self, subscription_id: SubscriptionId) {
+        let Some(log) = self.thread_log_mut(subscription_id) else {
+            return;
+        };
+        let (Some(page), Some(oldest)) = (&log.page, log.items.as_slice().first()) else {
+            return;
+        };
+        let body = RequestBody::ThreadLogPage {
+            subscription_id,
+            before: oldest.id.clone(),
+            limit: page.limit,
+        };
+        let id = self.send_wire(InFlight::PageLoad(subscription_id), None, body);
+        if let Some(log) = self.thread_log_mut(subscription_id)
+            && let Some(page) = &mut log.page
+        {
+            page.sent_as = Some(id);
+        }
+    }
+
     fn send_request(&mut self, request_id: RequestId, request: &TrackedRequest) {
         self.send_wire(
             InFlight::Request(request_id),
@@ -808,12 +1113,13 @@ impl ClientSession {
         );
     }
 
+    /// Sends a request on the current connection, and returns its wire id.
     fn send_wire(
         &mut self,
         in_flight: InFlight,
         client_request_id: Option<UuidV7>,
         body: RequestBody,
-    ) {
+    ) -> u64 {
         let id = self.next_wire_id;
         self.next_wire_id += 1;
         self.in_flight.insert(id, in_flight);
@@ -822,6 +1128,7 @@ impl ClientSession {
             client_request_id,
             body,
         }));
+        id
     }
 
     fn send(&mut self, frame: ControlFrame) {

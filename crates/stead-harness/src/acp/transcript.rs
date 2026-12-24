@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::wire::{Background, Change, ToolCallKind, ToolCallPatch, ToolCallProgress, ToolContent};
+use crate::blocks::BlockKind;
 use crate::event::{Anchor, Event, EventKind, ToolCallId, ToolCallStatus};
-use crate::text::BlockKind;
 
 /// How much output of a terminal is kept while no tool call has claimed the terminal.
 const UNCLAIMED_OUTPUT: usize = 64 * 1024;

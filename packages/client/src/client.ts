@@ -1,4 +1,4 @@
-import { ThreadLogCache } from "./cache.ts";
+import { EnvironmentIndexCache, ThreadLogCache } from "./cache.ts";
 import {
 	CodecError,
 	decodeFrame,
@@ -105,10 +105,11 @@ interface LiveConnection {
 
 /**
  * Protocol client wrapping the sans-IO `ClientSession` with a transport, reconnect clock,
- * and an in-memory synced `ThreadLogCache`.
+ * and in-memory synced caches of Thread logs and the Environment index.
  *
  * The public interface is small: connect over a transport, send requests, subscribe to
- * Thread logs, read the synced cache, and consume one stream of `ClientEvent`s.
+ * Thread logs and the Environment index, read the synced caches, and consume one stream of
+ * `ClientEvent`s.
  */
 export class Client {
 	private readonly eventQueue = new EventQueue();
@@ -116,6 +117,8 @@ export class Client {
 	readonly events: ClientEventStream = this.eventQueue;
 	/** In-memory synced cache of all subscribed Thread logs, readable via `ExternalStore`. */
 	readonly threadLogs = new ThreadLogCache();
+	/** In-memory synced cache of the Environment index, readable via `ExternalStore`. */
+	readonly environmentIndex = new EnvironmentIndexCache();
 
 	private readonly session: ClientSession;
 	private readonly dial: TransportDialer;
@@ -178,10 +181,44 @@ export class Client {
 		return subscriptionId;
 	}
 
+	/**
+	 * Subscribes to a tail window of the Thread log of `threadId`: the snapshot holds only
+	 * the last `tail` items, so that a long Thread opens quickly, and `loadOlder` gets the
+	 * ones before them. Survives reconnects like any other subscription, keeping the older
+	 * items it has loaded unless Steady has to send a new snapshot.
+	 */
+	subscribeThreadLogTail(threadId: ThreadId, tail: number): SubscriptionId {
+		const subscriptionId = this.session.subscribeThreadLogTail(threadId, tail);
+		this.syncThreadLog(subscriptionId);
+		this.flushOutputs();
+		return subscriptionId;
+	}
+
+	/**
+	 * Subscribes to the Environment index, which starts with a snapshot of all of it.
+	 * Survives reconnects by resuming from the last committed cursor, with a new snapshot
+	 * when Steady can't resume from it.
+	 */
+	subscribeEnvironmentIndex(): SubscriptionId {
+		const subscriptionId = this.session.subscribeEnvironmentIndex();
+		this.flushOutputs();
+		return subscriptionId;
+	}
+
+	/**
+	 * Loads up to `limit` items from before the oldest that a subscription holds, into the
+	 * synced cache; see `ClientSession.loadOlder`.
+	 */
+	loadOlder(subscriptionId: SubscriptionId, limit: number): void {
+		this.session.loadOlder(subscriptionId, limit);
+		this.flushOutputs();
+	}
+
 	/** Ends a subscription and removes it from the synced cache. */
 	unsubscribe(subscriptionId: SubscriptionId): void {
 		this.session.unsubscribe(subscriptionId);
 		this.threadLogs.removeSubscription(subscriptionId);
+		this.environmentIndex.removeSubscription(subscriptionId);
 		this.flushOutputs();
 	}
 
@@ -380,13 +417,23 @@ export class Client {
 		switch (event.type) {
 			case "thread_log_snapshot":
 			case "thread_log_entry":
+			case "thread_log_page":
 				this.syncThreadLog(event.subscription_id);
+				break;
+			case "environment_index_snapshot":
+			case "environment_index_change":
+				this.syncEnvironmentIndex(event.subscription_id);
 				break;
 			case "subscribe_failed":
 			case "unsubscribed":
 				// A queued event can outlive its subscription, whose id may already be reused.
 				if (this.session.threadLog(event.subscription_id) === undefined) {
 					this.threadLogs.removeSubscription(event.subscription_id);
+				}
+				if (
+					this.session.environmentIndex(event.subscription_id) === undefined
+				) {
+					this.environmentIndex.removeSubscription(event.subscription_id);
 				}
 				break;
 		}
@@ -396,6 +443,13 @@ export class Client {
 		const state = this.session.threadLog(subscriptionId);
 		if (state !== undefined) {
 			this.threadLogs.syncSubscription(state);
+		}
+	}
+
+	private syncEnvironmentIndex(subscriptionId: SubscriptionId): void {
+		const state = this.session.environmentIndex(subscriptionId);
+		if (state !== undefined) {
+			this.environmentIndex.syncSubscription(state);
 		}
 	}
 

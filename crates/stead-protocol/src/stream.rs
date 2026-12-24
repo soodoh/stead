@@ -20,7 +20,8 @@
 //! - when it resumes, a [`ThreadLogEntry`] for each entry after the cursor, up to the head;
 //! - when it can't, a snapshot: zero or more [`ThreadLogSnapshotChunk`]s, whose items
 //!   together are the [fold](crate::thread_log::fold) of the log up to the snapshot's
-//!   cursor, then one [`ThreadLogSnapshotEnd`] carrying that cursor;
+//!   cursor, or the last of them for a [tail window](#tail-windows), then one
+//!   [`ThreadLogSnapshotEnd`] carrying that cursor;
 //! - then a [`ThreadLogEntry`] for each live entry.
 //!
 //! The client keeps a snapshot's chunks aside until its end frame, then replaces everything
@@ -28,6 +29,40 @@
 //! [folds](crate::thread_log::fold) each entry into its items and commits the entry's
 //! cursor with them. A snapshot can arrive at any point, not only first, for example when
 //! Steady's database is restored and the epoch changes.
+//!
+//! An item or entry that is too large for one frame arrives [cut
+//! short](crate::thread_log::limit), and an entry keeps its cursor, so the stream never has a
+//! gap.
+//!
+//! ## Tail windows
+//!
+//! A subscription with a `tail` gets snapshots of only the last `tail` items, so a long
+//! Thread opens quickly. Every entry still reaches the client: new items join the end of its
+//! window, and [`fold`](crate::thread_log::fold) ignores the patches to items before it.
+//!
+//! A [`thread_log_page`](crate::request::RequestBody::ThreadLogPage) request gets the items
+//! just before one the client holds, folded up to the last entry, or snapshot end, that the
+//! subscription was sent before the answer. So when the answer arrives, the page is exactly as
+//! far along as the items the client holds: it puts the page before them and carries on
+//! folding, and no patch to an item is lost or applied twice. Only an unknown patch to an item
+//! that the client didn't hold when it arrived leaves it without the placeholder. A page that was asked for before a snapshot
+//! arrived and is answered after it may not join on to the new items, so the client drops it.
+//!
+//! # The Environment index stream
+//!
+//! A [`Stream::EnvironmentIndex`] subscription delivers the
+//! [Environment index](crate::environment_index) the same way:
+//!
+//! - when it resumes, an [`EnvironmentIndexChange`] for each change after the cursor, up to
+//!   the head;
+//! - when it can't, a snapshot: zero or more [`EnvironmentIndexSnapshotChunk`]s, whose
+//!   records together are the whole index at the snapshot's cursor, then one
+//!   [`EnvironmentIndexSnapshotEnd`] carrying that cursor;
+//! - then an [`EnvironmentIndexChange`] for each live change.
+//!
+//! One seq covers every record, whatever its kind. Unlike a Thread log, the index doesn't
+//! keep its changes for good: a client that missed one at least
+//! [`INDEX_RETENTION`](crate::environment_index::INDEX_RETENTION) old gets a snapshot.
 //!
 //! # The Terminal stream
 //!
@@ -63,6 +98,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Ulid;
+use crate::environment_index::{IndexChange, IndexRecord};
 use crate::terminal::{TerminalId, TerminalSize};
 use crate::thread_log::{Entry, Item, ThreadId};
 
@@ -92,7 +128,7 @@ pub struct Cursor {
 
 /// What a client subscribes to.
 ///
-/// Later work adds the Environment index, so matches outside this crate need a wildcard arm.
+/// Later work may add more, so matches outside this crate need a wildcard arm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -102,6 +138,17 @@ pub enum Stream {
     ThreadLog {
         /// The Thread.
         thread_id: ThreadId,
+        /// Where the client stopped, or `None` for a snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<Cursor>,
+        /// How many of the last items each snapshot holds, or `None` for all of them. A
+        /// subscription that resumes gets every entry after its cursor all the same. See
+        /// [tail windows](self#tail-windows).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<u32>,
+    },
+    /// The Environment index.
+    EnvironmentIndex {
         /// Where the client stopped, or `None` for a snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<Cursor>,
@@ -150,6 +197,39 @@ pub struct ThreadLogEntry {
     pub cursor: Cursor,
     /// The entry.
     pub entry: Entry,
+}
+
+/// One chunk of an Environment index snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnvironmentIndexSnapshotChunk {
+    /// The subscription it belongs to.
+    pub subscription_id: SubscriptionId,
+    /// The next records.
+    pub records: Vec<IndexRecord>,
+}
+
+/// The end of an Environment index snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnvironmentIndexSnapshotEnd {
+    /// The subscription it belongs to.
+    pub subscription_id: SubscriptionId,
+    /// The cursor of the last change the snapshot's records include.
+    pub cursor: Cursor,
+}
+
+/// One change to the Environment index, delivered when a subscription resumes or as it
+/// happens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct EnvironmentIndexChange {
+    /// The subscription it belongs to.
+    pub subscription_id: SubscriptionId,
+    /// The change's cursor: the index's epoch and the change's seq.
+    pub cursor: Cursor,
+    /// The change.
+    pub change: IndexChange,
 }
 
 /// A Terminal's size changed, so the View starts over from a fresh snapshot, whose bytes

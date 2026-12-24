@@ -14,7 +14,7 @@ use common::{Home, PATIENCE, wait_for};
 use serde_json::json;
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
-use stead_fake_harness::{Action, Scenario, TurnSpec};
+use stead_fake_harness::{Action, HoldSpec, Scenario, TurnSpec};
 use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{HolderMessage, Signal};
@@ -479,8 +479,14 @@ fn a_holder_whose_exit_was_never_acknowledged_is_ended_by_the_next_steady() {
 #[test]
 fn a_turn_that_finishes_while_no_steady_runs_is_in_the_log_before_clients_connect() {
     let home = Home::new();
-    // Long enough that it can't finish before the first Steady has stopped.
-    let turn = TurnSpec::new().with_action(Action::text_burst(300, "w", true, 3));
+    // The burst stops partway until the first Steady has stopped, so a slow machine can't let
+    // the Turn end before that. The fake harness gives up holding it after 30 s.
+    let release = home.paths().database().with_file_name("release-the-burst");
+    let hold = HoldSpec {
+        before_chunk: 10,
+        until_exists: release.clone(),
+    };
+    let turn = TurnSpec::new().with_action(Action::held_text_burst(300, "w", true, 3, hold));
     let claude = FakeClaude::install(
         &home,
         &Scenario::claude().with_turn(turn).with_turn(says("Two")),
@@ -490,6 +496,7 @@ fn a_turn_that_finishes_while_no_steady_runs_is_in_the_log_before_clients_connec
     thread.send("Go");
     thread.wait_for_text("w0");
     let thread_id = thread.stop_with(steady);
+    fs::write(&release, "").unwrap();
     let [socket] = home.holder_sockets().try_into().unwrap();
     let mut holder = HolderClient::connect(&socket).unwrap();
     wait_in_spool(&mut holder, |record| {

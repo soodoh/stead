@@ -1,23 +1,25 @@
 //! Plays a script against the server session, with in-memory storage traits and hooks.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 
 use serde_json::Value;
 use stead_protocol::Timestamp;
 use stead_protocol::codec::Frame;
+use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::handshake::Build;
 use stead_protocol::request::{
     DEDUPE_WINDOW, ErrorCode, Outcome, RequestBody, RequestError, ResponseBody,
 };
 use stead_protocol::server::{
     BuildMismatchDecision, BuildMismatchPolicy, DEFAULT_SNAPSHOT_CHUNK_BYTES, DedupeKey,
-    DedupeStore, Listener, Output, Principal, RecordedResponse, RequestHandler, ServerConfig,
+    DedupeStore, EnvironmentIndexHead, EnvironmentIndexSnapshot, EnvironmentIndexSource, Listener,
+    Output, Principal, RecordedIndexChange, RecordedResponse, RequestHandler, ServerConfig,
     ServerSession, TerminalSnapshot, TerminalSource, TerminalViewId, ThreadLogHead,
     ThreadLogSnapshot, ThreadLogSource,
 };
-use stead_protocol::stream::Cursor;
+use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
 
@@ -37,6 +39,7 @@ struct Storage {
     count: u64,
     dedupe: HashMap<DedupeKey, RecordedResponse>,
     thread_logs: HashMap<ThreadId, ThreadLogSetup>,
+    environment_index: Option<EnvironmentIndex>,
     outcomes: VecDeque<Outcome>,
     terminals: HashMap<TerminalId, Terminal>,
     /// What the Terminals have done that the session hasn't been told of, in order.
@@ -113,6 +116,52 @@ impl Storage {
     }
 }
 
+struct EnvironmentIndex {
+    epoch: Epoch,
+    records: IndexRecords,
+    head: u64,
+    /// The changes not pruned yet.
+    changes: Vec<RecordedIndexChange>,
+}
+
+impl EnvironmentIndex {
+    fn new(epoch: Epoch, changes: &[IndexChange], now: Timestamp) -> Self {
+        let mut index = Self {
+            epoch,
+            records: IndexRecords::new(),
+            head: 0,
+            changes: Vec::new(),
+        };
+        index.change(changes, now);
+        index
+    }
+
+    fn change(&mut self, changes: &[IndexChange], now: Timestamp) {
+        for change in changes {
+            self.head += 1;
+            self.records.apply(change.clone());
+            self.changes.push(RecordedIndexChange {
+                seq: self.head,
+                recorded_at: now,
+                change: change.clone(),
+            });
+        }
+    }
+
+    fn cursor(&self) -> Cursor {
+        Cursor {
+            epoch: self.epoch,
+            seq: self.head,
+        }
+    }
+
+    fn retained_from_seq(&self) -> u64 {
+        self.changes
+            .first()
+            .map_or(self.head + 1, |change| change.seq)
+    }
+}
+
 impl ThreadLogSetup {
     fn head(&self) -> Cursor {
         let seq = self
@@ -123,6 +172,12 @@ impl ThreadLogSetup {
             epoch: self.epoch,
             seq,
         }
+    }
+
+    /// The fold of every entry up to `seq`.
+    fn items_at(&self, seq: u64) -> Items {
+        let entries = self.entries.iter().filter(|entry| entry.seq <= seq);
+        entries.fold(Items::new(), fold)
     }
 }
 
@@ -156,9 +211,50 @@ impl ThreadLogSource for InMemorySteady {
         let log = storage.thread_logs.get(thread_id)?;
         let mut cursor = log.head();
         cursor.seq = log.snapshot_seq.unwrap_or(cursor.seq);
-        let entries = log.entries.iter().filter(|entry| entry.seq <= cursor.seq);
-        let items = entries.fold(Items::new(), fold);
+        let items = log.items_at(cursor.seq);
         Some(ThreadLogSnapshot { cursor, items })
+    }
+
+    fn thread_log_items_at(&mut self, thread_id: &ThreadId, cursor: &Cursor) -> Option<Items> {
+        let storage = self.storage.borrow();
+        let log = storage
+            .thread_logs
+            .get(thread_id)
+            .filter(|log| log.epoch == cursor.epoch)?;
+        Some(log.items_at(cursor.seq))
+    }
+}
+
+impl EnvironmentIndexSource for InMemorySteady {
+    fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
+        let storage = self.storage.borrow();
+        let index = storage.environment_index.as_ref()?;
+        Some(EnvironmentIndexHead {
+            cursor: index.cursor(),
+            retained_from_seq: index.retained_from_seq(),
+        })
+    }
+
+    fn environment_index_changes_after(
+        &mut self,
+        cursor: &Cursor,
+        limit: usize,
+    ) -> Option<Vec<RecordedIndexChange>> {
+        let storage = self.storage.borrow();
+        let index = storage.environment_index.as_ref().filter(|index| {
+            index.epoch == cursor.epoch && cursor.seq + 1 >= index.retained_from_seq()
+        })?;
+        let after = index.changes.iter().filter(|it| it.seq > cursor.seq);
+        Some(after.take(limit).cloned().collect())
+    }
+
+    fn environment_index_snapshot(&mut self) -> Option<EnvironmentIndexSnapshot> {
+        let storage = self.storage.borrow();
+        let index = storage.environment_index.as_ref()?;
+        Some(EnvironmentIndexSnapshot {
+            cursor: index.cursor(),
+            records: index.records.clone(),
+        })
     }
 }
 
@@ -313,6 +409,15 @@ fn change_thread_log(
     Ok(())
 }
 
+/// The stored Environment index, for a step that changes it.
+fn stored_index(
+    storage: &RefCell<Storage>,
+    line: usize,
+) -> Result<RefMut<'_, EnvironmentIndex>, String> {
+    RefMut::filter_map(storage.borrow_mut(), |it| it.environment_index.as_mut())
+        .map_err(|_| format!("line {line}: there is no Environment index"))
+}
+
 /// Tells the session what its Views' Terminals have done, as Steady core would as it happens.
 fn deliver_terminal_events(
     storage: &RefCell<Storage>,
@@ -349,6 +454,11 @@ pub fn run(script: &Script) -> Result<(), String> {
             .iter()
             .map(|log| (log.thread_id.clone(), log.clone()))
             .collect(),
+        environment_index: script
+            .setup
+            .environment_index
+            .as_ref()
+            .map(|index| EnvironmentIndex::new(index.epoch, &index.changes, script.setup.now)),
         outcomes: script.setup.outcomes.iter().cloned().collect(),
         terminals: script
             .setup
@@ -416,6 +526,22 @@ pub fn run(script: &Script) -> Result<(), String> {
                 })?;
                 continue;
             }
+            Step::ChangeEnvironmentIndex { changes } => {
+                stored_index(&storage, line)?.change(changes, now);
+                session.environment_index_changed();
+                continue;
+            }
+            Step::PruneEnvironmentIndex { retained_from_seq } => {
+                stored_index(&storage, line)?
+                    .changes
+                    .retain(|change| change.seq >= *retained_from_seq);
+                continue;
+            }
+            Step::ReplaceEnvironmentIndex { epoch, changes } => {
+                *stored_index(&storage, line)? = EnvironmentIndex::new(*epoch, changes, now);
+                session.environment_index_changed();
+                continue;
+            }
             Step::Action {
                 action: Action::DropTransport,
             } => {
@@ -440,6 +566,8 @@ pub fn run(script: &Script) -> Result<(), String> {
                 action:
                     Action::Request { .. }
                     | Action::Subscribe { .. }
+                    | Action::SubscribeEnvironmentIndex
+                    | Action::LoadOlder { .. }
                     | Action::Unsubscribe { .. }
                     | Action::AttachTerminal { .. }
                     | Action::TerminalInput { .. }

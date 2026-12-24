@@ -20,3 +20,8 @@ pub mod paths;
 pub mod pipe;
 pub mod protocol;
 pub mod spool;
+mod state;
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;

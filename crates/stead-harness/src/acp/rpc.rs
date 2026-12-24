@@ -8,7 +8,7 @@ use agent_client_protocol::v2::schema as acp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::lines::LineBuffer;
+use crate::jsonl::{self, LineBuffer};
 
 /// The client's side of the connection. A `P` says what a request was for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,7 +81,7 @@ impl<P> Connection<P> {
         if line.is_empty() {
             return None;
         }
-        let Ok(raw) = serde_json::from_slice::<Value>(line) else {
+        let Some(raw) = jsonl::parse(line) else {
             let text = String::from_utf8_lossy(line).into_owned();
             return Some(Incoming::Unrecognized(Value::String(text)));
         };

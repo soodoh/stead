@@ -14,10 +14,16 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-serde = "1.0.230"
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+# Finds the settings in `config.toml` that Stead doesn't know, to warn about them.
+serde_ignored = "0.1.14"
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 stead-client = { path = "../stead-client" }
 stead-protocol = { path = "../stead-protocol" }
+# `config.toml`: read through serde, and edited in place with its comments kept.
+toml_edit = { version = "0.25.22", features = ["serde"] }
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 

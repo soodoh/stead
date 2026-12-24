@@ -46,7 +46,14 @@ export type FixtureAction =
 			body: unknown;
 			client_request_id?: UuidV7;
 	  }
-	| { type: "subscribe"; thread_id: ThreadId; cursor?: Cursor }
+	| {
+			type: "subscribe";
+			thread_id: ThreadId;
+			cursor?: Cursor;
+			tail?: number;
+	  }
+	| { type: "load_older"; subscription_id: SubscriptionId; limit: number }
+	| { type: "subscribe_environment_index" }
 	| { type: "unsubscribe"; subscription_id: SubscriptionId }
 	| { type: "attach_terminal"; terminal_id: TerminalId; size: TerminalSize }
 	| {
@@ -73,6 +80,9 @@ export type FixtureStep =
 			epoch: string;
 			entries: unknown[];
 	  }
+	| { step: "change_environment_index"; changes: unknown[] }
+	| { step: "prune_environment_index"; retained_from_seq: number }
+	| { step: "replace_environment_index"; epoch: string; changes: unknown[] }
 	| { step: "terminal_output"; terminal_id: TerminalId; bytes: string }
 	| { step: "other_view_resizes"; terminal_id: TerminalId; size: TerminalSize }
 	| { step: "client_event"; event: unknown }
@@ -96,6 +106,9 @@ const KNOWN_STEPS = new Set([
 	"server_closes",
 	"append",
 	"replace_thread_log",
+	"change_environment_index",
+	"prune_environment_index",
+	"replace_environment_index",
 	"terminal_output",
 	"other_view_resizes",
 	"client_event",
@@ -108,6 +121,8 @@ const KNOWN_ACTIONS = new Set([
 	"advance_clock",
 	"request",
 	"subscribe",
+	"subscribe_environment_index",
+	"load_older",
 	"unsubscribe",
 	"attach_terminal",
 	"terminal_input",
@@ -309,14 +324,27 @@ export function playScriptAgainstClient(
 							break;
 						}
 						case "subscribe": {
-							client.subscribeThreadLog(
-								step.action.thread_id,
-								step.action.cursor ?? null,
-							);
+							const { thread_id, cursor, tail } = step.action;
+							if (tail === undefined) {
+								client.subscribeThreadLog(thread_id, cursor ?? null);
+								break;
+							}
+							if (cursor !== undefined) {
+								return `line ${line}: the client subscribes from a cursor or to a tail, not both`;
+							}
+							client.subscribeThreadLogTail(thread_id, tail);
+							break;
+						}
+						case "subscribe_environment_index": {
+							client.subscribeEnvironmentIndex();
 							break;
 						}
 						case "unsubscribe": {
 							client.unsubscribe(step.action.subscription_id);
+							break;
+						}
+						case "load_older": {
+							client.loadOlder(step.action.subscription_id, step.action.limit);
 							break;
 						}
 						case "attach_terminal":
@@ -331,6 +359,9 @@ export function playScriptAgainstClient(
 					return `line ${line}: the client has no Terminal streams yet (#338)`;
 				case "append":
 				case "replace_thread_log":
+				case "change_environment_index":
+				case "prune_environment_index":
+				case "replace_environment_index":
 				case "terminal_output":
 				case "other_view_resizes": {
 					// Server-side setup/mutation steps are ignored in client mode.

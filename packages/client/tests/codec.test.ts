@@ -119,6 +119,49 @@ describe("wire codec", () => {
 		});
 	});
 
+	test("decodes the items of a thread_log_page response", () => {
+		const page = (items: unknown, hasOlder: unknown) =>
+			JSON.stringify({
+				type: "response",
+				id: 1,
+				result: { type: "thread_log_page", items, has_older: hasOlder },
+			});
+		const common = {
+			id: "a",
+			session_index: 0,
+			origin: "live" as const,
+		};
+
+		expect(
+			decodeFrame(page([{ ...common, type: "recipe", n: 1 }], true)),
+		).toEqual({
+			kind: "control",
+			frame: {
+				type: "response",
+				id: 1,
+				result: {
+					type: "thread_log_page",
+					items: [
+						{
+							...common,
+							type: "unknown",
+							name: "recipe",
+							raw: { type: "recipe", n: 1 },
+						},
+					],
+					has_older: true,
+				},
+			},
+		});
+		for (const malformed of [
+			page([{ ...common, type: "assistant_message" }], true),
+			page("none", true),
+			page([], "yes"),
+		]) {
+			expect(() => decodeFrame(malformed)).toThrow(CodecError);
+		}
+	});
+
 	test("rejects malformed or unknown JSON control frames", () => {
 		for (const input of [
 			"not json",
@@ -145,6 +188,61 @@ describe("wire codec", () => {
 				expect(error).toBeInstanceOf(CodecError);
 				expect((error as CodecError).code).toBe("invalid_control_frame");
 			}
+		}
+	});
+
+	const cursor = { epoch: "01KCRT0000EP0CH00000000001", seq: 4 };
+
+	test("decodes the Environment index frames, whatever JSON a record holds", () => {
+		const base = { subscription_id: 1 };
+		const upsert = (value: unknown) => ({
+			type: "upsert",
+			record: { kind: "test_note", key: "n1", value },
+		});
+		for (const frame of [
+			{
+				type: "environment_index_snapshot_chunk",
+				...base,
+				records: [
+					{ kind: "test_flag", key: "n1", value: null },
+					{ kind: "test_note", key: "n1", value: { type: "draft", tags: [1] } },
+				],
+			},
+			{ type: "environment_index_snapshot_end", ...base, cursor },
+			{
+				type: "environment_index_change",
+				...base,
+				cursor,
+				change: upsert(false),
+			},
+			{
+				type: "environment_index_change",
+				...base,
+				cursor,
+				change: { type: "delete", kind: "test_note", key: "n1" },
+			},
+		]) {
+			expect(decodeFrame(JSON.stringify(frame))).toEqual({
+				kind: "control",
+				frame,
+			} as Frame);
+		}
+	});
+
+	test("rejects malformed Environment index frames", () => {
+		const change = { type: "environment_index_change", subscription_id: 1 };
+		for (const frame of [
+			{
+				type: "environment_index_snapshot_chunk",
+				subscription_id: 1,
+				records: [{ kind: "test_note", key: "n1" }],
+			},
+			{ type: "environment_index_snapshot_end", subscription_id: 1 },
+			{ ...change, cursor, change: { type: "delete", kind: "test_note" } },
+			{ ...change, cursor, change: { type: "rename" } },
+			{ ...change, change: { type: "delete", kind: "test_note", key: "n1" } },
+		]) {
+			expect(() => decodeFrame(JSON.stringify(frame))).toThrow(CodecError);
 		}
 	});
 

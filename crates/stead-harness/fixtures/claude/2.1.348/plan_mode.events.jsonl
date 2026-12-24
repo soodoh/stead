@@ -1,0 +1,76 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"mode_changed","access_level":"auto_accept_edits","plan_mode":false}
+{"type":"mode_changed","access_level":"supervised","plan_mode":true}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Plan how to create hello.txt, containing the word hi. Don't explore and don't ask questions: write a plan of one line and hand it over for approval at once. After the approval, create the file and reply with the single word: done"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000043"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Write","tool_kind":"edit","input":{"file_path":"/work/plans/plan-how-to-create-wobbly-glade.md","content":"Create `hello.txt` in the working directory containing `hi`, then verify by reading it back.\n"},"title":"/work/plans/plan-how-to-create-wobbly-glade.md"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"File created successfully at: /work/plans/plan-how-to-create-wobbly-glade.md (file state is current in your context — no need to Read it back)"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"File created successfully at: /work/plans/plan-how-to-create-wobbly-glade.md (file state is current in your context — no need to Read it back)"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000052"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"ExitPlanMode","tool_kind":"other","input":{"plan":"Create `hello.txt` in the working directory containing `hi`, then verify by reading it back.\n","planFilePath":"/work/plans/plan-how-to-create-wobbly-glade.md"},"title":"ExitPlanMode"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000052"},"type":"plan_updated","plan":{"type":"markdown","text":"Create `hello.txt` in the working directory containing `hi`, then verify by reading it back.\n"}}
+{"type":"approval_requested","request_id":"b5fa5232-7143-4e03-84f6-509586807a05","call_id":"toolu_0002","title":"Approve the plan","input":{"plan":"Create `hello.txt` in the working directory containing `hi`, then verify by reading it back.\n","planFilePath":"/work/plans/plan-how-to-create-wobbly-glade.md"},"options":[{"id":"allow","kind":"allow_once","label":"Approve the plan"},{"id":"deny","kind":"deny_once","label":"Keep planning"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000054"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nName the file heron.txt instead."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000054"},"type":"tool_call_finished","call_id":"toolu_0002","status":"failed","result":"The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nName the file heron.txt instead."}
+{"type":"reasoning_started","reasoning_id":"msg_0003:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"I'm updating the plan"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" and will"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" call ExitPlanM"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ode again."}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000072"},"type":"reasoning_finished","reasoning_id":"msg_0003:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000108"},"type":"tool_call_started","call_id":"toolu_0003","tool_name":"Write","tool_kind":"edit","input":{"file_path":"/work/plans/plan-how-to-create-wobbly-glade.md","content":"Create `heron.txt` in the working directory containing `hi`, then verify by reading it back.\n"},"title":"/work/plans/plan-how-to-create-wobbly-glade.md"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000112"},"type":"tool_output_delta","call_id":"toolu_0003","delta":"The file /work/plans/plan-how-to-create-wobbly-glade.md has been updated successfully. (file state is current in your context — no need to Read it back)"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000112"},"type":"tool_call_finished","call_id":"toolu_0003","status":"completed","result":"The file /work/plans/plan-how-to-create-wobbly-glade.md has been updated successfully. (file state is current in your context — no need to Read it back)"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000117"},"type":"tool_call_started","call_id":"toolu_0004","tool_name":"ExitPlanMode","tool_kind":"other","input":{"plan":"Create `heron.txt` in the working directory containing `hi`, then verify by reading it back.\n","planFilePath":"/work/plans/plan-how-to-create-wobbly-glade.md"},"title":"ExitPlanMode"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000117"},"type":"plan_updated","plan":{"type":"markdown","text":"Create `heron.txt` in the working directory containing `hi`, then verify by reading it back.\n"}}
+{"type":"approval_requested","request_id":"11890e53-2345-4b75-bd8a-6a8de997ec70","call_id":"toolu_0004","title":"Approve the plan","input":{"plan":"Create `heron.txt` in the working directory containing `hi`, then verify by reading it back.\n","planFilePath":"/work/plans/plan-how-to-create-wobbly-glade.md"},"options":[{"id":"allow","kind":"allow_once","label":"Approve the plan"},{"id":"deny","kind":"deny_once","label":"Keep planning"}]}
+{"type":"mode_changed","access_level":"supervised","plan_mode":false}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000120"},"type":"tool_output_delta","call_id":"toolu_0004","delta":"User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\nYour plan has been saved to: /work/plans/plan-how-to-create-wobbly-glade.md\nYou can refer back to it if needed during implementation.\n\n## Approved Plan:\nCreate `heron.txt` in the working directory containing `hi`, then verify by reading it back.\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000120"},"type":"tool_call_finished","call_id":"toolu_0004","status":"completed","result":"User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\nYour plan has been saved to: /work/plans/plan-how-to-create-wobbly-glade.md\nYou can refer back to it if needed during implementation.\n\n## Approved Plan:\nCreate `heron.txt` in the working directory containing `hi`, then verify by reading it back.\n"}
+{"type":"reasoning_started","reasoning_id":"msg_0005:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"I'm going"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" to create"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" heron.txt contain"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"ing \"hi\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" by writing it with the Write"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" tool, then read"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" it back to ver"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"ify,"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" reply \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"done\" once that"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"'s conf"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"irmed."}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"\n\n"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"Writing \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"hi\" into heron.tx"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"t with"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" the Write tool now."}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000166"},"type":"reasoning_finished","reasoning_id":"msg_0005:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000185"},"type":"tool_call_started","call_id":"toolu_0005","tool_name":"Write","tool_kind":"edit","input":{"file_path":"/work/heron.txt","content":"hi"},"title":"/work/heron.txt"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000201"},"type":"tool_call_started","call_id":"toolu_0006","tool_name":"Read","tool_kind":"read","input":{"file_path":"/work/heron.txt"},"title":"/work/heron.txt"}
+{"type":"approval_requested","request_id":"188b95aa-be3e-4eb1-b597-552dd6d793e4","call_id":"toolu_0005","title":"/work/heron.txt","input":{"file_path":"/work/heron.txt","content":"hi"},"options":[{"id":"allow","kind":"allow_once","label":"Allow once"},{"id":"allow_mode","kind":"allow_always","label":"Allow, and stop asking about edits"},{"id":"deny","kind":"deny_once","label":"Deny"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000205"},"type":"tool_output_delta","call_id":"toolu_0005","delta":"File created successfully at: /work/heron.txt (file state is current in your context — no need to Read it back)"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000205"},"type":"tool_call_finished","call_id":"toolu_0005","status":"completed","result":"File created successfully at: /work/heron.txt (file state is current in your context — no need to Read it back)"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000206"},"type":"tool_output_delta","call_id":"toolu_0006","delta":"<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000206"},"type":"tool_call_finished","call_id":"toolu_0006","status":"failed","result":"<tool_use_error>Error: No such tool available: Read. Read is disabled for this session, in subagents as well as here.</tool_use_error>"}
+{"type":"reasoning_started","reasoning_id":"msg_0006:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":"I can"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":"'t read"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" the file,"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" Bash isn't available"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" to"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" ver"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":"ify anything, but"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" the write went"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" through, so I'll reply"}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" with just \"done\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" as asked."}
+{"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000238"},"type":"reasoning_finished","reasoning_id":"msg_0006:0"}
+{"type":"assistant_message_started","message_id":"msg_0006"}
+{"type":"assistant_text_delta","message_id":"msg_0006","delta":"done"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000242"},"type":"assistant_message_finished","message_id":"msg_0006"}
+{"type":"turn_finished","outcome":{"type":"completed"}}

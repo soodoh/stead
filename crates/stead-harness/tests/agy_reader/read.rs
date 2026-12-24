@@ -38,26 +38,13 @@ fn pinned_conversations_give_the_pinned_events() {
     }
 }
 
-/// A catch-up may start after any step, also between a tool call and its result or after a step
-/// that the transcript skips.
+/// Step 12 is missing, but Steady can know it from the wire.
 #[test]
-fn reading_from_an_anchor_gives_the_rest_of_the_whole_read() {
+fn a_catch_up_can_start_after_a_step_the_transcript_skips() {
     let home = Home::pinned();
-    for (conversation, last_step) in [(MAIN, 15), (SUBAGENT, 5), (FORK, 11)] {
-        let whole = read(&home, conversation, None);
-        for after in 0..=last_step {
-            let is_later = |event: &&SessionEvent| {
-                let anchor = event.event.anchor.as_ref().unwrap();
-                anchor.value.parse::<u64>().unwrap() > after
-            };
-            let rest: Vec<SessionEvent> = whole.iter().filter(is_later).cloned().collect();
-            assert_eq!(
-                read(&home, conversation, Some(after)),
-                rest,
-                "{conversation} after step {after}"
-            );
-        }
-    }
+    let rest = read(&home, MAIN, Some(12));
+    assert!(!rest.is_empty());
+    assert_eq!(rest, read(&home, MAIN, Some(11)));
 }
 
 #[test]
