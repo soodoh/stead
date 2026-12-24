@@ -1,5 +1,6 @@
-//! What the `stead_harness::reader` docs ask of every session reader, as checks that each
-//! reader's tests run on their pinned sessions and on handwritten ones.
+//! What the `stead_harness::reader` docs ask of every session reader, as checks that
+//! `tests/readers.rs` runs on each reader's pinned sessions, and each reader's tests on
+//! handwritten ones.
 //!
 //! The cases that depend on what a Harness writes, such as a process that died in the middle of
 //! a Turn, can't be checked here. Each reader's own tests cover those.
@@ -13,6 +14,7 @@ use stead_harness::{Anchor, EventKind, NativeSessionId, SubagentScope};
 /// Subagent's conversation comes back from only one of them, with the scope its parent's read
 /// gives it. The second check leaves out a Fork without a known fork point, because what it
 /// inherited can't be told from its own items.
+#[allow(dead_code)] // The agy tests run it only through `tests/readers.rs`.
 pub fn check_home(reader: &dyn SessionReader) {
     let mut told_by: BTreeMap<SubagentScope, NativeSessionId> = BTreeMap::new();
     let mut started: BTreeMap<NativeSessionId, BTreeSet<SubagentScope>> = BTreeMap::new();

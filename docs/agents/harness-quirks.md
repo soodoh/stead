@@ -1,0 +1,117 @@
+# Harness quirks
+
+How each **Harness** really behaves where it affects Stead: instructions, MCP tools, questions, steering, and work that outlives a Turn. It covers behaviour only. What Stead does about it is in the specs, tickets and [ADRs](../adr/).
+
+## How to use and update this page
+
+- **Check before you rely on a line.** Harnesses change weekly, so compare the version given with the one you're driving.
+- **Add a fact when you learn it**, with a mark and the version. Correct or delete a line that has stopped being true.
+- **Leave out** anything about real sessions, accounts or credentials.
+
+| Mark           | Meaning                                                           |
+| -------------- | ----------------------------------------------------------------- |
+| **[tested]**   | seen by running that version                                      |
+| **[docs]**     | from the harness's own docs, source, changelog or schema          |
+| **[T3]**       | known only from T3 Code's code or comments, so treat it as a lead |
+| **[inferred]** | reasoned, not seen                                                |
+
+Most lines come from [research on 2026-12-23](https://github.com/soodoh/stead/blob/research/harness-agent-quirks/research/428-harness-agent-quirks.md), which links the exact source of each. It read Claude Code's docs at 2.1.353, pi at 1.10.0, agy at 1.6.2, and T3 Code at `9c40f39`.
+
+## Every harness
+
+- An idle session accepts an ordinary message and starts a Turn. Nothing harness-specific is needed to wake it. **[docs]**
+- Background work ends with the harness's process at the latest. **[inferred]**; **[tested]** for a Claude command, 2.1.353
+- None has a native attachment on the answer to a question. A path in the text works. **[docs]**
+- Set every MCP annotation explicitly. Codex treats a missing hint as destructive. **[docs]**
+
+|                        | Claude                                             | pi                             | agy                                    |
+| ---------------------- | -------------------------------------------------- | ------------------------------ | -------------------------------------- |
+| MCP tools by default   | deferred, name only                                | callable only from scripts     | lazy, name only                        |
+| To load a tool upfront | `_meta["anthropic/alwaysLoad"]`                    | `exposure: "direct"`           | `_meta["antigravity/alwaysLoad"]`      |
+| Tool result limit      | 25,000 tokens or 50,000 characters, then a file    | 20 KB, with the middle cut out | 10 KB for on-demand tools, then a file |
+| Tool call timeout      | about 28 h, or 30 min with no response or progress | 60 s, reset by progress        | 3 min                                  |
+
+All of these are **[docs]**.
+
+## Claude
+
+### Instructions
+
+- A second `--append-system-prompt` silently replaces the first. The inline and `-file` forms combine. **[tested]** 2.1.353
+- A resumed or forked session keeps the system prompt of its first request, whatever the launch passes. **[tested]** 2.1.353
+- With `--system-prompt-snapshot off`, it uses the launch's text instead, but only for launches that pass the flag. **[tested]** 2.1.353
+- The appended text survives compaction. **[docs]** What a compaction records after a launch with the snapshot off is unknown.
+- Claude's own Subagents don't get the appended text. **[T3]**
+
+### Tools
+
+- Plan mode refuses an MCP tool that isn't marked `readOnlyHint`, even with an allow rule. It denies a read-only one that has no allow rule. Both are needed. **[tested]** 2.1.353
+- An upfront tool's description, and the server's instructions, are cut at 4,096 characters. **[docs]**
+- Read-only tools may run in parallel. **[docs]**
+- Newer models return longer text between tool calls only as a summary, so the client never gets the full text. **[docs]**
+
+### Questions and approvals
+
+- Questions arrive as `can_use_tool` requests for `AskUserQuestion`: 1 to 4 questions, each with 2 to 4 options. Subagents can't ask them. **[docs]**
+- Option previews are off by default. `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` turns them on, as read in the Agent SDK's code but not run. **[docs]**
+- An unanswered question is `skipped`, `replied_in_chat` or `dismissed`, but only when the session lists `ask_user_question_unanswered_v1`. **[docs]**
+- A background Subagent can ask for approval after its parent has replied, when no Turn is running. **[T3]**
+
+### Steering and background work
+
+- `priority: "now"` with a `uuid` and `origin: {"kind": "human"}` moves a running command to the background, and Claude reads the message in the same Turn. Without the origin, it waits for the command and the Turn ends as aborted. **[tested]** 2.1.353, with a command but not a Subagent
+- `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353
+- An interrupt leaves background commands running. `/clear` leaves them running inside the new session. **[tested]** 2.1.353
+- When a background task ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353
+- Several tasks that finish together give several results, some empty with `num_turns: 0`. **[docs]**
+- A scheduled wake-up is in no list of running work, only in its own tool result. **[T3]**
+- Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
+
+## pi
+
+- **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**
+- **Tools:** the first prompt waits up to 10 s for MCP servers, but only for `direct` ones. **[docs]**
+- **Tools:** a server named `stead` in the user's `mcp.json` wins over the extension's, and `--no-mcp` removes both. **[docs]**
+- **Questions:** pi has no question tool. Extensions can open four blocking dialogs: `select`, `confirm`, `input` and `editor`. A `select` option is a plain string. **[docs]**
+- **Questions:** a dialog can have a timeout, after which pi answers it itself. **[docs]**
+- **Turns:** wait for `agent_settled`. Retries, compaction and queued messages can follow `agent_end`. **[docs]**
+- **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
+- **Compaction:** pi refuses a prompt while it compacts. Keep the message and send it again. **[T3]** 1.4.0
+
+## agy (Antigravity)
+
+agy speaks ACP v1 only.
+
+- **Instructions:** agy advertises `_meta.antigravity.systemPrompt.append`, not ACP's standard field. **[tested]** 1.6.2. Whether the text survives compaction is unknown.
+- **Instructions:** never write rules into `~/.gemini`. They would apply to every agy session. **[docs]**
+- **Tools:** client MCP servers are lazy since 1.5.26. **[docs]**
+- **Tools:** the 10 KB limit is on _results_ of on-demand tools, not on tool lists. **[docs]**
+- **Tools:** models copy a display-only `toolSummary` into the arguments of MCP calls. Ignore it. **[T3]**
+- **Questions:** they arrive as ACP forms. Question `qN` is paired with a text field `qN_other`, and keys are in lexical order, so `q10` comes before `q2`. **[T3]**
+- **Questions:** some arrive as permission requests with fixed options. **[T3]** Subagents don't ask by default since 1.6.0. **[docs]**
+- **Questions:** steering a Turn that had an open question once failed the Turn ([Agent loop](https://github.com/soodoh/stead/issues/28)).
+- **Steering:** a second prompt steers. agy never says that it read one ([Harness support](https://github.com/soodoh/stead/issues/442)).
+- **Background work:** since 1.5.15, the prompt stays open while non-daemon work runs. A daemon task, such as a dev server, lets the Turn end. **[docs]**
+- **Background work:** agy can wake with no prompt open. **[docs]** No prompt response ends that Turn, so T3 ends it at the next `usage_update`. **[T3]**
+- **Background work:** cancelling a prompt also stops its Subagents and background tasks. **[docs]**
+- **Background work:** agy sometimes loses the wake for a finished command. T3 gives up after 30 minutes. **[T3]**
+
+## Generic ACP
+
+- **Instructions:** `systemPrompt: {mode: "append", …}` is standard, but allowed only where the agent advertises `sessionCapabilities.systemPrompt`. `claude-agent-acp` and `codex-acp` do. OpenCode and Gemini CLI don't. **[docs]**
+- **Instructions:** text put in a prompt is lost at compaction, and stops a leading slash command from running. **[T3]**
+- **Tools:** agents must accept stdio MCP servers, but Copilot CLI 1.0.105 rejects them, and some agents accept a server and never show its tools. **[T3]**
+- **Questions:** an agent may send a form only if the client advertises `elicitation: {"form": {}}`. An empty `{}` means none. **[docs]**
+- **Questions:** forms may never ask for secrets. **[docs]**
+- **Turns:** v2 reports `running`, `idle` and a `background` list, and work can start with no prompt. v1 defines none of this, so output can arrive after the prompt's response. **[docs]**
+- **Usage:** some older agents report totals for the whole session in `PromptResponse.usage`, which inflates each Turn's count. **[T3]**
+
+### Particular agents
+
+- **Codex:** questions have no multi-select, and it can ask without blocking. `codex-acp` turns those into forms. **[docs]**
+- **Codex:** in Code Mode, the model keeps polling a tool call that blocks. **[T3]**
+- **Codex:** a Thread fails if the organisation's requirements forbid full access and the client asks for it. **[T3]**
+- **fx:** the user's own MCP servers load only with `profileMcpServers: true`, and a second prompt steers only with `_meta: {fx: {steer: true}}`. **[T3]**
+- **fx:** it doesn't forward its Subagents' permission prompts, so they stall in supervised mode. **[T3]**
+- **Kiro:** the user's hooks load only if the client opts in, and a cancel sent just after a prompt can be ignored. **[T3]**
+- **Cursor:** a team's MCP policy can block injected servers. Seen in its SDK, not in ACP. **[T3]**
