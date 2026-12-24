@@ -861,6 +861,87 @@ fn a_1x_turn_that_opencode_died_in_ends_at_the_next_prompt() {
     check_home(&home.reader());
 }
 
+/// Adds a prompt `first` to a 1.x session at `time`, a step with no end whose `bash` call last
+/// wrote its row at `time + 5`, and a prompt `next` at `time + 2`, with the session last changed
+/// at `time`.
+fn prompt_during_a_1x_call(home: &Home, session: &NativeSessionId, time: i64) {
+    say_in_1x(home, session, "first", time, &json!({"role": "user"}));
+    let step = json!({"role": "assistant", "time": {"created": time + 1}});
+    say_in_1x(home, session, "partial", time + 1, &step);
+    let call = json!({
+        "type": "tool", "tool": "bash", "callID": "call_cut",
+        "state": {"status": "running", "input": {"command": "ls"}},
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES \
+         ('prt_z', 'msg_partial', '{session}', {}, {}, '{call}')",
+        time + 1,
+        time + 5,
+    ));
+    say_in_1x(home, session, "next", time + 2, &json!({"role": "user"}));
+    home.execute(&format!(
+        "UPDATE session SET time_updated = {time} WHERE id = '{session}'"
+    ));
+}
+
+#[test]
+fn a_1x_prompt_sent_while_a_call_still_wrote_stays_in_the_turn_opencode_died_in() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_call(&home, &main, time);
+
+    let events = home.read(&main);
+    assert!(!is_listed_as_being_written(&home, &main));
+    assert_eq!(turns(&events[before..]), "first next: open");
+
+    // The next prompt came after the call's last write.
+    say_in_1x(&home, &main, "third", time + 100, &json!({"role": "user"}));
+    let events = home.read(&main);
+    assert_eq!(
+        turns(&events[before..]),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_step_written_again_with_the_prompt_does_not_say_when_opencode_was_working() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_call(&home, &main, time);
+    // A fork and `opencode import` write every row anew. They keep when each was made.
+    set_1x_updated(&home, time + 1000);
+
+    let events = home.read(&main);
+    assert_eq!(turns(&events[before..]), "first: interrupted | next: open");
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_step_written_again_after_the_next_one_does_not_say_when_opencode_was_working() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_call(&home, &main, time);
+    say_in_1x(&home, &main, "third", time + 100, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 101);
+    let events = home.read(&main);
+    let expected = "first next: interrupted | third: completed";
+    assert_eq!(turns(&events[before..]), expected);
+
+    // Pruning old output writes the row again, after that answer.
+    home.execute("UPDATE part SET time_updated = time_updated + 1000 WHERE id = 'prt_z'");
+    let events = home.read(&main);
+    let expected = "first: interrupted | next third: completed";
+    assert_eq!(turns(&events[before..]), expected);
+    check_home(&home.reader());
+}
+
 /// How the read of `session` says that Subagents ended, with the scope and anchor of each.
 fn finished(home: &Home, session: &NativeSessionId) -> Vec<(Event, SubagentOutcome)> {
     home.read(session)
@@ -4709,7 +4790,7 @@ enum Next {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Sent {
-    /// Before the step ended.
+    /// Before the step ended, or for a `Died` one before its last write.
     During,
     /// When the step ended, or later.
     After,
@@ -4757,7 +4838,8 @@ type Combination = (LastStep, Next, Sent, Then);
 ///
 /// Each Turn is given as its prompts and its outcome, with a `|` between Turns. `-` is a Turn
 /// without prompts, and `open` one that isn't told as finished. A `Died` step is only known to be
-/// over by its age, so those rows are never `Written`.
+/// over by its age, so those rows are never `Written`. Its running call's last write stands for its
+/// end, as opencode was still working then.
 #[rustfmt::skip]
 const TURN_BOUNDARIES: &[(LastStep, Next, Sent, Then, &str, Listed, Import)] = {
     use {Import::*, LastStep::*, Listed::*, Next::*, Sent::*, Then::*};
@@ -4857,6 +4939,11 @@ const TURN_BOUNDARIES: &[(LastStep, Next, Sent, Then, &str, Listed, Import)] = {
         (CommandInterrupted, Command, During, Nothing, "-: interrupted", Idle, Same),
         (CommandInterrupted, Command, After, Answer, "-: interrupted | -: completed", Idle, Same),
         (CommandInterrupted, Command, After, Nothing, "-: interrupted | -: open", Written, Same),
+        // What was sent before the call's last write was sent while opencode worked, and waits in
+        // the Turn. The import's rows don't say when that was.
+        (Died, Prompt, During, Nothing, "first next: open", Idle, Reads("first: interrupted | next: open")),
+        (Died, Report, During, Nothing, "first: open", Idle, Same),
+        (Died, Command, During, Nothing, "first: open", Idle, Reads("first: interrupted | -: open")),
         // What the user sends next went to a new process. A report doesn't show that there is one,
         // and until something does, the Turn stays open, as the `reader` docs ask.
         (Died, Prompt, After, Answer, "first: interrupted | next: completed", Idle, Same),
@@ -4870,9 +4957,9 @@ const TURN_BOUNDARIES: &[(LastStep, Next, Sent, Then, &str, Listed, Import)] = {
 const NOT_RUNNING: &str = "no step of 1.x's runs once 2.x has imported it, so it is a `Died` one";
 const STILL_RUNS: &str = "the step hasn't ended";
 const ONE_BY_ONE: &str = "opencode ends a step before it makes the next";
-const NEVER_ENDED: &str = "the step has no end, so this is stored as what came `After` it is";
 const NOT_RESUMED: &str = "nothing resumes a run that opencode died in, and its background \
-                           Subagents die with it, so no step answers a report";
+                           Subagents die with it, so no step answers what it was sent, or a \
+                           report";
 
 /// The combinations that no history of either layout can hold, or hold apart from a row's, and why.
 #[rustfmt::skip]
@@ -4888,13 +4975,10 @@ const IMPOSSIBLE: &[(LastStep, Next, Sent, Then, &str)] = {
         (RunningTool, Command, During, Answer, ONE_BY_ONE),
         (RunningTool, Command, After, Answer, STILL_RUNS),
         (RunningTool, Command, After, Nothing, STILL_RUNS),
-        (Died, Prompt, During, Answer, NEVER_ENDED),
-        (Died, Prompt, During, Nothing, NEVER_ENDED),
+        (Died, Prompt, During, Answer, NOT_RESUMED),
         (Died, Report, During, Answer, NOT_RESUMED),
-        (Died, Report, During, Nothing, NEVER_ENDED),
         (Died, Report, After, Answer, NOT_RESUMED),
-        (Died, Command, During, Answer, NEVER_ENDED),
-        (Died, Command, During, Nothing, NEVER_ENDED),
+        (Died, Command, During, Answer, NOT_RESUMED),
     ]
 };
 
@@ -4966,6 +5050,13 @@ fn turn_boundary_home(
     }
     if layout == Layout::V1 {
         set_1x_updated(&home, time);
+    }
+    if last == LastStep::Died {
+        // Its running call, the step's third part, reported output until opencode died.
+        home.execute(&format!(
+            "UPDATE part SET time_updated = {} WHERE id = 'prt_last_2'",
+            time + STEP_ENDED
+        ));
     }
     (home, main)
 }
