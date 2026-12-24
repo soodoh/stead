@@ -91,6 +91,9 @@ pub(super) struct Assistant {
     /// Why the step ended, such as `stop` or `tool-calls`.
     pub(super) finish: Option<String>,
     pub(super) error: Option<Failure>,
+    /// When the last call ended that failed with 1.x's words for one the user turned down.
+    /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
+    pub(super) turned_down_at: Option<i64>,
 }
 
 pub(super) struct Failure {
@@ -599,8 +602,13 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
             }
             "assistant" => {
                 let step: Step = decode(&kind, &data)?;
+                let parts: Vec<Part> = parts.into_iter().chain(step.content).map(v2_part).collect();
                 let step = Assistant {
-                    parts: parts.into_iter().chain(step.content).map(v2_part).collect(),
+                    // A step 2.x imported from 1.x keeps its calls' errors, and no marker ends
+                    // its Turn. 2.x keeps 1.x's words for a dismissed question in its own
+                    // steps, which it fails and follows with a marker.
+                    turned_down_at: turned_down_at(&data, &parts),
+                    parts,
                     completed: is_completed(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
@@ -754,8 +762,10 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
         Some("assistant") => match decode::<Step>("assistant", &data) {
             Ok(Step { summary: true, .. }) => Body::Quiet,
             Ok(step) => {
+                let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
                 let step = Assistant {
-                    parts: parts.into_iter().filter_map(v1_part).collect(),
+                    turned_down_at: turned_down_at(&data, &parts),
+                    parts,
                     completed: is_completed(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
@@ -774,6 +784,30 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             raw: data,
         },
     }
+}
+
+/// When the last call of a step ended that failed because the user rejected its permission
+/// request or dismissed its question, in the words of 1.x. A rejection with feedback has another
+/// error, and opencode goes on after it. A step that hasn't ended has none.
+fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
+    const ERRORS: [&str; 2] = [
+        "The user rejected permission to use this specific tool call.",
+        "The user dismissed this question",
+    ];
+    let completed = data["time"]["completed"].as_i64()?;
+    // 2.x's import dates the step's end from when its row was last written, which can be long
+    // after the call's. So the step's end only stands in for a call that records none.
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Tool(Tool {
+                state: ToolState::Failed(error),
+                ended,
+                ..
+            }) if ERRORS.contains(&error.as_str()) => Some(ended.unwrap_or(completed)),
+            _ => None,
+        })
+        .max()
 }
 
 fn v1_part(part: Value) -> Option<Part> {

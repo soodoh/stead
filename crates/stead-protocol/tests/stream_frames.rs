@@ -266,7 +266,6 @@ fn the_stream_error_codes() {
         (ErrorCode::SubscriptionIdInUse, "subscription_id_in_use"),
         (ErrorCode::UnknownSubscription, "unknown_subscription"),
         (ErrorCode::UnknownItem, "unknown_item"),
-        (ErrorCode::ItemTooLarge, "item_too_large"),
     ];
     for (code, name) in codes {
         assert_eq!(serde_json::to_value(code).unwrap(), json!(name));

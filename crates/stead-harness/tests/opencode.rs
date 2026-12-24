@@ -7,102 +7,30 @@
 //! deliberate change to them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/session` and
 //! review the diff.
 
+mod opencode_home;
 mod session_checks;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, params_from_iter};
 use serde_json::{Value, json};
 use stead_harness::ContentBlock;
 use stead_harness::event::{
     Anchor, Event, EventKind, NativeSessionId, SubagentOutcome, SubagentScope, ToolCallStatus,
     ToolKind, TurnOutcome,
 };
-use stead_harness::opencode::OpencodeReader;
 use stead_harness::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
 };
 
+use crate::opencode_home::{Home, V1, V2, fixture};
 use crate::session_checks::{check_home, check_session};
 
-const V1: &str = "1.19.6";
-const V2: &str = "2.6.7";
-
-/// A Harness home holding one database, removed when dropped.
-struct Home {
-    path: PathBuf,
-}
-
 impl Home {
-    fn empty() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "stead-opencode-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    /// The home as the recorded opencode left it.
-    fn recorded(version: &str) -> Self {
-        let home = Self::empty();
-        home.load(version);
-        home
-    }
-
-    /// Adds the tables and rows recorded for `version` to the database.
-    fn load(&self, version: &str) {
-        let mut database = self.database();
-        // One commit for the lot, rather than one for each row.
-        let database = database.transaction().unwrap();
-        for line in fs::read_to_string(fixture(version)).unwrap().lines() {
-            let record: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
-            let (kind, value) = record.into_iter().next().unwrap();
-            if kind == "schema" {
-                database.execute_batch(value.as_str().unwrap()).unwrap();
-                continue;
-            }
-            let row = value.as_object().unwrap();
-            let columns: Vec<String> = row.keys().map(|column| format!("`{column}`")).collect();
-            let values = row.values().map(|value| match value {
-                Value::Null => rusqlite::types::Value::Null,
-                Value::Number(number) => number.as_i64().map_or_else(
-                    || rusqlite::types::Value::Real(number.as_f64().unwrap()),
-                    rusqlite::types::Value::Integer,
-                ),
-                Value::String(text) => rusqlite::types::Value::Text(text.clone()),
-                json => rusqlite::types::Value::Text(json.to_string()),
-            });
-            let holes = vec!["?"; row.len()].join(",");
-            let insert = format!(
-                "INSERT INTO {kind} ({}) VALUES ({holes})",
-                columns.join(",")
-            );
-            database.execute(&insert, params_from_iter(values)).unwrap();
-        }
-        database.commit().unwrap();
-    }
-
-    fn database(&self) -> Connection {
-        let database = Connection::open(self.path.join("opencode.db")).unwrap();
-        // The rows of one table come before those of the tables they refer to.
-        database.pragma_update(None, "foreign_keys", false).unwrap();
-        database
-    }
-
     fn execute(&self, sql: &str) {
         self.database().execute_batch(sql).unwrap();
-    }
-
-    fn reader(&self) -> OpencodeReader {
-        OpencodeReader::new(&self.path)
     }
 
     fn discover(&self) -> Vec<DiscoveredSession> {
@@ -137,19 +65,6 @@ impl Home {
             })
             .collect()
     }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn fixture(version: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures/opencode")
-        .join(version)
-        .join("session.jsonl")
 }
 
 fn now() -> i64 {
@@ -200,13 +115,6 @@ fn outcomes(events: &[SessionEvent]) -> Vec<TurnOutcome> {
             _ => None,
         })
         .collect()
-}
-
-#[test]
-fn every_session_passes_the_checks_of_every_reader() {
-    for version in [V1, V2] {
-        check_home(&Home::recorded(version).reader());
-    }
 }
 
 #[test]
@@ -1148,6 +1056,301 @@ fn a_1x_prompt_sent_while_a_step_ran_stays_in_its_turn() {
     assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
 }
 
+/// What opencode 1.19.6 stores as the error of a call that the user turned down: a rejected
+/// permission, and a dismissed question.
+const REJECTED: &str = "The user rejected permission to use this specific tool call.";
+const DISMISSED: &str = "The user dismissed this question";
+/// A rejection with feedback, which opencode goes on after.
+const CORRECTED: &str = "The user rejected permission to use this specific tool call with the \
+                         following feedback: use rg";
+
+/// Adds a step of a 1.x session whose tool call failed with `error`. The call got its result, and
+/// the step ended, at `time + 2`.
+fn fail_a_call_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    time: i64,
+    finish: &str,
+    error: &str,
+) {
+    let step = json!({
+        "role": "assistant", "finish": finish,
+        "time": {"created": time, "completed": time + 2},
+    });
+    say_in_1x(home, session, id, time, &step);
+    let call = json!({
+        "type": "tool", "tool": "bash", "callID": format!("call_{id}"),
+        "state": {
+            "status": "error", "input": {"command": "ls"}, "error": error,
+            "time": {"start": time, "end": time + 2},
+        },
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES \
+         ('prt_{id}_call', 'msg_{id}', '{session}', {time}, {time}, '{call}')"
+    ));
+}
+
+/// A step of a 1.x session that answered at `time`.
+fn answer_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    let step = json!({
+        "role": "assistant", "finish": "stop",
+        "time": {"created": time, "completed": time},
+    });
+    say_in_1x(home, session, id, time, &step);
+}
+
+#[test]
+fn a_1x_turn_that_the_user_stopped_by_rejecting_a_call_ends_at_the_next_prompt() {
+    // Some providers say `stop` for a step that called a tool.
+    for (finish, error) in [
+        ("tool-calls", REJECTED),
+        ("tool-calls", DISMISSED),
+        ("stop", REJECTED),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        fail_a_call_in_1x(&home, &main, "turned_down", time + 1, finish, error);
+        say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+        answer_in_1x(&home, &main, "answer", time + 11);
+
+        let events = home.read(&main);
+        assert_eq!(
+            shape(&events[before..]),
+            [
+                "turn_started",
+                "user_message",
+                "assistant_message_started",
+                "assistant_text_delta",
+                "assistant_message_finished",
+                "tool_call_started",
+                "tool_call_finished",
+                "turn_finished",
+                "turn_started",
+                "user_message",
+                "assistant_message_started",
+                "assistant_text_delta",
+                "assistant_message_finished",
+                "turn_finished",
+            ],
+            "{finish}: {error}"
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Interrupted, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_turn_that_went_on_after_a_rejection_stays_one_turn() {
+    // With `experimental.continue_loop_on_deny`, opencode makes another step after a rejection.
+    for error in [REJECTED, DISMISSED, CORRECTED] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        fail_a_call_in_1x(&home, &main, "turned_down", time + 1, "tool-calls", error);
+        answer_in_1x(&home, &main, "answer", time + 10);
+        say_in_1x(&home, &main, "next", time + 11, &json!({"role": "user"}));
+
+        let events = home.read(&main);
+        assert_eq!(prompts(&events[before..]), ["first", "next"], "{error}");
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Completed],
+            "{error}"
+        );
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_rejection_with_feedback_does_not_end_the_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    fail_a_call_in_1x(&home, &main, "corrected", time + 1, "tool-calls", CORRECTED);
+    say_in_1x(&home, &main, "more", time + 10, &json!({"role": "user"}));
+
+    let events = home.read(&main);
+    assert_eq!(prompts(&events[before..]), ["first", "more"]);
+    assert_eq!(outcomes(&events[before..]), []);
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_prompt_sent_before_the_user_rejected_a_call_stays_in_that_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    fail_a_call_in_1x(
+        &home,
+        &main,
+        "turned_down",
+        time + 1,
+        "tool-calls",
+        REJECTED,
+    );
+    // Sent while the step, made at `time + 1`, waited for the user until `time + 3`.
+    say_in_1x(
+        &home,
+        &main,
+        "meanwhile",
+        time + 2,
+        &json!({"role": "user"}),
+    );
+    say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 11);
+
+    let events = home.read(&main);
+    let told = shape(&events[before..]);
+    let ended = told
+        .iter()
+        .position(|kind| kind == "turn_finished")
+        .unwrap();
+    assert_eq!(prompts(&events[before..][..ended]), ["first", "meanwhile"]);
+    assert_eq!(prompts(&events[before..][ended..]), ["next"]);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_prompt_sent_after_a_rejected_call_ended_starts_a_turn_before_its_step_ends() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    fail_a_call_in_1x(
+        &home,
+        &main,
+        "turned_down",
+        time + 1,
+        "tool-calls",
+        REJECTED,
+    );
+    home.execute(&format!(
+        "UPDATE message SET data = json_set(data, '$.time.completed', {time} + 60) \
+         WHERE id = 'msg_turned_down'"
+    ));
+    say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 61);
+
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_turn_whose_last_step_the_user_turned_down_is_over() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    fail_a_call_in_1x(
+        &home,
+        &main,
+        "turned_down",
+        time + 1,
+        "tool-calls",
+        DISMISSED,
+    );
+
+    assert!(home.discover().iter().all(|session| !session.being_written));
+    let events = home.read(&main);
+    assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+    check_home(&home.reader());
+}
+
+/// Makes the recorded 1.x Subagent stop at its first step, because the user rejected its call.
+fn reject_the_1x_subagents_call(home: &Home) {
+    home.execute(&format!(
+        "DELETE FROM part WHERE message_id = 'msg_0003'; \
+         DELETE FROM message WHERE id = 'msg_0003'; \
+         UPDATE part SET data = json_set(json_remove(data, '$.state.output'), \
+         '$.state.status', 'error', '$.state.error', '{REJECTED}') \
+         WHERE message_id = 'msg_0002' AND json_extract(data, '$.type') = 'tool'"
+    ));
+}
+
+#[test]
+fn a_1x_subagent_whose_last_step_the_user_turned_down_has_stopped() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    reject_the_1x_subagents_call(&home);
+    // Only the step itself says that it is over: the call left it in the background.
+    home.execute(
+        "UPDATE part SET data = json_set(data, '$.state.metadata.background', json('true')) \
+         WHERE message_id = 'msg_0005' AND json_extract(data, '$.type') = 'tool'",
+    );
+    set_1x_updated(&home, now());
+
+    let [(event, outcome)] = &finished(&home, &main)[..] else {
+        panic!("{:?}", shape(&home.read(&main)));
+    };
+    assert_eq!(outcome, &SubagentOutcome::Stopped);
+    assert_eq!(event.anchor, Some(Anchor::opencode_message_id("msg_0002")));
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_that_the_user_stopped_and_a_later_call_continued_finishes_twice() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    reject_the_1x_subagents_call(&home);
+    let time = now();
+    say_in_1x(&home, &main, "again", time, &json!({"role": "user"}));
+    let step =
+        json!({"role": "assistant", "finish": "tool-calls", "time": {"completed": time + 4}});
+    say_in_1x(&home, &main, "calls", time + 1, &step);
+    let call = json!({
+        "type": "tool", "tool": "task", "callID": "call_again",
+        "state": {
+            "status": "completed", "input": {}, "output": "done",
+            "metadata": {"sessionId": child.as_str()}, "time": {"end": time + 4},
+        },
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_task', 'msg_calls', '{main}', {time}, {time}, '{call}')"
+    ));
+    say_in_1x(&home, &child, "more", time + 2, &json!({"role": "user"}));
+    answer_in_1x(&home, &child, "found", time + 3);
+    answer_in_1x(&home, &main, "answer", time + 5);
+
+    let ended: Vec<(Option<Anchor>, SubagentOutcome)> = finished(&home, &main)
+        .into_iter()
+        .map(|(event, outcome)| (event.anchor, outcome))
+        .collect();
+    let at = |id| Some(Anchor::opencode_message_id(id));
+    assert_eq!(
+        ended,
+        [
+            (at("msg_0002"), SubagentOutcome::Stopped),
+            (at("msg_found"), SubagentOutcome::Completed),
+        ]
+    );
+    check_home(&home.reader());
+}
+
 #[test]
 fn an_unfinished_turn_2x_imported_from_1x_ends_at_the_next_prompt() {
     let home = Home::recorded(V2);
@@ -1184,6 +1387,277 @@ fn an_unfinished_turn_2x_imported_from_1x_ends_at_the_next_prompt() {
         [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
     check_home(&home.reader());
+}
+
+/// Adds a message to the end of a 2.x session, made at `time`.
+fn add_to_2x(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    kind: &str,
+    time: i64,
+    data: &Value,
+) {
+    home.execute(&format!(
+        "INSERT INTO session_message \
+         SELECT 'msg_{id}', '{session}', '{kind}', max(seq) + 1, {time}, {time}, '{data}' \
+         FROM session_message WHERE session_id = '{session}'"
+    ));
+}
+
+fn say_in_2x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    add_to_2x(home, session, id, "user", time, &json!({"text": id}));
+}
+
+/// A step that answered at `time`, in the shape that 2.x imports it from 1.x.
+fn answer_in_2x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    let step = json!({
+        "finish": "stop", "time": {"created": time, "completed": time},
+        "content": [{"type": "text", "text": id}],
+    });
+    add_to_2x(home, session, id, "assistant", time, &step);
+}
+
+/// A step as 2.x imports one from 1.x, whose call failed with `error` at `time + 2`. The import
+/// takes `completed` from when the step's row was last written.
+fn import_a_failed_call(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    time: i64,
+    completed: i64,
+    error: &str,
+) {
+    let step = json!({
+        "finish": "tool-calls", "time": {"created": time, "completed": completed},
+        "content": [{
+            "type": "tool", "id": format!("call_{id}"), "name": "bash",
+            "state": {
+                "status": "error", "input": {"command": "ls"},
+                "error": {"type": "tool.execution", "message": error},
+            },
+            "time": {"created": time, "completed": time + 2},
+        }],
+    });
+    add_to_2x(home, session, id, "assistant", time, &step);
+}
+
+#[test]
+fn an_imported_turn_that_the_user_stopped_by_rejecting_a_call_ends_at_the_next_prompt() {
+    let time = 1_798_100_000_000_i64;
+    for error in [REJECTED, DISMISSED] {
+        // The step's row can have been written again after the next prompt.
+        for completed in [time + 3, time + 60] {
+            // The next Turn was imported too, or 2.x ran it and marked its end.
+            for marked in [false, true] {
+                let home = Home::recorded(V2);
+                let (main, _) = home.main_and_child();
+                let before = home.read(&main).len();
+                say_in_2x(&home, &main, "first", time);
+                import_a_failed_call(&home, &main, "turned_down", time + 1, completed, error);
+                say_in_2x(&home, &main, "next", time + 10);
+                answer_in_2x(&home, &main, "answer", time + 11);
+                if marked {
+                    let idle = json!({"outcome": "succeeded"});
+                    add_to_2x(&home, &main, "idle", "idle", time + 12, &idle);
+                }
+
+                let events = home.read(&main);
+                let case = format!("{error}, completed at {completed}, marked: {marked}");
+                assert_eq!(
+                    shape(&events[before..]),
+                    [
+                        "turn_started",
+                        "user_message",
+                        "tool_call_started",
+                        "tool_call_finished",
+                        "turn_finished",
+                        "turn_started",
+                        "user_message",
+                        "assistant_message_started",
+                        "assistant_text_delta",
+                        "assistant_message_finished",
+                        "turn_finished",
+                    ],
+                    "{case}"
+                );
+                assert_eq!(
+                    outcomes(&events[before..]),
+                    [TurnOutcome::Interrupted, TurnOutcome::Completed],
+                    "{case}"
+                );
+                check_home(&home.reader());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_imported_turn_that_went_on_after_a_rejection_stays_one_turn() {
+    for error in [REJECTED, DISMISSED, CORRECTED] {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = 1_798_100_000_000_i64;
+        say_in_2x(&home, &main, "first", time);
+        import_a_failed_call(&home, &main, "turned_down", time + 1, time + 3, error);
+        answer_in_2x(&home, &main, "answer", time + 10);
+        say_in_2x(&home, &main, "next", time + 11);
+
+        let events = home.read(&main);
+        assert_eq!(prompts(&events[before..]), ["first", "next"], "{error}");
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Completed],
+            "{error}"
+        );
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn an_imported_rejection_with_feedback_does_not_end_the_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    say_in_2x(&home, &main, "first", time);
+    import_a_failed_call(&home, &main, "corrected", time + 1, time + 3, CORRECTED);
+    say_in_2x(&home, &main, "more", time + 10);
+
+    let events = home.read(&main);
+    assert_eq!(prompts(&events[before..]), ["first", "more"]);
+    assert_eq!(outcomes(&events[before..]), []);
+    check_home(&home.reader());
+}
+
+#[test]
+fn an_imported_prompt_sent_before_the_user_rejected_a_call_stays_in_that_turn() {
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    say_in_2x(&home, &main, "first", time);
+    import_a_failed_call(&home, &main, "turned_down", time + 1, time + 60, REJECTED);
+    // Sent while the call, made at `time + 1`, waited for the user until `time + 3`.
+    say_in_2x(&home, &main, "meanwhile", time + 2);
+    say_in_2x(&home, &main, "next", time + 10);
+    answer_in_2x(&home, &main, "answer", time + 11);
+
+    let events = home.read(&main);
+    let told = shape(&events[before..]);
+    let ended = told
+        .iter()
+        .position(|kind| kind == "turn_finished")
+        .unwrap();
+    assert_eq!(prompts(&events[before..][..ended]), ["first", "meanwhile"]);
+    assert_eq!(prompts(&events[before..][ended..]), ["next"]);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn an_imported_subagent_that_the_user_stopped_and_a_later_call_continued_finishes_twice() {
+    let home = Home::recorded(V2);
+    let (main, child) = home.main_and_child();
+    home.execute(&format!(
+        "DELETE FROM session_part WHERE session_id IN ('{main}', '{child}'); \
+         DELETE FROM session_message WHERE session_id IN ('{main}', '{child}'); \
+         INSERT INTO session_message VALUES \
+         ('msg_asked', '{main}', 'user', 0, 1, 1, '{{\"text\":\"ask\"}}'), \
+         ('msg_look', '{child}', 'user', 0, 2, 2, '{{\"text\":\"look\"}}')"
+    ));
+    let time = 1_798_100_000_000_i64;
+    import_a_failed_call(&home, &child, "turned_down", time, time + 2, REJECTED);
+    say_in_2x(&home, &child, "more", time + 10);
+    answer_in_2x(&home, &child, "found", time + 11);
+    for (id, at, ended) in [
+        ("calls", time - 1, time + 3),
+        ("again", time + 9, time + 12),
+    ] {
+        let step = json!({
+            "finish": "tool-calls", "time": {"created": at, "completed": ended},
+            "content": [{
+                "type": "tool", "id": format!("call_{id}"), "name": "task",
+                "state": {
+                    "status": "completed", "input": {},
+                    "content": [{"type": "text", "text": "done"}],
+                    "metadata": {"sessionId": child.as_str()},
+                },
+                "time": {"created": at, "completed": ended},
+            }],
+        });
+        add_to_2x(&home, &main, id, "assistant", at, &step);
+    }
+    answer_in_2x(&home, &main, "answer", time + 13);
+
+    let ended: Vec<(Option<Anchor>, SubagentOutcome)> = finished(&home, &main)
+        .into_iter()
+        .map(|(event, outcome)| (event.anchor, outcome))
+        .collect();
+    let at = |id| Some(Anchor::opencode_message_id(id));
+    assert_eq!(
+        ended,
+        [
+            (at("msg_turned_down"), SubagentOutcome::Stopped),
+            (at("msg_found"), SubagentOutcome::Completed),
+        ]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_turn_2x_ran_itself_reads_by_its_marker() {
+    let time = 1_798_100_000_000_i64;
+    let call = |state: Value| {
+        json!({
+            "type": "tool", "id": "call_run", "name": "question", "state": state,
+            "time": {"created": time + 1, "completed": time + 3},
+        })
+    };
+    // A step that 2.x goes on from, with a prompt queued behind it.
+    let answered = json!({
+        "finish": "tool-calls", "time": {"created": time + 1, "completed": time + 3},
+        "content": [call(json!({"status": "completed", "input": {}, "content": []}))],
+    });
+    // A dismissed question, with the message 1.x has. 2.x fails the step it stops.
+    let dismissed = json!({
+        "time": {"created": time + 1, "completed": time + 3},
+        "error": {"type": "aborted", "message": "Step interrupted"},
+        "content": [call(json!({
+            "status": "error", "input": {},
+            "error": {"type": "tool.execution", "message": DISMISSED},
+        }))],
+    });
+    for (step, queued, outcome) in [
+        (&answered, true, "succeeded"),
+        (&dismissed, false, "interrupted"),
+    ] {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        say_in_2x(&home, &main, "first", time);
+        add_to_2x(&home, &main, "step", "assistant", time + 1, step);
+        if queued {
+            say_in_2x(&home, &main, "queued", time + 10);
+            answer_in_2x(&home, &main, "answer", time + 11);
+        }
+        let idle = json!({"outcome": outcome});
+        add_to_2x(&home, &main, "idle", "idle", time + 12, &idle);
+
+        let events = home.read(&main);
+        let ended = if queued {
+            TurnOutcome::Completed
+        } else {
+            TurnOutcome::Interrupted
+        };
+        assert_eq!(outcomes(&events[before..]), [ended], "{outcome}");
+        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+        check_home(&home.reader());
+    }
 }
 
 #[test]
