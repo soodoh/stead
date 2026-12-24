@@ -16,7 +16,7 @@ use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, NoticeLevel, PlanContent,
-    SubagentScope, ToolCallId,
+    SubagentScope, ToolCallId, TurnCause,
 };
 use stead_harness::request::{
     ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer, QuestionId,
@@ -876,7 +876,7 @@ fn the_mode_is_what_claude_says_it_is() {
     response["response"]["response"]["current_permission_mode"] = json!("default");
     feed(&mut adapter, &[response]);
     assert_eq!(
-        events(&mut adapter)[1..],
+        events(&mut adapter)[2..],
         [mode_changed(Some(AccessLevel::Supervised), false)]
     );
 
@@ -1068,7 +1068,12 @@ fn a_plan_is_reported_and_waits_for_approval() {
     let [turn, call, plan, approval] = events.as_slice() else {
         panic!("expected four events, got {events:?}");
     };
-    assert_eq!(turn.kind, EventKind::TurnStarted);
+    assert_eq!(
+        turn.kind,
+        EventKind::TurnStarted {
+            cause: TurnCause::Harness
+        }
+    );
     assert!(matches!(call.kind, EventKind::ToolCallStarted { .. }));
     assert_eq!(
         *plan,
@@ -1492,7 +1497,7 @@ fn advertised_commands_are_published_at_the_start_and_when_they_change() {
     feed(&mut adapter, &[response]);
     // Until the first Turn, Claude doesn't say which of them are skills.
     assert_eq!(
-        events(&mut adapter)[2..],
+        events(&mut adapter)[3..],
         [commands_changed(vec![
             compact_command(),
             harness_command("review", HarnessCommandKind::Command),

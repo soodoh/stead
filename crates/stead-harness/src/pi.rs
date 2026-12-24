@@ -72,7 +72,7 @@ use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersio
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, Cost, Event, EventKind, NativeSessionId, NoticeLevel, SwitchCause, ToolCallId,
-    ToolCallStatus, TurnOutcome, WithdrawalOutcome,
+    ToolCallStatus, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{
@@ -1013,7 +1013,12 @@ impl PiAdapter {
     fn ensure_turn(&mut self) {
         if self.turn.is_none() {
             self.turn = Some(LastStop::NoAnswer);
-            self.emit(None, EventKind::TurnStarted);
+            self.emit(
+                None,
+                EventKind::TurnStarted {
+                    cause: TurnCause::Message,
+                },
+            );
         }
     }
 
@@ -1786,6 +1791,7 @@ impl Adapter for PiAdapter {
             | CommandBody::SetEffort { .. }
             | CommandBody::StopSubagent { .. }
             | CommandBody::BackgroundSubagent { .. }
+            | CommandBody::StopBackgroundWork { .. }
             | CommandBody::SteerSubagent { .. } => {
                 self.notice(NoticeLevel::Warning, "Stead can't do that with pi.");
             }

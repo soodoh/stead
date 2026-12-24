@@ -9,8 +9,8 @@ mod common;
 use std::path::PathBuf;
 
 use common::{
-    SESSION, adapter, assistant, events, feed, init, initialize_response, ready, replay, restart,
-    startup, success, tool_result, unrecognized, written,
+    SESSION, adapter, assistant, events, feed, init, initialize_response, no_background_work,
+    ready, replay, restart, startup, success, tool_result, unrecognized, written,
 };
 use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
@@ -19,7 +19,7 @@ use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
-    ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+    ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
 use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
 
@@ -171,6 +171,7 @@ fn all_capabilities() -> Capabilities {
         Capability::FreshSession,
         Capability::StopSubagent,
         Capability::BackgroundSubagent,
+        Capability::StopBackgroundWork,
     ])
 }
 
@@ -180,6 +181,12 @@ fn at_full_access() -> Event {
         access_level: Some(AccessLevel::FullAccess),
         plan_mode: false,
     })
+}
+
+/// The start of a Turn that no message and no `init` came before.
+fn unexplained_turn() -> Event {
+    let cause = TurnCause::Harness;
+    Event::new(EventKind::TurnStarted { cause })
 }
 
 fn session_started(capabilities: Capabilities) -> Event {
@@ -200,7 +207,11 @@ fn handshake_sends_initialize_and_reports_the_session() {
     feed(&mut adapter, &[initialize_response(&request["request_id"])]);
     assert_eq!(
         events(&mut adapter),
-        [session_started(all_capabilities()), at_full_access()]
+        [
+            session_started(all_capabilities()),
+            no_background_work(),
+            at_full_access()
+        ]
     );
     assert_eq!(
         adapter.tested_versions().check_str("2.1.348"),
@@ -221,7 +232,11 @@ fn live_capabilities_drop_reasoning_when_no_model_can_think() {
     narrowed.remove(Capability::Reasoning);
     assert_eq!(
         events(&mut adapter),
-        [session_started(narrowed), at_full_access()]
+        [
+            session_started(narrowed),
+            no_background_work(),
+            at_full_access()
+        ]
     );
 }
 
@@ -239,6 +254,7 @@ fn a_refused_initialize_is_logged_and_the_first_turn_reports_the_session() {
         [
             unrecognized("control_response", refusal),
             session_started(all_capabilities()),
+            no_background_work(),
         ]
     );
 }
@@ -255,6 +271,7 @@ fn an_initialize_answer_of_another_shape_is_logged_and_the_first_turn_reports_th
         [
             unrecognized("control_response", answer),
             session_started(all_capabilities()),
+            no_background_work(),
         ]
     );
 }
@@ -448,7 +465,9 @@ fn full_turn_events() -> Vec<Event> {
     let anchored = |kind, uuid| Event::new(kind).with_anchor(Anchor::claude_uuid(uuid));
     let thought = || ReasoningId::new("msg_1:0");
     vec![
-        Event::new(EventKind::TurnStarted),
+        Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
         user_message(Some("cmd-1"), PROMPT_1, "Go · “now”"),
         Event::new(EventKind::ReasoningStarted {
             reasoning_id: thought(),
@@ -562,7 +581,7 @@ fn each_text_block_of_one_message_is_its_own_message() {
     assert_eq!(
         events(&mut adapter),
         [
-            Event::new(EventKind::TurnStarted),
+            unexplained_turn(),
             text_started("msg_1"),
             text_delta("msg_1", "a"),
             text_finished("msg_1").with_anchor(Anchor::claude_uuid("a-1")),
@@ -590,7 +609,7 @@ fn thinking_without_visible_text_emits_no_reasoning() {
             ),
         ],
     );
-    assert_eq!(events(&mut adapter), [Event::new(EventKind::TurnStarted)]);
+    assert_eq!(events(&mut adapter), [unexplained_turn()]);
 }
 
 #[test]
@@ -614,7 +633,7 @@ fn a_message_claude_did_not_stream_arrives_whole() {
     assert_eq!(
         events(&mut adapter),
         [
-            Event::new(EventKind::TurnStarted),
+            unexplained_turn(),
             text_started("a-1").with_anchor(anchor()),
             text_delta("a-1", "Not logged in").with_anchor(anchor()),
             text_finished("a-1").with_anchor(anchor()),
@@ -631,7 +650,7 @@ fn result_reports_interrupts_and_failures() {
         let mut adapter = ready();
         feed(&mut adapter, &[result]);
         let mut events = events(&mut adapter);
-        assert_eq!(events.remove(0), Event::new(EventKind::TurnStarted));
+        assert_eq!(events.remove(0), unexplained_turn());
         events
     };
     for reason in ["aborted_streaming", "aborted_tools"] {
@@ -693,17 +712,23 @@ fn a_prompt_queued_behind_an_interrupted_turn_starts_the_next_one() {
     assert_eq!(
         events(&mut adapter),
         [
-            Event::new(EventKind::TurnStarted),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            }),
             // The text that was sent, whatever the echo says.
             user_message(Some("cmd-1"), PROMPT_1, "Go · “now”"),
             text_started("msg_1"),
             text_delta("msg_1", "We"),
             text_finished("msg_1"),
             turn_finished(TurnOutcome::Interrupted),
-            Event::new(EventKind::TurnStarted),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            }),
             user_message(Some("cmd-2"), PROMPT_2, "Next"),
             turn_finished(TurnOutcome::Completed),
-            Event::new(EventKind::TurnStarted),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            }),
             user_message(
                 None,
                 "5b9d8c1e-0000-4000-8000-000000000000",
@@ -896,7 +921,9 @@ fn replays_of_messages_nobody_sent_are_not_user_messages() {
     assert_eq!(
         events(&mut adapter),
         [
-            Event::new(EventKind::TurnStarted),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            }),
             user_message(None, "u-3", "hi"),
         ]
     );
@@ -1178,7 +1205,11 @@ fn a_restart_keeps_the_outstanding_handshake_and_numbers_requests_onwards() {
     );
     assert_eq!(
         events(&mut restored),
-        [session_started(all_capabilities()), at_full_access()]
+        [
+            session_started(all_capabilities()),
+            no_background_work(),
+            at_full_access()
+        ]
     );
 }
 

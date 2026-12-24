@@ -3,8 +3,8 @@
 //!
 //! It covers text, visible reasoning and tool calls, prompts, steering and interrupts, and how
 //! the user stays in control: approvals, questions, access levels, plan mode, the model and its
-//! effort, and the commands and skills Claude offers. It also reports Subagents, todos, usage
-//! and limits, the session's title and Fresh sessions, and launches one-shots.
+//! effort, and the commands and skills Claude offers. It also reports Subagents, Background work,
+//! todos, usage and limits, the session's title and Fresh sessions, and launches one-shots.
 //!
 //! # Anchors
 //!
@@ -25,6 +25,7 @@
 //! together, so the echo of the last one can hold the text of them all.
 
 mod attachments;
+mod background;
 mod launch;
 mod modes;
 mod requests;
@@ -56,6 +57,7 @@ use crate::request::{OptionId, RequestId};
 use crate::tool_output::output_text;
 use crate::version_notice::SessionVersionNotice;
 
+use background::Background;
 use modes::Modes;
 use requests::{Ask, Choice, OpenRequest};
 use session::Identity;
@@ -117,6 +119,8 @@ pub struct ClaudeAdapter {
     /// What else is known about the `pending_prompts`, by the same uuids.
     #[serde(default)]
     sent_messages: BTreeMap<String, SentMessage>,
+    #[serde(default)]
+    background: Background,
 }
 
 /// A message Claude hasn't echoed.
@@ -190,6 +194,9 @@ struct OpenCall {
     /// What it does to a todo list, if it is about one.
     #[serde(default)]
     todo: Option<TodoCall>,
+    /// Whether it starts a monitor.
+    #[serde(default)]
+    is_monitor: bool,
 }
 
 impl ClaudeAdapter {
@@ -222,6 +229,7 @@ impl ClaudeAdapter {
             identity: Identity::default(),
             version_notice: SessionVersionNotice::default(),
             sent_messages: BTreeMap::new(),
+            background: Background::default(),
         };
         let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
         adapter.write_protocol(initialize);
@@ -314,9 +322,20 @@ impl ClaudeAdapter {
             wire::Message::System(wire::System::SessionTitleChanged { title }) => {
                 self.report_title(title);
             }
-            wire::Message::System(wire::System::TaskStarted(task)) => self.start_subagent(task),
+            wire::Message::System(wire::System::TaskStarted(task)) => {
+                self.recognize_monitor(&task);
+                self.start_subagent(task);
+            }
             wire::Message::System(wire::System::TaskNotification(task)) => {
+                let is_interrupting = self
+                    .pending_requests
+                    .values()
+                    .any(|request| matches!(request, ControlRequest::Interrupt));
+                self.background.end_task(&task, is_interrupting);
                 self.finish_subagent(task);
+            }
+            wire::Message::System(wire::System::BackgroundTasksChanged { tasks }) => {
+                self.replace_background(tasks);
             }
             wire::Message::System(wire::System::CompactBoundary { compact_metadata }) => {
                 if let Some(tokens) = compact_metadata.and_then(|metadata| metadata.post_tokens) {
@@ -357,8 +376,18 @@ impl ClaudeAdapter {
             wire::Message::CommandLifecycle {
                 command_uuid,
                 state,
+                wakeup_source,
             } => match state {
+                // One that joins a running Turn starts none.
+                wire::LifecycleState::Started if wakeup_source.is_some() => {
+                    if !self.turn_active {
+                        self.background.announce_wake_up();
+                    }
+                }
                 wire::LifecycleState::Started => self.mark_read(&command_uuid),
+                wire::LifecycleState::Cancelled if wakeup_source.is_some() => {
+                    self.background.cancel_wake_up();
+                }
                 wire::LifecycleState::Cancelled => self.drop_message(&command_uuid),
                 wire::LifecycleState::Other => {}
             },
@@ -515,6 +544,7 @@ impl ClaudeAdapter {
         if let Some(notice) = notice {
             self.outputs.push_back(AdapterOutput::event(notice));
         }
+        self.start_background();
         if let Some(mode) = answer.current_permission_mode {
             self.observe_mode(&mode);
         }
@@ -525,6 +555,10 @@ impl ClaudeAdapter {
 
     fn handle_init(&mut self, init: wire::Init) {
         self.follow_session(init.session_id);
+        if !self.turn_active {
+            let takes_messages = !init.user_message_uuids.is_empty();
+            self.background.begin_turn(takes_messages);
+        }
         if let Some(model) = init.model {
             self.usage.start_turn(model);
         }
@@ -601,12 +635,19 @@ impl ClaudeAdapter {
     }
 
     fn open_request(&mut self, request_id: RequestId, request: wire::CanUseTool) {
-        // Claude names a Subagent by another id here, but the call it asks about is known.
+        // Look up the call first, then fall back to the Subagent's task id if the request arrived
+        // before the call did.
         let scope = self
             .open_calls
             .iter()
             .find(|call| call.call_id.as_str() == request.tool_use_id)
-            .and_then(|call| call.scope.clone());
+            .and_then(|call| call.scope.clone())
+            .or_else(|| {
+                request
+                    .agent_id
+                    .as_deref()
+                    .and_then(|id| self.subagent_scope(id))
+            });
         let (ask, kind) = Ask::new(request_id.clone(), request, self.modes.is_planning());
         let asked = Event {
             scope,
@@ -831,6 +872,7 @@ impl ClaudeAdapter {
             CommandBody::FreshSession => self.fresh_session(command_id),
             CommandBody::StopSubagent { subagent } => self.stop_subagent(&subagent)?,
             CommandBody::BackgroundSubagent { subagent } => self.background_subagent(&subagent)?,
+            CommandBody::StopBackgroundWork { work } => self.stop_background_work(&work)?,
             CommandBody::SteerSubagent { .. } | CommandBody::RewindTo { .. } => {
                 return Err("Stead can't do that with Claude yet.".to_owned());
             }
@@ -843,11 +885,19 @@ impl ClaudeAdapter {
     fn ensure_turn(&mut self, scope: Option<&SubagentScope>) {
         if scope.is_none() && !self.turn_active {
             self.turn_active = true;
-            self.emit(None, None, EventKind::TurnStarted);
+            let cause = self.background.turn_cause();
+            self.emit(None, None, EventKind::TurnStarted { cause });
         }
     }
 
     fn finish_turn(&mut self, result: wire::TurnResult) {
+        if !self.turn_active {
+            if result.is_empty() {
+                self.background.discard_empty_turn();
+                return;
+            }
+            self.background.refine_from_result(&result);
+        }
         self.ensure_turn(None);
         self.close_stream(None);
         // A Subagent in the background can still be waiting for its own calls.
@@ -859,6 +909,9 @@ impl ClaudeAdapter {
     }
 
     fn handle_user(&mut self, user: wire::User) {
+        if let Some(run_id) = user.ended_run() {
+            self.background.forget_ended(run_id);
+        }
         let is_echo = user.is_echo();
         let changes_settings = matches!(user.slash_command(), Some("effort" | "model"));
         let scope = self.scope_of(user.agent_id.as_deref(), user.parent_tool_use_id);
@@ -866,6 +919,9 @@ impl ClaudeAdapter {
         let anchor = user.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
         if is_echo {
+            if scope.is_none() && !self.turn_active {
+                self.background.begin_turn(true);
+            }
             self.ensure_turn(scope);
             let sent = user.uuid.and_then(|uuid| self.take_message(&uuid));
             let (command_id, sent) = sent.unzip();
@@ -1123,6 +1179,7 @@ impl ClaudeAdapter {
             scope: scope.cloned(),
             call_id: call_id.clone(),
             todo: TodoCall::of(&tool_name, &input),
+            is_monitor: tool_name == background::MONITOR_TOOL,
         });
         let plan = input["plan"]
             .as_str()
@@ -1144,7 +1201,7 @@ impl ClaudeAdapter {
 }
 
 fn turn_outcome(result: wire::TurnResult) -> TurnOutcome {
-    if let Some("aborted_streaming" | "aborted_tools") = result.terminal_reason.as_deref() {
+    if result.is_interrupted() {
         return TurnOutcome::Interrupted;
     }
     if result.subtype == "success" && !result.is_error {
@@ -1186,6 +1243,7 @@ impl Adapter for ClaudeAdapter {
             Capability::FreshSession,
             Capability::StopSubagent,
             Capability::BackgroundSubagent,
+            Capability::StopBackgroundWork,
         ])
     }
 

@@ -2,7 +2,7 @@ use serde_json::json;
 use stead_harness::reader::{GrowthCheck, ReaderError, SessionReader};
 use stead_harness::{
     Anchor, ContentBlock, Cost, EventKind, MessageId, ReasoningId, Timestamp, ToolCallId,
-    ToolCallStatus, ToolKind, TurnOutcome,
+    ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
 
 use crate::home::{
@@ -81,7 +81,12 @@ fn a_session_reads_as_the_events_the_adapter_would_emit() {
     };
     let block = |stamp: &str, index: usize| format!("{stamp}:{index}");
 
-    let mut expected = vec![(None, EventKind::TurnStarted)];
+    let mut expected = vec![(
+        None,
+        EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        },
+    )];
     let mut push = |anchor: Option<&'static str>, kinds: Vec<EventKind>| {
         expected.extend(kinds.into_iter().map(|kind| (anchor, kind)));
     };
@@ -100,7 +105,12 @@ fn a_session_reads_as_the_events_the_adapter_would_emit() {
             completed(),
         ],
     );
-    push(None, vec![EventKind::TurnStarted]);
+    push(
+        None,
+        vec![EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }],
+    );
     push(Some("u2"), vec![prompt("Run the tools")]);
     push(None, text(&block(calls, 0), "Running them.").to_vec());
     push(Some("a2"), vec![text_finished(&block(calls, 0))]);
@@ -346,7 +356,9 @@ fn a_call_pi_died_during_fails_when_the_conversation_goes_on() {
             EventKind::TurnFinished {
                 outcome: TurnOutcome::Interrupted
             },
-            EventKind::TurnStarted,
+            EventKind::TurnStarted {
+                cause: TurnCause::Message
+            },
         ]
     );
     // They came with the prompt's entry, which a Rewind to them must not keep.

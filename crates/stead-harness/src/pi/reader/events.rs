@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::super::wire::{AssistantMessage, Message, StopReason, user_content};
 use super::super::{UsageTotal, block_id, tools};
 use crate::blocks::BlockKind;
-use crate::event::{Anchor, Event, EventKind, ToolCallId, ToolCallStatus, TurnOutcome};
+use crate::event::{Anchor, Event, EventKind, ToolCallId, ToolCallStatus, TurnCause, TurnOutcome};
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
 
@@ -354,7 +354,9 @@ impl Mapper {
     fn ensure_turn(&mut self) {
         if !self.turn_open {
             self.turn_open = true;
-            self.emit(EventKind::TurnStarted);
+            self.emit(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            });
         }
     }
 

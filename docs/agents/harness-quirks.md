@@ -55,7 +55,7 @@ All of these are **[docs]**.
 - Questions arrive as `can_use_tool` requests for `AskUserQuestion`: 1 to 4 questions, each with 2 to 4 options. Subagents can't ask them. **[docs]**
 - `AskUserQuestion` always takes a `preview` on an option, but only tells the model when to give one, and in which format, if `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` is `markdown` or `html`. Without it a model may still send one unprompted. With it, the tool tells the model that a multi-select question can't have previews. **[tested]** 2.1.348. The Agent SDK sets it from `toolConfig.askUserQuestion.previewFormat`. **[docs]** SDK 0.3.348
 - An unanswered question is `skipped`, `replied_in_chat` or `dismissed`, but only when the session lists `ask_user_question_unanswered_v1`. **[docs]**
-- A background Subagent can ask for approval after its parent has replied, when no Turn is running. **[T3]**
+- A background Subagent can ask for approval after its parent has replied, when no Turn is running. Neither the request nor its answer starts one. **[tested]** 2.1.348
 - The message of a denied `can_use_tool` reads as an error from the tool, which Claude ignores as the user's wish, unless it is worded like Claude Code's own rejection ("The user doesn't want to proceed with this tool use…"). **[tested]** 2.1.348
 
 ### Usage, limits and sessions
@@ -98,11 +98,17 @@ All of these are **[docs]**.
 - After an interrupt, a message that was already read gets `cancelled` too. **[tested]** 2.1.348
 - `cancel_async_message` withdraws one unread message, with a `cancelled` frame before the answer. `cancelled: false` doesn't always mean that the message was read: one withdrawn right after it was sent is still dropped, with the `cancelled` frame after the answer. **[tested]** 2.1.348
 - Unread messages that start a Turn together are joined: each is echoed under its own uuid, but the last echo holds the text of them all. **[tested]** 2.1.348
-- `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353
-- An interrupt leaves background commands running. `/clear` leaves them running inside the new session. **[tested]** 2.1.353
-- When a background task ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353
-- Several tasks that finish together give several results, some empty with `num_turns: 0`. **[docs]**
-- A scheduled wake-up is in no list of running work, only in its own tool result. **[T3]**
+- `background_tasks_changed` carries the full list of running work, also a Subagent's own (with a `parent_task_id`). Each entry has a `start_time` in milliseconds, which the SDK's types don't name. **[tested]** 2.1.348. Nothing is sent when a process starts. **[docs]** SDK 0.3.348
+- The list names a monitor's task `local_bash`, like a command. The `task_started` that follows names the call, and so the tool. **[tested]** 2.1.348. The `monitor_mcp` and `monitor_ws` types are only seen as strings in that release's binary.
+- An interrupt leaves background commands running, but kills background Subagents, during a Turn or between Turns, and starts no Turn for them. With `perTaskStopAffordance: true` in `initialize`, which the adapter doesn't send, it leaves Subagents running too. **[tested]** 2.1.348
+- `/clear` leaves background commands running inside the new session, and repeats the list. **[tested]** 2.1.348
+- When a background task ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"` and the `run_id` of the task as `origin.runId`. An event of a monitor that goes on starts one too, without a `runId`. **[tested]** 2.1.348
+- Before a Turn's `result`, only what comes first tells why it started. The `init` of one that takes messages has `user_message_uuids`. A scheduled wake-up (`ScheduleWakeup`, `CronCreate`) has a `command_lifecycle` with `state: "started"` and a `wakeup_source` before its `init`, and no `origin`. Finished work has had its `task_notification`. **[tested]** 2.1.348
+- When a task ends during a Turn, Claude can tell the model there: a replayed `user` message has `origin.kind: "task-notification"` and the `runId`. That task starts no Turn of its own. **[tested]** 2.1.348
+- When tasks finish while Claude starts the Turn for the first of them, the next Turn is for all the others together. Each of them has a `result`, all but the last empty: `num_turns: 0`, right after an `init`. **[tested]** 2.1.348
+- `stop_task` for a command or monitor starts no Turn: Claude tells the model with the next message. For a Subagent it starts one. **[tested]** 2.1.348
+- The end of a Subagent's own background command goes to the Subagent (`owned_by_subagent: true`) and starts no Turn. **[tested]** 2.1.348
+- A scheduled wake-up is in no list of running work, only in its own tool result. **[tested]** 2.1.348
 - Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
 
 ## Codex

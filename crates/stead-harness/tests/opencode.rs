@@ -6389,7 +6389,7 @@ fn turns(events: &[SessionEvent]) -> String {
     let mut turns: Vec<(Vec<&str>, String)> = Vec::new();
     for told in events {
         match &told.event.kind {
-            EventKind::TurnStarted => turns.push((Vec::new(), "open".to_owned())),
+            EventKind::TurnStarted { .. } => turns.push((Vec::new(), "open".to_owned())),
             EventKind::UserMessage { .. } => {
                 let prompt = prompts(std::slice::from_ref(told));
                 match turns.last_mut() {

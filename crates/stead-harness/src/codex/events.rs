@@ -23,7 +23,7 @@ use super::tools;
 use crate::command::{Attachment, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, MessageId, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
-    ToolCallId, ToolCallStatus, TurnOutcome,
+    ToolCallId, ToolCallStatus, TurnCause, TurnOutcome,
 };
 use crate::reader::SessionEvent;
 use crate::tool_output::output_text;
@@ -101,7 +101,12 @@ impl Mapper {
             prompted: false,
             only_shell: false,
         });
-        self.push(record, EventKind::TurnStarted);
+        self.push(
+            record,
+            EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            },
+        );
     }
 
     /// Ends the open Turn, if there is one. A fork made in the middle of a Turn can say that
@@ -130,7 +135,12 @@ impl Mapper {
             turn.only_shell = false;
             turn.start = self.events.len();
             turn.record = index;
-            self.push(record, EventKind::TurnStarted);
+            self.push(
+                record,
+                EventKind::TurnStarted {
+                    cause: TurnCause::Message,
+                },
+            );
         }
     }
 
@@ -571,7 +581,7 @@ pub(super) fn scoped(events: Vec<SessionEvent>, scope: &SubagentScope) -> Vec<Se
             if event.event.scope.is_none() {
                 if matches!(
                     event.event.kind,
-                    EventKind::TurnStarted | EventKind::TurnFinished { .. }
+                    EventKind::TurnStarted { .. } | EventKind::TurnFinished { .. }
                 ) {
                     return None;
                 }

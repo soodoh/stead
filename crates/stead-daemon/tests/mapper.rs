@@ -392,7 +392,7 @@ fn check_pinned_events(path: &Path) {
             EventKind::SubagentFinished { subagent, .. } => {
                 running.remove(subagent);
             }
-            EventKind::TurnStarted => in_turn = true,
+            EventKind::TurnStarted { .. } => in_turn = true,
             EventKind::TurnFinished { .. } => {
                 in_turn = false;
                 let left_behind = open.iter().all(|item_id| {

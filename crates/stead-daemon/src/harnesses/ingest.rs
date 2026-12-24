@@ -79,7 +79,7 @@ pub fn apply(
         if let Some(update) = mapped.session {
             harness_sessions::report(tx, thread_id, &update)?;
         }
-        if event.kind == EventKind::TurnStarted {
+        if matches!(event.kind, EventKind::TurnStarted { .. }) {
             harness_sessions::set_resumable(tx, thread_id)?;
         }
     }

@@ -118,6 +118,14 @@ impl ClaudeAdapter {
         }
     }
 
+    /// The scope of the Subagent with task id `task_id`, if this process started it.
+    pub(super) fn subagent_scope(&self, task_id: &str) -> Option<SubagentScope> {
+        self.subagents
+            .0
+            .get(task_id)
+            .map(|subagent| subagent.scope.clone())
+    }
+
     /// The scope of a message with these ids. The task's own comes first: after a restart, a
     /// Subagent that was started again is only known by the call that did so.
     pub(super) fn scope_of(
@@ -126,11 +134,11 @@ impl ClaudeAdapter {
         parent_tool_use_id: Option<String>,
     ) -> Option<SubagentScope> {
         let parent_tool_use_id = parent_tool_use_id?;
-        let known = agent_id.and_then(|id| self.subagents.0.get(id));
-        Some(match known {
-            Some(subagent) => subagent.scope.clone(),
-            None => SubagentScope::new(parent_tool_use_id),
-        })
+        Some(
+            agent_id
+                .and_then(|id| self.subagent_scope(id))
+                .unwrap_or_else(|| SubagentScope::new(parent_tool_use_id)),
+        )
     }
 
     /// The bytes that stop a Subagent.

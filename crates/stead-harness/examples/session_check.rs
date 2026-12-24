@@ -339,7 +339,7 @@ impl Summary {
         let mut subagents = BTreeSet::new();
         for event in events {
             match &event.event.kind {
-                EventKind::TurnStarted => turn_open = true,
+                EventKind::TurnStarted { .. } => turn_open = true,
                 EventKind::TurnFinished { outcome } => {
                     turn_open = false;
                     self.turns.add(match outcome {

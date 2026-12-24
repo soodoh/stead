@@ -45,7 +45,9 @@ use serde_json::Value;
 use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
 use crate::capabilities::{Capabilities, Capability, TestedVersionRange};
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
-use crate::event::{Anchor, Event, EventKind, NativeSessionId, NoticeLevel, TurnOutcome};
+use crate::event::{
+    Anchor, Event, EventKind, NativeSessionId, NoticeLevel, TurnCause, TurnOutcome,
+};
 use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
 
 use rpc::{Connection, Incoming};
@@ -413,7 +415,9 @@ impl AcpAdapter {
             return;
         }
         self.transcribe(Transcript::close_text);
-        self.emit(Event::new(EventKind::TurnStarted));
+        self.emit(Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }));
         self.report_prompt(prompt, None);
         self.emit(Event::new(EventKind::TurnFinished { outcome }));
         // An interrupt still counts for the other prompts it was meant for.
@@ -516,7 +520,9 @@ impl AcpAdapter {
         self.transcribe(Transcript::close_text);
         self.meter.start_turn();
         self.turn_active = true;
-        self.emit(Event::new(EventKind::TurnStarted));
+        self.emit(Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }));
     }
 
     fn finish_turn(&mut self, ending: Ending) {
@@ -841,6 +847,7 @@ impl Adapter for AcpAdapter {
             | CommandBody::FreshSession
             | CommandBody::StopSubagent { .. }
             | CommandBody::BackgroundSubagent { .. }
+            | CommandBody::StopBackgroundWork { .. }
             | CommandBody::SteerSubagent { .. }
             | CommandBody::RewindTo { .. } => {
                 let name = self.agent.name.as_deref().unwrap_or("this Harness");
