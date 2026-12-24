@@ -51,7 +51,8 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## opencode
 
 - **Source:** `anomalyco/opencode` at the tag `v<version>`: `https://codeload.github.com/anomalyco/opencode/tar.gz/refs/tags/v<version>`. 1.x is mostly in `packages/opencode/src/`, 2.x's sessions in `packages/core/src/`. The npm packages hold only binaries.
-- **Run:** `npm install opencode-ai@<version>`, keeping its install scripts, which put the binary in place. The model `opencode/big-pickle` needs no account.
+- **Run:** `npm install opencode-ai@<version>`, keeping its install scripts, which put the binary in place. 2.x is `@opencode/cli@<version>`. The model `opencode/big-pickle` needs no account.
+- **Endings a real model can't be made to produce:** `serve_scripted` in [`record_opencode.rs`](../../xtask/src/record_opencode.rs) sets up a scripted model.
 
 ## Copilot
 

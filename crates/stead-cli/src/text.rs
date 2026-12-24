@@ -241,11 +241,18 @@ pub(crate) fn truncate_start(line: &str, width: usize) -> String {
 
 /// Whether `text` is a web address and nothing else, so that a browser may be given it.
 pub(crate) fn is_url(text: &str) -> bool {
-    urls(text).first() == Some(&(0..text.len()))
+    // There is no sentence around it, so its punctuation that isn't ASCII is its own.
+    addresses(text, false).first() == Some(&(0..text.len()))
 }
 
 /// Where `text` has web addresses. The punctuation of the sentence around one isn't part of it.
 pub(crate) fn urls(text: &str) -> Vec<Range<usize>> {
+    addresses(text, true)
+}
+
+/// Where `text` has web addresses. If they are `in_a_sentence`, punctuation that isn't ASCII can end
+/// them too.
+fn addresses(text: &str, in_a_sentence: bool) -> Vec<Range<usize>> {
     let mut urls = Vec::new();
     let mut from = 0;
     while let Some(start) = text[from..].find("http").map(|at| from + at) {
@@ -257,12 +264,19 @@ pub(crate) fn urls(text: &str) -> Vec<Range<usize>> {
             from = start + "http".len();
             continue;
         };
-        let ends = |c: char| c.is_whitespace() || c.is_control() || "<>\"`".contains(c);
+        let ends = |c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || "<>\"`".contains(c)
+                || in_a_sentence && is_cjk_punctuation(c)
+        };
         let mut url = &url[..url.find(ends).unwrap_or(url.len())];
         while let Some(last) = url.chars().next_back() {
             let is_open = |open: char| url.matches(open).count() >= url.matches(last).count();
             let belongs = match last {
                 '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' => false,
+                // An address can have these in it, but hardly ever at its end.
+                c if is_typographic_punctuation(c) => !in_a_sentence,
                 ')' => is_open('('),
                 ']' => is_open('['),
                 _ => true,
@@ -278,6 +292,26 @@ pub(crate) fn urls(text: &str) -> Vec<Range<usize>> {
         }
     }
     urls
+}
+
+/// Whether `c` is a curly quote, an ellipsis or an em dash.
+pub(crate) fn is_typographic_punctuation(c: char) -> bool {
+    matches!(c, '—' | '…' | '‘'..='”')
+}
+
+/// Whether `c` is Chinese, Japanese or full-width punctuation, after which these languages go on
+/// without a space. The middle dot `・` isn't counted, as names in addresses have it.
+fn is_cjk_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '、' | '。'
+            | '〈'..='】'
+            | '〔'..='〟'
+            | '！'..='／'
+            | '：'..='＠'
+            | '［'..='｀'
+            | '｛'..='､'
+    )
 }
 
 #[cfg(test)]
@@ -306,6 +340,62 @@ mod tests {
         ] {
             assert!(!is_url(other), "{other}");
         }
+    }
+
+    #[test]
+    fn urls_end_before_cjk_and_full_width_punctuation() {
+        for (text, address) in [
+            ("请看 https://a.dev/x，然后继续", "https://a.dev/x"),
+            ("请看 https://a.dev/x，", "https://a.dev/x"),
+            ("见 https://a.dev/x。下一步", "https://a.dev/x"),
+            ("见 https://a.dev/x。", "https://a.dev/x"),
+            ("（https://a.dev/x）里", "https://a.dev/x"),
+            ("（https://a.dev/x）", "https://a.dev/x"),
+            ("「https://a.dev/x」を参照", "https://a.dev/x"),
+            ("「https://a.dev/x」", "https://a.dev/x"),
+            ("【https://a.dev/x】を参照", "https://a.dev/x"),
+            ("【https://a.dev/x】", "https://a.dev/x"),
+            ("《https://a.dev/x》を参照", "https://a.dev/x"),
+            ("《https://a.dev/x》", "https://a.dev/x"),
+            ("〔https://a.dev/x〕を参照", "https://a.dev/x"),
+            ("〔https://a.dev/x〕", "https://a.dev/x"),
+            ("｢https://a.dev/x｣を参照", "https://a.dev/x"),
+            ("｢https://a.dev/x｣", "https://a.dev/x"),
+            ("https://a.dev/x.。", "https://a.dev/x"),
+            ("“https://a.dev/x”，然后", "https://a.dev/x"),
+            ("https://a.dev/x……", "https://a.dev/x"),
+            ("https://a.dev/x——", "https://a.dev/x"),
+        ] {
+            let found: Vec<_> = urls(text).into_iter().map(|at| &text[at]).collect();
+            assert_eq!(found, [address], "{text}");
+        }
+        let text = "https://a.dev/x、https://b.dev";
+        assert_eq!(urls(text), [0..15, 18..31]);
+    }
+
+    #[test]
+    fn urls_keep_letters_and_what_is_inside_them() {
+        for address in [
+            "https://a.dev/é/",
+            "https://a.dev/日本語/ページ",
+            "https://a.dev/アルベルト・アインシュタイン",
+            "https://a.dev/Rock’n’Roll",
+        ] {
+            let found: Vec<_> = urls(address).into_iter().map(|at| &address[at]).collect();
+            assert_eq!(found, [address]);
+        }
+    }
+
+    #[test]
+    fn a_whole_address_may_have_any_punctuation_that_is_not_ascii() {
+        for address in [
+            "https://a.dev/wiki/東京（曖昧さ回避）",
+            "https://a.dev/wiki/はい。",
+            "https://a.dev/wiki/…",
+        ] {
+            assert!(is_url(address), "{address}");
+        }
+        assert!(!is_url("https://a.dev/x， and more"));
     }
 
     #[test]

@@ -41,6 +41,10 @@
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
 //!   starts its own Turn. So it does if 1.x died before it recorded that the step ended, once a
 //!   later step is stored: nothing then tells it from a prompt sent after opencode died.
+//! - A step that opencode died in ends its Turn at the next prompt, unless 1.x wrote the step
+//!   after that prompt, as a shell command that reports its output does: the prompt then came while
+//!   opencode worked, and stays in the Turn. Rows that a fork, `opencode import` or pruning wrote
+//!   again don't show that, and nor do 2.x's, so there the prompt starts its own Turn.
 //! - In 1.x, a command that runs a Subagent, such as `/review`, is stored as a message that
 //!   holds only a `subtask` part. It is told with no user message, and otherwise counts as a
 //!   prompt, so one sent after opencode stopped starts a new Turn.
