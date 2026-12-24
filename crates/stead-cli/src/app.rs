@@ -1285,6 +1285,8 @@ impl App {
             Action::Find if self.focus == Focus::Conversation => self.start_find(),
             Action::FindNext => return self.step_find(true).into_iter().collect(),
             Action::FindPrevious => return self.step_find(false).into_iter().collect(),
+            Action::OpenAll => self.open_or_fold_turns(),
+            Action::Peek => self.peek(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),

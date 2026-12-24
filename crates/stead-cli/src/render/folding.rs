@@ -43,17 +43,20 @@ struct Opened {
     calls: HashSet<ItemId>,
     /// The items that were opened or folded.
     items: HashMap<ItemId, bool>,
+    /// The Subagents whose last activity shows under them.
+    peeked: HashSet<ItemId>,
 }
 
 impl Opened {
-    /// Whether the item is open, or the run of calls that it is in.
+    /// Whether the item is open, or the run of calls that it is in, or it is peeked at.
     fn has(&self, id: &ItemId) -> bool {
-        self.calls.contains(id) || self.items.get(id) == Some(&true)
+        self.calls.contains(id) || self.items.get(id) == Some(&true) || self.peeked.contains(id)
     }
 
     fn fold_all(&mut self, items: &[ItemId]) {
         for id in items {
             self.calls.remove(id);
+            self.peeked.remove(id);
             if self.items.get(id) == Some(&true) {
                 self.items.remove(id);
             }
@@ -103,7 +106,7 @@ impl Folds {
     /// Whether the user has opened anything that is still open.
     pub(crate) fn has_open(&self) -> bool {
         let opened = &self.opened;
-        let of_items = opened.items.values().any(|open| *open);
+        let of_items = opened.items.values().any(|open| *open) || !opened.peeked.is_empty();
         of_items || !opened.turns.is_empty() || !opened.calls.is_empty()
     }
 
@@ -112,6 +115,19 @@ impl Folds {
         for (block, inside) in open {
             self.set(&block, &inside, true);
         }
+    }
+
+    /// Shows the last activity of the Subagent under it, or with `peek` false no longer.
+    pub(crate) fn set_peek(&mut self, subagent: &ItemId, peek: bool) {
+        if peek {
+            self.opened.peeked.insert(subagent.clone());
+        } else {
+            self.opened.peeked.remove(subagent);
+        }
+    }
+
+    pub(crate) fn is_peeked(&self, subagent: &ItemId) -> bool {
+        self.opened.peeked.contains(subagent)
     }
 
     pub(super) fn is_held(&self, id: &ItemId) -> bool {
@@ -146,8 +162,8 @@ pub(super) enum BlockKind {
     },
     /// A tool call, which is `live` while it runs or is held as if it did.
     Call { live: bool, open: bool },
-    /// A Subagent, in a box or on a line.
-    Subagent { boxed: bool, open: bool },
+    /// A Subagent, in a box or on a line, which may show the last of what it did under that.
+    Subagent { boxed: bool, open: bool, peek: bool },
     /// How long the agent worked, and what it did, which opens unless there is nothing in it.
     Worked {
         work: Work,
@@ -723,7 +739,8 @@ impl<'a> Builder<'a> {
         }
         let open = self.is_open(at, false);
         let boxed = live && !is_nested && self.settings.subagents == Subagents::Cards;
-        let kind = BlockKind::Subagent { boxed, open };
+        let peek = !open && self.folds.is_peeked(&item.id);
+        let kind = BlockKind::Subagent { boxed, open, peek };
         self.push(Level::Item, at, within, kind);
         // Taken out while it is drawn, so that a log in which one started itself has an end too.
         let Some(items) = self.layout.scopes.remove(id) else {

@@ -110,6 +110,8 @@ actions! {
         Find "find" "Find in the Thread",
         FindNext "find_next" "Next match, further up",
         FindPrevious "find_previous" "Previous match, further down",
+        OpenAll "open_all" "Open or fold every finished Turn",
+        Peek "peek" "Peek at a Subagent",
         CopyItem "copy_item" "Copy the item",
         CopyThreadId "copy_thread_id" "Copy the Thread id",
         ForkThread "fork_thread" "Fork from the item",

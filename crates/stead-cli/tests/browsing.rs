@@ -439,3 +439,94 @@ fn helper(id: &str, description: &str, status: &str) -> Value {
     });
     create(&format!("start-{id}"), kind)
 }
+
+/// Two finished Turns, each with a call.
+fn two_turns() -> Vec<Value> {
+    let turn = |number: u32, command: &str| {
+        let id = |name: &str| format!("{name}{number}");
+        vec![
+            user(&id("u"), &format!("Turn number {number}")),
+            set_turn(&id("u")),
+            create(&id("s"), json!({ "type": "turn_started" })),
+            tool(&id("c"), command, "completed"),
+            text(&id("a"), "assistant_message", &id("Done ")),
+            completed(&id("end")),
+        ]
+    };
+    [turn(1, "make first"), turn(2, "make second")].concat()
+}
+
+#[test]
+fn capital_o_opens_every_finished_turn_or_folds_them_all() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_on(&steady, &mut log, two_turns());
+    assert_hides(&driver, "Ran 1 command");
+
+    press(&mut driver, "O");
+    let shown = driver.screen();
+    assert_eq!(shown.matches("Ran 1 command ›").count(), 2, "{shown}");
+    // With one of them folded, it opens that one again.
+    press(&mut driver, "gg");
+    press(&mut driver, "j");
+    driver.key(KeyCode::Enter);
+    assert_eq!(driver.screen().matches("Ran 1 command").count(), 1);
+    press(&mut driver, "O");
+    assert_eq!(driver.screen().matches("Ran 1 command").count(), 2);
+    press(&mut driver, "O");
+    assert_hides(&driver, "Ran 1 command");
+    assert_eq!(driver.screen().matches("Worked").count(), 2);
+}
+
+#[test]
+fn o_peeks_at_what_a_subagent_did_last() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let inside = |mut body: Value| {
+        body["item"]["scope"] = "s".into();
+        body
+    };
+    let report = "Line one\nLine two\nLine three\nLine four";
+    let bodies = vec![
+        user("u", "Go"),
+        set_turn("u"),
+        started(),
+        helper("s", "Look around", "in_progress"),
+        inside(tool("s1", "ls first", "completed")),
+        inside(tool("s2", "ls second", "failed")),
+        inside(text("s3", "reasoning", "Where else?")),
+        inside(text("s4", "assistant_message", report)),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+    driver.save_config("conversation.output_lines = 6");
+    assert_hides(&driver, "ls second");
+
+    press(&mut driver, "o");
+    let screen = driver.screen();
+    let rows = screen.lines().filter_map(|row| {
+        let row = row.trim_matches('"').trim_start_matches(['┃', '█']);
+        // Under the gutter of the Subagent.
+        Some(row.strip_prefix("  │ ")?.trim_end())
+    });
+    let rows: Vec<&str> = rows.collect();
+    assert_eq!(
+        rows,
+        [
+            "… 1 earlier line",
+            "✗ $ ls second",
+            "Where else?",
+            "Line one",
+            "Line two",
+            "Line three",
+            "Line four",
+        ]
+    );
+    // It follows along.
+    log.stream(&mut driver, [inside(tool("s5", "ls third", "in_progress"))]);
+    assert_shows(&driver, "│ ● $ ls third");
+    press(&mut driver, "o");
+    assert_hides(&driver, "Line one");
+    // `z` folds it too.
+    press(&mut driver, "oz");
+    assert_hides(&driver, "Line one");
+}

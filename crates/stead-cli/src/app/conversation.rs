@@ -5,13 +5,13 @@
 
 use ratatui::layout::Size;
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread_log::Items;
+use stead_protocol::thread_log::{ItemKind, Items};
 
 use super::pointer::WHEEL_LINES;
 use super::{App, Effect, Focus};
 use crate::render;
 use crate::render::conversation::{self, Placed};
-use crate::render::folding::BlockId;
+use crate::render::folding::{BlockId, Level};
 use crate::text::printable;
 
 /// The blocks on the screen, and one or more around them, in rows from the end of the conversation.
@@ -254,11 +254,77 @@ impl App {
         Some(Effect::Copy(id))
     }
 
+    /// Opens every finished Turn, or if they are all open folds them all.
+    pub(super) fn open_or_fold_turns(&mut self) {
+        let turns = conversation::turns(&self.view());
+        let open = turns.iter().any(|(_, open, _)| !open);
+        let cursor = self.block_at_cursor();
+        let screen = self.screen();
+        let row = |id: &BlockId| {
+            let placed = screen.blocks.iter().find(|placed| placed.id == *id)?;
+            Some((id.clone(), screen.row_of(placed).max(0)))
+        };
+        // The cursor's block keeps its row, or else the Turn that it folds into does.
+        let around = cursor.iter().flat_map(|it| it.around.first());
+        let kept = cursor.iter().map(|it| &it.id).chain(around);
+        let kept: Vec<(BlockId, isize)> = kept.filter_map(row).collect();
+        self.keep_open();
+        if let Some(thread) = &mut self.thread {
+            let folds = &mut thread.reading_mut().folds;
+            for (block, _, inside) in &turns {
+                folds.set(block, inside, open);
+            }
+        }
+        if self.view().scroll > 0 {
+            self.keep(&kept);
+        }
+        let height = self.view();
+        let size = self.conversation_size();
+        let is_there = |id| conversation::start_of(&height, size.width, id).is_some();
+        let cursor = kept.iter().map(|(id, _)| id).find(|id| is_there(id));
+        let cursor = cursor.cloned();
+        self.set_cursor(cursor);
+    }
+
+    /// Shows the last activity of the Subagent at the cursor under it, or no longer.
+    pub(super) fn peek(&mut self) {
+        let Some(block) = self.block_at_cursor() else {
+            return;
+        };
+        if !self.is_subagent(&block.id) {
+            return;
+        }
+        let peek = !self.view().folds.is_peeked(&block.id.item);
+        self.set_peek(block.id, peek);
+    }
+
+    fn set_peek(&mut self, block: BlockId, peek: bool) {
+        let screen = self.screen();
+        let placed = screen.blocks.iter().find(|placed| placed.id == block);
+        let row = placed.map_or(0, |placed| screen.row_of(placed).max(0));
+        self.keep_open();
+        if let Some(thread) = &mut self.thread {
+            thread.reading_mut().folds.set_peek(&block.item, peek);
+        }
+        self.keep(&[(block.clone(), row)]);
+        self.set_cursor(Some(block));
+    }
+
+    /// Whether the block is a Subagent's.
+    pub(super) fn is_subagent(&self, block: &BlockId) -> bool {
+        let item = self.view().items.get(&block.item);
+        block.level == Level::Item
+            && item.is_some_and(|item| matches!(item.kind, ItemKind::SubagentStarted { .. }))
+    }
+
     /// Folds what the cursor is in: the block that has it, or else the innermost open one around.
     pub(super) fn fold_around_cursor(&mut self) {
         let Some(mut block) = self.block_at_cursor() else {
             return;
         };
+        if self.view().folds.is_peeked(&block.id.item) && self.is_subagent(&block.id) {
+            return self.set_peek(block.id, false);
+        }
         if block.open == Some(true) {
             self.set_open(block.id, false);
         } else if let Some(outer) = block.around.pop() {

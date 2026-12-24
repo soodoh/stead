@@ -21,7 +21,7 @@ use super::folding::{
 use super::highlight::Colors;
 use super::item_text::item_text;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, plain};
-use super::subagents::Subagent;
+use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown};
 use crate::app::{Hit, ViewState};
@@ -247,6 +247,18 @@ pub(crate) fn match_row(
     Some((placed, row.unwrap_or(0)))
 }
 
+/// The finished Turns that fold, each with whether it is open and the items in it.
+pub(crate) fn turns(view: &ViewState<'_>) -> Vec<(BlockId, bool, Vec<ItemId>)> {
+    let conversation = Conversation::new(view, 0);
+    let (layout, items) = (&conversation.layout, conversation.items);
+    let turns = layout.blocks.iter().filter(|it| it.level == Level::Turn);
+    let turns = turns.filter_map(|block| {
+        let id = conversation.id(block.level, block.at);
+        Some((id, block.open()?, layout.inside(block, items)))
+    });
+    turns.collect()
+}
+
 /// The items in each finished Turn that is open.
 pub(crate) fn open_turns(items: &Items, settings: &Settings, folds: &Folds) -> Vec<Vec<ItemId>> {
     let items = items.as_slice();
@@ -465,17 +477,22 @@ impl<'a> Conversation<'a> {
                 };
                 tool_call(call, output, *status, detail, text_width)
             }
-            BlockKind::Subagent { boxed, .. } => {
+            BlockKind::Subagent { boxed, peek, .. } => {
                 let ended = self.view.folds.ended.get(&item.id).copied();
                 let now = self.view.now;
                 let subagent = Subagent::new(item, self.items, &self.layout, ended, now);
-                subagent.map_or_else(Vec::new, |subagent| {
+                let mut rows = subagent.map_or_else(Vec::new, |subagent| {
                     if *boxed {
                         subagent.card(width)
                     } else {
                         vec![subagent.row(width)]
                     }
-                })
+                });
+                if *peek {
+                    let did = peek_at(item, self.items, &self.layout, settings, text_width);
+                    rows.extend(in_gutter(did));
+                }
+                rows
             }
             BlockKind::Worked { work, open, .. } => {
                 let mut text = "Worked".to_owned();

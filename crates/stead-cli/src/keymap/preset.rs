@@ -156,6 +156,8 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Conversation], "/", Action::Find),
     (&[Context::Conversation], "n", Action::FindNext),
     (&[Context::Conversation], "N", Action::FindPrevious),
+    (&[Context::Conversation], "O", Action::OpenAll),
+    (&[Context::Conversation], "o", Action::Peek),
     (&[Context::Conversation], "y", Action::CopyItem),
     (&[Context::Conversation], "Y", Action::CopyThreadId),
     (&[Context::Conversation], "f", Action::ForkThread),

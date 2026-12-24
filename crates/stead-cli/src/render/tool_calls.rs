@@ -233,12 +233,12 @@ enum Sort {
 }
 
 /// The line down the side of what belongs to a call.
-fn rail() -> Span<'static> {
+pub(super) fn rail() -> Span<'static> {
     "│ ".dim()
 }
 
 /// Says how many lines don't show, if any don't.
-fn more(hidden: usize, which: &str) -> Option<Row> {
+pub(super) fn more(hidden: usize, which: &str) -> Option<Row> {
     let lines = if hidden == 1 { "line" } else { "lines" };
     (hidden > 0).then(|| Line::from(format!("… {hidden} {which} {lines}").dim()).into())
 }
