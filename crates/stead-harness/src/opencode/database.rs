@@ -69,6 +69,13 @@ struct MessageRow {
     kind: Option<String>,
 }
 
+impl MessageRow {
+    /// What 1.x and 2.x's import order a session's messages by.
+    fn place(&self) -> (i64, &str) {
+        (self.created, &self.id)
+    }
+}
+
 /// The parts of one message: when the last of them changed, and each one's data.
 type Parts = (i64, Vec<String>);
 
@@ -80,6 +87,9 @@ pub(super) struct Message {
     pub(super) updated: i64,
     /// Whether 1.x wrote it and its row is still there.
     pub(super) by_v1: bool,
+    /// Whether a revert took back what came after it. opencode only makes one in a session that
+    /// nothing runs in, so the run this is part of is over.
+    pub(super) reverted_after: bool,
     pub(super) body: Body,
 }
 
@@ -154,6 +164,15 @@ impl V1End {
     fn of(ended: Option<i64>) -> Self {
         ended.map_or(Self::Unrecorded, |_| Self::Recorded)
     }
+}
+
+/// What 1.x's rows hold of an imported session's history and 2.x's table doesn't.
+#[derive(Default)]
+struct OnlyInV1 {
+    /// What 2.x's import left out and the reader gets back, with its parts, in order.
+    dropped: Vec<(MessageRow, Parts)>,
+    /// The first message that a revert in 2.x deleted.
+    reverted_from: Option<MessageRow>,
 }
 
 /// What 1.x's rows keep of a message that 2.x imported from them, and 2.x's row leaves out.
@@ -458,12 +477,6 @@ impl<'a> Database<'a> {
 
         let mut parts_of = self.parts(parts, params![session.id])?;
 
-        let mut v1_rows = if session.is_v1 {
-            BTreeMap::new()
-        } else {
-            self.v1_rows(session)?
-        };
-
         let mut rows = self.rows(messages, params![session.id], |row| {
             Ok(MessageRow {
                 id: row.get(0)?,
@@ -474,20 +487,31 @@ impl<'a> Database<'a> {
                 kind: row.get(5)?,
             })
         })?;
+        let mut v1_rows = BTreeMap::new();
+        // The index in `rows` of what comes after the messages that a committed revert deleted.
+        let mut reverted_at = None;
         if !session.is_v1 {
-            for (row, parts) in self.dropped_by_import(session, &rows)? {
+            let OnlyInV1 {
+                dropped,
+                reverted_from,
+            } = self.only_in_v1(session, &rows)?;
+            let insertion_index = |rows: &[MessageRow], row: &MessageRow| {
+                let at = rows.iter().position(|other| other.place() > row.place());
+                at.unwrap_or(rows.len())
+            };
+            for (row, parts) in dropped {
                 parts_of.insert(row.id.clone(), parts);
-                // The import keeps 1.x's order, by when a message was made.
-                let at = rows
-                    .iter()
-                    .position(|other| (other.created, &other.id) > (row.created, &row.id));
-                rows.insert(at.unwrap_or(rows.len()), row);
+                rows.insert(insertion_index(&rows, &row), row);
             }
+            reverted_at = reverted_from
+                .as_ref()
+                .map(|from| insertion_index(&rows, from));
+            v1_rows = self.v1_rows(session, reverted_from.as_ref().map(|from| from.id.as_str()))?;
         }
-        let mut messages = Vec::new();
+        let mut messages: Vec<Message> = Vec::new();
         // The 1.x requests so far for a compaction that the user asked for.
         let mut asked_compactions = BTreeSet::new();
-        for (index, row) in (0..).zip(rows) {
+        for (index, row) in rows.into_iter().enumerate() {
             let MessageRow {
                 id,
                 seq,
@@ -497,6 +521,9 @@ impl<'a> Database<'a> {
                 kind,
             } = row;
             if session.revert.as_deref() == Some(id.as_str()) {
+                if let Some(last) = messages.last_mut() {
+                    last.reverted_after = true;
+                }
                 break;
             }
             let (parts_updated, parts) = parts_of.remove(&id).unwrap_or_default();
@@ -532,7 +559,7 @@ impl<'a> Database<'a> {
                     } else {
                         v1_body(data, parts)
                     };
-                    (index, body)
+                    (i64::try_from(index).unwrap_or(i64::MAX), body)
                 }
                 // What the import dropped. A step of it that stopped opencode reads as an
                 // imported one does.
@@ -552,6 +579,7 @@ impl<'a> Database<'a> {
                 created,
                 updated: updated.max(parts_updated),
                 by_v1: session.is_v1 || v1_row.is_some(),
+                reverted_after: reverted_at == Some(index + 1),
                 body,
             });
         }
@@ -564,8 +592,12 @@ impl<'a> Database<'a> {
     /// What 1.x's rows keep of each message of an imported session, by message id. 2.x keeps those
     /// rows, and its import leaves some of what they say out of its own. It dates a step's end
     /// from when its row was last written, which for a copy that a 1.x fork made is when it
-    /// forked.
-    fn v1_rows(&self, session: &Session) -> Result<BTreeMap<String, V1Row>, ReaderError> {
+    /// forked. `reverted_from` is the first message that a revert in 2.x deleted.
+    fn v1_rows(
+        &self,
+        session: &Session,
+        reverted_from: Option<&str>,
+    ) -> Result<BTreeMap<String, V1Row>, ReaderError> {
         if !self.has_v1 {
             return Ok(BTreeMap::new());
         }
@@ -637,6 +669,10 @@ impl<'a> Database<'a> {
         let mut after_overflow = BTreeMap::new();
         let mut last_step = None;
         for (id, _, is_step, _) in &messages {
+            // A revert, committed or staged, takes back every compaction asked for from there on.
+            if [reverted_from, session.revert.as_deref()].contains(&Some(id.as_str())) {
+                break;
+            }
             if *is_step {
                 last_step = Some(id);
             } else if let Some(compaction) = compactions.remove(id)
@@ -679,20 +715,21 @@ impl<'a> Database<'a> {
         Ok(parts_of)
     }
 
-    /// What 2.x's import left out of an imported session's history, as 1.x's rows with their
-    /// parts, in order: a message that holds only a subtask, as a command such as `/review` sends
-    /// it, and the step that called `task` for it. `imported` is what 2.x's table holds.
+    /// What only 1.x's rows hold of an imported session's history. `imported` is what 2.x's table
+    /// holds. 2.x's import drops a message that holds only a subtask, as a command such as
+    /// `/review` sends it, and the step that called `task` for it.
     ///
     /// 2.x's revert deletes its own rows and leaves 1.x's. It takes all of a session from one
     /// message on, so a row counts as dropped by the import only if 2.x still has the message
-    /// before it that the import keeps, if there is one.
-    fn dropped_by_import(
+    /// before it that the import keeps, if there is one. One that the import keeps and 2.x no
+    /// longer has shows where the revert started.
+    fn only_in_v1(
         &self,
         session: &Session,
         imported: &[MessageRow],
-    ) -> Result<Vec<(MessageRow, Parts)>, ReaderError> {
+    ) -> Result<OnlyInV1, ReaderError> {
         if !self.has_v1 {
-            return Ok(Vec::new());
+            return Ok(OnlyInV1::default());
         }
         let mut commands = BTreeSet::new();
         let mut compactions = BTreeSet::new();
@@ -708,9 +745,6 @@ impl<'a> Database<'a> {
             } else {
                 compactions.insert(message);
             }
-        }
-        if commands.is_empty() {
-            return Ok(Vec::new());
         }
 
         let ids = Value::from_iter(commands.iter().cloned()).to_string();
@@ -740,31 +774,37 @@ impl<'a> Database<'a> {
 
         let kept: BTreeSet<&str> = imported.iter().map(|row| row.id.as_str()).collect();
         let mut dropped = Vec::new();
-        // Whether 2.x still has the last message so far that the import keeps. Nothing comes
-        // before one that opened the session, and no revert can start at a dropped row.
-        let mut survives = true;
+        // The first message so far that the import keeps and 2.x has lost, with none after it that
+        // 2.x still has. No revert can start at a dropped row.
+        let mut reverted_from = None;
         for row in rows {
             // The import skips what it can't read.
             let data: Value = serde_json::from_str(&row.data).unwrap_or_default();
             let parts = parts_of.get(&row.id).map(|(_, parts)| parts.as_slice());
             if is_dropped(&row.id, &data, parts.unwrap_or_default(), &commands) {
-                if survives {
+                if reverted_from.is_none() {
                     let (updated, mut parts) = parts_of.remove(&row.id).unwrap_or_default();
                     parts.retain(|part| serde_json::from_str::<Value>(part).is_ok());
                     dropped.push((row, (updated, parts)));
                 }
                 continue;
             }
-            let is_kept = kept.contains(row.id.as_str());
+            if kept.contains(row.id.as_str()) {
+                reverted_from = None;
+                continue;
+            }
             // A row that the import never made says nothing of a revert: one for a message it
             // can't read, for a compaction's summary, or for a request whose compaction failed.
             let never_made =
                 data.is_null() || data["summary"] == true || compactions.contains(&row.id);
-            if is_kept || !never_made {
-                survives = is_kept;
+            if !never_made && reverted_from.is_none() {
+                reverted_from = Some(row);
             }
         }
-        Ok(dropped)
+        Ok(OnlyInV1 {
+            dropped,
+            reverted_from,
+        })
     }
 
     /// The place of a message in its 2.x session, if the session still has it.
