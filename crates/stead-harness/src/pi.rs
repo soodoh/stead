@@ -969,16 +969,21 @@ impl PiAdapter {
         };
         let open = &self.dialogs[at];
         let answer = match answers {
-            Some(answers) => open.dialog.answer(&open.id, answers),
-            None => Some(wire::cancel_dialog(&open.id)),
+            Some(answers) => self
+                .check_answers(request_id, answers)
+                .map(|()| open.dialog.answer(&open.id, answers)),
+            None => Ok(Some(wire::cancel_dialog(&open.id))),
         };
-        if let Some(answer) = answer {
-            self.dialogs.remove(at);
-            self.write(command_id, &answer);
-        } else {
-            let text = "That answer doesn't fit pi's question, which is still open.";
-            self.notice(NoticeLevel::Warning, text);
-        }
+        let problem = match answer {
+            Ok(Some(answer)) => {
+                self.dialogs.remove(at);
+                return self.write(command_id, &answer);
+            }
+            Ok(None) => "it doesn't fit the dialog".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        let text = format!("pi didn't get that answer and still waits: {problem}.");
+        self.notice(NoticeLevel::Warning, text);
     }
 
     fn withdraw_dialog(&mut self, id: &str) {

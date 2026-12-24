@@ -105,7 +105,7 @@ fn decode_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     json::get(row, 0)
 }
 
-/// SQLite's integers are signed. No log or spool reaches a seq past them.
+/// SQLite's integers are signed. No log, spool or index reaches a seq past them.
 pub(super) fn to_sql(seq: u64) -> i64 {
     i64::try_from(seq).unwrap_or(i64::MAX)
 }

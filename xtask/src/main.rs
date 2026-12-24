@@ -5,6 +5,7 @@ mod gen_ts;
 mod record;
 mod record_copilot;
 mod record_opencode;
+mod scripted_model;
 mod scrub;
 
 use std::path::{Path, PathBuf};

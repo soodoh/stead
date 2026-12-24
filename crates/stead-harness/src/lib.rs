@@ -80,8 +80,8 @@ pub use reader::{
     SessionReader,
 };
 pub use request::{
-    ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer, QuestionId,
-    QuestionOption, RequestId,
+    AnswerError, ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer,
+    QuestionDefault, QuestionId, QuestionOption, RequestId, check_answers,
 };
 pub use time::Timestamp;
 pub use version_notice::{SessionVersionNotice, UntestedHarnessNotice};

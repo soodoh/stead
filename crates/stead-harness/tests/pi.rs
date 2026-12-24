@@ -19,7 +19,7 @@ use stead_harness::launch::{
     OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
 };
 use stead_harness::pi::PiAdapter;
-use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
+use stead_harness::request::{AnswerError, OptionId, QuestionAnswer, QuestionId, RequestId};
 
 const SESSION: &str = "7d0c9f5e-3f0b-4c62-9d0e-5a1c8d2b7f11";
 const EXTENSION_FLAGS: [&str; 2] = ["--extension", "/state/pi/stead.ts"];
@@ -2371,6 +2371,46 @@ fn an_answer_that_fits_no_open_dialog_is_not_sent() {
         ));
     }
     assert_eq!(adapter.open_requests().len(), 1);
+}
+
+#[test]
+fn a_select_without_options_can_only_be_dismissed() {
+    let mut adapter = in_turn();
+    let select = json!({"title": "Color?", "options": []});
+    feed(&mut adapter, &[dialog("d1", "select", &select)]);
+    let _ = adapter.drain_outputs();
+    let request_id = RequestId::new("d1");
+    for (text, error) in [
+        (
+            Some("red"),
+            AnswerError::FreeTextNotAllowed {
+                question_id: QuestionId::new("answer"),
+            },
+        ),
+        (
+            None,
+            AnswerError::Required {
+                question_id: QuestionId::new("answer"),
+            },
+        ),
+    ] {
+        let CommandBody::AnswerQuestion { answers, .. } = answer("d1", None, text) else {
+            unreachable!()
+        };
+        assert_eq!(adapter.check_answers(&request_id, &answers), Err(error));
+        let answer = Command::new(CommandId::new("cmd-2"), answer("d1", None, text));
+        adapter.handle_command(answer);
+        let events = events(&mut adapter);
+        assert!(matches!(
+            events[..],
+            [Event {
+                kind: EventKind::Notice { .. },
+                ..
+            }]
+        ));
+    }
+    let dismiss = CommandBody::DismissQuestion { request_id };
+    assert_eq!(send(&mut adapter, "cmd-3", dismiss).len(), 1);
 }
 
 #[test]

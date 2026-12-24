@@ -53,7 +53,7 @@ All of these are **[docs]**.
 ### Questions and approvals
 
 - Questions arrive as `can_use_tool` requests for `AskUserQuestion`: 1 to 4 questions, each with 2 to 4 options. Subagents can't ask them. **[docs]**
-- Option previews are off by default. `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` turns them on, as read in the Agent SDK's code but not run. **[docs]**
+- `AskUserQuestion` always takes a `preview` on an option, but only tells the model when to give one, and in which format, if `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` is `markdown` or `html`. Without it a model may still send one unprompted. With it, the tool tells the model that a multi-select question can't have previews. **[tested]** 2.1.348. The Agent SDK sets it from `toolConfig.askUserQuestion.previewFormat`. **[docs]** SDK 0.3.348
 - An unanswered question is `skipped`, `replied_in_chat` or `dismissed`, but only when the session lists `ask_user_question_unanswered_v1`. **[docs]**
 - A background Subagent can ask for approval after its parent has replied, when no Turn is running. **[T3]**
 - The message of a denied `can_use_tool` reads as an error from the tool, which Claude ignores as the user's wish, unless it is worded like Claude Code's own rejection ("The user doesn't want to proceed with this tool use…"). **[tested]** 2.1.348
@@ -99,6 +99,19 @@ All of these are **[docs]**.
 - **Steering:** when pi resizes an image, it adds a note to the message's text, so the text no longer equals what was sent. **[tested]** 1.10.0
 - **Steering:** `clear_queue` returns only text, and drops an extension's queued custom messages (`pi.sendMessage`) without returning them. **[docs]** 1.10.0
 - **Compaction:** pi refuses a prompt while it compacts. Keep the message and send it again. **[T3]** 1.4.0
+
+## Copilot
+
+Seen in the session files of Copilot CLI 1.0.129, with a scripted model. The scripted `cargo xtask record-harness copilot` scenarios record the offline run, the queued message, the cut-off reply and the `subagentStop` hook again. The rest came from one-off runs.
+
+- **Offline:** `COPILOT_OFFLINE=true` with `COPILOT_PROVIDER_BASE_URL` needs no login. A session of the `--headless` server ignores the latter and takes its provider from `session.create`'s `inference`. **[tested]** 1.0.129
+- **Turns:** `assistant.turn_start` and `turn_end` frame one call of the model. `turnId` counts them from `"0"` for each message, and from `"0"` again when Copilot wakes the agent for finished background work, after a `system.notification`. **[tested]** 1.0.129
+- **Turns:** after a reply that the output limit cuts off, Copilot calls the model again with the next `turnId`, and logs no `user.message` for its request to continue. A cut-off call of only reasoning logs no `assistant.message`. After a few cut-offs in a row (three, in these runs) Copilot stops with no `session.error`, and the last call logs an `assistant.message` even if it holds only reasoning. **[tested]** 1.0.129
+- **Turns:** a reply of only reasoning that wasn't cut off ends the Turn. **[tested]** 1.0.129
+- **Background work:** a background Subagent that has finished gets a second `subagent.completed`, with `cancelled: true`, when its session shuts down. **[tested]** 1.0.129
+- **Steering:** a queued message is still delivered after a model call fails for good, with `delivery: "queued"`. So is one sent to steer that call (`mode: "immediate"`), whose reply's `originatingMessageId` then names the failed message. **[tested]** 1.0.129
+- **Hooks:** an `agentStop` hook that blocks has its reason logged as a `user.message` with that `content` and `delivery: "queued"`. It doesn't run after a fatal `session.error`. **[tested]** 1.0.129
+- **Hooks:** a `subagentStop` hook that blocks has its reason logged as a `user.message` of the Subagent with `source: "system"` and empty `content`; the reason is in `transformedContent`. Its `hook.start` and `hook.end` carry no `agentId`. **[tested]** 1.0.129
 
 ## agy (Antigravity)
 

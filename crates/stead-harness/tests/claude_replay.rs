@@ -12,16 +12,18 @@ use stead_harness::command::{CommandId, ContentBlock};
 use stead_harness::event::{
     Event, EventKind, NativeSessionId, PlanContent, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
 };
+use stead_harness::request::QuestionOption;
 
 use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
 
-const SCENARIOS: [&str; 17] = [
+const SCENARIOS: [&str; 18] = [
     "approvals",
     "attachments",
     "compact",
     "goal",
     "interrupt",
     "plan_mode",
+    "question_previews",
     "questions",
     "resume",
     "settings",
@@ -344,6 +346,30 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                     [vec!["cmd-1"], vec!["cmd-3", "cmd-5"]],
                     "{name}"
                 );
+            }
+            "question_previews" => {
+                let options: Vec<&QuestionOption> = events
+                    .iter()
+                    .filter_map(|e| match &e.kind {
+                        EventKind::QuestionAsked { questions, .. } => Some(questions),
+                        _ => None,
+                    })
+                    .flatten()
+                    .flat_map(|question| &question.options)
+                    .collect();
+                let [python, rust] = options.as_slice() else {
+                    panic!("{name}: expected two options, got {options:?}");
+                };
+                for (option, code) in [(python, "print("), (rust, "println!")] {
+                    let preview = option.preview.as_deref().unwrap_or_default();
+                    assert!(preview.contains(code), "{name}: {option:?}");
+                    // Claude writes HTML instead when the launch asks for that.
+                    assert!(!preview.contains("<pre"), "{name}: {option:?}");
+                }
+                // It names the format that only the launch could have told it.
+                let reply = assistant_text(&events).to_lowercase();
+                assert!(reply.contains("markdown"), "{name}: {reply:?}");
+                assert!(reply.contains("rust"), "{name}: {reply:?}");
             }
             "plan_mode" => {
                 let plans: Vec<&str> = events
