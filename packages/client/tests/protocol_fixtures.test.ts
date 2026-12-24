@@ -63,11 +63,14 @@ describe("protocol fixtures (client mode)", () => {
 		}
 	});
 
-	test("skips no required M1 fixture", () => {
+	test("skips no required fixture", () => {
 		const required = [
 			"auth/local_auth_not_allowed.jsonl",
 			"dedupe/expires_after_24h.jsonl",
 			"dedupe/resend_after_reconnect.jsonl",
+			"fold/item_kinds.jsonl",
+			"fold/patches.jsonl",
+			"fold/rewind.jsonl",
 			"requests/missing_client_request_id.jsonl",
 			"requests/ping.jsonl",
 			"resume/cursor_ahead.jsonl",
@@ -82,6 +85,13 @@ describe("protocol fixtures (client mode)", () => {
 			"subscriptions/two_threads.jsonl",
 			"subscriptions/unknown_thread.jsonl",
 			"subscriptions/unsubscribe.jsonl",
+			"tail/epoch_replaced_mid_page.jsonl",
+			"tail/page.jsonl",
+			"tail/page_refused.jsonl",
+			"tail/page_within_budget.jsonl",
+			"tail/patches_outside_the_window.jsonl",
+			"tail/reconnect_mid_page.jsonl",
+			"tail/snapshot.jsonl",
 			"version/build_mismatch.jsonl",
 			"version/build_mismatch_re_exec.jsonl",
 			"version/build_mismatch_same_version.jsonl",
@@ -148,6 +158,17 @@ describe("fixture runner diagnostics", () => {
 		].join("\n");
 		const err = playScriptAgainstClient(parseScript(text));
 		expect(err).toStartWith("line 9: expected the event");
+	});
+
+	test("reports items the client does not hold", () => {
+		const text = [
+			SETUP,
+			'{"step":"action","action":{"type":"subscribe","thread_id":"t"}}',
+			'{"step":"client","frame":{"type":"request","id":1,"body":{"type":"subscribe","subscription_id":1,"stream":{"type":"thread_log","thread_id":"t"}}}}',
+			'{"step":"client_thread_log","subscription_id":1,"items":[{"id":"a"}]}',
+		].join("\n");
+		const err = playScriptAgainstClient(parseScript(text));
+		expect(err).toStartWith("line 8: expected the client to hold");
 	});
 
 	test("reports a client frame the script does not expect", () => {

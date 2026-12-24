@@ -75,13 +75,22 @@ impl Mapper {
     fn event(&mut self, record: &Record, event: &Value) {
         match turn_boundary(event) {
             Some(TurnBoundary::Start) => {
+                // Codex never ended the open Turn, as when its process died.
+                if self.in_turn {
+                    let outcome = TurnOutcome::Interrupted;
+                    self.emit(record, EventKind::TurnFinished { outcome });
+                }
                 self.turns.push((self.events.len(), record.ordinal));
                 self.in_turn = true;
                 return self.emit(record, EventKind::TurnStarted);
             }
             Some(TurnBoundary::End(outcome)) => {
-                self.in_turn = false;
-                return self.emit(record, EventKind::TurnFinished { outcome });
+                // A fork made in the middle of a Turn can say that the Turn was aborted without
+                // showing it.
+                if std::mem::take(&mut self.in_turn) {
+                    self.emit(record, EventKind::TurnFinished { outcome });
+                }
+                return;
             }
             None => {}
         }
@@ -363,12 +372,34 @@ fn failed_call(record: &Record) -> Option<String> {
     failed.then(|| id.as_str().map(str::to_owned))?
 }
 
-/// A Subagent as its parent's events show it: that it started, its conversation in its scope
-/// and, once its last Turn is over, how it ended.
+/// A Subagent's conversation: its events in its scope, without Turns, which a Subagent has
+/// none of. Those of its own Subagents keep their scopes.
+pub(super) fn scoped(events: Vec<SessionEvent>, scope: &SubagentScope) -> Vec<SessionEvent> {
+    events
+        .into_iter()
+        .filter_map(|mut event| {
+            if event.event.scope.is_none() {
+                if matches!(
+                    event.event.kind,
+                    EventKind::TurnStarted | EventKind::TurnFinished { .. }
+                ) {
+                    return None;
+                }
+                event.event.scope = Some(scope.clone());
+            }
+            Some(event)
+        })
+        .collect()
+}
+
+/// A Subagent as its parent's events show it: that it started and, once its last Turn is over,
+/// how it ended. `conversation` is between them, unless the Subagent is `listed` as a session of
+/// its own, which holds it instead.
 pub(super) fn subagent(
     spawn: Option<Spawn>,
     child: &Rollout,
     conversation: Vec<SessionEvent>,
+    listed: bool,
 ) -> Vec<SessionEvent> {
     let id = &child.meta.id;
     let scope = SubagentScope::new(id);
@@ -398,29 +429,18 @@ pub(super) fn subagent(
     };
     let mut events = vec![SessionEvent {
         timestamp: child.meta.created_at,
-        event: Event::new(started).with_anchor(anchor(&child.meta.started_at)),
+        event: Event::new(started).with_anchor(anchor(&child.meta.first_place)),
     }];
-    for mut event in conversation {
-        // The Turns of a Subagent are not the Thread's.
-        let own = event.event.scope.is_none();
-        if own
-            && matches!(
-                event.event.kind,
-                EventKind::TurnStarted | EventKind::TurnFinished { .. }
-            )
-        {
-            continue;
+    if !listed {
+        for mut event in scoped(conversation, &scope) {
+            // A Subagent's Subagent already has its own id in its anchors.
+            if let Some(anchor) = &mut event.event.anchor
+                && !anchor.value.contains('/')
+            {
+                anchor.value = format!("{id}/{}", anchor.value);
+            }
+            events.push(event);
         }
-        if own {
-            event.event.scope = Some(scope.clone());
-        }
-        // A Subagent's Subagent already has its own id in its anchors.
-        if let Some(anchor) = &mut event.event.anchor
-            && !anchor.value.contains('/')
-        {
-            anchor.value = format!("{id}/{}", anchor.value);
-        }
-        events.push(event);
     }
     if let Some((record, outcome, result)) = ending(&child.records) {
         let finished = EventKind::SubagentFinished {

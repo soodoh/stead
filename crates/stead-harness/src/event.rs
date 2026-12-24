@@ -55,9 +55,11 @@ pub enum AnchorKind {
     AgyStepIndex,
     /// An ACP v2 message identifier.
     AcpMessageId,
+    /// An opencode message identifier, as in its database.
+    OpencodeMessageId,
     /// The place of a record in a Codex rollout: its ordinal, or its line number where Codex
     /// numbers no records. A revert's records have its rollout's id before it, and a
-    /// Subagent's records have the Subagent's session id before that.
+    /// Subagent's records read in its parent have the Subagent's session id before that.
     CodexOrdinal,
 }
 
@@ -102,6 +104,11 @@ impl Anchor {
     /// Creates a [`AnchorKind::AcpMessageId`] anchor.
     pub fn acp_message_id(value: impl Into<String>) -> Self {
         Self::new(AnchorKind::AcpMessageId, value)
+    }
+
+    /// Creates a [`AnchorKind::OpencodeMessageId`] anchor.
+    pub fn opencode_message_id(value: impl Into<String>) -> Self {
+        Self::new(AnchorKind::OpencodeMessageId, value)
     }
 }
 
@@ -222,10 +229,10 @@ pub enum TodoStatus {
 pub enum SwitchCause {
     /// A [`FreshSession`](crate::command::CommandBody::FreshSession) command.
     FreshSession,
-    /// The user moved to another session in the Harness's own TUI during a Takeover.
-    Takeover,
     /// A native Fork: `from` is the parent Thread's session and `to` the new Thread's.
     Fork,
+    /// The Harness moved by itself while Steady drives it, such as for a pi extension's command.
+    Harness,
 }
 
 /// How serious a [`Notice`](EventKind::Notice) is.

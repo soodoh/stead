@@ -49,6 +49,8 @@ impl RolloutFile {
 pub(super) struct Index {
     /// The current rollout of each session under `sessions/`.
     pub(super) sessions: BTreeMap<String, RolloutFile>,
+    /// The current rollout of each session that is only under `archived_sessions/`.
+    pub(super) archived: BTreeMap<String, RolloutFile>,
     /// Every rollout, the archived ones included, by its own id.
     pub(super) rollouts: BTreeMap<String, RolloutFile>,
 }
@@ -56,20 +58,32 @@ pub(super) struct Index {
 impl Index {
     pub(super) fn scan(home: &Path) -> Result<Self, ReaderError> {
         let mut rollouts = BTreeMap::new();
-        for file in walk(&home.join("archived_sessions"))? {
-            rollouts.insert(file.rollout_id.clone(), file);
-        }
-        let mut sessions: BTreeMap<String, RolloutFile> = BTreeMap::new();
-        for file in walk(&home.join("sessions"))? {
-            let newest = sessions.get(&file.session_id).is_none_or(|known| {
-                (&file.stamp, &file.rollout_id) > (&known.stamp, &known.rollout_id)
-            });
-            if newest {
-                sessions.insert(file.session_id.clone(), file.clone());
+        let mut current = |dir: &str| -> Result<BTreeMap<String, RolloutFile>, ReaderError> {
+            let mut sessions: BTreeMap<String, RolloutFile> = BTreeMap::new();
+            for file in walk(&home.join(dir))? {
+                let newest = sessions.get(&file.session_id).is_none_or(|known| {
+                    (&file.stamp, &file.rollout_id) > (&known.stamp, &known.rollout_id)
+                });
+                if newest {
+                    sessions.insert(file.session_id.clone(), file.clone());
+                }
+                rollouts.insert(file.rollout_id.clone(), file);
             }
-            rollouts.insert(file.rollout_id.clone(), file);
-        }
-        Ok(Self { sessions, rollouts })
+            Ok(sessions)
+        };
+        let mut archived = current("archived_sessions")?;
+        let sessions = current("sessions")?;
+        archived.retain(|id, _| !sessions.contains_key(id));
+        Ok(Self {
+            sessions,
+            archived,
+            rollouts,
+        })
+    }
+
+    /// The current rollout of the session `id`, archived or not.
+    pub(super) fn file(&self, id: &str) -> Option<&RolloutFile> {
+        self.sessions.get(id).or_else(|| self.archived.get(id))
     }
 }
 

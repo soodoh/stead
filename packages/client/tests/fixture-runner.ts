@@ -46,7 +46,13 @@ export type FixtureAction =
 			body: unknown;
 			client_request_id?: UuidV7;
 	  }
-	| { type: "subscribe"; thread_id: ThreadId; cursor?: Cursor }
+	| {
+			type: "subscribe";
+			thread_id: ThreadId;
+			cursor?: Cursor;
+			tail?: number;
+	  }
+	| { type: "load_older"; subscription_id: SubscriptionId; limit: number }
 	| { type: "unsubscribe"; subscription_id: SubscriptionId }
 	| { type: "attach_terminal"; terminal_id: TerminalId; size: TerminalSize }
 	| {
@@ -76,6 +82,11 @@ export type FixtureStep =
 	| { step: "terminal_output"; terminal_id: TerminalId; bytes: string }
 	| { step: "other_view_resizes"; terminal_id: TerminalId; size: TerminalSize }
 	| { step: "client_event"; event: unknown }
+	| {
+			step: "client_thread_log";
+			subscription_id: SubscriptionId;
+			items: unknown[];
+	  }
 	| { step: "action"; action: FixtureAction };
 
 export interface FixtureScript {
@@ -94,6 +105,7 @@ const KNOWN_STEPS = new Set([
 	"terminal_output",
 	"other_view_resizes",
 	"client_event",
+	"client_thread_log",
 	"action",
 ]);
 
@@ -102,6 +114,7 @@ const KNOWN_ACTIONS = new Set([
 	"advance_clock",
 	"request",
 	"subscribe",
+	"load_older",
 	"unsubscribe",
 	"attach_terminal",
 	"terminal_input",
@@ -275,6 +288,13 @@ export function playScriptAgainstClient(
 					}
 					break;
 				}
+				case "client_thread_log": {
+					const held = client.threadLog(step.subscription_id)?.items;
+					if (!Bun.deepEquals(held, step.items, true)) {
+						return `line ${line}: expected the client to hold ${JSON.stringify(step.items)}, but it holds ${JSON.stringify(held)}`;
+					}
+					break;
+				}
 				case "action": {
 					switch (step.action.type) {
 						case "drop_transport": {
@@ -296,14 +316,23 @@ export function playScriptAgainstClient(
 							break;
 						}
 						case "subscribe": {
-							client.subscribeThreadLog(
-								step.action.thread_id,
-								step.action.cursor ?? null,
-							);
+							const { thread_id, cursor, tail } = step.action;
+							if (tail === undefined) {
+								client.subscribeThreadLog(thread_id, cursor ?? null);
+								break;
+							}
+							if (cursor !== undefined) {
+								return `line ${line}: the client subscribes from a cursor or to a tail, not both`;
+							}
+							client.subscribeThreadLogTail(thread_id, tail);
 							break;
 						}
 						case "unsubscribe": {
 							client.unsubscribe(step.action.subscription_id);
+							break;
+						}
+						case "load_older": {
+							client.loadOlder(step.action.subscription_id, step.action.limit);
 							break;
 						}
 						case "attach_terminal":

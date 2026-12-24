@@ -12,7 +12,6 @@
 //! input is complete, with their anchor from the start.
 
 mod launch;
-mod lines;
 mod tools;
 mod wire;
 
@@ -22,16 +21,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::{Adapter, AdapterOutput, ClockTick, OutputStream, StateBlob, StateError};
+use crate::blocks::BlockKind;
 use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
 use crate::command::{Command, CommandBody, CommandId};
 use crate::event::{
-    Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope,
-    ToolCallId, ToolCallStatus, TurnOutcome,
+    Anchor, Event, EventKind, NativeSessionId, NoticeLevel, SubagentScope, ToolCallId,
+    ToolCallStatus, TurnOutcome,
 };
+use crate::jsonl::{self, LineBuffer};
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
 use crate::tool_output::output_text;
-
-use lines::LineBuffer;
 
 /// Drives one Claude Code process.
 ///
@@ -97,50 +96,6 @@ struct OpenCall {
     call_id: ToolCallId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum BlockKind {
-    Text,
-    Thinking,
-}
-
-impl BlockKind {
-    fn started(self, id: &str) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantMessageStarted {
-                message_id: MessageId::new(id),
-            },
-            Self::Thinking => EventKind::ReasoningStarted {
-                reasoning_id: ReasoningId::new(id),
-            },
-        }
-    }
-
-    fn delta(self, id: &str, delta: String) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantTextDelta {
-                message_id: MessageId::new(id),
-                delta,
-            },
-            Self::Thinking => EventKind::ReasoningDelta {
-                reasoning_id: ReasoningId::new(id),
-                delta,
-            },
-        }
-    }
-
-    fn finished(self, id: &str) -> EventKind {
-        match self {
-            Self::Text => EventKind::AssistantMessageFinished {
-                message_id: MessageId::new(id),
-            },
-            Self::Thinking => EventKind::ReasoningFinished {
-                reasoning_id: ReasoningId::new(id),
-            },
-        }
-    }
-}
-
 impl ClaudeAdapter {
     /// Creates the adapter for one Claude process, which starts or resumes `session_id`.
     ///
@@ -169,7 +124,7 @@ impl ClaudeAdapter {
     fn control_request(&mut self, request: ControlRequest) -> Vec<u8> {
         self.requests_sent += 1;
         let request_id = format!("stead-{}", self.requests_sent);
-        let bytes = wire::line(&wire::control_request(&request_id, request.subtype()));
+        let bytes = jsonl::line(&wire::control_request(&request_id, request.subtype()));
         self.pending_requests.insert(request_id, request);
         bytes
     }
@@ -197,7 +152,7 @@ impl ClaudeAdapter {
         if line.is_empty() {
             return;
         }
-        let Some(raw) = wire::parse(line) else {
+        let Some(raw) = jsonl::parse(line) else {
             let text = String::from_utf8_lossy(line).into_owned();
             return self.emit_unrecognized(None, Value::String(text));
         };
@@ -221,7 +176,7 @@ impl ClaudeAdapter {
             wire::Message::ControlRequest { request_id } => {
                 // At full access Claude has nothing to ask. If it does anyway, it would wait
                 // for an answer forever.
-                let refusal = wire::line(&wire::control_refusal(&request_id));
+                let refusal = jsonl::line(&wire::control_refusal(&request_id));
                 self.outputs
                     .push_back(AdapterOutput::write_protocol(refusal));
                 self.emit_unrecognized(wire::wire_type(&raw), raw);
@@ -594,7 +549,7 @@ impl Adapter for ClaudeAdapter {
         let bytes = match command.body {
             CommandBody::Prompt { content } => {
                 let uuid = wire::prompt_uuid(&command.id);
-                let bytes = wire::line(&wire::prompt(&uuid, &content));
+                let bytes = jsonl::line(&wire::prompt(&uuid, &content));
                 self.pending_prompts.insert(uuid, command.id.clone());
                 bytes
             }

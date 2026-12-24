@@ -11,7 +11,7 @@ use crate::script::{Action, Script, Step};
 use crate::transport::{self, Received, ServerEnd};
 
 /// How long the runner waits for a frame or an event the script expects.
-const EXPECTED_WITHIN: Duration = Duration::from_secs(10);
+const EXPECTED_WITHIN: Duration = Duration::from_secs(25);
 /// How long the runner waits, after the last step, for anything the script doesn't expect.
 const QUIET_FOR: Duration = Duration::from_millis(50);
 
@@ -86,6 +86,18 @@ pub fn run(script: &Script) -> Result<(), String> {
                     ));
                 }
             },
+            Step::ClientThreadLog {
+                subscription_id,
+                items,
+            } => {
+                let held = client.thread_log(*subscription_id).map(|(_, items)| items);
+                let held = serde_json::to_value(held).unwrap();
+                if &held != items {
+                    return Err(format!(
+                        "line {line}: expected the client to hold {items}, but it holds {held}"
+                    ));
+                }
+            }
             Step::Action {
                 action:
                     Action::Request {
@@ -98,10 +110,32 @@ pub fn run(script: &Script) -> Result<(), String> {
                 client.request_with_client_request_id(body, *client_request_id);
             }
             Step::Action {
-                action: Action::Subscribe { thread_id, cursor },
+                action:
+                    Action::Subscribe {
+                        thread_id,
+                        cursor,
+                        tail,
+                    },
             } => {
-                client.subscribe_thread_log(thread_id.clone(), *cursor);
+                match (cursor, tail) {
+                    (_, None) => client.subscribe_thread_log(thread_id.clone(), *cursor),
+                    (None, Some(tail)) => {
+                        client.subscribe_thread_log_tail(thread_id.clone(), *tail)
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "line {line}: the client subscribes from a cursor or to a tail, not both"
+                        ));
+                    }
+                };
             }
+            Step::Action {
+                action:
+                    Action::LoadOlder {
+                        subscription_id,
+                        limit,
+                    },
+            } => client.load_older(*subscription_id, *limit),
             Step::Action {
                 action: Action::Unsubscribe { subscription_id },
             } => client.unsubscribe(*subscription_id),

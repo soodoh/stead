@@ -1,0 +1,36 @@
+{
+	"seq": 21,
+	"timestamp": "2026-12-18T09:32:00.000Z",
+	"turn_id": "01KCRT0000TURN000000000001",
+	"body": {
+		"type": "create",
+		"item": {
+			"id": "01KCRT0000ITEM000000000021",
+			"session_index": 0,
+			"origin": "live",
+			"type": "question",
+			"request_id": "req-7f3b",
+			"prompts": [
+				{
+					"header": "Database",
+					"text": "Which database should the tests use?",
+					"choices": [
+						{
+							"label": "SQLite",
+							"description": "In memory, so nothing to install"
+						},
+						{
+							"label": "Postgres"
+						}
+					],
+					"multi_select": false
+				},
+				{
+					"text": "What should the crate be called?",
+					"choices": [],
+					"multi_select": false
+				}
+			]
+		}
+	}
+}

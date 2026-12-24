@@ -1,0 +1,373 @@
+//! The read-only session reader over opencode's SQLite database, for Migration.
+//!
+//! [`OpencodeReader`] is created for opencode's data directory, which holds `opencode.db`:
+//! `~/.local/share/opencode`, or a Harness profile's `$XDG_DATA_HOME/opencode`. It reads both
+//! layouts that opencode has kept there, 1.x's `session`, `message` and `part` tables and 2.x's
+//! `session_v2`, `session_message` and `session_part`. It was tested with 1.19.6 and 2.6.7.
+//! A 2.x database last written by a version before 2.3 lacks a table and columns that the reader
+//! queries, so reading it fails.
+//!
+//! - Anchors are message ids. All events from one message share its id.
+//! - In 1.x, rejecting a permission request without a message, or dismissing a question, stops
+//!   opencode. A step with a call that failed so counts as an answer, and its Turn ends as
+//!   interrupted, also once 2.x has imported it. A prompt sent before that call ended stays in
+//!   the Turn. With `experimental.continue_loop_on_deny`, opencode makes another step instead,
+//!   and the Turn goes on. The database doesn't record that setting, so a read made before the
+//!   next step is stored tells the Turn as ended.
+//! - A session's Subagents are sessions of their own. Reading one gives its conversation, with
+//!   its session id as the scope. Reading the session that started it tells only that it started
+//!   and finished, in the same scope. The finish has the anchor of the Subagent's message that
+//!   ended it. As a Turn stays open, a Subagent whose last message isn't an answer isn't told as
+//!   finished until something else shows that it is over. It is then told as stopped:
+//!   - The last tool call that named it waited for it, and either got its result or never will,
+//!     because opencode died during the call and has since begun another step in that session. A
+//!     call that left it running in the background doesn't count.
+//!   - A prompt in a session above it came after its last message, while it isn't being written.
+//!     Only its own session counts here, not the Subagents under it.
+//! - While a Subagent's session can't be read, its finish is left out, and so is its start
+//!   unless a tool call names it. A Subagent without messages is told only by such a call too.
+//! - A revert that opencode has staged but not carried out takes back the Subagents started from
+//!   its message on: they are neither told nor listed.
+//! - A fork holds copies of the original's messages under new ids. Reading it with the anchor
+//!   of its [`ForkOrigin`] leaves the copies out. opencode 1.x records no forks.
+//! - opencode doesn't say whether a program has a session open, so a session counts as being
+//!   written when a Turn in it is unfinished and it changed in the last hour, or when a Subagent
+//!   under it counts as being written.
+//! - While 2.x is still bringing 1.x's sessions into its own tables, the rest are read from
+//!   1.x's.
+//!
+//! Reading leaves the home as it was: no file in it is created or changed, and opencode is
+//! never kept from writing. What is only in the database's write-ahead log is read too.
+
+mod database;
+mod events;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use self::database::{Database, Message, Session};
+use self::events::{Record, SessionMessages};
+use crate::event::{Anchor, AnchorKind, NativeSessionId, SubagentScope};
+use crate::reader::{
+    DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
+};
+use crate::time::Timestamp;
+
+/// How long a session with an unfinished Turn counts as being written after it last changed.
+const WRITING_WINDOW_MS: i64 = 60 * 60 * 1000;
+
+/// Reads the opencode sessions in one data directory. The module docs say how.
+#[derive(Debug, Clone)]
+pub struct OpencodeReader {
+    home: PathBuf,
+}
+
+impl OpencodeReader {
+    /// Creates a reader for the data directory that holds `opencode.db`.
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self { home: home.into() }
+    }
+}
+
+impl SessionReader for OpencodeReader {
+    fn read(
+        &self,
+        session: &NativeSessionId,
+        after: Option<&Anchor>,
+    ) -> Result<Vec<SessionEvent>, ReaderError> {
+        let found =
+            database::with_database(&self.home, |database| read(database, session, after, now()))?;
+        found.unwrap_or_else(|| Err(ReaderError::SessionNotFound(session.clone())))
+    }
+
+    fn discover(&self) -> Result<Vec<DiscoveredSession>, ReaderError> {
+        let found = database::with_database(&self.home, |database| discover(database, now()))?;
+        found.unwrap_or_else(|| Ok(Vec::new()))
+    }
+}
+
+fn now() -> i64 {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn read(
+    database: &Database,
+    session: &NativeSessionId,
+    after: Option<&Anchor>,
+    now: i64,
+) -> Result<Vec<SessionEvent>, ReaderError> {
+    let sessions = database.sessions()?;
+    let children = children(&sessions);
+    let root = sessions
+        .iter()
+        .find(|found| found.id == session.as_str())
+        .ok_or_else(|| ReaderError::SessionNotFound(session.clone()))?;
+
+    let fork = fork_point(database, &sessions, root)?;
+    let own = database.messages(root)?;
+    let prompted = last_prompt(database, &sessions, root, &own)?;
+    let own = SessionMessages {
+        session: root,
+        being_written: is_being_written(root, &own, now),
+        messages: own,
+        copied_through: fork.as_ref().map(|fork| fork.copied_seq),
+    };
+    let reverted_from = reverted_from(database, root)?;
+    let mut subagents = Vec::new();
+    for &child in children.get(root.id.as_str()).into_iter().flatten() {
+        if is_taken_back(child, reverted_from) {
+            continue;
+        }
+        let messages = match database.messages(child) {
+            Ok(messages) => messages,
+            // It is flagged itself, and the session that started it still reads.
+            Err(ReaderError::Flagged(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        subagents.push(SessionMessages {
+            session: child,
+            being_written: is_being_written(child, &messages, now),
+            messages,
+            copied_through: None,
+        });
+    }
+    let mut records = events::records(&own, &subagents, prompted);
+
+    if let Some(anchor) = after {
+        let lost = || ReaderError::AnchorNotFound(anchor.clone());
+        if anchor.kind != AnchorKind::OpencodeMessageId {
+            return Err(lost());
+        }
+        let position = records
+            .iter()
+            .rposition(|record| record.message_id == anchor.value);
+        if let Some(position) = position {
+            records.drain(..=position);
+        } else {
+            let fork = fork
+                .filter(|fork| fork.at.as_ref() == Some(anchor))
+                .ok_or_else(lost)?;
+            records.retain(|record| record.session_id != root.id || record.seq > fork.copied_seq);
+        }
+    }
+    Ok(records
+        .into_iter()
+        .flat_map(|Record { events, .. }| events)
+        .collect())
+}
+
+/// Each session's Subagent sessions.
+fn children(sessions: &[Session]) -> BTreeMap<&str, Vec<&Session>> {
+    let mut children: BTreeMap<&str, Vec<&Session>> = BTreeMap::new();
+    for session in sessions {
+        if let Some(parent) = &session.parent_id {
+            children.entry(parent).or_default().push(session);
+        }
+    }
+    children
+}
+
+/// When the message of a session's staged revert was made. The revert takes back the Subagents
+/// started from then on.
+fn reverted_from(database: &Database, session: &Session) -> Result<Option<i64>, ReaderError> {
+    match &session.revert {
+        Some(message) => database.created(session, message),
+        None => Ok(None),
+    }
+}
+
+/// When the last prompt was sent in `session`, whose messages are `own`, or in one above it.
+fn last_prompt(
+    database: &Database,
+    sessions: &[Session],
+    session: &Session,
+    own: &[Message],
+) -> Result<Option<i64>, ReaderError> {
+    let mut latest = events::last_prompt(own);
+    let mut seen = BTreeSet::from([session.id.as_str()]);
+    let mut above = session.parent_id.as_deref();
+    while let Some(id) = above.filter(|id| seen.insert(*id))
+        && let Some(parent) = sessions.iter().find(|found| found.id == id)
+    {
+        match database.messages(parent) {
+            Ok(messages) => latest = latest.max(events::last_prompt(&messages)),
+            // It is flagged itself, and the sessions under it still read.
+            Err(ReaderError::Flagged(_)) => {}
+            Err(error) => return Err(error),
+        }
+        above = parent.parent_id.as_deref();
+    }
+    Ok(latest)
+}
+
+fn is_taken_back(child: &Session, reverted_from: Option<i64>) -> bool {
+    reverted_from.is_some_and(|from| child.created >= from)
+}
+
+/// The Subagent sessions that staged reverts took back, with those under them.
+fn taken_back<'a>(
+    database: &Database,
+    sessions: &'a [Session],
+) -> Result<BTreeSet<&'a str>, ReaderError> {
+    let children = children(sessions);
+    let children_of = |parent: &str| children.get(parent).into_iter().flatten().copied();
+    let mut pending = Vec::new();
+    for session in sessions {
+        let from = match reverted_from(database, session) {
+            Ok(from) => from,
+            // The session is flagged itself, and the others are still listed.
+            Err(ReaderError::Flagged(_)) => None,
+            Err(error) => return Err(error),
+        };
+        pending.extend(children_of(&session.id).filter(|child| is_taken_back(child, from)));
+    }
+    let mut taken = BTreeSet::new();
+    while let Some(session) = pending.pop() {
+        if taken.insert(session.id.as_str()) {
+            pending.extend(children_of(&session.id));
+        }
+    }
+    Ok(taken)
+}
+
+/// Where a fork left the session it came from.
+struct ForkPoint {
+    /// The place its copies end at or before. Its own messages come after.
+    copied_seq: i64,
+    /// The original's last message that has events and that the fork holds a copy of.
+    at: Option<Anchor>,
+}
+
+fn fork_point(
+    database: &Database,
+    sessions: &[Session],
+    session: &Session,
+) -> Result<Option<ForkPoint>, ReaderError> {
+    let Some(fork) = &session.fork else {
+        return Ok(None);
+    };
+    let Some(original) = sessions.iter().find(|found| found.id == fork.session_id) else {
+        return Ok(None);
+    };
+    let Some(boundary) = database.seq(&fork.session_id, &fork.message_id)? else {
+        return Ok(None);
+    };
+    let copied_seq = boundary - i64::from(fork.before);
+    let messages = match database.messages(original) {
+        Ok(messages) => messages,
+        // The original is flagged itself, and the fork's own messages still read.
+        Err(ReaderError::Flagged(_)) => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let original = SessionMessages {
+        session: original,
+        messages,
+        being_written: false,
+        copied_through: None,
+    };
+    let told = events::records(&original, &[], None);
+    // opencode leaves what is still running out of a fork, even at its boundary. A copy keeps
+    // its message's place.
+    let copied = database.seqs_through(&session.id, copied_seq)?;
+    let at = told
+        .iter()
+        .rfind(|record| copied.contains(&record.seq) && !record.events.is_empty())
+        .map(|record| Anchor::opencode_message_id(&record.message_id));
+    Ok(Some(ForkPoint { copied_seq, at }))
+}
+
+fn last_write(session: &Session, messages: &[Message]) -> i64 {
+    messages
+        .iter()
+        .map(|message| message.updated)
+        .fold(session.updated, i64::max)
+}
+
+fn is_being_written(session: &Session, messages: &[Message], now: i64) -> bool {
+    // An unset time sorts before every set one.
+    let unfinished = session.running_since > session.idle_since
+        || (session.is_v1 && events::awaits_more(messages));
+    let changed = last_write(session, messages).max(session.running_since.unwrap_or_default());
+    unfinished && now.saturating_sub(changed) < WRITING_WINDOW_MS
+}
+
+/// What discovery learns from a session's own messages.
+#[derive(Default)]
+struct Summary {
+    updated: i64,
+    being_written: bool,
+    flagged: Option<FlagReason>,
+}
+
+fn discover(database: &Database, now: i64) -> Result<Vec<DiscoveredSession>, ReaderError> {
+    let sessions = database.sessions()?;
+    let taken_back = taken_back(database, &sessions)?;
+    let listed: Vec<&Session> = sessions
+        .iter()
+        .filter(|session| !taken_back.contains(session.id.as_str()))
+        .collect();
+    let mut summaries: BTreeMap<&str, Summary> = BTreeMap::new();
+    for &session in &listed {
+        let summary = match database.messages(session) {
+            Ok(messages) => Summary {
+                updated: last_write(session, &messages),
+                being_written: is_being_written(session, &messages, now),
+                flagged: None,
+            },
+            Err(ReaderError::Flagged(reason)) => Summary {
+                updated: session.updated,
+                being_written: false,
+                flagged: Some(reason),
+            },
+            Err(error) => return Err(error),
+        };
+        summaries.insert(&session.id, summary);
+    }
+    // While a Subagent runs, opencode is still working for the sessions above it, and their
+    // reads have yet to tell that it finished.
+    let parents: BTreeMap<&str, &str> = listed
+        .iter()
+        .filter_map(|session| Some((session.id.as_str(), session.parent_id.as_deref()?)))
+        .collect();
+    for &session in &listed {
+        let being_written = summaries[session.id.as_str()].being_written;
+        let mut seen = BTreeSet::from([session.id.as_str()]);
+        let mut id = session.id.as_str();
+        while let Some(&parent) = parents.get(id) {
+            let Some(summary) = summaries.get_mut(parent).filter(|_| seen.insert(parent)) else {
+                break;
+            };
+            summary.being_written |= being_written;
+            id = parent;
+        }
+    }
+
+    listed
+        .into_iter()
+        .map(|session| {
+            let summary = &summaries[session.id.as_str()];
+            let mut found = DiscoveredSession::new(NativeSessionId::new(&session.id));
+            found.cwd = session.directory.as_ref().map(PathBuf::from);
+            found.title = session.title.clone();
+            found.created_at = Some(Timestamp::from_unix_millis(session.created));
+            found.updated_at = Some(Timestamp::from_unix_millis(summary.updated));
+            found.parent = session.parent_id.as_ref().map(|parent| ParentLink {
+                session_id: NativeSessionId::new(parent),
+                subagent: Some(SubagentScope::new(&session.id)),
+            });
+            if let Some(fork) = &session.fork {
+                found.fork = Some(ForkOrigin {
+                    session_id: NativeSessionId::new(&fork.session_id),
+                    at: fork_point(database, &sessions, session)?.and_then(|point| point.at),
+                });
+            }
+            found.being_written = summary.being_written;
+            found.flagged = summary.flagged.clone();
+            Ok(found)
+        })
+        .collect()
+}

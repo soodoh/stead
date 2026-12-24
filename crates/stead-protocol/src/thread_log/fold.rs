@@ -107,8 +107,9 @@ fn placeholder_id(item_id: &ItemId, seq: u64) -> ItemId {
 /// - Creating an item adds it after every existing item, or replaces the item with the same
 ///   id in place. The item takes the entry's Turn id.
 /// - [`Patch::SetTurn`] replaces the item's Turn id with the patch's, whatever the item's kind.
-/// - A patch whose item isn't in `items` is ignored, so a client that holds only part of a
-///   Thread log can fold every entry.
+/// - A patch whose item isn't in `items` is ignored, so a client that holds only a
+///   [tail window](crate::stream#tail-windows) of a Thread log can fold every entry. That
+///   goes for an unknown patch too, which adds no item then.
 /// - A patch that doesn't apply to its item's kind, such as appended text on a tool call,
 ///   is ignored.
 /// - An unknown patch adds an [`ItemKind::Unknown`] item with the patch's type and JSON, in
@@ -148,9 +149,29 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
             Patch::SetStatus { status },
             ItemKind::ToolCall {
                 status: current, ..
+            }
+            | ItemKind::SubagentStarted {
+                status: current, ..
             },
         ) => {
             *current = *status;
+        }
+        (Patch::SetPlan { text }, ItemKind::Plan { text: current }) => current.clone_from(text),
+        (Patch::SetTodos { todos }, ItemKind::TodoList { todos: current }) => {
+            current.clone_from(todos);
+        }
+        (
+            Patch::SetContextUsage {
+                used_tokens,
+                window_tokens,
+            },
+            ItemKind::ContextUsage {
+                used_tokens: used,
+                window_tokens: window,
+            },
+        ) => {
+            *used = *used_tokens;
+            *window = *window_tokens;
         }
         (Patch::SetAnchor { anchor }, _) => item.anchor = Some(anchor.clone()),
         (Patch::SetTurn { turn_id }, _) => item.turn_id = Some(turn_id.clone()),
@@ -172,7 +193,15 @@ fn apply(item: &mut Item, patch: &Patch, entry: &Entry) -> Option<Item> {
                 },
             });
         }
-        (Patch::AppendText { .. } | Patch::AppendOutput { .. } | Patch::SetStatus { .. }, _) => {}
+        (
+            Patch::AppendText { .. }
+            | Patch::AppendOutput { .. }
+            | Patch::SetStatus { .. }
+            | Patch::SetPlan { .. }
+            | Patch::SetTodos { .. }
+            | Patch::SetContextUsage { .. },
+            _,
+        ) => {}
     }
     None
 }

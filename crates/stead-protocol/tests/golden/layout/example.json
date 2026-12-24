@@ -24,6 +24,11 @@
 				]
 			}
 		},
-		{ "id": "tab_02", "kind": "takeover", "terminal": "trm_05" }
+		{
+			"id": "tab_02",
+			"kind": "terminal",
+			"name": null,
+			"root": { "pane": "trm_05" }
+		}
 	]
 }

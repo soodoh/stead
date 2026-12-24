@@ -1,14 +1,18 @@
 //! `fold` turns Thread log entries into the items a View shows. Worked examples first, then
 //! the properties every client relies on: a snapshot plus the entries after it gives the
-//! same items as every entry one at a time, and every entry survives the wire unchanged.
+//! same items as every entry one at a time, a tail window with the items before it gives the
+//! whole log's, and every entry survives the wire unchanged.
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{
-    Attachment, ContentRef, DeviceId, Entry, EntryBody, HarnessAnchor, InterruptReason, Item,
-    ItemId, ItemKind, ItemStatus, Items, Origin, Patch, Resolution, RewindId, SubagentId,
-    ToolCallId, ToolKind, TurnId, TurnOutcome, fold,
+    ApprovalAnswer, ApprovalDecision, Attachment, CheckpointRef, ContentRef, DeviceId, Entry,
+    EntryBody, HandoffReason, HarnessAnchor, HarnessRequestId, HarnessSubagentId, InterruptReason,
+    Item, ItemId, ItemKind, ItemStatus, Items, NoticeLevel, Origin, Patch, ProfileSlug,
+    ProfileSwitch, PromptAnswer, QuestionAnswer, QuestionChoice, QuestionPrompt, Resolution,
+    RewindId, SubagentId, ThreadId, ThreadRelation, Todo, TodoStatus, ToolCallId, ToolKind, TurnId,
+    TurnOutcome, fold,
 };
 
 fn item(id: &str, kind: ItemKind) -> Item {
@@ -145,6 +149,310 @@ fn a_tool_call_streams_output_and_changes_status() {
     );
 }
 
+fn approval_request() -> ItemKind {
+    ItemKind::ApprovalRequest {
+        request_id: HarnessRequestId::new("req-1"),
+        call_id: Some(ToolCallId::new("toolu_1")),
+        tool_name: "Bash".to_owned(),
+        tool_kind: ToolKind::Command,
+        input: json!({ "command": "cargo publish" }),
+        title: "cargo publish".to_owned(),
+        can_always_allow: false,
+    }
+}
+
+fn question() -> ItemKind {
+    ItemKind::Question {
+        request_id: HarnessRequestId::new("req-2"),
+        prompts: vec![QuestionPrompt {
+            header: None,
+            text: "Which database?".to_owned(),
+            choices: vec![QuestionChoice {
+                label: "SQLite".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+        }],
+    }
+}
+
+fn plan(text: &str) -> ItemKind {
+    ItemKind::Plan {
+        text: text.to_owned(),
+    }
+}
+
+fn todos(todos: &[(&str, TodoStatus)]) -> Vec<Todo> {
+    let todo = |&(text, status): &(&str, TodoStatus)| Todo {
+        text: text.to_owned(),
+        status,
+    };
+    todos.iter().map(todo).collect()
+}
+
+fn subagent(id: &str, status: ItemStatus) -> ItemKind {
+    ItemKind::SubagentStarted {
+        subagent_id: SubagentId::new(id),
+        description: format!("Work of {id}"),
+        harness_ids: vec![HarnessSubagentId::new(format!("toolu_{id}"))],
+        status,
+    }
+}
+
+/// Every kind added in M2, once.
+fn every_m2_kind() -> Vec<ItemKind> {
+    vec![
+        ItemKind::ForkOrigin {
+            parent_thread_id: ThreadId::new("parent"),
+            parent_item_id: ItemId::new("there"),
+        },
+        approval_request(),
+        question(),
+        plan("1. Fix it"),
+        ItemKind::TodoList {
+            todos: todos(&[("Fix it", TodoStatus::Pending)]),
+        },
+        ItemKind::TurnDiff {
+            start_ref: CheckpointRef::new("refs/stead/checkpoints/t/1/start"),
+            end_ref: CheckpointRef::new("refs/stead/checkpoints/t/1/end"),
+        },
+        ItemKind::ContextUsage {
+            used_tokens: 10,
+            window_tokens: 100,
+        },
+        subagent("reviewer", ItemStatus::InProgress),
+        ItemKind::Handoff {
+            from_session_index: Some(0),
+            to_session_index: 1,
+            reason: HandoffReason::Recovery,
+            digest_tokens: 900,
+        },
+        ItemKind::Rewind {
+            rewind_id: RewindId::new("rewind-1"),
+            target_item_id: ItemId::new("say"),
+        },
+        ItemKind::FreshSession,
+        ItemKind::ProfileChanged {
+            from_profile: ProfileSlug::new("claude"),
+            to_profile: ProfileSlug::new("pi"),
+            switch: ProfileSwitch::Handoff,
+        },
+        ItemKind::ExternalCatchUp,
+        ItemKind::ThreadLink {
+            thread_id: ThreadId::new("child"),
+            relation: ThreadRelation::Delegated,
+        },
+        ItemKind::Notice {
+            level: NoticeLevel::Info,
+            text: "Harness 2.0 is untested".to_owned(),
+        },
+    ]
+}
+
+#[test]
+fn every_m2_kind_folds_into_an_item() {
+    let expected: Vec<Item> = every_m2_kind()
+        .into_iter()
+        .enumerate()
+        .map(|(at, kind)| item(&format!("item-{at}"), kind))
+        .collect();
+    let items = fold_bodies(expected.iter().cloned().map(create).collect());
+    assert_eq!(items.as_slice(), expected);
+}
+
+#[test]
+fn an_approval_request_and_a_question_keep_their_answer_and_who_gave_it() {
+    let approved = Resolution {
+        answer: serde_json::to_value(ApprovalAnswer {
+            decision: ApprovalDecision::AllowOnce,
+        })
+        .unwrap(),
+        device_id: Some(DeviceId::new("phone")),
+    };
+    let answered = Resolution {
+        answer: serde_json::to_value(QuestionAnswer::Answered {
+            answers: vec![PromptAnswer {
+                choices: vec!["SQLite".to_owned()],
+                other: None,
+            }],
+        })
+        .unwrap(),
+        device_id: None,
+    };
+    let resolve = |resolution: &Resolution| Patch::Resolve {
+        resolution: resolution.clone(),
+    };
+    let items = fold_bodies(vec![
+        create(item("approve", approval_request())),
+        create(item("ask", question())),
+        patch("ask", resolve(&answered)),
+        patch("approve", resolve(&approved)),
+    ]);
+    let mut approve = item("approve", approval_request());
+    approve.resolution = Some(approved);
+    let mut ask = item("ask", question());
+    ask.resolution = Some(answered);
+    assert_eq!(items.as_slice(), [approve, ask]);
+}
+
+#[test]
+fn a_plan_a_todo_list_and_context_usage_are_rewritten_in_place() {
+    let usage = |used_tokens| ItemKind::ContextUsage {
+        used_tokens,
+        window_tokens: 200,
+    };
+    let half_done = todos(&[
+        ("Read the error", TodoStatus::Completed),
+        ("Fix it", TodoStatus::InProgress),
+    ]);
+    let items = fold_bodies(vec![
+        create(item("plan", plan("1. Guess"))),
+        create(item(
+            "todo",
+            ItemKind::TodoList {
+                todos: todos(&[("Read the error", TodoStatus::InProgress)]),
+            },
+        )),
+        create(item("usage", usage(10))),
+        create(item("say", assistant("Hi"))),
+        patch(
+            "plan",
+            Patch::SetPlan {
+                text: "1. Read the error".to_owned(),
+            },
+        ),
+        patch(
+            "todo",
+            Patch::SetTodos {
+                todos: half_done.clone(),
+            },
+        ),
+        patch(
+            "usage",
+            Patch::SetContextUsage {
+                used_tokens: 150,
+                window_tokens: 1_000,
+            },
+        ),
+    ]);
+    assert_eq!(
+        items.as_slice(),
+        [
+            item("plan", plan("1. Read the error")),
+            item("todo", ItemKind::TodoList { todos: half_done }),
+            item(
+                "usage",
+                ItemKind::ContextUsage {
+                    used_tokens: 150,
+                    window_tokens: 1_000,
+                }
+            ),
+            item("say", assistant("Hi")),
+        ]
+    );
+}
+
+#[test]
+fn subagents_nest_to_any_depth_and_finish_on_their_own() {
+    const DEPTH: usize = 20;
+    let id = |depth: usize| SubagentId::new(format!("agent-{depth}"));
+    // Each Subagent starts the next one, and each says something.
+    let mut bodies = Vec::new();
+    for depth in 0..DEPTH {
+        let scope = depth.checked_sub(1).map(id);
+        let mut started = item(
+            &format!("start-{depth}"),
+            subagent(id(depth).as_str(), ItemStatus::InProgress),
+        );
+        started.scope = scope;
+        let mut said = item(&format!("say-{depth}"), assistant("Hi"));
+        said.scope = Some(id(depth));
+        bodies.extend([create(started), create(said)]);
+    }
+    bodies.push(patch(
+        "start-7",
+        Patch::SetStatus {
+            status: ItemStatus::Failed,
+        },
+    ));
+    let items = fold_bodies(bodies);
+
+    // From the deepest message, each scope leads to the item that started it, up to the Thread.
+    let mut path = Vec::new();
+    let mut scope = items
+        .get(&ItemId::new(format!("say-{}", DEPTH - 1)))
+        .unwrap()
+        .scope
+        .clone();
+    while let Some(current) = scope {
+        let (start, status) = items
+            .as_slice()
+            .iter()
+            .find_map(|item| match &item.kind {
+                ItemKind::SubagentStarted {
+                    subagent_id,
+                    status,
+                    ..
+                } if *subagent_id == current => Some((item, *status)),
+                _ => None,
+            })
+            .unwrap();
+        path.push((start.id.as_str().to_owned(), status));
+        scope = start.scope.clone();
+    }
+    let expected: Vec<_> = (0..DEPTH)
+        .rev()
+        .map(|depth| {
+            let status = if depth == 7 {
+                ItemStatus::Failed
+            } else {
+                ItemStatus::InProgress
+            };
+            (format!("start-{depth}"), status)
+        })
+        .collect();
+    assert_eq!(path, expected);
+}
+
+#[test]
+fn a_rewind_marks_what_it_left_behind_and_deletes_nothing() {
+    let rewind = |id: &str, target: &str| ItemKind::Rewind {
+        rewind_id: RewindId::new(id),
+        target_item_id: ItemId::new(target),
+    };
+    let mark = |item: &str, id: &str| {
+        patch(
+            item,
+            Patch::MarkRewound {
+                rewind_id: RewindId::new(id),
+            },
+        )
+    };
+    let items = fold_bodies(vec![
+        create(item("kept", assistant("kept"))),
+        create(item("wrong", assistant("wrong turn"))),
+        create(item("call", tool_call("", ItemStatus::Completed))),
+        create(item("marker", rewind("rewind-1", "kept"))),
+        mark("wrong", "rewind-1"),
+        mark("call", "rewind-1"),
+        create(item("again", assistant("second try"))),
+    ]);
+    let rewound = |id: &str, kind: ItemKind| Item {
+        rewound_by: Some(RewindId::new("rewind-1")),
+        ..item(id, kind)
+    };
+    assert_eq!(
+        items.as_slice(),
+        [
+            item("kept", assistant("kept")),
+            rewound("wrong", assistant("wrong turn")),
+            rewound("call", tool_call("", ItemStatus::Completed)),
+            item("marker", rewind("rewind-1", "kept")),
+            item("again", assistant("second try")),
+        ]
+    );
+}
+
 #[test]
 fn anchor_turn_resolution_and_rewind_patch_any_item() {
     let resolution = Resolution {
@@ -220,12 +528,29 @@ fn a_patch_that_does_not_fit_the_kind_is_ignored() {
                 status: ItemStatus::Failed,
             },
         ),
+        create(item("plan", plan("1. Fix it"))),
+        patch("plan", append_text("text")),
+        patch(
+            "say",
+            Patch::SetPlan {
+                text: "plan".to_owned(),
+            },
+        ),
+        patch("plan", Patch::SetTodos { todos: vec![] }),
+        patch(
+            "plan",
+            Patch::SetContextUsage {
+                used_tokens: 1,
+                window_tokens: 2,
+            },
+        ),
     ]);
     assert_eq!(
         items.as_slice(),
         [
             item("call", tool_call("out", ItemStatus::Pending)),
             item("say", assistant("Hi")),
+            item("plan", plan("1. Fix it")),
         ]
     );
 }
@@ -248,22 +573,22 @@ fn creating_an_existing_item_replaces_it_in_place() {
 
 #[test]
 fn an_unknown_patch_becomes_an_unknown_item_after_the_others() {
-    let mut planned = item(
-        "plan",
+    let mut recipe = item(
+        "recipe",
         ItemKind::Unknown {
-            name: "plan".to_owned(),
-            raw: json!({ "type": "plan" }),
+            name: "recipe".to_owned(),
+            raw: json!({ "type": "recipe" }),
         },
     );
-    planned.scope = Some(SubagentId::new("helper"));
-    planned.session_index = 2;
-    planned.origin = Origin::External;
-    planned.anchor = Some(HarnessAnchor::new("uuid-1"));
+    recipe.scope = Some(SubagentId::new("helper"));
+    recipe.session_index = 2;
+    recipe.origin = Origin::External;
+    recipe.anchor = Some(HarnessAnchor::new("uuid-1"));
     let items = fold_bodies(vec![
-        create(planned.clone()),
+        create(recipe.clone()),
         create(item("say", assistant("Hi"))),
         patch(
-            "plan",
+            "recipe",
             Patch::Unknown {
                 name: "check_step".to_owned(),
                 raw: json!({ "type": "check_step", "step": 0 }),
@@ -271,7 +596,7 @@ fn an_unknown_patch_becomes_an_unknown_item_after_the_others() {
         ),
     ]);
     let mut placeholder = item(
-        "plan#3",
+        "recipe#3",
         ItemKind::Unknown {
             name: "check_step".to_owned(),
             raw: json!({ "type": "check_step", "step": 0 }),
@@ -282,7 +607,7 @@ fn an_unknown_patch_becomes_an_unknown_item_after_the_others() {
     placeholder.origin = Origin::External;
     assert_eq!(
         items.as_slice(),
-        [planned, item("say", assistant("Hi")), placeholder]
+        [recipe, item("say", assistant("Hi")), placeholder]
     );
 }
 
@@ -347,7 +672,53 @@ fn raw_json(tag: &'static str, name: String) -> impl Strategy<Value = Value> {
     any::<i32>().prop_map(move |n| json!({ tag: name.clone(), "n": n }))
 }
 
+/// Kinds whose fields don't matter to `fold`, and the ones its patches change.
+fn m2_item_kind() -> impl Strategy<Value = ItemKind> {
+    prop_oneof![
+        prop::sample::select(every_m2_kind()),
+        text().prop_map(|text| ItemKind::Plan { text }),
+        generated_todos().prop_map(|todos| ItemKind::TodoList { todos }),
+        (tokens(), tokens()).prop_map(|(used_tokens, window_tokens)| ItemKind::ContextUsage {
+            used_tokens,
+            window_tokens,
+        }),
+        (text(), status()).prop_map(|(id, status)| subagent(&id, status)),
+    ]
+}
+
+fn generated_todos() -> impl Strategy<Value = Vec<Todo>> {
+    let status = prop::sample::select(
+        &[
+            TodoStatus::Pending,
+            TodoStatus::InProgress,
+            TodoStatus::Completed,
+        ][..],
+    );
+    prop::collection::vec(
+        (text(), status).prop_map(|(text, status)| Todo { text, status }),
+        0..3,
+    )
+}
+
+/// Token counts, up to the largest integer a TypeScript client reads exactly.
+fn tokens() -> impl Strategy<Value = u64> {
+    0..1_u64 << 53
+}
+
 fn item_kind() -> impl Strategy<Value = ItemKind> {
+    prop_oneof![
+        6 => m1_item_kind(),
+        4 => m2_item_kind(),
+        1 => prop::sample::select(&["recipe", "riddle"][..]).prop_flat_map(|name| {
+            raw_json("type", name.to_owned()).prop_map(move |raw| ItemKind::Unknown {
+                name: name.to_owned(),
+                raw,
+            })
+        }),
+    ]
+}
+
+fn m1_item_kind() -> impl Strategy<Value = ItemKind> {
     prop_oneof![
         Just(ItemKind::TurnStarted),
         prop_oneof![
@@ -400,14 +771,6 @@ fn item_kind() -> impl Strategy<Value = ItemKind> {
                 output,
                 status,
             }),
-        prop::sample::select(&["plan", "notice"][..]).prop_flat_map(|name| raw_json(
-            "type",
-            name.to_owned()
-        )
-        .prop_map(move |raw| ItemKind::Unknown {
-            name: name.to_owned(),
-            raw
-        })),
     ]
 }
 
@@ -423,14 +786,7 @@ fn status() -> impl Strategy<Value = ItemStatus> {
 }
 
 fn origin() -> impl Strategy<Value = Origin> {
-    prop::sample::select(
-        &[
-            Origin::Live,
-            Origin::DuringTakeover,
-            Origin::External,
-            Origin::Migrated,
-        ][..],
-    )
+    prop::sample::select(&[Origin::Live, Origin::External, Origin::Migrated][..])
 }
 
 fn resolution() -> impl Strategy<Value = Resolution> {
@@ -474,6 +830,12 @@ fn generated_patch() -> impl Strategy<Value = Patch> {
         text().prop_map(|text| Patch::AppendText { text }),
         text().prop_map(|output| Patch::AppendOutput { output }),
         status().prop_map(|status| Patch::SetStatus { status }),
+        text().prop_map(|text| Patch::SetPlan { text }),
+        generated_todos().prop_map(|todos| Patch::SetTodos { todos }),
+        (tokens(), tokens()).prop_map(|(used_tokens, window_tokens)| Patch::SetContextUsage {
+            used_tokens,
+            window_tokens,
+        }),
         text().prop_map(|anchor| Patch::SetAnchor {
             anchor: HarnessAnchor::new(anchor)
         }),
@@ -533,6 +895,30 @@ proptest! {
         let resumed = log[split..].iter().fold(snapshot, fold);
 
         prop_assert_eq!(resumed, one_at_a_time);
+    }
+
+    /// Every item but one: an unknown patch to an item before the window adds no placeholder.
+    #[test]
+    fn a_tail_window_and_the_items_before_it_make_the_whole_log(
+        log in log(),
+        split in any::<prop::sample::Index>(),
+        tail in 1..4_usize,
+    ) {
+        let whole = log.iter().fold(Items::new(), fold);
+
+        let split = split.index(log.len() + 1);
+        let snapshot = log[..split].iter().fold(Items::new(), fold);
+        let before_the_tail = snapshot.len().saturating_sub(tail);
+        let window: Items = snapshot.into_iter().skip(before_the_tail).collect();
+        let window = log[split..].iter().fold(window, fold);
+
+        let oldest = window.as_slice().first().map(|item| &item.id);
+        let older = whole.as_slice().iter().take_while(|item| Some(&item.id) != oldest);
+        let joined: Items = older.cloned().chain(window.clone()).collect();
+
+        let missed = |item: &Item| item.id.as_str().contains('#') && joined.get(&item.id).is_none();
+        let expected: Items = whole.into_iter().filter(|item| !missed(item)).collect();
+        prop_assert_eq!(joined, expected);
     }
 
     #[test]

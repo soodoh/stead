@@ -1,0 +1,140 @@
+//! Every action a key can have, with its name in `keys.toml` and its line in the help.
+
+/// Declares [`Action`] from one table, so that no action can lack a name or a description.
+macro_rules! actions {
+    (
+        stead: { $($own:ident $own_name:literal $own_text:literal,)+ }
+        reserved: { $($reserved:ident $reserved_name:literal $reserved_text:literal,)+ }
+    ) => {
+        /// Something a key does. The order is the order in the help.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum Action {
+            $(#[doc = $own_text] $own,)+
+            /// Go to the Thread at this place in the list, from 1 to 9
+            OpenThread(u8),
+            $(#[doc = $reserved_text] $reserved,)+
+            /// Go to the Tab with this number, from 1 to 9
+            ShowTab(u8),
+        }
+
+        impl Action {
+            /// Every action there is, in the order of the help.
+            pub fn all() -> impl Iterator<Item = Self> {
+                [$(Self::$own),+]
+                    .into_iter()
+                    .chain((1..=9).map(Self::OpenThread))
+                    .chain([$(Self::$reserved),+])
+                    .chain((1..=9).map(Self::ShowTab))
+            }
+
+            /// Its name in `keys.toml`.
+            pub fn name(self) -> String {
+                match self {
+                    $(Self::$own => $own_name.to_owned(),)+
+                    Self::OpenThread(number) => format!("open_thread_{number}"),
+                    $(Self::$reserved => $reserved_name.to_owned(),)+
+                    Self::ShowTab(number) => format!("show_tab_{number}"),
+                }
+            }
+
+            /// What it does, for the help.
+            pub fn description(self) -> String {
+                match self {
+                    $(Self::$own => $own_text.to_owned(),)+
+                    Self::OpenThread(number) => format!("Go to Thread {number}"),
+                    $(Self::$reserved => $reserved_text.to_owned(),)+
+                    Self::ShowTab(number) => format!("Go to Tab {number}"),
+                }
+            }
+
+            /// Whether its keys are only held for stead terminals (#130), and nothing carries it
+            /// out yet. It resolves and can be remapped like any other action, but the help
+            /// leaves it out. Whoever builds it moves it out of the table's `reserved` part.
+            pub fn is_reserved(self) -> bool {
+                matches!(self, $(Self::$reserved)|+ | Self::ShowTab(_))
+            }
+        }
+    };
+}
+
+actions! {
+    stead: {
+        // Threads
+        NextThread "next_thread" "Next Thread",
+        PreviousThread "previous_thread" "Previous Thread",
+        NextNeedsYou "next_needs_you" "Next Thread that needs you",
+        PreviousNeedsYou "previous_needs_you" "Previous Thread that needs you",
+        LastThread "last_thread" "Back to the last Thread",
+        PickThread "pick_thread" "Pick a Thread",
+        NewThread "new_thread" "New Thread",
+
+        // Projects
+        NextProject "next_project" "Next Project",
+        PreviousProject "previous_project" "Previous Project",
+        PickProject "pick_project" "Pick a Project",
+
+        // The shell
+        ToggleSidebar "toggle_sidebar" "Show or hide the sidebar",
+        ThreadOptions "thread_options" "Thread options",
+        PickFile "pick_file" "Pick a file to edit",
+        Help "help" "Show the keys",
+        SendPrefix "send_prefix" "Send the prefix key itself",
+        Quit "quit" "Quit; Steady keeps running",
+        NextRegion "next_region" "Focus the next region",
+
+        // The composer
+        Send "send" "Send the message",
+        Newline "newline" "New line",
+        NormalMode "normal_mode" "NORMAL mode",
+        FocusConversation "focus_conversation" "Focus the conversation",
+        CycleMode "cycle_mode" "Cycle supervised, accept edits and plan",
+        QuitIfEmpty "quit_if_empty" "Quit, if the composer is empty",
+        Cancel "cancel" "Stop the Turn, or clear the composer, or quit",
+        StopTurn "stop_turn" "Stop the Turn",
+
+        // Lists and the conversation
+        SelectNext "select_next" "Down",
+        SelectPrevious "select_previous" "Up",
+        SelectFirst "select_first" "To the top",
+        SelectLast "select_last" "To the bottom",
+        Open "open" "Open or choose",
+        Fold "fold" "Fold or unfold the group",
+        Close "close" "Close",
+        ArchiveOrDeleteThread "archive_or_delete_thread" "Archive or delete the Thread",
+        Find "find" "Find in the Thread",
+        CopyItem "copy_item" "Copy the item",
+        CopyThreadId "copy_thread_id" "Copy the Thread id",
+        ForkThread "fork_thread" "Fork from the item",
+        RewindThread "rewind_thread" "Rewind to the item",
+    }
+    reserved: {
+        FocusPaneLeft "focus_pane_left" "To the Pane on the left",
+        FocusPaneDown "focus_pane_down" "To the Pane below",
+        FocusPaneUp "focus_pane_up" "To the Pane above",
+        FocusPaneRight "focus_pane_right" "To the Pane on the right",
+        NextPane "next_pane" "Next Pane",
+        LastPane "last_pane" "Back to the last Pane",
+        SplitBeside "split_beside" "Split the Pane, beside",
+        SplitBelow "split_below" "Split the Pane, below",
+        ClosePane "close_pane" "Close the Pane",
+        ZoomPane "zoom_pane" "Zoom the Pane",
+        ResizeMode "resize_mode" "Resize Panes",
+        SwapPaneLeft "swap_pane_left" "Swap with the Pane on the left",
+        SwapPaneDown "swap_pane_down" "Swap with the Pane below",
+        SwapPaneUp "swap_pane_up" "Swap with the Pane above",
+        SwapPaneRight "swap_pane_right" "Swap with the Pane on the right",
+        MovePaneToNewTab "move_pane_to_new_tab" "Move the Pane to a new Tab",
+        ToggleTerminalPane "toggle_terminal_pane" "Show or hide the conversation's terminal Pane",
+        NewTab "new_tab" "New terminal Tab",
+        NextTab "next_tab" "Next Tab",
+        PreviousTab "previous_tab" "Previous Tab",
+        MoveTabLeft "move_tab_left" "Move the Tab left",
+        MoveTabRight "move_tab_right" "Move the Tab right",
+        RenameTab "rename_tab" "Rename the Tab",
+        CloseTab "close_tab" "Close the Tab",
+        CopyMode "copy_mode" "Copy mode",
+        QuickSelect "quick_select" "Quick select",
+        EditScrollback "edit_scrollback" "Open the scrollback in $EDITOR",
+        LeaveTerminal "leave_terminal" "Leave the Terminal for the composer",
+    }
+}

@@ -7,6 +7,9 @@
 //! deliberate change to them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/session` and
 //! review the diff.
 
+mod codex_home;
+mod session_checks;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,20 +27,13 @@ use stead_harness::reader::{
 };
 use stead_harness::time::Timestamp;
 
-const VERSION: &str = "0.180.0";
+use crate::codex_home::{VERSION, fixtures, recorded};
+use crate::session_checks::check_home;
 
 /// The recorded session, the Subagent it started, and the fork made of it.
 const ROOT: &str = "00000000-0000-4000-8000-000000000001";
 const CHILD: &str = "00000000-0000-4000-8000-000000000012";
 const FORK: &str = "00000000-0000-4000-8000-000000000002";
-
-fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/codex")
-}
-
-fn recorded() -> CodexReader {
-    CodexReader::new(fixtures().join(VERSION).join("session"))
-}
 
 fn id(session: &str) -> NativeSessionId {
     NativeSessionId::new(session)
@@ -87,7 +83,7 @@ fn outline(events: &[SessionEvent]) -> Vec<String> {
 }
 
 #[test]
-fn a_full_read_returns_the_conversation_and_its_subagent() {
+fn a_full_read_returns_the_conversation_and_tells_its_subagent() {
     assert_eq!(
         outline(&read(&recorded(), ROOT)),
         [
@@ -99,11 +95,8 @@ fn a_full_read_returns_the_conversation_and_its_subagent() {
             "call spawn_agent: spawn_agent",
             "subagent Gibbs",
             "result Completed",
-            "child user Using the numbers 12, 7,",
             "assistant The numbers are `12`, `7",
             "call wait_agent: wait_agent",
-            "child reasoning **Solving the puzzle**\n\n",
-            "child assistant `12 × 7 + 30 = 114`, whi",
             "subagent Completed",
             "result Completed",
             "reasoning **Evaluating computation",
@@ -188,7 +181,7 @@ fn a_read_from_an_anchor_returns_only_what_follows() {
     let reader = recorded();
     let all = read(&reader, ROOT);
 
-    // Every anchor, the Subagent's included, splits the session where its record ends.
+    // Every anchor, those of the Subagent's start and end included, splits the session where its record ends.
     for (at, event) in all.iter().enumerate() {
         let anchor = event.event.anchor.clone().unwrap();
         let last = all
@@ -230,7 +223,7 @@ fn a_fork_reads_what_it_inherited_and_then_its_own_turns() {
 
     let inherited: Vec<String> = outline(&read(&reader, ROOT))
         .into_iter()
-        .filter(|line| !line.starts_with("child ") && !line.starts_with("subagent "))
+        .filter(|line| !line.starts_with("subagent "))
         .collect();
     let (before, own) = fork.split_at(inherited.len());
     assert_eq!(before, inherited);
@@ -254,15 +247,13 @@ fn a_fork_reads_what_it_inherited_and_then_its_own_turns() {
 }
 
 #[test]
-fn a_subagents_own_session_reads_without_a_scope() {
+fn a_subagents_own_session_holds_its_conversation_in_its_scope() {
     assert_eq!(
         outline(&read(&recorded(), CHILD)),
         [
-            "turn",
-            "user Using the numbers 12, 7,",
-            "reasoning **Solving the puzzle**\n\n",
-            "assistant `12 × 7 + 30 = 114`, whi",
-            "turn Completed",
+            "child user Using the numbers 12, 7,",
+            "child reasoning **Solving the puzzle**\n\n",
+            "child assistant `12 × 7 + 30 = 114`, whi",
         ]
     );
 }
@@ -429,6 +420,11 @@ fn fork_point(reader: &CodexReader, session: &str) -> Option<Anchor> {
     let sessions = reader.discover().unwrap();
     let found = sessions.into_iter().find(|s| s.session_id == id(session));
     found.unwrap().fork.unwrap().at
+}
+
+fn listed(reader: &CodexReader) -> Vec<NativeSessionId> {
+    let sessions = reader.discover().unwrap().into_iter();
+    sessions.map(|session| session.session_id).collect()
 }
 
 fn file_bytes(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -612,6 +608,7 @@ fn an_older_rollout_reads_its_messages_and_tool_calls() {
         events[0].event.anchor,
         Some(Anchor::new(AnchorKind::CodexOrdinal, "1"))
     );
+    check_home(&CodexReader::new(home.path()));
 }
 
 #[test]
@@ -648,6 +645,7 @@ fn rolled_back_turns_are_left_out() {
             "turn Completed",
         ]
     );
+    check_home(&CodexReader::new(home.path()));
 }
 
 #[test]
@@ -672,6 +670,7 @@ fn a_reverted_session_reads_its_newest_rollout() {
 
     assert_eq!(outline(&read(&reader, ONE)), ["user kept", "user after"]);
     assert_eq!(reader.discover().unwrap().len(), 1);
+    check_home(&reader);
 
     // Codex can archive the rollout that a session continues.
     fs::create_dir(home.path().join("archived_sessions")).unwrap();
@@ -730,6 +729,7 @@ fn an_anchor_that_a_revert_discarded_is_not_found_even_when_its_ordinal_is_reuse
     assert_eq!(outline(&rest), ["user after"]);
     let after = anchor_of(&rest, "after");
     assert_eq!(reader.read(&id(ONE), Some(&after)).unwrap(), []);
+    check_home(&reader);
 }
 
 #[test]
@@ -762,6 +762,7 @@ fn a_forks_point_stays_when_its_parent_is_reverted() {
     assert_eq!(at, anchor_of(&read(&reader, TWO), "inherited"));
     let own = reader.read(&id(TWO), Some(&at)).unwrap();
     assert_eq!(outline(&own), ["user own"]);
+    check_home(&reader);
 }
 
 #[test]
@@ -799,6 +800,7 @@ fn a_reverted_fork_that_records_no_cutoff_keeps_its_fork_point() {
     assert_eq!(at, anchor_of(&read(&reader, TWO), "inherited"));
     let own = reader.read(&id(TWO), Some(&at)).unwrap();
     assert_eq!(outline(&own), ["user own kept", "user own after"]);
+    check_home(&reader);
 }
 
 #[test]
@@ -830,6 +832,7 @@ fn an_attached_fork_reads_only_its_own_turns() {
     let at = fork_point(&reader, TWO).unwrap();
     assert_eq!(at, anchor_of(&read(&reader, ONE), "inherited"));
     assert_eq!(reader.read(&id(TWO), Some(&at)).unwrap(), own);
+    check_home(&reader);
 }
 
 #[test]
@@ -920,8 +923,9 @@ fn an_older_subagent_leaves_out_the_history_copied_from_its_parent() {
 
     assert_eq!(
         outline(&read(&reader, TWO)),
-        ["turn", "user Help", "assistant Helped"]
+        ["other user Help", "other assistant Helped"]
     );
+    check_home(&reader);
     let parent = read(&reader, ONE);
     let started = parent.iter().find_map(|event| match &event.event.kind {
         EventKind::SubagentStarted {
@@ -945,7 +949,7 @@ fn an_older_subagent_leaves_out_the_history_copied_from_its_parent() {
     fs::rename(&original, archived.join(original.file_name().unwrap())).unwrap();
     assert_eq!(
         outline(&read(&reader, TWO)),
-        ["turn", "user Help", "assistant Helped"]
+        ["other user Help", "other assistant Helped"]
     );
 }
 
@@ -971,9 +975,8 @@ fn a_rolled_back_turn_takes_the_subagent_it_started_with_it() {
     let reader = CodexReader::new(home.path());
 
     assert_eq!(read(&reader, ONE), []);
-    // Its own session is still there, and still says who started it.
-    assert_eq!(outline(&read(&reader, TWO)), ["turn", "user Help"]);
-    assert!(reader.discover().unwrap()[1].parent.is_some());
+    assert_eq!(listed(&reader), [id(ONE)]);
+    check_home(&reader);
 }
 
 #[test]
@@ -992,7 +995,68 @@ fn a_revert_takes_the_subagent_of_a_discarded_turn_with_it() {
         &[(kind, payload), turn("s1"), said("Help")],
     );
 
-    assert_eq!(read(&CodexReader::new(home.path()), ONE), []);
+    let reader = CodexReader::new(home.path());
+    assert_eq!(read(&reader, ONE), []);
+    assert_eq!(listed(&reader), [id(ONE)]);
+    check_home(&reader);
+}
+
+#[test]
+fn an_archived_subagents_conversation_is_read_with_its_parent() {
+    let home = tempfile::tempdir().unwrap();
+    let [call, output] = spawned("c1");
+    write_legacy(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        &[meta(ONE), turn("p1"), said("Ask a helper"), call, output],
+    );
+    let original = rollout_path(home.path(), "10-00-04", TWO);
+    write_legacy(
+        &original,
+        &[subagent_meta(), turn("s1"), said("Help"), turn_completed()],
+    );
+    let archived = home.path().join("archived_sessions");
+    fs::create_dir(&archived).unwrap();
+    fs::rename(&original, archived.join(original.file_name().unwrap())).unwrap();
+    let reader = CodexReader::new(home.path());
+
+    let mut parent = outline(&read(&reader, ONE));
+    // The calls and the Subagent are ordered by their times, which other tests cover.
+    parent.retain(|line| line.starts_with("other ") || line.starts_with("subagent "));
+
+    assert_eq!(
+        parent,
+        ["subagent subagent", "other user Help", "subagent Completed"]
+    );
+    assert_eq!(listed(&reader), [id(ONE)]);
+    check_home(&reader);
+}
+
+#[test]
+fn a_turn_that_a_dead_process_left_open_ends_when_the_next_starts() {
+    let home = tempfile::tempdir().unwrap();
+    write_legacy(
+        &rollout_path(home.path(), "10-00-00", ONE),
+        &[
+            meta(ONE),
+            turn("p1"),
+            said("first"),
+            turn("p2"),
+            said("second"),
+        ],
+    );
+    let reader = CodexReader::new(home.path());
+
+    assert_eq!(
+        outline(&read(&reader, ONE)),
+        [
+            "turn",
+            "user first",
+            "turn Interrupted",
+            "turn",
+            "user second"
+        ]
+    );
+    check_home(&reader);
 }
 
 #[test]

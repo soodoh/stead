@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use super::store::{self, Index, RolloutFile};
 use super::{events, read_error};
@@ -45,8 +43,9 @@ impl Record {
 #[derive(Debug)]
 pub(super) struct Meta {
     pub(super) id: String,
-    /// The place of the first record of the session's oldest rollout that is still read.
-    pub(super) started_at: String,
+    /// The place of the first record. [`Index::history`] takes this and `fork_end` from the
+    /// session's earlier rollouts, where it continues any.
+    pub(super) first_place: String,
     /// Whether Codex numbers the records.
     numbered: bool,
     pub(super) cwd: Option<PathBuf>,
@@ -129,18 +128,6 @@ impl Index {
             .filter(|_| meta.attached)
             .and_then(|end| fork_point(&records, end));
         records.retain(|record| record.ordinal >= meta.own_from());
-        if meta.attached {
-            // A fork made in the middle of a Turn first says that the Turn, which it doesn't
-            // show, was aborted.
-            let boundary = records
-                .iter()
-                .position(|record| events::turn_boundary(&record.payload).is_some());
-            if let Some(at) = boundary
-                && records[at].payload["type"] == "turn_aborted"
-            {
-                records.remove(at);
-            }
-        }
         let reverted = file.rollout_id != file.session_id;
         Ok(Rollout {
             meta,
@@ -170,7 +157,7 @@ impl Index {
             let file = self.rollouts.get(&rollout_id).ok_or_else(gone)?;
             let (earlier, mut inherited) = read_file(file)?;
             if earlier.id == meta.id {
-                meta.started_at = earlier.started_at;
+                meta.first_place = earlier.first_place;
                 // A revert of an older fork may not say where the fork was made. A rollout
                 // from before it does.
                 meta.fork_end = meta.fork_end.or(earlier.fork_end);
@@ -187,10 +174,7 @@ impl Index {
     /// for the model: everything before the first Turn that isn't one of the parent's.
     fn drop_copied_history(&self, meta: &Meta, records: &mut Vec<Record>) {
         // Archiving the parent moves its rollout, and leaves the Subagent's where it is.
-        let parent = meta
-            .parent
-            .as_ref()
-            .and_then(|id| self.sessions.get(id).or_else(|| self.rollouts.get(id)));
+        let parent = meta.parent.as_ref().and_then(|id| self.file(id));
         let Some(Ok((_, parent))) = parent.map(read_file) else {
             return;
         };
@@ -271,7 +255,7 @@ fn record(line: &[u8], number: u64) -> Option<(Record, bool)> {
     let record = Record {
         ordinal: line.ordinal.unwrap_or(number),
         reverted_in: None,
-        timestamp: line.timestamp.as_deref().and_then(timestamp),
+        timestamp: line.timestamp.as_deref().and_then(Timestamp::from_rfc3339),
         kind: line.kind,
         payload: line.payload,
     };
@@ -304,10 +288,10 @@ fn describe(first: &Record, numbered: bool, file: &RolloutFile) -> Option<Meta> 
     });
     Some(Meta {
         id,
-        started_at: first.place(),
+        first_place: first.place(),
         numbered,
         cwd: text("cwd").filter(|cwd| !cwd.is_empty()).map(PathBuf::from),
-        created_at: meta["timestamp"].as_str().and_then(timestamp),
+        created_at: meta["timestamp"].as_str().and_then(Timestamp::from_rfc3339),
         parent: text("parent_thread_id")
             .or_else(|| spawn["parent_thread_id"].as_str().map(str::to_owned)),
         agent_name: text("agent_nickname").or_else(|| text("agent_path")),
@@ -318,10 +302,4 @@ fn describe(first: &Record, numbered: bool, file: &RolloutFile) -> Option<Meta> 
         base,
         subagent_start: meta["subagent_history_start_ordinal"].as_u64(),
     })
-}
-
-fn timestamp(text: &str) -> Option<Timestamp> {
-    let at = OffsetDateTime::parse(text, &Rfc3339).ok()?;
-    let millis = at.unix_timestamp_nanos() / 1_000_000;
-    i64::try_from(millis).ok().map(Timestamp::from_unix_millis)
 }

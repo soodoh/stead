@@ -452,7 +452,7 @@ impl HolderReader {
     }
 }
 
-/// A link shim's connection to its holder, such as `steady hook`'s.
+/// A link shim's connection to its holder, such as `steady mcp`'s.
 ///
 /// It works whether or not Steady is connected: the holder queues each frame until Steady
 /// reads it.

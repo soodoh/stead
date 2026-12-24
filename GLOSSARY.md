@@ -49,8 +49,12 @@ A conversation with an agent that **Steady** runs through a **Harness profile**.
 _Avoid_: session (that is the **Harness session**), chat
 
 **Turn**:
-One round of a **Thread**'s agent working, from the message that starts it until the **Harness** stops and waits for the user.
+One round of a **Thread**'s agent working, until the **Harness** stops and waits for the user. A message starts it, or the Harness itself, such as when **Background work** ends.
 _Avoid_: exchange, request, round
+
+**Background work**:
+Work a **Harness** keeps running for a **Thread** after the **Turn** that started it has moved on or ended, such as a command or a **Subagent**. It ends with the Harness's process at the latest, and its end may start a new Turn.
+_Avoid_: background task
 
 **Thread log**:
 **Steady**'s own complete record of everything that happened in a **Thread**, across every **Harness session** it used. It is what Stead shows and searches.
@@ -68,6 +72,10 @@ _Avoid_: conversion, transfer
 Starting a new **Thread** from a chosen point in another **Thread**'s **Thread log**. The new Thread remembers where it came from.
 _Avoid_: branch, clone, copy
 
+**Side chat**:
+A **Fork** that shares its parent's **Worktree**, for asking something without adding to the parent's conversation.
+_Avoid_: aside, sub-thread
+
 **Rewind**:
 Taking a **Thread** back to an earlier point in its conversation. Everything after that point stays in the **Thread log**, marked as rewound, rather than being deleted.
 _Avoid_: undo, rollback, revert
@@ -84,10 +92,6 @@ _Avoid_: child thread, sidechain
 A **Thread** that another Thread started to do one task, given only that task and none of its parent's history. It remembers its parent, and it can be opened and messaged like any other Thread.
 _Avoid_: subtask
 
-**Takeover**:
-The state of a **Thread** while its **Harness session** is open in the **Harness**'s own interface instead of under **Steady**'s control. It ends when that interface exits.
-_Avoid_: escape hatch, native mode, detach
-
 **Fresh session**:
 Starting a new **Harness session** for a **Thread** without carrying any context into it. Earlier conversation stays visible in the **Thread** but never reaches the new session.
 _Avoid_: clear, reset, new chat
@@ -99,16 +103,36 @@ Keeping an active **Thread** at the top of its list until it is unpinned. A pinn
 _Avoid_: favourite, star
 
 **Archive**:
-Marking a **Thread** as done, by hand or automatically once it goes quiet or its work ends. An archived **Thread** leaves the active list and keeps no **Terminals**, but stays searchable, and a new message makes it active again.
+Marking a **Thread** as done, by hand or automatically once it goes quiet or its work ends. An archived **Thread** leaves the active list and keeps no **Terminals** or **Background work**, but stays searchable, and a new message makes it active again.
 _Avoid_: settle, close, complete, hide, delete (deleting removes the **Thread** for good)
+
+**Owned pull request**:
+A pull request that a **Thread** exists to deliver or review, so the Thread is archived once it merges or closes. Every other pull request linked to the Thread is only context.
+_Avoid_: linked pull request (when you mean an owned one)
 
 **Draft**:
 Text written in a **Thread**'s composer but not yet sent, kept per Thread. A new Thread with no message yet is an empty draft.
 _Avoid_: unsent message, pending prompt
 
+**Pending message**:
+A message sent while a **Turn** runs that the agent hasn't read yet, whether **Steady** still holds it or the **Harness** has it.
+_Avoid_: queued message (when the **Harness** already has it)
+
+**Attachment**:
+A file the user adds to a message, or an image a tool returns, that **Steady** keeps with the **Thread**.
+_Avoid_: upload
+
+**Suggested reply**:
+A next message that Stead offers in an empty composer. It is never sent unless the user accepts it.
+_Avoid_: prompt suggestion, autocomplete
+
 **Needs you**:
-Everything waiting on the user's answer before work can go on: a workflow's question, a **Run** that ran out of retries, and a **Thread**'s approval request or question. Each item can be answered from any device.
+Everything waiting on the user's answer before work can go on: a workflow's question, a **Run** that ran out of retries, and a **Thread**'s approval request, question or **Secret request**. Each item can be answered from any device.
 _Avoid_: inbox (that is the **View** that shows it), notifications
+
+**Secret request**:
+A **Thread**'s request for a value that only the user has and that must stay out of the conversation, such as a password or token. Only the user can answer it, and the **Thread log** records that it was answered but never the value.
+_Avoid_: secret card, credential prompt
 
 ### Automation
 

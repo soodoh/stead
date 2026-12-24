@@ -1,0 +1,509 @@
+//! opencode's messages as Harness events.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use serde_json::Value;
+
+use super::database::{Assistant, Body, Message, Part, Session, Shell, Tool, ToolState};
+use crate::event::{
+    Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
+    ToolCallStatus, ToolKind, TurnOutcome,
+};
+use crate::reader::SessionEvent;
+use crate::time::Timestamp;
+
+/// A session and its messages.
+pub(super) struct SessionMessages<'a> {
+    pub(super) session: &'a Session,
+    pub(super) messages: Vec<Message>,
+    /// Whether opencode is still adding to it.
+    pub(super) being_written: bool,
+    /// For a fork, the place its copies end at or before.
+    pub(super) copied_through: Option<i64>,
+}
+
+/// The events of one message.
+pub(super) struct Record {
+    pub(super) message_id: String,
+    pub(super) session_id: String,
+    pub(super) seq: i64,
+    created: i64,
+    pub(super) events: Vec<SessionEvent>,
+}
+
+/// Whether messages that hold no end-of-Turn marker end in the middle of a Turn.
+pub(super) fn awaits_more(messages: &[Message]) -> bool {
+    match messages.iter().rev().find_map(turn_part) {
+        Some(Body::Assistant(step)) => !is_answer(step),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// When the last prompt among `messages` was sent.
+pub(super) fn last_prompt(messages: &[Message]) -> Option<i64> {
+    messages
+        .iter()
+        .filter(|message| matches!(message.body, Body::User(_)))
+        .map(|message| message.created)
+        .max()
+}
+
+/// Whether a message is a prompt or a step of the answer to one.
+fn is_in_turn(body: &Body) -> bool {
+    matches!(body, Body::User(_) | Body::Assistant(_))
+}
+
+/// The body of a message that belongs to a Turn.
+fn turn_part(message: &Message) -> Option<&Body> {
+    matches!(
+        message.body,
+        Body::User(_) | Body::Assistant(_) | Body::Idle(_)
+    )
+    .then_some(&message.body)
+}
+
+/// Whether the model had nothing more to do after this step.
+fn is_answer(step: &Assistant) -> bool {
+    step.error.is_some()
+        || step.turned_down_at.is_some()
+        || step
+            .finish
+            .as_deref()
+            .is_some_and(|finish| finish != "tool-calls")
+}
+
+/// How a Turn with no end-of-Turn marker ended, going by its last step.
+fn outcome_of(step: Option<&Assistant>) -> TurnOutcome {
+    let Some(step) = step else {
+        return TurnOutcome::Interrupted;
+    };
+    match (&step.error, step.finish.as_deref()) {
+        (Some(error), _) if !error.aborted => TurnOutcome::Failed {
+            error: error.message.clone(),
+        },
+        (None, Some("stop" | "length")) if step.turned_down_at.is_none() => TurnOutcome::Completed,
+        _ => TurnOutcome::Interrupted,
+    }
+}
+
+/// The Subagents that tool calls named, each with when the last such call showed it to be over.
+type Called = BTreeMap<String, Option<i64>>;
+
+/// The records a read of a session holds, in the order their messages were made: its own, and
+/// its Subagents', which only tell that one started or finished. `prompted` is when the last
+/// prompt in the session or one above it was sent.
+pub(super) fn records(
+    own: &SessionMessages<'_>,
+    subagents: &[SessionMessages<'_>],
+    prompted: Option<i64>,
+) -> Vec<Record> {
+    let session = own.session;
+    let scope = session
+        .parent_id
+        .is_some()
+        .then(|| SubagentScope::new(&session.id));
+    let mut called = Called::new();
+    let teller = Teller {
+        source: own,
+        telling: Telling::Read,
+        scope: scope.clone(),
+        children: subagents.iter().map(|child| child.session).collect(),
+        unstarted: false,
+    };
+    let mut told = vec![teller.tell(&mut called)];
+    for source in subagents {
+        let subagent = SubagentScope::new(&source.session.id);
+        let teller = Teller {
+            source,
+            telling: Telling::Subagent {
+                parent: scope.clone(),
+                prompted,
+                over: called.get(&source.session.id).copied().flatten(),
+            },
+            scope: Some(subagent.clone()),
+            children: Vec::new(),
+            unstarted: !called.contains_key(&source.session.id),
+        };
+        let mut records = teller.tell(&mut called);
+        for record in &mut records {
+            record.events.retain(|told| {
+                matches!(
+                    &told.event.kind,
+                    EventKind::SubagentStarted { subagent: of, .. }
+                    | EventKind::SubagentFinished { subagent: of, .. } if *of == subagent
+                )
+            });
+        }
+        // Records left without events stay, so that reading on from them still works.
+        told.push(records);
+    }
+
+    // Each session's messages stay in their own order.
+    let mut records = Vec::new();
+    while let Some(next) = told
+        .iter_mut()
+        .filter(|queue| !queue.is_empty())
+        .min_by_key(|queue| queue[0].created)
+    {
+        records.extend(next.pop_front());
+    }
+    records
+}
+
+/// What a session's messages are told for.
+enum Telling {
+    /// A read of the session itself.
+    Read,
+    /// A read of the session that started it, whose events have the scope `parent`.
+    Subagent {
+        parent: Option<SubagentScope>,
+        /// When the last prompt above it was sent.
+        prompted: Option<i64>,
+        /// When the last tool call that named it showed it to be over.
+        over: Option<i64>,
+    },
+}
+
+struct Teller<'a> {
+    source: &'a SessionMessages<'a>,
+    telling: Telling,
+    /// The scope of its events: its own session id, if it is a Subagent's.
+    scope: Option<SubagentScope>,
+    children: Vec<&'a Session>,
+    /// Whether it is a Subagent whose start no tool call told.
+    unstarted: bool,
+}
+
+/// The events of the message being told.
+struct Told {
+    anchor: Anchor,
+    timestamp: Timestamp,
+    scope: Option<SubagentScope>,
+    events: Vec<SessionEvent>,
+}
+
+impl Told {
+    fn push(&mut self, kind: EventKind) {
+        self.push_in(self.scope.clone(), kind);
+    }
+
+    fn push_in(&mut self, scope: Option<SubagentScope>, kind: EventKind) {
+        let mut event = Event::new(kind).with_anchor(self.anchor.clone());
+        event.scope = scope;
+        self.events.push(SessionEvent {
+            timestamp: Some(self.timestamp),
+            event,
+        });
+    }
+}
+
+impl Teller<'_> {
+    fn tell(mut self, called: &mut Called) -> VecDeque<Record> {
+        let messages = &self.source.messages;
+        let mut records = VecDeque::new();
+        let mut open = false;
+        // The running Turn's last step, and the last text it wrote.
+        let mut last_step = None;
+        let mut last_text = None;
+        for (index, message) in messages.iter().enumerate() {
+            let mut told = Told {
+                anchor: Anchor::opencode_message_id(&message.id),
+                timestamp: Timestamp::from_unix_millis(message.created),
+                scope: self.scope.clone(),
+                events: Vec::new(),
+            };
+            if std::mem::take(&mut self.unstarted)
+                && let Telling::Subagent { parent, .. } = &self.telling
+            {
+                let session = self.source.session;
+                let kind = EventKind::SubagentStarted {
+                    subagent: SubagentScope::new(&session.id),
+                    call_id: None,
+                    description: session.title.clone().unwrap_or_default(),
+                    agent_type: None,
+                    prompt: None,
+                };
+                told.push_in(parent.clone(), kind);
+            }
+            if is_in_turn(&message.body) && !open {
+                open = true;
+                last_step = None;
+                last_text = None;
+                // A Subagent has no Turns.
+                if self.scope.is_none() {
+                    told.push(EventKind::TurnStarted);
+                }
+            }
+            let next_step = messages[index + 1..]
+                .iter()
+                .find(|message| matches!(message.body, Body::Assistant(_)))
+                .map(|message| message.created);
+            let abandoned = matches!(&message.body, Body::Assistant(step)
+                if self.is_abandoned(step, next_step));
+            let mut ended = None;
+            match &message.body {
+                Body::User(content) => told.push(EventKind::UserMessage {
+                    command_id: None,
+                    content: content.clone(),
+                }),
+                Body::Assistant(step) => {
+                    last_step = Some(step);
+                    for (number, part) in step.parts.iter().enumerate() {
+                        match part {
+                            Part::Text(text) if !text.is_empty() => {
+                                last_text = Some(text.clone());
+                                let message_id = MessageId::new(&message.id);
+                                told.push(EventKind::AssistantMessageStarted {
+                                    message_id: message_id.clone(),
+                                });
+                                told.push(EventKind::AssistantTextDelta {
+                                    message_id: message_id.clone(),
+                                    delta: text.clone(),
+                                });
+                                told.push(EventKind::AssistantMessageFinished { message_id });
+                            }
+                            Part::Reasoning(text) if !text.is_empty() => {
+                                let reasoning_id =
+                                    ReasoningId::new(format!("{}:{number}", message.id));
+                                told.push(EventKind::ReasoningStarted {
+                                    reasoning_id: reasoning_id.clone(),
+                                });
+                                told.push(EventKind::ReasoningDelta {
+                                    reasoning_id: reasoning_id.clone(),
+                                    delta: text.clone(),
+                                });
+                                told.push(EventKind::ReasoningFinished { reasoning_id });
+                            }
+                            // Encrypted reasoning leaves a block with nothing to show.
+                            Part::Text(_) | Part::Reasoning(_) => {}
+                            Part::Tool(tool) => {
+                                self.tool(&mut told, tool, abandoned, next_step, called);
+                            }
+                            Part::Unknown { wire_type, raw } => {
+                                told.push(EventKind::Unrecognized {
+                                    wire_type: wire_type.clone(),
+                                    raw: raw.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Body::Shell(shell) => self.shell(&mut told, shell),
+                Body::ModelSwitched { model, effort } => told.push(EventKind::ModelChanged {
+                    model: model.clone(),
+                    effort: effort.clone(),
+                }),
+                Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
+                Body::Quiet => {}
+                Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
+                    wire_type: wire_type.clone(),
+                    raw: raw.clone(),
+                }),
+            }
+            // A Turn that a fork copied is over where the copies end.
+            let ends_the_copies = self.source.copied_through.is_some_and(|last| {
+                message.seq <= last && messages.get(index + 1).is_none_or(|next| next.seq > last)
+            });
+            if open && ends_the_copies && ended.is_none() {
+                ended = Some(outcome_of(last_step));
+            }
+            // A Turn without a marker ends where the model answered, or opencode died, and the
+            // user spoke next. After a call the user turned down, a prompt from before that step
+            // ended was sent while opencode worked, so only a later one ends it. Where the
+            // messages end, only an answer ends it, or for a Subagent the call that waited for it
+            // or a later prompt above it: opencode may still be working on anything else.
+            if open && ended.is_none() && is_in_turn(&message.body) {
+                let next_in_turn = messages[index + 1..]
+                    .iter()
+                    .find(|message| turn_part(message).is_some());
+                let answered = matches!(&message.body, Body::Assistant(step) if is_answer(step));
+                let ends = match next_in_turn {
+                    Some(next) if matches!(next.body, Body::User(_)) => {
+                        match last_step.and_then(|step| step.turned_down_at) {
+                            Some(stopped) => next.created >= stopped,
+                            None => abandoned || answered,
+                        }
+                    }
+                    Some(_) => false,
+                    None => {
+                        self.is_over()
+                            || !self.source.being_written && (answered || self.is_prompted_past())
+                    }
+                };
+                if ends {
+                    ended = Some(outcome_of(last_step));
+                }
+            }
+            if let Some(outcome) = ended {
+                open = false;
+                self.end(&mut told, outcome, last_text.take());
+            }
+            records.push_back(Record {
+                message_id: message.id.clone(),
+                session_id: self.source.session.id.clone(),
+                seq: message.seq,
+                created: message.created,
+                events: told.events,
+            });
+        }
+        records
+    }
+
+    /// Whether opencode's process died during a step, going by when the next one was made. A step
+    /// that is still running has no other after it, though it can have a queued prompt.
+    fn is_abandoned(&self, step: &Assistant, next_step: Option<i64>) -> bool {
+        !step.completed && (!self.source.being_written || next_step.is_some())
+    }
+
+    /// Whether it is a Subagent that a tool call showed to be over, and hasn't gone on since.
+    fn is_over(&self) -> bool {
+        let Telling::Subagent { over, .. } = &self.telling else {
+            return false;
+        };
+        let last = self.source.messages.last();
+        last.is_some_and(|last| over.is_some_and(|over| last.created <= over))
+    }
+
+    /// Whether it is a Subagent, and a prompt above it came after its last message.
+    fn is_prompted_past(&self) -> bool {
+        let Telling::Subagent { prompted, .. } = &self.telling else {
+            return false;
+        };
+        let last = self.source.messages.last();
+        last.is_some_and(|last| prompted.is_some_and(|prompted| prompted > last.created))
+    }
+
+    /// Ends the Turn, or tells the parent's read that the Subagent finished.
+    fn end(&self, told: &mut Told, outcome: TurnOutcome, result: Option<String>) {
+        let parent = match &self.telling {
+            Telling::Subagent { parent, .. } => parent,
+            // A Subagent's session has no Turn to end.
+            Telling::Read if self.scope.is_some() => return,
+            Telling::Read => return told.push(EventKind::TurnFinished { outcome }),
+        };
+        let outcome = match outcome {
+            TurnOutcome::Completed => SubagentOutcome::Completed,
+            TurnOutcome::Failed { error } => SubagentOutcome::Failed { error },
+            TurnOutcome::Interrupted => SubagentOutcome::Stopped,
+        };
+        let kind = EventKind::SubagentFinished {
+            subagent: SubagentScope::new(&self.source.session.id),
+            outcome,
+            result,
+        };
+        told.push_in(parent.clone(), kind);
+    }
+
+    /// Tells a tool call. One with no result from an `abandoned` step never gets one.
+    /// `next_step` is when the step after the call's was made.
+    fn tool(
+        &self,
+        told: &mut Told,
+        tool: &Tool,
+        abandoned: bool,
+        next_step: Option<i64>,
+        called: &mut Called,
+    ) {
+        let call_id = ToolCallId::new(&tool.call_id);
+        told.push(EventKind::ToolCallStarted {
+            call_id: call_id.clone(),
+            tool_name: tool.name.clone(),
+            tool_kind: kind(&tool.name),
+            input: tool.input.clone(),
+            title: title(&tool.name, &tool.input),
+        });
+        // A fork's copy of a call names a Subagent that is the original's.
+        let named = tool.child.as_ref().and_then(|named| {
+            let child = self.children.iter().find(|child| child.id == named.id)?;
+            Some((child, named.waited_for))
+        });
+        if let Some((child, waited_for)) = named {
+            let over = match tool.state {
+                // The Subagent died with the process that waited for it.
+                ToolState::Open => next_step.filter(|_| abandoned),
+                ToolState::Completed(_) | ToolState::Failed(_) => tool.ended,
+            };
+            let over = over.filter(|_| waited_for);
+            let is_first = called.insert(child.id.clone(), over).is_none();
+            if is_first {
+                let text = |field: &str| tool.input[field].as_str().map(str::to_owned);
+                told.push(EventKind::SubagentStarted {
+                    subagent: SubagentScope::new(&child.id),
+                    call_id: Some(call_id.clone()),
+                    description: text("description")
+                        .or_else(|| child.title.clone())
+                        .unwrap_or_default(),
+                    agent_type: text("agent").or_else(|| text("subagent_type")),
+                    prompt: text("prompt"),
+                });
+            }
+        }
+        let (status, result) = match &tool.state {
+            ToolState::Completed(output) => (ToolCallStatus::Completed, Some(output)),
+            ToolState::Failed(error) => (ToolCallStatus::Failed, Some(error)),
+            ToolState::Open if self.source.being_written && !abandoned => return,
+            ToolState::Open => (ToolCallStatus::Failed, None),
+        };
+        told.push(EventKind::ToolCallFinished {
+            call_id,
+            status,
+            result: result.map(|result| Value::String(result.clone())),
+        });
+    }
+
+    /// A command the user ran, told as a tool call.
+    fn shell(&self, told: &mut Told, shell: &Shell) {
+        let call_id = ToolCallId::new(&shell.id);
+        told.push(EventKind::ToolCallStarted {
+            call_id: call_id.clone(),
+            tool_name: "shell".to_owned(),
+            tool_kind: ToolKind::Command,
+            input: serde_json::json!({ "command": shell.command }),
+            title: shell.command.lines().next().unwrap_or_default().to_owned(),
+        });
+        let status = match shell.succeeded {
+            Some(true) => ToolCallStatus::Completed,
+            None if self.source.being_written => return,
+            _ => ToolCallStatus::Failed,
+        };
+        told.push(EventKind::ToolCallFinished {
+            call_id,
+            status,
+            result: shell.output.clone().map(Value::String),
+        });
+    }
+}
+
+/// The coarse category of a tool, by its 1.x or 2.x name.
+fn kind(name: &str) -> ToolKind {
+    match name {
+        "bash" | "shell" => ToolKind::Command,
+        "apply_patch" | "edit" | "multiedit" | "patch" | "write" => ToolKind::Edit,
+        "list_mcp_resources" | "read" | "read_mcp_resource" | "webfetch" => ToolKind::Read,
+        "codesearch" | "glob" | "grep" | "list" | "session_search" | "websearch" => {
+            ToolKind::Search
+        }
+        _ => ToolKind::Other,
+    }
+}
+
+/// A one-line title: what the call's input says it is about, or else the tool's name.
+fn title(name: &str, input: &Value) -> String {
+    /// Fields of opencode's built-in tools, the most descriptive first.
+    const FIELDS: &[&str] = &[
+        "description",
+        "path",
+        "filePath",
+        "pattern",
+        "query",
+        "url",
+        "command",
+    ];
+    FIELDS
+        .iter()
+        .filter_map(|field| input.get(field)?.as_str()?.trim().lines().next())
+        .find(|title| !title.is_empty())
+        .unwrap_or(name)
+        .to_owned()
+}

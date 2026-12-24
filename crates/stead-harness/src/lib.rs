@@ -6,7 +6,7 @@
 //! - [`event`]: Normalized Harness events, Subagent scopes, and Harness-native anchors.
 //! - [`command`]: Steady-assigned commands and content blocks.
 //! - [`request`]: Approval requests and questions, and their answers.
-//! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, Takeover
+//! - [`launch`]: Plain-data launch specifications for headless sessions, native Forks, sign-in
 //!   TUIs, one-shot text generation and probes.
 //! - [`capabilities`]: Static and live-narrowed capabilities, access levels, tested version
 //!   ranges, and the native session synthesis declaration seam.
@@ -17,14 +17,18 @@
 //!   versioned [`StateBlob`] serialization.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol.
+//! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension, and
+//!   the [`PiReader`] over pi's session tree.
 //! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
 //! - [`codex`]: The [`CodexReader`] of Codex's rollout files, for Migration.
+//! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
 //!   `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
 #![deny(missing_docs)]
 
 pub mod adapter;
 pub mod agy;
+mod blocks;
 pub mod capabilities;
 pub mod claude;
 pub mod codex;
@@ -32,7 +36,10 @@ pub mod command;
 pub mod driver;
 pub mod event;
 mod id;
+mod jsonl;
 pub mod launch;
+pub mod opencode;
+pub mod pi;
 pub mod reader;
 pub mod request;
 mod sqlite;
@@ -61,8 +68,10 @@ pub use event::{
 pub use launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,
     OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest, ProbeReport,
-    TakeoverLaunchRequest, UsageWindow,
+    SignInLaunchRequest, StateFile, UsageWindow,
 };
+pub use opencode::OpencodeReader;
+pub use pi::{PiAdapter, PiEntries, PiReader};
 pub use reader::{
     DiscoveredSession, FlagReason, ForkOrigin, GrowthCheck, ParentLink, ReaderError, SessionEvent,
     SessionReader,
