@@ -1,0 +1,99 @@
+{"timestamp":1798126127383,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0043"},"type":"turn_started"}}
+{"timestamp":1798126127401,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0044"},"type":"tool_call_started","call_id":"01MAMAPJ9APYQ1B2828ZFZQD76","tool_name":"task","tool_kind":"other","input":{"prompt":"Review notes.txt.","description":"Reviews the notes","subagent_type":"build","command":"review"},"title":"Reviews the notes"}}
+{"timestamp":1798126127401,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0044"},"type":"subagent_started","subagent":"ses_d5754b6d2ffeaqGUE7nbJk7QVa","call_id":"01MAMAPJ9APYQ1B2828ZFZQD76","description":"Reviews the notes","agent_type":"build","prompt":"Review notes.txt."}}
+{"timestamp":1798126127401,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0044"},"type":"tool_call_finished","call_id":"01MAMAPJ9APYQ1B2828ZFZQD76","status":"completed","result":"<task id=\"ses_d5754b6d2ffeaqGUE7nbJk7QVa\" state=\"completed\">\n<task_result>\nThe notes hold three numbers.\n</task_result>\n</task>"}}
+{"timestamp":1798126127417,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0042"},"type":"subagent_finished","subagent":"ses_d5754b6d2ffeaqGUE7nbJk7QVa","outcome":{"type":"completed"},"result":"The notes hold three numbers."}}
+{"timestamp":1798126127770,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0046"},"type":"assistant_message_started","message_id":"msg_0046"}}
+{"timestamp":1798126127770,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0046"},"type":"assistant_text_delta","message_id":"msg_0046","delta":"I reviewed the notes, which hold three numbers."}}
+{"timestamp":1798126127770,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0046"},"type":"assistant_message_finished","message_id":"msg_0046"}}
+{"timestamp":1798126127770,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0046"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126127807,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0047"},"type":"turn_started"}}
+{"timestamp":1798126127807,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0047"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126127813,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0048"},"type":"assistant_message_started","message_id":"msg_0048"}}
+{"timestamp":1798126127813,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0048"},"type":"assistant_text_delta","message_id":"msg_0048","delta":"Oak."}}
+{"timestamp":1798126127813,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0048"},"type":"assistant_message_finished","message_id":"msg_0048"}}
+{"timestamp":1798126127813,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0048"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126127411,"event":{"scope":"ses_d5754b6d2ffeaqGUE7nbJk7QVa","anchor":{"kind":"opencode_message_id","value":"msg_0041"},"type":"user_message","content":[{"type":"text","text":"Review notes.txt."}]}}
+{"timestamp":1798126127417,"event":{"scope":"ses_d5754b6d2ffeaqGUE7nbJk7QVa","anchor":{"kind":"opencode_message_id","value":"msg_0042"},"type":"assistant_message_started","message_id":"msg_0042"}}
+{"timestamp":1798126127417,"event":{"scope":"ses_d5754b6d2ffeaqGUE7nbJk7QVa","anchor":{"kind":"opencode_message_id","value":"msg_0042"},"type":"assistant_text_delta","message_id":"msg_0042","delta":"The notes hold three numbers."}}
+{"timestamp":1798126127417,"event":{"scope":"ses_d5754b6d2ffeaqGUE7nbJk7QVa","anchor":{"kind":"opencode_message_id","value":"msg_0042"},"type":"assistant_message_finished","message_id":"msg_0042"}}
+{"timestamp":1798126128865,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0037"},"type":"turn_started"}}
+{"timestamp":1798126128865,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0037"},"type":"user_message","content":[{"type":"text","text":"Name a colour."}]}}
+{"timestamp":1798126129889,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0038"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
+{"timestamp":1798126130615,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0039"},"type":"turn_started"}}
+{"timestamp":1798126130615,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0039"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126130625,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0040"},"type":"assistant_message_started","message_id":"msg_0040"}}
+{"timestamp":1798126130625,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0040"},"type":"assistant_text_delta","message_id":"msg_0040","delta":"Oak."}}
+{"timestamp":1798126130625,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0040"},"type":"assistant_message_finished","message_id":"msg_0040"}}
+{"timestamp":1798126130625,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0040"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126132084,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0029"},"type":"turn_started"}}
+{"timestamp":1798126132084,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0029"},"type":"user_message","content":[{"type":"text","text":"Name a colour."}]}}
+{"timestamp":1798126133075,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0030"},"type":"assistant_message_started","message_id":"msg_0030"}}
+{"timestamp":1798126133075,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0030"},"type":"assistant_text_delta","message_id":"msg_0030","delta":"Blue."}}
+{"timestamp":1798126133075,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0030"},"type":"assistant_message_finished","message_id":"msg_0030"}}
+{"timestamp":1798126133075,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0030"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126133709,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0031"},"type":"turn_started"}}
+{"timestamp":1798126133709,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0031"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126133770,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0035"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126133774,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0036"},"type":"assistant_message_started","message_id":"msg_0036"}}
+{"timestamp":1798126133774,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0036"},"type":"assistant_text_delta","message_id":"msg_0036","delta":"Oak."}}
+{"timestamp":1798126133774,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0036"},"type":"assistant_message_finished","message_id":"msg_0036"}}
+{"timestamp":1798126133774,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0036"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126135921,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0025"},"type":"turn_started"}}
+{"timestamp":1798126135948,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0026"},"type":"tool_call_started","call_id":"01MAMAPTMEJ427QW1YKBY88KX9","tool_name":"task","tool_kind":"other","input":{"prompt":"Review notes.txt.","description":"Reviews the notes","subagent_type":"build","command":"review"},"title":"Reviews the notes"}}
+{"timestamp":1798126135948,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0026"},"type":"subagent_started","subagent":"ses_d5754956cffeu63JY4HKV6I9ZF","call_id":"01MAMAPTMEJ427QW1YKBY88KX9","description":"Reviews the notes","agent_type":"build","prompt":"Review notes.txt."}}
+{"timestamp":1798126135948,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0026"},"type":"tool_call_finished","call_id":"01MAMAPTMEJ427QW1YKBY88KX9","status":"failed","result":"Cancelled"}}
+{"timestamp":1798126135948,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0026"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
+{"timestamp":1798126135977,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0024"},"type":"subagent_finished","subagent":"ses_d5754956cffeu63JY4HKV6I9ZF","outcome":{"type":"stopped"}}}
+{"timestamp":1798126136761,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0027"},"type":"turn_started"}}
+{"timestamp":1798126136761,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0027"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126137198,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0028"},"type":"assistant_message_started","message_id":"msg_0028"}}
+{"timestamp":1798126137198,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0028"},"type":"assistant_text_delta","message_id":"msg_0028","delta":"Oak."}}
+{"timestamp":1798126137198,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0028"},"type":"assistant_message_finished","message_id":"msg_0028"}}
+{"timestamp":1798126137198,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0028"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126135964,"event":{"scope":"ses_d5754956cffeu63JY4HKV6I9ZF","anchor":{"kind":"opencode_message_id","value":"msg_0023"},"type":"user_message","content":[{"type":"text","text":"Review notes.txt."}]}}
+{"timestamp":1798126139840,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0017"},"type":"turn_started"}}
+{"timestamp":1798126139872,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0018"},"type":"tool_call_started","call_id":"01MAMAPYF3Q4JKB66AAM3WPXEH","tool_name":"task","tool_kind":"other","input":{"prompt":"Review notes.txt.","description":"Reviews the notes","subagent_type":"build","command":"review"},"title":"Reviews the notes"}}
+{"timestamp":1798126139872,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0018"},"type":"subagent_started","subagent":"ses_d57548617ffet3HH3kC6xgF4P3","call_id":"01MAMAPYF3Q4JKB66AAM3WPXEH","description":"Reviews the notes","agent_type":"build","prompt":"Review notes.txt."}}
+{"timestamp":1798126139872,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0018"},"type":"tool_call_finished","call_id":"01MAMAPYF3Q4JKB66AAM3WPXEH","status":"failed","result":"Tool execution failed: Task cancelled"}}
+{"timestamp":1798126139916,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0016"},"type":"subagent_finished","subagent":"ses_d57548617ffet3HH3kC6xgF4P3","outcome":{"type":"stopped"}}}
+{"timestamp":1798126140546,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0020"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
+{"timestamp":1798126140582,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0021"},"type":"turn_started"}}
+{"timestamp":1798126140582,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0021"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126140589,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0022"},"type":"assistant_message_started","message_id":"msg_0022"}}
+{"timestamp":1798126140589,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0022"},"type":"assistant_text_delta","message_id":"msg_0022","delta":"Oak."}}
+{"timestamp":1798126140589,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0022"},"type":"assistant_message_finished","message_id":"msg_0022"}}
+{"timestamp":1798126140589,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0022"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126139890,"event":{"scope":"ses_d57548617ffet3HH3kC6xgF4P3","anchor":{"kind":"opencode_message_id","value":"msg_0015"},"type":"user_message","content":[{"type":"text","text":"Review notes.txt."}]}}
+{"timestamp":1798126141873,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0011"},"type":"turn_started"}}
+{"timestamp":1798126141873,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0011"},"type":"user_message","content":[{"type":"text","text":"Read the notes."}]}}
+{"timestamp":1798126142879,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0012"},"type":"tool_call_started","call_id":"call_1","tool_name":"bash","tool_kind":"command","input":{"command":"cat notes.txt","description":"Reads the notes"},"title":"Reads the notes"}}
+{"timestamp":1798126142879,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0012"},"type":"tool_call_finished","call_id":"call_1","status":"completed","result":"(no output)\n\n<shell_metadata>\nUser aborted the command\n</shell_metadata>"}}
+{"timestamp":1798126142879,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0012"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
+{"timestamp":1798126145521,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0013"},"type":"turn_started"}}
+{"timestamp":1798126145521,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0013"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126145527,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0014"},"type":"assistant_message_started","message_id":"msg_0014"}}
+{"timestamp":1798126145527,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0014"},"type":"assistant_text_delta","message_id":"msg_0014","delta":"Oak."}}
+{"timestamp":1798126145527,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0014"},"type":"assistant_message_finished","message_id":"msg_0014"}}
+{"timestamp":1798126145527,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0014"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126146554,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0001"},"type":"turn_started"}}
+{"timestamp":1798126146554,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0001"},"type":"user_message","content":[{"type":"text","text":"Name a colour."}]}}
+{"timestamp":1798126147420,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"assistant_message_started","message_id":"msg_0002"}}
+{"timestamp":1798126147420,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"assistant_text_delta","message_id":"msg_0002","delta":"Blue."}}
+{"timestamp":1798126147420,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"assistant_message_finished","message_id":"msg_0002"}}
+{"timestamp":1798126147420,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126147939,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0003"},"type":"turn_started"}}
+{"timestamp":1798126147939,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0003"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126147946,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
+{"timestamp":1798126148075,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0007"},"type":"turn_started"}}
+{"timestamp":1798126148075,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0007"},"type":"user_message","content":[{"type":"text","text":"Name a metal."}]}}
+{"timestamp":1798126148080,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_message_started","message_id":"msg_0008"}}
+{"timestamp":1798126148080,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_text_delta","message_id":"msg_0008","delta":"The user asked for a colour and a tree, and got blue."}}
+{"timestamp":1798126148080,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_message_finished","message_id":"msg_0008"}}
+{"timestamp":1798126148080,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"turn_finished","outcome":{"type":"completed"}}}
+{"timestamp":1798126148091,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0009"},"type":"turn_started"}}
+{"timestamp":1798126148091,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0009"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798126148093,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0010"},"type":"assistant_message_started","message_id":"msg_0010"}}
+{"timestamp":1798126148093,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0010"},"type":"assistant_text_delta","message_id":"msg_0010","delta":"Oak."}}
+{"timestamp":1798126148093,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0010"},"type":"assistant_message_finished","message_id":"msg_0010"}}
+{"timestamp":1798126148093,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0010"},"type":"turn_finished","outcome":{"type":"completed"}}}
