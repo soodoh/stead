@@ -1696,16 +1696,15 @@ fn a_recorded_1x_background_subagents_report_starts_another_turn() {
 }
 
 /// Adds the report of a background Subagent to a 1.x session, as opencode 1.19.6 words it.
-fn report_in_1x(home: &Home, session: &NativeSessionId, time: i64) {
+fn report_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
     let message = json!({"role": "user", "time": {"created": time}});
     let part = json!({
         "type": "text", "synthetic": true,
         "text": "<task id=\"ses_child\" state=\"completed\">\n</task>",
     });
     home.execute(&format!(
-        "INSERT INTO message VALUES ('msg_report', '{session}', {time}, {time}, '{message}'); \
-         INSERT INTO part VALUES \
-         ('prt_report', 'msg_report', '{session}', {time}, {time}, '{part}')"
+        "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{message}'); \
+         INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{part}')"
     ));
 }
 
@@ -1721,7 +1720,7 @@ fn a_1x_report_that_came_while_a_step_answered_stays_in_its_turn() {
         "time": {"created": time + 1, "completed": time + 3},
     });
     say_in_1x(&home, &main, "working", time + 1, &step);
-    report_in_1x(&home, &main, time + 2);
+    report_in_1x(&home, &main, "report", time + 2);
     answer_in_1x(&home, &main, "answer", time + 4);
 
     let events = home.read(&main);
@@ -1746,7 +1745,7 @@ fn a_1x_report_that_came_during_a_step_that_stopped_opencode_leaves_the_turn_ove
         "tool-calls",
         REJECTED,
     );
-    report_in_1x(&home, &main, time + 2);
+    report_in_1x(&home, &main, "report", time + 2);
     say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
     answer_in_1x(&home, &main, "answer", time + 11);
 
@@ -1758,17 +1757,88 @@ fn a_1x_report_that_came_during_a_step_that_stopped_opencode_leaves_the_turn_ove
     check_home(&home.reader());
 }
 
+/// The outcomes of the two kinds of step that stop opencode: one whose call the user rejected,
+/// and one that the model's API failed.
+fn stopped_outcomes() -> [TurnOutcome; 2] {
+    let error = "Overloaded".to_owned();
+    [TurnOutcome::Interrupted, TurnOutcome::Failed { error }]
+}
+
+/// Adds a prompt to a 1.x session at `time`, and a step that stops opencode with `outcome`,
+/// made at `time + 1` and over at `time + 3`.
+fn stop_in_1x(home: &Home, session: &NativeSessionId, time: i64, outcome: &TurnOutcome) {
+    say_in_1x(home, session, "first", time, &json!({"role": "user"}));
+    let TurnOutcome::Failed { error } = outcome else {
+        return fail_a_call_in_1x(home, session, "stopped", time + 1, "tool-calls", REJECTED);
+    };
+    let step = json!({
+        "role": "assistant", "error": {"name": "APIError", "data": {"message": error}},
+        "time": {"created": time + 1, "completed": time + 3},
+    });
+    say_in_1x(home, session, "stopped", time + 1, &step);
+}
+
+fn is_listed_as_being_written(home: &Home, session: &NativeSessionId) -> bool {
+    let sessions = home.discover();
+    let found = sessions.iter().find(|found| found.session_id == *session);
+    found.unwrap().being_written
+}
+
+#[test]
+fn a_1x_report_that_nothing_answers_after_a_stopped_step_leaves_the_session_idle() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        stop_in_1x(&home, &main, time, &outcome);
+        // The report only joined the run that the step then ended.
+        report_in_1x(&home, &main, "report", time + 2);
+        set_1x_updated(&home, time);
+
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), [outcome]);
+        assert!(!is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_report_after_a_stopped_step_starts_a_turn_despite_an_earlier_one_during_it() {
+    for outcome in stopped_outcomes() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        stop_in_1x(&home, &main, time, &outcome);
+        report_in_1x(&home, &main, "during", time + 2);
+        report_in_1x(&home, &main, "after", time + 10);
+        set_1x_updated(&home, time);
+
+        // The later report woke the session, which has yet to answer it.
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
+        assert!(is_listed_as_being_written(&home, &main));
+
+        answer_in_1x(&home, &main, "answer", time + 11);
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [outcome, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
+}
+
 #[test]
 fn a_1x_report_that_is_yet_to_be_answered_marks_the_session_as_being_written() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let time = now();
-    report_in_1x(&home, &main, time);
+    report_in_1x(&home, &main, "report", time);
     set_1x_updated(&home, time);
 
-    let sessions = home.discover();
-    let found = sessions.iter().find(|session| session.session_id == main);
-    assert!(found.unwrap().being_written);
+    assert!(is_listed_as_being_written(&home, &main));
 }
 
 fn event_lines(home: &Home) -> String {

@@ -89,9 +89,13 @@ struct Scenario {
     endings: &'static [Ending],
 }
 
+/// What a call fails with when the user rejects its permission request without feedback.
+const REJECTED: &str = "The user rejected permission to use this specific tool call.";
+
 /// Something a scenario is meant to capture.
 struct Ending {
-    /// Counts the rows that show it. `{sessions}` stands for the layout's table of sessions.
+    /// Counts the rows that show it. `{sessions}` stands for the layout's table of sessions, and
+    /// `{rejected}` for [`REJECTED`].
     query: &'static str,
     /// What to say when there are none.
     missing: &'static str,
@@ -118,8 +122,7 @@ const SCENARIOS: &[Scenario] = &[
             query: "SELECT count(*) FROM part \
                     JOIN session ON session.id = part.session_id AND session.parent_id IS NULL \
                     JOIN message asked ON asked.session_id = session.id \
-                    WHERE json_extract(part.data, '$.state.error') = \
-                    'The user rejected permission to use this specific tool call.' \
+                    WHERE json_extract(part.data, '$.state.error') = '{rejected}' \
                     AND json_extract(asked.data, '$.role') = 'user' \
                     AND asked.time_created > part.time_created",
             missing: "no call of the main session was rejected and followed by a prompt",
@@ -135,16 +138,14 @@ const SCENARIOS: &[Scenario] = &[
                 query: "SELECT count(*) FROM part \
                         JOIN session ON session.id = part.session_id \
                         AND session.parent_id IS NOT NULL \
-                        WHERE json_extract(part.data, '$.state.error') = \
-                        'The user rejected permission to use this specific tool call.'",
+                        WHERE json_extract(part.data, '$.state.error') = '{rejected}'",
                 missing: "no call of a Subagent was rejected",
             },
             Ending {
                 query: "SELECT NOT EXISTS (SELECT 1 FROM part \
                         JOIN session ON session.id = part.session_id \
                         AND session.parent_id IS NULL \
-                        WHERE json_extract(part.data, '$.state.error') = \
-                        'The user rejected permission to use this specific tool call.')",
+                        WHERE json_extract(part.data, '$.state.error') = '{rejected}')",
                 missing: "a call of the main session was rejected too",
             },
         ],
@@ -177,17 +178,15 @@ const SCENARIOS: &[Scenario] = &[
                         AND json_extract(data, '$.state.metadata.background')",
                 missing: "no Subagent ran in the background",
             },
-            Ending {
-                query: BACKGROUND_REPORTED,
-                missing: "no background Subagent reported after the Turn had ended and got an answer",
-            },
+            BACKGROUND_REPORTED,
         ],
     },
 ];
 
 /// The report of a background Subagent that came after the session had answered, and the answer
 /// to it.
-const BACKGROUND_REPORTED: &str = "SELECT count(*) FROM part report \
+const BACKGROUND_REPORTED: Ending = Ending {
+    query: "SELECT count(*) FROM part report \
      JOIN session ON session.id = report.session_id AND session.parent_id IS NULL \
      JOIN message woken ON woken.id = report.message_id \
      JOIN message before ON before.session_id = session.id \
@@ -198,15 +197,20 @@ const BACKGROUND_REPORTED: &str = "SELECT count(*) FROM part report \
      AND json_extract(before.data, '$.time.completed') <= woken.time_created \
      AND json_extract(answer.data, '$.finish') = 'stop' \
      AND json_extract(answer.data, '$.time.completed') IS NOT NULL \
-     AND answer.time_created > woken.time_created";
+     AND answer.time_created > woken.time_created",
+    missing: "no background Subagent reported after the Turn had ended and got an answer",
+};
 
 /// A Subagent of a `task` call that is still running has begun to answer.
-const SUBAGENT_AT_WORK: &str = "SELECT count(*) FROM message \
+const SUBAGENT_AT_WORK: Ending = Ending {
+    query: "SELECT count(*) FROM message \
      JOIN session ON session.id = message.session_id AND session.parent_id IS NOT NULL \
      JOIN part ON part.session_id = session.parent_id \
      WHERE json_extract(message.data, '$.role') = 'assistant' \
      AND json_extract(part.data, '$.tool') = 'task' \
-     AND json_extract(part.data, '$.state.status') = 'running'";
+     AND json_extract(part.data, '$.state.status') = 'running'",
+    missing: "no task call's Subagent got to work",
+};
 
 /// How one major version of opencode is driven and stored.
 struct Layout {
@@ -387,11 +391,7 @@ fn killed(opencode: &Opencode) -> Result<(), String> {
         .stdout(Stdio::null())
         .spawn()
         .map_err(|err| format!("opencode run: {err}"))?;
-    let at_work = opencode.wait_for(
-        SUBAGENT_AT_WORK,
-        &mut running,
-        "no task call's Subagent got to work",
-    );
+    let at_work = opencode.wait_for(&SUBAGENT_AT_WORK, &mut running);
     // SIGKILL, so that opencode gets no chance to say how the call ended.
     stop(running);
     at_work?;
@@ -447,11 +447,7 @@ fn report_in_background(
         password,
     ];
     opencode.run(&attach, BACKGROUND_PROMPT)?;
-    opencode.wait_for(
-        BACKGROUND_REPORTED,
-        server,
-        "no background Subagent reported after the Turn had ended and got an answer",
-    )
+    opencode.wait_for(&BACKGROUND_REPORTED, server)
 }
 
 /// Kills a process and waits for it to be gone.
@@ -520,8 +516,9 @@ impl Opencode {
             .map_err(|err| format!("{}: {err}", path.display()))
     }
 
-    /// Waits until `query` counts a row, while `process` runs. `missing` says what it didn't.
-    fn wait_for(&self, query: &str, process: &mut Child, missing: &str) -> Result<(), String> {
+    /// Waits until the database holds `ending`, while `process` runs.
+    fn wait_for(&self, ending: &Ending, process: &mut Child) -> Result<(), String> {
+        let Ending { query, missing } = ending;
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
             // opencode may not have made the database or its tables yet.
@@ -562,7 +559,10 @@ fn check_endings(
     };
     let fork = layout.records_forks.then_some(&fork);
     for ending in scenario.endings.iter().chain(fork) {
-        let query = ending.query.replace("{sessions}", sessions);
+        let query = ending
+            .query
+            .replace("{sessions}", sessions)
+            .replace("{rejected}", REJECTED);
         let rows: i64 = database
             .query_row(&query, [], |row| row.get(0))
             .map_err(|err| format!("{}: {err}", ending.missing))?;
