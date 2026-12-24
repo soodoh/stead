@@ -3651,11 +3651,11 @@ fn run_a_subtask_in_1x(
     time: i64,
     error: Option<&str>,
 ) {
-    run_the_subtask_of_in_1x(home, session, "command", id, time, error);
+    run_subtask_of_command_in_1x(home, session, "command", id, time, error);
 }
 
 /// As `run_a_subtask_in_1x`, for the command `msg_{command}`.
-fn run_the_subtask_of_in_1x(
+fn run_subtask_of_command_in_1x(
     home: &Home,
     session: &NativeSessionId,
     command: &str,
@@ -3743,8 +3743,10 @@ fn a_1x_subtask_command_whose_task_failed_does_not_end_its_turn() {
 enum LastStep {
     /// The model finished its answer.
     Answered,
-    /// It called a tool, so its run goes on.
+    /// It called a tool and ended, so its run goes on to another step.
     CalledTool,
+    /// It still runs a tool.
+    RunningTool,
     /// The model's API failed it.
     Failed,
     /// The user stopped it.
@@ -3758,7 +3760,7 @@ enum LastStep {
     CutOff,
     /// It ran a command's Subagent when opencode was interrupted. The command is its Turn's
     /// prompt, so nothing is told for one.
-    Interrupted,
+    CommandInterrupted,
     /// opencode died during it. It was last written long ago, as until then it may still run.
     Died,
 }
@@ -3789,7 +3791,7 @@ enum Then {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Store {
+enum Layout {
     /// 1.x's own.
     V1,
     /// 2.x's, once it has imported the same history from 1.x.
@@ -3814,12 +3816,14 @@ enum Import {
     /// The Turns should be those of the 1.x session, but the reader doesn't tell them so yet. The
     /// issue covers that. Its fix makes this `Same`.
     KnownDefect(u32),
+    /// There is no such import, for this reason.
+    Impossible(&'static str),
 }
 
 type Combination = (LastStep, Next, Sent, Then);
 
 /// Where a Turn ends, for each combination of its last step, what is sent next, when that was, and
-/// what follows. A row covers both stores. The expected values come from the opencode section of
+/// what follows. A row covers both layouts. The expected values come from the opencode section of
 /// `docs/agents/harness-quirks.md` and opencode's source, not from what the reader returns.
 ///
 /// Each Turn is given as its prompts and its outcome, with a `|` between Turns. `-` is a Turn
@@ -3856,6 +3860,10 @@ const TURN_BOUNDARIES: &[(LastStep, Next, Sent, Then, &str, Listed, Import)] = {
         (CalledTool, Command, During, Nothing, "first: open", Written, Same),
         (CalledTool, Command, After, Answer, "first: completed", Idle, Same),
         (CalledTool, Command, After, Nothing, "first: open", Written, Same),
+        // What is sent waits for the step to end.
+        (RunningTool, Prompt, During, Nothing, "first next: open", Written, Impossible(NOT_RUNNING)),
+        (RunningTool, Report, During, Nothing, "first: open", Written, Impossible(NOT_RUNNING)),
+        (RunningTool, Command, During, Nothing, "first: open", Written, Impossible(NOT_RUNNING)),
         // The step ends its run, and what had joined that is never answered. So an answer is a new
         // run's, even to what is dated before the step's end.
         (Failed, Prompt, During, Answer, "first: failed | next: completed", Idle, Same),
@@ -3908,18 +3916,18 @@ const TURN_BOUNDARIES: &[(LastStep, Next, Sent, Then, &str, Listed, Import)] = {
         (CutOff, Command, After, Answer, "first: interrupted | -: completed", Idle, KnownDefect(565)),
         (CutOff, Command, After, Nothing, "first: interrupted | -: open", Written, KnownDefect(565)),
         // The interrupt ends the run as an abort does.
-        (Interrupted, Prompt, During, Answer, "-: interrupted | next: completed", Idle, Same),
-        (Interrupted, Prompt, During, Nothing, "next: interrupted", Idle, Same),
-        (Interrupted, Prompt, After, Answer, "-: interrupted | next: completed", Idle, Same),
-        (Interrupted, Prompt, After, Nothing, "-: interrupted | next: open", Written, Same),
-        (Interrupted, Report, During, Answer, "-: interrupted | -: completed", Idle, Same),
-        (Interrupted, Report, During, Nothing, "-: interrupted", Idle, Same),
-        (Interrupted, Report, After, Answer, "-: interrupted | -: completed", Idle, Same),
-        (Interrupted, Report, After, Nothing, "-: interrupted", Written, Same),
-        (Interrupted, Command, During, Answer, "-: interrupted | -: completed", Idle, Same),
-        (Interrupted, Command, During, Nothing, "-: interrupted", Idle, Same),
-        (Interrupted, Command, After, Answer, "-: interrupted | -: completed", Idle, Same),
-        (Interrupted, Command, After, Nothing, "-: interrupted | -: open", Written, Same),
+        (CommandInterrupted, Prompt, During, Answer, "-: interrupted | next: completed", Idle, Same),
+        (CommandInterrupted, Prompt, During, Nothing, "next: interrupted", Idle, Same),
+        (CommandInterrupted, Prompt, After, Answer, "-: interrupted | next: completed", Idle, Same),
+        (CommandInterrupted, Prompt, After, Nothing, "-: interrupted | next: open", Written, Same),
+        (CommandInterrupted, Report, During, Answer, "-: interrupted | -: completed", Idle, Same),
+        (CommandInterrupted, Report, During, Nothing, "-: interrupted", Idle, Same),
+        (CommandInterrupted, Report, After, Answer, "-: interrupted | -: completed", Idle, Same),
+        (CommandInterrupted, Report, After, Nothing, "-: interrupted", Written, Same),
+        (CommandInterrupted, Command, During, Answer, "-: interrupted | -: completed", Idle, Same),
+        (CommandInterrupted, Command, During, Nothing, "-: interrupted", Idle, Same),
+        (CommandInterrupted, Command, After, Answer, "-: interrupted | -: completed", Idle, Same),
+        (CommandInterrupted, Command, After, Nothing, "-: interrupted | -: open", Written, Same),
         // What the user sends next went to a new process. A report doesn't show that there is one,
         // and until something does, the Turn stays open, as the `reader` docs ask.
         (Died, Prompt, After, Answer, "first: interrupted | next: completed", Idle, Same),
@@ -3930,21 +3938,32 @@ const TURN_BOUNDARIES: &[(LastStep, Next, Sent, Then, &str, Listed, Import)] = {
     ]
 };
 
-const NEVER_ENDED: &str = "the step has no end, so what came during it is stored as in the row \
-                           for what came after it";
-const DIED_TOO: &str = "a background Subagent dies with opencode, and nothing resumes a run to \
-                        answer the report it left";
+const NOT_RUNNING: &str = "no step of 1.x's runs once 2.x has imported it, so it is a `Died` one";
+const STILL_RUNS: &str = "the step hasn't ended";
+const ONE_BY_ONE: &str = "opencode ends a step before it makes the next";
+const NEVER_ENDED: &str = "the step has no end, so this is stored as what came `After` it is";
+const NOT_RESUMED: &str = "nothing resumes a run that opencode died in, and its background \
+                           Subagents die with it, so no step answers a report";
 
-/// The combinations that no history of either store can hold, or hold apart from a row's, and why.
+/// The combinations that no history of either layout can hold, or hold apart from a row's, and why.
 #[rustfmt::skip]
 const IMPOSSIBLE: &[(LastStep, Next, Sent, Then, &str)] = {
     use {LastStep::*, Next::*, Sent::*, Then::*};
     &[
+        (RunningTool, Prompt, During, Answer, ONE_BY_ONE),
+        (RunningTool, Prompt, After, Answer, STILL_RUNS),
+        (RunningTool, Prompt, After, Nothing, STILL_RUNS),
+        (RunningTool, Report, During, Answer, ONE_BY_ONE),
+        (RunningTool, Report, After, Answer, STILL_RUNS),
+        (RunningTool, Report, After, Nothing, STILL_RUNS),
+        (RunningTool, Command, During, Answer, ONE_BY_ONE),
+        (RunningTool, Command, After, Answer, STILL_RUNS),
+        (RunningTool, Command, After, Nothing, STILL_RUNS),
         (Died, Prompt, During, Answer, NEVER_ENDED),
         (Died, Prompt, During, Nothing, NEVER_ENDED),
-        (Died, Report, During, Answer, NEVER_ENDED),
+        (Died, Report, During, Answer, NOT_RESUMED),
         (Died, Report, During, Nothing, NEVER_ENDED),
-        (Died, Report, After, Answer, DIED_TOO),
+        (Died, Report, After, Answer, NOT_RESUMED),
         (Died, Command, During, Answer, NEVER_ENDED),
         (Died, Command, During, Nothing, NEVER_ENDED),
     ]
@@ -3953,46 +3972,44 @@ const IMPOSSIBLE: &[(LastStep, Next, Sent, Then, &str)] = {
 /// When the step of a `TURN_BOUNDARIES` history ends, after its first prompt.
 const STEP_ENDED: i64 = 3;
 
-/// Stores a combination's history, with its next message `sent` after the first prompt.
+/// Stores the history of a `TURN_BOUNDARIES` row, with its next message `sent` after the first
+/// prompt.
 fn turn_boundary_home(
-    (last, next, _, then): Combination,
+    last: LastStep,
+    next: Next,
     sent: i64,
-    store: Store,
+    then: Then,
+    layout: Layout,
 ) -> (Home, NativeSessionId) {
-    let (home, main) = match store {
-        Store::V1 => {
+    let (home, main) = match layout {
+        Layout::V1 => {
             let home = Home::recorded(V1);
             let (main, _) = home.main_and_child();
             (home, main)
         }
-        Store::Imported => imported_home(),
+        Layout::Imported => imported_home(),
     };
-    let imported = store == Store::Imported;
     let day = 24 * 60 * 60 * 1000;
     let time = now() - if last == LastStep::Died { day } else { 0 };
+    let say = |id: &str, time: i64| match layout {
+        Layout::V1 => say_in_1x(&home, &main, id, time, &json!({"role": "user"})),
+        Layout::Imported => say_in_both(&home, &main, id, time),
+    };
 
     // The import drops a command and the step that runs its Subagent.
-    if last == LastStep::Interrupted {
+    if last == LastStep::CommandInterrupted {
         command_in_1x(&home, &main, "first", time);
-        run_the_subtask_of_in_1x(&home, &main, "first", "last", time + 1, Some(CANCELLED));
+        run_subtask_of_command_in_1x(&home, &main, "first", "last", time + 1, Some(CANCELLED));
     } else {
-        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-        if imported {
-            say_in_2x(&home, &main, "first", time);
-        }
-        add_last_step(&home, &main, last, time + 1, imported);
+        say("first", time);
+        add_last_step(&home, &main, last, time + 1, layout);
     }
 
     match next {
-        Next::Prompt => {
-            say_in_1x(&home, &main, "next", time + sent, &json!({"role": "user"}));
-            if imported {
-                say_in_2x(&home, &main, "next", time + sent);
-            }
-        }
+        Next::Prompt => say("next", time + sent),
         Next::Report => {
             report_in_1x(&home, &main, "next", time + sent);
-            if imported {
+            if layout == Layout::Imported {
                 add_synthetic_to_2x(&home, &main, "next", time + sent, REPORT);
             }
         }
@@ -4001,102 +4018,95 @@ fn turn_boundary_home(
 
     if then == Then::Answer {
         if next == Next::Command {
-            run_the_subtask_of_in_1x(&home, &main, "next", "ran", time + 20, None);
-            add_synthetic_to_1x(&home, &main, "summarize", time + 23, SUMMARIZE);
-            if imported {
-                add_synthetic_to_2x(&home, &main, "summarize", time + 23, SUMMARIZE);
+            run_subtask_of_command_in_1x(&home, &main, "next", "ran", time + 20, None);
+        }
+        match layout {
+            Layout::V1 => {
+                if next == Next::Command {
+                    add_synthetic_to_1x(&home, &main, "summarize", time + 23, SUMMARIZE);
+                }
+                answer_in_1x(&home, &main, "answer", time + 24);
+            }
+            Layout::Imported => {
+                if next == Next::Command {
+                    summarize_in_both(&home, &main, time + 23);
+                }
+                answer_in_both(&home, &main, "answer", time + 24);
             }
         }
-        answer_in_1x(&home, &main, "answer", time + 24);
-        if imported {
-            answer_in_2x(&home, &main, "answer", time + 24);
-        }
     }
-    if !imported {
+    if layout == Layout::V1 {
         set_1x_updated(&home, time);
     }
     (home, main)
 }
 
-/// Adds the last step of a `TURN_BOUNDARIES` history, made at `time`, to 1.x's tables, and to
-/// 2.x's as its import keeps it if `imported`.
+/// Adds the last step of a `TURN_BOUNDARIES` history, made at `time`, to 1.x's tables, and for an
+/// import to 2.x's too, as `v1-migration.bun.ts` of 2.6.7 makes it.
 fn add_last_step(
     home: &Home,
     session: &NativeSessionId,
     last: LastStep,
     time: i64,
-    imported: bool,
+    layout: Layout,
 ) {
-    let ended = time - 1 + STEP_ENDED;
+    let unfinished = matches!(last, LastStep::RunningTool | LastStep::Died);
+    let ended = (!unfinished).then_some(time - 1 + STEP_ENDED);
     // The import dates the end from when 1.x last wrote the row, which can be long after.
     let written = time + 60;
-    let finish = match last {
-        LastStep::Answered => Some("stop"),
-        LastStep::CalledTool | LastStep::Rejected => Some("tool-calls"),
-        _ => None,
-    };
-    let mut step = json!({
-        "role": "assistant", "finish": finish, "time": {"created": time, "completed": ended},
-    });
-    let mut import = json!({"finish": finish, "time": {"created": time, "completed": written}});
-    let error = match last {
-        LastStep::Failed => Some(("APIError", "provider.error")),
-        LastStep::Aborted => Some(("MessageAbortedError", "aborted")),
-        _ => None,
-    };
-    if let Some((name, kind)) = error {
-        step["error"] = json!({"name": name, "data": {"message": "Overloaded"}});
-        import["error"] = json!({"type": kind, "message": "Overloaded"});
-    }
-    if last == LastStep::Died {
-        step["time"] = json!({"created": time});
-        import["time"] = json!({"created": time});
-    }
+    let imported_end = (!unfinished).then_some(written);
 
-    // The state of the step's call in 1.x's row, and in the import's.
-    let input = json!({"command": "ls"});
-    let states = match last {
-        LastStep::CalledTool => Some((
-            json!({"status": "completed", "input": input, "output": "notes.txt"}),
-            json!({
-                "status": "completed", "input": input,
-                "content": [{"type": "text", "text": "notes.txt"}],
-            }),
-        )),
-        LastStep::Rejected => Some((
-            json!({"status": "error", "input": input, "error": REJECTED}),
-            json!({
-                "status": "error", "input": input,
-                "error": {"type": "tool.execution", "message": REJECTED},
-            }),
-        )),
-        LastStep::Died => Some((
-            json!({"status": "running", "input": input}),
-            json!({
-                "status": "error", "input": input,
-                "error": {
-                    "type": "tool.interrupted",
-                    "message": "Tool execution was interrupted before V2 migration",
-                },
-            }),
-        )),
-        _ => None,
+    let failed = |name: &str, kind: &str| {
+        let error = json!({"name": name, "data": {"message": "Overloaded"}});
+        Some((error, json!({"type": kind, "message": "Overloaded"})))
     };
+    let failed_call = |kind: &str, message: &str| json!({"status": "error", "error": {"type": kind, "message": message}});
+    // Its finish, and its error and the state of its call, each with what the import makes of it.
+    let (finish, error, call) = match last {
+        LastStep::Answered => (Some("stop"), None, None),
+        LastStep::CalledTool => {
+            let content = json!([{"type": "text", "text": "notes.txt"}]);
+            let state = json!({"status": "completed", "output": "notes.txt"});
+            let import = json!({"status": "completed", "content": content});
+            (Some("tool-calls"), None, Some((state, import)))
+        }
+        LastStep::Rejected => {
+            let state = json!({"status": "error", "error": REJECTED});
+            let import = failed_call("tool.execution", REJECTED);
+            (Some("tool-calls"), None, Some((state, import)))
+        }
+        LastStep::RunningTool | LastStep::Died => {
+            let message = "Tool execution was interrupted before V2 migration";
+            let import = failed_call("tool.interrupted", message);
+            (None, None, Some((json!({"status": "running"}), import)))
+        }
+        LastStep::Failed => (None, failed("APIError", "provider.error"), None),
+        LastStep::Aborted => (None, failed("MessageAbortedError", "aborted"), None),
+        LastStep::CutOff => (None, None, None),
+        LastStep::CommandInterrupted => unreachable!("its step runs a command's Subagent"),
+    };
+    let (error, imported_error) = error.unzip();
+    let step = json!({
+        "role": "assistant", "finish": finish, "error": error,
+        "time": {"created": time, "completed": ended},
+    });
+
     let mut parts = vec![
         json!({"type": "step-start"}),
         json!({"type": "text", "text": "working"}),
     ];
     let mut content = vec![json!({"type": "text", "text": "working"})];
-    if let Some((mut state, imported_state)) = states {
-        let ran = (last != LastStep::Died).then_some(ended);
-        state["time"] = json!({"start": time, "end": ran});
+    if let Some((mut state, mut imported_state)) = call {
+        let input = json!({"command": "ls"});
+        state["input"] = input.clone();
+        state["time"] = json!({"start": time, "end": ended});
         parts.push(json!({"type": "tool", "tool": "bash", "callID": "call_last", "state": state}));
+        imported_state["input"] = input;
         content.push(json!({
             "type": "tool", "id": "call_last", "name": "bash", "state": imported_state,
-            "time": {"created": time, "completed": ran},
+            "time": {"created": time, "completed": ended},
         }));
     }
-
     home.execute(&format!(
         "INSERT INTO message VALUES ('msg_last', '{session}', {time}, {written}, '{step}')"
     ));
@@ -4106,9 +4116,13 @@ fn add_last_step(
              ('prt_last_{number}', 'msg_last', '{session}', {time}, {time}, '{part}')"
         ));
     }
-    if imported {
-        import["content"] = content.into();
-        add_to_2x(home, session, "last", "assistant", time, &import);
+
+    if layout == Layout::Imported {
+        let step = json!({
+            "finish": finish, "error": imported_error, "content": content,
+            "time": {"created": time, "completed": imported_end},
+        });
+        add_to_2x(home, session, "last", "assistant", time, &step);
     }
 }
 
@@ -4119,8 +4133,11 @@ fn turns(events: &[SessionEvent]) -> String {
         match &told.event.kind {
             EventKind::TurnStarted => turns.push((Vec::new(), "open".to_owned())),
             EventKind::UserMessage { .. } => {
-                let (sent, _) = turns.last_mut().unwrap();
-                sent.extend(prompts(std::slice::from_ref(told)));
+                let prompt = prompts(std::slice::from_ref(told));
+                match turns.last_mut() {
+                    Some((sent, outcome)) if outcome == "open" => sent.extend(prompt),
+                    _ => turns.push((prompt, "outside any Turn".to_owned())),
+                }
             }
             EventKind::TurnFinished { outcome } => {
                 turns.last_mut().unwrap().1 = match outcome {
@@ -4151,24 +4168,25 @@ fn turns(events: &[SessionEvent]) -> String {
 fn turns_end_where_opencodes_runs_do() {
     let mut wrong = Vec::new();
     for &(last, next, sent, then, expected, listed, import) in TURN_BOUNDARIES {
-        for store in [Store::V1, Store::Imported] {
-            let (expected, listed, known_defect) = match (store, import) {
-                (Store::V1, _) => (expected, listed, None),
-                (Store::Imported, Import::Same) => (expected, Listed::Idle, None),
-                (Store::Imported, Import::Reads(turns)) => (turns, Listed::Idle, None),
-                (Store::Imported, Import::KnownDefect(issue)) => {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (expected, listed, known_defect) = match (layout, import) {
+                (Layout::V1, _) => (expected, listed, None),
+                (Layout::Imported, Import::Same) => (expected, Listed::Idle, None),
+                (Layout::Imported, Import::Reads(turns)) => (turns, Listed::Idle, None),
+                (Layout::Imported, Import::KnownDefect(issue)) => {
                     (expected, Listed::Idle, Some(issue))
                 }
+                (Layout::Imported, Import::Impossible(_)) => continue,
             };
             let times = match sent {
                 Sent::During => &[STEP_ENDED - 1][..],
                 Sent::After => &[STEP_ENDED, STEP_ENDED + 7],
             };
             for &at in times {
-                let case = format!("{last:?}, {next:?}, {sent:?} (at {at}), {then:?}, {store:?}");
+                let case = format!("{last:?}, {next:?}, {sent:?} (at {at}), {then:?}, {layout:?}");
                 // Names the row that a panic below comes from.
                 println!("{case}");
-                let (home, main) = turn_boundary_home((last, next, sent, then), at, store);
+                let (home, main) = turn_boundary_home(last, next, at, then, layout);
                 let events = check_session(&home.reader(), &main);
                 // What the recording holds comes before it.
                 let first = Some(Anchor::opencode_message_id("msg_first"));
@@ -4198,6 +4216,12 @@ fn turns_end_where_opencodes_runs_do() {
 #[test]
 fn every_turn_boundary_is_in_the_table_or_impossible() {
     use {LastStep::*, Next::*, Sent::*, Then::*};
+    let imports = TURN_BOUNDARIES.iter().filter_map(|row| match row.6 {
+        Import::Impossible(reason) => Some(reason),
+        _ => None,
+    });
+    let mut reasons = imports.chain(IMPOSSIBLE.iter().map(|row| row.4));
+    assert!(reasons.all(|reason| !reason.is_empty() && !reason.contains('\n')));
     let listed: Vec<Combination> = TURN_BOUNDARIES
         .iter()
         .map(|&(last, next, sent, then, ..)| (last, next, sent, then))
@@ -4210,11 +4234,12 @@ fn every_turn_boundary_is_in_the_table_or_impossible() {
     for last in [
         Answered,
         CalledTool,
+        RunningTool,
         Failed,
         Aborted,
         Rejected,
         CutOff,
-        Interrupted,
+        CommandInterrupted,
         Died,
     ] {
         for next in [Prompt, Report, Command] {
