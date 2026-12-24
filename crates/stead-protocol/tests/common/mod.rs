@@ -58,8 +58,7 @@ impl TerminalSource for Steady {
         _: &TerminalId,
     ) -> Option<TerminalSnapshot> {
         self.resynced.borrow_mut().push((view, renewed));
-        let snapshot = self.resync.borrow().clone();
-        snapshot
+        self.resync.borrow().clone()
     }
 
     fn detach_terminal(&mut self, view: TerminalViewId, _: &TerminalId) {
