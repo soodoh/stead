@@ -16,7 +16,6 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use stead_harness::ContentBlock;
 use stead_harness::event::{
     Anchor, Event, EventKind, NativeSessionId, SubagentOutcome, SubagentScope, ToolCallStatus,
     ToolKind, TurnOutcome,
@@ -24,6 +23,7 @@ use stead_harness::event::{
 use stead_harness::reader::{
     DiscoveredSession, FlagReason, ForkOrigin, ParentLink, ReaderError, SessionEvent, SessionReader,
 };
+use stead_harness::{ContentBlock, Timestamp};
 
 use crate::opencode_home::{Home, V1, V2, fixture, recordings};
 use crate::session_checks::{check_home, check_session};
@@ -2122,6 +2122,48 @@ fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
                 check_home(&home.reader());
             }
         }
+    }
+}
+
+/// The same holds after an imported answer: how the marker's run ended says nothing of it.
+#[test]
+fn a_compaction_2x_then_ran_leaves_an_imported_answer_ending_its_turn_as_completed() {
+    let time = 1_798_100_000_000_i64;
+    let failed = json!({"type": "unknown", "message": "Compaction failed"});
+    for marker in [
+        json!({"outcome": "succeeded"}),
+        json!({"outcome": "failed", "error": failed}),
+        json!({"outcome": "interrupted"}),
+    ] {
+        let (home, main) = imported_home();
+        let before = home.read(&main).len();
+        say_in_both(&home, &main, "first", time);
+        answer_in_both(&home, &main, "answer", time + 1);
+        let compaction = json!({"time": {"created": time + 45}});
+        add_to_2x(
+            &home,
+            &main,
+            "compacted",
+            "compaction",
+            time + 45,
+            &compaction,
+        );
+        add_to_2x(&home, &main, "idle", "idle", time + 100, &marker);
+
+        let events = home.read(&main);
+        let answer = Some(Anchor::opencode_message_id("msg_answer"));
+        assert_eq!(
+            turn_ends(&events[before..]),
+            [(answer, TurnOutcome::Completed)],
+            "{marker}"
+        );
+        let ended = events.last().unwrap().timestamp;
+        assert_eq!(
+            ended,
+            Some(Timestamp::from_unix_millis(time + 1)),
+            "{marker}"
+        );
+        check_home(&home.reader());
     }
 }
 
