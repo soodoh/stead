@@ -784,6 +784,11 @@ impl Adapter for AcpAdapter {
         wire::native_attachment(media_type, contents, self.agent.takes)
     }
 
+    /// Always empty: the agent's requests are refused at once.
+    fn open_requests(&self) -> Vec<Event> {
+        Vec::new()
+    }
+
     /// Feeds stdout, the wire. An agent's stderr holds only diagnostics and is ignored.
     fn feed_output(&mut self, stream: OutputStream, bytes: &[u8]) {
         if stream == OutputStream::Stdout {
