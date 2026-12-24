@@ -2,6 +2,7 @@
 
 use uuid::Uuid;
 
+use super::modes;
 use crate::event::NativeSessionId;
 use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
 
@@ -19,8 +20,11 @@ const WIRE_FLAGS: &[&str] = &[
     // Without it Claude streams thinking blocks whose text is empty.
     "--thinking-display",
     "summarized",
-    "--permission-mode",
-    "bypassPermissions",
+    // Without it Claude denies what needs an approval, and has no way to ask a question.
+    "--permission-prompt-tool",
+    "stdio",
+    // Without it Claude refuses to switch to full access later. It changes no other level.
+    "--allow-dangerously-skip-permissions",
 ];
 
 /// Builds the launch spec for the session `own_id` that the adapter was created for.
@@ -54,9 +58,12 @@ pub(super) fn headless(
         .clone()
         .unwrap_or_else(|| "claude".into());
     let mut spec = LaunchSpec::new(binary, request.cwd.clone());
-    // Claude lets the last repeated flag win, so a profile can't change the wire.
+    // Claude lets the last repeated flag win, so a profile can't change the wire or the level.
     spec.args.clone_from(&request.profile.extra_args);
     spec.args.extend(WIRE_FLAGS.iter().map(ToString::to_string));
+    let mode = modes::name(request.access_level);
+    spec.args
+        .extend(["--permission-mode".to_owned(), mode.to_owned()]);
     spec.args.extend([flag.to_owned(), own_id.to_string()]);
     spec.env.clone_from(&request.profile.env);
     if let Some(home) = &request.profile.home_dir {
