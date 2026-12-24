@@ -52,6 +52,12 @@ fn can_use_tool(tool: &str, input: Value, more: Value) -> Value {
     json!({"type": "control_request", "request_id": REQUEST, "request": request})
 }
 
+/// `line` as a request with another id.
+fn with_id(mut line: Value, id: &str) -> Value {
+    line["request_id"] = json!(id);
+    line
+}
+
 fn touch() -> Value {
     json!({"command": "touch made.txt", "description": "Create made.txt"})
 }
@@ -283,6 +289,24 @@ fn what_the_user_reads_has_no_terminal_escapes() {
         matches!(&asked, EventKind::ApprovalRequested { title, .. } if title == "List files"),
         "{asked:?}"
     );
+
+    let title = |description: &str| {
+        let mut adapter = ready();
+        let input = json!({"command": "ls", "description": description});
+        feed(&mut adapter, &[can_use_tool("Bash", input, json!({}))]);
+        match events(&mut adapter).pop().unwrap().kind {
+            EventKind::ApprovalRequested { title, .. } => title,
+            other => panic!("expected an approval request, got {other:?}"),
+        }
+    };
+    // Strings end at BEL or ESC \, not at a backslash of their own.
+    for string in [']', 'P', '^', '_'] {
+        for end in ["\u{7}", "\u{1b}\\"] {
+            let hidden = format!("List\u{1b}{string}C:\\payload{end} files");
+            assert_eq!(title(&hidden), "List files", "{string:?} to {end:?}");
+        }
+    }
+    assert_eq!(title("\u{1b}(BList files"), "List files");
 
     let questions = json!([{"question": red("Which?"), "header": red("Pick"),
         "options": [{"label": red("A"), "description": red("first")}]}]);
@@ -677,6 +701,79 @@ fn an_open_question_survives_a_restart() {
 fn an_ask_without_questions_can_still_be_answered() {
     let line = can_use_tool("AskUserQuestion", json!({"questions": "?"}), json!({}));
     assert_eq!(options(line).len(), 2);
+}
+
+// --- Asking again after a restart -------------------------------------------------------------
+
+/// The events in which Claude asks the user something.
+fn requests_in(events: Vec<Event>) -> Vec<Event> {
+    let asks = |event: &Event| {
+        matches!(
+            event.kind,
+            EventKind::ApprovalRequested { .. } | EventKind::QuestionAsked { .. }
+        )
+    };
+    events.into_iter().filter(asks).collect()
+}
+
+#[test]
+fn an_open_request_can_be_shown_again_after_a_restart_until_it_is_settled() {
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": touch()});
+    let mut subagents_call = assistant("msg_s", "s-1", call);
+    subagents_call["parent_tool_use_id"] = json!("toolu_agent");
+    let cases = [
+        (vec![touch_request()], answer_approval("deny", None)),
+        (plan_lines().to_vec(), answer_approval("allow", None)),
+        (vec![ask()], dismiss()),
+        (
+            vec![subagents_call, touch_request()],
+            answer_approval("allow", None),
+        ),
+    ];
+    for (lines, answer) in cases {
+        let mut adapter = ready();
+        assert_eq!(adapter.open_requests(), []);
+        feed(&mut adapter, &lines);
+        let asked = requests_in(events(&mut adapter));
+        assert_eq!(asked.len(), 1);
+        let restored = restart(&adapter);
+        assert_eq!(restored.open_requests(), asked);
+
+        let mut answered = restored.clone();
+        answered.handle_command(answer);
+        assert_eq!(answered.open_requests(), []);
+
+        let mut withdrawn = restored.clone();
+        let cancel = json!({"type": "control_cancel_request", "request_id": REQUEST});
+        feed(&mut withdrawn, &[cancel]);
+        assert_eq!(withdrawn.open_requests(), []);
+
+        let mut ended = restored;
+        ended.finish_output(OutputStream::Stdout);
+        assert_eq!(ended.open_requests(), []);
+    }
+}
+
+#[test]
+fn open_requests_stay_in_the_order_they_came_in() {
+    let mut adapter = ready();
+    feed(
+        &mut adapter,
+        &[
+            with_id(touch_request(), "r-9"),
+            with_id(ask(), "r-10"),
+            with_id(touch_request(), "a-1"),
+        ],
+    );
+    let mut asked = requests_in(events(&mut adapter));
+    assert_eq!(asked.len(), 3);
+    let mut adapter = restart(&adapter);
+    assert_eq!(adapter.open_requests(), asked);
+
+    let cancel = json!({"type": "control_cancel_request", "request_id": "r-10"});
+    feed(&mut adapter, &[cancel]);
+    asked.remove(1);
+    assert_eq!(restart(&adapter).open_requests(), asked);
 }
 
 // --- Access levels and plan mode --------------------------------------------------------------
@@ -1485,10 +1582,6 @@ enum Step {
 /// over several records.
 fn controlled_session() -> Vec<Step> {
     let request_of = |number: u32| json!({"request_id": format!("stead-{number}")});
-    let with_id = |mut line: Value, id: &str| {
-        line["request_id"] = json!(id);
-        line
-    };
     let answer_to = |mut command: Command, id: &str| {
         match &mut command.body {
             CommandBody::AnswerApproval { request_id, .. }
@@ -1559,7 +1652,9 @@ fn open_requests_and_modes_resume_at_every_record_boundary() {
         let mut outputs = adapter.drain_outputs();
         for (number, step) in controlled_session().into_iter().enumerate() {
             if cut == Some(number) {
+                let open = adapter.open_requests();
                 adapter = restart(&adapter);
+                assert_eq!(adapter.open_requests(), open, "resuming at step {number}");
             }
             match step {
                 Step::Line(line) => feed(&mut adapter, &[line]),

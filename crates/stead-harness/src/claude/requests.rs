@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use super::{modes, tools, wire};
 use crate::capabilities::AccessLevel;
-use crate::event::{EventKind, SubagentScope, ToolCallId};
+use crate::event::{Event, EventKind, ToolCallId};
 use crate::request::{
     ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer, QuestionId,
     QuestionOption, RequestId,
@@ -19,7 +19,9 @@ pub(super) const PLAN_TOOL: &str = "ExitPlanMode";
 /// A request that waits for the user's answer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct OpenRequest {
-    pub(super) scope: Option<SubagentScope>,
+    pub(super) id: RequestId,
+    /// The event that asked the user.
+    pub(super) asked: Event,
     pub(super) ask: Ask,
 }
 
@@ -152,8 +154,8 @@ impl Ask {
 }
 
 impl Choice {
-    /// Leaves out a change of the permission mode. Returns whether there was one.
-    pub(super) fn keep_mode(&mut self) -> bool {
+    /// Removes a change of the permission mode. Returns whether there was one.
+    pub(super) fn remove_mode_change(&mut self) -> bool {
         let Self::AllowAlways(updates) = self else {
             return false;
         };
@@ -366,11 +368,18 @@ fn plain_text(text: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
             match chars.next() {
+                // A control sequence ends at its final byte.
                 Some('[') => {
-                    chars.by_ref().find(|c| ('\u{40}'..='\u{7e}').contains(c));
+                    chars.find(|c| ('@'..='~').contains(c));
                 }
-                Some(']') => {
-                    chars.by_ref().find(|c| matches!(c, '\u{7}' | '\\'));
+                // A string, such as a window title, ends at BEL or ESC \.
+                Some(']' | 'P' | '^' | '_') => {
+                    if chars.find(|c| matches!(c, '\u{7}' | '\u{1b}')) == Some('\u{1b}') {
+                        chars.next();
+                    }
+                }
+                Some(' '..='/') => {
+                    chars.find(|c| ('0'..='~').contains(c));
                 }
                 _ => {}
             }

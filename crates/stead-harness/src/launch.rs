@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::capabilities::AccessLevel;
+use crate::capabilities::{AccessLevel, Capabilities};
 use crate::event::{Anchor, NativeSessionId};
 use crate::time::Timestamp;
 
@@ -70,7 +70,8 @@ pub struct HeadlessLaunchRequest {
     /// Whether to start a new session, resume an existing one or fork one.
     pub session: HeadlessSession,
     /// What the Harness may do without asking when it starts. An adapter refuses a level that
-    /// its static capabilities don't have.
+    /// its static capabilities don't have, with
+    /// [`check_access_level`](Self::check_access_level).
     pub access_level: AccessLevel,
     /// Steady's state directory, where a Harness that needs files of Stead's own gets them, or
     /// `None` when the caller has none.
@@ -158,6 +159,16 @@ impl HeadlessLaunchRequest {
     pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
         self.profile.home_dir = Some(home_dir.into());
         self
+    }
+
+    /// Refuses an access level that isn't among an adapter's static `capabilities`. A Harness
+    /// launched anyway would do more than the caller allowed.
+    pub fn check_access_level(&self, capabilities: &Capabilities) -> Result<(), LaunchError> {
+        let level = self.access_level;
+        if capabilities.supports(level.capability()) {
+            return Ok(());
+        }
+        Err(LaunchError::Unsupported(format!("{level:?} access")))
     }
 }
 

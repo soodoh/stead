@@ -61,9 +61,9 @@ pub struct ClaudeAdapter {
     outputs: VecDeque<AdapterOutput>,
     // The fields below came later. A process can outlive the Steady that started it, so a state
     // saved without them still has to load.
-    /// Claude's requests that wait for the user, by request id.
+    /// Claude's requests that wait for the user, oldest first.
     #[serde(default)]
-    open_requests: BTreeMap<RequestId, OpenRequest>,
+    open_requests: Vec<OpenRequest>,
     /// Claude's requests whose answer it hasn't echoed.
     #[serde(default)]
     unechoed_answers: BTreeSet<String>,
@@ -143,7 +143,7 @@ impl ClaudeAdapter {
             streams: Vec::new(),
             open_calls: Vec::new(),
             outputs: VecDeque::new(),
-            open_requests: BTreeMap::new(),
+            open_requests: Vec::new(),
             unechoed_answers: BTreeSet::new(),
             modes: Modes::default(),
             marks_unanswered: false,
@@ -449,23 +449,39 @@ impl ClaudeAdapter {
             .iter()
             .find(|call| call.call_id.as_str() == request.tool_use_id)
             .and_then(|call| call.scope.clone());
-        let (ask, asked) = Ask::new(request_id.clone(), request, self.modes.is_planning());
-        self.emit(scope.as_ref(), None, asked);
-        self.open_requests
-            .insert(request_id, OpenRequest { scope, ask });
+        let (ask, kind) = Ask::new(request_id.clone(), request, self.modes.is_planning());
+        let asked = Event {
+            scope,
+            anchor: None,
+            kind,
+        };
+        self.outputs.push_back(AdapterOutput::event(asked.clone()));
+        self.close_request(&request_id);
+        self.open_requests.push(OpenRequest {
+            id: request_id,
+            asked,
+            ask,
+        });
+    }
+
+    /// Stops waiting for the answer to a request, if it is open.
+    fn close_request(&mut self, request_id: &RequestId) -> Option<OpenRequest> {
+        let mut open = self.open_requests.iter();
+        let index = open.position(|open| open.id == *request_id)?;
+        Some(self.open_requests.remove(index))
     }
 
     fn withdraw_request(&mut self, request_id: &RequestId) {
-        if let Some(open) = self.open_requests.remove(request_id) {
-            let request_id = request_id.clone();
+        if let Some(open) = self.close_request(request_id) {
+            let request_id = open.id;
             let withdrawn = EventKind::RequestWithdrawn { request_id };
-            self.emit(open.scope.as_ref(), None, withdrawn);
+            self.emit(open.asked.scope.as_ref(), None, withdrawn);
         }
     }
 
     /// The bytes that settle an open request with the permission result `answer`.
     fn settle_request(&mut self, request_id: &RequestId, answer: &Value) -> Vec<u8> {
-        self.open_requests.remove(request_id);
+        self.close_request(request_id);
         self.unechoed_answers.insert(request_id.to_string());
         jsonl::line(&wire::control_answer(request_id.as_str(), answer))
     }
@@ -480,11 +496,16 @@ impl ClaudeAdapter {
         let mut choice =
             choice.ok_or_else(|| format!("That request has no option \"{option_id}\""))?;
         // Plan mode may have been turned on since the option was offered.
-        if self.modes.is_planning() && choice.keep_mode() {
-            self.emit_notice(
-                NoticeLevel::Info,
-                "Plan mode stays on, so what Claude asks about didn't change".to_owned(),
-            );
+        if self.modes.is_planning() {
+            let changed_mode = choice.remove_mode_change();
+            if changed_mode {
+                self.emit_notice(
+                    NoticeLevel::Info,
+                    "The action is allowed, but a choice made in plan mode can't change what \
+                     Claude asks about"
+                        .to_owned(),
+                );
+            }
         }
         let after_plan = match choice {
             Choice::ApprovePlan => self.modes.approve_plan(),
@@ -496,7 +517,8 @@ impl ClaudeAdapter {
     /// What an open request asks.
     fn ask(&self, request_id: &RequestId) -> Result<&Ask, String> {
         self.open_requests
-            .get(request_id)
+            .iter()
+            .find(|open| open.id == *request_id)
             .map(|open| &open.ask)
             .ok_or_else(|| "Claude no longer waits for that answer".to_owned())
     }
@@ -530,7 +552,8 @@ impl ClaudeAdapter {
     ) -> Result<Option<Vec<u8>>, String> {
         Ok(Some(match body {
             CommandBody::Prompt { content } => self.message(command_id, &content, None),
-            // `now` would end the Turn, and `later` would wait for the next one.
+            // `now` would end the Turn, unless the message had a human `origin`, and `later`
+            // would wait for the next one.
             CommandBody::Steer { content } => self.message(command_id, &content, Some("next")),
             CommandBody::Interrupt => self.control_request(ControlRequest::Interrupt, json!({})),
             CommandBody::AnswerApproval {
@@ -906,7 +929,13 @@ impl Adapter for ClaudeAdapter {
         &self,
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
+        request.check_access_level(&self.static_capabilities())?;
         launch::headless(&self.session_id, request)
+    }
+
+    fn open_requests(&self) -> Vec<Event> {
+        let open = self.open_requests.iter();
+        open.map(|open| open.asked.clone()).collect()
     }
 
     /// Feeds stdout, the wire. Claude's stderr holds only diagnostics and is ignored.
@@ -947,7 +976,8 @@ impl Adapter for ClaudeAdapter {
             let scope = stream.scope.clone();
             self.close_stream(scope.as_ref());
         }
-        while let Some(request_id) = self.open_requests.keys().next().cloned() {
+        while let Some(open) = self.open_requests.first() {
+            let request_id = open.id.clone();
             self.withdraw_request(&request_id);
         }
         self.fail_open_calls(|_| true);
