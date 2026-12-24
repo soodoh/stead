@@ -73,7 +73,8 @@ impl ThreadRecord {
     }
 }
 
-/// What a Thread is doing.
+/// What a Thread is doing, as its record says. The protocol's `ThreadState` has only the first
+/// two so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Activity {
@@ -148,9 +149,9 @@ pub(crate) struct Index {
 }
 
 impl Index {
-    /// Takes a whole snapshot. Returns whether it says nothing of Threads or Projects, so that the
-    /// Threads have to come from a `thread_list`. The ones there are stay until then.
-    pub(crate) fn replace(&mut self, records: &IndexRecords) -> bool {
+    /// Takes a whole snapshot. When it says nothing of Threads or Projects, the Threads there are
+    /// stay, until [`list`](Self::list) replaces them.
+    pub(crate) fn replace(&mut self, records: &IndexRecords) {
         fn all<K: Ord, T: DeserializeOwned>(
             records: &IndexRecords,
             kind: &str,
@@ -169,20 +170,31 @@ impl Index {
         if self.is_live {
             self.threads = threads;
         }
-        !self.is_live
     }
 
-    /// Takes one change. A record that can't be read counts as none.
+    /// Whether the index has said anything of Threads or Projects. If not, the Threads have to
+    /// come from a `thread_list`.
+    pub(crate) fn is_live(&self) -> bool {
+        self.is_live
+    }
+
+    /// Takes one change. A record that can't be read changes nothing.
     pub(crate) fn apply(&mut self, change: &IndexChange) {
         fn set<K: Ord, T: DeserializeOwned>(
             records: &mut BTreeMap<K, T>,
             key: K,
             value: Option<&Value>,
         ) {
-            match value.and_then(read) {
-                Some(record) => records.insert(key, record),
-                None => records.remove(&key),
-            };
+            match value {
+                Some(value) => {
+                    if let Some(record) = read(value) {
+                        records.insert(key, record);
+                    }
+                }
+                None => {
+                    records.remove(&key);
+                }
+            }
         }
         let (kind, key, value) = match change {
             IndexChange::Upsert { record } => (&record.kind, &record.key, Some(&record.value)),
@@ -307,8 +319,8 @@ impl Index {
         }
     }
 
-    /// The id of the Project that `directory` is in, and the checkout it is in: the Project's own
-    /// directory, or a Worktree that one of its Threads runs in.
+    /// The id of the Project that `directory` is in, and where its Threads run there: in the
+    /// Project's own directory, or in a Worktree that one of its Threads has.
     pub(crate) fn project_at(&self, directory: &str) -> Option<(String, String)> {
         if self.is_by_directory() {
             return Some((directory.to_owned(), directory.to_owned()));

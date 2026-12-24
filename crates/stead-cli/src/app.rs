@@ -248,10 +248,17 @@ impl ViewState<'_> {
         thread.is_draft() || composer.is_some_and(|it| !it.text().trim().is_empty())
     }
 
+    /// Whether the main column has a Thread's View, or keeps its place for one that is opening.
+    pub(crate) fn is_thread(&self) -> bool {
+        matches!(self.view, None | Some(View::Thread { .. }))
+    }
+
     /// The View of a Thread.
     pub(crate) fn view_of(&self, id: &ThreadId) -> View {
         View::Thread {
-            environment_id: self.environment_id.unwrap_or(Ulid::from_u128(0)),
+            environment_id: self
+                .environment_id
+                .expect("Threads are only known once an Environment is connected"),
             thread_id: id.clone(),
         }
     }
@@ -297,7 +304,10 @@ pub struct App {
     unanswered: BTreeMap<RequestId, RequestBody>,
     /// The open Project, which is chosen once the Threads are known.
     project: Option<ProjectKey>,
+    /// The open View. There is none at the start, and none while Steady creates a Thread.
     view: Option<View>,
+    /// The View to go back to if Steady doesn't create the Thread.
+    left_for_new_thread: Option<View>,
     /// The open Thread, if the View is one.
     thread: Option<OpenThread>,
     focus: Focus,
@@ -306,7 +316,7 @@ pub struct App {
     pending: Pending,
     details: bool,
     panel: bool,
-    /// The open Thread's composer. Text written before there is one goes to the first.
+    /// The open Thread's composer. Text written while there is none goes to the next.
     composer: Composer,
     /// The text left in the composers of other Threads.
     composers: BTreeMap<ThreadId, Composer>,
@@ -336,6 +346,7 @@ impl App {
             unanswered: BTreeMap::new(),
             project: None,
             view: None,
+            left_for_new_thread: None,
             thread: None,
             focus: Focus::Composer,
             selection: None,
@@ -456,7 +467,8 @@ impl App {
                 }
             }
             ClientEvent::EnvironmentIndexSnapshot { records, .. } => {
-                if self.index.replace(&records) {
+                self.index.replace(&records);
+                if !self.index.is_live() {
                     return vec![Effect::Request(RequestBody::ThreadList)];
                 }
                 return self.index_changed();
@@ -501,7 +513,7 @@ impl App {
                     if let Some(thread) = &mut self.thread {
                         thread.subscription = None;
                     }
-                    let effects = self.show(View::NeedsYou);
+                    let effects = self.go_to(View::NeedsYou);
                     self.fail(error.message);
                     return effects;
                 }
@@ -530,6 +542,11 @@ impl App {
             ) => {
                 let id = thread.id.clone();
                 self.index.created(thread, self.project.as_ref());
+                if self.view.is_some() {
+                    // The user has gone somewhere else meanwhile, and may be typing there.
+                    self.inform("The new Thread is in the sidebar".to_owned());
+                    return Vec::new();
+                }
                 let view = self.view().view_of(&id);
                 self.show(view)
             }
@@ -557,10 +574,12 @@ impl App {
                 }),
             ) => Vec::new(),
             (_, Outcome::Error(error)) => {
-                // Without a Thread to open, the shell still opens somewhere.
+                // Without a Thread to open, the shell still opens somewhere. That isn't what the
+                // user left it on, so it isn't remembered.
                 let effects = if self.view.is_none() {
                     self.project.get_or_insert(ProjectKey::All);
-                    self.show(View::NeedsYou)
+                    let back = self.left_for_new_thread.take();
+                    self.go_to(back.unwrap_or(View::NeedsYou))
                 } else {
                     Vec::new()
                 };
@@ -596,7 +615,11 @@ impl App {
         }
         let is_gone = |id| self.index.thread(id).is_none();
         if self.view().open_thread().is_some_and(is_gone) {
-            let effects = self.show_newest();
+            // What the user is writing belongs to no Thread now. It mustn't be sent to another by
+            // the next Enter, so none gets the focus, and it waits for the one opened next.
+            let composer = std::mem::take(&mut self.composer);
+            let effects = self.go_to(View::NeedsYou);
+            self.composer = composer;
             self.inform("The Thread was deleted".to_owned());
             return effects;
         }
@@ -632,38 +655,41 @@ impl App {
         self.project = Some(start.project);
         let effects = match start.open {
             startup::Open::View(view) => self.show(view),
-            startup::Open::NewDraft(cwd) => vec![create_thread(cwd)],
+            startup::Open::NewDraft(directory) => vec![create_thread(directory)],
         };
         self.inform(start.announcement);
         effects
     }
 
-    /// Opens the newest active Thread of the open Project, or Needs you.
-    fn show_newest(&mut self) -> Vec<Effect> {
-        let settings = &self.loaded.config.sidebar;
-        let project = self.project.as_ref();
-        let newest = project.and_then(|it| startup::newest(&self.index, it, settings));
-        let view = newest.map_or(View::NeedsYou, |id| self.view().view_of(&id));
-        self.show(view)
+    /// Opens a View that the user asked for, or that `stead` starts on, and remembers it.
+    fn show(&mut self, view: View) -> Vec<Effect> {
+        let is_new = self.view.as_ref() != Some(&view);
+        let mut effects = self.go_to(view.clone());
+        if is_new && let Some(project) = self.project.clone() {
+            effects.push(self.remember(Memory::Opened { project, view }));
+        }
+        effects
     }
 
     /// Opens a View, which gets the focus: a Thread in its composer.
-    fn show(&mut self, view: View) -> Vec<Effect> {
+    fn go_to(&mut self, view: View) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.view.as_ref() != Some(&view) {
             effects.extend(self.leave_thread());
             if let View::Thread { thread_id, .. } = &view {
                 if let Some(composer) = self.composers.remove(thread_id) {
-                    self.composer = composer;
+                    if self.composer.text().is_empty() {
+                        self.composer = composer;
+                    } else {
+                        self.composer.restore(composer.text());
+                    }
                 }
                 self.thread = Some(OpenThread::new(thread_id.clone()));
                 effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
             }
-            self.view = Some(view.clone());
-            if let Some(project) = self.project.clone() {
-                effects.push(self.remember(Memory::Opened { project, view }));
-            }
+            self.view = Some(view);
         }
+        self.left_for_new_thread = None;
         self.selection = None;
         self.set_focus(self.main_region());
         effects
@@ -756,16 +782,17 @@ impl App {
 
     /// The region of the main column that a View opens in.
     fn main_region(&self) -> Focus {
-        match self.view {
-            None | Some(View::Thread { .. }) => Focus::Composer,
-            Some(_) => Focus::Page,
+        if self.view().is_thread() {
+            Focus::Composer
+        } else {
+            Focus::Page
         }
     }
 
     /// Moves the focus on. In vim's INSERT the key is text, so what comes after the conversation,
     /// which Esc leads to, has to be the sidebar rather than the composer.
     fn next_region(&mut self) {
-        let is_thread = self.main_region() == Focus::Composer;
+        let is_thread = self.view().is_thread();
         let has_sidebar = !self.state.sidebar_hidden || render::is_narrow(self.size);
         let regions = [
             (Focus::Composer, is_thread),
@@ -966,13 +993,24 @@ impl App {
 
     /// Creates a new Draft in the open Project, which opens once Steady has answered.
     fn new_thread(&mut self) -> Vec<Effect> {
+        // One that is being created comes first.
+        if self.view.is_none() {
+            return Vec::new();
+        }
         let path = match &self.project {
             None => return Vec::new(),
             Some(ProjectKey::All) => None,
             Some(ProjectKey::One { project_id, .. }) => self.index.project_path(project_id),
         };
         match path {
-            Some(path) => vec![create_thread(path)],
+            Some(path) => {
+                // What is typed from here on is for the new Thread.
+                let left = self.leave_thread();
+                self.left_for_new_thread = self.view.take();
+                self.selection = None;
+                self.set_focus(Focus::Composer);
+                left.into_iter().chain([create_thread(path)]).collect()
+            }
             None => {
                 self.not_yet("A new Thread in All Projects");
                 Vec::new()
@@ -1067,6 +1105,9 @@ impl App {
     }
 }
 
-fn create_thread(cwd: String) -> Effect {
-    Effect::Request(RequestBody::ThreadCreate { cwd, title: None })
+fn create_thread(directory: String) -> Effect {
+    Effect::Request(RequestBody::ThreadCreate {
+        cwd: directory,
+        title: None,
+    })
 }

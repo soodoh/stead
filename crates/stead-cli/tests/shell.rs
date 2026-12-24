@@ -392,7 +392,7 @@ fn needs_you_shows_outside_any_project_with_a_broken_config_and_the_prefix() {
     add_project(&steady, "stead");
     let driver = start(&steady, ELSEWHERE, ClientState::default());
     assert_shows(&driver, "Nothing needs you.");
-    assert_shows(&driver, "No Threads yet");
+    assert_shows(&driver, "No threads yet");
     assert_shows(&driver, "Opened All Projects");
 
     let steady = a_busy_steady();
@@ -415,6 +415,9 @@ fn the_config_error_stays_until_the_file_is_mended() {
     driver.save_config("sidebar.show_palette = 1");
     press(&mut driver, "abc");
     assert!(bottom_bar(&driver).contains("config.toml: line 1: "));
+    driver.resize(Size::new(60, 20));
+    assert!(bottom_bar(&driver).contains("config.toml: line 1: "));
+    driver.resize(Size::new(120, 40));
     // The last good version is still in force.
     assert_hides(&driver, "Command Palette");
     driver.save_config("sidebar.show_new_thread = false");
@@ -800,6 +803,8 @@ fn a_draft_that_cannot_be_created_leaves_needs_you() {
     driver.wait_for(is_response);
     assert!(header(&driver).contains("stead / Needs you"));
     assert!(bottom_bar(&driver).contains("no such directory"));
+    // The user didn't leave it there.
+    assert_eq!(driver.app().remembered(), ClientState::default());
 }
 
 #[test]
@@ -856,7 +861,7 @@ fn all_projects_lists_every_thread_with_its_project() {
     let steady = a_busy_steady();
     let driver = start(&steady, ELSEWHERE, last(ProjectKey::All, None));
     assert_shows(&driver, "Post the news");
-    assert_shows(&driver, "Idle · blog · local");
+    assert_shows(&driver, "Idle · local · blog");
     assert_shows(&driver, "All Projects ▾");
 }
 
@@ -873,6 +878,52 @@ fn new_thread_creates_a_draft_in_the_open_project() {
     driver.key(KeyCode::Enter);
     driver.wait_for(is_response);
     assert_eq!(asked(&steady), [create(STEAD), create(STEAD)]);
+}
+
+#[test]
+fn what_is_typed_while_a_thread_is_created_is_for_that_thread() {
+    let steady = a_busy_steady();
+    answer_create(&steady);
+    let mut driver = open(&steady);
+    press(&mut driver, "Old");
+    driver.key(alt('n'));
+    press(&mut driver, "New");
+    // One at a time.
+    driver.key(alt('n'));
+    driver.wait_for(is_log);
+    assert!(header(&driver).contains("stead / New thread"));
+    assert_shows(&driver, "› New ");
+    assert_hides(&driver, "Old");
+    assert_eq!(asked(&steady), [create(STEAD)]);
+
+    // Steady refuses the next one, which leads back.
+    let steady = a_busy_steady();
+    let mut driver = open(&steady);
+    press(&mut driver, "Old");
+    driver.key(alt('n'));
+    press(&mut driver, "New");
+    driver.wait_for(is_response);
+    assert!(header(&driver).contains("Fix the build"));
+    assert_shows(&driver, "› Old ");
+    assert_shows(&driver, "  New ");
+}
+
+#[test]
+fn a_thread_that_is_created_late_does_not_take_the_user_away() {
+    let steady = a_busy_steady();
+    answer_create(&steady);
+    let mut driver = open(&steady);
+    driver.key(alt('n'));
+    focus_sidebar(&mut driver);
+    select(&mut driver, "Harden CI");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "For CI");
+    driver.wait_for(is_response);
+    assert!(header(&driver).contains("stead / Harden CI"));
+    assert_shows(&driver, "› For CI");
+    assert_shows(&driver, "The new Thread is in the sidebar");
+    focus_sidebar(&mut driver);
+    select(&mut driver, " New thread    ");
 }
 
 #[test]
@@ -902,11 +953,22 @@ fn the_shell_follows_the_index() {
     driver.wait_for(is_index_change);
     assert!(header(&driver).contains("Mend the build"));
 
-    // Another Device deletes the open Thread, then the Project.
+    // Another Device deletes the open Thread. The rest of what is typed goes nowhere.
+    press(&mut driver, "Half a");
     steady.delete_index_record("thread", "fix");
     driver.wait_for(is_index_change);
-    assert!(header(&driver).contains("Cut the first"));
+    assert!(header(&driver).contains("stead / Needs you"));
     assert!(bottom_bar(&driver).contains("The Thread was deleted"));
+    press(&mut driver, " sentence");
+    driver.key(KeyCode::Enter);
+    assert_eq!(asked(&steady), []);
+    // The next Thread that opens gets the text, but doesn't send it.
+    next_region(&mut driver);
+    select(&mut driver, "Harden CI");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "› Half a ");
+
+    // Then the Project goes.
     steady.delete_index_record("project", "stead");
     driver.wait_for(is_index_change);
     assert_shows(&driver, "All Projects ▾");
@@ -935,9 +997,13 @@ fn a_record_that_cannot_be_read_is_left_out() {
     let steady = a_busy_steady();
     steady.upsert_index_record("thread", "bad", json!({ "cwd": 7, "title": "Bad" }));
     steady.upsert_index_record("recipe", "r1", json!("unknown"));
-    let driver = open(&steady);
+    let mut driver = open(&steady);
     assert_hides(&driver, "Bad");
     assert_shows(&driver, "Fix the build");
+    // A version of a record that can't be read leaves the one before it.
+    steady.upsert_index_record("thread", "fix", json!({ "cwd": 7 }));
+    driver.wait_for(is_index_change);
+    assert!(header(&driver).contains("Fix the build"));
 }
 
 #[test]

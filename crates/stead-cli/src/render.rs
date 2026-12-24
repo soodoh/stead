@@ -67,8 +67,7 @@ impl Shell {
     fn new(view: &ViewState<'_>, area: Rect) -> Self {
         let [area, bar] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
-        let is_thread = matches!(view.view, None | Some(View::Thread { .. }));
-        let has_panel = view.panel && is_thread;
+        let has_panel = view.panel && view.is_thread();
         let sidebar_has_focus = view.focus == Focus::Sidebar;
         let panel_has_focus = has_panel && view.focus == Focus::Panel;
 

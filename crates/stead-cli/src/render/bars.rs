@@ -17,6 +17,9 @@ pub(super) const DETAILS_HEIGHT: u16 = 4;
 /// The main column has room for the toggles' names from this width.
 const ROOM_FOR_NAMES: u16 = 64;
 
+/// How much of the bottom bar an error gets at least.
+const ROOM_FOR_ERROR: usize = 24;
+
 /// nf-md-message_text_outline: the conversation Tab.
 const CONVERSATION_TAB: &str = "\u{f036a}";
 
@@ -136,22 +139,20 @@ pub(super) fn draw_bottom(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rec
         right.push(format!("{key} keys ").dim());
     }
 
-    let mut left = Vec::new();
-    if let Some(project) = view.project_name() {
-        // It leaves room for the rest, however long its name is.
-        let name = truncate(&one_line(&project), usize::from(area.width / 4).max(8));
-        left.extend([format!(" {name} ").reversed().bold(), " ".into()]);
+    let mut project = Vec::new();
+    if let Some(name) = view.project_name() {
+        // It leaves room for the rest, however long it is.
+        let name = truncate(&one_line(&name), usize::from(area.width / 4).max(8));
+        project.extend([format!(" {name} ").reversed().bold(), " ".into()]);
     }
-    left.extend(environment(view));
+    let mut segments = vec![project, environment(view)];
     if let Some(id) = view.open_thread() {
-        if let Some((at, of)) = view.sidebar().position(id) {
-            left.push(format!("  {at}/{of}").dim());
-        }
-        left.push("  ".into());
-        left.extend(tabs());
+        let position = view.sidebar().position(id);
+        segments
+            .push(position.map_or_else(Vec::new, |(at, of)| vec![format!("  {at}/{of}").dim()]));
+        segments.push(tabs());
     }
 
-    let room = usize::from(area.width).saturating_sub(width_of(&left) + width_of(&right));
     let mut messages = Vec::new();
     if let Some(notice) = view.notice.filter(|notice| notice.is_error) {
         messages.push(one_line(&notice.text).red());
@@ -159,11 +160,22 @@ pub(super) fn draw_bottom(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rec
     if let Some(error) = view.config_error {
         messages.push(format!("config.toml: {}", one_line(error)).red());
     }
+    let has_error = !messages.is_empty();
     if let Some(notice) = view.notice.filter(|notice| !notice.is_error) {
         messages.push(one_line(&notice.text).into());
     }
+
+    let room = |segments: &[Vec<Span<'_>>]| {
+        let used: usize = segments.iter().map(|segment| width_of(segment)).sum();
+        usize::from(area.width).saturating_sub(used + width_of(&right) + 1)
+    };
+    // An error has to be read, so where it is tight the segments give way to it, the last first.
+    while has_error && segments.len() > 1 && room(&segments) < ROOM_FOR_ERROR {
+        segments.pop();
+    }
     // Each message gets what the ones before it leave.
-    let mut room = room.saturating_sub(1);
+    let mut room = room(&segments);
+    let mut left = segments.concat();
     for message in messages {
         if room < 6 {
             break;
@@ -190,5 +202,8 @@ fn environment(view: &ViewState<'_>) -> Vec<Span<'static>> {
 
 /// The open Thread's Tabs. The conversation is the only one until there are Terminals (#130).
 fn tabs() -> Vec<Span<'static>> {
-    vec![format!(" 1 {CONVERSATION_TAB} ").fg(ACCENT).reversed()]
+    vec![
+        "  ".into(),
+        format!(" 1 {CONVERSATION_TAB} ").fg(ACCENT).reversed(),
+    ]
 }

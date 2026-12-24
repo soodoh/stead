@@ -33,47 +33,37 @@ pub(super) fn choose(
     state: &ClientState,
     settings: &config::Sidebar,
 ) -> Start {
-    if let Some((project_id, checkout)) = index.project_at(cwd) {
+    let newest = |project: &ProjectKey| {
+        newest(index, project, settings).map(|thread_id| View::Thread {
+            environment_id,
+            thread_id,
+        })
+    };
+    if let Some((project_id, directory)) = index.project_at(cwd) {
         let name = index.project_name(&project_id);
         let project = ProjectKey::One {
             environment_id,
             project_id,
         };
-        let open = match newest(index, &project, settings) {
-            Some(thread_id) => Open::View(View::Thread {
-                environment_id,
-                thread_id,
-            }),
-            None => Open::NewDraft(checkout),
-        };
         return Start {
+            open: newest(&project).map_or(Open::NewDraft(directory), Open::View),
             project,
-            open,
             announcement: format!("Opened {name}, the Project of this directory"),
         };
     }
 
-    let last = state.last_project.clone().filter(|last| match last {
-        ProjectKey::All => true,
+    let last = state.last_project.as_ref().and_then(|last| match last {
         ProjectKey::One {
             environment_id: on,
             project_id,
-        } => *on == environment_id && index.has_project(project_id),
-    });
-    let (project, announcement) = match last {
-        Some(ProjectKey::One {
-            environment_id,
-            project_id,
-        }) => {
-            let name = index.project_name(&project_id);
-            let project = ProjectKey::One {
-                environment_id,
-                project_id,
-            };
-            (project, format!("Opened {name}, the last Project"))
+        } if *on == environment_id && index.has_project(project_id) => {
+            let name = index.project_name(project_id);
+            Some((last.clone(), format!("Opened {name}, the last Project")))
         }
-        _ => (ProjectKey::All, "Opened All Projects".to_owned()),
-    };
+        _ => None,
+    });
+    let (project, announcement) =
+        last.unwrap_or_else(|| (ProjectKey::All, "Opened All Projects".to_owned()));
     let last_view = state.last_views.get(&project).filter(|view| match view {
         View::Thread {
             environment_id: on,
@@ -84,26 +74,17 @@ pub(super) fn choose(
         }
         view => **view == View::NeedsYou,
     });
-    let view = last_view.cloned().unwrap_or_else(|| {
-        newest(index, &project, settings).map_or(View::NeedsYou, |thread_id| View::Thread {
-            environment_id,
-            thread_id,
-        })
-    });
+    let view = last_view.cloned().or_else(|| newest(&project));
     Start {
         project,
-        open: Open::View(view),
+        open: Open::View(view.unwrap_or(View::NeedsYou)),
         announcement,
     }
 }
 
 /// The newest active Thread of `project` that the sidebar doesn't hide. An empty Draft is only
 /// taken when there is nothing else, which keeps every start from leaving another one behind.
-pub(super) fn newest(
-    index: &Index,
-    project: &ProjectKey,
-    settings: &config::Sidebar,
-) -> Option<ThreadId> {
+fn newest(index: &Index, project: &ProjectKey, settings: &config::Sidebar) -> Option<ThreadId> {
     let mut threads = index.threads_of(project);
     threads.retain(|(_, thread)| !thread.archived && !is_hidden(thread, settings));
     let started = threads.iter().find(|(_, thread)| !thread.empty);

@@ -49,6 +49,12 @@ impl Row {
             Self::Archived { .. } => None,
         }
     }
+
+    /// What selecting it selects. `view_of` gives the View of a Thread.
+    pub(crate) fn entry(&self, view_of: impl Fn(&ThreadId) -> View) -> Entry {
+        self.thread()
+            .map_or(Entry::Archived, |id| Entry::View(view_of(id)))
+    }
 }
 
 /// Everything in the sidebar, from the top.
@@ -112,13 +118,9 @@ impl Sidebar {
         Self { top, rows }
     }
 
-    /// Everything that can be selected, from the top. A Thread's entry needs the Environment it
-    /// is on, which `view_of` gives.
+    /// Everything that can be selected, from the top. `view_of` gives the View of a Thread.
     pub(crate) fn entries(&self, view_of: impl Fn(&ThreadId) -> View) -> Vec<Entry> {
-        let rows = self.rows.iter().map(|row| match row.thread() {
-            Some(id) => Entry::View(view_of(id)),
-            None => Entry::Archived,
-        });
+        let rows = self.rows.iter().map(|row| row.entry(&view_of));
         let pages = PAGES.into_iter().map(Entry::View);
         self.top.iter().cloned().chain(rows).chain(pages).collect()
     }

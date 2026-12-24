@@ -20,4 +20,4 @@ source: crates/stead-cli/tests/shell.rs
 "┃                                                           "
 "┃                                                           "
 "┃                                                           "
-" All Projects  ● local  config.toml:…  PREFIX  ◆ 2  F1 keys "
+" All Projects    config.toml: line 2…  PREFIX  ◆ 2  F1 keys "

@@ -155,7 +155,7 @@ impl Painter<'_> {
     /// up to the selected Thread, or else the open one. What is left out is counted.
     fn list(&self, sidebar: &Sidebar, height: usize) -> Vec<Line<'static>> {
         if sidebar.rows.is_empty() {
-            return vec![Line::from("  No Threads yet").dim()];
+            return vec![Line::from("  No threads yet").dim()];
         }
         let blocks: Vec<Block> = sidebar
             .rows
@@ -163,10 +163,7 @@ impl Painter<'_> {
             .enumerate()
             .map(|(at, row)| self.row(row, at.checked_sub(1).map(|before| &sidebar.rows[before])))
             .collect();
-        let entry_of = |row: &Row| match row.thread() {
-            Some(id) => Entry::View(self.view.view_of(id)),
-            None => Entry::Archived,
-        };
+        let entry_of = |row: &Row| row.entry(|id| self.view.view_of(id));
         let open = self.view.view.cloned().map(Entry::View);
         let anchor = self.selected.as_ref().or(open.as_ref());
         let anchor = sidebar
@@ -290,13 +287,13 @@ impl Painter<'_> {
             "  ".into(),
             Span::styled(format!("{sign} {word}"), color),
         ];
+        left.push(format!(" · {}", self.view.environment).dim());
         if self.view.project == Some(&ProjectKey::All)
             && let Some(project) = self.view.index.project_id(thread)
         {
             let project = one_line(&self.view.index.project_name(project));
             left.push(format!(" · {project}").dim());
         }
-        left.push(format!(" · {}", self.view.environment).dim());
         let second = spread(left, self.badges(id), self.width);
         let lines = vec![first, second];
         lines
