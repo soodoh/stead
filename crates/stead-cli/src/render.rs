@@ -413,6 +413,9 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ThreadStatus::Interrupting => format!("{spinner} interrupting"),
     };
     let mut spans = vec![connection, " · ".dim(), status.into()];
+    if view.loading_older {
+        spans.extend([" · ".dim(), "loading earlier items".dim()]);
+    }
     if view.sending > 0 && view.connection != ConnectionState::Connected {
         spans.extend([" · ".dim(), format!("{} sending", view.sending).yellow()]);
     }

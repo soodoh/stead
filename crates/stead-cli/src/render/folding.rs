@@ -406,7 +406,10 @@ impl<'a> Builder<'a> {
             self.layout.unfinished.push(&self.items[first].id);
         }
         let over = turn.finished.is_some() && !is_held;
-        let started = created(&self.items[first]);
+        // Without the item that started it, such as before the tail window, how long it took isn't
+        // known.
+        let is_start = self.items[first].kind == ItemKind::TurnStarted;
+        let started = is_start.then(|| created(&self.items[first])).flatten();
         let ended = turn.finished.and_then(|at| created(&self.items[at]));
         let mut rest = 0;
         let mut steer = None;

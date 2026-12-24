@@ -45,6 +45,7 @@ use crate::render::folding::Folds;
 use crate::text::one_line;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
+pub(crate) use open_thread::TAIL;
 use outline::{Group, Move};
 use pages::PageState;
 use pages::route::{PageRoute, PageTab};
@@ -88,8 +89,11 @@ pub enum AppInput {
 pub enum Effect {
     /// Send this request, then tell the app its id with [`App::requested`].
     Request(RequestBody),
-    /// Subscribe to this, from its start, then tell the app the id with [`App::subscribed`].
+    /// Subscribe to this, then tell the app the id with [`App::subscribed`]. A Thread log starts
+    /// at a tail window of its last [`TAIL`] items.
     Subscribe(Topic),
+    /// Load up to [`TAIL`] items from before the ones that this subscription holds.
+    LoadOlder(SubscriptionId),
     /// End this subscription.
     Unsubscribe(SubscriptionId),
     /// Make this change to the client state on disk.
@@ -287,6 +291,8 @@ pub struct ViewState<'a> {
     /// How many lines the conversation is scrolled up from its end.
     pub(crate) scroll: usize,
     pub(crate) folds: &'a Folds,
+    /// Whether a page of older items is on its way.
+    pub(crate) loading_older: bool,
     pub(crate) composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
@@ -547,8 +553,9 @@ impl App {
             panel: self.panel,
             status: self.status(),
             items: thread.map_or(&self.no_items, |thread| &thread.items),
-            scroll: thread.map_or(0, |thread| thread.scroll),
-            folds: thread.map_or(&self.no_folds, |thread| &thread.folds),
+            scroll: thread.map_or(0, |thread| thread.reading().scroll),
+            folds: thread.map_or(&self.no_folds, |thread| &thread.reading().folds),
+            loading_older: thread.is_some_and(|thread| thread.older.loading),
             composer: &self.composer,
             composers: &self.composers,
             sending: self.sending(),
@@ -570,10 +577,11 @@ impl App {
                 if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) {
                     self.last_input = self.now;
                 }
-                let effects = self.tty_event(event);
+                let mut effects = self.tty_event(event);
                 // Any of them may have changed how much of the conversation shows.
                 self.clamp_scroll();
                 self.hold_or_let_go();
+                effects.extend(self.load_older_if_wanted());
                 effects
             }
             AppInput::Config { loaded, error } => {
@@ -681,10 +689,28 @@ impl App {
                 if self.subscriber(subscription_id).is_some() {
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
-                            thread.items = items;
-                            thread.loaded = true;
+                            thread.replace(items);
                         }
                     });
+                }
+            }
+            ClientEvent::ThreadLogPage {
+                subscription_id,
+                items,
+                has_older,
+            } => {
+                if self.subscriber(subscription_id).is_some() {
+                    self.in_place(|app| app.put_before(items, has_older));
+                    self.keep_cursor_on_screen();
+                }
+            }
+            ClientEvent::ThreadLogPageFailed {
+                subscription_id,
+                error,
+            } => {
+                if let Some(thread) = self.subscriber(subscription_id) {
+                    thread.older.loading = false;
+                    self.fail(format!("Earlier items can't be loaded: {}", error.message));
                 }
             }
             ClientEvent::ThreadLogEntry {
@@ -1388,7 +1414,7 @@ impl App {
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
-        thread.scroll = 0;
+        thread.main.scroll = 0;
         vec![Effect::Request(RequestBody::ThreadSend {
             thread_id: thread.id.clone(),
             text,

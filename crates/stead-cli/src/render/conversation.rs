@@ -10,12 +10,12 @@ use ratatui::layout::Size;
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use stead_protocol::thread_log::{
-    HandoffReason, Item, ItemId, ItemKind, NoticeLevel, Origin, ProfileSwitch, ThreadId,
+    HandoffReason, Item, ItemId, ItemKind, Items, NoticeLevel, Origin, ProfileSwitch, ThreadId,
     ThreadRelation, ToolKind, TurnOutcome,
 };
 
 use super::folding::{
-    Block, BlockId, BlockKind, Layout, Level, between, created, has_failed, thought_end,
+    Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, thought_end,
 };
 use super::highlight::Colors;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, plain};
@@ -23,7 +23,7 @@ use super::subagents::Subagent;
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown};
 use crate::app::{Hit, ViewState};
-use crate::config::CommandOutput;
+use crate::config::{CommandOutput, Conversation as Settings};
 use crate::keymap::{Action, Context};
 use crate::text::{counted, duration, one_line, outcome_name};
 
@@ -143,6 +143,42 @@ pub(crate) fn open_blocks(view: &ViewState<'_>) -> Vec<(BlockId, Vec<ItemId>)> {
         (id, layout.inside(block, items))
     });
     open.collect()
+}
+
+/// The items in each finished Turn that is open.
+pub(crate) fn open_turns(items: &Items, settings: &Settings, folds: &Folds) -> Vec<Vec<ItemId>> {
+    let items = items.as_slice();
+    let layout = Layout::new(items, settings, folds, None);
+    let turns = layout.open_blocks().filter(|it| it.level == Level::Turn);
+    turns.map(|block| layout.inside(block, items)).collect()
+}
+
+/// Opens the Turns that have any of `open` in them, which were open before older items were put in
+/// front of them. A Turn is known by its first item, so it may be known by another one now.
+pub(crate) fn open_turns_again(
+    items: &Items,
+    settings: &Settings,
+    folds: &mut Folds,
+    open: &[Vec<ItemId>],
+) {
+    let items = items.as_slice();
+    let layout = Layout::new(items, settings, folds, None);
+    let was_open: HashSet<&ItemId> = open.iter().flatten().collect();
+    let turns = layout
+        .blocks
+        .iter()
+        .filter(|block| block.level == Level::Turn);
+    let again = turns.filter_map(|block| {
+        let inside = layout.inside(block, items);
+        let is_it = inside.iter().any(|item| was_open.contains(item));
+        is_it.then(|| {
+            let item = items[block.at].id.clone();
+            let level = Level::Turn;
+            (BlockId { level, item }, inside)
+        })
+    });
+    let again = again.collect();
+    folds.keep_open(again);
 }
 
 /// What isn't finished yet, of what the conversation has a block for.

@@ -4,9 +4,11 @@
 //! the user is back at the end.
 
 use ratatui::layout::Size;
+use stead_protocol::stream::SubscriptionId;
+use stead_protocol::thread_log::Items;
 
 use super::pointer::WHEEL_LINES;
-use super::{App, Focus};
+use super::{App, Effect, Focus};
 use crate::render;
 use crate::render::conversation::{self, Placed};
 use crate::render::folding::BlockId;
@@ -77,19 +79,74 @@ impl App {
 
     fn set_cursor(&mut self, block: Option<BlockId>) {
         if let Some(thread) = &mut self.thread {
-            thread.folds.cursor = block;
+            thread.reading_mut().folds.cursor = block;
         }
     }
 
     fn scroll_to(&mut self, scroll: usize) {
         if let Some(thread) = &mut self.thread {
-            thread.scroll = scroll;
+            thread.reading_mut().scroll = scroll;
         }
         self.clamp_scroll();
     }
 
     pub(super) fn scroll_up(&mut self, lines: usize) {
         self.scroll_to(self.view().scroll.saturating_add(lines));
+        if let Some(thread) = &mut self.thread {
+            thread.older.wanted = true;
+        }
+    }
+
+    /// Asks for older items, if the user has scrolled up to the oldest one held.
+    pub(super) fn load_older_if_wanted(&mut self) -> Option<Effect> {
+        let thread = self.thread.as_mut()?;
+        let wanted = std::mem::take(&mut thread.older.wanted);
+        if !wanted || !thread.older.possible || thread.older.loading {
+            return None;
+        }
+        let subscription = thread.subscription?;
+        self.shows_first_row()
+            .then(|| self.load_older(subscription))
+    }
+
+    fn load_older(&mut self, subscription: SubscriptionId) -> Effect {
+        if let Some(thread) = &mut self.thread {
+            thread.older.loading = true;
+        }
+        Effect::LoadOlder(subscription)
+    }
+
+    fn shows_first_row(&self) -> bool {
+        let size = self.conversation_size();
+        let view = self.view();
+        let end = view.scroll.saturating_add(size.height.into());
+        conversation::height(&view, size.width, end.saturating_add(1)) <= end
+    }
+
+    /// Moves the cursor to the top of the screen if the block that had it isn't on it any more,
+    /// as when older items change which block that is.
+    pub(super) fn keep_cursor_on_screen(&mut self) {
+        let screen = self.screen();
+        let Some(cursor) = &self.view().folds.cursor else {
+            return;
+        };
+        let mut shown = screen.blocks.iter().rev().filter(|it| screen.shows(it));
+        let top = shown.clone().next().map(|block| block.id.clone());
+        if !shown.any(|block| block.id == *cursor) {
+            self.set_cursor(top);
+        }
+    }
+
+    /// Puts a page of older items before the ones held, and keeps open what was.
+    pub(super) fn put_before(&mut self, items: Items, has_older: bool) {
+        let settings = &self.loaded.config.conversation;
+        if let Some(thread) = &mut self.thread {
+            let folds = &thread.main.folds;
+            let open = conversation::open_turns(&thread.items, settings, folds);
+            thread.put_before(items, has_older);
+            let folds = &mut thread.main.folds;
+            conversation::open_turns_again(&thread.items, settings, folds, &open);
+        }
     }
 
     pub(super) fn scroll_down(&mut self, lines: usize) {
@@ -108,7 +165,7 @@ impl App {
         let rows = conversation::height(&view, size.width, enough);
         let scroll = view.scroll.min(rows.saturating_sub(height));
         if let Some(thread) = &mut self.thread {
-            thread.scroll = scroll;
+            thread.reading_mut().scroll = scroll;
         }
     }
 
@@ -190,7 +247,7 @@ impl App {
         // What it is in stays open, even if it was only open for this block.
         self.keep_open();
         if let Some(thread) = &mut self.thread {
-            thread.folds.set(&block, &inside, open);
+            thread.reading_mut().folds.set(&block, &inside, open);
         }
         self.keep(&[(block.clone(), row)]);
         self.set_cursor(Some(block));
@@ -221,7 +278,7 @@ impl App {
         }
         let open = conversation::open_blocks(&self.view());
         if let Some(thread) = &mut self.thread {
-            thread.folds.keep_open(open);
+            thread.reading_mut().folds.keep_open(open);
         }
     }
 
@@ -244,14 +301,14 @@ impl App {
         if self.view().scroll > 0 {
             self.hold();
         } else if let Some(thread) = &mut self.thread {
-            thread.folds.held = None;
+            thread.reading_mut().folds.held = None;
         }
     }
 
     fn hold(&mut self) {
         let unfinished = conversation::unfinished(&self.view());
         if let Some(thread) = &mut self.thread {
-            let held = thread.folds.held.get_or_insert_default();
+            let held = thread.reading_mut().folds.held.get_or_insert_default();
             held.extend(unfinished);
         }
     }
