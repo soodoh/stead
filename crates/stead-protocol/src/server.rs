@@ -39,12 +39,41 @@
 //! passes the session the Terminal's live output with
 //! [`terminal_output`](ServerSession::terminal_output), and calls
 //! [`terminal_resync`](ServerSession::terminal_resync) when the Terminal's size changes.
+//!
+//! # Backpressure
+//!
+//! The frames that wait for the client count, by their bytes, towards
+//! [`outbound_queue_bytes`](ServerConfig::outbound_queue_bytes). So Steady core must poll for
+//! a frame only once the client can take it, and leave the rest with the session. The queue
+//! and its limit are this connection's own, whatever else the same Device has open.
+//!
+//! A subscription whose next frame would take the queue over the limit falls behind, and
+//! nothing more is queued for it. What that means depends on the kind of stream:
+//!
+//! - A Thread log or Environment index subscription keeps what is queued. It is lagging: it
+//!   catches up later by reading forward from the last cursor it was sent, through its cursor
+//!   source. So a slow client costs storage reads, not memory.
+//! - A Terminal's drops its output that hasn't been sent, because only the latest screen
+//!   matters. It gets a `terminal_resync` later, with a snapshot taken at that point.
+//!
+//! "Later" is once the queue has drained: `poll_output` then serves the subscriptions that
+//! fell behind, longest behind first, until the queue is full again.
+//!
+//! Two things may take the queue over the limit:
+//!
+//! - Something larger than the whole limit, such as the snapshot of a long Thread, is queued
+//!   when nothing else is waiting. Otherwise it could never be sent.
+//! - The answer to a request is always queued, and never dropped. When the client sends
+//!   requests without reading the answers,
+//!   [`accepts_frames`](ServerSession::accepts_frames) says to stop reading from it.
+//!
+//! [Keepalive](crate::keepalive) is up to whoever runs the session, which has the clock.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use crate::codec::{Frame, MAX_STREAM_BYTES};
-use crate::environment_index::{INDEX_RETENTION, IndexChange, IndexRecord, IndexRecords};
+use crate::codec::{Frame, MAX_STREAM_BYTES, ProtocolError, json_len};
+use crate::environment_index::{INDEX_RETENTION, IndexChange, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
 };
@@ -61,8 +90,15 @@ use crate::thread_log::limit::{MAX_SENT_LEN, cut_entry, cut_item};
 use crate::thread_log::{Entry, Item, ItemId, Items, ThreadId};
 use crate::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
 
+mod queue;
+
+use queue::OutboundQueue;
+
 /// The default for [`ServerConfig::snapshot_chunk_bytes`]: 1 MiB.
 pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// The default for [`ServerConfig::outbound_queue_bytes`]: 4 MiB.
+pub const DEFAULT_OUTBOUND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// How many events the session reads from a cursor source at a time.
 const EVENTS_PER_READ: usize = 256;
@@ -83,6 +119,10 @@ pub struct ServerConfig {
     /// frame holds at most. [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] suits Steady; fixtures use less
     /// to show chunking.
     pub snapshot_chunk_bytes: usize,
+    /// How many bytes of frames may wait for this connection's client before a subscription
+    /// that has more to send [falls behind](self#backpressure).
+    /// [`DEFAULT_OUTBOUND_QUEUE_BYTES`] suits Steady; fixtures use less to show it.
+    pub outbound_queue_bytes: usize,
 }
 
 /// The listener a connection came through, which decides how the client may authenticate.
@@ -284,14 +324,15 @@ pub trait EnvironmentIndexSource {
 
 /// One View of a Terminal, attached through one session. Two attaches never share an id, even
 /// under the same subscription id, so output meant for a View that has since detached can't
-/// reach the one that took its place.
+/// reach the one that took its place. A View that fell behind gets a
+/// [new id](TerminalSource::resync_terminal_view) with its new snapshot, for the same reason.
 ///
 /// It is unique within its session only: Steady core pairs it with the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TerminalViewId {
     subscription_id: SubscriptionId,
-    /// How many attaches the session was asked for before this one.
-    attach: u64,
+    /// How many ids the session gave out before this one.
+    serial: u64,
 }
 
 /// What a Terminal shows at one point in its output.
@@ -337,6 +378,21 @@ pub trait TerminalSource {
 
     /// Gives the Terminal input from the attached `view`.
     fn terminal_input(&mut self, view: TerminalViewId, terminal_id: &TerminalId, bytes: Vec<u8>);
+
+    /// Takes a fresh snapshot of the Terminal for the attached `view`, whose output the session
+    /// dropped because its client reads too slowly. It isn't activity, so it changes no size.
+    /// `None` when Steady no longer has the Terminal, which ends the subscription.
+    ///
+    /// The View goes by the id `renewed` from here on. From exactly where the snapshot was
+    /// taken, Steady core passes the Terminal's output to [`ServerSession::terminal_output`]
+    /// under that id, once this call has returned. What it still has on the way under the old
+    /// id is in the snapshot already, and the session ignores it.
+    fn resync_terminal_view(
+        &mut self,
+        view: TerminalViewId,
+        renewed: TerminalViewId,
+        terminal_id: &TerminalId,
+    ) -> Option<TerminalSnapshot>;
 
     /// Detaches `view`. It never stops the Terminal.
     fn detach_terminal(&mut self, view: TerminalViewId, terminal_id: &TerminalId);
@@ -400,10 +456,13 @@ pub struct ServerSession<S> {
     config: ServerConfig,
     steady: S,
     state: State,
-    outputs: VecDeque<Output>,
+    queue: OutboundQueue,
     subscriptions: BTreeMap<SubscriptionId, Subscription>,
-    /// How many Terminal attaches the client has asked for.
-    attaches: u64,
+    /// The subscriptions that fell behind, longest behind first. Nothing is queued for one until
+    /// its turn comes, once the queue has drained.
+    behind: VecDeque<SubscriptionId>,
+    /// How many [`TerminalViewId`]s the session has given out.
+    view_ids: u64,
 }
 
 impl<S> ServerSession<S>
@@ -428,12 +487,13 @@ where
             nonce,
         };
         let mut session = Self {
+            queue: OutboundQueue::new(config.outbound_queue_bytes),
             config,
             steady,
             state: State::AwaitingHello,
-            outputs: VecDeque::new(),
             subscriptions: BTreeMap::new(),
-            attaches: 0,
+            behind: VecDeque::new(),
+            view_ids: 0,
         };
         session.send(ControlFrame::ServerHello(server_hello));
         session
@@ -469,6 +529,22 @@ where
         }
     }
 
+    /// Closes the connection because what the client sent isn't a frame. The client is told
+    /// the reason, after every frame it is still owed.
+    pub fn handle_broken_frame(&mut self, error: &ProtocolError) {
+        if self.state != State::Closed {
+            self.send(error.closing_frame());
+            self.close();
+        }
+    }
+
+    /// Whether Steady core should pass on more of the client's frames. While it says no, Steady
+    /// core stops reading from the client: it has sent requests without reading the answers,
+    /// which now fill the queue. Reading what waits in the queue makes it say yes again.
+    pub fn accepts_frames(&self) -> bool {
+        !self.queue.is_full_of_answers()
+    }
+
     /// Tells the session that the log of `thread_id` has changed: entries were appended, or
     /// its storage was replaced. Steady core calls it on every session after committing
     /// the change, and the session sends each subscriber to that log what it hasn't seen.
@@ -487,36 +563,42 @@ where
     }
 
     /// Sends `view` the live output of its Terminal, which follows what the View was sent last.
-    /// It does nothing once the View has detached.
+    /// It does nothing once the View has detached, or while it is [behind](self#backpressure).
     pub fn terminal_output(&mut self, view: TerminalViewId, bytes: &[u8]) {
-        if self.is_attached(view) {
-            self.send_stream(view.subscription_id, bytes, MAX_STREAM_BYTES);
+        if self.is_live(view) {
+            let frames = Frame::stream(view.subscription_id, bytes, MAX_STREAM_BYTES).collect();
+            self.send_to_view(view.subscription_id, frames);
         }
     }
 
     /// Starts `view` over from `snapshot`, because its Terminal's size changed. The output
     /// passed to [`terminal_output`](Self::terminal_output) from here on follows it. It does
-    /// nothing once the View has detached.
+    /// nothing once the View has detached, or while it is [behind](self#backpressure).
     pub fn terminal_resync(&mut self, view: TerminalViewId, snapshot: &TerminalSnapshot) {
-        if !self.is_attached(view) {
+        if !self.is_live(view) {
             return;
         }
         let subscription_id = view.subscription_id;
-        self.send(ControlFrame::TerminalResync(TerminalResync {
-            subscription_id,
-            size: snapshot.size,
-            snapshot_len: snapshot.bytes.len() as u64,
-        }));
-        self.send_stream(
-            subscription_id,
-            &snapshot.bytes,
-            self.config.snapshot_chunk_bytes,
-        );
+        let mut frames = vec![Frame::Control(ControlFrame::TerminalResync(
+            TerminalResync {
+                subscription_id,
+                size: snapshot.size,
+                snapshot_len: snapshot.bytes.len() as u64,
+            },
+        ))];
+        frames.extend(self.snapshot_frames(subscription_id, snapshot));
+        self.send_to_view(subscription_id, frames);
     }
 
     /// The next thing Steady core must do, or `None` until the session is fed more input.
+    ///
+    /// Call it only once the client can take the frame. What the session still holds is what
+    /// tells it that the client [falls behind](self#backpressure).
     pub fn poll_output(&mut self) -> Option<Output> {
-        self.outputs.pop_front()
+        if self.queue.is_empty() {
+            self.serve_subscriptions_behind();
+        }
+        self.queue.pop()
     }
 
     /// Whether the handshake has succeeded and the connection hasn't closed since.
@@ -563,6 +645,7 @@ where
                 stream,
             } => return self.subscribe(id, subscription_id, stream, now),
             RequestBody::Unsubscribe { subscription_id } => {
+                self.behind.retain(|it| *it != subscription_id);
                 match self.subscriptions.remove(&subscription_id) {
                     Some(subscription) => {
                         if let Subscription::Terminal(terminal) = subscription {
@@ -709,13 +792,15 @@ where
             })
     }
 
-    /// Catches up every subscription whose source `has_changed`.
+    /// Catches up every subscription whose source `has_changed`, but for those that are behind:
+    /// they read the change when their turn comes.
     fn source_changed(&mut self, has_changed: impl Fn(&Source) -> bool) {
         let subscribers: Vec<SubscriptionId> = self
             .subscriptions
             .iter()
-            .filter(|(_, subscription)| {
+            .filter(|(subscription_id, subscription)| {
                 matches!(subscription, Subscription::Resumable(it) if has_changed(&it.source))
+                    && !self.behind.contains(subscription_id)
             })
             .map(|(&subscription_id, _)| subscription_id)
             .collect();
@@ -777,11 +862,7 @@ where
         terminal_id: TerminalId,
         size: TerminalSize,
     ) {
-        let view = TerminalViewId {
-            subscription_id,
-            attach: self.attaches,
-        };
-        self.attaches += 1;
+        let view = self.new_view_id(subscription_id);
         let snapshot = match self.steady.attach_terminal(view, &terminal_id, size) {
             Ok(snapshot) => snapshot,
             Err(error) => return self.respond(id, Outcome::Error(error)),
@@ -797,20 +878,87 @@ where
                 snapshot_len: snapshot.bytes.len() as u64,
             }),
         );
-        self.send_stream(
-            subscription_id,
-            &snapshot.bytes,
-            self.config.snapshot_chunk_bytes,
-        );
+        // If there is no room, a resync follows the answer in place of this snapshot.
+        let frames = self.snapshot_frames(subscription_id, &snapshot);
+        self.send_to_view(subscription_id, frames);
     }
 
-    fn is_attached(&self, view: TerminalViewId) -> bool {
+    fn new_view_id(&mut self, subscription_id: SubscriptionId) -> TerminalViewId {
+        let serial = self.view_ids;
+        self.view_ids += 1;
+        TerminalViewId {
+            subscription_id,
+            serial,
+        }
+    }
+
+    /// The binary frames that carry a Terminal's snapshot.
+    fn snapshot_frames(
+        &self,
+        subscription_id: SubscriptionId,
+        snapshot: &TerminalSnapshot,
+    ) -> Vec<Frame> {
+        let max = self.config.snapshot_chunk_bytes;
+        Frame::stream(subscription_id, &snapshot.bytes, max).collect()
+    }
+
+    /// Queues `frames` for an attached View. If there is no room for all of them, the View falls
+    /// behind: it loses everything queued for it, since the snapshot it gets later replaces that.
+    fn send_to_view(&mut self, subscription_id: SubscriptionId, frames: Vec<Frame>) {
+        if !self.queue.push_if_room(frames) {
+            self.queue.drop_terminal_output(subscription_id);
+            self.behind.push_back(subscription_id);
+        }
+    }
+
+    /// Starts a View that fell behind over from a fresh snapshot.
+    fn resync_view(&mut self, subscription_id: SubscriptionId) {
+        let renewed = self.new_view_id(subscription_id);
+        let Some(Subscription::Terminal(terminal)) = self.subscriptions.get_mut(&subscription_id)
+        else {
+            return;
+        };
+        let view = std::mem::replace(&mut terminal.view, renewed);
+        match self
+            .steady
+            .resync_terminal_view(view, renewed, &terminal.terminal_id)
+        {
+            Some(snapshot) => self.terminal_resync(renewed, &snapshot),
+            None => {
+                self.subscriptions.remove(&subscription_id);
+            }
+        }
+    }
+
+    /// Serves the subscriptions that are behind, longest behind first, until one falls behind
+    /// again because the queue has no more room.
+    fn serve_subscriptions_behind(&mut self) {
+        for _ in 0..self.behind.len() {
+            let Some(subscription_id) = self.behind.pop_front() else {
+                return;
+            };
+            match self.subscriptions.get(&subscription_id) {
+                Some(Subscription::Resumable(_)) => self.catch_up(subscription_id),
+                Some(Subscription::Terminal(_)) => self.resync_view(subscription_id),
+                None => {}
+            }
+            if self.behind.contains(&subscription_id) {
+                return;
+            }
+        }
+    }
+
+    /// Whether `view` is attached and isn't behind, so that its output goes out.
+    fn is_live(&self, view: TerminalViewId) -> bool {
         terminal(&self.subscriptions, view.subscription_id)
             .is_some_and(|terminal| terminal.view == view)
+            && !self.behind.contains(&view.subscription_id)
     }
 
     /// Sends a resumable subscription every event after the last cursor it was sent, starting
     /// with a snapshot when it has no cursor to resume from or that cursor can no longer resume.
+    /// When the queue has no room for the next event, or for the snapshot, the subscription
+    /// falls behind.
     ///
     /// It sends at most one snapshot per call, so a cursor source whose snapshots and events
     /// disagree about the epoch can't keep it looping; the next call tries again.
@@ -822,95 +970,107 @@ where
         let mut subscription = subscription.clone();
         let source = &subscription.source;
         let mut snapshot_sent = false;
-        loop {
+        let mut has_room = true;
+        while has_room {
             let Some(sent) = subscription.sent else {
                 if snapshot_sent {
                     break;
                 }
                 snapshot_sent = true;
-                subscription.sent = self.send_snapshot(subscription_id, source);
-                if subscription.sent.is_none() {
+                let Some((cursor, frames)) = self.read_snapshot(subscription_id, source) else {
                     // Steady no longer has what it streams, so there is nothing to deliver.
                     self.subscriptions.remove(&subscription_id);
                     return;
+                };
+                has_room = self.queue.push_if_room(frames);
+                if has_room {
+                    subscription.sent = Some(cursor);
                 }
                 continue;
             };
-            match self.send_events_after(subscription_id, source, sent) {
-                Some((last, count)) => {
-                    subscription.sent = Some(last);
-                    if count < EVENTS_PER_READ {
-                        break;
-                    }
-                }
+            let Some(events) = self.read_events_after(subscription_id, source, sent) else {
                 // The storage was replaced or pruned, so the subscription starts over.
-                None => subscription.sent = None,
+                subscription.sent = None;
+                continue;
+            };
+            let count = events.len();
+            for (cursor, event) in events {
+                has_room = self.queue.push_if_room(vec![Frame::Control(event)]);
+                if !has_room {
+                    break;
+                }
+                subscription.sent = Some(cursor);
             }
+            if count < EVENTS_PER_READ {
+                break;
+            }
+        }
+        if !has_room {
+            self.behind.push_back(subscription_id);
         }
         self.subscriptions
             .insert(subscription_id, Subscription::Resumable(subscription));
     }
 
-    /// Sends up to [`EVENTS_PER_READ`] of the events after `sent`, and returns the cursor of
-    /// the last one and how many there were. `None` when `sent` can't be resumed from.
-    fn send_events_after(
+    /// Up to [`EVENTS_PER_READ`] of the events after `sent`, each with its cursor. `None` when
+    /// `sent` can't be resumed from.
+    fn read_events_after(
         &mut self,
         subscription_id: SubscriptionId,
         source: &Source,
         sent: Cursor,
-    ) -> Option<(Cursor, usize)> {
-        let mut last = sent;
-        let count = match source {
-            Source::ThreadLog { thread_id, .. } => {
-                let entries =
-                    self.steady
-                        .thread_log_entries_after(thread_id, &sent, EVENTS_PER_READ)?;
-                let count = entries.len();
-                for entry in entries {
-                    last.seq = entry.seq;
-                    self.send(ControlFrame::ThreadLogEntry(Box::new(ThreadLogEntry {
-                        subscription_id,
-                        cursor: last,
-                        entry: cut_entry(entry),
-                    })));
-                }
-                count
-            }
-            Source::EnvironmentIndex => {
-                let changes = self
-                    .steady
-                    .environment_index_changes_after(&sent, EVENTS_PER_READ)?;
-                let count = changes.len();
-                for RecordedIndexChange { seq, change, .. } in changes {
-                    last.seq = seq;
-                    self.send(ControlFrame::EnvironmentIndexChange(
-                        EnvironmentIndexChange {
-                            subscription_id,
-                            cursor: last,
-                            change,
-                        },
-                    ));
-                }
-                count
-            }
+    ) -> Option<Vec<(Cursor, ControlFrame)>> {
+        let at = |seq| Cursor {
+            epoch: sent.epoch,
+            seq,
         };
-        Some((last, count))
+        Some(match source {
+            Source::ThreadLog { thread_id, .. } => self
+                .steady
+                .thread_log_entries_after(thread_id, &sent, EVENTS_PER_READ)?
+                .into_iter()
+                .map(|entry| {
+                    let cursor = at(entry.seq);
+                    let entry = ThreadLogEntry {
+                        subscription_id,
+                        cursor,
+                        entry: cut_entry(entry),
+                    };
+                    (cursor, ControlFrame::ThreadLogEntry(Box::new(entry)))
+                })
+                .collect(),
+            Source::EnvironmentIndex => self
+                .steady
+                .environment_index_changes_after(&sent, EVENTS_PER_READ)?
+                .into_iter()
+                .map(|RecordedIndexChange { seq, change, .. }| {
+                    let cursor = at(seq);
+                    let change = EnvironmentIndexChange {
+                        subscription_id,
+                        cursor,
+                        change,
+                    };
+                    (cursor, ControlFrame::EnvironmentIndexChange(change))
+                })
+                .collect(),
+        })
     }
 
-    /// Sends a snapshot of `source` in chunks, then its end, and returns its cursor. `None`
-    /// when Steady no longer has the source. For a tail window of a Thread's log, the snapshot
-    /// holds only the last items.
+    /// A snapshot of `source`: its cursor, and the frames that carry it in chunks and then end
+    /// it. `None` when Steady no longer has the source. For a tail window of a Thread's log, the
+    /// snapshot holds only the last items.
     ///
     /// An item or record larger than the chunk budget goes in a chunk of its own. An item is cut
     /// short if it is too large even for that. A record isn't: one whose JSON alone is over
     /// [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) can't be sent.
-    fn send_snapshot(
+    fn read_snapshot(
         &mut self,
         subscription_id: SubscriptionId,
         source: &Source,
-    ) -> Option<Cursor> {
+    ) -> Option<(Cursor, Vec<Frame>)> {
         let budget = self.config.snapshot_chunk_bytes;
-        match source {
+        let mut frames: Vec<ControlFrame> = Vec::new();
+        let cursor = match source {
             Source::ThreadLog { thread_id, tail } => {
                 let ThreadLogSnapshot { cursor, items } =
                     self.steady.thread_log_snapshot(thread_id)?;
@@ -920,19 +1080,17 @@ where
                     .into_iter()
                     .skip(before_the_tail)
                     .map(|item| cut_item(item, MAX_SENT_LEN));
-                for items in chunks(items, budget) {
-                    self.send(ControlFrame::ThreadLogSnapshotChunk(
-                        ThreadLogSnapshotChunk {
-                            subscription_id,
-                            items,
-                        },
-                    ));
-                }
-                self.send(ControlFrame::ThreadLogSnapshotEnd(ThreadLogSnapshotEnd {
+                frames.extend(chunks(items, budget).into_iter().map(|items| {
+                    ControlFrame::ThreadLogSnapshotChunk(ThreadLogSnapshotChunk {
+                        subscription_id,
+                        items,
+                    })
+                }));
+                frames.push(ControlFrame::ThreadLogSnapshotEnd(ThreadLogSnapshotEnd {
                     subscription_id,
                     cursor,
                 }));
-                Some(cursor)
+                cursor
             }
             Source::EnvironmentIndex => {
                 let EnvironmentIndexSnapshot { cursor, records } =
@@ -941,37 +1099,31 @@ where
                     let len = json_len(&record);
                     (record, len)
                 });
-                for records in chunks(records, budget) {
-                    self.send(ControlFrame::EnvironmentIndexSnapshotChunk(
-                        EnvironmentIndexSnapshotChunk {
-                            subscription_id,
-                            records,
-                        },
-                    ));
-                }
-                self.send(ControlFrame::EnvironmentIndexSnapshotEnd(
+                frames.extend(chunks(records, budget).into_iter().map(|records| {
+                    ControlFrame::EnvironmentIndexSnapshotChunk(EnvironmentIndexSnapshotChunk {
+                        subscription_id,
+                        records,
+                    })
+                }));
+                frames.push(ControlFrame::EnvironmentIndexSnapshotEnd(
                     EnvironmentIndexSnapshotEnd {
                         subscription_id,
                         cursor,
                     },
                 ));
-                Some(cursor)
+                cursor
             }
-        }
+        };
+        Some((cursor, frames.into_iter().map(Frame::Control).collect()))
     }
 
     fn respond(&mut self, id: u64, outcome: Outcome) {
         self.send(ControlFrame::Response(Response { id, outcome }));
     }
 
+    /// Sends a frame of the handshake, an answer or a reason to close, whatever is waiting.
     fn send(&mut self, frame: ControlFrame) {
-        self.outputs.push_back(Output::Send(Frame::Control(frame)));
-    }
-
-    /// Sends `bytes` in binary frames of at most `max` bytes each.
-    fn send_stream(&mut self, stream_id: SubscriptionId, bytes: &[u8], max: usize) {
-        self.outputs
-            .extend(Frame::stream(stream_id, bytes, max).map(Output::Send));
+        self.queue.push(Frame::Control(frame));
     }
 
     fn reject(&mut self, reason: RejectReason) {
@@ -989,7 +1141,8 @@ where
     fn close(&mut self) {
         self.state = State::Closed;
         self.subscriptions.clear();
-        self.outputs.push_back(Output::Close);
+        self.behind.clear();
+        self.queue.close();
     }
 }
 
@@ -1002,13 +1155,6 @@ fn terminal(
         Subscription::Terminal(terminal) => Some(terminal),
         Subscription::Resumable(_) => None,
     }
-}
-
-/// How many bytes `record` takes as JSON.
-fn json_len(record: &IndexRecord) -> usize {
-    serde_json::to_vec(record)
-        .expect("a record always encodes")
-        .len()
 }
 
 fn request_error(code: ErrorCode, message: &str) -> Outcome {

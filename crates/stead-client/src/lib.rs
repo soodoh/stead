@@ -7,6 +7,10 @@
 //! and re-sends every unanswered request. A mutating request keeps its `client_request_id`,
 //! so Steady applies it once however many times it is sent.
 //!
+//! A connection can die without anything saying so, such as when the network goes away. So the
+//! client keeps each one [alive](stead_protocol::keepalive): it pings when it is otherwise
+//! quiet, and drops a connection that brings nothing for too long.
+//!
 //! The app talks to it through a small interface: [`Client::request`],
 //! [`Client::subscribe_thread_log`], [`Client::subscribe_thread_log_tail`],
 //! [`Client::load_older`], [`Client::subscribe_environment_index`],
@@ -38,6 +42,7 @@ use stead_protocol::UuidV7;
 use stead_protocol::client::{ClientSession, Output};
 use stead_protocol::codec::{Frame, ProtocolError, length_prefixed};
 use stead_protocol::environment_index::IndexRecords;
+use stead_protocol::keepalive;
 use stead_protocol::request::RequestBody;
 use stead_protocol::stream::{Cursor, SubscriptionId};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
@@ -51,12 +56,13 @@ pub struct Connection {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     shutdown: Box<dyn FnMut() + Send>,
+    keepalive: Keepalive,
 }
 
 impl Connection {
-    /// A transport from its two halves. `shutdown` must make a blocked read of `reader`
-    /// return, with end of file or an error; the client calls it when it closes the
-    /// connection.
+    /// A transport from its two halves. `shutdown` must make a blocked read of `reader` and a
+    /// blocked write to `writer` return, with end of file or an error; the client calls it when
+    /// it closes the connection, or finds it dead.
     pub fn new(
         reader: impl Read + Send + 'static,
         writer: impl Write + Send + 'static,
@@ -66,7 +72,14 @@ impl Connection {
             reader: Box::new(reader),
             writer: Box::new(writer),
             shutdown: Box::new(shutdown),
+            keepalive: Keepalive::default(),
         }
+    }
+
+    /// The same transport with other times for its keepalive.
+    #[must_use]
+    pub fn with_keepalive(self, keepalive: Keepalive) -> Self {
+        Self { keepalive, ..self }
     }
 
     /// A transport over a connected Unix socket.
@@ -77,6 +90,28 @@ impl Connection {
             // It fails only when the socket is already shut down or gone.
             let _ = closer.shutdown(std::net::Shutdown::Both);
         }))
+    }
+}
+
+/// When the client [pings](stead_protocol::keepalive) over a connection, and when it takes the
+/// connection for dead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keepalive {
+    /// How long the client sends nothing before it pings.
+    pub ping_after: Duration,
+    /// How long nothing arrives before the client drops the connection. It must be longer than
+    /// `ping_after` and the time an answer takes.
+    pub dead_after: Duration,
+}
+
+impl Default for Keepalive {
+    /// The protocol's own times, [`PING_AFTER`](keepalive::PING_AFTER) and
+    /// [`DEAD_AFTER`](keepalive::DEAD_AFTER).
+    fn default() -> Self {
+        Self {
+            ping_after: keepalive::PING_AFTER,
+            dead_after: keepalive::DEAD_AFTER,
+        }
     }
 }
 
@@ -329,9 +364,9 @@ impl Drop for Client {
     }
 }
 
-fn lock(session: &Mutex<ClientSession>) -> MutexGuard<'_, ClientSession> {
-    // A panic while holding the lock leaves the session no worse than any other state.
-    session
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding the lock leaves what it guards no worse than any other state.
+    mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -339,13 +374,23 @@ fn lock(session: &Mutex<ClientSession>) -> MutexGuard<'_, ClientSession> {
 /// The connection the background thread has open.
 struct Live {
     writer: Box<dyn Write + Send>,
-    shutdown: Box<dyn FnMut() + Send>,
+    shutdown: Shutdown,
+    ping_after: Duration,
+    last_sent: Instant,
+    /// Ends the connection's [`close_when_dead`] when it is dropped.
+    _watched: Sender<()>,
 }
+
+/// Closes a connection's transport.
+type Shutdown = Arc<Mutex<Box<dyn FnMut() + Send>>>;
+
+/// When a connection last brought something.
+type LastHeard = Arc<Mutex<Instant>>;
 
 impl Live {
     fn close(mut self) {
         let _ = self.writer.flush();
-        (self.shutdown)();
+        (lock(&self.shutdown))();
     }
 }
 
@@ -368,16 +413,22 @@ impl Worker {
             if self.wants_connection() {
                 self.try_dial();
             }
+            // Not only when nothing arrives: the server hears nothing while the client only reads.
+            if self.next_ping() == Some(Duration::ZERO) {
+                lock(&self.shared.session).ping();
+            }
             self.do_outputs();
-            let input = if self.wants_connection() {
-                let wait = self.next_dial.saturating_duration_since(Instant::now());
-                match self.inbox.recv_timeout(wait) {
+            let next_dial = || {
+                self.wants_connection()
+                    .then(|| self.next_dial.saturating_duration_since(Instant::now()))
+            };
+            let input = match self.next_ping().or_else(next_dial) {
+                Some(wait) => match self.inbox.recv_timeout(wait) {
                     Ok(input) => input,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => Input::Stop,
-                }
-            } else {
-                self.inbox.recv().unwrap_or(Input::Stop)
+                },
+                None => self.inbox.recv().unwrap_or(Input::Stop),
             };
             match input {
                 Input::Wake => {}
@@ -411,6 +462,14 @@ impl Worker {
         self.live.is_none() && !lock(&self.shared.session).is_rejected()
     }
 
+    /// How long until a ping is due, or `None` while the connection isn't open.
+    fn next_ping(&self) -> Option<Duration> {
+        let live = self.live.as_ref()?;
+        lock(&self.shared.session)
+            .is_open()
+            .then(|| live.ping_after.saturating_sub(live.last_sent.elapsed()))
+    }
+
     fn try_dial(&mut self) {
         let now = Instant::now();
         if now < self.next_dial {
@@ -421,13 +480,30 @@ impl Worker {
                 let generation = self.generation;
                 let inputs = self.shared.inputs.clone();
                 let reader = connection.reader;
+                let last_heard: LastHeard = Arc::new(Mutex::new(Instant::now()));
+                let heard = Arc::clone(&last_heard);
                 thread::Builder::new()
                     .name("stead-client-reader".to_owned())
-                    .spawn(move || read_frames(reader, generation, &inputs))
+                    .spawn(move || read_frames(reader, generation, &inputs, &heard))
+                    .expect("the OS can start a thread");
+                let Keepalive {
+                    ping_after,
+                    dead_after,
+                } = connection.keepalive;
+                let shutdown: Shutdown = Arc::new(Mutex::new(connection.shutdown));
+                let (watched, ended) = mpsc::channel();
+                let to_shut_down = Arc::clone(&shutdown);
+                // Not on this thread, which a write to a dead connection can block.
+                thread::Builder::new()
+                    .name("stead-client-keepalive".to_owned())
+                    .spawn(move || close_when_dead(&last_heard, dead_after, &ended, &to_shut_down))
                     .expect("the OS can start a thread");
                 self.live = Some(Live {
                     writer: connection.writer,
-                    shutdown: connection.shutdown,
+                    shutdown,
+                    ping_after,
+                    last_sent: Instant::now(),
+                    _watched: watched,
                 });
                 lock(&self.shared.session).connected();
             }
@@ -465,12 +541,12 @@ impl Worker {
                     let Ok(bytes) = length_prefixed::encode(&frame) else {
                         continue;
                     };
-                    if live
+                    let sent = live
                         .writer
                         .write_all(&bytes)
-                        .and_then(|()| live.writer.flush())
-                        .is_err()
-                    {
+                        .and_then(|()| live.writer.flush());
+                    live.last_sent = Instant::now();
+                    if sent.is_err() {
                         self.lose_connection();
                     }
                 }
@@ -488,9 +564,34 @@ impl Worker {
     }
 }
 
+/// Shuts a connection down once it has brought nothing for `dead_after`, which makes its reader
+/// report the loss. It returns when the connection has `ended`.
+fn close_when_dead(
+    last_heard: &LastHeard,
+    dead_after: Duration,
+    ended: &Receiver<()>,
+    shutdown: &Shutdown,
+) {
+    loop {
+        let quiet_for = lock(last_heard).elapsed();
+        if quiet_for >= dead_after {
+            return (lock(shutdown))();
+        }
+        match ended.recv_timeout(dead_after - quiet_for) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 /// Reads frames from one connection until it drops, and hands them to the background
-/// thread.
-fn read_frames(mut reader: Box<dyn Read + Send>, generation: u64, inputs: &Sender<Input>) {
+/// thread. It notes each time that anything arrives.
+fn read_frames(
+    mut reader: Box<dyn Read + Send>,
+    generation: u64,
+    inputs: &Sender<Input>,
+    last_heard: &LastHeard,
+) {
     let mut decoder = length_prefixed::Decoder::new();
     let mut buf = vec![0; 64 * 1024];
     loop {
@@ -501,6 +602,7 @@ fn read_frames(mut reader: Box<dyn Read + Send>, generation: u64, inputs: &Sende
             }
             Ok(read) => read,
         };
+        *lock(last_heard) = Instant::now();
         decoder.push(&buf[..read]);
         loop {
             match decoder.next_frame() {

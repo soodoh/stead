@@ -102,6 +102,14 @@ fn the_client_run_skips_no_required_fixture() {
         ("fold", &["patches", "rewind", "item_kinds"]),
         ("tail", &["snapshot", "page", "patches_outside_the_window"]),
         ("terminals", &["attach", "input", "resize", "detach"]),
+        (
+            "backpressure",
+            &[
+                "terminal_resync",
+                "lagging_thread_log",
+                "lagging_environment_index",
+            ],
+        ),
     ];
     for (area, names) in required {
         for name in *names {

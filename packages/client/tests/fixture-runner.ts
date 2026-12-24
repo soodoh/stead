@@ -73,6 +73,7 @@ export type FixtureStep =
 	| { step: "server_stream"; stream_id: number; bytes: string }
 	| { step: "client_stream"; stream_id: number; bytes: string }
 	| { step: "server_closes" }
+	| { step: "client_stops_reading" }
 	| { step: "append"; thread_id: string; entries: unknown[] }
 	| {
 			step: "replace_thread_log";
@@ -104,6 +105,7 @@ const KNOWN_STEPS = new Set([
 	"server_stream",
 	"client_stream",
 	"server_closes",
+	"client_stops_reading",
 	"append",
 	"replace_thread_log",
 	"change_environment_index",
@@ -356,6 +358,7 @@ export function playScriptAgainstClient(
 				case "server_stream":
 				case "client_stream":
 					return `line ${line}: the client has no Terminal streams yet (#338)`;
+				case "client_stops_reading":
 				case "append":
 				case "replace_thread_log":
 				case "change_environment_index":
@@ -363,7 +366,7 @@ export function playScriptAgainstClient(
 				case "replace_environment_index":
 				case "terminal_output":
 				case "other_view_resizes": {
-					// Server-side setup/mutation steps are ignored in client mode.
+					// Steps that only concern the server side are ignored in client mode.
 					break;
 				}
 			}

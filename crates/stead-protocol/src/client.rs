@@ -228,8 +228,9 @@ pub enum ClientEvent {
         #[serde(serialize_with = "hex")]
         snapshot: Vec<u8>,
     },
-    /// An attached Terminal's size changed. The app replaces its mirror with a new one of this
-    /// size, built from the snapshot.
+    /// An attached Terminal's size changed, or the client read too slowly and the server dropped
+    /// some of its output. The app replaces its mirror with a new one of this size, built from
+    /// the snapshot.
     TerminalResync {
         /// The subscription.
         subscription_id: SubscriptionId,
@@ -386,6 +387,8 @@ enum InFlight {
     Subscribe(SubscriptionId),
     Unsubscribe(SubscriptionId),
     PageLoad(SubscriptionId),
+    /// A [`ClientSession::ping`].
+    Ping,
     TerminalResize,
 }
 
@@ -649,6 +652,15 @@ impl ClientSession {
         }
     }
 
+    /// Pings the server for [keepalive](crate::keepalive), if the connection is open. The app
+    /// hears nothing of it, and it isn't re-sent. The session's owner, which has the clock,
+    /// decides when.
+    pub fn ping(&mut self) {
+        if self.state == State::Open {
+            self.send_wire(InFlight::Ping, None, RequestBody::Ping);
+        }
+    }
+
     /// Ends a subscription. For a Terminal's, that detaches the View, and the Terminal keeps
     /// running. The session forgets the subscription at once and delivers nothing more for
     /// it. If the connection is open, it asks the server to end it too, and reports the
@@ -844,6 +856,8 @@ impl ClientSession {
             // A resync says when the Terminal's size changes. The server refuses a resize only
             // when the attach before it failed, which the app has already heard.
             InFlight::TerminalResize => {}
+            // That it arrived is all it is for.
+            InFlight::Ping => {}
         }
     }
 
