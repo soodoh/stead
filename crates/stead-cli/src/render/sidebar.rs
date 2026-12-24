@@ -1,0 +1,387 @@
+//! The sidebar: the entries on top, the Threads in the middle and the pages at the bottom.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use stead_protocol::thread_log::ThreadId;
+
+use super::{ACCENT, age, draw_vertical, horizontal, page_name, spread};
+use crate::app::{
+    Activity, Entry, Focus, PAGES, PullRequestState, Row, Sidebar, ThreadRecord, ThreadStatus,
+    ViewState,
+};
+use crate::config::{ProjectKey, View};
+use crate::keymap::Action;
+use crate::text::{one_line, truncate};
+
+/// nf-md-pin.
+const PIN: &str = "\u{f0403}";
+/// nf-md-file_document_edit_outline.
+const DRAFT: &str = "\u{f0dc9}";
+
+/// Draws the sidebar in `area`. Its border is the area's last column, unless it takes up the whole
+/// width.
+pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+    let is_sheet = area.width == frame.area().width;
+    let border = u16::from(!is_sheet);
+    let [area, edge] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(border)]).areas(area);
+    let has_focus = view.focus == Focus::Sidebar;
+    draw_vertical(frame, edge, has_focus);
+
+    let sidebar = view.sidebar();
+    let selected = has_focus.then(|| view.selected(&sidebar)).flatten();
+    let painter = Painter {
+        view,
+        selected,
+        width: area.width,
+    };
+    let top = u16::try_from(sidebar.top.len()).unwrap_or(u16::MAX);
+    let [pill, entries, list, rule, pages] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(top.saturating_add(1)),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(PAGES.len() as u16),
+    ])
+    .areas(area);
+    frame.render_widget(
+        painter.pill(),
+        Rect {
+            height: 1.min(pill.height),
+            ..pill
+        },
+    );
+    let lines: Vec<_> = sidebar.top.iter().map(|it| painter.entry(it)).collect();
+    frame.render_widget(Paragraph::new(lines), entries);
+    let lines = painter.list(&sidebar, list.height.into());
+    frame.render_widget(Paragraph::new(lines), list);
+    frame.render_widget(horizontal(rule, false), rule);
+    let lines: Vec<_> = PAGES.map(|page| painter.entry(&Entry::View(page))).into();
+    frame.render_widget(Paragraph::new(lines), pages);
+}
+
+struct Painter<'a> {
+    view: &'a ViewState<'a>,
+    /// What is selected, while the sidebar has the focus.
+    selected: Option<Entry>,
+    width: u16,
+}
+
+/// A row of the list, with its lines.
+struct Block {
+    lines: Vec<Line<'static>>,
+    /// Whether a blank line sets it apart from the row before it.
+    is_apart: bool,
+    is_thread: bool,
+}
+
+impl Block {
+    /// How many lines it takes up, as the first row that shows or a later one.
+    fn height(&self, is_first: bool) -> usize {
+        self.lines.len() + usize::from(self.is_apart && !is_first)
+    }
+}
+
+impl Painter<'_> {
+    /// The open Project and its Environment.
+    fn pill(&self) -> Line<'static> {
+        let environment = format!(" ● {} ", self.view.environment);
+        let room = usize::from(self.width).saturating_sub(environment.chars().count() + 4);
+        let name = self.view.project_name().unwrap_or_default();
+        let name = truncate(&one_line(&name), room);
+        spread(
+            vec![format!(" {name} ▾ ").reversed().bold()],
+            vec![environment.dim()],
+            self.width,
+        )
+    }
+
+    fn entry(&self, entry: &Entry) -> Line<'static> {
+        let key = |action| {
+            let key = self.view.loaded.keymap.key_for(self.view.context, action);
+            vec![format!("{} ", key.unwrap_or_default()).dim()]
+        };
+        let (sign, name, right) = match entry {
+            Entry::Palette => ("⌕".dim(), "Command Palette", Vec::new()),
+            Entry::NewThread => ("+".fg(ACCENT), "New thread", key(Action::NewThread)),
+            Entry::View(View::NeedsYou) => {
+                let count = self.view.index.needs_you().len();
+                let count = if count == 0 {
+                    "0 ".dim()
+                } else {
+                    format!("{count} ").magenta().bold()
+                };
+                ("◆".magenta(), page_name(&View::NeedsYou), vec![count])
+            }
+            Entry::View(page) => {
+                let sign = match page {
+                    View::Workflows => "▶",
+                    View::PullRequests => "⇅",
+                    View::Issues => "◎",
+                    View::Usage => "▤",
+                    _ => "⚙",
+                };
+                (sign.dim(), page_name(page), Vec::new())
+            }
+            Entry::Archived => (" ".into(), "Archived", Vec::new()),
+        };
+        let left = vec![self.mark(entry), sign, " ".into(), name.into()];
+        self.select(entry, spread(left, right, self.width))
+    }
+
+    /// The first column of an entry: whether it is selected, or open.
+    fn mark(&self, entry: &Entry) -> Span<'static> {
+        if self.selected.as_ref() == Some(entry) {
+            "›".fg(ACCENT).bold()
+        } else if matches!(entry, Entry::View(view) if self.view.view == Some(view)) {
+            "▌".fg(ACCENT)
+        } else {
+            " ".into()
+        }
+    }
+
+    fn select(&self, entry: &Entry, line: Line<'static>) -> Line<'static> {
+        if self.selected.as_ref() == Some(entry) {
+            line.reversed()
+        } else {
+            line
+        }
+    }
+
+    /// The rows of Threads that fit in `height` lines, whole. They are the first ones, or the ones
+    /// up to the selected Thread, or else the open one. What is left out is counted.
+    fn list(&self, sidebar: &Sidebar, height: usize) -> Vec<Line<'static>> {
+        if sidebar.rows.is_empty() {
+            // The Threads may not be known yet, or the settings may leave them out.
+            let project = self.view.project;
+            let has_none = project.is_some_and(|it| self.view.index.threads_of(it).is_empty());
+            let line = Line::from("  No threads yet").dim();
+            return has_none.then_some(line).into_iter().collect();
+        }
+        let blocks: Vec<Block> = sidebar
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(at, row)| self.row(row, at.checked_sub(1).map(|before| &sidebar.rows[before])))
+            .collect();
+        let entry_of = |row: &Row| row.entry(|id| self.view.view_of(id));
+        let open = self.view.view.cloned().map(Entry::View);
+        let anchor = self.selected.as_ref().or(open.as_ref());
+        let anchor = sidebar
+            .rows
+            .iter()
+            .position(|row| Some(&entry_of(row)) == anchor);
+        let shown = window(&blocks, anchor.unwrap_or(0), height);
+
+        let threads = |blocks: &[Block]| blocks.iter().filter(|it| it.is_thread).count();
+        let more = |arrow: &str, blocks: &[Block]| {
+            let text = match threads(blocks) {
+                0 => format!("{arrow} more"),
+                1 => format!("{arrow} 1 more thread"),
+                count => format!("{arrow} {count} more threads"),
+            };
+            Line::from(truncate(&text, self.width.into()))
+                .dim()
+                .centered()
+        };
+        let (above, below) = (&blocks[..shown.start], &blocks[shown.end..]);
+        let mut lines = Vec::new();
+        if !above.is_empty() {
+            lines.push(more("↑", above));
+        }
+        for (at, block) in blocks[shown.clone()].iter().enumerate() {
+            if block.is_apart && at > 0 {
+                lines.push(Line::default());
+            }
+            lines.extend(block.lines.iter().cloned());
+        }
+        if !below.is_empty() {
+            // It stays at the bottom, whatever the rows leave over.
+            lines.resize(height.saturating_sub(1).max(lines.len()), Line::default());
+            lines.push(more("↓", below));
+        }
+        lines
+    }
+
+    fn row(&self, row: &Row, before: Option<&Row>) -> Block {
+        let lines = match row {
+            Row::Card(id) => self.with_thread(id, |thread| self.card(id, thread)),
+            Row::ArchivedThread(id) => {
+                self.with_thread(id, |thread| vec![self.archived_thread(id, thread)])
+            }
+            Row::Archived { count, folded } => vec![self.archived(*count, *folded)],
+        };
+        let is_quiet = |row: &Row| !matches!(row, Row::Card(_));
+        Block {
+            lines,
+            is_apart: before.is_some_and(|before| !(is_quiet(before) && is_quiet(row))),
+            is_thread: row.thread().is_some(),
+        }
+    }
+
+    fn with_thread(
+        &self,
+        id: &ThreadId,
+        draw: impl Fn(&ThreadRecord) -> Vec<Line<'static>>,
+    ) -> Vec<Line<'static>> {
+        self.view.index.thread(id).map_or_else(Vec::new, draw)
+    }
+
+    /// The Archived group's own row.
+    fn archived(&self, count: usize, folded: bool) -> Line<'static> {
+        let chevron = if folded { "▸ " } else { "▾ " };
+        let left = vec![
+            self.mark(&Entry::Archived),
+            chevron.dim(),
+            "Archived".bold(),
+        ];
+        let right = vec![format!("{count} ").dim()];
+        self.select(&Entry::Archived, spread(left, right, self.width))
+    }
+
+    /// An archived Thread. It is quiet unless it has a Draft.
+    fn archived_thread(&self, id: &ThreadId, thread: &ThreadRecord) -> Line<'static> {
+        let entry = Entry::View(self.view.view_of(id));
+        let is_draft = self.view.is_draft(id, thread);
+        let mut left = vec![self.mark(&entry)];
+        if is_draft {
+            left.push(format!("{DRAFT} ").yellow());
+        }
+        let (icon, color) = self.icon(thread);
+        let quiet = |style: Style| {
+            if is_draft {
+                style
+            } else {
+                Style::new().add_modifier(Modifier::DIM)
+            }
+        };
+        left.push(Span::styled(format!("{icon} "), quiet(color)));
+        left.push(Span::styled(one_line(thread.name()), quiet(Style::new())));
+        let line = spread(left, vec![self.age(thread)], self.width);
+        self.select(&entry, line)
+    }
+
+    /// A Thread on two lines: its Harness, title and age, then its status, Environment and badges.
+    fn card(&self, id: &ThreadId, thread: &ThreadRecord) -> Vec<Line<'static>> {
+        let entry = Entry::View(self.view.view_of(id));
+        let (icon, color) = self.icon(thread);
+        let mut right = Vec::new();
+        if thread.pinned {
+            right.push(format!(" {PIN}").red());
+        }
+        right.push(self.age(thread));
+        let title = one_line(thread.name());
+        let left = vec![
+            self.mark(&entry),
+            Span::styled(format!("{icon} "), color),
+            title.bold(),
+        ];
+        let first = spread(left, right, self.width);
+
+        let (sign, word, color) = if self.view.is_draft(id, thread) {
+            (DRAFT, "Draft", Color::Yellow)
+        } else {
+            status(self.activity(id, thread))
+        };
+        let mut left = vec![
+            self.mark(&entry),
+            "  ".into(),
+            Span::styled(format!("{sign} {word}"), color),
+        ];
+        left.push(format!(" · {}", self.view.environment).dim());
+        if self.view.project == Some(&ProjectKey::All)
+            && let Some(project) = self.view.index.project_id(thread)
+        {
+            let project = one_line(&self.view.index.project_name(project));
+            left.push(format!(" · {project}").dim());
+        }
+        let second = spread(left, self.badges(id), self.width);
+        let lines = vec![first, second];
+        lines
+            .into_iter()
+            .map(|line| self.select(&entry, line))
+            .collect()
+    }
+
+    /// What the open Thread's log says is newer than its record.
+    fn activity(&self, id: &ThreadId, thread: &ThreadRecord) -> Activity {
+        let is_open = self.view.open_thread() == Some(id);
+        match (thread.state, self.view.status) {
+            (Activity::Idle, ThreadStatus::Working | ThreadStatus::Interrupting) if is_open => {
+                Activity::Working
+            }
+            (Activity::Working, ThreadStatus::Idle) if is_open => Activity::Idle,
+            (state, _) => state,
+        }
+    }
+
+    fn badges(&self, id: &ThreadId) -> Vec<Span<'static>> {
+        let mut badges = Vec::new();
+        if let Some(pull_request) = self.view.index.pull_request(id) {
+            let color = match pull_request.state {
+                PullRequestState::Open => Color::Green,
+                PullRequestState::Merged => Color::Magenta,
+                PullRequestState::Closed => Color::Red,
+                PullRequestState::Draft | PullRequestState::Unknown => Color::DarkGray,
+            };
+            badges.push(format!(" #{}", pull_request.number).fg(color));
+        }
+        match self.view.index.needs_you_in(id) {
+            0 => {}
+            1 => badges.push(" ◆".magenta()),
+            count => badges.push(format!(" ◆{count}").magenta()),
+        }
+        badges.push(" ".into());
+        badges
+    }
+
+    /// A Harness's icon and color, or for one without a look of its own the first letter of its
+    /// name.
+    fn icon(&self, thread: &ThreadRecord) -> (String, Style) {
+        let look = self.view.loaded.config.harness.get(thread.harness());
+        let color = look.and_then(|look| look.color);
+        let color = color.map_or(Style::new(), |color| Style::new().fg(color.0));
+        let icon = look.and_then(|look| look.icon.as_deref());
+        let icon = icon.map(one_line).filter(|icon| !icon.is_empty());
+        let letter = || thread.harness().chars().next().map(String::from);
+        let icon = icon.or_else(letter).unwrap_or_else(|| "·".to_owned());
+        (truncate(&icon, 4), color)
+    }
+
+    fn age(&self, thread: &ThreadRecord) -> Span<'static> {
+        format!(" {} ", age(thread.updated_at, self.view.now)).dim()
+    }
+}
+
+/// What a Thread's status shows as.
+fn status(activity: Activity) -> (&'static str, &'static str, Color) {
+    match activity {
+        Activity::Idle => ("○", "Idle", Color::DarkGray),
+        Activity::Working => ("●", "Working", Color::Yellow),
+        Activity::WaitingOnUser => ("◆", "Needs you", Color::Magenta),
+        Activity::WaitingForReset => ("◷", "Limited", Color::LightRed),
+        Activity::SetupFailed => ("✗", "Setup failed", Color::Red),
+        Activity::Interrupted => ("◌", "Interrupted", Color::Yellow),
+        Activity::Unknown => ("?", "Unknown", Color::DarkGray),
+    }
+}
+
+/// The blocks that show in `height` lines, with the one at `anchor` among them. A line is kept for
+/// the count of what is left out above, and one for what is left out below.
+fn window(blocks: &[Block], anchor: usize, height: usize) -> std::ops::Range<usize> {
+    let lines = |shown: std::ops::Range<usize>| {
+        let is_cut = usize::from(shown.start > 0) + usize::from(shown.end < blocks.len());
+        let blocks = blocks[shown].iter().enumerate();
+        is_cut + blocks.map(|(at, it)| it.height(at == 0)).sum::<usize>()
+    };
+    let first = (0..=anchor).find(|first| lines(*first..anchor + 1) <= height);
+    // Where not even one fits, the anchor shows as far as it can.
+    let first = first.unwrap_or(anchor);
+    let last = (anchor + 1..=blocks.len())
+        .rev()
+        .find(|last| lines(first..*last) <= height);
+    first..last.unwrap_or(anchor + 1)
+}
