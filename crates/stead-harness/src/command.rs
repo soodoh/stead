@@ -160,6 +160,15 @@ pub enum CommandBody {
         /// Ordered text and attachment blocks.
         content: Vec<ContentBlock>,
     },
+    /// Takes back a sent steer, or a prompt sent into a running Turn, that the agent hasn't read.
+    ///
+    /// Its outcome is a
+    /// [`SteerWithdrawalFinished`](crate::event::EventKind::SteerWithdrawalFinished). Until then
+    /// the message may still be read.
+    WithdrawSteer {
+        /// The command that sent the message.
+        steer: CommandId,
+    },
     /// Answers an [`ApprovalRequested`](crate::event::EventKind::ApprovalRequested).
     AnswerApproval {
         /// The request.

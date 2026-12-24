@@ -9,20 +9,25 @@ mod replay;
 use stead_harness::adapter::Adapter;
 use stead_harness::capabilities::VersionCheck;
 use stead_harness::event::{
-    AnchorKind, Event, EventKind, SwitchCause, ToolCallStatus, TurnOutcome,
+    AnchorKind, Event, EventKind, SwitchCause, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::HeadlessSession;
 use stead_harness::pi::PiAdapter;
 
-use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes};
+use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
 
-const SCENARIOS: [&str; 6] = [
+const SCENARIOS: [&str; 11] = [
     "dialogs",
     "interrupt",
+    "interrupt_compacting",
+    "interrupt_tool",
     "rewind_and_fork",
     "sessions",
     "steer",
     "streaming",
+    "withdraw_compacting",
+    "withdraw_steer",
+    "withdraw_too_late",
 ];
 
 type Transcript = replay::Transcript<HeadlessSession>;
@@ -110,7 +115,9 @@ fn check_events(transcript: &Transcript, events: &[Event]) {
             _ => {}
         }
     }
-    if transcript.scenario != "dialogs" {
+    // In these, a model also answered in the Turn that is interrupted.
+    let interrupts_later = ["dialogs", "interrupt_compacting", "interrupt_tool"];
+    if !interrupts_later.contains(&transcript.scenario.as_str()) {
         assert_eq!(usages, answered, "{name}");
     }
 }
@@ -154,6 +161,44 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 // The message pi hadn't taken starts the next Turn.
                 assert_eq!(echoes_by_turn(&events), [["cmd-1"], ["cmd-2"]], "{name}");
                 assert_eq!(outcomes(&events), [Interrupted, Completed], "{name}");
+            }
+            "interrupt_tool" => {
+                // pi hadn't acknowledged the steer yet, and the prompt came right after the
+                // interrupt. Neither is left in the interrupted Turn without an answer.
+                let echoes = echoes_by_turn(&events);
+                assert_eq!(echoes, [vec!["cmd-1"], vec!["cmd-2", "cmd-4"]], "{name}");
+                assert_eq!(outcomes(&events), [Interrupted, Completed], "{name}");
+            }
+            "interrupt_compacting" => {
+                // pi had taken the first steer before it compacted, so it is read in the
+                // interrupted Turn and nowhere else.
+                let echoes = echoes_by_turn(&events);
+                assert_eq!(echoes, [vec!["cmd-1", "cmd-2"], vec!["cmd-3"]], "{name}");
+                assert_eq!(outcomes(&events), [Interrupted, Completed], "{name}");
+            }
+            "withdraw_steer" => {
+                // The others are read once each, in the order they were sent.
+                let echoes = echoes_by_turn(&events);
+                assert_eq!(echoes, [["cmd-1", "cmd-2", "cmd-4", "cmd-5"]], "{name}");
+                let withdrawn = [("cmd-3", WithdrawalOutcome::Withdrawn)];
+                assert_eq!(withdrawals(&events), withdrawn, "{name}");
+                assert_eq!(outcomes(&events), [Completed], "{name}");
+            }
+            "withdraw_too_late" => {
+                // pi took the message just before it got the request.
+                let echoes = echoes_by_turn(&events);
+                assert_eq!(echoes, [["cmd-1", "cmd-2", "cmd-3"]], "{name}");
+                let too_late = [("cmd-2", WithdrawalOutcome::AlreadyRead)];
+                assert_eq!(withdrawals(&events), too_late, "{name}");
+            }
+            "withdraw_compacting" => {
+                // pi had taken the first steer before it compacted, but not the second.
+                assert_eq!(echoes_by_turn(&events), [["cmd-1", "cmd-2"]], "{name}");
+                let expected = [
+                    ("cmd-2", WithdrawalOutcome::AlreadyRead),
+                    ("cmd-3", WithdrawalOutcome::Withdrawn),
+                ];
+                assert_eq!(withdrawals(&events), expected, "{name}");
             }
             "dialogs" => {
                 let asked = events
