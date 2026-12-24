@@ -22,7 +22,8 @@ use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
-use crate::settings;
+use crate::settings::files::SettingsFiles;
+use crate::settings::{self, requests as settings_requests};
 use crate::threads;
 use crate::upgrade::{self, Upgrader};
 
@@ -144,6 +145,8 @@ pub struct SteadyCore {
     pub database: Arc<Database>,
     /// The requests Steady answers.
     pub requests: Arc<dyn Requests>,
+    /// `steady.toml` and the secret store.
+    pub settings: Arc<SettingsFiles>,
     /// Set once the database has failed.
     pub failure: StorageFailure,
     /// This Steady's build.
@@ -179,6 +182,9 @@ impl RequestHandler for SteadyCore {
     ) -> Outcome {
         // Only a mutating request has a key.
         let Some(key) = dedupe_key else {
+            if let Some(outcome) = settings_requests::answer(&self.settings, &body) {
+                return outcome;
+            }
             let outcome = self
                 .database
                 .read(|connection| self.requests.answer(connection, principal, body));
@@ -187,6 +193,10 @@ impl RequestHandler for SteadyCore {
         // The session looks the key up first, and may have failed to.
         if self.failure.happened() {
             return unsent_outcome();
+        }
+        if settings_requests::changes(&body) {
+            let outcome = self.change_settings(key, body, now);
+            return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
         let requests = Arc::clone(&self.requests);
         let refusal = requests.check(&body);
@@ -207,6 +217,35 @@ impl RequestHandler for SteadyCore {
 }
 
 impl SteadyCore {
+    /// Applies `body`, which changes the settings' files, and records its outcome for dedupe.
+    ///
+    /// The files aren't part of the transaction, so a crash can come between the two, and dedupe
+    /// (ADR 0011) then doesn't know of the request. The files still end up as the client asked,
+    /// but its repeat can get another answer: an edit that was made is a conflict, because the
+    /// file is no longer at its base, and a secret that was removed is unknown.
+    fn change_settings(
+        &self,
+        key: DedupeKey,
+        body: RequestBody,
+        now: Timestamp,
+    ) -> rusqlite::Result<Outcome> {
+        // An upgrade would be such a crash.
+        let _writing = self.upgrader.hold_off();
+        // Until the outcome is recorded, so that a repeat on another connection finds it.
+        let files = self.settings.change();
+        let recorded = self
+            .database
+            .write(move |tx| dedupe::current(tx, &key, now))?;
+        if let Some(outcome) = recorded {
+            return Ok(outcome);
+        }
+        let outcome = settings_requests::change(&files, body);
+        let recorded = outcome.clone();
+        self.database
+            .write(move |tx| dedupe::record(tx, &key, now, &recorded))?;
+        Ok(outcome)
+    }
+
     fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<Option<T>>) -> Option<T> {
         self.failure.check(self.database.read(query)).flatten()
     }

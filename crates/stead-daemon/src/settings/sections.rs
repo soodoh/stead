@@ -602,6 +602,8 @@ pub struct Profile {
     pub binary_path: Option<String>,
     /// Arguments to add.
     pub args: Vec<String>,
+    // Not `x-sensitive`: most are ordinary variables, which belong in the file. A client that
+    // takes a credential for one stores it and sets a reference.
     /// Environment variables to set.
     #[serde(deserialize_with = "secrets")]
     pub env: BTreeMap<String, SecretValue>,

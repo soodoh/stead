@@ -9,7 +9,7 @@
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
 //! - [`connections`]: the open connections, each running the protocol's server session;
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
-//! - [`settings`]: `steady.toml`, its schema and its hot reload;
+//! - [`settings`]: `steady.toml`, its schema, its hot reload and its edits, and the secret store;
 //! - [`threads`]: the requests on Threads;
 //! - [`profile`]: the implicit Harness profile;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;

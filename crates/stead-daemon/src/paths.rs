@@ -30,6 +30,8 @@ const DATABASE_NAME: &str = "steady.db";
 const PROGRESS_NOTE_NAME: &str = "steady.db.progress";
 /// The settings' file name, in the config directory.
 const SETTINGS_NAME: &str = "steady.toml";
+/// The secret store's file name, in the data directory.
+const SECRETS_NAME: &str = "secrets.json";
 /// Steady's log file name, in the state directory.
 const LOG_NAME: &str = "steady.log";
 
@@ -153,6 +155,11 @@ impl Paths {
         self.config.join(SETTINGS_NAME)
     }
 
+    /// Steady's secret store. There may be no such file.
+    pub fn secrets(&self) -> PathBuf {
+        self.data.join(SECRETS_NAME)
+    }
+
     /// Steady's log file. Rotated copies sit beside it as `steady.log.1`, `steady.log.2`, …
     pub fn log(&self) -> PathBuf {
         self.state.join(LOG_NAME)
@@ -161,7 +168,8 @@ impl Paths {
     /// Creates the runtime, data and state directories that don't exist yet, each with
     /// mode 0700. The runtime directory must then be a real directory owned by this user,
     /// not a symlink, because under a shared `/tmp` another user could have made it first;
-    /// its mode is reset to 0700. The config directory is only ever read, so it isn't made.
+    /// its mode is reset to 0700. The config directory is made only when a client changes the
+    /// settings.
     pub fn prepare(&self) -> io::Result<()> {
         create_private_dir(&self.runtime)?;
         check_private_dir(&self.runtime, effective_uid())?;
@@ -393,6 +401,7 @@ mod tests {
             PathBuf::from("/s/steady.db.progress")
         );
         assert_eq!(paths.settings(), PathBuf::from("/c/steady.toml"));
+        assert_eq!(paths.secrets(), PathBuf::from("/d/secrets.json"));
         assert_eq!(paths.log(), PathBuf::from("/s/steady.log"));
     }
 
