@@ -51,11 +51,19 @@ G                       To the bottom
 Enter                   Open or choose
 z                       Fold, or unfold a group
 /                       Find in the Thread
+n                       Next match, further up
+N                       Previous match, further down
 y                       Copy the item
 Y                       Copy the Thread id
 f                       Fork from the item
 r                       Rewind to the item
 C-c y                   Implement the plan
+O                       Open or fold every finished Turn
+o                       Peek at a Subagent
+h                       Leave the Subagent View
+x                       Stop the Subagent
+b                       Move the Subagent to the background
+s                       Steer the Subagent
 
 [page]
 C-x C-c                 Quit; Steady keeps running
