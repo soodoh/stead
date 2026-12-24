@@ -1575,6 +1575,86 @@ fn an_interrupt_with_nothing_to_stop_leaves_the_next_prompt_alone() {
     assert!(records(&mut adapter).is_empty());
 }
 
+/// An adapter in which the user interrupted while pi, idle, still ran an extension's command.
+fn interrupted_in_a_command() -> PiAdapter {
+    let mut adapter = started();
+    send(&mut adapter, "slow", prompt("/slow"));
+    assert_eq!(
+        send(&mut adapter, "stop", CommandBody::Interrupt),
+        [abort("stop")]
+    );
+    adapter
+}
+
+/// Sends `next` and waits until the adapter has written it.
+fn send_next(adapter: &mut PiAdapter) {
+    assert!(send(adapter, "next", prompt("next")).is_empty());
+    tick(adapter, 10_000);
+    let deadline = adapter.next_tick().unwrap();
+    adapter.tick(deadline);
+    assert_eq!(
+        records(adapter),
+        [prompt_record("next", "next", "followUp")]
+    );
+}
+
+#[test]
+fn an_interrupt_during_an_extensions_command_leaves_the_next_prompt_alone() {
+    let mut adapter = interrupted_in_a_command();
+    send_next(&mut adapter);
+    feed(&mut adapter, &[disposition("next", "started")]);
+    assert!(records(&mut adapter).is_empty());
+}
+
+#[test]
+fn a_dialog_after_a_message_sent_since_the_interrupt_is_shown() {
+    let mut adapter = interrupted_in_a_command();
+    send_next(&mut adapter);
+    let mut adapter = restart(&adapter);
+    feed(
+        &mut adapter,
+        &[dialog("d1", "input", &json!({"title": "Name?"}))],
+    );
+    let asked = events(&mut adapter);
+    assert!(
+        matches!(
+            &asked[..],
+            [Event {
+                kind: EventKind::QuestionAsked { .. },
+                ..
+            }]
+        ),
+        "{asked:?}"
+    );
+    assert_eq!(adapter.open_requests(), asked);
+}
+
+#[test]
+fn a_dialog_before_any_message_sent_since_the_interrupt_is_cancelled() {
+    let mut adapter = interrupted_in_a_command();
+    // pi has yet to be sent it.
+    assert!(send(&mut adapter, "next", prompt("next")).is_empty());
+    feed(
+        &mut adapter,
+        &[dialog("d1", "input", &json!({"title": "Name?"}))],
+    );
+    let cancelled = json!({"type": "extension_ui_response", "id": "d1", "cancelled": true});
+    assert_eq!(drain(&mut adapter), (vec![], vec![(None, cancelled)]));
+}
+
+/// pi starts on the interrupted prompt only after the adapter gave up waiting and sent a newer one.
+#[test]
+fn a_dialog_is_cancelled_while_pi_is_interrupted_although_a_newer_message_waits() {
+    let mut adapter = started();
+    send(&mut adapter, "cmd-1", prompt("go"));
+    send(&mut adapter, "stop", CommandBody::Interrupt);
+    send_next(&mut adapter);
+    let name = dialog("d1", "input", &json!({"title": "Name?"}));
+    feed(&mut adapter, &[disposition("cmd-1", "started"), name]);
+    let cancelled = json!({"type": "extension_ui_response", "id": "d1", "cancelled": true});
+    assert_eq!(drain(&mut adapter), (vec![], vec![(None, cancelled)]));
+}
+
 #[test]
 fn a_message_the_next_prompt_took_along_is_not_sent_again() {
     let mut adapter = in_turn();
