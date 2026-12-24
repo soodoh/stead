@@ -154,6 +154,8 @@ fn all_capabilities() -> Capabilities {
         Capability::PathAttachments,
         Capability::NativeAttachments,
         Capability::Steer,
+        Capability::WithdrawSteer,
+        Capability::ReportsSteerRead,
         Capability::Approvals,
         Capability::Questions,
         Capability::SupervisedAccess,
@@ -687,7 +689,8 @@ fn a_prompt_queued_behind_an_interrupted_turn_starts_the_next_one() {
         events(&mut adapter),
         [
             Event::new(EventKind::TurnStarted),
-            user_message(Some("cmd-1"), PROMPT_1, "Go"),
+            // The text that was sent, whatever the echo says.
+            user_message(Some("cmd-1"), PROMPT_1, "Go · “now”"),
             text_started("msg_1"),
             text_delta("msg_1", "We"),
             text_finished("msg_1"),

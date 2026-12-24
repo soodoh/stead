@@ -21,6 +21,12 @@ export const MAX_FRAME_LEN = 16 * 1024 * 1024;
 
 const STREAM_ID_LEN = 4;
 
+/**
+ * The most bytes one stream frame the client sends may carry. As in `stead-protocol`, it leaves
+ * room for the type byte of the length-prefixed framing, so the frame fits either framing.
+ */
+export const MAX_STREAM_BYTES = MAX_FRAME_LEN - 1 - STREAM_ID_LEN;
+
 const MAX_U16 = 0xffff;
 
 /** One encoded WebSocket message: text for JSON control frames, binary for streams. */
@@ -202,6 +208,16 @@ const CONTROL_FRAME_DECODERS: Record<
 						type: "response",
 						id: frame.id,
 						result: { type: "thread_log_page", items, has_older: hasOlder },
+					}
+				: undefined;
+		}
+		if (isRecord(frame.result) && frame.result.type === "terminal_attached") {
+			const { size, snapshot_len } = frame.result;
+			return isTerminalSize(size) && isNonNegativeSafeInt(snapshot_len)
+				? {
+						type: "response",
+						id: frame.id,
+						result: { type: "terminal_attached", size, snapshot_len },
 					}
 				: undefined;
 		}

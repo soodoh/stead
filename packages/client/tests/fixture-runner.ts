@@ -2,8 +2,11 @@ import {
 	type Build,
 	Client,
 	type ClientConfig,
+	type ClientEvent,
 	type ClientKind,
 	type Cursor,
+	decodeFrame,
+	encodeFrame,
 	PROTOCOL_MAJOR,
 	type RequestBody,
 	type SubscriptionId,
@@ -209,6 +212,25 @@ function decodeClientControlFrame(
 	}
 }
 
+/** The bytes a script spells as lowercase hex. */
+function fromHex(hex: string): Uint8Array {
+	return new Uint8Array(Buffer.from(hex, "hex"));
+}
+
+/** `event` as a script spells it, with its Terminal bytes in lowercase hex. */
+function asScripted(event: ClientEvent): unknown {
+	const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+	switch (event.type) {
+		case "terminal_attached":
+		case "terminal_resync":
+			return { ...event, snapshot: hex(event.snapshot) };
+		case "terminal_output":
+			return { ...event, bytes: hex(event.bytes) };
+		default:
+			return event;
+	}
+}
+
 /**
  * Plays `script` in client mode against `Client` over an in-memory transport.
  * Returns `undefined` on success, or an error string describing the first divergence.
@@ -288,13 +310,47 @@ export function playScriptAgainstClient(
 					}
 					break;
 				}
+				case "server_stream": {
+					const conn = getOrReconnect(current, transport, clock, line);
+					if ("error" in conn) {
+						return conn.error;
+					}
+					current = conn.steady;
+					current.send(
+						encodeFrame({
+							kind: "stream",
+							streamId: step.stream_id,
+							bytes: fromHex(step.bytes),
+						}),
+					);
+					break;
+				}
+				case "client_stream": {
+					const raw = current?.receive();
+					if (raw === undefined || typeof raw === "string") {
+						return `line ${line}: expected the client to send a binary frame, but it sent ${raw ?? "nothing"}`;
+					}
+					const frame = decodeFrame(raw);
+					const sent =
+						frame.kind === "stream"
+							? {
+									stream_id: frame.streamId,
+									bytes: Buffer.from(frame.bytes).toString("hex"),
+								}
+							: frame;
+					const expected = { stream_id: step.stream_id, bytes: step.bytes };
+					if (!Bun.deepEquals(sent, expected, true)) {
+						return `line ${line}: expected the client to send ${JSON.stringify(expected)}, but it sent ${JSON.stringify(sent)}`;
+					}
+					break;
+				}
 				case "client_event": {
 					const emitted = client.events.tryNext();
 					if (emitted === undefined) {
 						return `line ${line}: expected the event ${JSON.stringify(step.event)}, but the client emitted nothing`;
 					}
-					if (!Bun.deepEquals(emitted, step.event, true)) {
-						return `line ${line}: expected the event ${JSON.stringify(step.event)}, but the client emitted ${JSON.stringify(emitted)}`;
+					if (!Bun.deepEquals(asScripted(emitted), step.event, true)) {
+						return `line ${line}: expected the event ${JSON.stringify(step.event)}, but the client emitted ${JSON.stringify(asScripted(emitted))}`;
 					}
 					break;
 				}
@@ -349,16 +405,27 @@ export function playScriptAgainstClient(
 							client.loadOlder(step.action.subscription_id, step.action.limit);
 							break;
 						}
-						case "attach_terminal":
-						case "terminal_input":
-						case "resize_terminal":
-							return `line ${line}: the client has no Terminal streams yet (#338)`;
+						case "attach_terminal": {
+							client.attachTerminal(step.action.terminal_id, step.action.size);
+							break;
+						}
+						case "terminal_input": {
+							client.terminalInput(
+								step.action.subscription_id,
+								fromHex(step.action.bytes),
+							);
+							break;
+						}
+						case "resize_terminal": {
+							client.resizeTerminal(
+								step.action.subscription_id,
+								step.action.size,
+							);
+							break;
+						}
 					}
 					break;
 				}
-				case "server_stream":
-				case "client_stream":
-					return `line ${line}: the client has no Terminal streams yet (#338)`;
 				case "client_stops_reading":
 				case "append":
 				case "replace_thread_log":
@@ -383,7 +450,7 @@ export function playScriptAgainstClient(
 		}
 		const extraEvent = client.events.tryNext();
 		if (extraEvent !== undefined) {
-			return `after the last step, the client emitted ${JSON.stringify(extraEvent)}`;
+			return `after the last step, the client emitted ${JSON.stringify(asScripted(extraEvent))}`;
 		}
 		return undefined;
 	} finally {
