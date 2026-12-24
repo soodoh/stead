@@ -2,12 +2,10 @@
 
 use std::ops::RangeInclusive;
 
-use libghostty_vt::fmt::{Format, Formatter};
 use libghostty_vt::point::{Coordinate, Point};
-use libghostty_vt::screen::CellWide;
 
 use crate::screen::read_line;
-use crate::{Emulator, Error, Line};
+use crate::{CellWidth, Emulator, Error, Line};
 
 /// The place of a cell in the scrollback and the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,34 +51,48 @@ impl Emulator {
     /// the end of the text are left out. A start past the last column is the start of the next line,
     /// and an end past the last column or line stops there.
     pub fn text(&self, range: RangeInclusive<Position>) -> Result<String, Error> {
-        let (mut start, mut end) = range.into_inner();
-        let last = Position {
-            line: self.line_count()?.saturating_sub(1),
-            column: self.terminal.cols()?.saturating_sub(1),
-        };
-        end = end.min(last);
-        end.column = end.column.min(last.column);
-        if start > end {
-            return Ok(String::new());
-        }
-        // The spacer before a wide character that wrapped is past the end of its line too.
-        if start.column > last.column
-            || self.cell(start.column, start.line)?.cell()?.wide()? == CellWide::SpacerHead
-        {
+        let (mut start, end) = range.into_inner();
+        if start.column >= self.terminal.cols()? {
             start = Position {
-                line: start.line + 1,
+                line: start.line.saturating_add(1),
                 column: 0,
             };
-            if start > end {
-                return Ok(String::new());
+        }
+        let mut text = String::new();
+        if start > end {
+            return Ok(text);
+        }
+        // libghostty-vt's formatter isn't used, because it ends the line at a soft-wrapped row
+        // without text.
+        for index in start.line..=end.line {
+            let Some(line) = self.line(index)? else {
+                break;
+            };
+            let mut cells = line.cells.as_slice();
+            if index == end.line {
+                cells = &cells[..cells.len().min(usize::from(end.column) + 1)];
+            }
+            if index == start.line {
+                let mut first = usize::from(start.column);
+                if cells[first].width == CellWidth::SpacerTail {
+                    // The wide character is in the cell before it.
+                    first -= 1;
+                }
+                cells = &cells[first..];
+            }
+            for cell in cells {
+                match cell.width {
+                    CellWidth::SpacerTail | CellWidth::SpacerHead => {}
+                    _ if cell.grapheme.is_empty() => text.push(' '),
+                    _ => text.push_str(&cell.grapheme),
+                }
+            }
+            if !line.wrapped {
+                text.truncate(text.trim_end_matches(' ').len());
+                text.push('\n');
             }
         }
-        let mut formatter = Formatter::new(&self.terminal)?;
-        formatter
-            .set_format(Format::Plain)?
-            .set_selection(Some(self.select(start, end)?))?
-            .set_unwrap(true)?
-            .set_trim(true)?;
-        Ok(String::from_utf8_lossy(&formatter.format_alloc(None)?).into_owned())
+        text.truncate(text.trim_end_matches([' ', '\n']).len());
+        Ok(text)
     }
 }

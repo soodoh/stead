@@ -8,17 +8,16 @@ use libghostty_vt::grid_ref::GridRef;
 use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::screen::{CellContentTag, CellWide, Screen};
-use libghostty_vt::selection::Selection;
 use libghostty_vt::style::StyleColor;
 use libghostty_vt::terminal::{CompressionMode, CompressionResult};
 use libghostty_vt::unicode::codepoint_width;
 use libghostty_vt::{RenderState, Terminal};
 
+use crate::Palette;
 use crate::events::Effects;
 use crate::input::Encoders;
 use crate::modes::{MOUSE_FORMAT_MODES, MOUSE_TRACKING_MODES, mouse_format, mouse_tracking};
 use crate::screen::{CursorShape, Screen as ScreenRead, grapheme};
-use crate::{Palette, Position};
 
 const MAX_SCROLLBACK_LINES: usize = 10_000;
 
@@ -336,18 +335,18 @@ impl Emulator {
     }
 
     fn format(&self, rows: RangeInclusive<u32>, extras: Extras) -> Result<Vec<u8>, Error> {
-        let start = Position {
-            line: *rows.start(),
-            column: 0,
-        };
-        let end = Position {
-            line: *rows.end(),
-            column: self.terminal.cols()? - 1,
-        };
-        let mut formatter = Formatter::new(&self.terminal)?;
+        let terminal = &self.terminal;
+        let start = self.cell(0, *rows.start())?;
+        let last_column = terminal.cols()? - 1;
+        let mut end = self.cell(last_column, *rows.end())?;
+        if last_column > 0 && end.cell()?.wide()? == CellWide::SpacerHead {
+            // Ending there would include the wide character that wrapped onto the next row.
+            end = self.cell(last_column - 1, *rows.end())?;
+        }
+        let mut formatter = Formatter::new(terminal)?;
         formatter
             .set_format(Format::Vt)?
-            .set_selection(Some(self.select(start, end)?))?
+            .set_selection(Some(terminal.select(start, end, false)))?
             // Soft-wrapped lines wrap again on replay, so they can still reflow after it.
             .set_unwrap(true)?
             // Without the blank rows at the end, scrollback would replay onto the screen.
@@ -356,19 +355,8 @@ impl Emulator {
         Ok(formatter.format_alloc(None)?.to_vec())
     }
 
-    /// Selects the cells from `start` up to and including `end` for a formatter.
-    pub(crate) fn select(&self, start: Position, end: Position) -> Result<Selection<'_>, Error> {
-        let start = self.cell(start.column, start.line)?;
-        let mut last = self.cell(end.column, end.line)?;
-        if end.column > 0 && last.cell()?.wide()? == CellWide::SpacerHead {
-            // Ending there would include the wide character that wrapped onto the next row.
-            last = self.cell(end.column - 1, end.line)?;
-        }
-        Ok(self.terminal.select(start, last, false))
-    }
-
     /// The cell at `x` in the row `y`, counted from the oldest row of the scrollback.
-    pub(crate) fn cell(&self, x: u16, y: u32) -> Result<GridRef<'_>, Error> {
+    fn cell(&self, x: u16, y: u32) -> Result<GridRef<'_>, Error> {
         Ok(self.terminal.grid_ref(Point::Screen(Coordinate { x, y }))?)
     }
 

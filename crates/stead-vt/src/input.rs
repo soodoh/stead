@@ -3,7 +3,8 @@
 use libghostty_vt::key::{self, OptionAsAlt};
 use libghostty_vt::mouse::{self, EncoderSize, Position};
 
-use crate::{Emulator, Error, Key, KeyAction, Mods, MouseAction, MouseButton};
+use crate::modes::{mouse_format, mouse_tracking};
+use crate::{Emulator, Error, Key, KeyAction, Mods, MouseAction, MouseButton, MouseFormat};
 
 /// The encoders and the events they take, kept because they are allocated by libghostty-vt.
 #[derive(Debug)]
@@ -117,9 +118,16 @@ impl Emulator {
                 x: f32::from(event.column) + 0.5,
                 y: f32::from(event.row) + 0.5,
             });
+        let format = match mouse_format(&self.terminal)? {
+            // With cells of one pixel it writes the same, but it also reports moves within a cell
+            // and places past the edge.
+            MouseFormat::SgrPixels => MouseFormat::Sgr,
+            format => format,
+        };
         let mut encoded = Vec::new();
         mouse
-            .set_options_from_terminal(&self.terminal)
+            .set_tracking_mode(mouse_tracking(&self.terminal)?)
+            .set_format(format)
             .set_any_button_pressed(event.button.is_some() && event.action != MouseAction::Release)
             .set_size(EncoderSize {
                 screen_width: self.terminal.cols()?.into(),

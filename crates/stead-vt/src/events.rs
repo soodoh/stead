@@ -51,8 +51,9 @@ impl Emulator {
     /// position. It doesn't until this turns it on.
     ///
     /// Exactly one emulator may answer for a program: the PTY holder's, not a client's. Queries for
-    /// the size of the window (`CSI 14 t` and the like), for the clipboard and for images get no
-    /// answer, because Stead has none to give.
+    /// the size of the window (`CSI 14 t` and the like), for the clipboard (`OSC 52`) and for images
+    /// get no answer, because Stead has none to give. A clipboard read with kitty's protocol
+    /// (`OSC 5522`) is refused, as that protocol allows.
     pub fn set_query_replies(&mut self, on: bool) {
         self.effects().replying = on;
     }

@@ -453,6 +453,41 @@ fn text_has_a_wide_character_when_the_range_has_either_half_of_it() {
 }
 
 #[test]
+fn text_joins_a_soft_wrapped_row_without_text() {
+    // Narrowing a line with a gap, as before a right-aligned prompt, leaves rows with only the gap.
+    let mut narrowed = emulator(20, 5, "a\x1b[16Gb\r\nend");
+    narrowed.resize(5, 5).unwrap();
+    let joined = format!("a{}b", " ".repeat(14));
+    assert_eq!(text(&narrowed, (0, 0), (3, 4)), joined);
+    assert_eq!(text(&narrowed, (0, 0), (4, 4)), format!("{joined}\nend"));
+    assert_eq!(
+        text(&narrowed, (1, 3), (3, 0)),
+        format!("{}b", " ".repeat(7))
+    );
+    assert_eq!(text(&narrowed, (0, 0), (2, 4)), "a", "ending in the gap");
+    assert_eq!(text(&narrowed, (1, 0), (2, 4)), "", "only the gap");
+
+    for (output, start, end, expected) in [
+        // A wide character that didn't fit after a gap, also when the range starts in the gap.
+        ("\x1b[1;3H漢", (0, 0), (1, 1), "  漢"),
+        ("a\x1b[1;3H漢", (0, 1), (1, 1), " 漢"),
+        // A row that was erased, or whose text was pushed out, after it wrapped.
+        ("abcd\x1b[1;3H\x1b[1K", (0, 0), (1, 0), "   d"),
+        ("abcd\x1b[1;1H\x1b[3@", (0, 0), (1, 0), "   d"),
+    ] {
+        let emulator = emulator(3, 3, output);
+        assert_eq!(text(&emulator, start, end), expected, "after {output:?}");
+    }
+}
+
+#[test]
+fn text_keeps_blank_lines_before_and_between_others() {
+    let emulator = emulator(5, 5, "\r\n  a\r\n\r\nb");
+    assert_eq!(text(&emulator, (0, 0), (4, 4)), "\n  a\n\nb");
+    assert_eq!(text(&emulator, (0, 0), (0, 4)), "");
+}
+
+#[test]
 fn on_the_alternate_screen_there_is_no_scrollback() {
     let mut emulator = emulator(20, 2, "one\r\ntwo\r\nthree\x1b[?1049h\x1b[Heditor");
     assert_eq!(emulator.scrollback_len().unwrap(), 0);
@@ -740,26 +775,34 @@ fn mouse_events_are_encoded_for_the_tracking_and_format_in_effect() {
 
 #[test]
 fn moving_the_mouse_within_a_cell_is_reported_once() {
-    let mut emulator = emulator(20, 5, "\x1b[?1003h\x1b[?1006h");
-    let mut moved = |column| {
-        let event = mouse(MouseAction::Motion, None, column, 0);
-        String::from_utf8(emulator.encode_mouse(&event).unwrap()).unwrap()
-    };
+    // Also for a program that asked for pixels.
+    for format in ["\x1b[?1006h", "\x1b[?1016h"] {
+        let mut emulator = emulator(20, 5, format!("\x1b[?1003h{format}"));
+        let mut moved = |column| {
+            let event = mouse(MouseAction::Motion, None, column, 0);
+            String::from_utf8(emulator.encode_mouse(&event).unwrap()).unwrap()
+        };
 
-    assert_eq!(moved(3), "\x1b[<35;4;1M");
-    assert_eq!(moved(3), "");
-    assert_eq!(moved(4), "\x1b[<35;5;1M");
+        assert_eq!(moved(3), "\x1b[<35;4;1M");
+        assert_eq!(moved(3), "", "after {format:?}");
+        assert_eq!(moved(4), "\x1b[<35;5;1M");
+    }
 }
 
 #[test]
 fn a_drag_that_leaves_the_screen_is_reported_at_its_edge() {
-    let mut emulator = emulator(20, 5, "\x1b[?1002h\x1b[?1006h");
+    for format in ["\x1b[?1006h", "\x1b[?1016h"] {
+        let mut emulator = emulator(20, 5, format!("\x1b[?1002h{format}"));
+        let mut encoded = |action, column, row| {
+            let event = mouse(action, Some(MouseButton::Left), column, row);
+            String::from_utf8(emulator.encode_mouse(&event).unwrap()).unwrap()
+        };
 
-    let dragged = mouse(MouseAction::Motion, Some(MouseButton::Left), 30, 9);
-    assert_eq!(emulator.encode_mouse(&dragged).unwrap(), b"\x1b[<32;20;5M");
-
-    let pressed = mouse(MouseAction::Press, Some(MouseButton::Left), 19, 4);
-    assert_eq!(emulator.encode_mouse(&pressed).unwrap(), b"\x1b[<0;20;5M");
+        let dragged = encoded(MouseAction::Motion, 30, 9);
+        assert_eq!(dragged, "\x1b[<32;20;5M", "after {format:?}");
+        let pressed = encoded(MouseAction::Press, 19, 4);
+        assert_eq!(pressed, "\x1b[<0;20;5M", "after {format:?}");
+    }
 }
 
 fn events(bytes: impl AsRef<[u8]>) -> Vec<Event> {
@@ -971,6 +1014,14 @@ fn nothing_answers_for_what_stead_cannot_do() {
     ] {
         assert_eq!(replies(query), "", "{what}");
     }
+}
+
+#[test]
+fn a_clipboard_read_with_kittys_protocol_is_refused() {
+    // It asks for "text/plain".
+    let read = "\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\";
+    assert_eq!(replies(read), "\x1b]5522;type=read:status=EPERM\x1b\\");
+    assert_eq!(events(read), []);
 }
 
 /// A light palette whose 256 colours each have their index as their red.
