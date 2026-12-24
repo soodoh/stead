@@ -3390,6 +3390,113 @@ fn a_1x_report_that_is_yet_to_be_answered_marks_the_session_as_being_written() {
     assert!(is_listed_as_being_written(&home, &main));
 }
 
+/// Adds the step that runs the Subagent of a command, made at `time` and over at `time + 2`,
+/// whose `task` call failed with `error`.
+fn run_a_subtask_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64, error: &str) {
+    let step = json!({
+        "role": "assistant", "finish": "tool-calls",
+        "time": {"created": time, "completed": time + 2},
+    });
+    let call = json!({
+        "type": "tool", "tool": "task", "callID": format!("call_{id}"),
+        "state": {
+            "status": "error", "input": {"prompt": "review"}, "error": error,
+            "time": {"start": time, "end": time + 2},
+        },
+    });
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_{id}', '{session}', {time}, {time}, '{step}'); \
+         INSERT INTO part VALUES ('prt_{id}', 'msg_{id}', '{session}', {time}, {time}, '{call}')"
+    ));
+}
+
+/// The error 1.x leaves on the `task` call when it is interrupted while the call runs a
+/// command's Subagent, as when its instance is disposed of.
+const CANCELLED: &str = "Cancelled";
+
+#[test]
+fn a_1x_subtask_command_that_opencode_was_interrupted_in_ends_as_interrupted() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    command_in_1x(&home, &main, "command", time);
+    run_a_subtask_in_1x(&home, &main, "stopped", time + 1, CANCELLED);
+    set_1x_updated(&home, time);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+    assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+    assert!(!is_listed_as_being_written(&home, &main));
+    check_home(&home.reader());
+
+    say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 11);
+    let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [vec![], vec!["next"]]);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn what_was_sent_while_an_interrupted_1x_subtask_command_ran_stays_in_its_turn() {
+    for command in [false, true] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        command_in_1x(&home, &main, "command", time);
+        run_a_subtask_in_1x(&home, &main, "stopped", time + 1, CANCELLED);
+        // It only joined the run that the interrupt then ended.
+        if command {
+            command_in_1x(&home, &main, "meanwhile", time + 2);
+        } else {
+            say_in_1x(
+                &home,
+                &main,
+                "meanwhile",
+                time + 2,
+                &json!({"role": "user"}),
+            );
+        }
+        set_1x_updated(&home, time);
+
+        let events = home.read(&main);
+        let sent: &[&str] = if command { &[] } else { &["meanwhile"] };
+        assert_eq!(prompts_by_turn(&events[before..]), [sent]);
+        assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+        assert!(!is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_subtask_command_whose_task_failed_does_not_end_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    command_in_1x(&home, &main, "command", time);
+    // How the call reads when its Subagent was cancelled, as `/abort` does first. The run goes on.
+    let error = "Tool execution failed: Task cancelled";
+    run_a_subtask_in_1x(&home, &main, "ran", time + 1, error);
+    set_1x_updated(&home, time);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), []);
+    assert!(is_listed_as_being_written(&home, &main));
+
+    add_synthetic_to_1x(&home, &main, "summarize", time + 4, SUMMARIZE);
+    answer_in_1x(&home, &main, "reviewed", time + 5);
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    check_home(&home.reader());
+}
+
 fn event_lines(home: &Home) -> String {
     let mut lines = String::new();
     let mut sessions = home.discover();

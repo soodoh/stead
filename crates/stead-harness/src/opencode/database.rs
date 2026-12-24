@@ -100,6 +100,7 @@ pub(super) struct Assistant {
     pub(super) completed_at: Option<i64>,
     /// Why the step ended, such as `stop` or `tool-calls`.
     pub(super) finish: Option<String>,
+    /// Why it failed or was aborted, including a 1.x abort that only its `task` call records.
     pub(super) error: Option<Failure>,
     /// When the last call ended that failed with 1.x's words for one the user turned down.
     /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
@@ -900,6 +901,13 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 // Looked for before the parts are decoded, which drops it.
                 let by_the_model = parts.iter().any(|part| part["type"] == "step-start");
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
+                let error = step.error.map(|error| Failure {
+                    aborted: error.name == "MessageAbortedError",
+                    message: error.data["message"]
+                        .as_str()
+                        .map_or(error.name, str::to_owned),
+                });
+                let error = error.or_else(|| interrupted_subtask(step.finish.as_deref(), &parts));
                 let step = Assistant {
                     turned_down_at: turned_down_at(&data, &parts),
                     imported_stop: None,
@@ -907,12 +915,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
-                    error: step.error.map(|error| Failure {
-                        aborted: error.name == "MessageAbortedError",
-                        message: error.data["message"]
-                            .as_str()
-                            .map_or(error.name, str::to_owned),
-                    }),
+                    error,
                 };
                 if by_the_model {
                     Body::Assistant(step)
@@ -952,6 +955,24 @@ fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
             _ => None,
         })
         .max()
+}
+
+/// The abort that 1.x leaves unrecorded on the step that runs a command's Subagent. Interrupted
+/// during that call, as when its instance is disposed of, the step keeps `tool-calls` and no
+/// error, and only the call says `Cancelled`. After a call with another error opencode goes on,
+/// as it does when the Subagent is cancelled first.
+fn interrupted_subtask(finish: Option<&str>, parts: &[Part]) -> Option<Failure> {
+    let cancelled = parts.iter().any(|part| {
+        matches!(
+            part,
+            Part::Tool(Tool { name, state: ToolState::Failed(error), .. })
+                if name == "task" && error == "Cancelled"
+        )
+    });
+    (finish == Some("tool-calls") && cancelled).then(|| Failure {
+        aborted: true,
+        message: "Cancelled".to_owned(),
+    })
 }
 
 fn v1_part(part: Value) -> Option<Part> {
