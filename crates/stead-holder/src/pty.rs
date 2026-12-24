@@ -91,7 +91,8 @@ impl Pty {
         cmd.stdin(Stdio::from(self.slave.try_clone()?))
             .stdout(Stdio::from(self.slave.try_clone()?))
             .stderr(Stdio::from(self.slave.try_clone()?));
-        // SAFETY: signal, setsid and ioctl are async-signal-safe, and nothing is allocated here.
+        // SAFETY: signal and setsid are async-signal-safe, this ioctl is a bare system call, and
+        // nothing is allocated here.
         unsafe {
             cmd.pre_exec(|| {
                 // A Steady started by `nohup`, say, ignores these, and so would the program.
@@ -175,9 +176,10 @@ pub(crate) fn start(
                 program_directory: None,
                 bells: 0,
                 // What runs is known even before it writes anything.
-                look_up_foreground: Some(Instant::now()),
-                looked_up_foreground: None,
-                compress: None,
+                foreground_due: Some(Instant::now()),
+                foreground_checked: None,
+                last_output: None,
+                compression_due: None,
                 running: Some(progress),
             }
             .run();
@@ -203,11 +205,13 @@ struct TerminalThread {
     program_directory: Option<PathBuf>,
     bells: u64,
     /// When to look up the foreground program.
-    look_up_foreground: Option<Instant>,
+    foreground_due: Option<Instant>,
     /// When that was last done.
-    looked_up_foreground: Option<Instant>,
+    foreground_checked: Option<Instant>,
+    /// When the program last wrote something.
+    last_output: Option<Instant>,
     /// When to compress the scrollback.
-    compress: Option<Instant>,
+    compression_due: Option<Instant>,
     /// Told when everything the program wrote is handled. `None` after that, or once the PTY is
     /// gone.
     running: Option<Sender<()>>,
@@ -254,7 +258,7 @@ impl TerminalThread {
             return;
         }
         let snapshot = self.emulator.snapshot();
-        self.compress = Some(Instant::now() + COMPRESSION_DELAY);
+        self.compression_due = Some(Instant::now() + COMPRESSION_DELAY);
         let size = self.pty.size;
         self.shared.update(|state| match snapshot {
             Ok(snapshot) => state.snapshot_taken(size, resized, snapshot),
@@ -303,7 +307,7 @@ impl TerminalThread {
             events,
             revents: 0,
         });
-        let due = [self.look_up_foreground, self.compress];
+        let due = [self.foreground_due, self.compression_due];
         let timeout = due.into_iter().flatten().min().map_or(-1, |due| {
             let wait = due.saturating_duration_since(Instant::now());
             // Rounded up, or the last millisecond would be spent polling.
@@ -388,11 +392,12 @@ impl TerminalThread {
         });
 
         let now = Instant::now();
-        self.compress = Some(now + COMPRESSION_DELAY);
-        if self.running.is_some() && self.look_up_foreground.is_none() {
+        self.last_output = Some(now);
+        self.compression_due = Some(now + COMPRESSION_DELAY);
+        if self.running.is_some() && self.foreground_due.is_none() {
             let soon = now + FOREGROUND_DELAY;
-            let allowed = self.looked_up_foreground.map(|at| at + FOREGROUND_INTERVAL);
-            self.look_up_foreground = Some(allowed.map_or(soon, |allowed| allowed.max(soon)));
+            let allowed = self.foreground_checked.map(|at| at + FOREGROUND_INTERVAL);
+            self.foreground_due = Some(allowed.map_or(soon, |allowed| allowed.max(soon)));
         }
     }
 
@@ -460,7 +465,7 @@ impl TerminalThread {
     /// Leaves the PTY alone from now on, and lets the exit be recorded.
     fn stop_running(&mut self) {
         self.writing = None;
-        self.look_up_foreground = None;
+        self.foreground_due = None;
         if let Some(running) = self.running.take() {
             self.shared.update(HolderState::input_closed);
             let _ = running.send(());
@@ -469,16 +474,19 @@ impl TerminalThread {
 
     fn do_what_is_due(&mut self) {
         let now = Instant::now();
-        if self.look_up_foreground.is_some_and(|due| due <= now) {
-            self.look_up_foreground = None;
-            self.looked_up_foreground = Some(now);
+        if self.foreground_due.is_some_and(|due| due <= now) {
+            // Output that came just now may announce a program that hasn't started yet.
+            let too_soon = |at| now.duration_since(at) < FOREGROUND_DELAY;
+            let again = self.last_output.is_some_and(too_soon);
+            self.foreground_due = again.then_some(now + FOREGROUND_INTERVAL);
+            self.foreground_checked = Some(now);
             self.report_foreground();
         }
         // One step at a time, so that output never waits for more than one.
-        if self.compress.is_some_and(|due| due <= now)
+        if self.compression_due.is_some_and(|due| due <= now)
             && !self.emulator.compress_step().unwrap_or(false)
         {
-            self.compress = None;
+            self.compression_due = None;
         }
     }
 

@@ -393,8 +393,9 @@ fn spawn_child(spec: &SpawnSpec, socket: &Path) -> io::Result<(Child, Option<Pty
 /// still runs if the kernel refuses.
 #[cfg(target_os = "linux")]
 fn raise_oom_score_adj(cmd: &mut Command, oom_score_adj: i32) {
-    const PATH: &std::ffi::CStr = c"/proc/self/oom_score_adj";
-    let inherited = fs::read_to_string("/proc/self/oom_score_adj")
+    const PATH: &str = "/proc/self/oom_score_adj";
+    const C_PATH: &std::ffi::CStr = c"/proc/self/oom_score_adj";
+    let inherited = fs::read_to_string(PATH)
         .ok()
         .and_then(|score| score.trim().parse::<i32>().ok());
     if inherited.is_none_or(|inherited| inherited >= oom_score_adj) {
@@ -404,7 +405,7 @@ fn raise_oom_score_adj(cmd: &mut Command, oom_score_adj: i32) {
     // SAFETY: open, write and close are async-signal-safe, and nothing is allocated here.
     unsafe {
         cmd.pre_exec(move || {
-            let fd = libc::open(PATH.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            let fd = libc::open(C_PATH.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
             if fd >= 0 {
                 write_raw_all(fd, score.as_bytes());
                 libc::close(fd);
@@ -437,7 +438,8 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Makes one call on the state, and wakes every thread that waits for a change.
+    /// Makes one call on the state, and wakes every thread that [waits](Self::wait) for a change.
+    /// A PTY holder's terminal thread isn't one of them: see [`Self::wake_terminal`].
     pub fn update<T>(&self, call: impl FnOnce(&mut HolderState<UnixStream>) -> T) -> T {
         let mut state = self.lock_state();
         let result = call(&mut state);

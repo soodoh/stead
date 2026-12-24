@@ -5,10 +5,12 @@
 //! [`HolderState::terminal_work`] what Steady wants from it, and hands over what the program
 //! does. Steady's writer gets that from [`HolderState::next_for_steady`].
 
+use std::collections::VecDeque;
 use std::mem;
 
 use super::{HolderState, Received, Step};
 use crate::protocol::{ClientMessage, HolderMessage, Palette, PtySize, TerminalReport};
+use crate::spool::{CommandId, Seq};
 
 /// The most output that may wait for Steady to read it. A Steady that falls further behind gets
 /// a snapshot instead, so that it can neither stall the program nor fill the holder's memory.
@@ -27,6 +29,8 @@ pub(super) struct Terminal {
     reports: Vec<(u64, TerminalReport)>,
     /// The number of the newest report.
     last_report: u64,
+    /// The ids of the inputs that were written, each with the seq of the record that says so.
+    pub(super) written: VecDeque<(Seq, CommandId)>,
 }
 
 /// What one Steady connection is still to get of the Terminal.
@@ -36,11 +40,14 @@ pub(super) struct Feed {
     live: bool,
     /// Whether the terminal's thread has to take a snapshot for it.
     wants_snapshot: bool,
+    /// Whether the terminal's thread is taking one now. What Steady asks for meanwhile can't
+    /// count on it.
+    taking_snapshot: bool,
     /// Whether output was dropped because it read too slowly. It gets a snapshot once it has
-    /// read everything it was sent.
+    /// taken everything it was sent.
     behind: bool,
     /// Whether the emulator couldn't give the snapshot it needs.
-    pub(super) failed: bool,
+    failed: bool,
     /// Snapshots and output, in order.
     waiting: Vec<HolderMessage>,
     /// How much output `waiting` holds, in bytes.
@@ -63,33 +70,44 @@ pub(crate) struct TerminalWork {
 }
 
 impl Feed {
-    fn ask_for_snapshot(&mut self) {
-        let has_one_waiting = self
-            .waiting
-            .iter()
-            .any(|message| matches!(message, HolderMessage::Snapshot { .. }));
-        if !has_one_waiting {
-            self.wants_snapshot = true;
-            self.behind = false;
+    fn attach(&mut self) {
+        // One that waits, and the output behind it, are as good as a new one.
+        if !self.has_snapshot_waiting() {
+            self.want_snapshot();
         }
+    }
+
+    fn want_snapshot(&mut self) {
+        self.wants_snapshot = true;
+        self.behind = false;
+    }
+
+    fn has_snapshot_waiting(&self) -> bool {
+        self.waiting
+            .iter()
+            .any(|message| matches!(message, HolderMessage::Snapshot { .. }))
     }
 
     /// Whether a snapshot is still to come that Steady asked for or needs.
     pub(super) fn is_owed_snapshot(&self) -> bool {
-        self.wants_snapshot || self.behind
+        self.wants_snapshot || self.taking_snapshot || self.behind
+    }
+
+    pub(super) fn has_failed(&self) -> bool {
+        self.failed
     }
 
     fn snapshot(&mut self, size: PtySize, resized: bool, bytes: Vec<u8>) {
-        if !self.wants_snapshot {
+        if !mem::take(&mut self.taking_snapshot) {
             return;
         }
         let resync = resized || !self.live;
         if resync {
             // Every View starts again from the snapshot, so nothing before it is needed.
-            self.waiting.clear();
-            self.waiting_output = 0;
+            self.drop_waiting();
+        } else if self.has_snapshot_waiting() {
+            return;
         }
-        self.wants_snapshot = false;
         self.live = true;
         self.waiting.push(HolderMessage::Snapshot {
             size,
@@ -104,8 +122,7 @@ impl Feed {
             return;
         }
         if self.waiting_output + new.len() > MAX_WAITING_OUTPUT {
-            self.waiting.clear();
-            self.waiting_output = 0;
+            self.drop_waiting();
             self.live = false;
             self.behind = true;
             return;
@@ -120,10 +137,15 @@ impl Feed {
         }
     }
 
+    fn drop_waiting(&mut self) {
+        self.waiting.clear();
+        self.waiting_output = 0;
+    }
+
     /// Takes everything there is to send. Returns `None` when there is nothing.
     ///
     /// An empty list means that the terminal's thread now has to take a snapshot. Steady's
-    /// writer only comes back here once Steady has read what it was sent before.
+    /// writer only comes back here once the socket has taken what was sent before.
     pub(super) fn take(&mut self, terminal: &Terminal) -> Option<Vec<HolderMessage>> {
         let caught_up = mem::take(&mut self.behind);
         self.wants_snapshot |= caught_up;
@@ -177,12 +199,11 @@ impl<C> HolderState<C> {
             return Received::Close;
         };
         match message {
-            ClientMessage::Attach => steady.feed.ask_for_snapshot(),
+            ClientMessage::Attach => steady.feed.attach(),
             ClientMessage::Resize { size } => {
                 terminal.resize = Some(size);
-                // One that waits already has the old size.
-                steady.feed.wants_snapshot = true;
-                steady.feed.behind = false;
+                // Always a new one: one that waits may have the old size.
+                steady.feed.want_snapshot();
             }
             ClientMessage::SetPalette { palette } => terminal.palette = Some(palette),
             _ => return Received::Close,
@@ -195,13 +216,15 @@ impl<C> HolderState<C> {
         let Some(terminal) = self.terminal.as_mut().filter(|_| !self.ending) else {
             return Step::Stop;
         };
+        let mut snapshot = false;
+        if let Some(steady) = self.steady.as_mut().filter(|steady| !steady.closed) {
+            snapshot = mem::take(&mut steady.feed.wants_snapshot);
+            steady.feed.taking_snapshot |= snapshot;
+        }
         Step::Ready(TerminalWork {
             palette: terminal.palette.take(),
             resize: terminal.resize.take(),
-            snapshot: self
-                .steady
-                .as_ref()
-                .is_some_and(|steady| !steady.closed && steady.feed.wants_snapshot),
+            snapshot,
             child_running: self.child_running,
         })
     }

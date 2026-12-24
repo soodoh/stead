@@ -1,7 +1,7 @@
-//! What a holder decides about Steady's connection, the child's input, link shims and the
-//! exit, as plain state (ADR 0007).
+//! What a holder decides about Steady's connection, the child's input, link shims, the exit
+//! and a PTY holder's Terminal, as plain state (ADR 0007).
 //!
-//! The caller owns the sockets, the child's pipes, the process and the threads. It tells
+//! The caller owns the sockets, the child's pipes or PTY, the emulator, the process and the threads. It tells
 //! [`HolderState`] what happened, asks it what to do next, and does that. Nothing here locks,
 //! blocks on a peer or starts a thread, and the only I/O is through the [`Spool`], so a test
 //! can put events in any order.
@@ -44,7 +44,8 @@ pub(crate) struct HolderState<C> {
     /// The id of the newest Steady connection.
     last_steady: u64,
 
-    /// Every command id accepted, so that a resend is not written again.
+    /// The command ids accepted, so that a resend is not written again. A PTY holder forgets one
+    /// once Steady has acknowledged that it was written.
     seen_commands: HashSet<CommandId>,
     /// Accepted input that is still to be written to the child.
     input: VecDeque<Input>,
@@ -183,7 +184,15 @@ impl<C> HolderState<C> {
                 Received::Continue
             }
             ClientMessage::Acknowledge { seq } => {
-                match self.spool.as_mut().map(|spool| spool.acknowledge(seq)) {
+                let acknowledged = self.spool.as_mut().map(|spool| spool.acknowledge(seq));
+                if let (Some(Ok(())), Some(terminal)) = (&acknowledged, &mut self.terminal) {
+                    // Steady committed that these were written, so it never resends them. In a
+                    // Terminal every key can be an input, and their ids would add up.
+                    while let Some((_, id)) = terminal.written.pop_front_if(|(at, _)| *at <= seq) {
+                        self.seen_commands.remove(&id);
+                    }
+                }
+                match acknowledged {
                     Some(Ok(())) if self.exit_seq.is_some_and(|exit| seq >= exit) => {
                         self.ending = true;
                         Received::End
@@ -233,7 +242,7 @@ impl<C> HolderState<C> {
         if self.ending || steady.conn != conn || steady.closed {
             return Step::Stop;
         }
-        if steady.feed.failed {
+        if steady.feed.has_failed() {
             steady.closed = true;
             return Step::Close;
         }
@@ -418,17 +427,23 @@ impl<C> HolderState<C> {
 
     /// The input of this command was written to the child.
     pub fn input_written(&mut self, command_id: CommandId) {
-        let record = Record::InputWritten { command_id };
-        if self.terminal.is_some() {
-            // Not synced, because that would delay the echo of every key. Only a crash of the
-            // machine could lose the record, and the Terminal's program doesn't survive that.
-            self.append(&record);
-        } else {
+        let record = Record::InputWritten {
+            command_id: command_id.clone(),
+        };
+        if self.terminal.is_none() {
             self.append_durably(&record);
+            return;
+        }
+        // Not synced, because that would delay the echo of every key. Only a crash of the
+        // machine could lose the record, and the Terminal's program doesn't survive that.
+        if self.append(&record)
+            && let (Some(spool), Some(terminal)) = (&self.spool, &mut self.terminal)
+        {
+            terminal.written.push_back((spool.last_seq(), command_id));
         }
     }
 
-    /// The child's stdin can't be written to any more.
+    /// The child's stdin or PTY can't be written to any more.
     pub fn input_closed(&mut self) {
         self.input_open = false;
         self.input.clear();

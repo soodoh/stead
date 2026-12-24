@@ -928,6 +928,67 @@ fn a_resize_replaces_what_steady_has_not_read_yet() {
 }
 
 #[test]
+fn a_resize_during_a_snapshot_gets_a_snapshot_of_its_own() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    let resize = |columns| ClientMessage::Resize {
+        size: size(columns, 24),
+    };
+    state.steady_message(conn, resize(100));
+    let Step::Ready(first) = state.terminal_work() else {
+        panic!("the holder ended");
+    };
+    assert_eq!((first.resize, first.snapshot), (Some(size(100, 24)), true));
+    state.steady_message(conn, resize(120));
+    state.snapshot_taken(size(100, 24), true, b"100 wide".to_vec());
+
+    assert!(work(state, b"120 wide"));
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![snapshot(size(120, 24), true, b"120 wide")])
+    );
+}
+
+#[test]
+fn snapshots_of_the_same_size_dont_pile_up() {
+    let (mut holder, conn) = attached();
+    let state = &mut holder.state;
+    for _ in 0..3 {
+        state.steady_message(conn, ClientMessage::Resize { size: size(80, 24) });
+        let Step::Ready(TerminalWork { snapshot: true, .. }) = state.terminal_work() else {
+            panic!("no snapshot wanted");
+        };
+        state.snapshot_taken(size(80, 24), false, b"screen".to_vec());
+        state.terminal_output(b".");
+    }
+    assert_eq!(
+        state.next_for_steady(conn),
+        Step::Ready(vec![
+            snapshot(size(80, 24), false, b"screen"),
+            wrote(b"...")
+        ])
+    );
+}
+
+#[test]
+fn a_pty_holder_forgets_an_input_once_steady_has_committed_that_it_was_written() {
+    let mut holder = Holder::pty();
+    let conn = holder.steady();
+    let state = &mut holder.state;
+    for id in ["1", "2"] {
+        state.steady_message(conn, write_input(id));
+        assert_eq!(state.next_input(), input(id));
+        state.input_written(CommandId::new(id));
+    }
+    state.steady_message(conn, ClientMessage::Acknowledge { seq: 1 });
+    state.steady_message(conn, write_input("2"));
+    assert_eq!(state.next_input(), Step::Wait, "a resend");
+    // Steady never resends the first one, so this only shows that its id takes up no memory.
+    state.steady_message(conn, write_input("1"));
+    assert_eq!(state.next_input(), input("1"));
+}
+
+#[test]
 fn a_steady_that_falls_behind_gets_a_snapshot_once_it_has_caught_up() {
     let (mut holder, conn) = attached();
     let state = &mut holder.state;

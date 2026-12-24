@@ -107,10 +107,10 @@ mod os {
 
     /// # Safety
     ///
-    /// `T` must be the plain struct that `flavor` fills in.
+    /// `T` must be the plain struct that `flavor` fills in, for which zeroes are valid.
     unsafe fn pid_info<T>(pid: libc::pid_t, flavor: libc::c_int) -> Option<T> {
-        // SAFETY: the caller guarantees that zeroes are a valid `T`, and `info` is valid for
-        // writes of its size.
+        // SAFETY: the caller guarantees that zeroes are a valid `T` and that the flavor fits it,
+        // and `info` is valid for writes of its size.
         unsafe {
             let mut info: T = mem::zeroed();
             let size = mem::size_of::<T>() as libc::c_int;
