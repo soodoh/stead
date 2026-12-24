@@ -6,6 +6,20 @@ expression: read(file.path())
   "folds": {
     "archived": false
   },
+  "page_tabs": {
+    "usage": "cost_and_tokens"
+  },
+  "page_filters": {
+    "runs": {
+      "text": "triage",
+      "chosen": {
+        "state": [
+          "held",
+          "paused"
+        ]
+      }
+    }
+  },
   "last_project": "01ARZ3NDEKTSV4RRFFQ69G5FAV/stead",
   "last_views": {
     "all": {

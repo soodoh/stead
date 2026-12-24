@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use toml_edit::de::Deserializer;
 
 use crate::keymap::{Keymap, KeysError};
-pub use client_state::{ClientState, ClientStateFile, PendingClick, ProjectKey, View};
+pub use client_state::{ClientState, ClientStateFile, Filters, PendingClick, ProjectKey, View};
 pub use edit::Edit;
 use files::Exclusive;
 pub use files::{ClientFiles, Revision};

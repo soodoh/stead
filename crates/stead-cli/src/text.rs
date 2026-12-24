@@ -1,6 +1,8 @@
 //! Text for people, shared by the CLI's output and the TUI: names for wire values, content
 //! made safe for a terminal, and wrapping by display width.
 
+use std::ops::Range;
+
 use serde_json::Value;
 use stead_protocol::thread_log::{InterruptReason, ItemKind, ItemStatus, TurnOutcome};
 use unicode_segmentation::UnicodeSegmentation;
@@ -146,9 +148,74 @@ pub(crate) fn truncate(line: &str, width: usize) -> String {
     out
 }
 
+/// Whether `text` is a web address and nothing else, so that a browser may be given it.
+pub(crate) fn is_url(text: &str) -> bool {
+    urls(text).first() == Some(&(0..text.len()))
+}
+
+/// Where `text` has web addresses. The punctuation of the sentence around one isn't part of it.
+pub(crate) fn urls(text: &str) -> Vec<Range<usize>> {
+    let mut urls = Vec::new();
+    let mut from = 0;
+    while let Some(start) = text[from..].find("http").map(|at| from + at) {
+        let url = &text[start..];
+        let Some(scheme) = ["https://", "http://"]
+            .into_iter()
+            .find(|it| url.starts_with(it))
+        else {
+            from = start + "http".len();
+            continue;
+        };
+        let ends = |c: char| c.is_whitespace() || c.is_control() || "<>\"`".contains(c);
+        let mut url = &url[..url.find(ends).unwrap_or(url.len())];
+        while let Some(last) = url.chars().next_back() {
+            let is_open = |open: char| url.matches(open).count() >= url.matches(last).count();
+            let belongs = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' => false,
+                ')' => is_open('('),
+                ']' => is_open('['),
+                _ => true,
+            };
+            if belongs {
+                break;
+            }
+            url = &url[..url.len() - last.len_utf8()];
+        }
+        from = start + url.len().max(scheme.len());
+        if url.len() > scheme.len() {
+            urls.push(start..from);
+        }
+    }
+    urls
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{truncate, wrap};
+    use super::{is_url, truncate, urls, wrap};
+
+    #[test]
+    fn urls_leave_out_the_punctuation_around_them() {
+        let found = |text: &'static str| -> Vec<&str> {
+            urls(text).into_iter().map(|at| &text[at]).collect()
+        };
+        assert_eq!(
+            found("See https://a.dev/x?y=1#z, or (http://b.dev/c_(d)). Not http or https://."),
+            ["https://a.dev/x?y=1#z", "http://b.dev/c_(d)"]
+        );
+        assert_eq!(
+            found("[docs](https://a.dev/é/) <https://b.dev>"),
+            ["https://a.dev/é/", "https://b.dev"]
+        );
+        assert!(is_url("https://a.dev"));
+        for other in [
+            "",
+            "file:///etc/passwd",
+            "-x https://a.dev",
+            "https://a.dev x",
+        ] {
+            assert!(!is_url(other), "{other}");
+        }
+    }
 
     #[test]
     fn wrap_breaks_at_spaces_and_keeps_newlines_and_indentation() {

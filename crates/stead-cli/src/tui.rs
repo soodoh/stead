@@ -14,6 +14,7 @@ use stead_protocol::{Timestamp, Ulid};
 use crate::app::{App, AppInput, Effect, Exit, Topic};
 use crate::config::{ClientFiles, ClientStateFile, ConfigError, ConfigFile};
 use crate::connect::{Connections, EnvironmentEvent, EnvironmentName};
+use crate::opener::Opener;
 use crate::render;
 use crate::terminal_io::TerminalIo;
 
@@ -27,15 +28,31 @@ const TICK: Duration = Duration::from_millis(100);
 /// How many client state events are taken in before the screen is drawn again.
 const BATCH: usize = 1000;
 
-/// Feeds `app` one input, and carries out what it asks on `client` and `client_state`. Returns
-/// why the app is done, once it is.
-pub fn feed(
-    app: &mut App,
-    input: AppInput,
-    client: &Client,
-    client_state: &ClientStateFile,
-) -> Option<Exit> {
-    for effect in app.handle(input) {
+/// What the app's effects act on.
+#[derive(Clone, Copy)]
+pub struct Outside<'a> {
+    /// The connection to Steady.
+    pub client: &'a Client,
+    /// What this Device remembers.
+    pub client_state: &'a ClientStateFile,
+    /// Opens a web address in the user's browser.
+    pub open_url: &'a dyn Fn(&str) -> io::Result<()>,
+}
+
+/// Feeds `app` one input, and carries out what it asks. Returns why the app is done, once it is.
+pub fn feed(app: &mut App, input: AppInput, outside: Outside<'_>) -> Option<Exit> {
+    let effects = app.handle(input);
+    carry_out(app, effects, outside)
+}
+
+/// Carries out what `app` asks. Returns why the app is done, once it is.
+pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> Option<Exit> {
+    let Outside {
+        client,
+        client_state,
+        open_url,
+    } = outside;
+    for effect in effects {
         match effect {
             Effect::Request(body) => {
                 let id = client.request(body.clone());
@@ -54,6 +71,11 @@ pub fn feed(
             Effect::Remember(memory) => {
                 if let Err(error) = client_state.update(|state| memory.apply(state)) {
                     app.not_remembered(&error.to_string());
+                }
+            }
+            Effect::OpenUrl(url) => {
+                if let Err(error) = open_url(&url) {
+                    app.not_opened(&error.to_string());
                 }
             }
             Effect::Exit(exit) => return Some(exit),
@@ -96,6 +118,13 @@ pub(crate) fn run(
     // What can't be read is as good as forgotten. If it can't be written either, the app says so.
     let mut app = App::new(cwd, client_state.load().unwrap_or_default());
 
+    let opener = Opener::default();
+    let outside = Outside {
+        client,
+        client_state: &client_state,
+        open_url: &|url| opener.open(url),
+    };
+
     let _terminal_io = TerminalIo::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let size = terminal.size()?;
@@ -109,7 +138,7 @@ pub(crate) fn run(
         AppInput::Tty(Event::Resize(size.width, size.height)),
         connected,
     ] {
-        if let Some(exit) = feed(&mut app, input, client, &client_state) {
+        if let Some(exit) = feed(&mut app, input, outside) {
             return Ok(exit);
         }
     }
@@ -125,12 +154,7 @@ pub(crate) fn run(
             while event::poll(wait)? {
                 changed = true;
                 wait = Duration::ZERO;
-                if let Some(exit) = feed(
-                    &mut app,
-                    AppInput::Tty(event::read()?),
-                    client,
-                    &client_state,
-                ) {
+                if let Some(exit) = feed(&mut app, AppInput::Tty(event::read()?), outside) {
                     return Ok(exit);
                 }
             }
@@ -144,12 +168,7 @@ pub(crate) fn run(
                     }
                 };
                 changed = true;
-                if let Some(exit) = feed(
-                    &mut app,
-                    AppInput::Environment(event),
-                    client,
-                    &client_state,
-                ) {
+                if let Some(exit) = feed(&mut app, AppInput::Environment(event), outside) {
                     return Ok(exit);
                 }
                 if taken == BATCH {
@@ -160,9 +179,12 @@ pub(crate) fn run(
             if Instant::now() >= next_tick {
                 next_tick = Instant::now() + TICK;
                 changed = true;
-                feed(&mut app, tick(), client, &client_state);
+                feed(&mut app, tick(), outside);
                 if config.poll(Instant::now()) {
-                    feed(&mut app, config_input(&config), client, &client_state);
+                    feed(&mut app, config_input(&config), outside);
+                }
+                if let Some(failure) = opener.failure() {
+                    app.not_opened(&failure);
                 }
             }
         }
