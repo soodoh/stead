@@ -3725,7 +3725,7 @@ fn a_1x_compaction_that_never_wrote_its_summary_ends_its_turn() {
             set_1x_updated(&home, time);
 
             let events = home.read(&main);
-            assert_eq!(outcomes(&events[before..]), [outcome.clone()]);
+            assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
             assert_eq!(shape(&events).last().unwrap(), "turn_finished");
             assert!(!is_listed_as_being_written(&home, &main));
             check_home(&home.reader());
@@ -3841,7 +3841,7 @@ fn a_1x_compaction_the_user_asked_for_opens_no_turn_and_leaves_an_earlier_one_as
                 1
             );
             assert_eq!(texts(&events[before..]), ["step"]);
-            assert_eq!(outcomes(&events[before..]), [outcome.clone()]);
+            assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
             assert!(!is_listed_as_being_written(&home, &main));
             check_home(&home.reader());
         }
