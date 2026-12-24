@@ -335,14 +335,16 @@ fn queries_are_answered_with_steadys_palette_and_no_client_attached() {
 #[test]
 fn a_program_that_asks_is_told_about_a_resize() {
     let holder = Holder::run(&format!(
-        "stty raw -echo; {}; sleep 60",
-        ask("\\033[?2048hready", 't', "size")
+        "stty raw -echo; {}; {}; sleep 60",
+        ask("\\033[?2048h", 't', "first"),
+        ask("ready", 't', "resized"),
     ));
     let mut client = holder.connect();
     client.attach();
     client.until_shown("ready");
+    assert_eq!(holder.file("first"), "\x1b[48;24;80;0;0t");
     client.holder.resize(size(100, 30)).unwrap();
-    assert_eq!(holder.file("size"), "\x1b[48;30;100;0;0t");
+    assert_eq!(holder.file("resized"), "\x1b[48;30;100;0;0t");
 }
 
 #[test]
