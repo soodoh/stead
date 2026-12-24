@@ -13,7 +13,7 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use common::pty::Pty;
-use common::{FakeSteady, Scratch, write_script};
+use common::{FakeSteady, Scratch, wait_for, write_script};
 use serde_json::{Value, json};
 use stead_cli::build;
 use stead_cli::editor::{
@@ -342,7 +342,6 @@ fn cas_editor_handles_unchanged_conflict_invalid_permissions_and_abort() {
         name: "store".to_owned(),
         extension: "json".to_owned(),
         comment_prefix: None,
-        editor: None,
     };
     let mut calls = 0;
     let outcome = run_cas_edit(&mut target, &options, |path, note: Option<&ReopenNote>| {
@@ -407,6 +406,20 @@ fn device_config_schema_get_set_and_edit_work_without_steady() {
     .unwrap();
     assert_exit(&out, 0);
     assert_eq!(json_of(&out), json!(true));
+
+    // Unset Option fields report exit 1 instead of null with exit 0.
+    let out = offline_command(&scratch, &["config", "--device", "get", "keys.prefix"])
+        .output()
+        .unwrap();
+    assert_exit(&out, 1);
+    let out = offline_command(
+        &scratch,
+        &["config", "--device", "get", "--json", "keys.prefix"],
+    )
+    .output()
+    .unwrap();
+    assert_exit(&out, 1);
+    assert_eq!(json_of(&out), json!(null));
 
     // Reject incompatible flags.
     let out = offline_command(
@@ -659,11 +672,14 @@ fn env_config_commands_handle_schema_scopes_sensitivity_and_conflicts() {
     assert_exit(&out, 1);
     assert_eq!(json_of(&out), json!(null));
 
-    // Plain literal in x-sensitive setting is redacted on get.
+    // Plain literal in x-sensitive setting (scalar or table) is redacted on get.
     let out = world.stead(&["config", "get", "usage.api_keys.openai"]);
     assert_exit(&out, 0);
     assert_eq!(stdout(&out), "<redacted>\n");
     assert!(!stdout(&out).contains("literal-secret"));
+    let out = world.stead(&["config", "get", "--json", "usage.api_keys"]);
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({ "openai": "<redacted>" }));
 
     // Env-only key refused for --project; unknown key refused.
     assert_exit(
@@ -703,11 +719,25 @@ fn env_config_commands_handle_schema_scopes_sensitivity_and_conflicts() {
             }]
     )));
 
-    // Sensitive set does not echo the secret value.
+    // Sensitive set does not echo the secret value (scalar or nested in a table).
     let out = world.stead(&["config", "set", "usage.api_keys.openai", "sk-never-echo"]);
     assert_exit(&out, 0);
     assert!(!stdout(&out).contains("sk-never-echo"));
     assert!(!stderr(&out).contains("sk-never-echo"));
+    let out = world.stead(&[
+        "config",
+        "set",
+        "--json",
+        "usage.api_keys",
+        r#"{"openai":"sk-table-secret","ref":{"secret":"keep-ref"}}"#,
+    ]);
+    assert_exit(&out, 0);
+    let shown = json_of(&out);
+    assert_eq!(
+        shown["value"],
+        json!({ "openai": "<redacted>", "ref": { "secret": "keep-ref" } })
+    );
+    assert!(!stdout(&out).contains("sk-table-secret"));
 
     // Edit reopens on conflict (mentioning secret store caveat) and on invalid_settings.
     state.lock().unwrap().3 = true;
@@ -783,13 +813,22 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
             RequestBody::SecretList => Some(Outcome::Result(ResponseBody::SecretList {
                 names: store.keys().cloned().collect(),
             })),
-            RequestBody::SecretRemove { name } => match store.remove(name) {
-                Some(_) => Some(Outcome::Result(ResponseBody::SecretRemoved)),
-                None => Some(Outcome::Error(RequestError {
-                    code: ErrorCode::UnknownSecret,
-                    message: "there is no such secret".to_owned(),
-                })),
-            },
+            RequestBody::SecretRemove { name } => {
+                if name.starts_with("steady.") {
+                    return Some(Outcome::Error(RequestError {
+                        code: ErrorCode::InvalidSecret,
+                        message: "names that start with `steady.` are for Steady's own secrets"
+                            .to_owned(),
+                    }));
+                }
+                match store.remove(name) {
+                    Some(_) => Some(Outcome::Result(ResponseBody::SecretRemoved)),
+                    None => Some(Outcome::Error(RequestError {
+                        code: ErrorCode::UnknownSecret,
+                        message: "there is no such secret".to_owned(),
+                    })),
+                }
+            }
             _ => None,
         }
     });
@@ -819,6 +858,18 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
         secrets.lock().unwrap().get("tty-key").unwrap(),
         "super-hidden-token"
     );
+
+    // Interrupting the hidden prompt with SIGINT restores terminal echo.
+    let mut pty = Pty::spawn(world.command(&["secret", "set", "interrupted"]), false);
+    pty.wait_until_shown("Secret value for 'interrupted':");
+    assert!(
+        wait_for(|| (!pty.is_cooked()).then_some(())).is_some(),
+        "echo was never disabled"
+    );
+    pty.interrupt();
+    let status = pty.wait();
+    assert!(!status.success());
+    assert!(pty.is_cooked());
 
     // List and rm.
     let out = world.stead(&["secret", "list", "--json"]);
@@ -854,6 +905,11 @@ fn secret_set_list_rm_work_with_stdin_and_hidden_tty_prompt() {
         &world.stead_with_stdin(&["secret", "set", "big"], &too_long),
         2,
     );
+    // Multi-byte UTF-8 input cut by the read limit still reports length error, not UTF-8 error.
+    let multibyte = "é".repeat(MAX_SECRET_LEN);
+    let out = world.stead_with_stdin(&["secret", "set", "big-utf8"], multibyte.as_bytes());
+    assert_exit(&out, 2);
+    assert!(stderr(&out).contains("longer than"), "{}", stderr(&out));
     assert!(world.bodies().iter().any(|body| matches!(
         body,
         RequestBody::SecretSet { name, value }

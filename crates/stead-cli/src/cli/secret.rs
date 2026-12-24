@@ -3,6 +3,7 @@
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::mem;
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use clap::Subcommand;
 use serde_json::json;
@@ -11,7 +12,7 @@ use stead_protocol::settings::{
     MAX_SECRET_LEN, MAX_SECRET_NAME_LEN, RESERVED_SECRET_PREFIX, SecretText,
 };
 
-use super::link::{Failure, Link};
+use super::link::{Failure, Link, report_outcome, unexpected_response, write_line};
 use super::{Cli, ExitStatus};
 
 /// Verbs for Steady's secret store.
@@ -53,7 +54,7 @@ pub(super) fn run(
             else {
                 return Err(unexpected_response());
             };
-            report(
+            report_outcome(
                 cli,
                 stdout,
                 &json!({ "name": name }),
@@ -78,13 +79,12 @@ pub(super) fn run(
             Ok(ExitStatus::Ok)
         }
         SecretCommand::Rm { name } => {
-            check_name(name)?;
             let ResponseBody::SecretRemoved =
                 link.call(RequestBody::SecretRemove { name: name.clone() }, |_| {})?
             else {
                 return Err(unexpected_response());
             };
-            report(
+            report_outcome(
                 cli,
                 stdout,
                 &json!({ "name": name }),
@@ -114,6 +114,9 @@ fn check_name(name: &str) -> Result<(), Failure> {
 }
 
 fn read_secret_value(name: &str) -> Result<SecretText, Failure> {
+    // Allow room for MAX_SECRET_LEN plus a trailing CRLF, plus one sentinel byte so oversized
+    // input is rejected as too long rather than failing UTF-8 decoding at a cut code point.
+    let limit = MAX_SECRET_LEN + 3;
     let stdin = io::stdin();
     let raw = if stdin.is_terminal() {
         let mut stderr = io::stderr();
@@ -121,11 +124,7 @@ fn read_secret_value(name: &str) -> Result<SecretText, Failure> {
         let _ = stderr.flush();
         let _echo = EchoGuard::disable(stdin.as_raw_fd())?;
         let mut line = Vec::new();
-        // Allow room for the max secret length plus a trailing CRLF.
-        let read = stdin
-            .lock()
-            .take((MAX_SECRET_LEN + 3) as u64)
-            .read_until(b'\n', &mut line);
+        let read = stdin.lock().take(limit as u64).read_until(b'\n', &mut line);
         drop(_echo);
         let _ = writeln!(stderr);
         let _ = stderr.flush();
@@ -135,12 +134,15 @@ fn read_secret_value(name: &str) -> Result<SecretText, Failure> {
         let mut bytes = Vec::new();
         stdin
             .lock()
-            .take((MAX_SECRET_LEN + 3) as u64)
+            .take(limit as u64)
             .read_to_end(&mut bytes)
             .map_err(|error| Failure::request(format!("can't read secret value: {error}")))?;
         bytes
     };
 
+    if raw.len() >= limit {
+        return Err(too_long_or_empty());
+    }
     let mut text = String::from_utf8(raw)
         .map_err(|_| Failure::request("the secret value is not valid UTF-8"))?;
     if text.ends_with('\n') {
@@ -150,23 +152,52 @@ fn read_secret_value(name: &str) -> Result<SecretText, Failure> {
         }
     }
     if text.is_empty() || text.len() > MAX_SECRET_LEN {
-        return Err(Failure::request(format!(
-            "a secret can't be empty or longer than {MAX_SECRET_LEN} bytes"
-        )));
+        return Err(too_long_or_empty());
     }
     Ok(SecretText(text))
 }
 
-/// Disables terminal echo on `fd` and restores the original `termios` on drop.
+fn too_long_or_empty() -> Failure {
+    Failure::request(format!(
+        "a secret can't be empty or longer than {MAX_SECRET_LEN} bytes"
+    ))
+}
+
+/// Signal-safe storage so `SIGINT`/`SIGTERM` restore terminal echo before exiting.
+static ECHO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ECHO_FD: AtomicI32 = AtomicI32::new(-1);
+static mut SAVED_TERMIOS: libc::termios = unsafe { mem::zeroed() };
+
+extern "C" fn restore_echo_on_signal(signal: libc::c_int) {
+    if ECHO_ACTIVE.swap(false, Ordering::AcqRel) {
+        let fd = ECHO_FD.load(Ordering::Acquire);
+        // SAFETY: `SAVED_TERMIOS` was written before `ECHO_ACTIVE` became true and `tcsetattr` is
+        // async-signal-safe per POSIX.
+        unsafe {
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const SAVED_TERMIOS);
+        }
+    }
+    // SAFETY: restoring the default handler and re-raising terminates with the original signal.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::kill(libc::getpid(), signal);
+    }
+}
+
+/// Disables terminal echo on `fd` and restores the original `termios` on drop or termination
+/// signal.
 struct EchoGuard {
     fd: RawFd,
     original: libc::termios,
+    prev_int: libc::sighandler_t,
+    prev_term: libc::sighandler_t,
 }
 
 impl EchoGuard {
     fn disable(fd: RawFd) -> Result<Self, Failure> {
         // SAFETY: `termios` is plain data where zeroing is valid; `tcgetattr` initializes it on
-        // success and `tcsetattr` reads it back unchanged except with `ECHO` cleared.
+        // success, and `SAVED_TERMIOS` is written before `ECHO_ACTIVE` or the signal handlers are
+        // armed.
         unsafe {
             let mut original: libc::termios = mem::zeroed();
             if libc::tcgetattr(fd, &mut original) != 0 {
@@ -175,51 +206,43 @@ impl EchoGuard {
                     io::Error::last_os_error()
                 )));
             }
+            SAVED_TERMIOS = original;
+            ECHO_FD.store(fd, Ordering::Release);
+            ECHO_ACTIVE.store(true, Ordering::Release);
+            let handler = restore_echo_on_signal as *const () as libc::sighandler_t;
+            let prev_int = libc::signal(libc::SIGINT, handler);
+            let prev_term = libc::signal(libc::SIGTERM, handler);
+
             let mut hidden = original;
             hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
             if libc::tcsetattr(fd, libc::TCSANOW, &hidden) != 0 {
+                let error = io::Error::last_os_error();
+                ECHO_ACTIVE.store(false, Ordering::Release);
+                libc::signal(libc::SIGINT, prev_int);
+                libc::signal(libc::SIGTERM, prev_term);
                 return Err(Failure::request(format!(
-                    "can't disable terminal echo: {}",
-                    io::Error::last_os_error()
+                    "can't disable terminal echo: {error}"
                 )));
             }
-            Ok(Self { fd, original })
+            Ok(Self {
+                fd,
+                original,
+                prev_int,
+                prev_term,
+            })
         }
     }
 }
 
 impl Drop for EchoGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.original` came from a successful `tcgetattr` on `self.fd`.
+        // SAFETY: `self.original` and the previous signal handlers were captured during `disable`.
         unsafe {
-            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            if ECHO_ACTIVE.swap(false, Ordering::AcqRel) {
+                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            }
+            libc::signal(libc::SIGINT, self.prev_int);
+            libc::signal(libc::SIGTERM, self.prev_term);
         }
     }
-}
-
-fn report(
-    cli: &Cli,
-    stdout: &mut impl Write,
-    json_value: &serde_json::Value,
-    plain: &str,
-) -> Result<(), Failure> {
-    if cli.json {
-        write_line(stdout, &json_value.to_string())
-    } else if cli.quiet {
-        Ok(())
-    } else {
-        write_line(stdout, plain)
-    }
-}
-
-fn write_line(stdout: &mut impl Write, line: &str) -> Result<(), Failure> {
-    stdout
-        .write_all(line.as_bytes())
-        .and_then(|()| stdout.write_all(b"\n"))
-        .and_then(|()| stdout.flush())
-        .map_err(|error| Failure::output(&error))
-}
-
-fn unexpected_response() -> Failure {
-    Failure::request("Steady answered with something this stead doesn't expect")
 }

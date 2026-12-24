@@ -80,7 +80,7 @@ pub struct ReopenNote {
     pub previous_draft: Option<PathBuf>,
 }
 
-/// Options controlling the temp file, inline note formatting, and editor command.
+/// Options controlling the temp file and inline note formatting.
 #[derive(Clone, Debug)]
 pub struct EditorOptions {
     /// File name stem shown in the editor (for example `"steady"` or `"config"`).
@@ -92,8 +92,6 @@ pub struct EditorOptions {
     /// When `None`, no banner is inserted into the temp file; instead the [`ReopenNote`] is
     /// handed to the editor runner callback (or printed to stderr by [`edit_with_editor`]).
     pub comment_prefix: Option<String>,
-    /// Explicit editor command overriding `$EDITOR` and `$VISUAL`.
-    pub editor: Option<String>,
 }
 
 impl EditorOptions {
@@ -103,7 +101,6 @@ impl EditorOptions {
             name: name.into(),
             extension: "toml".to_owned(),
             comment_prefix: Some("# ".to_owned()),
-            editor: None,
         }
     }
 }
@@ -178,6 +175,8 @@ pub fn spawn_editor(editor: &str, file: &Path) -> io::Result<ExitStatus> {
         command.arg(file);
         command
     } else {
+        // `$EDITOR` is user-controlled (as in git) and may include flags such as `code --wait`;
+        // `file` is passed as `$1` so its path is never interpreted by the shell.
         let mut command = Command::new("sh");
         command
             .arg("-c")
@@ -189,16 +188,22 @@ pub fn spawn_editor(editor: &str, file: &Path) -> io::Result<ExitStatus> {
     command.status()
 }
 
+impl NoteKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Conflict => "Conflict",
+            Self::Invalid => "Invalid",
+        }
+    }
+}
+
 /// Opens `target` in the resolved `$EDITOR` with compare-and-swap retry on conflict or invalid
 /// content.
 pub fn edit_with_editor<T: CasTarget>(
     target: &mut T,
     options: &EditorOptions,
 ) -> Result<EditOutcome<T::Revision>, EditorError> {
-    let editor = options
-        .editor
-        .clone()
-        .unwrap_or_else(|| resolve_editor(|name| std::env::var_os(name)));
+    let editor = resolve_editor(|name| std::env::var_os(name));
     run_cas_edit(target, options, |path, note| {
         if options.comment_prefix.is_none()
             && let Some(note) = note
@@ -302,10 +307,7 @@ pub fn run_cas_edit<T: CasTarget>(
 
 fn render_banner(prefix: &str, note: &ReopenNote) -> String {
     let mut out = String::new();
-    let label = match note.kind {
-        NoteKind::Conflict => "Conflict",
-        NoteKind::Invalid => "Invalid",
-    };
+    let label = note.kind.label();
     for (index, line) in note.message.lines().enumerate() {
         if index == 0 {
             out.push_str(prefix);
@@ -337,11 +339,7 @@ fn render_banner(prefix: &str, note: &ReopenNote) -> String {
 }
 
 fn print_note(out: &mut impl Write, note: &ReopenNote) {
-    let label = match note.kind {
-        NoteKind::Conflict => "Conflict",
-        NoteKind::Invalid => "Invalid",
-    };
-    let _ = writeln!(out, "stead: {label}: {}", note.message);
+    let _ = writeln!(out, "stead: {}: {}", note.kind.label(), note.message);
     if let Some(prev) = &note.previous_draft {
         let _ = writeln!(out, "stead: previous edit saved to {}", prev.display());
     }

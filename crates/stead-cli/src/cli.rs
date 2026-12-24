@@ -181,15 +181,7 @@ pub fn run_parsed(
             let _ = writeln!(stderr, "stead: --device cannot be combined with --env");
             return ExitStatus::UsageOrRequestError;
         }
-        return match config::run_device(args, cli, stdout) {
-            Ok(status) => status,
-            Err(failure) => {
-                if let Some(message) = &failure.message {
-                    let _ = writeln!(stderr, "{message}");
-                }
-                failure.status
-            }
-        };
+        return finish(config::run_device(args, cli, stdout), stderr);
     }
 
     let target = cli.target_environment();
@@ -213,7 +205,11 @@ pub fn run_parsed(
     if !cli.auto_start_policy().allows_auto_start() {
         local_config.auto_start = AutoStartPolicy::NoAutoStart;
     }
-    match connect_and_run(cli, local_config, stdout) {
+    finish(connect_and_run(cli, local_config, stdout), stderr)
+}
+
+fn finish(result: Result<ExitStatus, Failure>, stderr: &mut impl Write) -> ExitStatus {
+    match result {
         Ok(status) => status,
         Err(failure) => {
             if let Some(message) = &failure.message {

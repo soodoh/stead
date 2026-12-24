@@ -10,12 +10,15 @@ use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 use stead_protocol::settings::{SettingsEdit, SettingsRevision, SettingsScope};
 use toml_edit::{Document, Item, Value as TomlValue};
 
-use super::link::{Failure, Link};
+use super::link::{Failure, Link, unexpected_response, write_line};
 use super::{Cli, ExitStatus, thread};
 use crate::config::{self, ClientFiles, ConfigFile, Edit, EditError, Revision};
 use crate::editor::{
     CasTarget, EditOutcome, EditorError, EditorOptions, SubmitResult, edit_with_editor,
 };
+
+const SECRET_STORE_CAVEAT: &str =
+    "(If the edit included a credential literal, it may already be in the secret store.)";
 
 /// Arguments for `stead config`.
 #[derive(Clone, Debug, PartialEq, Eq, Args)]
@@ -82,6 +85,7 @@ pub(super) fn run_device(
             let schema = config::schema().to_value();
             let lookup = schema_lookup(&schema, &segments, false);
             let value = match lookup_json(&effective, &segments) {
+                Some(Json::Null) => return report_unset(cli, stdout, key),
                 Some(value) => value.clone(),
                 None => {
                     let (_, raw) = file.read_text().map_err(|error| {
@@ -92,15 +96,7 @@ pub(super) fn run_device(
                     })?;
                     match lookup_toml_json(doc.as_item(), &segments) {
                         Some(value) => value,
-                        None => match lookup.as_ref().and_then(|info| info.default.clone()) {
-                            Some(default) => default,
-                            None if lookup.is_some() => {
-                                return report_unset(cli, stdout, key);
-                            }
-                            None => {
-                                return Err(Failure::request(format!("unknown setting `{key}`")));
-                            }
-                        },
+                        None => return missing_or_default(cli, stdout, key, lookup.as_ref()),
                     }
                 }
             };
@@ -125,7 +121,15 @@ pub(super) fn run_device(
             let mut file = ConfigFile::open(files.config);
             file.edit(file.revision(), &[Edit::set(segments, toml_value)])
                 .map_err(|error| Failure::request(error.to_string()))?;
-            report_set(cli, stdout, key, &json_value, None, false)?;
+            report_set(
+                cli,
+                stdout,
+                key,
+                &json_value,
+                SetTarget::Device,
+                &schema,
+                None,
+            )?;
             Ok(ExitStatus::Ok)
         }
         ConfigAction::Edit => {
@@ -165,24 +169,16 @@ pub(super) fn run_env(
                 .map_err(|error| Failure::request(format!("steady.toml is invalid: {error}")))?;
             let project_path = project.as_deref().map(thread::absolute).transpose()?;
             let (lookup, raw_value) = if let Some(repo_path) = &project_path {
-                let info = schema_lookup(&schema, &segments, true);
-                if info.is_none() {
-                    if schema_lookup(&schema, &segments, false).is_some() {
-                        return Err(Failure::request(format!(
-                            "`{key}` is not a Project setting"
-                        )));
-                    }
-                    return Err(Failure::request(format!("unknown setting `{key}`")));
-                }
+                let info = require_schema_key(&schema, &segments, key, true)?;
                 let mut project_path_segments = vec!["projects".to_owned(), repo_path.clone()];
                 project_path_segments.extend(segments.iter().cloned());
                 let overridden = lookup_toml_json(doc.as_item(), &project_path_segments);
                 let value = match overridden {
                     Some(value) => Some(value),
-                    None if info.as_ref().is_some_and(|i| i.project_only) => None,
+                    None if info.project_only => None,
                     None => lookup_toml_json(doc.as_item(), &segments),
                 };
-                (info, value)
+                (Some(info), value)
             } else {
                 let info = schema_lookup(&schema, &segments, false);
                 let value = lookup_toml_json(doc.as_item(), &segments);
@@ -191,17 +187,11 @@ pub(super) fn run_env(
 
             let value = match raw_value {
                 Some(value) => value,
-                None => match lookup.as_ref().and_then(|info| info.default.clone()) {
-                    Some(default) => default,
-                    None if lookup.is_some() => return report_unset(cli, stdout, key),
-                    None => return Err(Failure::request(format!("unknown setting `{key}`"))),
-                },
+                None => return missing_or_default(cli, stdout, key, lookup.as_ref()),
             };
-            let sensitive = lookup.as_ref().is_some_and(|info| info.sensitive);
-            let value = if sensitive && value.is_string() {
-                Json::String("<redacted>".to_owned())
-            } else {
-                value
+            let value = match &lookup {
+                Some(info) => redact_value(&schema, &info.node, &value, info.sensitive),
+                None => value,
             };
             print_value(stdout, cli.json, &value)?;
             Ok(ExitStatus::Ok)
@@ -214,15 +204,7 @@ pub(super) fn run_env(
             let segments = parse_key(key)?;
             let schema = fetch_schema(link)?;
             let project_path = project.as_deref().map(thread::absolute).transpose()?;
-            let lookup = schema_lookup(&schema, &segments, project_path.is_some());
-            let Some(info) = lookup else {
-                if project_path.is_some() && schema_lookup(&schema, &segments, false).is_some() {
-                    return Err(Failure::request(format!(
-                        "`{key}` is not a Project setting"
-                    )));
-                }
-                return Err(Failure::request(format!("unknown setting `{key}`")));
-            };
+            let info = require_schema_key(&schema, &segments, key, project_path.is_some())?;
             let json_value = parse_value(value)?;
             let scope = match &project_path {
                 Some(repo_path) => SettingsScope::Project {
@@ -242,17 +224,12 @@ pub(super) fn run_env(
             let outcome = link.request_outcome(body, |_| {})?;
             let revision = match outcome {
                 Outcome::Result(ResponseBody::SettingsWritten { revision }) => revision,
-                Outcome::Result(_) => {
-                    return Err(Failure::request(
-                        "Steady answered with something this stead doesn't expect",
-                    ));
-                }
+                Outcome::Result(_) => return Err(unexpected_response()),
                 Outcome::Error(error) => {
                     let message = match error.code {
-                        ErrorCode::SettingsConflict | ErrorCode::SettingsFileFailed => format!(
-                            "{} (If the edit included a credential literal, it may already be in the secret store.)",
-                            error.message
-                        ),
+                        ErrorCode::SettingsConflict | ErrorCode::SettingsFileFailed => {
+                            format!("{} {SECRET_STORE_CAVEAT}", error.message)
+                        }
                         _ => error.message,
                     };
                     return Err(Failure::request(message));
@@ -263,8 +240,12 @@ pub(super) fn run_env(
                 stdout,
                 key,
                 &json_value,
-                Some((project_path.as_deref(), &revision)),
-                info.sensitive,
+                SetTarget::Env {
+                    project: project_path.as_deref(),
+                    revision: &revision,
+                },
+                &schema,
+                Some(&info),
             )?;
             Ok(ExitStatus::Ok)
         }
@@ -357,20 +338,17 @@ impl CasTarget for EnvSettingsTarget<'_, '_> {
                 Ok(SubmitResult::Saved(revision))
             }
             Outcome::Result(_) => Err(EditorError::Target(
-                "Steady answered with something this stead doesn't expect".to_owned(),
+                unexpected_response().message.unwrap_or_default(),
             )),
             Outcome::Error(error) => match error.code {
                 ErrorCode::SettingsConflict => Ok(SubmitResult::Conflict {
-                    message: format!(
-                        "{} (If the edit included a credential literal, it may already be in the secret store.)",
-                        error.message
-                    ),
+                    message: format!("{} {SECRET_STORE_CAVEAT}", error.message),
                 }),
                 ErrorCode::InvalidSettings => Ok(SubmitResult::Invalid {
                     message: error.message,
                 }),
                 ErrorCode::SettingsFileFailed => Err(EditorError::Target(format!(
-                    "{} (If the edit included a credential literal, it may already be in the secret store.)",
+                    "{} {SECRET_STORE_CAVEAT}",
                     error.message
                 ))),
                 _ => Err(EditorError::Target(error.message)),
@@ -382,9 +360,7 @@ impl CasTarget for EnvSettingsTarget<'_, '_> {
 fn fetch_schema(link: &mut Link<'_>) -> Result<Json, Failure> {
     let ResponseBody::SettingsSchema { schema } = link.call(RequestBody::SettingsSchema, |_| {})?
     else {
-        return Err(Failure::request(
-            "Steady answered with something this stead doesn't expect",
-        ));
+        return Err(unexpected_response());
     };
     Ok(schema)
 }
@@ -393,9 +369,7 @@ fn fetch_text(link: &mut Link<'_>) -> Result<(SettingsRevision, String), Failure
     let ResponseBody::SettingsText { revision, text } =
         link.call(RequestBody::SettingsText, |_| {})?
     else {
-        return Err(Failure::request(
-            "Steady answered with something this stead doesn't expect",
-        ));
+        return Err(unexpected_response());
     };
     Ok((revision, text))
 }
@@ -535,9 +509,74 @@ fn lookup_toml_json(root: &Item, segments: &[String]) -> Option<Json> {
 }
 
 struct SchemaKeyInfo {
+    node: Json,
     default: Option<Json>,
     sensitive: bool,
     project_only: bool,
+}
+
+fn require_schema_key(
+    schema: &Json,
+    segments: &[String],
+    key: &str,
+    project_scope: bool,
+) -> Result<SchemaKeyInfo, Failure> {
+    if let Some(info) = schema_lookup(schema, segments, project_scope) {
+        return Ok(info);
+    }
+    if project_scope && schema_lookup(schema, segments, false).is_some() {
+        return Err(Failure::request(format!(
+            "`{key}` is not a Project setting"
+        )));
+    }
+    Err(Failure::request(format!("unknown setting `{key}`")))
+}
+
+fn missing_or_default(
+    cli: &Cli,
+    stdout: &mut impl Write,
+    key: &str,
+    lookup: Option<&SchemaKeyInfo>,
+) -> Result<ExitStatus, Failure> {
+    match lookup.and_then(|info| info.default.clone()) {
+        Some(default) => {
+            print_value(stdout, cli.json, &default)?;
+            Ok(ExitStatus::Ok)
+        }
+        None if lookup.is_some() => report_unset(cli, stdout, key),
+        None => Err(Failure::request(format!("unknown setting `{key}`"))),
+    }
+}
+
+fn is_secret_reference(map: &Map<String, Json>) -> bool {
+    map.len() == 1
+        && (map.get("secret").is_some_and(Json::is_string)
+            || map.get("env").is_some_and(Json::is_string))
+}
+
+fn redact_value(root: &Json, node: &Json, value: &Json, inherited_sensitive: bool) -> Json {
+    let node = resolve_ref(root, node);
+    let sensitive =
+        inherited_sensitive || node.get("x-sensitive").and_then(Json::as_bool) == Some(true);
+    match value {
+        Json::String(_) if sensitive => Json::String("<redacted>".to_owned()),
+        Json::Object(map) => {
+            if sensitive && is_secret_reference(map) {
+                return value.clone();
+            }
+            let mut out = Map::new();
+            for (k, v) in map {
+                let child = node
+                    .get("properties")
+                    .and_then(|p| p.get(k))
+                    .or_else(|| node.get("additionalProperties").filter(|a| a.is_object()))
+                    .unwrap_or(node);
+                out.insert(k.clone(), redact_value(root, child, v, sensitive));
+            }
+            Json::Object(out)
+        }
+        other => other.clone(),
+    }
 }
 
 fn schema_lookup(root: &Json, segments: &[String], project_scope: bool) -> Option<SchemaKeyInfo> {
@@ -589,6 +628,7 @@ fn schema_walk(
     let default = node.get("default").or(inherited_default);
     let Some((first, rest)) = segments.split_first() else {
         return Some(SchemaKeyInfo {
+            node: node.clone(),
             default: default.cloned(),
             sensitive,
             project_only,
@@ -621,6 +661,7 @@ fn schema_walk(
         }
         if additional.as_bool() == Some(true) {
             return Some(SchemaKeyInfo {
+                node: additional.clone(),
                 default: next_default.and_then(|d| lookup_json(d, rest)).cloned(),
                 sensitive,
                 project_only,
@@ -659,25 +700,33 @@ fn report_unset(cli: &Cli, stdout: &mut impl Write, key: &str) -> Result<ExitSta
     }
 }
 
+enum SetTarget<'a> {
+    Device,
+    Env {
+        project: Option<&'a str>,
+        revision: &'a SettingsRevision,
+    },
+}
+
 fn report_set(
     cli: &Cli,
     stdout: &mut impl Write,
     key: &str,
     value: &Json,
-    env: Option<(Option<&str>, &SettingsRevision)>,
-    sensitive: bool,
+    target: SetTarget<'_>,
+    schema: &Json,
+    info: Option<&SchemaKeyInfo>,
 ) -> Result<(), Failure> {
+    let shown = match info {
+        Some(info) => redact_value(schema, &info.node, value, info.sensitive),
+        None => value.clone(),
+    };
+    let hidden_scalar = info.is_some_and(|i| i.sensitive) && value.is_string();
     if cli.json {
         let mut obj = Map::new();
         obj.insert("key".to_owned(), Json::String(key.to_owned()));
-        if !sensitive {
-            obj.insert("value".to_owned(), value.clone());
-        } else if value.is_object() {
-            obj.insert("value".to_owned(), value.clone());
-        } else {
-            obj.insert("value".to_owned(), Json::String("<redacted>".to_owned()));
-        }
-        if let Some((project, revision)) = env {
+        obj.insert("value".to_owned(), shown);
+        if let SetTarget::Env { project, revision } = target {
             if let Some(project) = project {
                 obj.insert("project".to_owned(), Json::String(project.to_owned()));
             }
@@ -686,10 +735,10 @@ fn report_set(
         write_line(stdout, &Json::Object(obj).to_string())
     } else if cli.quiet {
         Ok(())
-    } else if sensitive && !value.is_object() {
+    } else if hidden_scalar {
         write_line(stdout, &format!("set {key}"))
     } else {
-        write_line(stdout, &format!("set {key} = {}", format_plain(value)))
+        write_line(stdout, &format!("set {key} = {}", format_plain(&shown)))
     }
 }
 
@@ -734,12 +783,4 @@ fn format_plain(value: &Json) -> String {
         Json::String(text) => text.clone(),
         other => other.to_string(),
     }
-}
-
-fn write_line(stdout: &mut impl Write, line: &str) -> Result<(), Failure> {
-    stdout
-        .write_all(line.as_bytes())
-        .and_then(|()| stdout.write_all(b"\n"))
-        .and_then(|()| stdout.flush())
-        .map_err(|error| Failure::output(&error))
 }
