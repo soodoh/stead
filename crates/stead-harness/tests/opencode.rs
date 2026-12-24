@@ -3216,8 +3216,8 @@ fn a_1x_turn_that_the_user_stopped_during_a_retry_wait_ends_at_the_next_prompt()
 
 #[test]
 fn a_1x_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
-    // The second prompt is one sent while the step ran, which the compaction then replays.
-    for queued in [false, true] {
+    // With and without a prompt sent while the step ran, which the compaction then replays.
+    for sent_meanwhile in [false, true] {
         let home = Home::recorded(V1);
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
@@ -3225,9 +3225,15 @@ fn a_1x_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
         say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
         end_without_finish_in_1x(&home, &main, "overflowed", time + 1);
         let mut prompts = vec!["first"];
-        if queued {
-            say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
-            prompts.push("queued");
+        if sent_meanwhile {
+            say_in_1x(
+                &home,
+                &main,
+                "meanwhile",
+                time + 2,
+                &json!({"role": "user"}),
+            );
+            prompts.push("meanwhile");
         }
         // What 1.x writes to compact the session before it goes on.
         let part = json!({"type": "compaction", "auto": true, "overflow": true});
@@ -3241,7 +3247,13 @@ fn a_1x_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
             "time": {"created": time + 11, "completed": time + 12},
         });
         say_in_1x(&home, &main, "summary", time + 11, &summary);
-        say_in_1x(&home, &main, "replayed", time + 13, &json!({"role": "user"}));
+        say_in_1x(
+            &home,
+            &main,
+            "replayed",
+            time + 13,
+            &json!({"role": "user"}),
+        );
         set_1x_updated(&home, time);
         prompts.push("replayed");
         assert_eq!(outcomes(&home.read(&main)[before..]), []);
@@ -3264,11 +3276,17 @@ fn a_1x_prompt_sent_during_a_step_without_a_finish_that_a_later_step_answers_sta
     let time = now();
     say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
     end_without_finish_in_1x(&home, &main, "unfinished", time + 1);
-    say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
+    say_in_1x(
+        &home,
+        &main,
+        "meanwhile",
+        time + 2,
+        &json!({"role": "user"}),
+    );
     answer_in_1x(&home, &main, "answer", time + 10);
 
     let events = home.read(&main);
-    assert_eq!(prompts_by_turn(&events[before..]), [["first", "queued"]]);
+    assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
     assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
     check_home(&home.reader());
 }
@@ -3282,7 +3300,13 @@ fn a_1x_prompt_sent_during_a_retry_wait_that_the_user_stopped_stays_in_a_finishe
     say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
     end_without_finish_in_1x(&home, &main, "stopped", time + 1);
     // The prompt only joined the run that the stop then ended.
-    say_in_1x(&home, &main, "meanwhile", time + 2, &json!({"role": "user"}));
+    say_in_1x(
+        &home,
+        &main,
+        "meanwhile",
+        time + 2,
+        &json!({"role": "user"}),
+    );
     set_1x_updated(&home, time);
 
     let events = home.read(&main);

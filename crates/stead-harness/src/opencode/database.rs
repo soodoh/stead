@@ -75,7 +75,7 @@ pub(super) enum Body {
     Subtask,
     /// What 1.x writes to compact a session after a step overflowed the model's context, before
     /// its run goes on. It has no event.
-    Overflow,
+    OverflowCompaction,
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -108,8 +108,10 @@ pub(super) struct Assistant {
     /// user turned down, or, where 1.x's row shows that it was imported, one that failed or was
     /// aborted.
     pub(super) imported_stop: Option<ImportedStop>,
-    /// Set on a 1.x step that ended with neither a `finish` nor an error, and that no context
-    /// overflow explains: a stop while opencode waited to retry a request leaves one.
+    /// Set on a 1.x step that was cut off before it recorded why it ended: it has neither a
+    /// `finish` nor an error, and no context overflow explains that. A stop while opencode waits
+    /// to retry a request leaves one, and so does a stream that ends without a finish, after
+    /// which opencode goes on. Filled in once all of a session's messages are read.
     pub(super) cut_off: bool,
 }
 
@@ -537,13 +539,13 @@ struct Revert {
     message_id: String,
 }
 
-/// Marks the steps of a 1.x session that a stop cut off. A step that overflowed the context is
-/// stored the same way, and only the compaction that follows it tells the two apart.
+/// Marks the steps of a 1.x session that were cut off. A step that overflowed the context is
+/// stored the same way, and only the compaction that follows it tells it apart.
 fn mark_cut_off(messages: &mut [Message]) {
     let mut overflowed = false;
     for message in messages.iter_mut().rev() {
         match &mut message.body {
-            Body::Overflow => overflowed = true,
+            Body::OverflowCompaction => overflowed = true,
             Body::Assistant(step) => {
                 step.cut_off = !std::mem::take(&mut overflowed)
                     && step.completed_at.is_some()
@@ -887,7 +889,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             match content(texts.join("\n"), files) {
                 Body::Quiet if is_report => Body::Report,
                 Body::Quiet if is_subtask => Body::Subtask,
-                Body::Quiet if is_overflow => Body::Overflow,
+                Body::Quiet if is_overflow => Body::OverflowCompaction,
                 body => body,
             }
         }
