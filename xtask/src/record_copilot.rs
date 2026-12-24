@@ -48,27 +48,63 @@ const PROMPTS: &[&str] = &[
     "Which three numbers were in the file? Answer from memory, in one short line.",
 ];
 
+/// What a recording keeps of each session.
+const SESSION_FILES: [&str; 2] = ["events.jsonl", "workspace.yaml"];
+
 /// The scripted model's name, which the recordings carry.
 const SCRIPTED: &str = "scripted";
 
-#[derive(Clone, Copy)]
-enum Scenario {
-    Session,
-    QueuedAfterError,
-    CutOffReply,
-    SubagentStopHook,
+struct Scenario {
+    name: &'static str,
+    /// What answers Copilot.
+    model: Model,
+    /// Runs Copilot and returns the sessions to commit, the one that shows the scenario first.
+    run: fn(&mut Scratch) -> Result<Vec<String>, String>,
+    /// What the first session's events hold when Copilot did what the scenario is for, and
+    /// what to say when they don't.
+    shows: (&'static str, &'static str),
 }
 
-const SCENARIOS: &[(&str, Scenario)] = &[
-    ("session", Scenario::Session),
-    ("queued-after-error", Scenario::QueuedAfterError),
-    ("cut-off-reply", Scenario::CutOffReply),
-    ("subagent-stop-hook", Scenario::SubagentStopHook),
+enum Model {
+    /// The user's login or own provider. The sessions say they ran in `/work`.
+    Real,
+    /// A `ScriptedModel`. The sessions say they ran in `/work/<scenario>`.
+    Scripted,
+}
+
+const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: "session",
+        model: Model::Real,
+        run: session,
+        shows: (
+            r#""type":"subagent.started""#,
+            "the model used no sub-agent",
+        ),
+    },
+    Scenario {
+        name: "queued-after-error",
+        model: Model::Scripted,
+        run: queued_after_error,
+        shows: (r#""delivery":"queued""#, "no message was queued"),
+    },
+    Scenario {
+        name: "cut-off-reply",
+        model: Model::Scripted,
+        run: cut_off_reply,
+        shows: (r#""finishReason":"length""#, "no reply was cut off"),
+    },
+    Scenario {
+        name: "subagent-stop-hook",
+        model: Model::Scripted,
+        run: subagent_stop_hook,
+        shows: (r#""decision":"block""#, "no hook blocked"),
+    },
 ];
 
 pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
-    let Some(&(name, kind)) = SCENARIOS.iter().find(|(name, _)| *name == scenario) else {
-        let known: Vec<&str> = SCENARIOS.iter().map(|(name, _)| *name).collect();
+    let Some(scenario) = SCENARIOS.iter().find(|known| known.name == scenario) else {
+        let known: Vec<&str> = SCENARIOS.iter().map(|known| known.name).collect();
         return Err(format!(
             "unknown scenario {scenario:?}; known: {}",
             known.join(", ")
@@ -76,7 +112,7 @@ pub fn run(root: &Path, scenario: &str) -> Result<(), String> {
     };
     let version = version()?;
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
-    let recorded = record(root, &scratch, &version, name, kind);
+    let recorded = record(root, &scratch, &version, scenario);
     // Best effort: a leftover temporary directory is harmless.
     let _ = std::fs::remove_dir_all(&scratch);
     recorded?;
@@ -143,63 +179,50 @@ impl Scratch {
     }
 }
 
-fn record(
-    root: &Path,
-    scratch: &Path,
-    version: &str,
-    name: &str,
-    scenario: Scenario,
-) -> Result<(), String> {
+fn record(root: &Path, scratch: &Path, version: &str, scenario: &Scenario) -> Result<(), String> {
     let io = |err: std::io::Error| format!("{}: {err}", scratch.display());
     for dir in ["work", "copilot", "user"] {
         std::fs::create_dir_all(scratch.join(dir)).map_err(io)?;
     }
     // Copilot reports the resolved path, which differs where the temporary directory is a link.
     let scratch = scratch.canonicalize().map_err(io)?;
-    let real_provider = std::env::var("COPILOT_PROVIDER_BASE_URL").ok();
     let mut dirs = Scratch {
         work: scratch.join("work"),
         // Not `home`: the scrubber takes what follows `/home/` for a user's name.
         home: scratch.join("copilot"),
-        user_home: real_provider.as_ref().map(|_| scratch.join("user")),
+        user_home: None,
         scripted: None,
     };
     // Where the scrubbed sessions say they ran, which is what tells a scenario's from another's.
     let mut cwd = "/work".to_owned();
-    if !matches!(scenario, Scenario::Session) {
-        dirs.work = dirs.work.join(name);
+    let real_provider = match scenario.model {
+        Model::Real => std::env::var("COPILOT_PROVIDER_BASE_URL").ok(),
+        Model::Scripted => {
+            dirs.work = dirs.work.join(scenario.name);
+            std::fs::create_dir_all(&dirs.work).map_err(io)?;
+            cwd = format!("/work/{}", scenario.name);
+            None
+        }
+    };
+    if real_provider.is_some() || matches!(scenario.model, Model::Scripted) {
         dirs.user_home = Some(scratch.join("user"));
-        std::fs::create_dir_all(&dirs.work).map_err(io)?;
-        cwd = format!("/work/{name}");
     }
 
-    let (sessions, provider) = match scenario {
-        Scenario::Session => (session(&mut dirs)?, real_provider),
-        Scenario::QueuedAfterError => queued_after_error(&mut dirs)?,
-        Scenario::CutOffReply => cut_off_reply(&mut dirs)?,
-        Scenario::SubagentStopHook => subagent_stop_hook(&mut dirs)?,
-    };
+    let sessions = (scenario.run)(&mut dirs)?;
+    let provider = dirs.scripted.clone().or(real_provider);
 
     let mut files = Vec::new();
     for id in &sessions {
-        for file in ["events.jsonl", "workspace.yaml"] {
+        for file in SESSION_FILES {
             let path = dirs.home.join("session-state").join(id).join(file);
             let text = std::fs::read_to_string(&path)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
             files.push((format!("{id}/{file}"), text));
         }
     }
-    let shown = match scenario {
-        Scenario::Session => (
-            r#""type":"subagent.started""#,
-            "the model used no sub-agent",
-        ),
-        Scenario::QueuedAfterError => (r#""delivery":"queued""#, "no message was queued"),
-        Scenario::CutOffReply => (r#""finishReason":"length""#, "no reply was cut off"),
-        Scenario::SubagentStopHook => (r#""decision":"block""#, "no hook blocked"),
-    };
-    if !files[0].1.contains(shown.0) {
-        return Err(format!("{}; record again", shown.1));
+    let (marker, missing) = scenario.shows;
+    if !files[0].1.contains(marker) {
+        return Err(format!("{missing}; record again"));
     }
 
     let mut private = literals(
@@ -252,7 +275,7 @@ fn write_sessions(
         let session = entry.path();
         let mut own = false;
         let mut theirs = Vec::new();
-        for file in ["events.jsonl", "workspace.yaml"] {
+        for file in SESSION_FILES {
             let path = session.join(file);
             let text = std::fs::read_to_string(&path).map_err(|err| io(&path, err))?;
             own |= file == "workspace.yaml"
@@ -304,9 +327,6 @@ fn session(dirs: &mut Scratch) -> Result<Vec<String>, String> {
     Ok(vec![session, fork])
 }
 
-/// The sessions of a scripted scenario, and the scripted model's URL, to scrub.
-type Scripted = (Vec<String>, Option<String>);
-
 fn start_model(dirs: &mut Scratch, replies: Vec<Reply>) -> Result<ScriptedModel, String> {
     let model = ScriptedModel::start(replies).map_err(|err| format!("scripted model: {err}"))?;
     dirs.scripted = Some(model.url.clone());
@@ -315,7 +335,7 @@ fn start_model(dirs: &mut Scratch, replies: Vec<Reply>) -> Result<ScriptedModel,
 
 /// Queues a message while the model holds the call that it is about to refuse. `copilot -p`
 /// takes one prompt, so this drives the JSON-RPC server.
-fn queued_after_error(dirs: &mut Scratch) -> Result<Scripted, String> {
+fn queued_after_error(dirs: &mut Scratch) -> Result<Vec<String>, String> {
     let (release, held): (Sender<()>, Receiver<()>) = channel();
     let model = start_model(
         dirs,
@@ -355,12 +375,12 @@ fn queued_after_error(dirs: &mut Scratch) -> Result<Scripted, String> {
     server.call("session.destroy", json!({"sessionId": session}))?;
     drop(server);
     model.finish()?;
-    Ok((vec![session], Some(model.url)))
+    Ok(vec![session])
 }
 
 /// One Turn in which the output limit cuts off reasoning and then a reply, and one whose reply
 /// is only reasoning.
-fn cut_off_reply(dirs: &mut Scratch) -> Result<Scripted, String> {
+fn cut_off_reply(dirs: &mut Scratch) -> Result<Vec<String>, String> {
     let model = start_model(
         dirs,
         vec![
@@ -376,11 +396,11 @@ fn cut_off_reply(dirs: &mut Scratch) -> Result<Scripted, String> {
     let flag = format!("--resume={session}");
     prompt_once(dirs, &flag, "Say nothing.", &["--stream", "off"])?;
     model.finish()?;
-    Ok((vec![session], Some(model.url)))
+    Ok(vec![session])
 }
 
 /// A Subagent whose first stop a hook blocks.
-fn subagent_stop_hook(dirs: &mut Scratch) -> Result<Scripted, String> {
+fn subagent_stop_hook(dirs: &mut Scratch) -> Result<Vec<String>, String> {
     let task = json!({
         "description": "Add two numbers",
         "prompt": "Add 12 and 7.",
@@ -415,7 +435,7 @@ fn subagent_stop_hook(dirs: &mut Scratch) -> Result<Scripted, String> {
     let prompt = "Have a sub-agent add 12 and 7.";
     prompt_once(dirs, &flag, prompt, &["--stream", "off"])?;
     model.finish()?;
-    Ok((vec![session], Some(model.url)))
+    Ok(vec![session])
 }
 
 /// Sends one prompt to a new Copilot process and waits for it to finish.

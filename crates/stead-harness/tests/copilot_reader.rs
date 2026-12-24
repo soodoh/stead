@@ -261,17 +261,28 @@ fn a_reply_that_the_output_limit_cuts_off_goes_on_in_the_same_turn() {
 
 #[test]
 fn what_a_blocking_subagent_stop_hook_says_is_not_the_subagents_user_message() {
-    let of_subagent: Vec<String> = recorded("subagent-stop-hook")
+    let lines = recorded("subagent-stop-hook");
+    // The Subagent's id, from the one line that starts it.
+    let subagent = lines
         .iter()
-        .filter_map(|line| line.strip_prefix('[')?.split_once("] "))
-        .map(|(_, line)| line.to_owned())
-        .collect();
+        .find_map(|line| line.strip_prefix("subagent_started ")?.split(' ').next())
+        .unwrap()
+        .to_owned();
+    let sub = |line: &str| format!("[{subagent}] {line}");
     assert_eq!(
-        of_subagent,
+        lines,
         [
-            "user \"Add 12 and 7.\"",
-            "assistant \"The sum is 19.\"",
-            "assistant \"The larger number is 12.\"",
+            "turn_started".to_owned(),
+            "user \"Have a sub-agent add 12 and 7.\"".to_owned(),
+            "tool task Other \"Add two numbers\"".to_owned(),
+            format!("subagent_started {subagent} \"Add two numbers\" Some(\"general-purpose\")"),
+            sub("user \"Add 12 and 7.\""),
+            sub("assistant \"The sum is 19.\""),
+            sub("assistant \"The larger number is 12.\""),
+            format!("subagent_finished {subagent} Completed"),
+            "tool_finished Completed".to_owned(),
+            "assistant \"19\"".to_owned(),
+            "turn_finished Completed".to_owned(),
         ]
     );
 }
