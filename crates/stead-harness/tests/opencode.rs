@@ -2133,18 +2133,24 @@ fn a_1x_report_after_a_stopped_step_starts_a_turn_despite_an_earlier_one_during_
 
 /// Adds a prompt to a 1.x session at `time`, a step made at `time + 1` whose call the user rejects
 /// at `time + 3`, and a second prompt sent at `time + 2`, while the step waited for the user.
-fn queue_behind_a_rejection_in_1x(home: &Home, session: &NativeSessionId, time: i64) {
+fn prompt_during_a_rejection_in_1x(home: &Home, session: &NativeSessionId, time: i64) {
     stop_in_1x(home, session, time, &TurnOutcome::Interrupted);
-    say_in_1x(home, session, "queued", time + 2, &json!({"role": "user"}));
+    say_in_1x(
+        home,
+        session,
+        "meanwhile",
+        time + 2,
+        &json!({"role": "user"}),
+    );
 }
 
 #[test]
-fn a_1x_report_after_a_rejection_starts_a_turn_despite_a_prompt_queued_before_it() {
+fn a_1x_report_after_a_rejection_starts_a_turn_despite_a_prompt_sent_before_it() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
     let time = now();
-    queue_behind_a_rejection_in_1x(&home, &main, time);
+    prompt_during_a_rejection_in_1x(&home, &main, time);
     report_in_1x(&home, &main, "report", time + 10);
     set_1x_updated(&home, time);
 
@@ -2160,22 +2166,22 @@ fn a_1x_report_after_a_rejection_starts_a_turn_despite_a_prompt_queued_before_it
         outcomes(&events[before..]),
         [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
-    // The rejection ended the run that the queued prompt had joined.
+    // The rejection ended the run that the second prompt had joined.
     let told = shape(&events[before..]);
     let ended = told
         .iter()
         .position(|kind| kind == "turn_finished")
         .unwrap();
-    assert_eq!(prompts(&events[before..][..ended]), ["first", "queued"]);
+    assert_eq!(prompts(&events[before..][..ended]), ["first", "meanwhile"]);
     check_home(&home.reader());
 }
 
 #[test]
-fn a_1x_report_during_a_rejected_step_does_not_split_a_queued_prompts_turn() {
+fn a_1x_report_during_a_rejected_step_does_not_split_its_turn() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let time = now();
-    queue_behind_a_rejection_in_1x(&home, &main, time);
+    prompt_during_a_rejection_in_1x(&home, &main, time);
     let unreported = home.read(&main);
     report_in_1x(&home, &main, "report", time + 2);
 
