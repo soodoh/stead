@@ -14,6 +14,8 @@ use stead_fake_harness::{Action, HoldSpec, Scenario, TurnSpec};
 use vt100::MouseProtocolMode;
 
 const CTRL_C: &str = "\u{3}";
+/// `A-B`, which hides or shows the sidebar.
+const TOGGLE_SIDEBAR: &str = "\u{1b}B";
 
 /// The sequences that turn on focus reporting and the keyboard enhancement flags, each with
 /// the one that turns it off. The emulator doesn't keep track of these.
@@ -51,13 +53,13 @@ fn assert_put_back(pty: &Pty) {
     assert!(pty.has_written(FOCUS[1]));
 }
 
-/// The number of the row that starts with `text`.
+/// The number of the row that starts with `text`, after the conversation's gutter.
 #[track_caller]
 fn row_of(screen: &vt100::Screen, text: &str) -> u16 {
     let (_, columns) = screen.size();
     let row = screen
         .rows(0, columns.get())
-        .position(|row| row.starts_with(text));
+        .position(|row| row.trim_start().starts_with(text));
     let row = row.unwrap_or_else(|| panic!("no row starts with {text:?}:\n{}", screen.contents()));
     row.try_into().unwrap()
 }
@@ -84,6 +86,10 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     pty.wait_until_shown("connected · idle");
     assert_set_up(&pty);
     assert!(pty.has_written(KEYBOARD[0]));
+    // Without the sidebar, the rows are the conversation's.
+    pty.wait_until_shown("Command Palette");
+    pty.send(TOGGLE_SIDEBAR);
+    pty.wait_until_hidden("Command Palette");
     pty.send("Count");
     pty.wait_until_shown("› Count");
     pty.send("\r");
@@ -101,12 +107,12 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     let screen = pty.screen();
     let (_, columns) = screen.size();
     let reasoning = row_of(&screen, "· Reasoning: Let me count.");
-    assert!(screen.cell(reasoning, 2).unwrap().dim());
+    assert!(screen.cell(reasoning, 3).unwrap().dim());
     // The reply is one long word, which fills its rows.
     let reply: String = screen
         .rows(0, columns.get())
         .skip(usize::from(reasoning) + 2)
-        .take_while(|row| !row.is_empty())
+        .take_while(|row| !row.trim().is_empty())
         .map(|row| row.trim().to_owned())
         .collect();
     let counted: String = (0..CHUNKS).map(|chunk| format!("<{chunk}")).collect();
@@ -121,6 +127,8 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     let mut again = Pty::spawn(stead(&e2e), false);
     again.wait_until_shown("Turn completed");
     again.wait_until_shown("› Count");
+    // The sidebar is as it was left.
+    assert!(!again.screen().contents().contains("Command Palette"));
     assert!(!again.has_written(KEYBOARD[0]));
     again.send(CTRL_C);
     assert_eq!(again.wait().code(), Some(0));
