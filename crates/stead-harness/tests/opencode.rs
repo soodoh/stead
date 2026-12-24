@@ -1056,6 +1056,24 @@ fn a_1x_prompt_sent_while_a_step_ran_stays_in_its_turn() {
     assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
 }
 
+/// Adds `first` to a 1.x session at `time`, a step that answers it, made at `time + 1` and over at
+/// `completed`, if that was recorded, and `queued`, sent at `sent`.
+fn prompt_after_an_answer_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    time: i64,
+    completed: Option<i64>,
+    sent: i64,
+) {
+    say_in_1x(home, session, "first", time, &json!({"role": "user"}));
+    let step = json!({
+        "role": "assistant", "finish": "stop",
+        "time": {"created": time + 1, "completed": completed},
+    });
+    say_in_1x(home, session, "working", time + 1, &step);
+    say_in_1x(home, session, "queued", sent, &json!({"role": "user"}));
+}
+
 #[test]
 fn a_1x_prompt_sent_while_a_step_answered_stays_in_its_turn() {
     // opencode can record why a step finished before it records that the step ended.
@@ -1064,13 +1082,8 @@ fn a_1x_prompt_sent_while_a_step_answered_stays_in_its_turn() {
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
         let time = now();
-        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-        let step = json!({
-            "role": "assistant", "finish": "stop",
-            "time": {"created": time + 1, "completed": ended.then_some(time + 3)},
-        });
-        say_in_1x(&home, &main, "working", time + 1, &step);
-        say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
+        let completed = ended.then_some(time + 3);
+        prompt_after_an_answer_in_1x(&home, &main, time, completed, time + 2);
         set_1x_updated(&home, time);
 
         // The same run has yet to answer the prompt.
@@ -1091,18 +1104,6 @@ fn a_1x_prompt_sent_while_a_step_answered_stays_in_its_turn() {
     }
 }
 
-/// Adds `first` to a 1.x session at `time`, a step that answers it, made at `time + 1` and over at
-/// `time + 3`, and `queued`, sent at `sent`.
-fn prompt_after_an_answer_in_1x(home: &Home, session: &NativeSessionId, time: i64, sent: i64) {
-    say_in_1x(home, session, "first", time, &json!({"role": "user"}));
-    let step = json!({
-        "role": "assistant", "finish": "stop",
-        "time": {"created": time + 1, "completed": time + 3},
-    });
-    say_in_1x(home, session, "working", time + 1, &step);
-    say_in_1x(home, session, "queued", sent, &json!({"role": "user"}));
-}
-
 #[test]
 fn a_1x_prompt_sent_once_the_answer_step_ended_starts_its_own_turn() {
     for after in [3, 4] {
@@ -1110,7 +1111,7 @@ fn a_1x_prompt_sent_once_the_answer_step_ended_starts_its_own_turn() {
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
         let time = now();
-        prompt_after_an_answer_in_1x(&home, &main, time, time + after);
+        prompt_after_an_answer_in_1x(&home, &main, time, Some(time + 3), time + after);
         answer_in_1x(&home, &main, "answer", time + 10);
 
         let events = home.read(&main);
@@ -1129,7 +1130,7 @@ fn a_1x_prompt_that_opencode_died_before_answering_ends_with_the_answers_turn() 
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
     let time = now();
-    prompt_after_an_answer_in_1x(&home, &main, time, time + 2);
+    prompt_after_an_answer_in_1x(&home, &main, time, Some(time + 3), time + 2);
     set_1x_updated(&home, time);
 
     let events = home.read(&main);
@@ -1165,7 +1166,7 @@ fn a_1x_prompt_that_opencode_died_before_answering_ends_with_the_answers_turn() 
 }
 
 #[test]
-fn a_1x_prompt_sent_after_opencode_died_without_recording_that_its_answer_ended() {
+fn a_1x_prompt_sent_after_opencode_died_without_recording_an_answers_end_starts_a_turn() {
     let home = Home::recorded(V1);
     let (main, _) = home.main_and_child();
     let before = home.read(&main).len();
@@ -1179,6 +1180,34 @@ fn a_1x_prompt_sent_after_opencode_died_without_recording_that_its_answer_ended(
     // 1.x records that a step ended before it makes another.
     let events = home.read(&main);
     assert_eq!(prompts_by_turn(&events[before..]), [["first"], ["next"]]);
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_prompt_2x_took_does_not_join_the_answer_1x_never_recorded_the_end_of() {
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    say_in_both(&home, &main, "first", time);
+    // opencode 1.x died before it recorded that the step ended.
+    let step = json!({"role": "assistant", "finish": "stop", "time": {"created": time + 1}});
+    say_in_1x(&home, &main, "working", time + 1, &step);
+    let imported = json!({
+        "finish": "stop", "time": {"created": time + 1, "completed": time + 1},
+        "content": [{"type": "text", "text": "working"}],
+    });
+    add_to_2x(&home, &main, "working", "assistant", time + 1, &imported);
+    // Much later, 2.x takes a prompt and is interrupted before it makes a step.
+    say_in_2x(&home, &main, "next", time + 100);
+    let idle = json!({"outcome": "interrupted"});
+    add_to_2x(&home, &main, "idle", "idle", time + 101, &idle);
+
+    let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [["first"], ["next"]]);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Completed, TurnOutcome::Interrupted]
+    );
     check_home(&home.reader());
 }
 
@@ -1223,8 +1252,11 @@ fn a_compaction_2x_then_ran_leaves_an_unanswered_prompt_in_its_answers_turn() {
     let before = home.read(&main).len();
     let time = 1_798_100_000_000_i64;
     say_in_both(&home, &main, "first", time);
-    answer_in_1x(&home, &main, "working", time + 3);
-    answer_in_2x(&home, &main, "working", time + 3);
+    let ran = json!({"created": time + 1, "completed": time + 3});
+    let step = json!({"role": "assistant", "finish": "stop", "time": ran});
+    say_in_1x(&home, &main, "working", time + 1, &step);
+    let step = json!({"finish": "stop", "time": ran, "content": []});
+    add_to_2x(&home, &main, "working", "assistant", time + 1, &step);
     // opencode died before it answered this.
     say_in_both(&home, &main, "queued", time + 2);
     let idle = json!({"outcome": "interrupted"});

@@ -78,6 +78,8 @@ pub(super) struct Message {
     pub(super) seq: i64,
     pub(super) created: i64,
     pub(super) updated: i64,
+    /// Whether 1.x wrote it and its row is still there.
+    pub(super) by_v1: bool,
     pub(super) body: Body,
 }
 
@@ -479,6 +481,7 @@ impl<'a> Database<'a> {
                 id,
                 created,
                 updated: updated.max(parts_updated),
+                by_v1: session.is_v1 || v1_ended.is_some(),
                 body,
             });
         }
@@ -901,8 +904,8 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_end: Option<V1End>) 
                 // A step 2.x imported from 1.x keeps its own error and its calls', and no marker
                 // ends its Turn.
                 let turned_down_at = turned_down_at(&data, &parts);
-                // 1.x's row shows that a step was imported, whatever stopped it. Without the row,
-                // an error may be 2.x's own: it fails a step that it stops, also for a dismissed
+                // An end in 1.x's row shows that a step was imported, whatever stopped it. Without
+                // one, an error may be 2.x's own: it fails a step that it stops, also for a dismissed
                 // question, for which it keeps 1.x's words, and then writes a marker.
                 let imported_stop = if matches!(v1_end, Some(V1End::Recorded)) {
                     stop_dated_by_1x(turned_down_at, step.error.is_some())
