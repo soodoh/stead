@@ -330,13 +330,12 @@ impl Keymap {
         self.preset
     }
 
-    /// The first keys that do `action` whatever has the focus, such as `F1`, if there are any.
-    pub fn global_key(&self, action: Action) -> Option<String> {
-        let mut global = self
-            .bindings
-            .iter()
-            .filter(|it| it.context == Context::Global);
-        let binding = global.find(|it| it.target == Target::Action(action))?;
+    /// The first keys that do `action` while `focus` has the focus, such as `F1`, if there are any.
+    /// Its own keys come before the global layer's.
+    pub fn key_for(&self, focus: Context, action: Action) -> Option<String> {
+        let binding = self
+            .acting(focus)
+            .find(|it| it.target == Target::Action(action))?;
         Some(shown(&binding.keys))
     }
 

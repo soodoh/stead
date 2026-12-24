@@ -193,6 +193,8 @@ pub struct ViewState<'a> {
     /// The open View, once there is one.
     pub(crate) view: Option<&'a View>,
     pub(crate) focus: Focus,
+    /// Where the focused region's keys are looked up.
+    pub(crate) context: Context,
     /// What was selected in the sidebar, if anything was.
     selection: Option<&'a Entry>,
     /// Whether the sidebar is hidden where there is room for it.
@@ -306,7 +308,10 @@ pub struct App {
     project: Option<ProjectKey>,
     /// The open View. There is none at the start, and none while Steady creates a Thread.
     view: Option<View>,
-    /// The View to go back to if Steady doesn't create the Thread.
+    /// The request for the new Thread that opens once Steady has answered. Until then its View is
+    /// missing, and the composer is already its own.
+    awaited: Option<RequestId>,
+    /// The View to go back to if Steady doesn't create that Thread.
     left_for_new_thread: Option<View>,
     /// The open Thread, if the View is one.
     thread: Option<OpenThread>,
@@ -320,6 +325,10 @@ pub struct App {
     composer: Composer,
     /// The text left in the composers of other Threads.
     composers: BTreeMap<ThreadId, Composer>,
+    /// The text written for new Threads that the user has left before Steady created them.
+    new_composers: BTreeMap<RequestId, Composer>,
+    /// The text written for a Thread that Steady didn't create. The next new Thread gets it.
+    kept: Composer,
     notice: Option<Notice>,
     now: Option<Timestamp>,
     ticks: usize,
@@ -346,6 +355,7 @@ impl App {
             unanswered: BTreeMap::new(),
             project: None,
             view: None,
+            awaited: None,
             left_for_new_thread: None,
             thread: None,
             focus: Focus::Composer,
@@ -355,6 +365,8 @@ impl App {
             panel: false,
             composer: Composer::default(),
             composers: BTreeMap::new(),
+            new_composers: BTreeMap::new(),
+            kept: Composer::default(),
             notice: None,
             now: None,
             ticks: 0,
@@ -375,6 +387,7 @@ impl App {
             project: self.project.as_ref(),
             view: self.view.as_ref(),
             focus: self.focus,
+            context: self.context(),
             selection: self.selection.as_ref(),
             sidebar_hidden: self.state.sidebar_hidden,
             archived_folded: self.is_folded(sidebar::ARCHIVED),
@@ -423,6 +436,9 @@ impl App {
 
     /// Records the id that the request of an [`Effect::Request`] was sent under.
     pub fn requested(&mut self, id: RequestId, body: RequestBody) {
+        if matches!(body, RequestBody::ThreadCreate { .. }) {
+            self.awaited = Some(id);
+        }
         self.unanswered.insert(id, body);
     }
 
@@ -463,7 +479,7 @@ impl App {
                 outcome,
             } => {
                 if let Some(body) = self.unanswered.remove(&request_id) {
-                    return self.answered(body, outcome);
+                    return self.answered(request_id, body, outcome);
                 }
             }
             ClientEvent::EnvironmentIndexSnapshot { records, .. } => {
@@ -530,7 +546,12 @@ impl App {
     }
 
     /// Takes Steady's answer to the request with this body.
-    fn answered(&mut self, body: RequestBody, outcome: Outcome) -> Vec<Effect> {
+    fn answered(
+        &mut self,
+        request_id: RequestId,
+        body: RequestBody,
+        outcome: Outcome,
+    ) -> Vec<Effect> {
         match (body, outcome) {
             (RequestBody::ThreadList, Outcome::Result(ResponseBody::ThreadList { threads })) => {
                 self.index.list(threads);
@@ -542,11 +563,15 @@ impl App {
             ) => {
                 let id = thread.id.clone();
                 self.index.created(thread, self.project.as_ref());
-                if self.view.is_some() {
+                if self.awaited != Some(request_id) {
                     // The user has gone somewhere else meanwhile, and may be typing there.
+                    if let Some(written) = self.new_composers.remove(&request_id) {
+                        add_before(self.composer_of(id), written);
+                    }
                     self.inform("The new Thread is in the sidebar".to_owned());
                     return Vec::new();
                 }
+                self.awaited = None;
                 let view = self.view().view_of(&id);
                 self.show(view)
             }
@@ -556,11 +581,7 @@ impl App {
             }
             (_, Outcome::Result(_)) => Vec::new(),
             (RequestBody::ThreadSend { thread_id, text }, Outcome::Error(error)) => {
-                if self.view().open_thread() == Some(&thread_id) {
-                    self.composer.restore(&text);
-                } else {
-                    self.composers.entry(thread_id).or_default().restore(&text);
-                }
+                self.composer_of(thread_id).restore(&text);
                 self.fail(error.message);
                 Vec::new()
             }
@@ -573,19 +594,51 @@ impl App {
                     ..
                 }),
             ) => Vec::new(),
-            (_, Outcome::Error(error)) => {
-                // Without a Thread to open, the shell still opens somewhere. That isn't what the
-                // user left it on, so it isn't remembered.
-                let effects = if self.view.is_none() {
-                    self.project.get_or_insert(ProjectKey::All);
+            (RequestBody::ThreadCreate { .. }, Outcome::Error(error)) => {
+                let (written, effects) = if self.awaited == Some(request_id) {
+                    self.awaited = None;
+                    let written = std::mem::take(&mut self.composer);
                     let back = self.left_for_new_thread.take();
-                    self.go_to(back.unwrap_or(View::NeedsYou))
+                    // The user didn't choose to go back, so it isn't remembered.
+                    let effects = self.go_to(back.unwrap_or(View::NeedsYou));
+                    (written, effects)
+                } else {
+                    let written = self.new_composers.remove(&request_id);
+                    (written.unwrap_or_default(), Vec::new())
+                };
+                let mut message = error.message;
+                if !written.text().is_empty() {
+                    let earlier = std::mem::replace(&mut self.kept, written);
+                    add_before(&mut self.kept, earlier);
+                    message.push_str(" (the next new Thread gets your text)");
+                }
+                self.fail(message);
+                effects
+            }
+            // The start waits for the list. Without it, the shell still opens somewhere.
+            (RequestBody::ThreadList, Outcome::Error(error)) if self.project.is_none() => {
+                self.project = Some(ProjectKey::All);
+                let effects = if self.view.is_none() {
+                    self.go_to(View::NeedsYou)
                 } else {
                     Vec::new()
                 };
                 self.fail(error.message);
                 effects
             }
+            (_, Outcome::Error(error)) => {
+                self.fail(error.message);
+                Vec::new()
+            }
+        }
+    }
+
+    /// The composer of a Thread, open or not.
+    fn composer_of(&mut self, id: ThreadId) -> &mut Composer {
+        if self.view().open_thread() == Some(&id) {
+            &mut self.composer
+        } else {
+            self.composers.entry(id).or_default()
         }
     }
 
@@ -619,8 +672,13 @@ impl App {
             // the next Enter, so none gets the focus, and it waits for the one opened next.
             let composer = std::mem::take(&mut self.composer);
             let effects = self.go_to(View::NeedsYou);
+            let notice = if composer.text().is_empty() {
+                "The Thread was deleted"
+            } else {
+                "The Thread was deleted; the next one you open gets your text"
+            };
             self.composer = composer;
-            self.inform("The Thread was deleted".to_owned());
+            self.inform(notice.to_owned());
             return effects;
         }
         Vec::new()
@@ -655,7 +713,7 @@ impl App {
         self.project = Some(start.project);
         let effects = match start.open {
             startup::Open::View(view) => self.show(view),
-            startup::Open::NewDraft(directory) => vec![create_thread(directory)],
+            startup::Open::NewDraft(directory) => self.await_new_thread(directory),
         };
         self.inform(start.announcement);
         effects
@@ -676,13 +734,15 @@ impl App {
         let mut effects = Vec::new();
         if self.view.as_ref() != Some(&view) {
             effects.extend(self.leave_thread());
+            if let Some(id) = self.awaited.take() {
+                let composer = std::mem::take(&mut self.composer);
+                if !composer.text().is_empty() {
+                    self.new_composers.insert(id, composer);
+                }
+            }
             if let View::Thread { thread_id, .. } = &view {
                 if let Some(composer) = self.composers.remove(thread_id) {
-                    if self.composer.text().is_empty() {
-                        self.composer = composer;
-                    } else {
-                        self.composer.restore(composer.text());
-                    }
+                    add_before(&mut self.composer, composer);
                 }
                 self.thread = Some(OpenThread::new(thread_id.clone()));
                 effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
@@ -1003,19 +1063,27 @@ impl App {
             Some(ProjectKey::One { project_id, .. }) => self.index.project_path(project_id),
         };
         match path {
-            Some(path) => {
-                // What is typed from here on is for the new Thread.
-                let left = self.leave_thread();
-                self.left_for_new_thread = self.view.take();
-                self.selection = None;
-                self.set_focus(Focus::Composer);
-                left.into_iter().chain([create_thread(path)]).collect()
-            }
+            Some(path) => self.await_new_thread(path),
             None => {
                 self.not_yet("A new Thread in All Projects");
                 Vec::new()
             }
         }
+    }
+
+    /// Asks for a new Thread in `directory`, and leaves the open View for it. What is typed from
+    /// here on is for that Thread.
+    fn await_new_thread(&mut self, directory: String) -> Vec<Effect> {
+        let left = self.leave_thread();
+        add_before(&mut self.composer, std::mem::take(&mut self.kept));
+        self.left_for_new_thread = self.view.take();
+        self.selection = None;
+        self.set_focus(Focus::Composer);
+        let create = Effect::Request(RequestBody::ThreadCreate {
+            cwd: directory,
+            title: None,
+        });
+        left.into_iter().chain([create]).collect()
     }
 
     /// Sends the message, unless it is blank or there is no Thread to send it to yet.
@@ -1105,9 +1173,11 @@ impl App {
     }
 }
 
-fn create_thread(directory: String) -> Effect {
-    Effect::Request(RequestBody::ThreadCreate {
-        cwd: directory,
-        title: None,
-    })
+/// Puts the text of `earlier` before what `composer` has.
+fn add_before(composer: &mut Composer, earlier: Composer) {
+    if composer.text().is_empty() {
+        *composer = earlier;
+    } else if !earlier.text().is_empty() {
+        composer.restore(earlier.text());
+    }
 }

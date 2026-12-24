@@ -101,7 +101,7 @@ impl Painter<'_> {
 
     fn entry(&self, entry: &Entry) -> Line<'static> {
         let key = |action| {
-            let key = self.view.loaded.keymap.global_key(action);
+            let key = self.view.loaded.keymap.key_for(self.view.context, action);
             vec![format!("{} ", key.unwrap_or_default()).dim()]
         };
         let (sign, name, right) = match entry {
@@ -155,7 +155,11 @@ impl Painter<'_> {
     /// up to the selected Thread, or else the open one. What is left out is counted.
     fn list(&self, sidebar: &Sidebar, height: usize) -> Vec<Line<'static>> {
         if sidebar.rows.is_empty() {
-            return vec![Line::from("  No threads yet").dim()];
+            // The Threads may not be known yet, or the settings may leave them out.
+            let project = self.view.project;
+            let has_none = project.is_some_and(|it| self.view.index.threads_of(it).is_empty());
+            let line = Line::from("  No threads yet").dim();
+            return has_none.then_some(line).into_iter().collect();
         }
         let blocks: Vec<Block> = sidebar
             .rows

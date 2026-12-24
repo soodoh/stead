@@ -20,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{ConnectionState, Focus, ThreadStatus, Toggle, ViewState};
 use crate::composer::Composer;
 use crate::config::View;
+use crate::keymap::Action;
 use crate::text::{one_line, truncate};
 
 /// The column that marks what a block of text is, and the space after it.
@@ -310,12 +311,30 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     if view.sending > 0 && view.connection != ConnectionState::Connected {
         spans.extend([" · ".dim(), format!("{} sending", view.sending).yellow()]);
     }
-    let hint = match (view.scroll, view.status) {
-        (1.., _) => "↓ more below",
-        (_, ThreadStatus::Working) => "C-c interrupt",
-        _ => "C-c quit",
+    let hint = if view.scroll > 0 {
+        Some("↓ more below".to_owned())
+    } else {
+        key_hint(view)
     };
-    frame.render_widget(spread(spans, vec![hint.dim()], area.width), area);
+    let hint = hint.map(|hint| hint.dim()).into_iter().collect();
+    frame.render_widget(spread(spans, hint, area.width), area);
+}
+
+/// The key that interrupts the running Turn, or else the one that quits, if there is one where the
+/// focus is.
+fn key_hint(view: &ViewState<'_>) -> Option<String> {
+    let key_for = |action| view.loaded.keymap.key_for(view.context, action);
+    let cancel = key_for(Action::Cancel);
+    if view.status == ThreadStatus::Working {
+        let key = cancel.or_else(|| key_for(Action::StopTurn))?;
+        return Some(format!("{key} interrupt"));
+    }
+    let quit = cancel.or_else(|| key_for(Action::Quit));
+    let quit_if_empty = || {
+        let is_empty = view.composer.text().is_empty();
+        is_empty.then(|| key_for(Action::QuitIfEmpty)).flatten()
+    };
+    Some(format!("{} quit", quit.or_else(quit_if_empty)?))
 }
 
 /// A page. Each gets its own content later, so for now all but Needs you only say what they are.

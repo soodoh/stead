@@ -14,10 +14,11 @@ use serde_json::{Value, json};
 use stead_cli::app::Exit;
 use stead_cli::config::{ClientState, ProjectKey, View};
 use stead_client::ClientEvent;
+use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
-use stead_protocol::stream::Stream;
+use stead_protocol::stream::{Cursor, Epoch, Stream};
 use stead_protocol::thread::ThreadState;
-use stead_protocol::thread_log::ThreadId;
+use stead_protocol::thread_log::{Entry, ThreadId};
 
 const STEAD: &str = "/work/stead";
 const ELSEWHERE: &str = "/tmp";
@@ -460,6 +461,8 @@ fn the_sidebar_lists_the_groups_that_the_config_names_in_its_order() {
     assert_eq!(in_order(&driver, &threads), archived_first);
     driver.save_config("sidebar.groups = ['drafts']");
     assert_eq!(in_order(&driver, &threads), [""; 0]);
+    driver.save_config("sidebar.groups = []");
+    assert_hides(&driver, "No threads yet");
 }
 
 #[test]
@@ -853,6 +856,29 @@ fn anywhere_else_it_starts_where_the_last_project_was_left() {
     for state in [ClientState::default(), last(one("gone"), None)] {
         assert_opened(opened(state), "Fix the build", "Opened All Projects");
     }
+
+    // Never a blank Draft, whether it was open last or is all there is.
+    let state = last(stead(), Some(thread("new")));
+    assert_opened(opened(state), "Fix the build", stead_again);
+    let blank = json!({ "project_id": "empty", "empty": true });
+    add_thread(&steady, "blank", "", "11:58", blank);
+    for view in [None, Some(thread("blank"))] {
+        let state = last(one("empty"), view);
+        assert_opened(
+            opened(state),
+            "empty / Needs you",
+            "Opened empty, the last Project",
+        );
+    }
+    // With text in it, it isn't blank.
+    let written = json!({ "title": null, "project_id": "empty", "empty": true, "draft": "Hi" });
+    add_thread(&steady, "blank", "", "11:58", written);
+    let state = last(one("empty"), None);
+    assert_opened(
+        opened(state),
+        "empty / New thread",
+        "Opened empty, the last Project",
+    );
     assert_eq!(asked(&steady), []);
 }
 
@@ -895,17 +921,158 @@ fn what_is_typed_while_a_thread_is_created_is_for_that_thread() {
     assert_shows(&driver, "› New ");
     assert_hides(&driver, "Old");
     assert_eq!(asked(&steady), [create(STEAD)]);
+}
 
-    // Steady refuses the next one, which leads back.
+#[test]
+fn the_text_for_a_thread_that_is_refused_is_for_the_next_new_one() {
     let steady = a_busy_steady();
+    let refuse = || {
+        let error = RequestError {
+            code: ErrorCode::InvalidCwd,
+            message: "no such directory".to_owned(),
+        };
+        steady.respond(create(STEAD), Outcome::Error(error));
+    };
+    refuse();
     let mut driver = open(&steady);
     press(&mut driver, "Old");
     driver.key(alt('n'));
-    press(&mut driver, "New");
+    press(&mut driver, "One");
     driver.wait_for(is_response);
+    // It leads back, to the text that was there.
     assert!(header(&driver).contains("Fix the build"));
     assert_shows(&driver, "› Old ");
-    assert_shows(&driver, "  New ");
+    assert_hides(&driver, "One");
+    assert!(bottom_bar(&driver).contains("no such directory (the next new Thread gets your text)"));
+
+    // The same for one that was left before the answer.
+    refuse();
+    driver.key(alt('n'));
+    assert_shows(&driver, "› One ");
+    driver.key(control('j'));
+    press(&mut driver, "Two");
+    focus_sidebar(&mut driver);
+    select(&mut driver, "Harden CI");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert!(header(&driver).contains("Harden CI"));
+    assert_shows(&driver, "› ");
+    assert_hides(&driver, "One");
+
+    answer_create(&steady);
+    driver.key(alt('n'));
+    driver.wait_for(is_response);
+    assert!(header(&driver).contains("stead / New thread"));
+    assert_shows(&driver, "› One ");
+    assert_shows(&driver, "  Two ");
+}
+
+#[test]
+fn text_for_a_new_thread_waits_for_it_wherever_the_user_goes() {
+    let steady = a_busy_steady();
+    answer_create(&steady);
+    let mut driver = open(&steady);
+    focus_sidebar(&mut driver);
+    select(&mut driver, "Harden CI");
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "For CI");
+
+    // By way of a page to a Thread that has text of its own.
+    driver.key(alt('n'));
+    press(&mut driver, "For the new one");
+    focus_sidebar(&mut driver);
+    select(&mut driver, "Usage");
+    driver.key(KeyCode::Enter);
+    next_region(&mut driver);
+    select(&mut driver, "Harden CI");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "› For CI ");
+    assert_hides(&driver, "For the new one");
+    driver.wait_for(is_response);
+    assert!(header(&driver).contains("Harden CI"));
+    assert_shows(&driver, "› For CI ");
+    assert_hides(&driver, "For the new one");
+
+    focus_sidebar(&mut driver);
+    // Its id has no time in it, so its row has no age, unlike the other new Thread's.
+    select(&mut driver, &format!("New thread{}", " ".repeat(18)));
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "› For the new one ");
+    assert_hides(&driver, "For CI");
+}
+
+#[test]
+fn a_new_thread_opened_from_the_index_before_the_answer_gets_its_text() {
+    let steady = a_busy_steady();
+    answer_create(&steady);
+    let mut driver = open(&steady);
+    driver.key(alt('n'));
+    press(&mut driver, "Hello");
+    // Its record arrives first.
+    driver.client_event(ClientEvent::EnvironmentIndexChange {
+        subscription_id: 1,
+        cursor: Cursor {
+            epoch: Epoch(ENVIRONMENT_ID.parse().unwrap()),
+            seq: 1,
+        },
+        change: IndexChange::Upsert {
+            record: IndexRecord {
+                kind: "thread".to_owned(),
+                key: "created".to_owned(),
+                value: json!({ "title": "Created", "project_id": "stead", "empty": true }),
+            },
+        },
+    });
+    focus_sidebar(&mut driver);
+    select(&mut driver, "Created");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert!(header(&driver).contains("stead / Created"));
+    assert_shows(&driver, "› Hello ");
+}
+
+#[test]
+fn another_request_that_fails_leaves_a_new_thread_waiting() {
+    let steady = FakeSteady::new();
+    let threads = vec![fake_steady::a_thread(
+        "t1",
+        STEAD,
+        None,
+        ThreadState::Working,
+    )];
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ThreadList => Some(Outcome::Result(ResponseBody::ThreadList {
+            threads: threads.clone(),
+        })),
+        RequestBody::ThreadInterrupt { .. } => Some(Outcome::Error(RequestError {
+            code: ErrorCode::UnknownThread,
+            message: "no such Thread".to_owned(),
+        })),
+        _ => None,
+    });
+    answer_create(&steady);
+    let started = json!({
+        "seq": 1,
+        "timestamp": "2026-12-24T11:00:00.000Z",
+        "turn_id": "turn",
+        "body": { "type": "create", "item": {
+            "id": "started", "session_index": 0, "origin": "live", "type": "turn_started",
+        } },
+    });
+    let started: Entry = serde_json::from_value(started).unwrap();
+    steady.append_thread_log(&ThreadId::new("t1"), [started]);
+    let mut driver = open(&steady);
+
+    driver.key(control('c'));
+    driver.key(alt('n'));
+    press(&mut driver, "New");
+    driver.wait_for(is_response);
+    assert!(bottom_bar(&driver).contains("no such Thread"));
+    assert_shows(&driver, "› New ");
+    assert!(!header(&driver).contains("Untitled thread"));
+    driver.wait_for(is_response);
+    assert!(header(&driver).contains("stead / New thread"));
+    assert_shows(&driver, "› New ");
 }
 
 #[test]
@@ -1021,6 +1188,35 @@ fn the_emacs_preset_has_its_own_prefix_and_regions() {
     driver.key(KeyCode::Char('o'));
     press(&mut driver, "x");
     assert_hides(&driver, "› x");
+}
+
+#[test]
+fn the_status_line_names_the_keys_that_work() {
+    let steady = a_busy_steady();
+    steady.respond_with(|body, _| {
+        matches!(body, RequestBody::ThreadInterrupt { .. })
+            .then_some(Outcome::Result(ResponseBody::ThreadInterruptRequested))
+    });
+    let mut driver = open(&steady);
+    assert_shows(&driver, " C-c quit");
+    driver.save_config("keys.composer.insert.C-c = 'none'");
+    assert_shows(&driver, " C-Space d quit");
+    driver.save_config("keys.preset = 'emacs'");
+    assert_shows(&driver, " C-x C-c quit");
+
+    // Until Steady answers, a message counts as a Turn that is about to run.
+    press(&mut driver, "Go");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, " C-c C-s interrupt");
+    // The key does nothing in the sidebar, so it isn't named there.
+    driver.key(control('x'));
+    driver.key(KeyCode::Char('o'));
+    assert_shows(&driver, " C-c C-s interrupt");
+    driver.key(control('x'));
+    driver.key(KeyCode::Char('o'));
+    assert_hides(&driver, " interrupt");
+    driver.save_config("");
+    assert_shows(&driver, " C-c interrupt");
 }
 
 #[test]

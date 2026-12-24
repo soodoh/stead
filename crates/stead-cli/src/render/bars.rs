@@ -135,7 +135,7 @@ pub(super) fn draw_bottom(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rec
     if needs_you > 0 {
         right.push(format!("◆ {needs_you}  ").magenta());
     }
-    if let Some(key) = view.loaded.keymap.global_key(Action::Help) {
+    if let Some(key) = view.loaded.keymap.key_for(view.context, Action::Help) {
         right.push(format!("{key} keys ").dim());
     }
 

@@ -4,7 +4,7 @@
 use stead_protocol::Ulid;
 use stead_protocol::thread_log::ThreadId;
 
-use super::index::Index;
+use super::index::{Index, ThreadRecord};
 use super::sidebar::is_hidden;
 use crate::config::{self, ClientState, ProjectKey, View};
 
@@ -33,11 +33,14 @@ pub(super) fn choose(
     state: &ClientState,
     settings: &config::Sidebar,
 ) -> Start {
-    let newest = |project: &ProjectKey| {
-        newest(index, project, settings).map(|thread_id| View::Thread {
-            environment_id,
-            thread_id,
-        })
+    let view_of = |(thread_id, _): (&ThreadId, _)| View::Thread {
+        environment_id,
+        thread_id: thread_id.clone(),
+    };
+    let active = |project: &ProjectKey| {
+        let mut threads = index.threads_of(project);
+        threads.retain(|(_, thread)| !thread.archived && !is_hidden(thread, settings));
+        threads
     };
     if let Some((project_id, directory)) = index.project_at(cwd) {
         let name = index.project_name(&project_id);
@@ -45,8 +48,12 @@ pub(super) fn choose(
             environment_id,
             project_id,
         };
+        let threads = active(&project);
+        // A blank Draft is as good as a new one, and taking it keeps every start from leaving
+        // another one behind.
+        let thread = newest(&threads).or(threads.first().copied());
         return Start {
-            open: newest(&project).map_or(Open::NewDraft(directory), Open::View),
+            open: thread.map_or(Open::NewDraft(directory), |it| Open::View(view_of(it))),
             project,
             announcement: format!("Opened {name}, the Project of this directory"),
         };
@@ -70,11 +77,15 @@ pub(super) fn choose(
             thread_id,
         } => {
             let mut threads = index.threads_of(&project).into_iter();
-            *on == environment_id && threads.any(|(id, it)| id == thread_id && !it.archived)
+            let is_usable =
+                |(id, it): (_, &ThreadRecord)| id == thread_id && !it.archived && !it.is_blank();
+            *on == environment_id && threads.any(is_usable)
         }
         view => **view == View::NeedsYou,
     });
-    let view = last_view.cloned().or_else(|| newest(&project));
+    let view = last_view
+        .cloned()
+        .or_else(|| newest(&active(&project)).map(view_of));
     Start {
         project,
         open: Open::View(view.unwrap_or(View::NeedsYou)),
@@ -82,12 +93,12 @@ pub(super) fn choose(
     }
 }
 
-/// The newest active Thread of `project` that the sidebar doesn't hide. An empty Draft is only
-/// taken when there is nothing else, which keeps every start from leaving another one behind.
-fn newest(index: &Index, project: &ProjectKey, settings: &config::Sidebar) -> Option<ThreadId> {
-    let mut threads = index.threads_of(project);
-    threads.retain(|(_, thread)| !thread.archived && !is_hidden(thread, settings));
+/// The first of `threads`, which are the newest first, that isn't a Draft, or else the first Draft
+/// with something in it.
+fn newest<'a>(
+    threads: &[(&'a ThreadId, &'a ThreadRecord)],
+) -> Option<(&'a ThreadId, &'a ThreadRecord)> {
     let started = threads.iter().find(|(_, thread)| !thread.empty);
-    let (id, _) = started.or(threads.first())?;
-    Some((*id).clone())
+    let written = || threads.iter().find(|(_, thread)| !thread.is_blank());
+    started.or_else(written).copied()
 }
