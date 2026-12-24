@@ -40,7 +40,8 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
             Some(Body::Report | Body::User(_)) => waiting = waiting.max(Some(message.created)),
             Some(Body::Assistant(step)) => {
                 return match stopped_at(step) {
-                    // What was sent before a step stopped opencode is never answered.
+                    // What was sent before a step stopped opencode counts as unanswered until a
+                    // step follows it.
                     Some(end) => waiting.is_some_and(|at| at >= end),
                     None => !is_answer(step) || waiting.is_some(),
                 };
@@ -106,12 +107,13 @@ fn is_woken<'a>(step: &Assistant, later: impl Iterator<Item = &'a Message>) -> b
         return reports.next().is_some_and(|at| at >= end);
     }
     let reports: Vec<i64> = reports.collect();
-    // 1.x frees its runner before an aborted step records its end, so a report dated before the
-    // end can start a run too. Only the step that answers it says that it did. Only 1.x's rows
-    // can have both: 2.x words its own reports otherwise, and its import adds no error.
+    // A step that failed or was aborted ends its run, so a step right after the reports belongs
+    // to a new one, even if they are dated before its end: 1.x frees its runner before an aborted
+    // step records that end, and dates a report before the report joins or starts a run. A
+    // rejected call without an error doesn't say as much, as 1.x may go on after it.
     reports.iter().any(|&at| at >= end)
         || !reports.is_empty()
-            && step.error.as_ref().is_some_and(|error| error.aborted)
+            && step.error.is_some()
             && later
                 .next()
                 .is_some_and(|next| matches!(next.body, Body::Assistant(_)))
@@ -360,17 +362,17 @@ impl Teller<'_> {
             if open && ends_the_copies && ended.is_none() {
                 ended = Some(outcome_of(last_step));
             }
-            // A Turn without a marker ends where the model answered, or opencode died, and the
-            // user spoke next. A Subagent's report that woke opencode after the model answered
-            // starts a Turn of its own, while one that came during a step says nothing about
-            // where the Turn ends, unless the step was aborted and the next one answers the
-            // report. After a call the user turned down, a prompt from before the
-            // call ended was sent while opencode worked, so only a later one ends the Turn. A
-            // prompt that nothing answers, sent before a 1.x step ended that stopped opencode,
-            // only joined its run: the Turn ends after it, at a later prompt or at a report that
-            // woke opencode. Where the messages end, only an answer or such a prompt ends it, or
-            // for a Subagent the call that waited for it or a later prompt above it: opencode may
-            // still be working on anything else.
+            // A Turn without a marker ends where the model answered, or opencode died, and the user
+            // spoke next. A Subagent's report that woke opencode after the model answered starts a
+            // Turn of its own, while one that came during a step says nothing about where the Turn
+            // ends, unless the step failed or was aborted, which ends its run, and the next one
+            // answers the report. After a call the user turned down, a prompt from before the call
+            // ended was sent while opencode worked, so only a later one ends the Turn. A prompt
+            // that nothing answers, sent before a 1.x step ended that stopped opencode, only joined
+            // its run: the Turn ends after it, at a later prompt or at a report that woke opencode.
+            // Where the messages end, only an answer or such a prompt ends it, or for a Subagent
+            // the call that waited for it or a later prompt above it: opencode may still be working
+            // on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let mut later = messages[index + 1..]
                     .iter()
