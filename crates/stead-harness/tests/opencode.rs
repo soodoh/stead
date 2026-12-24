@@ -108,10 +108,20 @@ fn prompts(events: &[SessionEvent]) -> Vec<&str> {
 }
 
 fn outcomes(events: &[SessionEvent]) -> Vec<TurnOutcome> {
+    turn_ends(events)
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect()
+}
+
+/// Where each Turn of `events` ended, and how.
+fn turn_ends(events: &[SessionEvent]) -> Vec<(Option<Anchor>, TurnOutcome)> {
     events
         .iter()
-        .filter_map(|SessionEvent { event, .. }| match &event.kind {
-            EventKind::TurnFinished { outcome } => Some(outcome.clone()),
+        .filter_map(|told| match &told.event.kind {
+            EventKind::TurnFinished { outcome } => {
+                Some((told.event.anchor.clone(), outcome.clone()))
+            }
             _ => None,
         })
         .collect()
@@ -1940,14 +1950,22 @@ fn an_imported_prompt_that_nothing_answers_after_a_failed_or_aborted_step_stays_
 }
 
 /// A run of 2.x's that only compacts a session adds no prompt or step, and still writes a marker.
-/// The import writes none, so that marker says nothing of how the imported Turn ended.
+/// The import writes none, so that marker says nothing of how the imported Turn ended: it ends at
+/// the step that stopped opencode, or at a prompt that joined its run.
 #[test]
-fn a_compaction_2x_then_ran_leaves_a_joined_prompt_in_its_failed_or_aborted_turn() {
+fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
     let time = 1_798_100_000_000_i64;
     let rejected = rejected_call(time + 1);
     let failed = json!({"type": "unknown", "message": "Compaction failed"});
-    for (kind, outcome) in imported_errors() {
-        for content in [&json!([]), &rejected] {
+    let errored = imported_errors().into_iter().flat_map(|(kind, outcome)| {
+        [json!([]), rejected.clone()].map(|content| (Some(kind), content, true, outcome.clone()))
+    });
+    // A rejected call shows that a step without an error was imported, also without 1.x's row.
+    let turned_down =
+        [true, false].map(|kept| (None, rejected.clone(), kept, TurnOutcome::Interrupted));
+    for (kind, content, kept, outcome) in errored.chain(turned_down) {
+        // Alone, or with prompts sent while the step ran.
+        for sent in [&["first"][..], &["first", "meanwhile", "also"]] {
             for marker in [
                 json!({"outcome": "succeeded"}),
                 json!({"outcome": "failed", "error": failed}),
@@ -1956,43 +1974,53 @@ fn a_compaction_2x_then_ran_leaves_a_joined_prompt_in_its_failed_or_aborted_turn
                 let home = Home::recorded(V2);
                 let (main, _) = home.main_and_child();
                 let before = home.read(&main).len();
-                keep_in_1x(
-                    &home,
-                    &main,
-                    "stopped",
-                    time + 1,
-                    None,
-                    time + 40,
-                    time + 40,
-                );
-                say_in_2x(&home, &main, "first", time);
-                add_errored_step(&home, &main, "stopped", time + 1, time + 40, kind, content);
-                say_in_2x(&home, &main, "meanwhile", time + 10);
-                say_in_2x(&home, &main, "also", time + 11);
-                let compaction = json!({"time": {"created": time + 50}});
+                if kept {
+                    let finish = kind.is_none().then_some("tool-calls");
+                    keep_in_1x(
+                        &home,
+                        &main,
+                        "stopped",
+                        time + 1,
+                        finish,
+                        time + 40,
+                        time + 40,
+                    );
+                }
+                say_in_2x(&home, &main, sent[0], time);
+                if let Some(kind) = kind {
+                    add_errored_step(&home, &main, "stopped", time + 1, time + 40, kind, &content);
+                } else {
+                    import_a_failed_call(&home, &main, "stopped", time + 1, time + 40, REJECTED);
+                }
+                // With 1.x's row, after the call ended and before the step did. Without it, only
+                // the call, which ended at `time + 3`, says when the run did.
+                let during = if kept { time + 10 } else { time + 2 };
+                for id in &sent[1..] {
+                    say_in_2x(&home, &main, id, during);
+                }
+                let compaction = json!({"time": {"created": time + 45}});
                 add_to_2x(
                     &home,
                     &main,
                     "compacted",
                     "compaction",
-                    time + 50,
+                    time + 45,
                     &compaction,
                 );
-                add_to_2x(&home, &main, "idle", "idle", time + 51, &marker);
-                let case = format!("{kind}, {content}, {marker}");
+                add_to_2x(&home, &main, "idle", "idle", time + 50, &marker);
+                let case = format!("{kind:?}, {content}, kept: {kept}, {sent:?}, {marker}");
 
                 let events = home.read(&main);
+                assert_eq!(prompts_by_turn(&events[before..]), [sent], "{case}");
+                let last = match sent {
+                    [_] => "msg_stopped",
+                    _ => "msg_also",
+                };
                 assert_eq!(
-                    prompts_by_turn(&events[before..]),
-                    [["first", "meanwhile", "also"]],
+                    turn_ends(&events[before..]),
+                    [(Some(Anchor::opencode_message_id(last)), outcome.clone())],
                     "{case}"
                 );
-                assert_eq!(
-                    outcomes(&events[before..]),
-                    std::slice::from_ref(&outcome),
-                    "{case}"
-                );
-                assert_eq!(shape(&events).last().unwrap(), "turn_finished", "{case}");
                 check_home(&home.reader());
             }
         }
@@ -2174,9 +2202,34 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
             "error": {"type": "tool.execution", "message": DISMISSED},
         }))],
     });
-    for (step, queued, outcome) in [
-        (&answered, true, "succeeded"),
-        (&dismissed, false, "interrupted"),
+    // A step the model's API failed.
+    let error = json!({"type": "provider.error", "message": "Overloaded"});
+    let failed = json!({
+        "time": {"created": time + 1, "completed": time + 3},
+        "error": error,
+        "content": [],
+    });
+    for (step, queued, marker, ended) in [
+        (
+            &answered,
+            true,
+            json!({"outcome": "succeeded"}),
+            TurnOutcome::Completed,
+        ),
+        (
+            &dismissed,
+            false,
+            json!({"outcome": "interrupted"}),
+            TurnOutcome::Interrupted,
+        ),
+        (
+            &failed,
+            false,
+            json!({"outcome": "failed", "error": error}),
+            TurnOutcome::Failed {
+                error: "Overloaded".to_owned(),
+            },
+        ),
     ] {
         let home = Home::recorded(V2);
         let (main, _) = home.main_and_child();
@@ -2187,17 +2240,15 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
             say_in_2x(&home, &main, "queued", time + 10);
             answer_in_2x(&home, &main, "answer", time + 11);
         }
-        let idle = json!({"outcome": outcome});
-        add_to_2x(&home, &main, "idle", "idle", time + 12, &idle);
+        add_to_2x(&home, &main, "idle", "idle", time + 12, &marker);
 
         let events = home.read(&main);
-        let ended = if queued {
-            TurnOutcome::Completed
-        } else {
-            TurnOutcome::Interrupted
-        };
-        assert_eq!(outcomes(&events[before..]), [ended], "{outcome}");
-        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+        let at_marker = Some(Anchor::opencode_message_id("msg_idle"));
+        assert_eq!(
+            turn_ends(&events[before..]),
+            [(at_marker, ended)],
+            "{marker}"
+        );
         check_home(&home.reader());
     }
 }
@@ -3588,11 +3639,14 @@ fn a_1x_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
         assert_eq!(outcomes(&home.read(&main)[before..]), []);
         assert!(is_listed_as_being_written(&home, &main));
 
-        let summary = json!({
-            "role": "assistant", "finish": "stop", "summary": true,
-            "time": {"created": time + 11, "completed": time + 12},
-        });
-        say_in_1x(&home, &main, "summary", time + 11, &summary);
+        summarize_in_1x(
+            &home,
+            &main,
+            ("summary", "compact"),
+            time + 11,
+            Some("stop"),
+            None,
+        );
         say_in_1x(
             &home,
             &main,
@@ -3608,27 +3662,221 @@ fn a_1x_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
         answer_in_1x(&home, &main, "answer", time + 14);
         let events = home.read(&main);
         assert_eq!(prompts_by_turn(&events[before..]), [prompts]);
+        assert_eq!(texts(&events[before..]), ["overflowed", "answer"]);
         assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
         check_home(&home.reader());
     }
 }
 
-#[test]
-fn a_1x_compaction_the_user_asked_for_leaves_a_turn_stopped_during_a_retry_wait_over() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-    end_without_finish_in_1x(&home, &main, "stopped", time + 1);
-    let part = json!({"type": "compaction", "auto": false});
-    send_part_in_1x(&home, &main, "compact", time + 10, &part);
-    set_1x_updated(&home, time);
+/// Adds a summary step of a 1.x compaction, made at `time` and over at `time + 1`, with
+/// `finish` and an error named `error`. It holds the text `id`. One that wrote its summary has a
+/// `finish` and no error. Its `parent` is the message that its run took it on: the compaction's
+/// request or, once 1.x does it again, the latest prompt.
+fn summarize_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    (id, parent): (&str, &str),
+    time: i64,
+    finish: Option<&str>,
+    error: Option<&str>,
+) {
+    let error = error.map(|name| json!({"name": name, "data": {"message": "Overloaded"}}));
+    let step = json!({
+        "role": "assistant", "parentID": format!("msg_{parent}"), "summary": true,
+        "finish": finish, "error": error,
+        "time": {"created": time, "completed": time + 1},
+    });
+    say_in_1x(home, session, id, time, &step);
+}
 
-    let events = home.read(&main);
-    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
-    assert!(!is_listed_as_being_written(&home, &main));
-    check_home(&home.reader());
+/// The ways a 1.x summary step ends without writing its summary, as the name of its error if it
+/// has one, each with how that ends its Turn: stopped during a retry wait, aborted, or failed.
+fn unwritten_summaries() -> [(Option<&'static str>, TurnOutcome); 3] {
+    let error = "Overloaded".to_owned();
+    [
+        (None, TurnOutcome::Interrupted),
+        (Some("MessageAbortedError"), TurnOutcome::Interrupted),
+        (Some("APIError"), TurnOutcome::Failed { error }),
+    ]
+}
+
+#[test]
+fn a_1x_compaction_that_never_wrote_its_summary_ends_its_turn() {
+    // What filled the context: a step that overflowed it, or one that went on to call a tool.
+    for overflow in [true, false] {
+        for (error, outcome) in unwritten_summaries() {
+            let home = Home::recorded(V1);
+            let (main, _) = home.main_and_child();
+            let before = home.read(&main).len();
+            let time = now();
+            say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+            if overflow {
+                end_without_finish_in_1x(&home, &main, "filled", time + 1);
+            } else {
+                let step = json!({
+                    "role": "assistant", "finish": "tool-calls",
+                    "time": {"created": time + 1, "completed": time + 5},
+                });
+                say_in_1x(&home, &main, "filled", time + 1, &step);
+            }
+            let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
+            send_part_in_1x(&home, &main, "compact", time + 10, &part);
+            summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, None, error);
+            set_1x_updated(&home, time);
+
+            let events = home.read(&main);
+            assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
+            assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+            assert!(!is_listed_as_being_written(&home, &main));
+            check_home(&home.reader());
+
+            // 1.x runs the compaction again for the next prompt, with no new request.
+            say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
+            summarize_in_1x(
+                &home,
+                &main,
+                ("again", "next"),
+                time + 21,
+                Some("stop"),
+                None,
+            );
+            add_synthetic_to_1x(&home, &main, "continue", time + 23, "Continue");
+            answer_in_1x(&home, &main, "answer", time + 24);
+            let events = home.read(&main);
+            assert_eq!(
+                prompts_by_turn(&events[before..]),
+                [vec!["first"], vec!["next"]]
+            );
+            assert_eq!(
+                texts_by_turn(&events[before..]),
+                [vec!["filled"], vec!["answer"]]
+            );
+            assert_eq!(
+                outcomes(&events[before..]),
+                [outcome, TurnOutcome::Completed]
+            );
+            check_home(&home.reader());
+        }
+    }
+}
+
+#[test]
+fn a_1x_compaction_that_still_runs_or_that_opencode_died_in_leaves_its_turn_open() {
+    let day = 24 * 60 * 60 * 1000;
+    for (age, is_written) in [(0, true), (day, false)] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now() - age;
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        // An answer that filled the context, so 1.x goes on to compact it.
+        answer_in_1x(&home, &main, "filled", time + 1);
+        let part = json!({"type": "compaction", "auto": true});
+        send_part_in_1x(&home, &main, "compact", time + 10, &part);
+        let summary = json!({
+            "role": "assistant", "parentID": "msg_compact", "summary": true,
+            "time": {"created": time + 11},
+        });
+        say_in_1x(&home, &main, "summary", time + 11, &summary);
+        set_1x_updated(&home, time);
+
+        assert_eq!(outcomes(&home.read(&main)[before..]), []);
+        assert_eq!(is_listed_as_being_written(&home, &main), is_written);
+        check_home(&home.reader());
+
+        say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
+        answer_in_1x(&home, &main, "answer", time + 21);
+        let events = home.read(&main);
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [vec!["first"], vec!["next"]]
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Interrupted, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_compaction_the_user_asked_for_opens_no_turn_and_leaves_an_earlier_one_as_it_was() {
+    // The earlier Turn's step: an answer, or one stopped during a retry wait.
+    for (finish, outcome) in [
+        (Some("stop"), TurnOutcome::Completed),
+        (None, TurnOutcome::Interrupted),
+    ] {
+        // No summary step yet, one that wrote its summary, or one that didn't.
+        let written = (Some("stop"), None);
+        let unwritten = unwritten_summaries().map(|(error, _)| Some((None, error)));
+        for summary in [None, Some(written)].into_iter().chain(unwritten) {
+            let home = Home::recorded(V1);
+            let (main, _) = home.main_and_child();
+            let before = home.read(&main).len();
+            let time = now();
+            say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+            let step = json!({
+                "role": "assistant", "finish": finish,
+                "time": {"created": time + 1, "completed": time + 5},
+            });
+            say_in_1x(&home, &main, "step", time + 1, &step);
+            let part = json!({"type": "compaction", "auto": false});
+            send_part_in_1x(&home, &main, "compact", time + 10, &part);
+            if let Some((finish, error)) = summary {
+                summarize_in_1x(
+                    &home,
+                    &main,
+                    ("summary", "compact"),
+                    time + 11,
+                    finish,
+                    error,
+                );
+            }
+            set_1x_updated(&home, time);
+
+            let events = home.read(&main);
+            let told = shape(&events[before..]);
+            assert_eq!(
+                told.iter().filter(|kind| *kind == "turn_started").count(),
+                1
+            );
+            assert_eq!(texts(&events[before..]), ["step"]);
+            assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
+            assert!(!is_listed_as_being_written(&home, &main));
+            check_home(&home.reader());
+        }
+    }
+}
+
+#[test]
+fn a_1x_prompt_whose_run_was_stopped_redoing_a_compaction_ends_as_the_compaction_did() {
+    for (error, outcome) in unwritten_summaries() {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        answer_in_1x(&home, &main, "answered", time + 1);
+        // The user asked for a compaction and stopped it, so 1.x still has it to do.
+        let part = json!({"type": "compaction", "auto": false});
+        send_part_in_1x(&home, &main, "compact", time + 10, &part);
+        summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, None, None);
+        say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
+        summarize_in_1x(&home, &main, ("again", "next"), time + 21, None, error);
+        set_1x_updated(&home, time);
+
+        let events = home.read(&main);
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [vec!["first"], vec!["next"]]
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Completed, outcome]
+        );
+        assert!(!is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+    }
 }
 
 #[test]

@@ -453,12 +453,14 @@ impl Teller<'_> {
                                 }
                             }
                         }
-                        // The import writes no marker, so one after a prompt that joined the run
-                        // of an answer, or of a step that failed or was aborted, is from a later
-                        // run of 2.x's that added no prompt or step, such as a manual compaction.
+                        // The import writes no marker, so one after an imported step that stopped
+                        // opencode, or after a prompt that joined its run or an answer's, is from a
+                        // later run of 2.x's that added no prompt or step, such as a manual
+                        // compaction.
                         Some(next) if matches!(next.body, Body::Idle(_)) => {
-                            joined.is_some()
-                                || unanswered && last_step.is_some_and(|step| step.error.is_some())
+                            let imported_stop = matches!(&message.body,
+                                Body::Assistant(step) if step.imported_stop_at().is_some());
+                            joined.is_some() || unanswered || imported_stop
                         }
                         Some(_) => false,
                         None => {
