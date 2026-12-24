@@ -160,7 +160,7 @@ pub fn start_fresh_session(
         }
         Some(_) => {}
     }
-    leave_session(tx, thread_id, SessionStart::Fresh)?;
+    leave_session(tx, thread_id, SessionStart::Fresh, now)?;
     let session_index = next_message_session(tx, thread_id)?;
     add_item(tx, thread_id, session_index, ItemKind::FreshSession, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadFreshSessionStarted))
@@ -172,13 +172,14 @@ fn leave_session(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     start: SessionStart,
+    now: Timestamp,
 ) -> rusqlite::Result<()> {
     threads::set_next_session(tx, thread_id, Some(start))?;
     if harness_sessions::current(tx, thread_id)?.process.is_some() {
         tx.wake_harness(thread_id);
         return Ok(());
     }
-    handoff::start_next_session(tx, thread_id)
+    handoff::start_next_session(tx, thread_id, now)
 }
 
 /// The index of the Harness session that a message sent now goes to.

@@ -32,7 +32,8 @@ pub struct LaunchProfile {
     /// Profile home directory, when isolated from the user's default home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_dir: Option<PathBuf>,
-    /// The API key, for a Harness that takes it from its settings rather than its environment.
+    /// The API key, for a Harness that takes it from its settings rather than its environment:
+    /// Antigravity, whose adapter is still to come. The other adapters ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
 }
@@ -64,6 +65,16 @@ pub enum HeadlessSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<NativeSessionId>,
     },
+}
+
+impl HeadlessSession {
+    /// The id of the session that the launch opens, unless the Harness is to choose it.
+    pub fn session_id(&self) -> Option<&NativeSessionId> {
+        match self {
+            Self::New { session_id } | Self::Fork { session_id, .. } => session_id.as_ref(),
+            Self::Resume { session_id } => Some(session_id),
+        }
+    }
 }
 
 /// Inputs Steady provides when asking an adapter for a headless [`LaunchSpec`].

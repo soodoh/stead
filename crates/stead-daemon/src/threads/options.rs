@@ -63,7 +63,7 @@ pub fn for_new_thread(options: ThreadOptions, profiles: &Profiles) -> Result<Cho
         effort: name_or(options.effort, || default_effort(default_model?)),
         access_level: options
             .access_level
-            .unwrap_or_else(|| configured_access(defaults.default_access)),
+            .unwrap_or_else(|| adapter::wire_access_level(defaults.default_access)),
         plan_mode: options.plan_mode.unwrap_or_default(),
     };
     Supported::by(&profile, None).check(&ThreadOptions {
@@ -90,16 +90,6 @@ fn default_effort(default: &DefaultModel) -> Option<String> {
     match default.options.get("effort")? {
         OptionValue::Choice(effort) => Some(effort.clone()),
         OptionValue::Switch(_) => None,
-    }
-}
-
-/// The wire's form of the access level in the settings.
-fn configured_access(level: stead_harness::AccessLevel) -> AccessLevel {
-    match level {
-        stead_harness::AccessLevel::Supervised => AccessLevel::Supervised,
-        stead_harness::AccessLevel::AutoAcceptEdits => AccessLevel::AutoAcceptEdits,
-        stead_harness::AccessLevel::Auto => AccessLevel::Auto,
-        stead_harness::AccessLevel::FullAccess => AccessLevel::FullAccess,
     }
 }
 
@@ -202,28 +192,37 @@ fn switch_profile(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
-    let is_handoff = |start: Option<SessionStart>| {
-        matches!(start, Some(SessionStart::Handoff { .. })).then_some(ProfileSwitch::Handoff)
+    let starting_with = |start: Option<SessionStart>| match start {
+        Some(SessionStart::Handoff { .. }) => ProfileSwitch::Handoff,
+        _ => ProfileSwitch::Native,
     };
+    let own_key = session.continuation_key.clone();
+    let own_key = own_key.unwrap_or_else(|| profiles.first_continuation_key());
+    let has_own_key = own_key == profiles.continuation_key(profile);
     let switch = if let Some(next) = threads::next_session(tx, &before.id)? {
-        // The session it is about to leave for can be the new profile's as well.
-        is_handoff(Some(next)).unwrap_or(ProfileSwitch::Native)
+        let left_by_switch = SessionStart::Handoff {
+            reason: HandoffReason::ProfileSwitch,
+        };
+        if next == left_by_switch && has_own_key {
+            // Back before the Turn has ended.
+            harness_sessions::stay(tx, &before.id, now)?;
+            ProfileSwitch::Native
+        } else {
+            // The session it is about to leave for can be the new profile's as well.
+            starting_with(Some(next))
+        }
     } else if !session.resumable
         && (before.state != ThreadState::Working || session.continuation_key.is_none())
     {
         // Nothing has happened in the session yet, so it has no context to bring along, but it
         // can still have to start with a Handoff.
-        is_handoff(session.start).unwrap_or(ProfileSwitch::Native)
+        starting_with(session.start)
+    } else if has_own_key {
+        ProfileSwitch::Native
     } else {
-        let own_key = session.continuation_key.clone();
-        let own_key = own_key.unwrap_or_else(|| profiles.first_continuation_key());
-        if own_key == profiles.continuation_key(profile) {
-            ProfileSwitch::Native
-        } else {
-            let reason = HandoffReason::ProfileSwitch;
-            leave_session(tx, &before.id, SessionStart::Handoff { reason })?;
-            ProfileSwitch::Handoff
-        }
+        let reason = HandoffReason::ProfileSwitch;
+        leave_session(tx, &before.id, SessionStart::Handoff { reason }, now)?;
+        ProfileSwitch::Handoff
     };
     let session_index = next_message_session(tx, &before.id)?;
     let item = ItemKind::ProfileChanged {

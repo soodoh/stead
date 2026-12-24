@@ -143,9 +143,9 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
     };
     let continuation_key = profiles.continuation_key(&profile);
     if session.resumable && !can_resume(&session, &continuation_key, &profiles) {
-        let thread_id = thread_id.clone();
+        let (thread_id, now) = (thread_id.clone(), (context.clock)());
         session = context.database.write(move |tx| {
-            handoff::start_session(tx, &thread_id, HandoffReason::Recovery)?;
+            handoff::start_session(tx, &thread_id, HandoffReason::Recovery, now)?;
             harness_sessions::current(tx, &thread_id)
         })?;
     }
@@ -156,11 +156,7 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
         // would refuse to start another with it.
         _ => adapter::new_session(protocol)?,
     };
-    let native_id = match &session {
-        HeadlessSession::New { session_id } => session_id.clone(),
-        HeadlessSession::Resume { session_id } => Some(session_id.clone()),
-        HeadlessSession::Fork { session_id, .. } => session_id.clone(),
-    };
+    let native_id = session.session_id().cloned();
 
     let build = || -> Result<(HarnessAdapter, SpawnSpec), Error> {
         let cwd = PathBuf::from(&thread.cwd);

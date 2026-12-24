@@ -6,7 +6,7 @@
 //!
 //! The arguments of the agents that speak ACP are the ones they have in the
 //! [ACP registry](https://agentclientprotocol.com/registry), as of 2026-12-24. FreeHand isn't in
-//! it, and its arguments are those of its own documentation.
+//! it; its arguments are the ones that the research for Stead found it to take.
 
 /// How Stead talks to a Harness, which is the adapter that drives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,7 +35,8 @@ pub struct Harness {
     pub args: &'static [&'static str],
     /// Environment variables to set, unless the profile sets them.
     pub env: &'static [(&'static str, &'static str)],
-    /// Where it keeps its home directory, where Stead knows that and can change it.
+    /// Where it keeps its home directory, or `None` when Stead doesn't know. A profile can't set
+    /// one then.
     pub home: Option<HomeDir>,
 }
 
@@ -87,12 +88,31 @@ pub const HARNESSES: &[Harness] = &[
         &["acp", "--process-per-session"],
     ),
     acp("gemini", "Gemini CLI", "gemini", &["--acp"]),
-    acp("opencode", "opencode", "opencode", &["acp"]),
-    acp("copilot", "Copilot CLI", "copilot", &["--acp"]),
+    Harness {
+        // It keeps its sessions in `opencode` there.
+        home: Some(HomeDir {
+            variable: "XDG_DATA_HOME",
+            default: ".local/share",
+        }),
+        ..acp("opencode", "opencode", "opencode", &["acp"])
+    },
+    Harness {
+        home: Some(HomeDir {
+            variable: "COPILOT_HOME",
+            default: ".copilot",
+        }),
+        ..acp("copilot", "Copilot CLI", "copilot", &["--acp"])
+    },
     acp("grok", "Grok Build", "grok", &["agent", "stdio"]),
     acp("freehand", "FreeHand", "freehand", &["acp"]),
     acp("amp", "Amp", "amp-acp", &[]),
-    acp("codex", "Codex", "codex-acp", &[]),
+    Harness {
+        home: Some(HomeDir {
+            variable: "CODEX_HOME",
+            default: ".codex",
+        }),
+        ..acp("codex", "Codex", "codex-acp", &[])
+    },
     acp("cursor", "Cursor", "cursor-agent", &["acp"]),
     Harness {
         env: &[("MUSE_EXPERIMENTAL_ACP", "on")],
@@ -109,7 +129,7 @@ pub const HARNESSES: &[Harness] = &[
     acp("kimi", "Kimi CLI", "kimi", &["acp"]),
     Harness {
         binary: None,
-        ..acp("acp", "The ACP agent", "", &[])
+        ..acp("acp", "the ACP Harness", "", &[])
     },
 ];
 

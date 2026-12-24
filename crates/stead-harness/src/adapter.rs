@@ -101,8 +101,8 @@ pub struct WriteBytes {
     pub bytes: Vec<u8>,
 }
 
-/// The settings of a session that an [`Adapter`] can only give its Harness when it launches it, or
-/// can also give it then.
+/// Which settings an [`Adapter`] can give its Harness at launch. It may be able to change them
+/// later too, which its capabilities say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchSettings {
     /// [`HeadlessLaunchRequest::model`].

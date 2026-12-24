@@ -46,6 +46,16 @@ pub fn access_level(level: AccessLevel) -> stead_harness::AccessLevel {
     }
 }
 
+/// The wire's form of an access level, such as the one in the settings.
+pub fn wire_access_level(level: stead_harness::AccessLevel) -> AccessLevel {
+    match level {
+        stead_harness::AccessLevel::Supervised => AccessLevel::Supervised,
+        stead_harness::AccessLevel::AutoAcceptEdits => AccessLevel::AutoAcceptEdits,
+        stead_harness::AccessLevel::Auto => AccessLevel::Auto,
+        stead_harness::AccessLevel::FullAccess => AccessLevel::FullAccess,
+    }
+}
+
 /// A new Harness session, with an id where the Harness takes one.
 pub fn new_session(protocol: Protocol) -> io::Result<HeadlessSession> {
     let session_id = match protocol {
@@ -74,11 +84,7 @@ impl HarnessAdapter {
     ) -> Result<Self, LaunchError> {
         Ok(match protocol {
             Protocol::Claude => {
-                let id = match session {
-                    HeadlessSession::New { session_id } => session_id.clone(),
-                    HeadlessSession::Resume { session_id } => Some(session_id.clone()),
-                    HeadlessSession::Fork { session_id, .. } => session_id.clone(),
-                };
+                let id = session.session_id().cloned();
                 let id = id.unwrap_or_else(|| NativeSessionId::new(""));
                 Self::Claude(Box::new(ClaudeAdapter::new(id)))
             }

@@ -153,6 +153,11 @@ impl MappingState {
         self.session_index
     }
 
+    /// The `user_message` items whose echo hasn't arrived.
+    pub fn accepted_items(&self) -> impl Iterator<Item = &ItemId> {
+        self.accepted.values()
+    }
+
     /// The state for the Thread's next Harness session, once the process of this one has ended.
     /// The messages that still wait go to that session.
     pub fn into_next_session(self) -> Self {

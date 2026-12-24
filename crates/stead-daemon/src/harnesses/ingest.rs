@@ -163,7 +163,7 @@ fn settle(
     ids.check()?;
     append(tx, thread_id, mapped.entries, now)?;
     save(tx, thread_id, &mapped.state)?;
-    handoff::start_next_session(tx, thread_id)
+    handoff::start_next_session(tx, thread_id, now)
 }
 
 fn append(

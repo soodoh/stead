@@ -389,6 +389,43 @@ fn a_switch_to_another_continuation_key_goes_on_in_another_session() {
     assert!(session_after(&launches[2].1, "--session-id").is_some());
 }
 
+#[test]
+fn a_switch_and_back_during_a_turn_keeps_the_session() {
+    let home = Home::new();
+    let scenario = Scenario::claude()
+        .with_turn(works())
+        .with_turn(says("Still here"));
+    let claude = FakeClaude::install(&home, &scenario);
+    configure(
+        &home,
+        "[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"",
+    );
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread(&home);
+    thread.send("Go");
+    thread.wait_for_text("Working");
+    thread.set(on_profile("work"));
+    thread.send("Next");
+    thread.set(on_profile("claude"));
+    thread.interrupt();
+    let items = thread.wait_for_turns(2);
+    let said = shape(&items);
+    assert_eq!(
+        said[3..6],
+        [
+            "profile: claude to work (Handoff)",
+            "user: Next",
+            "profile: work to claude (Native)"
+        ]
+    );
+    assert_eq!(said.last().unwrap(), "completed");
+    // All but the first switch, which is still marked for the session that never came.
+    let mut sessions = sessions(&items);
+    assert_eq!(sessions.remove(3), 1);
+    assert!(sessions.iter().all(|&index| index == 0));
+    assert_eq!(claude.launches().len(), 1);
+}
+
 /// A scenario whose models have levels of effort.
 fn with_effort(mut scenario: Scenario) -> Scenario {
     scenario.initialize.models = vec![json!({ "value": "opus", "supportsEffort": true })];
@@ -641,7 +678,7 @@ fn a_profile_that_moves_its_home_starts_another_session() {
     claude.script(&turns(&["Two"]));
     thread.send("Second");
     let items = thread.wait_for_turns(2);
-    assert_eq!(sessions(&items)[4..], [0, 1, 1, 1]);
+    assert_eq!(sessions(&items)[4..], [1; 4]);
     // The old home's sessions aren't there.
     assert!(session_after(&claude.launches()[1].1, "--session-id").is_some());
 }
@@ -669,15 +706,8 @@ fn a_renamed_profile_keeps_its_threads_and_their_processes() {
     };
     result(&thread.client, rename);
     assert_eq!(thread.thread().profile, "job");
-    // Once it applies, a new Thread can have it.
-    wait_for("the new name", || {
-        let request = thread.client.request(RequestBody::ThreadCreate {
-            cwd: "/".to_owned(),
-            title: None,
-            options: Some(on_profile("job")),
-        });
-        matches!(outcome(&thread.client, request), Outcome::Result(_)).then_some(())
-    });
+    // It applies at once.
+    Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("job")));
     thread.send("Second");
     thread.wait_for_turns(2);
     assert_eq!(claude.launches().len(), 1);

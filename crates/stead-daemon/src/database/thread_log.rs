@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
-use stead_protocol::thread_log::{Entry, EntryBody, Items, ThreadId, TurnId, fold};
+use stead_protocol::thread_log::{Entry, EntryBody, Item, ItemId, Items, ThreadId, TurnId, fold};
 
 use super::{WriteTx, json};
 
@@ -40,6 +40,41 @@ pub fn append(
         ])?;
     tx.changes.logs.insert(thread_id.clone());
     Ok(entry)
+}
+
+/// Has the item `item_id` of a Thread's log, which has no Turn yet, belong to the Harness session
+/// `session_index`. The new entry takes the place of the one that created the item, so the item
+/// stays where it is.
+pub fn move_to_session(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+    session_index: u32,
+    timestamp: Timestamp,
+) -> rusqlite::Result<()> {
+    let created = tx
+        .prepare_cached(
+            "SELECT entry FROM thread_log
+             WHERE thread_id = ?1 AND entry ->> '$.body.item.id' = ?2 ORDER BY seq DESC LIMIT 1",
+        )?
+        .query_row([thread_id.as_str(), item_id.as_str()], decode_entry)
+        .optional()?;
+    let Some(EntryBody::Create { item }) = created.map(|entry| entry.body) else {
+        return Ok(());
+    };
+    if item.session_index != session_index {
+        let item = Item {
+            session_index,
+            ..item
+        };
+        let entry = NewEntry {
+            timestamp,
+            turn_id: None,
+            body: EntryBody::Create { item },
+        };
+        append(tx, thread_id, entry)?;
+    }
+    Ok(())
 }
 
 /// The seq of the last entry of a Thread's log, 0 when it's empty, or `None` when there is

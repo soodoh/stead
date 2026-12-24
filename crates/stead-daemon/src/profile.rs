@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use stead_harness::catalogue::{self, Harness};
+use stead_harness::catalogue::{self, Harness, Protocol};
 use stead_harness::launch::LaunchProfile;
 use stead_protocol::request::{ErrorCode, RequestError};
 
@@ -128,6 +128,7 @@ impl Profiles {
         if !profile.settings.enabled {
             return Err(ProfileError::TurnedOff(slug.to_owned()));
         }
+        self.check_home(&profile)?;
         self.binary(&profile)?;
         Ok(profile)
     }
@@ -202,9 +203,16 @@ impl Profiles {
         }
         let api_key = settings.api_key.as_ref();
         let api_key = api_key.map(|key| secret("api_key".to_owned(), key));
-        let home_dir = settings.home.as_ref().map(|_| self.home_dir(profile));
-        if home_dir.as_ref().is_some_and(|home| !home.is_absolute()) {
-            return Err(ProfileError::RelativeHome(slug.clone()));
+        self.check_home(profile)?;
+        let mut home_dir = settings.home.as_ref().map(|_| self.home_dir(profile));
+        if harness.protocol == Protocol::Acp
+            && let Some(home) = &harness.home
+            && let Some(dir) = home_dir.take()
+        {
+            // ACP has no way of its own to tell an agent its home, so its adapter takes none.
+            let dir = dir.into_os_string().into_string();
+            let dir = dir.map_err(|_| ProfileError::RelativeHome(slug.clone()))?;
+            env.insert(home.variable.to_owned(), dir);
         }
         let own_args = harness.args.iter().map(|arg| (*arg).to_owned());
         Ok(LaunchProfile {
@@ -214,6 +222,20 @@ impl Profiles {
             home_dir,
             api_key: api_key.transpose()?,
         })
+    }
+
+    /// Refuses a home that a profile's Harness can't have.
+    fn check_home(&self, profile: &HarnessProfile) -> Result<(), ProfileError> {
+        if profile.settings.home.is_none() {
+            return Ok(());
+        }
+        if profile.harness.home.is_none() {
+            return Err(ProfileError::UnsupportedHome(profile.slug.clone()));
+        }
+        if !self.home_dir(profile).is_absolute() {
+            return Err(ProfileError::RelativeHome(profile.slug.clone()));
+        }
+        Ok(())
     }
 
     /// The directory that a profile's Harness keeps its sessions in. Where Stead doesn't know it,
@@ -329,6 +351,8 @@ pub enum ProfileError {
         /// The binary: a name to find on PATH, or a path.
         binary: PathBuf,
     },
+    /// It has a `home`, and Stead doesn't know how to give its Harness one.
+    UnsupportedHome(String),
     /// Its `home` isn't an absolute path.
     RelativeHome(String),
     /// One of its secrets can't be looked up.
@@ -361,6 +385,11 @@ impl fmt::Display for ProfileError {
                     f.write_str("which isn't on Steady's PATH")
                 }
             }
+            Self::UnsupportedHome(slug) => write!(
+                f,
+                "Stead can't give the Harness of the profile `{slug}` a `home`; set the variable \
+                 it goes by in `profiles.{slug}.env`"
+            ),
             Self::RelativeHome(slug) => {
                 write!(f, "`profiles.{slug}.home` has to be an absolute path")
             }
@@ -543,6 +572,10 @@ mod tests {
             [profiles.elsewhere]
             harness = "claude"
             env.HOME = "/home/other"
+
+            [profiles.codex-work]
+            harness = "codex"
+            env.CODEX_HOME = "/home/dev/.codex-work"
             "#,
         );
         let key = |slug| profiles.continuation_key(&profiles.find(slug).unwrap());
@@ -554,6 +587,8 @@ mod tests {
             ("work", "/home/dev/.claude-work"),
             ("elsewhere", "/home/other/.claude"),
             ("pi", "/home/dev/.pi/agent"),
+            ("codex", "/home/dev/.codex"),
+            ("codex-work", "/home/dev/.codex-work"),
         ] {
             assert_eq!(key(slug).home_dir, Path::new(home), "{slug}");
         }
@@ -562,6 +597,42 @@ mod tests {
         let account = |slug| profiles.billing_account(&profiles.find(slug).unwrap());
         assert_eq!(account("claude"), "claude:/home/dev/.claude");
         assert_eq!(account("work"), "work");
+    }
+
+    #[test]
+    fn a_home_is_set_the_way_its_harness_takes_it() {
+        let scratch = Scratch::new();
+        for name in ["codex-acp", "gemini"] {
+            scratch.install(name);
+        }
+        let profiles = scratch.profiles(
+            r#"
+            [profiles.work]
+            harness = "codex"
+            home = "~/.codex-work"
+
+            [profiles.relative]
+            harness = "codex"
+            home = "here"
+
+            [profiles.gemini]
+            home = "~/.gemini-work"
+            "#,
+        );
+        let launch = profiles
+            .resolve(&profiles.offered("work").unwrap())
+            .unwrap();
+        assert_eq!(launch.env["CODEX_HOME"], "/home/dev/.codex-work");
+        assert_eq!(launch.home_dir, None);
+        for (slug, problem) in [
+            (
+                "relative",
+                ProfileError::RelativeHome("relative".to_owned()),
+            ),
+            ("gemini", ProfileError::UnsupportedHome("gemini".to_owned())),
+        ] {
+            assert_eq!(profiles.offered(slug), Err(problem));
+        }
     }
 
     #[test]

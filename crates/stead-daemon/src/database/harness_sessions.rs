@@ -13,10 +13,11 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use stead_harness::{Capabilities, NativeSessionId, StateBlob};
 use stead_holder::paths::HolderId;
+use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{HandoffReason, ThreadId};
 
 use super::holders::decode_id;
-use super::{WriteTx, json};
+use super::{WriteTx, json, thread_log, threads};
 use crate::harnesses::replacement::RunsWith;
 use crate::mapper::{MappingState, SessionUpdate};
 use crate::profile::ContinuationKey;
@@ -89,9 +90,33 @@ pub fn begin(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     start: SessionStart,
+    now: Timestamp,
 ) -> rusqlite::Result<()> {
     let state = mapping(tx, thread_id)?.into_next_session();
-    insert(tx, thread_id, Some(start), &state)
+    insert(tx, thread_id, Some(start), &state)?;
+    take_waiting_messages(tx, thread_id, &state, now)
+}
+
+/// Has the messages that still wait belong to the session that `state` is for, wherever they were
+/// to go when they were sent.
+fn take_waiting_messages(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    state: &MappingState,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    for item_id in state.accepted_items() {
+        thread_log::move_to_session(tx, thread_id, item_id, state.session_index(), now)?;
+    }
+    Ok(())
+}
+
+/// Has a Thread go on in its current Harness session after all, instead of the next one it was
+/// about to leave for.
+pub fn stay(tx: &mut WriteTx<'_>, thread_id: &ThreadId, now: Timestamp) -> rusqlite::Result<()> {
+    threads::set_next_session(tx, thread_id, None)?;
+    let state = mapping(tx, thread_id)?;
+    take_waiting_messages(tx, thread_id, &state, now)
 }
 
 fn insert(
