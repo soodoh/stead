@@ -67,7 +67,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 
 ## ACP
 
-- **Schema:** the `agent-client-protocol-schema` crate, under `~/.cargo/registry/src/*/`, with `src/v1/` and `src/v2/`. Read the version in `Cargo.lock`, since the registry can hold others.
+- **Schema:** the `agent-client-protocol-schema` crate, in `~/.cargo/registry/src/*/agent-client-protocol-schema-<version>/`, under `src/v1/` and `src/v2/`. Read the version in `Cargo.lock`, since the registry can hold others.
 - **Docs:** [v2](https://agentclientprotocol.com/protocol/v2/overview), and an [index of every page](https://agentclientprotocol.com/llms.txt).
 
 ## libghostty-vt
@@ -75,4 +75,4 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 Not a harness, but its source is just as hard to find. [`stead-vt`'s `Cargo.toml`](../../crates/stead-vt/Cargo.toml) pins a commit of `libghostty-rs`.
 
 - **Rust bindings:** `cargo fetch`, then `~/.cargo/git/checkouts/libghostty-rs-*/<short commit>/crates/`.
-- **Zig source:** the Ghostty release that `GHOSTTY_VERSION` names in `libghostty-vt-sys/build.rs` there. A build unpacks it to `target/debug/build/libghostty-vt-sys-*/out/src/`. Without a build, download `https://release.files.ghostty.org/libghostty-vt/<version>/libghostty-vt-<version>.tar.gz`; `build.rs` has its SHA-256.
+- **Zig source:** the Ghostty release that `GHOSTTY_VERSION` names in `libghostty-vt-sys/build.rs` there. A build unpacks it to `target/debug/build/libghostty-vt-sys/*/out/src/`. Without a build, download `https://release.files.ghostty.org/libghostty-vt/<version>/libghostty-vt-<version>.tar.gz`; `build.rs` has its SHA-256.
