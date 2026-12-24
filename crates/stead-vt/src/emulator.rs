@@ -62,6 +62,8 @@ impl From<libghostty_vt::Error> for Error {
 #[derive(Debug)]
 pub struct Emulator {
     pub(crate) terminal: Terminal<'static>,
+    /// How many columns wide its owner made it.
+    cols: u16,
     /// Only for the shape of the cursor.
     pub(crate) render: RenderState<'static>,
     /// The last read of the screen.
@@ -85,6 +87,7 @@ impl Emulator {
         Effects::register(&mut terminal)?;
         let mut emulator = Self {
             terminal,
+            cols,
             render: RenderState::new()?,
             screen: ScreenRead::default(),
             screen_is_stale: true,
@@ -97,11 +100,17 @@ impl Emulator {
     /// Feeds the program's output to the emulator. A chunk can end anywhere, even inside an escape
     /// sequence or a character.
     ///
-    /// A program can change the width itself, with `DECCOLM` once it has set mode 40. The emulator
-    /// is then no longer the size its owner last gave it.
+    /// Only its owner changes its size. A program that changes the width (`DECCOLM`, once it has set
+    /// mode 40) clears the screen as usual, but the width is back to what it was after this chunk.
     pub fn feed(&mut self, bytes: &[u8]) {
         self.screen_is_stale = true;
         self.terminal.vt_write(bytes);
+        if self.terminal.cols().is_ok_and(|cols| cols != self.cols)
+            && let Ok(rows) = self.terminal.rows()
+        {
+            // This can only fail for lack of memory, and then the next chunk tries again.
+            let _ = self.resize(self.cols, rows);
+        }
     }
 
     /// Changes the size of the screen. Soft-wrapped lines on the primary screen wrap again at the
@@ -120,7 +129,9 @@ impl Emulator {
         if !autowrap {
             self.terminal.set_mode(Mode::WRAPAROUND, false)?;
         }
-        Ok(resized?)
+        resized?;
+        self.cols = cols;
+        Ok(())
     }
 
     /// Takes a snapshot: opaque bytes that give a fresh emulator of the same size the same screen.
