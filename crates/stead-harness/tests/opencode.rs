@@ -4693,8 +4693,7 @@ fn a_1x_prompt_whose_run_was_stopped_redoing_a_compaction_ends_as_the_compaction
 fn stop_an_asked_compaction_in_1x(home: &Home, session: &NativeSessionId, time: i64) {
     say_in_1x(home, session, "first", time, &json!({"role": "user"}));
     answer_in_1x(home, session, "answered", time + 1);
-    let part = json!({"type": "compaction", "auto": false});
-    send_part_in_1x(home, session, "compact", time + 10, &part);
+    ask_for_compaction_in_1x(home, session, "compact", time + 10);
     summarize_in_1x(home, session, ("summary", "compact"), time + 11, None, None);
 }
 
@@ -4765,16 +4764,7 @@ fn a_1x_prompt_sent_while_a_compaction_was_redone_stays_in_the_run_that_takes_it
         let home = Home::recorded(V1);
         let (main, _) = home.main_and_child();
         let before = home.read(&main).len();
-        stop_an_asked_compaction_in_1x(&home, &main, time);
-        say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
-        let finish = Some("stop");
-        summarize_in_1x(&home, &main, ("again", "next"), time + 22, finish, None);
-        // The summary step takes a while.
-        home.execute(&format!(
-            "UPDATE message SET data = json_set(data, '$.time.completed', {}) \
-             WHERE id = 'msg_again'",
-            time + 40
-        ));
+        redo_a_compaction_in_1x(&home, &main, time);
         say_in_1x(&home, &main, "meanwhile", sent, &json!({"role": "user"}));
         set_1x_updated(&home, time);
 
@@ -4949,8 +4939,7 @@ fn a_1x_compaction_asked_for_while_an_automatic_one_started_leaves_its_turn_whol
             say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
             parent = "next";
         }
-        let part = json!({"type": "compaction", "auto": false});
-        send_part_in_1x(&home, &main, "asked", time + 21, &part);
+        ask_for_compaction_in_1x(&home, &main, "asked", time + 21);
         let finish = Some("stop");
         summarize_in_1x(&home, &main, ("again", parent), time + 22, finish, None);
         set_1x_updated(&home, time);
@@ -4971,6 +4960,133 @@ fn a_1x_compaction_asked_for_while_an_automatic_one_started_leaves_its_turn_whol
     }
 }
 
+/// Adds to a 1.x session, from `time` on, an answered prompt `earlier`, a prompt `first` whose
+/// step `filled` the context, the automatic compaction `auto` of that, whose summary step
+/// `failed` ended with the error named `error`, and one that the user asked for, whose summary
+/// step failed too. `tail_start` is the first message that 1.x keeps after the latter's summary.
+/// Then a prompt `next` and the summary step `again` of the compaction redone for it.
+fn redo_one_of_two_compactions_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    time: i64,
+    (overflow, error): (bool, Option<&str>),
+    tail_start: Option<&str>,
+) {
+    say_in_1x(home, session, "earlier", time, &json!({"role": "user"}));
+    answer_in_1x(home, session, "answered", time + 1);
+    say_in_1x(home, session, "first", time + 5, &json!({"role": "user"}));
+    if overflow {
+        end_without_finish_in_1x(home, session, "filled", time + 6);
+    } else {
+        let step = json!({
+            "role": "assistant", "finish": "tool-calls",
+            "time": {"created": time + 6, "completed": time + 7},
+        });
+        say_in_1x(home, session, "filled", time + 6, &step);
+    }
+    let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
+    send_part_in_1x(home, session, "auto", time + 10, &part);
+    summarize_in_1x(home, session, ("failed", "auto"), time + 11, None, error);
+
+    let mut part = json!({"type": "compaction", "auto": false});
+    if let Some(id) = tail_start {
+        part["tail_start_id"] = json!(format!("msg_{id}"));
+    }
+    send_part_in_1x(home, session, "asked", time + 20, &part);
+    let error = Some("APIError");
+    summarize_in_1x(home, session, ("summary", "asked"), time + 21, None, error);
+
+    say_in_1x(home, session, "next", time + 30, &json!({"role": "user"}));
+    let finish = Some("stop");
+    summarize_in_1x(home, session, ("again", "next"), time + 31, finish, None);
+    set_1x_updated(home, time);
+}
+
+/// 1.x puts a request that has a tail before that tail, so an automatic one in the tail is the
+/// last one, which it does again.
+#[test]
+fn a_1x_run_that_redid_an_automatic_compaction_older_than_an_asked_one_goes_on_to_its_prompt() {
+    let time = now();
+    for overflow in [false, true] {
+        for (error, outcome) in unwritten_summaries() {
+            let case = format!("overflow: {overflow}, error: {error:?}");
+            let home = Home::recorded(V1);
+            let (main, _) = home.main_and_child();
+            let before = home.read(&main).len();
+            // 1.x sends the prompt that overflowed again only if the tail holds an earlier one.
+            let tail_start = if overflow { "earlier" } else { "first" };
+            let compaction = (overflow, error);
+            redo_one_of_two_compactions_in_1x(&home, &main, time, compaction, Some(tail_start));
+
+            let events = home.read(&main);
+            assert_eq!(
+                outcomes(&events[before..]),
+                [TurnOutcome::Completed, outcome.clone()],
+                "{case}"
+            );
+            assert!(is_listed_as_being_written(&home, &main), "{case}");
+
+            let mut last_prompts = vec!["next"];
+            if overflow {
+                let prompt = json!({"role": "user"});
+                say_in_1x(&home, &main, "first again", time + 33, &prompt);
+                last_prompts.push("first again");
+            } else {
+                add_synthetic_to_1x(&home, &main, "continue", time + 33, "Continue");
+            }
+            answer_in_1x(&home, &main, "answer", time + 34);
+            let events = home.read(&main);
+            assert_eq!(
+                prompts_by_turn(&events[before..]),
+                [vec!["earlier"], vec!["first"], last_prompts],
+                "{case}"
+            );
+            assert_eq!(
+                texts_by_turn(&events[before..]),
+                [vec!["answered"], vec!["filled"], vec!["answer"]],
+                "{case}"
+            );
+            assert_eq!(
+                outcomes(&events[before..]),
+                [TurnOutcome::Completed, outcome, TurnOutcome::Completed],
+                "{case}"
+            );
+            check_home(&home.reader());
+        }
+    }
+}
+
+#[test]
+fn a_1x_run_that_redid_an_asked_compaction_newer_than_an_automatic_one_leaves_its_prompt() {
+    let time = now();
+    // The tail starts after the automatic request, or there is none.
+    for tail_start in [Some("failed"), None] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let compaction = (false, None);
+        redo_one_of_two_compactions_in_1x(&home, &main, time, compaction, tail_start);
+
+        let events = home.read(&main);
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [vec!["earlier"], vec!["first"], vec!["next"]],
+            "{tail_start:?}"
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [
+                TurnOutcome::Completed,
+                TurnOutcome::Interrupted,
+                TurnOutcome::Interrupted
+            ],
+            "{tail_start:?}"
+        );
+        assert!(!is_listed_as_being_written(&home, &main), "{tail_start:?}");
+        check_home(&home.reader());
+    }
+}
+
 /// The redone summary step is one that 1.x made after the step it died in.
 #[test]
 fn a_1x_redone_compaction_shows_that_opencode_died_in_an_earlier_step() {
@@ -4981,8 +5097,7 @@ fn a_1x_redone_compaction_shows_that_opencode_died_in_an_earlier_step() {
     say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
     let step = json!({"role": "assistant", "time": {"created": time + 1}});
     say_in_1x(&home, &main, "partial", time + 1, &step);
-    let part = json!({"type": "compaction", "auto": false});
-    send_part_in_1x(&home, &main, "compact", time + 10, &part);
+    ask_for_compaction_in_1x(&home, &main, "compact", time + 10);
     summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, None, None);
     say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
     let finish = Some("stop");

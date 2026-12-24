@@ -48,7 +48,8 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
                     None => !is_answer(step) || waiting.is_some(),
                 };
             }
-            // Its run ended with it, so only what came after it still waits.
+            // Its run ended without answering, at this step or at a compaction it did next, so
+            // only what came after it still waits.
             Some(Body::RedoneCompaction) => break,
             Some(_) => return true,
             None => {}
@@ -430,8 +431,8 @@ impl Teller<'_> {
             // ends after it, at a later prompt or at a report that woke opencode. Where the
             // messages end, only an answer, such a prompt or a step that was cut off ends it, or
             // for a Subagent the call that waited for it or a later prompt above it: opencode may
-            // still be working on anything else. A redone compaction that its run ended with ends the
-            // Turn itself.
+            // still be working on anything else. A redone compaction whose run went on to no
+            // answer ends the Turn itself.
             if open && ended.is_none() && is_in_turn(&message.body) {
                 let mut later = messages[index + 1..]
                     .iter()
