@@ -151,9 +151,12 @@ fn record_in(layout: &Layout, scratch: &Path) -> Result<(String, Vec<Literal>), 
     let database = home.join(".local/share/opencode/opencode.db");
     let rows = export(layout, &database)?;
 
-    let environment = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
-    let mut literals = record::literals(&work, std::env::home_dir().as_deref(), None, environment);
+    let mut literals = record::literals(
+        &work,
+        std::env::home_dir().as_deref(),
+        None,
+        record::environment(),
+    );
     // 1.x also keeps the working directory without its leading slash.
     if let Some(work) = work.to_str() {
         literals.push(Literal {

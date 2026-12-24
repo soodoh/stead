@@ -17,6 +17,7 @@ use std::fs;
 use std::path::Path;
 
 use stead_harness::NativeSessionId;
+use stead_harness::copilot::CopilotReader;
 use stead_harness::reader::{GrowthCheck, SessionReader};
 use syn::visit::{self, Visit};
 
@@ -25,10 +26,15 @@ use crate::session_checks::{check_growth, check_home};
 /// One entry per reader, which runs the checks on its pinned sessions. Add a new reader here,
 /// with [`check_reader_and_growth`] when it is a `GrowthCheck` and [`check_reader`] when it
 /// isn't.
-const READERS: &[fn() -> Checked] = &[agy, opencode, pi];
+const READERS: &[fn() -> Checked] = &[agy, copilot, opencode, pi];
 
 fn agy() -> Checked {
     check_reader_and_growth(&agy_home::Home::pinned().reader())
+}
+
+fn copilot() -> Checked {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/copilot/1.0.129");
+    check_reader(&CopilotReader::new(home))
 }
 
 fn opencode() -> Checked {
@@ -137,7 +143,7 @@ impl Impls {
 
 impl<'ast> Visit<'ast> for Impls {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if let Some((_, implemented, _)) = &node.trait_ {
+        if let Some((implemented, _)) = &node.trait_ {
             let implemented = &implemented.segments.last().unwrap().ident;
             let set = if implemented == "SessionReader" {
                 Some(&mut self.readers)

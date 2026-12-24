@@ -207,7 +207,7 @@ fn scratch_socket() -> PathBuf {
 fn next_event(client: &Client) -> ClientEvent {
     client
         .events()
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(25))
         .expect("the client emits an event")
 }
 

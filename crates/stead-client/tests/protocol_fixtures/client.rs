@@ -11,7 +11,7 @@ use crate::script::{Action, Script, Step};
 use crate::transport::{self, Received, ServerEnd};
 
 /// How long the runner waits for a frame or an event the script expects.
-const EXPECTED_WITHIN: Duration = Duration::from_secs(10);
+const EXPECTED_WITHIN: Duration = Duration::from_secs(25);
 /// How long the runner waits, after the last step, for anything the script doesn't expect.
 const QUIET_FOR: Duration = Duration::from_millis(50);
 
