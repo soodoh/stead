@@ -16,9 +16,9 @@
 {"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"0f3ac081"},"type":"tool_call_started","call_id":"call_bash","tool_name":"bash","tool_kind":"command","input":{"command":"echo hello"},"title":"echo hello"}}
 {"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"0f3ac081"},"type":"tool_call_started","call_id":"call_read","tool_name":"read","tool_kind":"read","input":{"path":"missing.txt"},"title":"missing.txt"}}
 {"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"44e6b9f4"},"type":"tool_output_delta","call_id":"call_bash","delta":"hello\n"}}
-{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"44e6b9f4"},"type":"tool_call_finished","call_id":"call_bash","status":"completed","result":{"content":[{"text":"hello\n","type":"text"}]}}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"44e6b9f4"},"type":"tool_call_finished","call_id":"call_bash","status":"completed","result":{"content":[{"type":"text","text":"hello\n"}]}}}
 {"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"300153f9"},"type":"tool_output_delta","call_id":"call_read","delta":"ENOENT: no such file or directory, access '/work/missing.txt'"}}
-{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"300153f9"},"type":"tool_call_finished","call_id":"call_read","status":"failed","result":{"content":[{"text":"ENOENT: no such file or directory, access '/work/missing.txt'","type":"text"}],"details":{}}}}
+{"timestamp":0,"event":{"anchor":{"kind":"pi_entry_id","value":"300153f9"},"type":"tool_call_finished","call_id":"call_read","status":"failed","result":{"content":[{"type":"text","text":"ENOENT: no such file or directory, access '/work/missing.txt'"}],"details":{}}}}
 {"timestamp":0,"event":{"type":"reasoning_started","reasoning_id":"1798046797011:0"}}
 {"timestamp":0,"event":{"type":"reasoning_delta","reasoning_id":"1798046797011:0","delta":"Thinking about it."}}
 {"timestamp":0,"event":{"type":"assistant_message_started","message_id":"1798046797011:1"}}

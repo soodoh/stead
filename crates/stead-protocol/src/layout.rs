@@ -305,7 +305,8 @@ impl<'de> Deserialize<'de> for TabKind {
 
         let mut fields = Map::deserialize(deserializer)?;
         let kind = fields
-            .remove("kind")
+            // `remove` would move the last key into the gap.
+            .shift_remove("kind")
             .ok_or_else(|| de::Error::missing_field("kind"))?;
         let kind = String::deserialize(kind).map_err(de::Error::custom)?;
         if kind != "terminal" {

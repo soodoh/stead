@@ -391,19 +391,18 @@ fn a_background_subagent_ends_with_its_notification() {
 #[test]
 fn a_notification_that_names_no_call_ends_the_subagent_it_names() {
     // Claude Code named only the Subagent up to 2.1.45.
-    let note = |task: &str| {
-        format!(
-            "<task-notification>\n<task-id>{task}</task-id>\n<status>completed</status>\n<summary>Agent \"Bg\" completed</summary>\n<result>All good</result>\n</task-notification>"
-        )
-    };
-    let on_its_own = |uuid: &str, second, task: &str| prompt(uuid, second, &note(task));
-    let while_working = |uuid: &str, second, task: &str| {
-        let mut record = queued(uuid, "", second, &note(task));
-        record["attachment"]["commandMode"] = json!("task-notification");
-        record
-    };
-    let notifications: [&dyn Fn(&str, u32, &str) -> Value; 2] = [&on_its_own, &while_working];
-    for notification in notifications {
+    for while_working in [false, true] {
+        let notification = |uuid: &str, second, task: &str| {
+            let note = format!(
+                "<task-notification>\n<task-id>{task}</task-id>\n<status>completed</status>\n<summary>Agent \"Bg\" completed</summary>\n<result>All good</result>\n</task-notification>"
+            );
+            if !while_working {
+                return prompt(uuid, second, &note);
+            }
+            let mut record = queued(uuid, "", second, &note);
+            record["attachment"]["commandMode"] = json!("task-notification");
+            record
+        };
         let home = Home::new();
         let resume = json!({"description": "Bg", "resume": "abc"});
         home.session(

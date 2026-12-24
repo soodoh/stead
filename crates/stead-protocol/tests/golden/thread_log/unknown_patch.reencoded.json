@@ -9,8 +9,8 @@
 			"type": "unknown",
 			"name": "check_step",
 			"raw": {
-				"step": 0,
-				"type": "check_step"
+				"type": "check_step",
+				"step": 0
 			}
 		}
 	}

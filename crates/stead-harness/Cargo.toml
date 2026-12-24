@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Only the schema types: the ACP adapter keeps its own JSON-RPC state, so that it can be saved.
+agent-client-protocol = { version = "5.9.0", default-features = false, features = ["unstable_protocol_v2"] }
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # `bundled` compiles SQLite in, so reading a Harness's database never depends on the host's.
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }

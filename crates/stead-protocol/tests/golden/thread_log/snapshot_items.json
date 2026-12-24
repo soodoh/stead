@@ -19,8 +19,8 @@
 		"type": "unknown",
 		"name": "riddle",
 		"raw": {
-			"prompt": "What has keys but no locks?",
-			"type": "riddle"
+			"type": "riddle",
+			"prompt": "What has keys but no locks?"
 		}
 	}
 ]
