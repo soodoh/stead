@@ -25,15 +25,17 @@
 //!   error. Unless a compaction for a context overflow follows it, such a step stops opencode as
 //!   a failed one does, and its Turn ends as interrupted. A stream that ends without a finish
 //!   leaves one too, so a read made before the next step is stored tells the Turn as ended. A
-//!   session that 2.x has imported reads the same, going by 1.x's rows, except that the compaction
-//!   must have written its summary. A 2.x fork's copy of the step has no 1.x row, so there the
-//!   next prompt stays in its Turn, and one that only called `bash` reads as a command.
+//!   session that 2.x has imported reads the same, going by 1.x's rows. A 2.x fork's copy of the
+//!   step has no 1.x row, so there the next prompt stays in its Turn, and one that only called
+//!   `bash` reads as a command.
 //! - In 1.x, a compaction that opencode starts itself is part of the Turn. Until it writes its
 //!   summary, its summary step ends or holds open the Turn as another step would, with none of
 //!   its text told. One that the user asked for is part of no Turn, unless a later run does it
 //!   again for a prompt, as 1.x does with one that was stopped. 2.x's import leaves out the
-//!   summary step that answers the request, so how that step ended a Turn is lost once 2.x has
-//!   imported the session.
+//!   summary step that answers the request. For a compaction after an overflow, the step that
+//!   overflowed takes its end from 1.x's row of that summary step, so the Turn reads the same. For
+//!   one after a step that called a tool, how the summary step ended the Turn is lost once 2.x
+//!   has imported the session.
 //! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
 //!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
