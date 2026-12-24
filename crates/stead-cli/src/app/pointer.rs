@@ -1,0 +1,94 @@
+//! What the mouse does. [`render::hit`] says what is under it, from the same layout that drew it.
+
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Position;
+
+use super::outline::Move;
+use super::popup::{Choice, PickerKind};
+use super::sidebar::Entry;
+use super::{App, Effect, Focus, Toggle};
+use crate::config::View;
+use crate::render;
+
+/// How many lines one step of the mouse wheel scrolls.
+const WHEEL_LINES: usize = 3;
+
+/// Something on the screen that a click acts on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Hit {
+    /// The button that shows or hides the sidebar.
+    SidebarButton,
+    /// The Project's name, in the sidebar or the bottom bar.
+    ProjectPill,
+    /// An entry of the sidebar.
+    Sidebar(Entry),
+    /// One of the header's toggles.
+    Toggle(Toggle),
+    /// The bottom bar's count of what needs the user.
+    NeedsYou,
+    /// The bottom bar's help key.
+    Help,
+    /// The note about the Option key.
+    Tip,
+    Conversation,
+    Composer,
+    /// A part of the outline page.
+    Page(super::outline::Part),
+    /// A row of the open picker.
+    Choice(Choice),
+    /// The open popup, but none of its rows.
+    Popup,
+    /// Anywhere else while a popup is open.
+    OutsidePopup,
+}
+
+impl App {
+    pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Vec<Effect> {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.wheel(true),
+            MouseEventKind::ScrollDown => self.wheel(false),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.notice = None;
+                self.quit_asked = None;
+                let at = Position::new(mouse.column, mouse.row);
+                if let Some(hit) = render::hit(&self.view(), self.size, at) {
+                    return self.click(hit);
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn wheel(&mut self, up: bool) {
+        if self.popup.is_some() {
+            self.move_in_popup(if up { -1 } else { 1 });
+        } else if self.focus == Focus::Page {
+            let to = if up { Move::Previous } else { Move::Next };
+            self.move_on_page(to);
+        } else if up {
+            self.scroll_up(WHEEL_LINES);
+        } else {
+            self.scroll_down(WHEEL_LINES);
+        }
+    }
+
+    fn click(&mut self, hit: Hit) -> Vec<Effect> {
+        match hit {
+            Hit::SidebarButton => return self.toggle_sidebar(),
+            Hit::ProjectPill => self.open_picker(PickerKind::Projects),
+            Hit::Sidebar(entry) => return self.open_entry(entry),
+            Hit::Toggle(toggle) => self.toggle(toggle),
+            Hit::NeedsYou => return self.show(View::NeedsYou),
+            Hit::Help => self.toggle_help(),
+            Hit::Tip => self.tip = None,
+            Hit::Conversation => self.set_focus(Focus::Conversation),
+            Hit::Composer => self.set_focus(Focus::Composer),
+            Hit::Page(part) => return self.click_page(part),
+            Hit::Choice(choice) => return self.choose(choice),
+            Hit::Popup => {}
+            Hit::OutsidePopup => self.close_popup(),
+        }
+        Vec::new()
+    }
+}

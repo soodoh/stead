@@ -57,6 +57,14 @@ impl Composer {
         self.text.replace_range(self.cursor..end, "");
     }
 
+    /// Deletes the character after the cursor.
+    pub fn delete(&mut self) {
+        let start = self.cursor;
+        self.right();
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
     /// Moves the cursor one character back.
     pub fn left(&mut self) {
         let before = self.text[..self.cursor].graphemes(true).next_back();
@@ -162,6 +170,19 @@ mod tests {
         composer.backspace();
         composer.left();
         assert_eq!(composer.text(), "");
+    }
+
+    #[test]
+    fn delete_takes_the_character_after_the_cursor() {
+        let mut composer = composer("ae\u{301}b");
+        composer.delete();
+        assert_eq!(composer.text(), "ae\u{301}b");
+        composer.home();
+        composer.right();
+        composer.delete();
+        assert_eq!(composer.text(), "ab");
+        composer.insert("-");
+        assert_eq!(composer.text(), "a-b");
     }
 
     #[test]

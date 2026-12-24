@@ -375,6 +375,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "thread_log_page":
 		case "terminal_resize":
 		case "thread_list":
+		case "settings_schema":
 		case "unsupported":
 			return false;
 		case "thread_create":

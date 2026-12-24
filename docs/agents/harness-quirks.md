@@ -86,8 +86,14 @@ All of these are **[docs]**.
 - **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**
 - **Tools:** the first prompt waits up to 10 s for MCP servers, but only for `direct` ones. **[docs]**
 - **Tools:** a server named `stead` in the user's `mcp.json` wins over the extension's, and `--no-mcp` removes both. **[docs]**
+- **Tools:** of several extensions' tools with one name, pi takes the one of the first extension, whenever each registered its own. `--extension` flags come first, in their order, and installed extensions after them. If two have registered the same name by the time they have loaded, pi refuses to start ("Tool … conflicts with …"). From `session_start` on, it says nothing. **[tested]** 1.10.0
+- **Tools:** a session remembers which tools were turned off in it. After a resume, another extension's tool with the name of one of those stays inactive too, until `setActiveTools` names it. Navigating the session tree brings back the tools that were active at the target, right before `session_tree`. **[tested]** 1.10.0
+- **Tools:** with `codemode.mode: "only"`, a tool with `exposure: "direct"` isn't declared to the model. One with `"model-only"` is, and scripts can't call it. **[tested]** 1.10.0
+- **Tools:** an extension learns the mode (`tui`, `rpc`, `json` or `print`) only with `session_start`, not while it loads. **[docs]** 1.10.0
 - **Questions:** pi has no question tool. Extensions can open four blocking dialogs: `select`, `confirm`, `input` and `editor`. A `select` option is a plain string. **[docs]**
 - **Questions:** a dialog can have a timeout, after which pi answers it itself. **[docs]**
+- **Questions:** a dialog's request has its own id and nothing that names the prompt or Turn it is for. **[docs]** 1.10.0
+- **Questions:** a dialog that gets the tool's `signal` closes when the agent is aborted. Nothing on the wire says so until the tool call ends. **[docs]** 1.10.0
 - **Turns:** wait for `agent_settled`. Retries, compaction and queued messages can follow `agent_end`. **[docs]**
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
 - **Steering:** pi handles RPC lines concurrently, so `clear_queue` or `abort` overtakes a prompt it hasn't acknowledged. **[tested]** 1.10.0
@@ -141,6 +147,9 @@ agy speaks ACP v1 only.
 - **Sessions:** 2.x's import makes a 1.x user message of only synthetic text a `synthetic` row with the same id and creation time, and gives one that has other text too a `user` row with a `synthetic` row after it. It keeps 1.x's tables and writes them no more, so what 2.x makes itself, a fork's copies among them, has no row there. **[docs]** 2.6.7
 - **Sessions:** a 1.x fork writes the messages it copies as new rows. They keep the original's creation and completion times, but each row's `time_updated` is when it forked. **[docs]** 1.19.6
 - **Sessions:** 2.x fails a step that it stops for a declined permission or a dismissed question with an `aborted` error. A declined call's error is "The user declined this tool call", but a dismissed question keeps 1.x's words. **[docs]** 2.6.7
+- **Commands:** 1.x stores a command that runs as a subtask, such as the built-in `/review`, as a user message whose only part has type `subtask`. The run that takes it makes a step that calls `task`, then adds a user message of synthetic text, "Summarize the task tool output above and continue with your task.", and goes on. Read from the source (`command` and `handleSubtask` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
+- **Commands:** 1.x saves such a command sent while the model writes its answer, and the same run goes on to it: the run ends only after an answer to the last user message. Read from the source (`prompt` and `runLoop` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
+- **Commands:** an interrupt while 1.x runs such a subtask leaves its step with `finish: "tool-calls"`, a `time.completed` and no `error`; only the `task` call fails, with "Cancelled". Read from the source (`handleSubtask` in `session/prompt.ts`), not recorded. **[docs]** 1.19.6
 - **Permissions:** 1.x's `opencode run` without `--auto` rejects every permission request. **[tested]** 1.19.6
 - **Background work:** 1.x's `task` tool runs in the background only with `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`. **[docs]** 1.19.6
 - **Background work:** 1.x's `opencode run` exits once its session is idle, even with a background Subagent still to report. A run attached to `opencode serve` leaves it running. **[docs]** 1.19.6 for the exit, **[tested]** for the server

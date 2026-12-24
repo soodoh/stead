@@ -1,7 +1,7 @@
 ---
 source: crates/stead-cli/tests/tui.rs
 ---
-" stead ▾                 ● local │ stead / Fix the build                                      details   terminal   diff "
+" stead ▾                 ● local │ ≡ stead / Fix the build                                    details   terminal   diff "
 "                                 │──────────────────────────────────────────────────────────────────────────────────────"
 " ⌕ Command Palette               │ › Why does the build fail?                                                           "
 " + New thread                A-n │   Please fix it.                                                                     "
@@ -39,5 +39,5 @@ source: crates/stead-cli/tests/tui.rs
 " ⇅ Pull requests                 │                                                                                      "
 " ◎ Issues                        │━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 " ▤ Usage                         │ ›                                                                                    "
-" ⚙ Settings                      │ connected · ⠋ working                                                   C-c interrupt"
+" ⚙ Settings                      │ connected · ⠋ working                                               C-c C-c interrupt"
 " stead  ● local  1/1   1 󰍪   Opened stead, the Project of this directory                                        F1 keys "

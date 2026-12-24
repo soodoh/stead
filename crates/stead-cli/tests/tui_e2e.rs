@@ -13,6 +13,7 @@ use stead_cli::terminal_io::TerminalIo;
 use stead_fake_harness::{Action, HoldSpec, Scenario, TurnSpec};
 use vt100::MouseProtocolMode;
 
+const CTRL_D: &str = "\u{4}";
 const CTRL_C: &str = "\u{3}";
 /// `A-B`, which hides or shows the sidebar.
 const TOGGLE_SIDEBAR: &str = "\u{1b}B";
@@ -118,8 +119,7 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     let counted: String = (0..CHUNKS).map(|chunk| format!("<{chunk}")).collect();
     assert_eq!(reply, counted);
 
-    pty.send(CTRL_C);
-    assert_eq!(pty.wait().code(), Some(0));
+    quit(&mut pty);
     assert_put_back(&pty);
     assert!(pty.has_written(KEYBOARD[1]));
 
@@ -130,13 +130,20 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
     // The sidebar is as it was left.
     assert!(!again.screen().contents().contains("Command Palette"));
     assert!(!again.has_written(KEYBOARD[0]));
-    again.send(CTRL_C);
-    assert_eq!(again.wait().code(), Some(0));
+    quit(&mut again);
     assert_put_back(&again);
 }
 
+/// Quits from an empty composer, which takes two presses of C-d.
+fn quit(pty: &mut Pty) {
+    pty.send(CTRL_D);
+    pty.wait_until_shown("Press C-d again to quit");
+    pty.send(CTRL_D);
+    assert_eq!(pty.wait().code(), Some(0));
+}
+
 #[test]
-fn c_c_interrupts_the_turn_and_a_second_quits() {
+fn c_c_interrupts_the_turn_and_then_asks_before_it_quits() {
     let e2e = E2e::new("tui-interrupt");
     let waits = TurnSpec::new()
         .with_action(Action::text(["Working on it"]))
@@ -146,9 +153,13 @@ fn c_c_interrupts_the_turn_and_a_second_quits() {
     pty.wait_until_shown("connected · idle");
     pty.send("Go\r");
     pty.wait_until_shown("Working on it");
+    // Out of INSERT, then to the Turn.
+    pty.send(CTRL_C);
     pty.send(CTRL_C);
     pty.wait_until_shown("Turn interrupted (user)");
     pty.wait_until_shown("connected · idle");
+    pty.send(CTRL_C);
+    pty.wait_until_shown("Press C-c again to quit");
     pty.send(CTRL_C);
     assert_eq!(pty.wait().code(), Some(0));
     assert_put_back(&pty);
