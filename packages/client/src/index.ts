@@ -1,4 +1,6 @@
 export {
+	EnvironmentIndexCache,
+	type EnvironmentIndexCacheSnapshot,
 	type ExternalStore,
 	type ExternalStoreListener,
 	ThreadLogCache,
@@ -19,6 +21,12 @@ export {
 	type WireMessage,
 } from "./codec.ts";
 export { decodeEntry, decodeItem, decodePatch } from "./decode.ts";
+export {
+	applyIndexChange,
+	type IndexRecords,
+	indexRecordsFromSnapshot,
+	listIndexRecords,
+} from "./environment-index.ts";
 export { fold, foldEntries, itemsFromSnapshot } from "./fold.ts";
 export * from "./generated/protocol.ts";
 export {
@@ -27,6 +35,7 @@ export {
 	type ClientEvent,
 	ClientSession,
 	type ClientSessionOptions,
+	type EnvironmentIndexState,
 	localClientConfig,
 	PROTOCOL_MAJOR,
 	type RequestId,

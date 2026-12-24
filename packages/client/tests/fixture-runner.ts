@@ -53,6 +53,7 @@ export type FixtureAction =
 			tail?: number;
 	  }
 	| { type: "load_older"; subscription_id: SubscriptionId; limit: number }
+	| { type: "subscribe_environment_index" }
 	| { type: "unsubscribe"; subscription_id: SubscriptionId }
 	| { type: "attach_terminal"; terminal_id: TerminalId; size: TerminalSize }
 	| {
@@ -79,6 +80,9 @@ export type FixtureStep =
 			epoch: string;
 			entries: unknown[];
 	  }
+	| { step: "change_environment_index"; changes: unknown[] }
+	| { step: "prune_environment_index"; retained_from_seq: number }
+	| { step: "replace_environment_index"; epoch: string; changes: unknown[] }
 	| { step: "terminal_output"; terminal_id: TerminalId; bytes: string }
 	| { step: "other_view_resizes"; terminal_id: TerminalId; size: TerminalSize }
 	| { step: "client_event"; event: unknown }
@@ -102,6 +106,9 @@ const KNOWN_STEPS = new Set([
 	"server_closes",
 	"append",
 	"replace_thread_log",
+	"change_environment_index",
+	"prune_environment_index",
+	"replace_environment_index",
 	"terminal_output",
 	"other_view_resizes",
 	"client_event",
@@ -114,6 +121,7 @@ const KNOWN_ACTIONS = new Set([
 	"advance_clock",
 	"request",
 	"subscribe",
+	"subscribe_environment_index",
 	"load_older",
 	"unsubscribe",
 	"attach_terminal",
@@ -327,6 +335,10 @@ export function playScriptAgainstClient(
 							client.subscribeThreadLogTail(thread_id, tail);
 							break;
 						}
+						case "subscribe_environment_index": {
+							client.subscribeEnvironmentIndex();
+							break;
+						}
 						case "unsubscribe": {
 							client.unsubscribe(step.action.subscription_id);
 							break;
@@ -347,6 +359,9 @@ export function playScriptAgainstClient(
 					return `line ${line}: the client has no Terminal streams yet (#338)`;
 				case "append":
 				case "replace_thread_log":
+				case "change_environment_index":
+				case "prune_environment_index":
+				case "replace_environment_index":
 				case "terminal_output":
 				case "other_view_resizes": {
 					// Server-side setup/mutation steps are ignored in client mode.

@@ -1,9 +1,8 @@
-//! `keys.toml`: its typed form, its JSON Schema, and what can be wrong with it.
+//! `[keys]` in `config.toml`: its typed form, its JSON Schema, and what can be wrong with its keys.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::str::FromStr;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -15,12 +14,12 @@ use super::{ComposerMode, Context};
 /// The action name that takes a key's binding away.
 const NONE: &str = "none";
 
-/// `keys.toml`. It parses from the file's text. [`Keymap::new`](super::Keymap::new) then checks
-/// the keys in it.
+/// What each key does.
 ///
 /// Each context's table maps keys to action names: `"prefix N" = "new_thread"`. Keys in a
 /// sequence have spaces between them, `prefix` stands for the prefix key, and `C-`, `A-` and `S-`
 /// for Control, Alt and Shift.
+// Reading it checks the names. `Keymap::new` checks the keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct KeysConfig {
@@ -42,8 +41,8 @@ pub struct KeysConfig {
     pub popup: Bindings,
     /// Keys for a focused Terminal. Its program gets every other key.
     pub terminal: Bindings,
-    /// Holds `[[keys.command]]`.
-    pub keys: KeysTable,
+    /// The user's own commands.
+    pub command: Vec<KeyCommand>,
 }
 
 /// One context's keys and what each does.
@@ -59,14 +58,6 @@ pub struct ComposerBindings {
     pub normal: Bindings,
     /// Keys in the emacs preset, which has no modes.
     pub emacs: Bindings,
-}
-
-/// The `[keys]` table.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct KeysTable {
-    /// The user's own commands.
-    pub command: Vec<KeyCommand>,
 }
 
 /// A `[[keys.command]]`: a command that a key runs, whatever has the focus.
@@ -120,7 +111,7 @@ pub enum Preset {
     Emacs,
 }
 
-/// What `keys.toml` makes of a key: an action's name, or `"none"`.
+/// What `config.toml` makes of a key: an action's name, or `"none"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Remap {
     /// The key does this.
@@ -179,48 +170,26 @@ impl KeysConfig {
     }
 }
 
-impl FromStr for KeysConfig {
-    type Err = KeysError;
-
-    fn from_str(text: &str) -> Result<Self, KeysError> {
-        toml::from_str(text).map_err(KeysError::Toml)
-    }
-}
-
-/// Why a `keys.toml` is refused. None of it takes effect then.
+/// Why a key in `[keys]` can't be bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeysError {
-    /// It isn't TOML, or it has a table, setting, action or value that doesn't exist.
-    Toml(toml::de::Error),
-    /// A key in it can't be bound.
-    Key {
-        /// Where it is, such as `[composer.insert]`.
-        place: String,
-        /// The key, as the file has it.
-        key: String,
-        /// What is wrong with it.
-        problem: String,
-    },
+pub struct KeysError {
+    /// Where it is, such as `[keys.composer.insert]`.
+    pub place: String,
+    /// The key, as the file has it.
+    pub key: String,
+    /// What is wrong with it.
+    pub problem: String,
 }
 
 impl fmt::Display for KeysError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Toml(error) => write!(f, "{error}"),
-            Self::Key {
-                place,
-                key,
-                problem,
-            } => write!(f, "{place} `{key}`: {problem}"),
-        }
+        let Self {
+            place,
+            key,
+            problem,
+        } = self;
+        write!(f, "{place} `{key}`: {problem}")
     }
 }
 
-impl std::error::Error for KeysError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Toml(error) => Some(error),
-            Self::Key { .. } => None,
-        }
-    }
-}
+impl std::error::Error for KeysError {}
