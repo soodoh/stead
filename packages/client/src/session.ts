@@ -1,4 +1,10 @@
 import type { Frame } from "./codec.ts";
+import {
+	applyIndexChange,
+	type IndexRecords,
+	indexRecordsFromSnapshot,
+	listIndexRecords,
+} from "./environment-index.ts";
 import { fold, itemsFromSnapshot, prependPage } from "./fold.ts";
 import type {
 	Auth,
@@ -6,7 +12,12 @@ import type {
 	ClientKind,
 	ControlFrame,
 	Cursor,
+	EnvironmentIndexChange,
+	EnvironmentIndexSnapshotChunk,
+	EnvironmentIndexSnapshotEnd,
 	Hello,
+	IndexChange,
+	IndexRecord,
 	Item,
 	RejectReason,
 	RequestBody,
@@ -80,6 +91,14 @@ export interface ThreadLogState {
 	readonly isTailWindow: boolean;
 }
 
+/** The records of one Environment index subscription at its last committed cursor. */
+export interface EnvironmentIndexState {
+	readonly subscriptionId: SubscriptionId;
+	/** `undefined` before the first snapshot, and `records` is empty until then. */
+	readonly cursor: Cursor | undefined;
+	readonly records: IndexRecords;
+}
+
 /**
  * One client state event, matching `stead-client`'s `ClientEvent` JSON shape
  * asserted on by `fixtures/protocol/`.
@@ -127,6 +146,20 @@ export type ClientEvent =
 			type: "thread_log_page_failed";
 			subscription_id: SubscriptionId;
 			error: RequestError;
+	  }
+	| {
+			type: "environment_index_snapshot";
+			subscription_id: SubscriptionId;
+			cursor: Cursor;
+			/** The whole index, ordered by kind and then key. */
+			records: readonly IndexRecord[];
+	  }
+	| {
+			type: "environment_index_change";
+			subscription_id: SubscriptionId;
+			cursor: Cursor;
+			/** The change. The subscription's records may already hold later ones. */
+			change: IndexChange;
 	  };
 
 /** Exponential reconnect backoff with jitter. */
@@ -187,6 +220,7 @@ interface PageLoad {
 }
 
 interface ThreadLogSubscription {
+	type: "thread_log";
 	threadId: ThreadId;
 	/** How many of the last items a snapshot holds, or `undefined` for all of them. */
 	tail: number | undefined;
@@ -198,6 +232,16 @@ interface ThreadLogSubscription {
 	/** The load of older items that hasn't been answered. */
 	page: PageLoad | undefined;
 }
+
+interface EnvironmentIndexSubscription {
+	type: "environment_index";
+	committed: Cursor | undefined;
+	records: IndexRecords;
+	/** Chunks buffered for an in-progress snapshot until `environment_index_snapshot_end`. */
+	snapshot: IndexRecord[] | undefined;
+}
+
+type Subscription = ThreadLogSubscription | EnvironmentIndexSubscription;
 
 type InFlight =
 	| { kind: "request"; requestId: RequestId }
@@ -279,6 +323,16 @@ export function isMutatingRequest(body: RequestBody): boolean {
 	}
 }
 
+/** Whether a subscription's state already includes the event at `cursor`. */
+function holds(subscription: Subscription, cursor: Cursor): boolean {
+	const { committed } = subscription;
+	return (
+		committed !== undefined &&
+		committed.epoch === cursor.epoch &&
+		committed.seq >= cursor.seq
+	);
+}
+
 /**
  * Sans-IO client session core.
  *
@@ -292,10 +346,7 @@ export class ClientSession {
 	private outputs: SessionOutput[] = [];
 	private nextRequestId = 1;
 	private readonly requests = new Map<RequestId, TrackedRequest>();
-	private readonly subscriptions = new Map<
-		SubscriptionId,
-		ThreadLogSubscription
-	>();
+	private readonly subscriptions = new Map<SubscriptionId, Subscription>();
 	/**
 	 * Subscription ids whose `unsubscribe` has not yet been answered, held back from
 	 * reuse so a late frame for the old subscription cannot land in a new one.
@@ -431,6 +482,15 @@ export class ClientSession {
 				case "thread_log_entry":
 					this.handleEntry(control);
 					break;
+				case "environment_index_snapshot_chunk":
+					this.handleIndexSnapshotChunk(control);
+					break;
+				case "environment_index_snapshot_end":
+					this.handleIndexSnapshotEnd(control);
+					break;
+				case "environment_index_change":
+					this.handleIndexChange(control);
+					break;
 			}
 		}
 	}
@@ -461,7 +521,11 @@ export class ClientSession {
 		threadId: ThreadId,
 		cursor?: Cursor | null,
 	): SubscriptionId {
-		return this.addSubscription(threadId, cursor ?? undefined, undefined);
+		return this.addThreadLogSubscription(
+			threadId,
+			cursor ?? undefined,
+			undefined,
+		);
 	}
 
 	/**
@@ -469,7 +533,21 @@ export class ClientSession {
 	 * only the last `tail` items, and `loadOlder` gets the ones before them.
 	 */
 	subscribeThreadLogTail(threadId: ThreadId, tail: number): SubscriptionId {
-		return this.addSubscription(threadId, undefined, tail);
+		return this.addThreadLogSubscription(threadId, undefined, tail);
+	}
+
+	/**
+	 * Subscribes to the Environment index under the lowest free subscription id, now if open
+	 * or else once connected. It always starts with a snapshot, so its records are the whole
+	 * index from then on.
+	 */
+	subscribeEnvironmentIndex(): SubscriptionId {
+		return this.addSubscription({
+			type: "environment_index",
+			committed: undefined,
+			records: new Map(),
+			snapshot: undefined,
+		});
 	}
 
 	/**
@@ -481,7 +559,7 @@ export class ClientSession {
 	 * or is already loading some.
 	 */
 	loadOlder(subscriptionId: SubscriptionId, limit: number): void {
-		const subscription = this.subscriptions.get(subscriptionId);
+		const subscription = this.threadLogSubscription(subscriptionId);
 		if (
 			subscription === undefined ||
 			subscription.items.length === 0 ||
@@ -495,19 +573,13 @@ export class ClientSession {
 		}
 	}
 
-	private addSubscription(
+	private addThreadLogSubscription(
 		threadId: ThreadId,
 		cursor: Cursor | undefined,
 		tail: number | undefined,
 	): SubscriptionId {
-		let subscriptionId = 1;
-		while (
-			this.subscriptions.has(subscriptionId) ||
-			this.closing.has(subscriptionId)
-		) {
-			subscriptionId++;
-		}
-		this.subscriptions.set(subscriptionId, {
+		return this.addSubscription({
+			type: "thread_log",
 			threadId,
 			tail,
 			committed:
@@ -519,6 +591,17 @@ export class ClientSession {
 			snapshot: undefined,
 			page: undefined,
 		});
+	}
+
+	private addSubscription(subscription: Subscription): SubscriptionId {
+		let subscriptionId = 1;
+		while (
+			this.subscriptions.has(subscriptionId) ||
+			this.closing.has(subscriptionId)
+		) {
+			subscriptionId++;
+		}
+		this.subscriptions.set(subscriptionId, subscription);
 		if (this.state.kind === "open") {
 			this.sendSubscribe(subscriptionId);
 		}
@@ -551,7 +634,7 @@ export class ClientSession {
 	 * with them, or `undefined` when no such subscription is open.
 	 */
 	threadLog(subscriptionId: SubscriptionId): ThreadLogState | undefined {
-		const subscription = this.subscriptions.get(subscriptionId);
+		const subscription = this.threadLogSubscription(subscriptionId);
 		if (subscription === undefined) {
 			return undefined;
 		}
@@ -568,6 +651,28 @@ export class ClientSession {
 			items: subscription.items,
 			hasSnapshotBase: subscription.hasSnapshotBase,
 			isTailWindow: subscription.tail !== undefined,
+		};
+	}
+
+	/**
+	 * The records an Environment index subscription currently holds and the cursor committed
+	 * with them, or `undefined` when no such subscription is open.
+	 */
+	environmentIndex(
+		subscriptionId: SubscriptionId,
+	): EnvironmentIndexState | undefined {
+		const subscription = this.indexSubscription(subscriptionId);
+		if (subscription === undefined) {
+			return undefined;
+		}
+		const { committed, records } = subscription;
+		return {
+			subscriptionId,
+			cursor:
+				committed !== undefined
+					? { epoch: committed.epoch, seq: committed.seq }
+					: undefined,
+			records,
 		};
 	}
 
@@ -717,7 +822,7 @@ export class ClientSession {
 	 * far as what it had sent by then, which is what the subscription has committed now.
 	 */
 	private handlePage(subscriptionId: SubscriptionId, response: Response): void {
-		const subscription = this.subscriptions.get(subscriptionId);
+		const subscription = this.threadLogSubscription(subscriptionId);
 		// The wire id tells an answer to a load that a snapshot ended from the current one's.
 		if (
 			subscription === undefined ||
@@ -748,7 +853,7 @@ export class ClientSession {
 	}
 
 	private handleSnapshotChunk(chunk: ThreadLogSnapshotChunk): void {
-		const subscription = this.subscriptions.get(chunk.subscription_id);
+		const subscription = this.threadLogSubscription(chunk.subscription_id);
 		if (subscription === undefined) {
 			return;
 		}
@@ -762,7 +867,7 @@ export class ClientSession {
 	}
 
 	private handleSnapshotEnd(end: ThreadLogSnapshotEnd): void {
-		const subscription = this.subscriptions.get(end.subscription_id);
+		const subscription = this.threadLogSubscription(end.subscription_id);
 		if (subscription === undefined) {
 			return;
 		}
@@ -784,16 +889,12 @@ export class ClientSession {
 	}
 
 	private handleEntry(msg: ThreadLogEntry): void {
-		const subscription = this.subscriptions.get(msg.subscription_id);
+		const subscription = this.threadLogSubscription(msg.subscription_id);
 		if (subscription === undefined) {
 			return;
 		}
 		// An entry the subscription already holds changes nothing.
-		if (
-			subscription.committed !== undefined &&
-			subscription.committed.epoch === msg.cursor.epoch &&
-			subscription.committed.seq >= msg.cursor.seq
-		) {
+		if (holds(subscription, msg.cursor)) {
 			return;
 		}
 		const cursor: Cursor = { epoch: msg.cursor.epoch, seq: msg.cursor.seq };
@@ -806,20 +907,93 @@ export class ClientSession {
 		});
 	}
 
+	private handleIndexSnapshotChunk(chunk: EnvironmentIndexSnapshotChunk): void {
+		const subscription = this.indexSubscription(chunk.subscription_id);
+		if (subscription === undefined) {
+			return;
+		}
+		subscription.snapshot ??= [];
+		for (const record of chunk.records) {
+			subscription.snapshot.push(record);
+		}
+	}
+
+	private handleIndexSnapshotEnd(end: EnvironmentIndexSnapshotEnd): void {
+		const subscription = this.indexSubscription(end.subscription_id);
+		if (subscription === undefined) {
+			return;
+		}
+		const records = indexRecordsFromSnapshot(subscription.snapshot ?? []);
+		subscription.snapshot = undefined;
+		subscription.records = records;
+		subscription.committed = {
+			epoch: end.cursor.epoch,
+			seq: end.cursor.seq,
+		};
+		this.emitEvent({
+			type: "environment_index_snapshot",
+			subscription_id: end.subscription_id,
+			cursor: { epoch: end.cursor.epoch, seq: end.cursor.seq },
+			records: listIndexRecords(records),
+		});
+	}
+
+	private handleIndexChange(msg: EnvironmentIndexChange): void {
+		const subscription = this.indexSubscription(msg.subscription_id);
+		// A change the subscription already holds changes nothing.
+		if (subscription === undefined || holds(subscription, msg.cursor)) {
+			return;
+		}
+		subscription.records = applyIndexChange(subscription.records, msg.change);
+		subscription.committed = {
+			epoch: msg.cursor.epoch,
+			seq: msg.cursor.seq,
+		};
+		this.emitEvent({
+			type: "environment_index_change",
+			subscription_id: msg.subscription_id,
+			cursor: { epoch: msg.cursor.epoch, seq: msg.cursor.seq },
+			change: msg.change,
+		});
+	}
+
+	private threadLogSubscription(
+		subscriptionId: SubscriptionId,
+	): ThreadLogSubscription | undefined {
+		const subscription = this.subscriptions.get(subscriptionId);
+		return subscription?.type === "thread_log" ? subscription : undefined;
+	}
+
+	private indexSubscription(
+		subscriptionId: SubscriptionId,
+	): EnvironmentIndexSubscription | undefined {
+		const subscription = this.subscriptions.get(subscriptionId);
+		return subscription?.type === "environment_index"
+			? subscription
+			: undefined;
+	}
+
 	private sendSubscribe(subscriptionId: SubscriptionId): void {
 		const subscription = this.subscriptions.get(subscriptionId);
 		if (subscription === undefined) {
 			return;
 		}
-		const { committed, tail } = subscription;
-		const stream: Stream = {
-			type: "thread_log",
-			thread_id: subscription.threadId,
-			...(committed !== undefined
+		const { committed } = subscription;
+		const cursor =
+			committed !== undefined
 				? { cursor: { epoch: committed.epoch, seq: committed.seq } }
-				: {}),
-			...(tail !== undefined ? { tail } : {}),
-		};
+				: {};
+		const stream: Stream =
+			subscription.type === "thread_log"
+				? {
+						type: "thread_log",
+						thread_id: subscription.threadId,
+						...cursor,
+						...(subscription.tail !== undefined
+							? { tail: subscription.tail }
+							: {}),
+					}
+				: { type: "environment_index", ...cursor };
 		this.sendWire({ kind: "subscribe", subscriptionId }, undefined, {
 			type: "subscribe",
 			subscription_id: subscriptionId,
@@ -829,7 +1003,7 @@ export class ClientSession {
 
 	/** Asks for the page a subscription is loading, if it is loading one. */
 	private sendPageLoad(subscriptionId: SubscriptionId): void {
-		const subscription = this.subscriptions.get(subscriptionId);
+		const subscription = this.threadLogSubscription(subscriptionId);
 		const page = subscription?.page;
 		const oldest = subscription?.items[0];
 		if (page === undefined || oldest === undefined) {
@@ -893,7 +1067,10 @@ export class ClientSession {
 		}
 		for (const subscription of this.subscriptions.values()) {
 			subscription.snapshot = undefined;
-			if (subscription.page !== undefined) {
+			if (
+				subscription.type === "thread_log" &&
+				subscription.page !== undefined
+			) {
 				subscription.page.wireId = undefined;
 			}
 		}

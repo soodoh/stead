@@ -1,5 +1,10 @@
+import type { IndexRecords } from "./environment-index.ts";
 import type { Cursor, ThreadId } from "./generated/protocol.ts";
-import type { SubscriptionId, ThreadLogState } from "./session.ts";
+import type {
+	EnvironmentIndexState,
+	SubscriptionId,
+	ThreadLogState,
+} from "./session.ts";
 
 /** A listener notified when an external store's snapshot changes. */
 export type ExternalStoreListener = () => void;
@@ -261,5 +266,93 @@ export class ThreadLogCache implements ExternalStore<ThreadLogCacheSnapshot> {
 		for (const threadId of affectedThreads) {
 			notifySet(this.threadListeners.get(threadId));
 		}
+	}
+}
+
+/** Immutable snapshot of the Environment index held in an `EnvironmentIndexCache`. */
+export interface EnvironmentIndexCacheSnapshot {
+	/** `undefined` until a snapshot of the index has arrived. */
+	readonly cursor: Cursor | undefined;
+	/** Every record, by kind and then key. */
+	readonly records: IndexRecords;
+}
+
+const EMPTY_INDEX: EnvironmentIndexCacheSnapshot = {
+	cursor: undefined,
+	records: new Map(),
+};
+
+/**
+ * In-memory synced cache of the Environment index with the same `ExternalStore` interface as
+ * `ThreadLogCache`. A kind's map keeps its reference until one of its records changes or a
+ * new snapshot replaces them all, so `getSnapshot().records.get(kind)` suits
+ * `useSyncExternalStore` too.
+ */
+export class EnvironmentIndexCache
+	implements ExternalStore<EnvironmentIndexCacheSnapshot>
+{
+	private snapshot = EMPTY_INDEX;
+	private readonly listeners = new Set<ExternalStoreListener>();
+	private readonly subscriptions = new Map<
+		SubscriptionId,
+		EnvironmentIndexState
+	>();
+	/** The subscription whose records the snapshot shows. */
+	private shown: SubscriptionId | undefined;
+
+	/** Subscribes `listener` to any change in the cache; returns an unsubscribe function. */
+	readonly subscribe = (listener: ExternalStoreListener): (() => void) => {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	};
+
+	/** Returns the current immutable cache snapshot (identical reference between changes). */
+	readonly getSnapshot = (): EnvironmentIndexCacheSnapshot => {
+		return this.snapshot;
+	};
+
+	/** Synchronizes one subscription's records into the cache. */
+	syncSubscription(state: EnvironmentIndexState): void {
+		this.subscriptions.set(state.subscriptionId, state);
+		this.refresh();
+	}
+
+	/**
+	 * Removes a subscription from the cache; falls back to another one, and is empty when
+	 * none is left.
+	 */
+	removeSubscription(subscriptionId: SubscriptionId): void {
+		if (this.subscriptions.delete(subscriptionId)) {
+			this.refresh();
+		}
+	}
+
+	/**
+	 * Shows one subscription's records, and keeps to it while it lasts, so that others
+	 * catching up in turn cannot move the index backwards.
+	 */
+	private refresh(): void {
+		let state =
+			this.shown !== undefined ? this.subscriptions.get(this.shown) : undefined;
+		if (state?.cursor === undefined) {
+			state = [...this.subscriptions.values()].find(
+				(other) => other.cursor !== undefined,
+			);
+		}
+		this.shown = state?.subscriptionId;
+		const next =
+			state === undefined
+				? EMPTY_INDEX
+				: { cursor: state.cursor, records: state.records };
+		if (
+			next.records === this.snapshot.records &&
+			cursorsEqual(next.cursor, this.snapshot.cursor)
+		) {
+			return;
+		}
+		this.snapshot = next;
+		notifySet(this.listeners);
 	}
 }
