@@ -105,15 +105,12 @@ fn is_woken<'a>(step: &Assistant, later: impl Iterator<Item = &'a Message>) -> b
         // opencode goes on to answer a report that came during the step, and with it any after.
         return reports.next().is_some_and(|at| at >= end);
     }
-    let mut reported_before_end = false;
-    let reported_after_end = reports.any(|at| {
-        reported_before_end |= at < end;
-        at >= end
-    });
+    let reports: Vec<i64> = reports.collect();
     // 1.x frees its runner before an aborted step records its end, so a report dated before the
-    // end can start a run too. Only the step that answers it says that it did.
-    reported_after_end
-        || reported_before_end
+    // end can start a run too. Only the step that answers it says that it did. Only 1.x's rows
+    // can have both: 2.x words its own reports otherwise, and its import adds no error.
+    reports.iter().any(|&at| at >= end)
+        || !reports.is_empty()
             && step.error.as_ref().is_some_and(|error| error.aborted)
             && later
                 .next()
@@ -366,7 +363,8 @@ impl Teller<'_> {
             // A Turn without a marker ends where the model answered, or opencode died, and the
             // user spoke next. A Subagent's report that woke opencode after the model answered
             // starts a Turn of its own, while one that came during a step says nothing about
-            // where the Turn ends. After a call the user turned down, a prompt from before the
+            // where the Turn ends, unless the step was aborted and the next one answers the
+            // report. After a call the user turned down, a prompt from before the
             // call ended was sent while opencode worked, so only a later one ends the Turn. A
             // prompt that nothing answers, sent before a 1.x step ended that stopped opencode,
             // only joined its run: the Turn ends after it, at a later prompt or at a report that

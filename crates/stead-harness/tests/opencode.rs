@@ -2570,10 +2570,7 @@ fn a_1x_report_made_while_an_aborted_step_cleaned_up_and_answered_starts_its_own
         outcomes(&events[before..]),
         [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
-    assert_eq!(
-        prompts_by_turn(&events[before..]),
-        [vec!["first"], vec![]]
-    );
+    assert_eq!(prompts_by_turn(&events[before..]), [vec!["first"], vec![]]);
     check_home(&home.reader());
 }
 
