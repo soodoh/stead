@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::Value;
 
-use super::database::{Assistant, Body, Message, Part, Session, Shell, Tool, ToolState};
+use super::database::{Assistant, Body, Message, Part, Session, Shell, Tool, ToolState, V1End};
 use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
     ToolCallStatus, ToolKind, TurnOutcome,
@@ -37,10 +37,13 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
     let mut waiting = None;
     for message in messages.iter().rev() {
         match turn_part(message) {
-            Some(Body::Report | Body::User(_)) => waiting = waiting.max(Some(message.created)),
+            Some(body) if is_prompt(body) || matches!(body, Body::Report) => {
+                waiting = waiting.max(Some(message.created));
+            }
             Some(Body::Assistant(step)) => {
                 return match stopped_at(step) {
-                    // What was sent before a step stopped opencode is never answered.
+                    // What was sent before a step stopped opencode counts as unanswered until a
+                    // step follows it.
                     Some(end) => waiting.is_some_and(|at| at >= end),
                     None => !is_answer(step) || waiting.is_some(),
                 };
@@ -56,23 +59,26 @@ pub(super) fn awaits_more(messages: &[Message]) -> bool {
 pub(super) fn last_prompt(messages: &[Message]) -> Option<i64> {
     messages
         .iter()
-        .filter(|message| matches!(message.body, Body::User(_)))
+        .filter(|message| is_prompt(&message.body))
         .map(|message| message.created)
         .max()
 }
 
+/// Whether the message counts as a prompt. A 1.x command that runs a Subagent does everywhere,
+/// though it is told without a user message.
+fn is_prompt(body: &Body) -> bool {
+    matches!(body, Body::User(_) | Body::Subtask)
+}
+
 /// Whether a message is a prompt or a step of the answer to one.
 fn is_in_turn(body: &Body) -> bool {
-    matches!(body, Body::User(_) | Body::Assistant(_))
+    is_prompt(body) || matches!(body, Body::Assistant(_))
 }
 
 /// The body of a message that belongs to a Turn.
 fn turn_part(message: &Message) -> Option<&Body> {
-    matches!(
-        message.body,
-        Body::User(_) | Body::Report | Body::Assistant(_) | Body::Idle(_)
-    )
-    .then_some(&message.body)
+    let body = &message.body;
+    (is_in_turn(body) || matches!(body, Body::Report | Body::Idle(_))).then_some(body)
 }
 
 /// Whether the model had nothing more to do after this step.
@@ -85,10 +91,11 @@ fn is_answer(step: &Assistant) -> bool {
             .is_some_and(|finish| finish != "tool-calls")
 }
 
-/// When a step that stopped opencode ended: one that failed, or whose call the user turned down.
+/// When a step that stopped opencode ended: one that failed, whose call the user turned down, or
+/// that was cut off.
 fn stopped_at(step: &Assistant) -> Option<i64> {
     step.completed_at
-        .filter(|_| step.error.is_some() || step.turned_down_at.is_some())
+        .filter(|_| step.error.is_some() || step.turned_down_at.is_some() || step.cut_off)
 }
 
 /// Whether one of the reports that `later` starts with woke opencode after `step`, an answer.
@@ -96,14 +103,27 @@ fn is_woken<'a>(step: &Assistant, later: impl Iterator<Item = &'a Message>) -> b
     let Some(end) = step.completed_at else {
         return false;
     };
-    let mut reports =
-        later.map_while(|next| matches!(next.body, Body::Report).then_some(next.created));
-    if stopped_at(step).is_some() {
-        reports.any(|at| at >= end)
-    } else {
+    let mut later = later.peekable();
+    let mut reports = std::iter::from_fn(|| {
+        let report = later.next_if(|next| matches!(next.body, Body::Report));
+        report.map(|report| report.created)
+    });
+    if stopped_at(step).is_none() {
         // opencode goes on to answer a report that came during the step, and with it any after.
-        reports.next().is_some_and(|at| at >= end)
+        return reports.next().is_some_and(|at| at >= end);
     }
+    let reports: Vec<i64> = reports.collect();
+    // A step that failed or was aborted ends its run, so a step right after the reports belongs
+    // to a new one, even if they are dated before its end: 1.x frees its runner before an aborted
+    // step records that end, and dates a report before the report joins or starts a run. A
+    // rejected call without an error doesn't say as much, nor does a step that was cut off, as
+    // 1.x may go on after either.
+    reports.iter().any(|&at| at >= end)
+        || !reports.is_empty()
+            && step.error.is_some()
+            && later
+                .next()
+                .is_some_and(|next| matches!(next.body, Body::Assistant(_)))
 }
 
 /// Whether no step answers a prompt sent at `sent`, which only joined the run of a step that
@@ -112,6 +132,23 @@ fn is_unanswered<'a>(end: i64, sent: i64, mut later: impl Iterator<Item = &'a Me
     let answer_or_past =
         later.find(|next| matches!(next.body, Body::Assistant(_)) || next.created >= end);
     sent < end && !answer_or_past.is_some_and(|next| matches!(next.body, Body::Assistant(_)))
+}
+
+/// Whether `message` is a prompt, or a command that runs a Subagent, that 1.x got while it wrote
+/// `step`, an answer. The same run goes on to it, unless the step failed or a call of it was
+/// turned down. `has_later_step` is whether a step was made after `step`.
+fn joins_run(message: &Message, step: &Assistant, has_later_step: bool) -> bool {
+    message.by_v1
+        && is_prompt(&message.body)
+        && step.error.is_none()
+        && step.turned_down_at.is_none()
+        && match step.v1_end {
+            Some(V1End::Recorded) => step.completed_at.is_some_and(|end| message.created < end),
+            // A step can record why it finished before it records that it ended, which it does
+            // before 1.x makes another step. With one after it, opencode died instead.
+            Some(V1End::Unrecorded) => !has_later_step,
+            None => false,
+        }
 }
 
 /// How a Turn with no end-of-Turn marker ended, going by its last step.
@@ -151,6 +188,7 @@ pub(super) fn records(
         scope: scope.clone(),
         children: subagents.iter().map(|child| child.session).collect(),
         unstarted: false,
+        may_go_on: own.being_written,
     };
     let mut told = vec![teller.tell(&mut called)];
     for source in subagents {
@@ -165,6 +203,7 @@ pub(super) fn records(
             scope: Some(subagent.clone()),
             children: Vec::new(),
             unstarted: !called.contains_key(&source.session.id),
+            may_go_on: source.being_written,
         };
         let mut records = teller.tell(&mut called);
         for record in &mut records {
@@ -214,6 +253,9 @@ struct Teller<'a> {
     children: Vec<&'a Session>,
     /// Whether it is a Subagent whose start no tool call told.
     unstarted: bool,
+    /// Whether opencode can still go on with the messages being told: it is adding to the session,
+    /// and no revert took back what followed them.
+    may_go_on: bool,
 }
 
 /// The events of the message being told.
@@ -241,11 +283,28 @@ impl Told {
 
 impl Teller<'_> {
     fn tell(mut self, called: &mut Called) -> VecDeque<Record> {
-        let messages = &self.source.messages;
         let mut records = VecDeque::new();
+        // A revert ends the run it cuts short, so nothing after it says how that run went on.
+        let source = self.source;
+        for messages in source.messages.split_inclusive(|last| last.reverted_after) {
+            let is_cut_short = messages.last().is_some_and(|last| last.reverted_after);
+            self.may_go_on = source.being_written && !is_cut_short;
+            self.tell_stretch(messages, called, &mut records);
+        }
+        records
+    }
+
+    /// Tells messages that no revert took anything back between.
+    fn tell_stretch(
+        &mut self,
+        messages: &[Message],
+        called: &mut Called,
+        records: &mut VecDeque<Record>,
+    ) {
         let mut open = false;
-        // The running Turn's last step, and the last text it wrote.
+        // The running Turn's last step, when 1.x last wrote it, and the last text it wrote.
         let mut last_step = None;
+        let mut last_step_written = None;
         let mut last_text = None;
         for (index, message) in messages.iter().enumerate() {
             let mut told = Told {
@@ -270,6 +329,7 @@ impl Teller<'_> {
             if is_in_turn(&message.body) && !open {
                 open = true;
                 last_step = None;
+                last_step_written = None;
                 last_text = None;
                 // A Subagent has no Turns.
                 if self.scope.is_none() {
@@ -290,6 +350,7 @@ impl Teller<'_> {
                 }),
                 Body::Assistant(step) => {
                     last_step = Some(step);
+                    last_step_written = self.last_written(message, next_step);
                     for (number, part) in step.parts.iter().enumerate() {
                         match part {
                             Part::Text(text) if !text.is_empty() => {
@@ -336,27 +397,33 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
-                Body::Report | Body::Quiet => {}
+                Body::Report | Body::Subtask | Body::OverflowCompaction | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),
                     raw: raw.clone(),
                 }),
             }
-            // A Turn that a fork copied is over where the copies end.
+            // A Turn that a fork copied is over where the copies end, and one that a revert cut
+            // short where that took back the rest.
             let ends_the_copies = self.source.copied_through.is_some_and(|last| {
                 message.seq <= last && messages.get(index + 1).is_none_or(|next| next.seq > last)
             });
-            if open && ends_the_copies && ended.is_none() {
+            if open && (ends_the_copies || message.reverted_after) && ended.is_none() {
                 ended = Some(outcome_of(last_step));
             }
-            // A Turn without a marker ends where the model answered, or opencode died, and the
-            // user spoke next. A Subagent's report that woke opencode after the model answered
-            // starts a Turn of its own, while one that came during a step says nothing about
-            // where the Turn ends. After a call the user turned down, a prompt from before the
-            // call ended was sent while opencode worked, so only a later one ends the Turn. A
-            // prompt that nothing answers, sent before a 1.x step ended that stopped opencode,
-            // only joined its run: the Turn ends after it, at a later prompt or at a report that
-            // woke opencode. Where the messages end, only an answer or such a prompt ends it, or
+            // A Turn without a marker ends where the model answered, or opencode died, and the user
+            // spoke next. A 1.x step that opencode died in shows that it still worked when it was
+            // last written, so a prompt from before then waits in its Turn. A Subagent's report that woke opencode after the model answered starts a
+            // Turn of its own, while one that came during a step says nothing about where the Turn
+            // ends, unless the step failed or was aborted, which ends its run, and the next one
+            // answers the report. A prompt that 1.x got while it wrote an answer joins that run,
+            // which goes on to it. The answer then doesn't end the Turn, and if the messages end
+            // at the prompt, it ends the Turn as the answer would have.
+            // After a call the user turned down, a prompt from before the call ended was sent while
+            // opencode worked, so only a later one ends the Turn. A prompt that nothing answers,
+            // sent before a 1.x step ended that stopped opencode, only joined its run: the Turn
+            // ends after it, at a later prompt or at a report that woke opencode. Where the
+            // messages end, only an answer, such a prompt or a step that was cut off ends it, or
             // for a Subagent the call that waited for it or a later prompt above it: opencode may
             // still be working on anything else.
             if open && ended.is_none() && is_in_turn(&message.body) {
@@ -367,12 +434,24 @@ impl Teller<'_> {
                     Body::Assistant(step) if is_answer(step) => Some(step),
                     _ => None,
                 };
-                let answered = answer.is_some();
+                // If this message is a prompt that joined an answer's run, that answer.
+                let joined = last_step.filter(|step| {
+                    is_answer(step) && joins_run(message, step, next_step.is_some())
+                });
+                let run = answer.or(joined);
                 let stopped_step = || last_step.filter(|step| stopped_at(step).is_some());
                 let woken = answer
                     .or_else(stopped_step)
                     .is_some_and(|step| is_woken(step, later.clone()));
                 let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
+                // Whether opencode died during the last step, with no sign that it still worked when
+                // the next message came. A fork and `opencode import` write every row again in
+                // message order, so the next message's row is then no older than the step's.
+                let died_before_next = next_in_turn.is_some_and(|next| {
+                    last_step.is_some_and(|step| self.is_abandoned(step, next_step))
+                        && last_step_written
+                            .is_none_or(|written| next.created.max(next.updated) >= written)
+                });
                 // When the last step ended, if it stopped a 1.x run that prompts can join. For
                 // an imported step without 1.x's row, that is when its call was turned down.
                 let run_end = last_step.and_then(|step| {
@@ -382,32 +461,56 @@ impl Teller<'_> {
                         step.imported_stop_at()
                     }
                 });
+                // Whether this is a prompt sent before the run ended that no step has followed.
+                let unanswered =
+                    is_prompt(&message.body) && run_end.is_some_and(|end| message.created < end);
                 let ends = woken
                     || match next_in_turn {
-                        Some(next) if matches!(next.body, Body::User(_)) => {
+                        Some(next) if is_prompt(&next.body) => {
                             let next_unanswered = run_end
                                 .is_some_and(|end| is_unanswered(end, next.created, later.clone()));
                             // A prompt sent after the user turned a call down starts a Turn of
                             // its own, even before the step ended, if a step answers it.
                             match last_step.and_then(|step| step.turned_down_at) {
                                 Some(stopped) => next.created >= stopped && !next_unanswered,
-                                // An answer ends the Turn, unless the prompt only joined the run
-                                // of a step that failed and nothing answers it. The last clause
-                                // ends a Turn that kept such a prompt.
+                                // An answer, or a prompt that joined its run, ends the Turn
+                                // here, unless the next prompt joins that run too. Nor does it if
+                                // the next prompt only joined the run of a step that failed and
+                                // nothing answers it. A step that opencode died in ends the Turn
+                                // at the first prompt sent after it last wrote. The last clause
+                                // ends a Turn whose last step was cut off, or that kept a prompt
+                                // nothing answers.
                                 None => {
-                                    abandoned
-                                        || answered && !next_unanswered
+                                    let next_joins = run.is_some_and(|step| {
+                                        joins_run(next, step, next_step.is_some())
+                                    });
+                                    !next_joins
+                                        && (died_before_next || run.is_some() && !next_unanswered)
                                         || run_end.is_some_and(|end| next.created >= end)
                                 }
                             }
                         }
+                        // The import writes no marker, so one after an imported answer or a step
+                        // that stopped opencode, or after a prompt that joined such a run, is from
+                        // a later run of 2.x's that added no prompt or step, such as a manual
+                        // compaction.
+                        Some(next) if matches!(next.body, Body::Idle(_)) => {
+                            let imported_stop = matches!(&message.body,
+                                Body::Assistant(step) if step.imported_stop_at().is_some());
+                            // 1.x's row tells an imported answer from 2.x's own, which its marker
+                            // ends.
+                            let imported_answer = answer.is_some_and(|step| step.v1_end.is_some());
+                            joined.is_some() || unanswered || imported_stop || imported_answer
+                        }
                         Some(_) => false,
                         None => {
-                            let unanswered = matches!(message.body, Body::User(_))
-                                && run_end.is_some_and(|end| message.created < end);
+                            let cut_off = last_step.is_some_and(|step| step.cut_off);
                             self.is_over()
-                                || !self.source.being_written
-                                    && (answered || unanswered || self.is_prompted_past())
+                                || !self.may_go_on
+                                    && (run.is_some()
+                                        || unanswered
+                                        || cut_off
+                                        || self.is_prompted_past())
                         }
                     };
                 if ends {
@@ -426,13 +529,21 @@ impl Teller<'_> {
                 events: told.events,
             });
         }
-        records
     }
 
     /// Whether opencode's process died during a step, going by when the next one was made. A step
     /// that is still running has no other after it, though it can have a queued prompt.
     fn is_abandoned(&self, step: &Assistant, next_step: Option<i64>) -> bool {
-        step.completed_at.is_none() && (!self.source.being_written || next_step.is_some())
+        step.completed_at.is_none() && (!self.may_go_on || next_step.is_some())
+    }
+
+    /// When 1.x last wrote `message`, a step, or one of its parts. `None` if that says nothing
+    /// about its run: 2.x imported the rows, or something wrote them again after `next_step` was
+    /// made, as pruning does.
+    fn last_written(&self, message: &Message, next_step: Option<i64>) -> Option<i64> {
+        let of_the_run =
+            self.source.session.is_v1 && next_step.is_none_or(|at| message.updated <= at);
+        of_the_run.then_some(message.updated)
     }
 
     /// Whether it is a Subagent that a tool call showed to be over, and hasn't gone on since.
@@ -521,7 +632,7 @@ impl Teller<'_> {
         let (status, result) = match &tool.state {
             ToolState::Completed(output) => (ToolCallStatus::Completed, Some(output)),
             ToolState::Failed(error) => (ToolCallStatus::Failed, Some(error)),
-            ToolState::Open if self.source.being_written && !abandoned => return,
+            ToolState::Open if self.may_go_on && !abandoned => return,
             ToolState::Open => (ToolCallStatus::Failed, None),
         };
         told.push(EventKind::ToolCallFinished {
@@ -543,7 +654,7 @@ impl Teller<'_> {
         });
         let status = match shell.succeeded {
             Some(true) => ToolCallStatus::Completed,
-            None if self.source.being_written => return,
+            None if self.may_go_on => return,
             _ => ToolCallStatus::Failed,
         };
         told.push(EventKind::ToolCallFinished {

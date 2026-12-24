@@ -3,7 +3,8 @@
 //!
 //! It covers text, visible reasoning and tool calls, prompts, steering and interrupts, and how
 //! the user stays in control: approvals, questions, access levels, plan mode, the model and its
-//! effort, and the commands and skills Claude offers.
+//! effort, and the commands and skills Claude offers. It also reports Subagents, todos, usage
+//! and limits, the session's title and Fresh sessions, and launches one-shots.
 //!
 //! # Anchors
 //!
@@ -11,12 +12,27 @@
 //! its line exists, and streaming events carry throwaway uuids, so for streamed text and
 //! reasoning only the `*_finished` event has an anchor. Tool calls are reported once their
 //! input is complete, with their anchor from the start.
+//!
+//! # Sent messages
+//!
+//! Claude queues a message that is sent while it works, and names it by its uuid from then on. Its
+//! `command_lifecycle` says when it takes the message, and its echo, which has the anchor and
+//! becomes the `user_message` event, comes right before or after that. Those two decide how a
+//! withdrawal ends rather than Claude's answer to it: a message that it says it couldn't cancel
+//! can still be dropped unread.
+//!
+//! The `user_message` has the content that Steady sent. Claude joins messages that start a Turn
+//! together, so the echo of the last one can hold the text of them all.
 
 mod attachments;
 mod launch;
 mod modes;
 mod requests;
+mod session;
+mod subagents;
+mod todos;
 mod tools;
+mod usage;
 mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -30,18 +46,28 @@ use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersio
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel,
-    PlanContent, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
+    PlanContent, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome, WithdrawalOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
-use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
+use crate::launch::{
+    HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
+};
 use crate::request::{OptionId, RequestId};
+use crate::tool_output::output_text;
+use crate::version_notice::SessionVersionNotice;
 
 use modes::Modes;
 use requests::{Ask, Choice, OpenRequest};
+use session::Identity;
+use subagents::Subagents;
+use todos::{Tasks, TodoCall};
+use usage::Usage;
+
 /// Drives one Claude Code process.
 ///
 /// Create a new adapter for every process, including one that resumes a session. It opens
-/// with the control protocol's `initialize` request, ready to be written.
+/// with `initialize`, `apply_flag_settings` (turning off `autoContinueAtUsageLimit`), and
+/// `get_usage`, ready to be written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaudeAdapter {
     session_id: NativeSessionId,
@@ -78,6 +104,30 @@ pub struct ClaudeAdapter {
     /// The names of the skills, as of the last Turn.
     #[serde(default)]
     skills: BTreeSet<String>,
+    #[serde(default)]
+    subagents: Subagents,
+    #[serde(default)]
+    tasks: Tasks,
+    #[serde(default)]
+    usage: Usage,
+    #[serde(default)]
+    identity: Identity,
+    #[serde(default)]
+    version_notice: SessionVersionNotice,
+    /// What else is known about the `pending_prompts`, by the same uuids.
+    #[serde(default)]
+    sent_messages: BTreeMap<String, SentMessage>,
+}
+
+/// A message Claude hasn't echoed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SentMessage {
+    /// `None` when a Steady that didn't keep it sent the message.
+    content: Option<Vec<ContentBlock>>,
+    /// Whether Claude has taken it, which is too late for a withdrawal.
+    is_read: bool,
+    /// Whether a withdrawal waits for its outcome.
+    is_withdrawing: bool,
 }
 
 /// A control request the adapter sent.
@@ -89,6 +139,13 @@ enum ControlRequest {
     SetPermissionMode,
     ApplyFlagSettings,
     GetSettings,
+    /// The settings Stead always sets, which change nothing that is reported.
+    ApplyFixedSettings,
+    GetUsage,
+    StopTask,
+    BackgroundTasks,
+    RenameSession,
+    CancelAsyncMessage,
 }
 
 impl ControlRequest {
@@ -97,8 +154,13 @@ impl ControlRequest {
             Self::Initialize => "initialize",
             Self::Interrupt => "interrupt",
             Self::SetPermissionMode => "set_permission_mode",
-            Self::ApplyFlagSettings => "apply_flag_settings",
+            Self::ApplyFlagSettings | Self::ApplyFixedSettings => "apply_flag_settings",
             Self::GetSettings => "get_settings",
+            Self::GetUsage => "get_usage",
+            Self::StopTask => "stop_task",
+            Self::BackgroundTasks => "background_tasks",
+            Self::RenameSession => "rename_session",
+            Self::CancelAsyncMessage => "cancel_async_message",
         }
     }
 }
@@ -125,12 +187,17 @@ struct StreamingBlock {
 struct OpenCall {
     scope: Option<SubagentScope>,
     call_id: ToolCallId,
+    /// What it does to a todo list, if it is about one.
+    #[serde(default)]
+    todo: Option<TodoCall>,
 }
 
 impl ClaudeAdapter {
     /// Creates the adapter for one Claude process, which starts or resumes `session_id`.
     ///
-    /// The caller chooses a new session's id, which must be a UUID.
+    /// The caller chooses a new session's id, which must be a UUID. Besides `initialize`, the
+    /// adapter opens with what has to apply before the first prompt: Claude may not continue by
+    /// itself after a usage limit, and says what the session has cost so far.
     pub fn new(session_id: NativeSessionId) -> Self {
         let mut adapter = Self {
             session_id,
@@ -149,9 +216,20 @@ impl ClaudeAdapter {
             marks_unanswered: false,
             unsorted_commands: None,
             skills: BTreeSet::new(),
+            subagents: Subagents::default(),
+            tasks: Tasks::default(),
+            usage: Usage::default(),
+            identity: Identity::default(),
+            version_notice: SessionVersionNotice::default(),
+            sent_messages: BTreeMap::new(),
         };
         let initialize = adapter.control_request(ControlRequest::Initialize, json!({}));
         adapter.write_protocol(initialize);
+        let settings = json!({"settings": {"autoContinueAtUsageLimit": false}});
+        let settings = adapter.control_request(ControlRequest::ApplyFixedSettings, settings);
+        adapter.write_protocol(settings);
+        let usage = adapter.control_request(ControlRequest::GetUsage, json!({}));
+        adapter.write_protocol(usage);
         adapter
     }
 
@@ -219,10 +297,34 @@ impl ClaudeAdapter {
             wire::Message::System(wire::System::CommandsChanged { commands }) => {
                 self.publish_commands(commands);
             }
-            wire::Message::System(wire::System::Status { permission_mode }) => {
+            wire::Message::System(wire::System::Status {
+                status,
+                permission_mode,
+            }) => {
+                if status.as_deref() == Some("requesting") {
+                    let mut pending = self.pending_requests.values();
+                    let is_switching =
+                        pending.any(|kind| matches!(kind, ControlRequest::GetSettings));
+                    self.usage.send_request(is_switching);
+                }
                 if let Some(mode) = permission_mode {
                     self.observe_mode(&mode);
                 }
+            }
+            wire::Message::System(wire::System::SessionTitleChanged { title }) => {
+                self.report_title(title);
+            }
+            wire::Message::System(wire::System::TaskStarted(task)) => self.start_subagent(task),
+            wire::Message::System(wire::System::TaskNotification(task)) => {
+                self.finish_subagent(task);
+            }
+            wire::Message::System(wire::System::CompactBoundary { compact_metadata }) => {
+                if let Some(tokens) = compact_metadata.and_then(|metadata| metadata.post_tokens) {
+                    self.report_context(tokens);
+                }
+            }
+            wire::Message::ConversationReset { user_message_uuid } => {
+                self.reset_conversation(user_message_uuid.as_deref());
             }
             wire::Message::User(user) => self.handle_user(user),
             wire::Message::Assistant(assistant) => self.handle_assistant(assistant),
@@ -252,10 +354,17 @@ impl ClaudeAdapter {
             wire::Message::ControlCancelRequest { request_id } => {
                 self.withdraw_request(&RequestId::new(request_id));
             }
+            wire::Message::CommandLifecycle {
+                command_uuid,
+                state,
+            } => match state {
+                wire::LifecycleState::Started => self.mark_read(&command_uuid),
+                wire::LifecycleState::Cancelled => self.drop_message(&command_uuid),
+                wire::LifecycleState::Other => {}
+            },
             wire::Message::System(_)
             | wire::Message::ActiveGoal
             | wire::Message::AuthStatus
-            | wire::Message::CommandLifecycle
             | wire::Message::KeepAlive
             | wire::Message::PromptSuggestion
             | wire::Message::RateLimitEvent
@@ -275,7 +384,29 @@ impl ClaudeAdapter {
             }
         };
         match (self.pending_requests.remove(&request_id), answer) {
-            (Some(ControlRequest::Interrupt), Ok(_)) => return,
+            (
+                Some(
+                    ControlRequest::Interrupt
+                    | ControlRequest::ApplyFixedSettings
+                    | ControlRequest::StopTask
+                    | ControlRequest::RenameSession,
+                ),
+                Ok(_),
+            ) => return,
+            (Some(ControlRequest::GetUsage), answer) => {
+                // Without it only the first Turn's cost is unknown.
+                if let Ok(answer) = answer {
+                    self.record_cost_so_far(&answer);
+                }
+                return;
+            }
+            (Some(ControlRequest::BackgroundTasks), Ok(answer)) => {
+                if answer["backgrounded"] == false {
+                    let problem = "Claude couldn't move that Subagent to the background";
+                    self.emit_notice(NoticeLevel::Warning, problem.to_owned());
+                }
+                return;
+            }
             (Some(ControlRequest::SetPermissionMode), Ok(answer)) => {
                 // Claude can settle for another mode than the one it was asked for. The `status`
                 // that usually follows repeats it.
@@ -290,13 +421,27 @@ impl ClaudeAdapter {
                 }
             }
             (Some(ControlRequest::ApplyFlagSettings), Ok(_)) => return self.request_settings(),
+            (Some(ControlRequest::CancelAsyncMessage), Ok(answer)) => {
+                if let Ok(answer) = wire::CancelResponse::deserialize(answer) {
+                    if let Some(uuid) = answer.message_uuid.filter(|_| answer.cancelled) {
+                        self.drop_message(&uuid);
+                    }
+                    // If it wasn't cancelled, its lifecycle says what becomes of it.
+                    return;
+                }
+            }
             (Some(ControlRequest::GetSettings), answer) => {
                 return self.report_settings(answer.ok());
             }
             (
                 Some(
                     request @ (ControlRequest::SetPermissionMode
-                    | ControlRequest::ApplyFlagSettings),
+                    | ControlRequest::ApplyFlagSettings
+                    | ControlRequest::ApplyFixedSettings
+                    | ControlRequest::StopTask
+                    | ControlRequest::BackgroundTasks
+                    | ControlRequest::RenameSession
+                    | ControlRequest::CancelAsyncMessage),
                 ),
                 Err(error),
             ) => {
@@ -321,6 +466,7 @@ impl ClaudeAdapter {
     fn report_settings(&mut self, answer: Option<Value>) {
         match answer.map(wire::SettingsResponse::deserialize) {
             Some(Ok(wire::SettingsResponse { applied })) => {
+                self.usage.select(applied.model.clone());
                 let changed = EventKind::ModelChanged {
                     model: applied.model,
                     effort: applied.effort,
@@ -355,12 +501,20 @@ impl ClaudeAdapter {
                 capabilities.remove(Capability::AutoAccess);
             }
         }
+        let version = answer.claude_code_version;
+        let tested = self.tested_versions();
+        let notice = self
+            .version_notice
+            .check("Claude Code", &tested, version.as_deref());
         let started = EventKind::SessionStarted {
             session_id: self.session_id.clone(),
-            harness_version: answer.claude_code_version,
+            harness_version: version,
             capabilities,
         };
         self.emit(None, None, started);
+        if let Some(notice) = notice {
+            self.outputs.push_back(AdapterOutput::event(notice));
+        }
         if let Some(mode) = answer.current_permission_mode {
             self.observe_mode(&mode);
         }
@@ -370,6 +524,10 @@ impl ClaudeAdapter {
     }
 
     fn handle_init(&mut self, init: wire::Init) {
+        self.follow_session(init.session_id);
+        if let Some(model) = init.model {
+            self.usage.start_turn(model);
+        }
         self.start_session(wire::InitializeResponse {
             claude_code_version: init.claude_code_version,
             ..Default::default()
@@ -527,13 +685,75 @@ impl ClaudeAdapter {
     fn message(
         &mut self,
         command_id: &CommandId,
-        content: &[ContentBlock],
+        content: Vec<ContentBlock>,
         priority: Option<&str>,
     ) -> Vec<u8> {
         let uuid = wire::prompt_uuid(command_id);
-        let bytes = jsonl::line(&wire::prompt(&uuid, content, priority));
+        let bytes = jsonl::line(&wire::prompt(&uuid, &content, priority));
+        let message = SentMessage {
+            content: Some(content),
+            ..SentMessage::default()
+        };
+        self.sent_messages.insert(uuid.clone(), message);
         self.pending_prompts.insert(uuid, command_id.clone());
         bytes
+    }
+
+    /// The bytes that send a slash command, which waits for the running Turn to end.
+    fn text_prompt(&mut self, command_id: &CommandId, text: String) -> Vec<u8> {
+        self.message(command_id, vec![ContentBlock::Text { text }], Some("later"))
+    }
+
+    /// Stops waiting for the echo of a message, if it is one that Steady sent.
+    fn take_message(&mut self, uuid: &str) -> Option<(CommandId, SentMessage)> {
+        let command_id = self.pending_prompts.remove(uuid)?;
+        let message = self.sent_messages.remove(uuid).unwrap_or_default();
+        Some((command_id, message))
+    }
+
+    /// The bytes that ask Claude to drop a message, unless it has read it.
+    fn withdraw(&mut self, steer: CommandId) -> Option<Vec<u8>> {
+        let uuid = wire::prompt_uuid(&steer);
+        if self.pending_prompts.contains_key(&uuid) {
+            let message = self.sent_messages.entry(uuid.clone()).or_default();
+            if !message.is_read {
+                message.is_withdrawing = true;
+                let fields = json!({"message_uuid": uuid});
+                return Some(self.control_request(ControlRequest::CancelAsyncMessage, fields));
+            }
+        }
+        self.finish_withdrawal(steer, WithdrawalOutcome::AlreadyRead);
+        None
+    }
+
+    fn finish_withdrawal(&mut self, steer: CommandId, outcome: WithdrawalOutcome) {
+        let finished = EventKind::SteerWithdrawalFinished { steer, outcome };
+        self.emit(None, None, finished);
+    }
+
+    /// Notes that Claude has taken a message, whose echo may be still to come.
+    fn mark_read(&mut self, uuid: &str) {
+        let Some(command_id) = self.pending_prompts.get(uuid).cloned() else {
+            return;
+        };
+        let message = self.sent_messages.entry(uuid.to_owned()).or_default();
+        message.is_read = true;
+        if std::mem::take(&mut message.is_withdrawing) {
+            self.finish_withdrawal(command_id, WithdrawalOutcome::AlreadyRead);
+        }
+    }
+
+    /// Gives up on a message that Claude dropped. For one it has taken, this is only the end of an
+    /// interrupted Turn.
+    fn drop_message(&mut self, uuid: &str) {
+        let message = self.sent_messages.get(uuid);
+        if message.is_some_and(|message| message.is_read) {
+            return;
+        }
+        if let Some((command_id, _)) = self.take_message(uuid) {
+            self.forget_fresh_session(uuid);
+            self.finish_withdrawal(command_id, WithdrawalOutcome::Withdrawn);
+        }
     }
 
     fn apply_settings(&mut self, settings: &Value) -> Vec<u8> {
@@ -551,10 +771,11 @@ impl ClaudeAdapter {
         body: CommandBody,
     ) -> Result<Option<Vec<u8>>, String> {
         Ok(Some(match body {
-            CommandBody::Prompt { content } => self.message(command_id, &content, None),
+            CommandBody::Prompt { content } => self.message(command_id, content, None),
             // `now` would end the Turn, unless the message had a human `origin`, and `later`
             // would wait for the next one.
-            CommandBody::Steer { content } => self.message(command_id, &content, Some("next")),
+            CommandBody::Steer { content } => self.message(command_id, content, Some("next")),
+            CommandBody::WithdrawSteer { steer } => return Ok(self.withdraw(steer)),
             CommandBody::Interrupt => self.control_request(ControlRequest::Interrupt, json!({})),
             CommandBody::AnswerApproval {
                 request_id,
@@ -597,13 +818,20 @@ impl ClaudeAdapter {
             CommandBody::SetEffort { effort } => {
                 self.apply_settings(&json!({"effortLevel": effort}))
             }
-            CommandBody::Compact { .. }
-            | CommandBody::Rename { .. }
-            | CommandBody::FreshSession
-            | CommandBody::StopSubagent { .. }
-            | CommandBody::BackgroundSubagent { .. }
-            | CommandBody::SteerSubagent { .. }
-            | CommandBody::RewindTo { .. } => {
+            CommandBody::Compact { instructions } => {
+                let compact = match instructions.filter(|text| !text.is_empty()) {
+                    Some(instructions) => format!("/compact {instructions}"),
+                    None => "/compact".to_owned(),
+                };
+                self.text_prompt(command_id, compact)
+            }
+            CommandBody::Rename { title } => {
+                self.control_request(ControlRequest::RenameSession, json!({"title": title}))
+            }
+            CommandBody::FreshSession => self.fresh_session(command_id),
+            CommandBody::StopSubagent { subagent } => self.stop_subagent(&subagent)?,
+            CommandBody::BackgroundSubagent { subagent } => self.background_subagent(&subagent)?,
+            CommandBody::SteerSubagent { .. } | CommandBody::RewindTo { .. } => {
                 return Err("Stead can't do that with Claude yet.".to_owned());
             }
         }))
@@ -624,6 +852,7 @@ impl ClaudeAdapter {
         self.close_stream(None);
         // A Subagent in the background can still be waiting for its own calls.
         self.fail_open_calls(|call| call.scope.is_none());
+        self.report_turn_usage(&result);
         self.turn_active = false;
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
@@ -632,20 +861,27 @@ impl ClaudeAdapter {
     fn handle_user(&mut self, user: wire::User) {
         let is_echo = user.is_echo();
         let changes_settings = matches!(user.slash_command(), Some("effort" | "model"));
-        let scope = user.parent_tool_use_id.map(SubagentScope::new);
+        let scope = self.scope_of(user.agent_id.as_deref(), user.parent_tool_use_id);
         let scope = scope.as_ref();
         let anchor = user.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
         if is_echo {
             self.ensure_turn(scope);
-            let command_id = user
-                .uuid
-                .and_then(|uuid| self.pending_prompts.remove(&uuid));
+            let sent = user.uuid.and_then(|uuid| self.take_message(&uuid));
+            let (command_id, sent) = sent.unzip();
+            let SentMessage {
+                content,
+                is_withdrawing,
+                ..
+            } = sent.unwrap_or_default();
             let echo = EventKind::UserMessage {
-                command_id,
-                content: wire::echoed_content(user.message.content),
+                command_id: command_id.clone(),
+                content: content.unwrap_or_else(|| wire::echoed_content(user.message.content)),
             };
             self.emit(scope, anchor, echo);
+            if let Some(command_id) = command_id.filter(|_| is_withdrawing) {
+                self.finish_withdrawal(command_id, WithdrawalOutcome::AlreadyRead);
+            }
             if changes_settings {
                 self.request_settings();
             }
@@ -667,7 +903,15 @@ impl ClaudeAdapter {
                         ToolCallStatus::Completed
                     };
                     let call_id = ToolCallId::new(tool_use_id);
-                    self.finish_call(call_id, status, content, scope, anchor);
+                    let (todo, output) = self.finish_call(call_id, status, content, scope, anchor);
+                    match todo {
+                        Some(todo) if is_error => self.note_failed_todo(&todo, &output),
+                        Some(todo) => {
+                            let result = user.tool_use_result.as_ref();
+                            self.report_todos(todo, &output, result, scope, anchor);
+                        }
+                        None => {}
+                    }
                 }
                 Ok(wire::UserBlock::Document | wire::UserBlock::Image | wire::UserBlock::Text) => {}
                 Err(_) => self.emit_unrecognized_block("user", raw),
@@ -682,12 +926,21 @@ impl ClaudeAdapter {
         result: Option<Value>,
         scope: Option<&SubagentScope>,
         anchor: Option<&Anchor>,
-    ) {
-        self.open_calls.retain(|call| call.call_id != call_id);
+    ) -> (Option<TodoCall>, String) {
+        let mut todo = None;
+        self.open_calls.retain(|call| {
+            if call.call_id == call_id {
+                todo = todo.take().or_else(|| call.todo.clone());
+                false
+            } else {
+                true
+            }
+        });
         // Claude reports a tool's output only once the tool is done.
-        let delta = result.as_ref().map(tools::output_text).unwrap_or_default();
+        let delta = result.as_ref().map(output_text).unwrap_or_default();
         if !delta.is_empty() {
             let call_id = call_id.clone();
+            let delta = delta.clone();
             self.emit(scope, anchor, EventKind::ToolOutputDelta { call_id, delta });
         }
         let finished = EventKind::ToolCallFinished {
@@ -696,6 +949,7 @@ impl ClaudeAdapter {
             result,
         };
         self.emit(scope, anchor, finished);
+        (todo, delta)
     }
 
     /// Fails the open calls that `ended` selects, which will never get a result.
@@ -710,6 +964,11 @@ impl ClaudeAdapter {
     fn handle_stream_event(&mut self, event: wire::StreamEvent, scope: Option<SubagentScope>) {
         match event {
             wire::StreamEvent::MessageStart { message } => {
+                if scope.is_none()
+                    && let Some(model) = message.model
+                {
+                    self.usage.answered_by(model);
+                }
                 self.ensure_turn(scope.as_ref());
                 self.close_stream(scope.as_ref());
                 self.streams.push(StreamingMessage {
@@ -731,8 +990,12 @@ impl ClaudeAdapter {
                 };
                 self.append_to_block(scope.as_ref(), kind, text);
             }
+            wire::StreamEvent::MessageDelta { usage } => {
+                if scope.is_none() {
+                    self.count_response(usage);
+                }
+            }
             wire::StreamEvent::ContentBlockStop
-            | wire::StreamEvent::MessageDelta
             | wire::StreamEvent::MessageStop
             | wire::StreamEvent::Ping => {}
         }
@@ -806,11 +1069,14 @@ impl ClaudeAdapter {
     }
 
     fn handle_assistant(&mut self, assistant: wire::Assistant) {
-        let scope = assistant.parent_tool_use_id.map(SubagentScope::new);
+        let scope = self.scope_of(assistant.agent_id.as_deref(), assistant.parent_tool_use_id);
         let scope = scope.as_ref();
         let anchor = assistant.uuid.as_ref().map(Anchor::claude_uuid);
         let anchor = anchor.as_ref();
         self.ensure_turn(scope);
+        if let Some(error) = &assistant.api_error_params {
+            self.report_usage_limit(error, scope, anchor);
+        }
         for (index, raw) in assistant.message.content.into_iter().enumerate() {
             let (kind, text) = match wire::AssistantBlock::deserialize(&raw) {
                 Ok(wire::AssistantBlock::Text { text }) => (BlockKind::Text, text),
@@ -856,6 +1122,7 @@ impl ClaudeAdapter {
         self.open_calls.push(OpenCall {
             scope: scope.cloned(),
             call_id: call_id.clone(),
+            todo: TodoCall::of(&tool_name, &input),
         });
         let plan = input["plan"]
             .as_str()
@@ -903,6 +1170,8 @@ impl Adapter for ClaudeAdapter {
             Capability::PathAttachments,
             Capability::NativeAttachments,
             Capability::Steer,
+            Capability::WithdrawSteer,
+            Capability::ReportsSteerRead,
             Capability::Approvals,
             Capability::Questions,
             Capability::SupervisedAccess,
@@ -912,6 +1181,11 @@ impl Adapter for ClaudeAdapter {
             Capability::PlanMode,
             Capability::SetModel,
             Capability::SetEffort,
+            Capability::Compact,
+            Capability::Rename,
+            Capability::FreshSession,
+            Capability::StopSubagent,
+            Capability::BackgroundSubagent,
         ])
     }
 
@@ -933,6 +1207,17 @@ impl Adapter for ClaudeAdapter {
     ) -> Result<LaunchSpec, LaunchError> {
         request.check_access_level(&self.static_capabilities())?;
         launch::headless(&self.session_id, request)
+    }
+
+    fn one_shot_launch_spec(
+        &self,
+        request: &OneShotLaunchRequest,
+    ) -> Result<LaunchSpec, LaunchError> {
+        launch::one_shot(request)
+    }
+
+    fn parse_one_shot(&self, stdout: &[u8]) -> Result<String, OutputError> {
+        launch::parse_one_shot(stdout)
     }
 
     fn open_requests(&self) -> Vec<Event> {
@@ -982,7 +1267,15 @@ impl Adapter for ClaudeAdapter {
             let request_id = open.id.clone();
             self.withdraw_request(&request_id);
         }
+        // Nothing can read these any more.
+        for uuid in self.pending_prompts.keys().cloned().collect::<Vec<_>>() {
+            let message = self.sent_messages.get(&uuid);
+            if message.is_some_and(|message| message.is_withdrawing) {
+                self.drop_message(&uuid);
+            }
+        }
         self.fail_open_calls(|_| true);
+        self.fail_subagents();
         if std::mem::take(&mut self.turn_active) {
             let outcome = TurnOutcome::Failed {
                 error: "Claude's output ended before the Turn finished".to_owned(),

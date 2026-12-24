@@ -1,0 +1,21 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Write a todo list with the items 'alpha' and 'beta', both pending. Then write it again with alpha completed. Then reply with the single word: done"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000032"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"TodoWrite","tool_kind":"other","input":{"todos":[{"content":"alpha","status":"pending","activeForm":"Processing alpha"},{"content":"beta","status":"pending","activeForm":"Processing beta"}]},"title":"TodoWrite"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000034"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000034"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000034"},"type":"todo_updated","items":[{"text":"alpha","status":"pending"},{"text":"beta","status":"pending"}]}
+{"type":"context_usage","used_tokens":1316}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000063"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"TodoWrite","tool_kind":"other","input":{"todos":[{"content":"alpha","status":"completed","activeForm":"Processing alpha"},{"content":"beta","status":"pending","activeForm":"Processing beta"}]},"title":"TodoWrite"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000065"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000065"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":"Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000065"},"type":"todo_updated","items":[{"text":"alpha","status":"completed"},{"text":"beta","status":"pending"}]}
+{"type":"context_usage","used_tokens":1480}
+{"type":"assistant_message_started","message_id":"msg_0003"}
+{"type":"assistant_text_delta","message_id":"msg_0003","delta":"done"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000072"},"type":"assistant_message_finished","message_id":"msg_0003"}
+{"type":"context_usage","used_tokens":1534}
+{"type":"context_usage","used_tokens":1534,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":6,"cache_read_tokens":2566,"cache_write_tokens":1529,"output_tokens":229,"model":"claude-haiku-5-5","cost":{"nanos":331885,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}

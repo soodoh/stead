@@ -1,26 +1,21 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
 {"type":"mode_changed","access_level":"supervised","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the bash command `touch one.txt`."}]}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000024"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Bash","tool_kind":"command","input":{"command":"touch one.txt","description":"Create empty file one.txt in current directory"},"title":"Create empty file one.txt in current directory"}
-{"type":"approval_requested","request_id":"00000000-0000-4000-8000-000000000026","call_id":"toolu_0001","title":"Create empty file one.txt in current directory","input":{"command":"touch one.txt","description":"Create empty file one.txt in current directory"},"options":[{"id":"allow","kind":"allow_once","label":"Allow once"},{"id":"allow_always","kind":"allow_always","label":"Always allow Bash(touch one.txt) in this project, and work in /work in this session"},{"id":"allow_mode","kind":"allow_always","label":"Allow, and stop asking about edits, also in /work"},{"id":"deny","kind":"deny_once","label":"Deny"}]}
-{"type":"request_withdrawn","request_id":"00000000-0000-4000-8000-000000000026"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000029"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000029"},"type":"tool_call_finished","call_id":"toolu_0001","status":"failed","result":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000021"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Bash","tool_kind":"command","input":{"command":"touch one.txt","description":"Create empty file one.txt"},"title":"Create empty file one.txt"}
+{"type":"approval_requested","request_id":"00000000-0000-4000-8000-000000000023","call_id":"toolu_0001","title":"Create empty file one.txt","input":{"command":"touch one.txt","description":"Create empty file one.txt"},"options":[{"id":"allow","kind":"allow_once","label":"Allow once"},{"id":"allow_always","kind":"allow_always","label":"Always allow Bash(touch one.txt) in this project, and work in /work in this session"},{"id":"allow_mode","kind":"allow_always","label":"Allow, and stop asking about edits, also in /work"},{"id":"deny","kind":"deny_once","label":"Deny"}]}
+{"type":"context_usage","used_tokens":2490}
+{"type":"request_withdrawn","request_id":"00000000-0000-4000-8000-000000000023"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000026"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000026"},"type":"tool_call_finished","call_id":"toolu_0001","status":"failed","result":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}
+{"type":"context_usage","used_tokens":2490,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1794,"cache_write_tokens":613,"output_tokens":81,"model":"claude-haiku-5-5","cost":{"nanos":135265,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"interrupted"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Reply with the single word: ok"}]}
-{"type":"reasoning_started","reasoning_id":"msg_0002:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"The user rejected the tool"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" call"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" and asked me to just"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" reply \"ok\", so I"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"'ll answer with \""}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ok\" and sk"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ip any tool use."}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000057"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
 {"type":"assistant_message_started","message_id":"msg_0002"}
 {"type":"assistant_text_delta","message_id":"msg_0002","delta":"ok"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000061"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000037"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":2608,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2407,"cache_write_tokens":193,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":50595,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}

@@ -10,19 +10,7 @@ const FIXTURES_DIR = resolve(import.meta.dir, "../../../fixtures/protocol");
  * Nothing here may be a server-only (`skip_client_run`) script or an M1 script,
  * and every entry must name an existing fixture file.
  */
-const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {
-	"backpressure/resync_in_place_of_an_attach_snapshot.jsonl":
-		"Terminal streams are #338",
-	"backpressure/terminal_resync.jsonl": "Terminal streams are #338",
-	"terminals/attach.jsonl": "Terminal streams are #338",
-	"terminals/detach.jsonl": "Terminal streams are #338",
-	"terminals/input.jsonl": "Terminal streams are #338",
-	"terminals/latest_input_sets_the_size.jsonl": "Terminal streams are #338",
-	"terminals/reconnect.jsonl": "Terminal streams are #338",
-	"terminals/reconnect_mid_snapshot.jsonl": "Terminal streams are #338",
-	"terminals/resize.jsonl": "Terminal streams are #338",
-	"terminals/unknown_terminal.jsonl": "Terminal streams are #338",
-};
+const LATER_TICKET_SKIPS: Readonly<Record<string, string>> = {};
 
 function scriptsUnder(dir: string): string[] {
 	const found: string[] = [];
@@ -73,6 +61,8 @@ describe("protocol fixtures (client mode)", () => {
 			"backpressure/lagging_past_pruned_changes.jsonl",
 			"backpressure/lagging_thread_log.jsonl",
 			"backpressure/page_while_lagging.jsonl",
+			"backpressure/resync_in_place_of_an_attach_snapshot.jsonl",
+			"backpressure/terminal_resync.jsonl",
 			"dedupe/expires_after_24h.jsonl",
 			"dedupe/resend_after_reconnect.jsonl",
 			"environment_index/beside_a_thread_log.jsonl",
@@ -112,6 +102,14 @@ describe("protocol fixtures (client mode)", () => {
 			"tail/patches_outside_the_window.jsonl",
 			"tail/reconnect_mid_page.jsonl",
 			"tail/snapshot.jsonl",
+			"terminals/attach.jsonl",
+			"terminals/detach.jsonl",
+			"terminals/input.jsonl",
+			"terminals/latest_input_sets_the_size.jsonl",
+			"terminals/reconnect.jsonl",
+			"terminals/reconnect_mid_snapshot.jsonl",
+			"terminals/resize.jsonl",
+			"terminals/unknown_terminal.jsonl",
 			"version/build_mismatch.jsonl",
 			"version/build_mismatch_re_exec.jsonl",
 			"version/build_mismatch_same_version.jsonl",

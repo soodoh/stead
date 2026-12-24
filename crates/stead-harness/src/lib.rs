@@ -22,6 +22,7 @@
 //! - [`pi`]: The native pi [`PiAdapter`] over `pi --mode rpc` and the Stead pi extension, and
 //!   the [`PiReader`] over pi's session tree.
 //! - [`agy`]: The [`AgyReader`], which reads Antigravity's Harness sessions.
+//! - [`codex`]: The [`CodexReader`] of Codex's rollout files, for Migration.
 //! - [`gemini`]: The read-only [`GeminiReader`] of Gemini CLI's chat files, for Migration.
 //! - [`opencode`]: The read-only [`OpencodeReader`] over opencode's SQLite database.
 //! - [`driver`]: Thin async stream [`Driver`] generic over
@@ -34,6 +35,7 @@ pub mod agy;
 mod blocks;
 pub mod capabilities;
 pub mod claude;
+pub mod codex;
 pub mod command;
 pub mod copilot;
 pub mod driver;
@@ -48,6 +50,7 @@ pub mod reader;
 pub mod request;
 mod sqlite;
 pub mod time;
+mod tool_output;
 pub mod version_notice;
 
 pub use acp::AcpAdapter;
@@ -61,6 +64,7 @@ pub use capabilities::{
     NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
 };
 pub use claude::ClaudeAdapter;
+pub use codex::CodexReader;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 pub use copilot::CopilotReader;
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
@@ -68,6 +72,7 @@ pub use event::{
     Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
     NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
     SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+    WithdrawalOutcome,
 };
 pub use gemini::GeminiReader;
 pub use launch::{

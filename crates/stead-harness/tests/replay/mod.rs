@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
-use stead_harness::command::{Command, CommandId};
-use stead_harness::event::{Event, EventKind, TurnOutcome};
+use stead_harness::command::{Command, CommandBody, CommandId};
+use stead_harness::event::{Event, EventKind, TurnOutcome, WithdrawalOutcome};
 
 /// One record of a transcript whose `launch` records hold an `L`.
 pub enum Record<L> {
@@ -154,7 +154,8 @@ fn save_and_restore<A: Adapter>(adapter: &mut A) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // Each replay binary uses one variant.
 pub enum Writes {
-    /// Every command writes once, even if later (pi).
+    /// Every command writes once, even if later (pi), except a withdrawal whose outcome is known
+    /// without asking.
     Every,
     /// A command may write nothing (as when Claude defers an access level until plan mode
     /// ends); any write for a command must name the latest one.
@@ -175,6 +176,7 @@ fn replay_with<A: Adapter, L>(
     // Lines the transcript hasn't shown yet, with the command that caused each write.
     let mut unwritten: VecDeque<(Option<CommandId>, Vec<u8>)> = VecDeque::new();
     let mut commands: Vec<CommandId> = Vec::new();
+    let mut withdrawals: Vec<CommandId> = Vec::new();
     let mut last_command: Option<CommandId> = None;
     for (number, record) in transcript.records.iter().enumerate() {
         let context = format!("{context}, record {}", number + 1);
@@ -202,6 +204,9 @@ fn replay_with<A: Adapter, L>(
                 Record::Launch(launched) => adapter = Some(launch(launched)),
                 Record::Command(command) => {
                     commands.push(command.id.clone());
+                    if matches!(command.body, CommandBody::WithdrawSteer { .. }) {
+                        withdrawals.push(command.id.clone());
+                    }
                     last_command = Some(command.id.clone());
                     adapter.as_mut().unwrap().handle_command(command.clone());
                 }
@@ -246,6 +251,7 @@ fn replay_with<A: Adapter, L>(
         .collect();
     match expected_writes {
         Writes::Every => {
+            commands.retain(|id| written.contains(id) || !withdrawals.contains(id));
             assert_eq!(written, commands, "{context}: the commands of the writes");
         }
         Writes::MayBeSilent => {
@@ -367,4 +373,17 @@ pub fn echoes_by_turn(events: &[Event]) -> Vec<Vec<&str>> {
         }
     }
     turns
+}
+
+/// How each withdrawal ended, by the steer's command.
+pub fn withdrawals(events: &[Event]) -> Vec<(&str, WithdrawalOutcome)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::SteerWithdrawalFinished { steer, outcome } => {
+                Some((steer.as_str(), *outcome))
+            }
+            _ => None,
+        })
+        .collect()
 }

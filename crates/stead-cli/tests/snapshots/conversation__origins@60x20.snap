@@ -1,0 +1,32 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+ ┆ Migrated: from before Stead
+ ┆                                   ╭─────────────────────╮
+ ┆                                   │ From an old session │
+ ┆                                   ╰─────────────────────╯
+ ┆
+ ┆   One.
+ ┆
+ ┆   Two.
+ ┆
+ ┆   Ran 1 command ›
+
+ ── Another program wrote to the Harness session ───────────
+
+ ┆ External: from another program
+~~~ next page ~~~
+ ┆   One.
+ ┆
+ ┆   Two.
+ ┆
+ ┆   Ran 1 command ›
+
+ ── Another program wrote to the Harness session ───────────
+
+ ┆ External: from another program
+ ┆   Ran 2 commands ›
+
+                                               ╭───────────╮
+                                               │ From here │
+                                               ╰───────────╯

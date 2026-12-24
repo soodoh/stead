@@ -1,0 +1,40 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+                 ╭─────────────────────────────────────────────────────────────╮
+                 │ Why does the build fail?                                    │
+                 │                                                             │
+                 │   cargo build                                               │
+                 │                                                             │
+                 │ The log is at https://ci.dev/runs/42, and it says more than │
+                 │ I could make sense of when I read it this morning.          │
+                 │ attached: /work/stead/build.log                             │
+                 │ attached: screenshot.png                                    │
+                 ╰─────────────────────────────────────────────────────────────╯
+
+   Worked ›
+
+   The build
+
+   It fails in stead-cli, see the run:
+
+   │ rust
+~~~ next page ~~~
+
+   │ rust
+   │ let x: u32 = "no"; // here
+
+   1. Fix the type
+   2. Run it again
+      • with --locked
+
+   Crate     │ State
+   ──────────┼───────
+   stead-cli │ fails
+   stead-vt  │ builds
+
+   ▎ Nothing else is wrong.
+
+                                                                      ╭────────╮
+                                                                      │ Thanks │
+                                                                      ╰────────╯

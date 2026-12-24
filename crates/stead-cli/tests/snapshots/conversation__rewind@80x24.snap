@@ -1,0 +1,20 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+                                                                ╭──────────────╮
+                                                                │ Fix the test │
+                                                                ╰──────────────╯
+
+   Fixed.
+
+                                                               ╭───────────────╮
+                                                               │ Now delete it │
+                                                               ╰───────────────╯
+
+   Deleted.
+
+ ── Rewind: what is struck through was left behind ─────────────────────────────
+
+                                                                     ╭─────────╮
+                                                                     │ Keep it │
+                                                                     ╰─────────╯

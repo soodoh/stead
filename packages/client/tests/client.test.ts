@@ -600,4 +600,23 @@ describe("Client", () => {
 		expect(client.threadLog(first)).toBeDefined();
 		client.close();
 	});
+
+	test("closes the connection over a Terminal's binary frame of over 16 MiB", () => {
+		const { client, steady } = connectOpen();
+		const view = client.attachTerminal("01KCRT0000TERM000000000001", {
+			columns: 80,
+			rows: 24,
+		});
+		steady.receive(); // hello
+		steady.receive(); // subscribe
+		const frame = new Uint8Array(16 * 1024 * 1024 + 1);
+		new DataView(frame.buffer).setUint32(0, view);
+		steady.send(frame);
+
+		expect(JSON.parse(steady.receive() as string)).toMatchObject({
+			type: "protocol_error",
+		});
+		expect(steady.isClosed()).toBe(true);
+		client.close();
+	});
 });

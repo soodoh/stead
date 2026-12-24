@@ -6,6 +6,8 @@
 //! `n`, which is the next Tab, and `(`, `)`, `w` and `'` are tmux's keys for the same moves between
 //! its sessions and windows.
 
+use stead_protocol::request::Page;
+
 use super::action::Action;
 use super::config::Preset;
 use super::{ComposerMode, Context};
@@ -101,12 +103,18 @@ const EMACS_GLOBAL: &[(&str, Action)] = &[
 type Contexts = &'static [Context];
 
 const LISTS: Contexts = &[Context::Sidebar, Context::Conversation, Context::Page];
-const FOLDING_LISTS: Contexts = &[Context::Sidebar, Context::Page];
 const LISTS_AND_POPUPS: Contexts = &[
     Context::Sidebar,
     Context::Conversation,
     Context::Page,
     Context::Popup,
+];
+/// The pages that have a search, filters and links.
+const PAGES: Contexts = &[
+    Context::OnPage(Page::Workflows),
+    Context::OnPage(Page::PullRequests),
+    Context::OnPage(Page::Issues),
+    Context::OnPage(Page::Usage),
 ];
 const COMPOSER: Contexts = &[INSERT, NORMAL, EMACS];
 const WRITING: Contexts = &[INSERT, EMACS];
@@ -132,7 +140,15 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (LISTS_AND_POPUPS, "Down", Action::SelectNext),
     (LISTS_AND_POPUPS, "Up", Action::SelectPrevious),
     (LISTS_AND_POPUPS, "Enter", Action::Open),
-    (FOLDING_LISTS, "z", Action::Fold),
+    (LISTS, "z", Action::Fold),
+    (&[Context::Page], "Tab", Action::NextPageTab),
+    (&[Context::Page], "Right", Action::NextPageTab),
+    (&[Context::Page], "S-Tab", Action::PreviousPageTab),
+    (&[Context::Page], "Left", Action::PreviousPageTab),
+    (PAGES, "/", Action::SearchPage),
+    (PAGES, "F", Action::FilterPage),
+    (PAGES, "o", Action::OpenLink),
+    (PAGES, "Esc", Action::Close),
     (&[Context::Sidebar], "D", Action::ArchiveOrDeleteThread),
     (&[Context::Popup], "Esc", Action::Close),
     (&[Context::Conversation], "g g", Action::SelectFirst),
@@ -153,14 +169,36 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (&[Context::Terminal], "C-\\ C-n", Action::LeaveTerminal),
 ];
 
-const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[(VIM_REGIONS, "C-c", Action::Cancel)];
+/// `C-w w` is vim's own key for the next window. In INSERT, `C-w` is for editing.
+const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[
+    (VIM_REGIONS, "C-c", Action::Cancel),
+    (&[Context::Conversation], "i", Action::FocusComposer),
+    (&[Context::Conversation], "Space y", Action::ImplementPlan),
+    (&[Context::Page], "L", Action::NextPageTab),
+    (&[Context::Page], "H", Action::PreviousPageTab),
+    (
+        &[
+            Context::Sidebar,
+            Context::Conversation,
+            NORMAL,
+            Context::Page,
+        ],
+        "C-w w",
+        Action::NextRegion,
+    ),
+];
 
 /// In emacs `C-c` starts sequences (#52), so it can't cancel as well. `C-c C-s` is the prototype's
-/// key to stop a Turn (#37).
+/// key to stop a Turn (#37), and `C-c y`, like vim's `Space y`, the one to implement a plan.
 const EMACS_REGIONAL: &[(Contexts, &str, Action)] = &[
     (EMACS_REGIONS, "C-x o", Action::NextRegion),
     (EMACS_REGIONS, "C-x C-c", Action::Quit),
     (&[Context::Conversation, EMACS], "C-c C-s", Action::StopTurn),
+    (
+        &[Context::Conversation, EMACS],
+        "C-c y",
+        Action::ImplementPlan,
+    ),
 ];
 
 /// The preset's prefix key.

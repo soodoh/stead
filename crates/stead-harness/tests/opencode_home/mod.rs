@@ -81,6 +81,8 @@ impl Home {
         let database = Connection::open(self.path.join("opencode.db")).unwrap();
         // The rows of one table come before those of the tables they refer to.
         database.pragma_update(None, "foreign_keys", false).unwrap();
+        // Tests need no flush to the disk, and most of their time would go to it.
+        database.pragma_update(None, "synchronous", "OFF").unwrap();
         database
     }
 

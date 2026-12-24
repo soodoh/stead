@@ -1,0 +1,38 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the bash command `sleep 4`, then reply with every word I gave you."}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000019"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 4","description":"Pause for 4 seconds"},"title":"Pause for 4 seconds"}
+{"type":"context_usage","used_tokens":2499}
+{"type":"steer_withdrawal_finished","steer":"cmd-3","outcome":"withdrawn"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000029"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"(Bash completed with no output)"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000029"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"(Bash completed with no output)"}
+{"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Word: heron"}]}
+{"anchor":{"kind":"claude_uuid","value":"0685ed75-d5d8-5e20-9f6f-b8cda5b5a482"},"type":"user_message","command_id":"cmd-4","content":[{"type":"text","text":"Word: maple"}]}
+{"type":"reasoning_started","reasoning_id":"msg_0002:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"'m working out"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" what"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" user asked for: run"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" `"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"sleep 4`"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":", then reply with the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" words they've"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" given me"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" so far, which are \"heron"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\" and \"maple.\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" The"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" original request itself contained no word"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":", so the answ"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"er is just those two."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000071"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"he"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"ron, maple"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000076"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":2833}
+{"type":"context_usage","used_tokens":2833,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":6,"cache_read_tokens":2416,"cache_write_tokens":2685,"output_tokens":225,"model":"claude-haiku-5-5","cost":{"nanos":472885,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}

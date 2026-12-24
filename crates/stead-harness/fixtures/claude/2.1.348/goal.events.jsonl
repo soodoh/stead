@@ -1,68 +1,62 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000007"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000007"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000007"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000007","delta":"Goal set: The sum of the numbers in notes.txt has been stated in the conversation"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000007"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000007"}
-{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"<command-name>/goal</command-name>\n            <command-message>goal</command-message>\n            <command-args>The sum of the numbers in notes.txt has been stated in the conversation</command-args>"}]}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"/goal The sum of the numbers in notes.txt has been stated in the conversation"}]}
 {"type":"reasoning_started","reasoning_id":"msg_0001:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I need"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" to read notes.txt and"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" add up the numbers so"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" the sum can be stated."}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" I'll ac"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"knowledge that"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" briefly,"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" then open the file."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I need to read notes.tx"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"t, add up the numbers"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" in it, and then state that s"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"um."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"'ll open the file first."}
 {"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000031"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000027"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
 {"type":"assistant_message_started","message_id":"msg_0001"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"Goal set: I"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"'ll read `notes.tx"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":"t`, add"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":" up"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":" the numbers, and state the"}
-{"type":"assistant_text_delta","message_id":"msg_0001","delta":" sum here."}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000040"},"type":"assistant_message_finished","message_id":"msg_0001"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000048"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Read","tool_kind":"read","input":{"file_path":"notes.txt"},"title":"notes.txt"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000052"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"1\t12\n2\t7\n3\t30\n4\t"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000052"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"1\t12\n2\t7\n3\t30\n4\t"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"Goal set. I'll read"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":" not"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":"es.txt and compute the"}
+{"type":"assistant_text_delta","message_id":"msg_0001","delta":" sum."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000034"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000042"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Read","tool_kind":"read","input":{"file_path":"notes.txt"},"title":"notes.txt"}
+{"type":"context_usage","used_tokens":1584}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000046"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"1\t12\n2\t7\n3\t30\n4\t"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000046"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"1\t12\n2\t7\n3\t30\n4\t"}
 {"type":"reasoning_started","reasoning_id":"msg_0002:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm re"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ading the file output"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":", which has"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" line numbers 12, "}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"7, and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"The file read"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" gave me"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" 12, 7, and"}
 {"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" 30, with line 4 "}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"empty. The environment note"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" appended to the result is just background"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" info, so I'll keep"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" going"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" with the task."}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" Adding "}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"12,"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" 7, and 30 g"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ives "}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"49."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"empty, so the sum com"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"es to 49. The"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" note"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" about"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" environment info in the result does"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"n't change anything I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" need"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" to do, so I'll"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" just carry on. I think"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the read"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" is enough to"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" go"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" on, so"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" I'll state the sum."}
 {"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm double"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"-checking wh"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ether the"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" file cont"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ents need verifying, but they"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"'re already cl"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ear, so I'll state"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the sum:"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" 49."}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000112"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000090"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
 {"type":"assistant_message_started","message_id":"msg_0002"}
 {"type":"assistant_text_delta","message_id":"msg_0002","delta":"The"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":" sum of the numbers"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":" in `notes.txt"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":"` is **49** (12"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":" + 7 + "}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":"30). Line 4 "}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":"is empty."}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000122"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" sum of the num"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"bers in notes"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":".txt is **49"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"** (12 + "}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"7 + 30)."}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" Line 4 is"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":" empty, so it ad"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"ds nothing."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000102"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":2145}
+{"type":"context_usage","used_tokens":2145,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2552,"cache_write_tokens":843,"output_tokens":330,"model":"claude-haiku-5-5","cost":{"nanos":789895,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}

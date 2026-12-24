@@ -4,11 +4,12 @@
 //! - [`build`]: this binary's build identity (`version` + `git_sha`);
 //! - [`cli`]: the clap command tree, global flags, the `thread` commands, output formats and
 //!   the frozen exit-code contract;
-//! - [`app`]: the TUI as a state machine, with its composer;
+//! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
 //! - [`keymap`]: which key does what: contexts, presets, remaps and the help listing;
 //! - [`config`]: `config.toml`, loaded, watched and edited, and the client state file;
 //! - [`render`]: draws the TUI;
 //! - [`tui`]: runs the TUI in a terminal;
+//! - [`opener`]: opens web addresses in the user's browser;
 //! - [`terminal_io`]: sets the terminal up for the TUI and puts it back;
 //! - [`connect`]: local Environment socket resolution, auto-start and restart of Steady,
 //!   build-mismatch diagnostics, and per-Environment client state event streams.
@@ -21,6 +22,7 @@ mod composer;
 pub mod config;
 pub mod connect;
 pub mod keymap;
+pub mod opener;
 pub mod render;
 pub mod terminal_io;
 mod text;

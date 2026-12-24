@@ -471,6 +471,10 @@ description: string,
  */
 harness_ids: Array<HarnessSubagentId>, 
 /**
+ * The Harness's name for the model it runs on, if the Harness says.
+ */
+model?: string | null, 
+/**
  * Where its work has got to.
  */
 status: ItemStatus, } | { "type": "handoff", 
@@ -588,6 +592,11 @@ export type NoticeLevel = "info" | "warning" | "error";
  * How an item reached the Thread log.
  */
 export type Origin = "live" | "external" | "migrated";
+
+/**
+ * One of Stead's pages.
+ */
+export type Page = "workflows" | "pull_requests" | "issues" | "usage";
 
 /**
  * A Pane, showing one Terminal.
@@ -874,7 +883,19 @@ text: string, } | { "type": "thread_interrupt",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "steady_restart", 
+thread_id: ThreadId, } | { "type": "settings_schema" } | { "type": "view_activity", 
+/**
+ * What the View shows.
+ */
+object: ViewedObject, 
+/**
+ * Whether the View has the focus, in a terminal that has it.
+ */
+focused: boolean, 
+/**
+ * When the user last pressed a key or used the mouse in the client.
+ */
+last_input: Timestamp, } | { "type": "steady_restart", 
 /**
  * The `steady` to run: an absolute path on the Environment.
  */
@@ -960,7 +981,18 @@ threads: Array<Thread>, } | { "type": "thread_sent",
 /**
  * The `user_message` item the message became.
  */
-item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "steady_restarted" };
+item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "settings_schema", 
+/**
+ * The JSON Schema. Besides the standard keywords, a setting's own schema can have:
+ *
+ * - `x-project`: `"overridable"` when a Project can override the setting, and `"only"`
+ *   when only a Project has it. Without this, only the Environment has it. The settings
+ *   that a Project can have are in the schema of `projects`, under
+ *   `additionalProperties`;
+ * - `x-sensitive`: `true` when its value, or each value in its table, is a secret, to
+ *   mask.
+ */
+schema: JsonValue, } | { "type": "view_activity_noted" } | { "type": "steady_restarted" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
@@ -991,6 +1023,25 @@ capabilities: Array<string>,
  * A fresh nonce for this connection, which network auth signs (M3).
  */
 nonce: Nonce, };
+
+/**
+ * The value of the [`SETTINGS_STATUS_KIND`] record. The Environment index has it only while
+ * `steady.toml` is refused. Steady goes on with the settings from before then, or with the
+ * defaults if it started with the file like that.
+ */
+export type SettingsStatus = { 
+/**
+ * The file's path on the Environment.
+ */
+file: string, 
+/**
+ * The line the mistake is on, from 1, when it is on one.
+ */
+line?: number | null, 
+/**
+ * What is wrong, on one line, for people rather than programs.
+ */
+message: string, };
 
 /**
  * One part of a split.
@@ -1302,6 +1353,17 @@ export type Upgrade = "client" | "server" | "either";
  * `017f22e2-79b0-7cc3-98c4-dc0c0c07398f`.
  */
 export type UuidV7 = string;
+
+/**
+ * What a View shows, in a [`RequestBody::ViewActivity`].
+ *
+ * Later work may add more, so matches outside this crate need a wildcard arm.
+ */
+export type ViewedObject = { "type": "page", 
+/**
+ * The page.
+ */
+page: Page, } | { "type": "unsupported" };
 
 /**
  * A [`SplitChild`]'s weight: a finite number. [`ThreadLayout::validate`] checks that it is
