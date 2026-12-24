@@ -62,6 +62,10 @@ pub(super) fn is_queued_prompt(value: &Value) -> bool {
 /// So a record is taken back when it has the same parent as such a later record, or when its
 /// parent was taken back. A call's result can share its parent with the next call, which takes
 /// nothing back.
+///
+/// When Claude died during a call, resuming the session drops the call and goes on from the
+/// message before it. The dropped call then reads as taken back too, because the conversation
+/// that Claude holds is without it.
 pub(super) fn rewound(records: &[Record]) -> Vec<bool> {
     let places: HashMap<&str, usize> = records
         .iter()
@@ -132,11 +136,12 @@ fn is_prompt(value: &Value) -> bool {
 /// Whether Claude Code may have written the record ahead of a prompt, which then has it as its
 /// parent: a caveat before a slash command, a reminder, an attachment, or a note of its own.
 ///
-/// The start of a compaction doesn't count. When the user has Claude summarize from a message
-/// on, it names the last message before that one, but takes nothing back.
+/// The start of a compaction doesn't count, because a compaction takes nothing back. It is a
+/// boundary, which names the last message before the ones that were summarized. Before Claude
+/// Code wrote boundaries, it was the summary, as another first record.
 fn leads_in(value: &Value) -> bool {
     match value["type"].as_str() {
-        Some("user") => is_added_by_claude(value),
+        Some("user") => is_added_by_claude(value) && value["isCompactSummary"] != true,
         Some("attachment") => true,
         Some("system") => value["subtype"] != "compact_boundary",
         _ => false,

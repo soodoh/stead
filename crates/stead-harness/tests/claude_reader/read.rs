@@ -7,8 +7,8 @@ use stead_harness::reader::{FlagReason, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
-    Home, SESSION, after, agent_result, agent_session, assistant, command_output, meta, millis,
-    outline, prompt, queued, subagent_record, text, tool_result, tool_use,
+    Home, SESSION, after, agent_result, agent_session, assistant, command_output, launched, meta,
+    millis, outline, prompt, queued, subagent_record, summary, text, tool_result, tool_use,
 };
 use crate::session_checks::{check_growth, check_home};
 
@@ -155,8 +155,7 @@ fn what_claude_wrote_itself_is_not_the_users_message() {
     let home = Home::new();
     let mut meta = prompt("m1", 1, "<system-reminder>be brief</system-reminder>");
     meta["isMeta"] = json!(true);
-    let mut summary = prompt("m2", 2, "This session is being continued from before.");
-    summary["isCompactSummary"] = json!(true);
+    let summary = summary("m2", 2, "This session is being continued from before.");
     let synthetic = {
         let mut record = text("m3", 3, "msg_s", "No response requested.");
         record["message"]["model"] = json!("<synthetic>");
@@ -361,8 +360,6 @@ fn a_subagents_conversation_is_in_its_own_session_and_its_parent_tells_it_ran() 
 #[test]
 fn a_background_subagent_ends_with_its_notification() {
     let home = Home::new();
-    let mut launched = tool_result("r1", 2, "toolu_bg", "Launched");
-    launched["toolUseResult"] = json!({"status": "async_launched", "isAsync": true});
     let mut notification = prompt(
         "n1",
         30,
@@ -374,7 +371,7 @@ fn a_background_subagent_ends_with_its_notification() {
         &[
             prompt("u1", 0, "Go"),
             tool_use("a1", 1, "toolu_bg", "Agent", json!({"description": "Bg"})),
-            launched,
+            launched("r1", 2, "toolu_bg", "abc"),
             text("a2", 3, "msg_2", "Started."),
             notification,
             text("a3", 31, "msg_3", "It is done."),
@@ -389,6 +386,57 @@ fn a_background_subagent_ends_with_its_notification() {
             "turn_finished completed @a3",
         ]
     );
+}
+
+#[test]
+fn a_notification_that_names_no_call_ends_the_subagent_it_names() {
+    // Claude Code named only the Subagent up to 2.1.45.
+    let note = |task: &str| {
+        format!(
+            "<task-notification>\n<task-id>{task}</task-id>\n<status>completed</status>\n<summary>Agent \"Bg\" completed</summary>\n<result>All good</result>\n</task-notification>"
+        )
+    };
+    let on_its_own = |uuid: &str, second, task: &str| prompt(uuid, second, &note(task));
+    let while_working = |uuid: &str, second, task: &str| {
+        let mut record = queued(uuid, "", second, &note(task));
+        record["attachment"]["commandMode"] = json!("task-notification");
+        record
+    };
+    let notifications: [&dyn Fn(&str, u32, &str) -> Value; 2] = [&on_its_own, &while_working];
+    for notification in notifications {
+        let home = Home::new();
+        let resume = json!({"description": "Bg", "resume": "abc"});
+        home.session(
+            SESSION,
+            &[
+                prompt("u1", 0, "Go"),
+                tool_use("a1", 1, "toolu_1", "Task", json!({"description": "Bg"})),
+                launched("r1", 2, "toolu_1", "abc"),
+                // A command in the background is no Subagent.
+                notification("n1", 3, "b0123"),
+                notification("n2", 4, "abc"),
+                // A later call goes on with the same Subagent.
+                tool_use("a2", 5, "toolu_2", "Task", resume),
+                launched("r2", 6, "toolu_2", "abc"),
+                notification("n3", 7, "abc"),
+            ],
+        );
+        let events = home.read(Some("r1"));
+        let ended: Vec<String> = outline(&events)
+            .into_iter()
+            .filter(|line| line.starts_with("ended"))
+            .collect();
+        assert_eq!(
+            ended,
+            ["ended toolu_1 completed @n2", "ended toolu_2 completed @n3"]
+        );
+        let result = events.iter().find_map(|event| match &event.event.kind {
+            EventKind::SubagentFinished { result, .. } => result.as_deref(),
+            _ => None,
+        });
+        assert_eq!(result, Some("All good"));
+        check_growth(&home.reader(), &NativeSessionId::new(SESSION));
+    }
 }
 
 #[test]
@@ -922,15 +970,77 @@ fn what_claude_summarized_from_a_message_on_stays() {
     let mut boundary = after(None, command_output("b1", 4, ""));
     boundary["subtype"] = json!("compact_boundary");
     boundary["logicalParentUuid"] = json!("a1");
-    let mut summary = after(Some("b1"), prompt("m1", 5, "What was said"));
-    summary["isCompactSummary"] = json!(true);
     let lines = read_after_a_rewind(vec![
         boundary,
-        summary,
+        after(Some("b1"), summary("m1", 5, "What was said")),
         after(Some("m1"), prompt("u3", 6, "Three")),
     ]);
     assert_eq!(lines[2], "text Second @a2");
     assert_eq!(lines[4..], ["turn_started @u3", "user Three @u3"]);
+}
+
+#[test]
+fn what_an_older_claude_compacted_stays() {
+    // Claude Code 1.0.60 wrote no boundary. The summary starts over by itself.
+    let lines = read_after_a_rewind(vec![
+        after(None, summary("m1", 4, "What was said")),
+        after(
+            Some("m1"),
+            prompt("k1", 5, "<command-name>/compact</command-name>"),
+        ),
+        after(Some("k1"), command_output("o1", 6, "Compacted")),
+        after(Some("o1"), prompt("u3", 7, "Three")),
+    ]);
+    assert_eq!(
+        lines,
+        [
+            "turn_started @u2",
+            "user Two @u2",
+            "text Second @a2",
+            "turn_finished completed @a2",
+            "turn_started @k1",
+            "user /compact @k1",
+            "text Compacted @o1",
+            "turn_finished completed @o1",
+            "turn_started @u3",
+            "user Three @u3",
+        ]
+    );
+}
+
+#[test]
+fn a_call_that_claude_dropped_after_a_crash_is_left_out() {
+    let home = Home::new();
+    // Claude died during the call, and went on from the text before it when it was resumed.
+    home.session(
+        SESSION,
+        &[
+            after(None, prompt("u1", 0, "Look")),
+            after(
+                Some("u1"),
+                assistant(
+                    "a1",
+                    1,
+                    "msg_1",
+                    "tool_use",
+                    json!({"type": "text", "text": "Looking"}),
+                ),
+            ),
+            after(Some("a1"), tool_use("a2", 2, "toolu_1", "Agent", json!({}))),
+            after(Some("a1"), prompt("u2", 9, "Are you there?")),
+        ],
+    );
+    assert_eq!(
+        outline(&home.read(None)),
+        [
+            "turn_started @u1",
+            "user Look @u1",
+            "text Looking @a1",
+            "turn_finished interrupted @u2",
+            "turn_started @u2",
+            "user Are you there? @u2",
+        ]
+    );
 }
 
 #[test]

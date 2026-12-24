@@ -60,6 +60,7 @@ pub(super) fn map(
         reply: None,
         open_calls: Vec::new(),
         running: BTreeSet::new(),
+        launched: BTreeMap::new(),
         runs: BTreeMap::new(),
         run_agents: BTreeMap::new(),
     };
@@ -125,6 +126,8 @@ struct Mapper<'a> {
     open_calls: Vec<ToolCallId>,
     /// Subagents that started and haven't finished.
     running: BTreeSet<SubagentScope>,
+    /// The call that last started each Subagent in the background, by the Subagent's id.
+    launched: BTreeMap<String, ToolCallId>,
     /// The Workflow run that each call started.
     runs: BTreeMap<ToolCallId, String>,
     /// The Subagents of each run that were reported.
@@ -500,7 +503,11 @@ impl Mapper<'_> {
                 outcome["status"].as_str(),
                 Some("async_launched" | "remote_launched" | "teammate_spawned")
             );
-            if !in_background {
+            if in_background {
+                if let Some(agent) = outcome["agentId"].as_str() {
+                    self.launched.insert(agent.to_owned(), call_id);
+                }
+            } else {
                 let how = match is_error {
                     true => SubagentOutcome::Failed {
                         error: output.clone(),
@@ -554,7 +561,12 @@ impl Mapper<'_> {
 
     /// Claude's note that something in the background ended.
     fn notification(&mut self, at: &At, text: &str) {
-        let Some(call) = tagged(text, "tool-use-id").map(ToolCallId::new) else {
+        let call = match tagged(text, "tool-use-id") {
+            Some(call) => Some(ToolCallId::new(call)),
+            // Older versions only named the task, which is the Subagent if it was one.
+            None => tagged(text, "task-id").and_then(|task| self.launched.get(task).cloned()),
+        };
+        let Some(call) = call else {
             return;
         };
         let outcome = match tagged(text, "status") {

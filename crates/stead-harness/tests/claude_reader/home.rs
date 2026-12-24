@@ -210,6 +210,21 @@ pub fn agent_result(uuid: &str, second: u32, call: &str, agent: &str) -> Value {
     record
 }
 
+/// The result of a call that started the Subagent `agent` in the background.
+pub fn launched(uuid: &str, second: u32, call: &str, agent: &str) -> Value {
+    let mut record = tool_result(uuid, second, call, "Launched");
+    record["toolUseResult"] =
+        json!({"status": "async_launched", "isAsync": true, "agentId": agent});
+    record
+}
+
+/// The summary that a compacted conversation goes on from.
+pub fn summary(uuid: &str, second: u32, text: &str) -> Value {
+    let mut record = prompt(uuid, second, text);
+    record["isCompactSummary"] = json!(true);
+    record
+}
+
 /// Marks `record` as one of a Subagent's.
 pub fn subagent_record(agent: &str, mut record: Value) -> Value {
     record["isSidechain"] = json!(true);

@@ -16,18 +16,22 @@
 //! that started it only tells that it did and how it ended.
 //!
 //! The scope of a Subagent is the tool call that started it. Where its metadata doesn't name the
-//! call, as in older versions, the conversation that started it does. If neither does, as for one
-//! that a slash command started, its [`ParentLink`] has no scope and no other session tells of
-//! it. Even older versions wrote Subagents' records into the session's own transcript. Those are
-//! left out, because nothing there tells the Subagents apart.
+//! call, as in older versions, the conversation that started it does. If neither does, its
+//! [`ParentLink`] has no scope, and its events are scoped by its own id. No other session tells of
+//! one that a slash command started. One whose call failed is still told of under that call, but
+//! nothing says that the two are the same.
+//!
+//! Even older versions kept Subagents' transcripts beside the sessions, as
+//! `projects/<cwd>/agent-<id>.jsonl`, which are not listed. Before that, they wrote Subagents'
+//! records into the session's own transcript. Those are left out, because nothing there tells the
+//! Subagents apart.
 //!
 //! # Anchors
 //!
-//! A `claude_uuid` anchor names a record of the session that is read, or the first record of a
-//! Subagent that it started without a tool call, such as a Workflow's agent. Records are found by
-//! uuid and never by byte offset, because Claude truncates transcripts in place. A message sent
-//! while Claude was working is named by the uuid it was sent with, as on the live wire, rather
-//! than by its record's.
+//! A `claude_uuid` anchor names a record of the session that is read, or the first record of an
+//! agent of a Workflow that it ran. Records are found by uuid and never by byte offset, because
+//! Claude truncates transcripts in place. A message sent while Claude was working is named by the
+//! uuid it was sent with, as on the live wire, rather than by its record's.
 //!
 //! # Events
 //!
@@ -36,9 +40,10 @@
 //! Claude goes on with by itself, as after the output token limit, doesn't end it. A Turn whose
 //! process died is interrupted at the next prompt, and the last one stays open.
 //!
-//! What a rewind took back is left out, once something new follows the rewind. Reading after an
-//! anchor that was taken back gives what was added after it. Lines the user ran with `!` are left
-//! out, as the adapter never sees one.
+//! What a rewind took back is left out, once something new follows the rewind. So is a call that
+//! Claude dropped when it was resumed after dying. What a compaction summarized stays.
+//! Reading after an anchor that was taken back gives what was added after it. Lines the user ran
+//! with `!` are left out, as the adapter never sees one.
 
 mod events;
 mod store;
