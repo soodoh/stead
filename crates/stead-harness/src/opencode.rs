@@ -69,6 +69,12 @@
 //!     Only its own session counts here, not the Subagents under it.
 //! - While a Subagent's session can't be read, its finish is left out, and so is its start
 //!   unless a tool call names it. A Subagent without messages is told only by such a call too.
+//! - An undo, which opencode calls a revert, can start at a prompt that was sent during another
+//!   one's Turn. It is only made while nothing runs, so what it leaves of that Turn ends there, as
+//!   its last step says and otherwise as interrupted. The database shows such a cut while the undo
+//!   is only staged and, for messages that 2.x imported, by 1.x's rows, which it leaves alone.
+//!   Once opencode has carried out one in a Turn of 2.x's own, or in 1.x, nothing tells it from a
+//!   Turn that went on, so the next prompt joins what is left.
 //! - A revert that opencode has staged but not carried out takes back the Subagents started from
 //!   its message on: they are neither told nor listed.
 //! - A fork holds copies of the original's messages under new ids. Reading it with the anchor
@@ -331,9 +337,11 @@ fn last_write(session: &Session, messages: &[Message]) -> i64 {
 }
 
 fn is_being_written(session: &Session, messages: &[Message], now: i64) -> bool {
-    // An unset time sorts before every set one.
-    let unfinished = session.running_since > session.idle_since
-        || (session.is_v1 && events::awaits_more(messages));
+    // An unset time sorts before every set one. A revert is only staged while nothing runs, and
+    // opencode carries it out before it runs anything else.
+    let unfinished = session.revert.is_none()
+        && (session.running_since > session.idle_since
+            || (session.is_v1 && events::awaits_more(messages)));
     let changed = last_write(session, messages).max(session.running_since.unwrap_or_default());
     unfinished && now.saturating_sub(changed) < WRITING_WINDOW_MS
 }

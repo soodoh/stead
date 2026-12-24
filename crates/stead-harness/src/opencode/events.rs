@@ -188,6 +188,7 @@ pub(super) fn records(
         scope: scope.clone(),
         children: subagents.iter().map(|child| child.session).collect(),
         unstarted: false,
+        may_go_on: own.being_written,
     };
     let mut told = vec![teller.tell(&mut called)];
     for source in subagents {
@@ -202,6 +203,7 @@ pub(super) fn records(
             scope: Some(subagent.clone()),
             children: Vec::new(),
             unstarted: !called.contains_key(&source.session.id),
+            may_go_on: source.being_written,
         };
         let mut records = teller.tell(&mut called);
         for record in &mut records {
@@ -251,6 +253,9 @@ struct Teller<'a> {
     children: Vec<&'a Session>,
     /// Whether it is a Subagent whose start no tool call told.
     unstarted: bool,
+    /// Whether opencode can still go on with the messages being told: it is adding to the session,
+    /// and no undo took back what followed them.
+    may_go_on: bool,
 }
 
 /// The events of the message being told.
@@ -278,8 +283,24 @@ impl Told {
 
 impl Teller<'_> {
     fn tell(mut self, called: &mut Called) -> VecDeque<Record> {
-        let messages = &self.source.messages;
         let mut records = VecDeque::new();
+        // An undo ends the run it cuts short, so nothing after it says how that run went on.
+        let source = self.source;
+        for messages in source.messages.split_inclusive(|last| last.undone_after) {
+            let is_cut_short = messages.last().is_some_and(|last| last.undone_after);
+            self.may_go_on = source.being_written && !is_cut_short;
+            self.tell_stretch(messages, called, &mut records);
+        }
+        records
+    }
+
+    /// Tells messages that no undo took anything back between.
+    fn tell_stretch(
+        &mut self,
+        messages: &[Message],
+        called: &mut Called,
+        records: &mut VecDeque<Record>,
+    ) {
         let mut open = false;
         // The running Turn's last step, and the last text it wrote.
         let mut last_step = None;
@@ -379,11 +400,12 @@ impl Teller<'_> {
                     raw: raw.clone(),
                 }),
             }
-            // A Turn that a fork copied is over where the copies end.
+            // A Turn that a fork copied is over where the copies end, and one that an undo cut short
+            // where that took back the rest.
             let ends_the_copies = self.source.copied_through.is_some_and(|last| {
                 message.seq <= last && messages.get(index + 1).is_none_or(|next| next.seq > last)
             });
-            if open && ends_the_copies && ended.is_none() {
+            if open && (ends_the_copies || message.undone_after) && ended.is_none() {
                 ended = Some(outcome_of(last_step));
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the user
@@ -466,7 +488,7 @@ impl Teller<'_> {
                         None => {
                             let cut_off = last_step.is_some_and(|step| step.cut_off);
                             self.is_over()
-                                || !self.source.being_written
+                                || !self.may_go_on
                                     && (run.is_some()
                                         || unanswered
                                         || cut_off
@@ -489,13 +511,12 @@ impl Teller<'_> {
                 events: told.events,
             });
         }
-        records
     }
 
     /// Whether opencode's process died during a step, going by when the next one was made. A step
     /// that is still running has no other after it, though it can have a queued prompt.
     fn is_abandoned(&self, step: &Assistant, next_step: Option<i64>) -> bool {
-        step.completed_at.is_none() && (!self.source.being_written || next_step.is_some())
+        step.completed_at.is_none() && (!self.may_go_on || next_step.is_some())
     }
 
     /// Whether it is a Subagent that a tool call showed to be over, and hasn't gone on since.
@@ -584,7 +605,7 @@ impl Teller<'_> {
         let (status, result) = match &tool.state {
             ToolState::Completed(output) => (ToolCallStatus::Completed, Some(output)),
             ToolState::Failed(error) => (ToolCallStatus::Failed, Some(error)),
-            ToolState::Open if self.source.being_written && !abandoned => return,
+            ToolState::Open if self.may_go_on && !abandoned => return,
             ToolState::Open => (ToolCallStatus::Failed, None),
         };
         told.push(EventKind::ToolCallFinished {
@@ -606,7 +627,7 @@ impl Teller<'_> {
         });
         let status = match shell.succeeded {
             Some(true) => ToolCallStatus::Completed,
-            None if self.source.being_written => return,
+            None if self.may_go_on => return,
             _ => ToolCallStatus::Failed,
         };
         told.push(EventKind::ToolCallFinished {
