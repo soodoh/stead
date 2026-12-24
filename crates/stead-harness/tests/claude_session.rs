@@ -904,6 +904,32 @@ fn the_context_is_counted_after_each_response_and_after_compacting() {
 }
 
 #[test]
+fn a_switch_to_a_larger_window_variant_is_measured_against_it() {
+    let mut adapter = ready();
+    let named = |model: &str| {
+        let mut line = common::init();
+        line["model"] = model.into();
+        line
+    };
+    let answer = |model: &str| [message_start(model), message_delta([2, 1100, 451, 4])];
+    let mut both = result([2, 1100, 451, 4], 0.1);
+    both["modelUsage"] = json!({"claude-sonnet-4-6": {"contextWindow": 200_000},
+        "claude-sonnet-4-6[1m]": {"contextWindow": 1_000_000}});
+    after(&mut adapter, &[named("claude-sonnet-4-6")]);
+    after(&mut adapter, &answer("claude-sonnet-4-6"));
+    after(&mut adapter, &[both]);
+
+    // `init` names the variant, and `message_start` the model alone.
+    after(&mut adapter, &[named("claude-sonnet-4-6[1m]")]);
+    let events = after(&mut adapter, &answer("claude-sonnet-4-6"));
+    assert_eq!(contexts(&events), [(1557, Some(1_000_000))]);
+
+    after(&mut adapter, &[named("claude-sonnet-4-6")]);
+    let events = after(&mut adapter, &answer("claude-sonnet-4-6"));
+    assert_eq!(contexts(&events), [(1557, Some(200_000))]);
+}
+
+#[test]
 fn a_subagents_response_doesnt_count_towards_the_context() {
     let mut adapter = ready();
     let mut delta = message_delta([2, 1100, 451, 4]);

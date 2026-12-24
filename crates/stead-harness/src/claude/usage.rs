@@ -39,6 +39,18 @@ impl Usage {
         }
     }
 
+    /// Notes the model that answered. `message_start` can name it without the variant in
+    /// brackets that `init` gave, which is kept.
+    pub(super) fn answered_by(&mut self, model: String) {
+        let known = self.model.as_deref().unwrap_or_default();
+        let is_variant = known
+            .strip_prefix(&model)
+            .is_some_and(|rest| rest.starts_with('['));
+        if !is_variant {
+            self.model = Some(model);
+        }
+    }
+
     fn window(&self) -> Option<u64> {
         let model = self.model.as_deref()?;
         // A model with a larger window is listed with it in brackets, such as `[1m]`.

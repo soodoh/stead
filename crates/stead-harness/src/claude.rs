@@ -954,7 +954,7 @@ impl ClaudeAdapter {
                 if scope.is_none()
                     && let Some(model) = message.model
                 {
-                    self.usage.model = Some(model);
+                    self.usage.answered_by(model);
                 }
                 self.ensure_turn(scope.as_ref());
                 self.close_stream(scope.as_ref());
