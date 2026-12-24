@@ -80,7 +80,7 @@ cargo nextest run --workspace --locked --target x86_64-unknown-linux-musl
 
 [tasks."check:stress"]
 description = "Stress-run the changed integration test binaries (CI's Test job)"
-# Not beside check:test, whose end-to-end tests run the binaries this rebuilds.
+# After check:test, to reuse its build, and because two test runs at once overload a shared machine.
 wait_for = ["check:test"]
 env = { INSTA_UPDATE = "no" }
 run = "bun scripts/check-stress.ts"
