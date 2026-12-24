@@ -2747,6 +2747,40 @@ fn a_1x_subtask_command_sent_while_a_step_ran_stays_in_its_turn() {
 }
 
 #[test]
+fn a_1x_subtask_command_sent_while_a_step_answered_stays_in_its_turn() {
+    // opencode can record why a step finished before it records that the step ended.
+    for ended in [true, false] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        let step = json!({
+            "role": "assistant", "finish": "stop",
+            "time": {"created": time + 1, "completed": ended.then_some(time + 3)},
+        });
+        say_in_1x(&home, &main, "working", time + 1, &step);
+        command_in_1x(&home, &main, "command", time + 2);
+        set_1x_updated(&home, time);
+
+        // The same run has yet to run the command.
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), [], "ended: {ended}");
+        assert!(is_listed_as_being_written(&home, &main));
+        check_home(&home.reader());
+
+        home.execute(&format!(
+            "UPDATE message SET data = json_set(data, '$.time.completed', {time} + 3) \
+             WHERE id = 'msg_working'"
+        ));
+        answer_in_1x(&home, &main, "reviewed", time + 4);
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+        check_home(&home.reader());
+    }
+}
+
+#[test]
 fn a_1x_subtask_command_that_nothing_answers_after_a_stopped_step_leaves_no_turn_open() {
     for outcome in stopped_outcomes() {
         let home = Home::recorded(V1);

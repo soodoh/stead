@@ -70,7 +70,8 @@ pub(super) enum Body {
     /// that had stopped.
     Report,
     /// A 1.x message that holds only a subtask, as a command such as `/review` sends it. The user
-    /// sent it, but it holds no prompt.
+    /// sent it, but it holds the command's prompt for the Subagent rather than a message they
+    /// wrote.
     Subtask,
     /// One step of the model's answer.
     Assistant(Assistant),
