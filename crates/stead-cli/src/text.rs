@@ -250,7 +250,8 @@ pub(crate) fn urls(text: &str) -> Vec<Range<usize>> {
     addresses(text, true)
 }
 
-/// Where `text` has web addresses, which may be `in_a_sentence` with punctuation that isn't ASCII.
+/// Where `text` has web addresses. If they are `in_a_sentence`, punctuation that isn't ASCII can end
+/// them too.
 fn addresses(text: &str, in_a_sentence: bool) -> Vec<Range<usize>> {
     let mut urls = Vec::new();
     let mut from = 0;
@@ -275,7 +276,7 @@ fn addresses(text: &str, in_a_sentence: bool) -> Vec<Range<usize>> {
             let belongs = match last {
                 '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' => false,
                 // An address can have these in it, but hardly ever at its end.
-                '‘' | '’' | '“' | '”' | '…' | '—' => !in_a_sentence,
+                c if is_typographic_punctuation(c) => !in_a_sentence,
                 ')' => is_open('('),
                 ']' => is_open('['),
                 _ => true,
@@ -291,6 +292,11 @@ fn addresses(text: &str, in_a_sentence: bool) -> Vec<Range<usize>> {
         }
     }
     urls
+}
+
+/// Whether `c` is a curly quote, an ellipsis or an em dash.
+pub(crate) fn is_typographic_punctuation(c: char) -> bool {
+    matches!(c, '—' | '…' | '‘'..='”')
 }
 
 /// Whether `c` is Chinese, Japanese or full-width punctuation, after which these languages go on
@@ -346,9 +352,14 @@ mod tests {
             ("（https://a.dev/x）里", "https://a.dev/x"),
             ("（https://a.dev/x）", "https://a.dev/x"),
             ("「https://a.dev/x」を参照", "https://a.dev/x"),
+            ("「https://a.dev/x」", "https://a.dev/x"),
+            ("【https://a.dev/x】を参照", "https://a.dev/x"),
             ("【https://a.dev/x】", "https://a.dev/x"),
+            ("《https://a.dev/x》を参照", "https://a.dev/x"),
             ("《https://a.dev/x》", "https://a.dev/x"),
+            ("〔https://a.dev/x〕を参照", "https://a.dev/x"),
             ("〔https://a.dev/x〕", "https://a.dev/x"),
+            ("｢https://a.dev/x｣を参照", "https://a.dev/x"),
             ("｢https://a.dev/x｣", "https://a.dev/x"),
             ("https://a.dev/x.。", "https://a.dev/x"),
             ("“https://a.dev/x”，然后", "https://a.dev/x"),
@@ -370,7 +381,8 @@ mod tests {
             "https://a.dev/アルベルト・アインシュタイン",
             "https://a.dev/Rock’n’Roll",
         ] {
-            assert_eq!(urls(address), [0..address.len()], "{address}");
+            let found: Vec<_> = urls(address).into_iter().map(|at| &address[at]).collect();
+            assert_eq!(found, [address]);
         }
     }
 

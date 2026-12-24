@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::folding::has_ended;
 use super::gutter;
-use super::rows::{Piece, Row, cut, in_full, marked, wrapped};
+use super::rows::{Piece, Row, cut, cut_address, in_full, marked, wrapped};
 use crate::text::{counted, exact, one_line, truncate, truncate_start};
 
 /// How many lines of an edit show once the call is open, which are its first.
@@ -282,7 +282,7 @@ impl Call<'_> {
             }
             ToolKind::Read => match (text_in(self.input, PATH), text_in(self.input, FETCHED)) {
                 (Some(path), _) => at_path("Read", &path, width),
-                (None, Some(fetched)) => labelled("Read", &fetched, width),
+                (None, Some(fetched)) => at_address("Read", &fetched, width),
                 (None, None) => self.titled("Read", &title, width),
             },
             // A Harness may name a search after where it looks, but what it looks for says more.
@@ -405,7 +405,14 @@ impl Call<'_> {
         } else {
             rows.extend(in_full(&self.name(), bold, width));
             if !self.is_name(title) {
-                rows.extend(in_full(title, Style::new(), width));
+                // A call can be named after the address it fetches.
+                let is_address = text_in(self.input, FETCHED).as_deref() == Some(title);
+                let piece = if is_address {
+                    Piece::address(title, Style::new())
+                } else {
+                    Piece::exact(title, Style::new())
+                };
+                rows.extend(wrapped(&[piece], width));
             }
         }
         match self.input {
@@ -530,6 +537,13 @@ fn at_path(verb: &str, path: &str, width: usize) -> Row {
     Row::from(Line::from(path)).after(verb)
 }
 
+/// The same for a web address.
+fn at_address(verb: &str, address: &str, width: usize) -> Row {
+    let verb = format!("{verb} ").dim();
+    let room = width.saturating_sub(verb.width());
+    cut_address(&exact(address), Style::new(), room).after(verb)
+}
+
 /// The server and the tool of an MCP call.
 fn mcp_tool<'a>(name: &'a str, input: &'a Value) -> Option<(&'a str, &'a str)> {
     let named = name
@@ -543,8 +557,13 @@ fn mcp_tool<'a>(name: &'a str, input: &'a Value) -> Option<(&'a str, &'a str)> {
 
 /// A field of a tool's input, after its name.
 fn field(name: &str, value: &Value, width: usize) -> Vec<Row> {
+    let piece = if FETCHED.contains(&name) {
+        Piece::address
+    } else {
+        Piece::exact
+    };
     let name = Piece::exact(&format!("{name}: "), Style::new().dim());
-    wrapped(&[name, Piece::exact(&shown(value), Style::new())], width)
+    wrapped(&[name, piece(&shown(value), Style::new())], width)
 }
 
 fn shown(value: &Value) -> String {
@@ -697,4 +716,44 @@ fn compared(old: &str, new: &str) -> Vec<Change> {
         }
     }
     changes
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use stead_protocol::thread_log::{ItemStatus, ToolKind};
+
+    use super::{Call, Detail, Row, tool_call};
+
+    #[test]
+    fn what_a_tool_fetches_links_as_a_whole() {
+        let links = |rows: &[Row]| -> Vec<String> {
+            let links = rows.iter().flat_map(|row| &row.links);
+            links.map(|link| link.url().to_owned()).collect()
+        };
+        let url = "https://a.dev/東京（区）";
+        let input = json!({ "url": url });
+        // A title can be the address, or say something else.
+        for title in [url, "Fetch the page"] {
+            let call = Call {
+                tool_name: "WebFetch",
+                tool_kind: ToolKind::Read,
+                input: &input,
+                title,
+            };
+            let row = tool_call(call, "", ItemStatus::Completed, Detail::Row, 60);
+            assert_eq!(links(&row), [url], "{title}");
+            assert_eq!(links(&call.detail(60)), [url], "{title}");
+        }
+        // Text that a tool returns is text like any other.
+        let call = Call {
+            tool_name: "WebFetch",
+            tool_kind: ToolKind::Read,
+            input: &input,
+            title: url,
+        };
+        let said = "https://a.dev/x，然后继续";
+        let rows = tool_call(call, said, ItemStatus::Completed, Detail::Output(1), 60);
+        assert_eq!(links(&rows), [url, "https://a.dev/x"]);
+    }
 }

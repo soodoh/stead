@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use super::gutter;
 use super::hyperlink::{self, Link};
 use crate::app::Hit;
-use crate::text::{TAB, exact, one_line, printable, truncate, urls, wrap_line};
+use crate::text::{TAB, exact, is_url, one_line, printable, truncate, urls, wrap_line};
 
 /// How a link looks.
 pub(super) const LINK: Style = Style::new().fg(Color::Blue).underlined();
@@ -104,6 +104,22 @@ impl Piece {
     /// All of `text` stays in it, with stand-ins for what a terminal can't show.
     pub(super) fn exact(text: &str, style: Style) -> Self {
         Self::new(&exact(text), style)
+    }
+
+    /// All of `address` like [`exact`](Self::exact) has it, for what something was given as an
+    /// address rather than said in a sentence. If all of it is a web address, it is one link,
+    /// punctuation and all.
+    pub(super) fn address(address: &str, style: Style) -> Self {
+        let piece = Self::exact(address, style);
+        if !is_url(&piece.text) {
+            return piece;
+        }
+        let url = piece.text.clone();
+        Self {
+            style: style.patch(LINK),
+            ..piece
+        }
+        .to(&url)
     }
 
     /// The piece as a link to `url`.
@@ -261,12 +277,27 @@ pub(super) fn in_full(text: &str, style: Style, width: usize) -> Vec<Row> {
 /// `text` on one row, with what doesn't fit cut off.
 pub(super) fn cut(text: &str, style: Style, width: usize) -> Row {
     let text = one_line(text);
-    let shown = truncate(&text, width);
+    cut_linked(&text, hyperlink::in_line(&text), style, width)
+}
+
+/// [`cut`], for an address as [`Piece::address`] has it.
+pub(super) fn cut_address(address: &str, style: Style, width: usize) -> Row {
+    let text = one_line(address);
+    let links = match Link::new(0..text.width(), &text) {
+        Some(link) => vec![link],
+        None => hyperlink::in_line(&text),
+    };
+    cut_linked(&text, links, style, width)
+}
+
+/// One line of `text`, which has these `links`, cut off like [`cut`] has it.
+fn cut_linked(text: &str, links: Vec<Link>, style: Style, width: usize) -> Row {
+    let shown = truncate(text, width);
     // The ellipsis isn't part of the address it cuts.
     let whole = shown.trim_end_matches('…').width();
-    let links = hyperlink::in_line(&text).into_iter();
+    let links = links.into_iter().map(|link| link.within(whole));
     Row {
-        links: links.map(|link| link.within(whole)).collect(),
+        links: links.collect(),
         ..Row::from(Line::from(Span::styled(shown, style)))
     }
 }

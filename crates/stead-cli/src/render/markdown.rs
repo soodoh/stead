@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::highlight::{Colors, highlight};
 use super::rows::{LINK, Piece, Row, cut, linked, marked, wrapped, wrapped_as_is};
-use crate::text::{is_url, printable, urls};
+use crate::text::{is_typographic_punctuation, is_url, printable, urls};
 
 /// Text gets no narrower than this, however deep it is in lists and quotes.
 const NARROWEST: usize = 10;
@@ -140,7 +140,7 @@ fn ends_of_address(url: &str) -> Vec<usize> {
         let open = match c {
             '(' | ')' => &mut round,
             '[' | ']' => &mut square,
-            '—' | '…' | '‘'..='”' => {
+            c if is_typographic_punctuation(c) => {
                 ends.push(at);
                 continue;
             }
