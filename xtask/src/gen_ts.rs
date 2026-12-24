@@ -228,7 +228,7 @@ mod tests {
             ("LayoutVersion", "1"),
             (
                 "Tab",
-                r#"{ id: TabId, } & ({ "kind": "terminal", name: string | null, root: LayoutNode, })"#,
+                r#"{ id: TabId, } & ({ "kind": "terminal", name: string | null, root: LayoutNode, } | { kind: string, [key: string]: JsonValue, })"#,
             ),
             ("LayoutNode", "PaneNode | SplitNode"),
         ] {

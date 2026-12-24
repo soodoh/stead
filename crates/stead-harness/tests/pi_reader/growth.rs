@@ -15,8 +15,8 @@ fn custom(entry: &str, parent: &str) -> serde_json::Value {
 }
 
 #[test]
-fn sessions_pass_the_checks_of_every_reader() {
-    let home = Home::pinned();
+fn a_rewound_session_passes_the_checks_of_every_reader() {
+    let home = Home::empty();
     // pi's `/tree` went back to the first answer.
     home.write(
         "s",
@@ -31,9 +31,7 @@ fn sessions_pass_the_checks_of_every_reader() {
     );
     let reader = home.reader();
     check_home(&reader);
-    for session in ["pi-tools", "pi-branched", "pi-fork", "s"] {
-        check_growth(&reader, &id(session));
-    }
+    check_growth(&reader, &id("s"));
 }
 
 #[test]

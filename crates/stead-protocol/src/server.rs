@@ -32,6 +32,9 @@
 //! interleave. The Environment index works the same way, through
 //! [`environment_index_changed`](ServerSession::environment_index_changed).
 //!
+//! An item or entry of a Thread's log that is too large for a frame is sent [cut
+//! short](crate::thread_log::limit), so it can't end the connection.
+//!
 //! A Terminal's bytes come from Steady core instead. While a View is attached, Steady core
 //! passes the session the Terminal's live output with
 //! [`terminal_output`](ServerSession::terminal_output), and calls
@@ -40,10 +43,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use serde::Serialize;
-
-use crate::codec::{Frame, MAX_FRAME_LEN, MAX_STREAM_BYTES};
-use crate::environment_index::{INDEX_RETENTION, IndexChange, IndexRecords};
+use crate::codec::{Frame, MAX_STREAM_BYTES};
+use crate::environment_index::{INDEX_RETENTION, IndexChange, IndexRecord, IndexRecords};
 use crate::handshake::{
     Auth, Build, Capabilities, Hello, PROTOCOL_MAJOR, RejectReason, ServerHello, Upgrade,
 };
@@ -56,6 +57,7 @@ use crate::stream::{
     ThreadLogSnapshotEnd,
 };
 use crate::terminal::{TerminalId, TerminalSize};
+use crate::thread_log::limit::{MAX_SENT_LEN, cut_entry, cut_item};
 use crate::thread_log::{Entry, Item, ItemId, Items, ThreadId};
 use crate::{ControlFrame, Nonce, Timestamp, Ulid, UuidV7};
 
@@ -64,9 +66,6 @@ pub const DEFAULT_SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// How many events the session reads from a cursor source at a time.
 const EVENTS_PER_READ: usize = 256;
-
-/// More bytes than a page's frame takes up besides its items: 1 KiB.
-const PAGE_FRAME_OVERHEAD: usize = 1024;
 
 /// What the server session needs to know about Steady and about the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -756,18 +755,12 @@ where
         let mut page: Vec<Item> = Vec::new();
         let mut page_bytes = 0;
         for item in items.as_slice()[..at].iter().rev().take(limit as usize) {
-            page_bytes += json_len(item);
+            let (item, item_bytes) = cut_item(item.clone(), MAX_SENT_LEN);
+            page_bytes += item_bytes;
             if !page.is_empty() && page_bytes > self.config.snapshot_chunk_bytes {
                 break;
             }
-            // Sending it would close the connection, and the client would ask again on the next.
-            if page_bytes > MAX_FRAME_LEN - PAGE_FRAME_OVERHEAD {
-                return request_error(
-                    ErrorCode::ItemTooLarge,
-                    "the item before this one is too large to send",
-                );
-            }
-            page.push(item.clone());
+            page.push(item);
         }
         page.reverse();
         Outcome::Result(ResponseBody::ThreadLogPage {
@@ -878,7 +871,7 @@ where
                     self.send(ControlFrame::ThreadLogEntry(Box::new(ThreadLogEntry {
                         subscription_id,
                         cursor: last,
-                        entry,
+                        entry: cut_entry(entry),
                     })));
                 }
                 count
@@ -908,8 +901,9 @@ where
     /// when Steady no longer has the source. For a tail window of a Thread's log, the snapshot
     /// holds only the last items.
     ///
-    /// An item or record larger than the chunk budget goes in a chunk of its own. One whose
-    /// JSON alone is over [`MAX_FRAME_LEN`] can't be sent.
+    /// An item or record larger than the chunk budget goes in a chunk of its own. An item is cut
+    /// short if it is too large even for that. A record isn't: one whose JSON alone is over
+    /// [`MAX_FRAME_LEN`](crate::codec::MAX_FRAME_LEN) can't be sent.
     fn send_snapshot(
         &mut self,
         subscription_id: SubscriptionId,
@@ -922,7 +916,11 @@ where
                     self.steady.thread_log_snapshot(thread_id)?;
                 let before_the_tail =
                     tail.map_or(0, |tail| items.len().saturating_sub(tail as usize));
-                for items in chunks(items.into_iter().skip(before_the_tail), budget) {
+                let items = items
+                    .into_iter()
+                    .skip(before_the_tail)
+                    .map(|item| cut_item(item, MAX_SENT_LEN));
+                for items in chunks(items, budget) {
                     self.send(ControlFrame::ThreadLogSnapshotChunk(
                         ThreadLogSnapshotChunk {
                             subscription_id,
@@ -939,6 +937,10 @@ where
             Source::EnvironmentIndex => {
                 let EnvironmentIndexSnapshot { cursor, records } =
                     self.steady.environment_index_snapshot()?;
+                let records = records.into_iter().map(|record| {
+                    let len = json_len(&record);
+                    (record, len)
+                });
                 for records in chunks(records, budget) {
                     self.send(ControlFrame::EnvironmentIndexSnapshotChunk(
                         EnvironmentIndexSnapshotChunk {
@@ -1002,10 +1004,10 @@ fn terminal(
     }
 }
 
-/// How many bytes `value`, an item or a record, takes as JSON.
-fn json_len(value: &impl Serialize) -> usize {
-    serde_json::to_vec(value)
-        .expect("an item or a record always encodes")
+/// How many bytes `record` takes as JSON.
+fn json_len(record: &IndexRecord) -> usize {
+    serde_json::to_vec(record)
+        .expect("a record always encodes")
         .len()
 }
 
@@ -1024,12 +1026,12 @@ fn can_resume(cursor: &Cursor, head: &Cursor, retained_from_seq: u64) -> bool {
         && cursor.seq.saturating_add(1) >= retained_from_seq
 }
 
-/// Splits `values` into chunks of at most `budget` bytes of JSON, or of one larger value.
-fn chunks<T: Serialize>(values: impl IntoIterator<Item = T>, budget: usize) -> Vec<Vec<T>> {
+/// Splits `values`, which each come with the bytes they take as JSON, into chunks of at most
+/// `budget` bytes, or of one larger value.
+fn chunks<T>(values: impl Iterator<Item = (T, usize)>, budget: usize) -> Vec<Vec<T>> {
     let mut chunks: Vec<Vec<T>> = Vec::new();
     let mut chunk_bytes = 0;
-    for value in values {
-        let value_bytes = json_len(&value);
+    for (value, value_bytes) in values {
         match chunks.last_mut() {
             Some(chunk) if chunk_bytes + value_bytes <= budget => chunk.push(value),
             _ => {

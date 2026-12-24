@@ -292,9 +292,6 @@ pub enum ErrorCode {
     /// A `thread_log_page` names an item that isn't in the Thread log, as far as the
     /// subscription has been sent it.
     UnknownItem,
-    /// The item just before the one a `thread_log_page` names is too large for a frame, so there
-    /// is no paging back past it.
-    ItemTooLarge,
     /// A `thread_create` has a `cwd` that isn't an absolute path to a directory.
     InvalidCwd,
     /// A `thread_create` has a title that is blank or longer than [`MAX_TITLE_LEN`].

@@ -1,7 +1,7 @@
 //! The protocol client shared by `stead` and any later app. It never links Steady's internals (ADR 0014).
 //!
 //! A [`Client`] keeps one Steady connection up on its own. It wraps the sans-IO
-//! [`ClientSession`](stead_protocol::client::ClientSession) with a transport and a
+//! [`ClientSession`] with a transport and a
 //! background thread: it connects, reconnects with backoff whenever the connection drops,
 //! and on each new connection resubscribes from every subscription's last committed cursor
 //! and re-sends every unanswered request. A mutating request keeps its `client_request_id`,

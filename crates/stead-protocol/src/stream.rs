@@ -30,6 +30,10 @@
 //! cursor with them. A snapshot can arrive at any point, not only first, for example when
 //! Steady's database is restored and the epoch changes.
 //!
+//! An item or entry that is too large for one frame arrives [cut
+//! short](crate::thread_log::limit), and an entry keeps its cursor, so the stream never has a
+//! gap.
+//!
 //! ## Tail windows
 //!
 //! A subscription with a `tail` gets snapshots of only the last `tail` items, so a long
