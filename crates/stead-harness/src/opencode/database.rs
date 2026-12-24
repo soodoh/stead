@@ -73,6 +73,9 @@ pub(super) enum Body {
     /// sent it, but it holds the command's prompt for the Subagent rather than a message they
     /// wrote.
     Subtask,
+    /// What 1.x writes to compact a session after a step overflowed the model's context, before
+    /// its run goes on. It has no event.
+    Overflow,
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -105,6 +108,9 @@ pub(super) struct Assistant {
     /// user turned down, or, where 1.x's row shows that it was imported, one that failed or was
     /// aborted.
     pub(super) imported_stop: Option<ImportedStop>,
+    /// Set on a 1.x step that ended with neither a `finish` nor an error, and that no context
+    /// overflow explains: a stop while opencode waited to retry a request leaves one.
+    pub(super) cut_off: bool,
 }
 
 /// What says when such an imported step ended.
@@ -417,6 +423,9 @@ impl<'a> Database<'a> {
                 body,
             });
         }
+        if session.is_v1 {
+            mark_cut_off(&mut messages);
+        }
         Ok(messages)
     }
 
@@ -526,6 +535,24 @@ struct Boundary {
 struct Revert {
     #[serde(rename = "messageID")]
     message_id: String,
+}
+
+/// Marks the steps of a 1.x session that a stop cut off. A step that overflowed the context is
+/// stored the same way, and only the compaction that follows it tells the two apart.
+fn mark_cut_off(messages: &mut [Message]) {
+    let mut overflowed = false;
+    for message in messages.iter_mut().rev() {
+        match &mut message.body {
+            Body::Overflow => overflowed = true,
+            Body::Assistant(step) => {
+                step.cut_off = !std::mem::take(&mut overflowed)
+                    && step.completed_at.is_some()
+                    && step.finish.is_none()
+                    && step.error.is_none();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// `data` as `T`, or the body that reports it as unknown.
@@ -696,6 +723,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> B
                 let step = Assistant {
                     turned_down_at,
                     imported_stop,
+                    cut_off: false,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
@@ -843,6 +871,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             let mut files = Vec::new();
             let mut is_report = false;
             let mut is_subtask = false;
+            let mut is_overflow = false;
             for part in &parts {
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
@@ -851,12 +880,14 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                     Some("file") => files.push(part.clone()),
                     Some("text") if part["synthetic"] == true => is_report |= is_task_report(part),
                     Some("subtask") => is_subtask = true,
+                    Some("compaction") => is_overflow |= part["overflow"] == true,
                     _ => {}
                 }
             }
             match content(texts.join("\n"), files) {
                 Body::Quiet if is_report => Body::Report,
                 Body::Quiet if is_subtask => Body::Subtask,
+                Body::Quiet if is_overflow => Body::Overflow,
                 body => body,
             }
         }
@@ -867,6 +898,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 let step = Assistant {
                     turned_down_at: turned_down_at(&data, &parts),
                     imported_stop: None,
+                    cut_off: false,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,

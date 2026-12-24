@@ -3178,6 +3178,138 @@ fn a_1x_prompt_sent_after_the_rejection_but_before_its_step_ended_joins_its_turn
     check_home(&home.reader());
 }
 
+/// Adds a step of a 1.x session made at `time` and over at `time + 4`, with neither a `finish`
+/// nor an error. A stop while opencode waits to retry a request leaves one.
+fn end_without_finish_in_1x(home: &Home, session: &NativeSessionId, id: &str, time: i64) {
+    let step = json!({"role": "assistant", "time": {"created": time, "completed": time + 4}});
+    say_in_1x(home, session, id, time, &step);
+}
+
+#[test]
+fn a_1x_turn_that_the_user_stopped_during_a_retry_wait_ends_at_the_next_prompt() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    end_without_finish_in_1x(&home, &main, "stopped", time + 1);
+
+    let events = home.read(&main);
+    assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+    assert!(!is_listed_as_being_written(&home, &main));
+    check_home(&home.reader());
+
+    say_in_1x(&home, &main, "next", time + 10, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 11);
+    let events = home.read(&main);
+    assert_eq!(
+        prompts_by_turn(&events[before..]),
+        [vec!["first"], vec!["next"]]
+    );
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
+    // The second prompt is one sent while the step ran, which the compaction then replays.
+    for queued in [false, true] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        end_without_finish_in_1x(&home, &main, "overflowed", time + 1);
+        let mut prompts = vec!["first"];
+        if queued {
+            say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
+            prompts.push("queued");
+        }
+        // What 1.x writes to compact the session before it goes on.
+        let part = json!({"type": "compaction", "auto": true, "overflow": true});
+        send_part_in_1x(&home, &main, "compact", time + 10, &part);
+        set_1x_updated(&home, time);
+        assert_eq!(outcomes(&home.read(&main)[before..]), []);
+        assert!(is_listed_as_being_written(&home, &main));
+
+        let summary = json!({
+            "role": "assistant", "finish": "stop", "summary": true,
+            "time": {"created": time + 11, "completed": time + 12},
+        });
+        say_in_1x(&home, &main, "summary", time + 11, &summary);
+        say_in_1x(&home, &main, "replayed", time + 13, &json!({"role": "user"}));
+        set_1x_updated(&home, time);
+        prompts.push("replayed");
+        assert_eq!(outcomes(&home.read(&main)[before..]), []);
+        assert!(is_listed_as_being_written(&home, &main));
+
+        answer_in_1x(&home, &main, "answer", time + 14);
+        let events = home.read(&main);
+        assert_eq!(prompts_by_turn(&events[before..]), [prompts]);
+        assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_prompt_sent_during_a_step_without_a_finish_that_a_later_step_answers_stays_in_its_turn() {
+    // A stream can end without a finish, after which opencode makes another step.
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    end_without_finish_in_1x(&home, &main, "unfinished", time + 1);
+    say_in_1x(&home, &main, "queued", time + 2, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 10);
+
+    let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [["first", "queued"]]);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_prompt_sent_during_a_retry_wait_that_the_user_stopped_stays_in_a_finished_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    end_without_finish_in_1x(&home, &main, "stopped", time + 1);
+    // The prompt only joined the run that the stop then ended.
+    say_in_1x(&home, &main, "meanwhile", time + 2, &json!({"role": "user"}));
+    set_1x_updated(&home, time);
+
+    let events = home.read(&main);
+    assert_eq!(prompts_by_turn(&events[before..]), [["first", "meanwhile"]]);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+    assert!(!is_listed_as_being_written(&home, &main));
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_compaction_the_user_asked_for_leaves_a_turn_stopped_during_a_retry_wait_over() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+    end_without_finish_in_1x(&home, &main, "stopped", time + 1);
+    let part = json!({"type": "compaction", "auto": false});
+    send_part_in_1x(&home, &main, "compact", time + 10, &part);
+    set_1x_updated(&home, time);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+    assert!(!is_listed_as_being_written(&home, &main));
+    check_home(&home.reader());
+}
+
 #[test]
 fn a_1x_report_that_is_yet_to_be_answered_marks_the_session_as_being_written() {
     let home = Home::recorded(V1);

@@ -91,10 +91,11 @@ fn is_answer(step: &Assistant) -> bool {
             .is_some_and(|finish| finish != "tool-calls")
 }
 
-/// When a step that stopped opencode ended: one that failed, or whose call the user turned down.
+/// When a step that stopped opencode ended: one that failed, whose call the user turned down, or
+/// that a stop cut off.
 fn stopped_at(step: &Assistant) -> Option<i64> {
     step.completed_at
-        .filter(|_| step.error.is_some() || step.turned_down_at.is_some())
+        .filter(|_| step.error.is_some() || step.turned_down_at.is_some() || step.cut_off)
 }
 
 /// Whether one of the reports that `later` starts with woke opencode after `step`, an answer.
@@ -363,7 +364,7 @@ impl Teller<'_> {
                     effort: effort.clone(),
                 }),
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
-                Body::Report | Body::Subtask | Body::Quiet => {}
+                Body::Report | Body::Subtask | Body::Overflow | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
                     wire_type: wire_type.clone(),
                     raw: raw.clone(),
@@ -443,9 +444,13 @@ impl Teller<'_> {
                         }
                         Some(_) => false,
                         None => {
+                            let cut_off = last_step.is_some_and(|step| step.cut_off);
                             self.is_over()
                                 || !self.source.being_written
-                                    && (answered || unanswered || self.is_prompted_past())
+                                    && (answered
+                                        || unanswered
+                                        || cut_off
+                                        || self.is_prompted_past())
                         }
                     };
                 if ends {
