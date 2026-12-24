@@ -1124,6 +1124,20 @@ fn a_subagent_still_running_when_its_session_shuts_down_is_stopped() {
 }
 
 #[test]
+fn a_running_subagent_that_has_not_replied_to_its_new_task_stops_with_no_result() {
+    let home = TempHome::new();
+    let log = [
+        subagent_started(1),
+        subagent_task(2, "a"),
+        subagent_call(3, 0, "one"),
+        subagent_task(6, "b"),
+        shutdown(7),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    assert_eq!(results(&home), [None]);
+}
+
+#[test]
 fn further_work_that_the_shutdown_cuts_off_stops_the_subagent_once() {
     for (work, result) in [
         // It hasn't replied to the new task.

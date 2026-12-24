@@ -87,6 +87,10 @@ impl Mapper {
     fn record(&mut self, record: &Record, later: &[Record]) {
         let scope = self.scope(record);
         if let Some(scope) = &scope {
+            // A new task, which the reply to the one before says nothing about.
+            if record.kind == "user.message" && is_from_agent(record) {
+                self.last_replies.remove(scope);
+            }
             self.follow_finished(record, scope);
         }
         match record.kind.as_str() {
@@ -194,13 +198,13 @@ impl Mapper {
 
     /// A process that ended or took the session over left no Subagent and no Turn running.
     fn process_ended(&mut self, record: &Record) {
-        let running: Vec<_> = self
+        let unfinished: Vec<_> = self
             .tracked
             .iter()
             .filter(|tracked| tracked.state != State::Finished)
             .map(|tracked| (tracked.subagent.clone(), tracked.starter.clone()))
             .collect();
-        for (subagent, starter) in running {
+        for (subagent, starter) in unfinished {
             self.finish_subagent(record, subagent, starter, SubagentOutcome::Stopped);
         }
         self.finish_turn(record, TurnOutcome::Interrupted);
@@ -532,15 +536,8 @@ impl Mapper {
         }
         tracked.state = match record.kind.as_str() {
             "assistant.message" if asks_for_no_tool(record) => State::Replied,
-            "user.message" => {
-                // A new task, which the reply to the one before says nothing about.
-                if is_from_agent(record) {
-                    self.last_replies.remove(subagent);
-                }
-                State::Working
-            }
             // A call's completion alone can be of work from before.
-            "assistant.message" | "tool.execution_start" => State::Working,
+            "user.message" | "assistant.message" | "tool.execution_start" => State::Working,
             // Another call of the model, so the reply before it wasn't the last word.
             "assistant.turn_start" if tracked.state == State::Replied => State::Working,
             _ => return,
