@@ -2545,6 +2545,59 @@ fn a_1x_prompt_sent_while_an_aborted_step_cleaned_up_and_answered_starts_its_own
 }
 
 #[test]
+fn a_1x_report_dated_before_a_failed_or_aborted_step_ended_and_answered_starts_its_own_turn() {
+    let error = "Overloaded".to_owned();
+    // opencode is idle before it records that an aborted step ended, and it dates a report before
+    // it saves it, so the run of a failed step can end in between.
+    for (name, outcome, reported, answered) in [
+        ("MessageAbortedError", TurnOutcome::Interrupted, 20, 21),
+        ("APIError", TurnOutcome::Failed { error }, 39, 46),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        let time = now();
+        say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
+        let step = json!({
+            "role": "assistant",
+            "error": {"name": name, "data": {"message": "Overloaded"}},
+            "time": {"created": time + 1, "completed": time + 40},
+        });
+        say_in_1x(&home, &main, "stopped", time + 1, &step);
+        report_in_1x(&home, &main, "report", time + reported);
+        set_1x_updated(&home, time);
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
+        assert!(!is_listed_as_being_written(&home, &main));
+
+        answer_in_1x(&home, &main, "answer", time + answered);
+        let events = home.read(&main);
+        assert_eq!(
+            outcomes(&events[before..]),
+            [outcome, TurnOutcome::Completed]
+        );
+        assert_eq!(prompts_by_turn(&events[before..]), [vec!["first"], vec![]]);
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_report_during_a_rejected_step_that_opencode_went_on_after_stays_in_its_turn() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    stop_in_1x(&home, &main, time, &TurnOutcome::Interrupted);
+    report_in_1x(&home, &main, "report", time + 2);
+    // With `experimental.continue_loop_on_deny`, the same run goes on and answers both.
+    answer_in_1x(&home, &main, "answer", time + 4);
+
+    let events = home.read(&main);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    check_home(&home.reader());
+}
+
+#[test]
 fn a_1x_prompt_sent_during_a_stopped_step_that_a_later_command_answers_starts_its_own_turn() {
     let [_, failed] = stopped_outcomes();
     let home = Home::recorded(V1);
