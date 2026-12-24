@@ -590,6 +590,11 @@ export type NoticeLevel = "info" | "warning" | "error";
 export type Origin = "live" | "external" | "migrated";
 
 /**
+ * One of Stead's pages.
+ */
+export type Page = "workflows" | "pull_requests" | "issues" | "usage";
+
+/**
  * A Pane, showing one Terminal.
  */
 export type PaneNode = { 
@@ -874,7 +879,19 @@ text: string, } | { "type": "thread_interrupt",
 /**
  * The Thread.
  */
-thread_id: ThreadId, } | { "type": "settings_schema" } | { "type": "steady_restart", 
+thread_id: ThreadId, } | { "type": "settings_schema" } | { "type": "view_activity", 
+/**
+ * What the View shows.
+ */
+object: ViewedObject, 
+/**
+ * Whether the View has the focus, in a terminal that has it.
+ */
+focused: boolean, 
+/**
+ * When the user last pressed a key or used the mouse in the client.
+ */
+last_input: Timestamp, } | { "type": "steady_restart", 
 /**
  * The `steady` to run: an absolute path on the Environment.
  */
@@ -971,7 +988,7 @@ item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "setti
  * - `x-sensitive`: `true` when its value, or each value in its table, is a secret, to
  *   mask.
  */
-schema: JsonValue, } | { "type": "steady_restarted" };
+schema: JsonValue, } | { "type": "view_activity_noted" } | { "type": "steady_restarted" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
@@ -1332,6 +1349,17 @@ export type Upgrade = "client" | "server" | "either";
  * `017f22e2-79b0-7cc3-98c4-dc0c0c07398f`.
  */
 export type UuidV7 = string;
+
+/**
+ * What a View shows, in a [`RequestBody::ViewActivity`].
+ *
+ * Later work may add more, so matches outside this crate need a wildcard arm.
+ */
+export type ViewedObject = { "type": "page", 
+/**
+ * The page.
+ */
+page: Page, } | { "type": "unsupported" };
 
 /**
  * A [`SplitChild`]'s weight: a finite number. [`ThreadLayout::validate`] checks that it is

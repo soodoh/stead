@@ -45,11 +45,13 @@ jobs:
             crates/stead-cli/src/config/files.rs
             crates/stead-cli/src/connect
             crates/stead-cli/src/connect.rs
+            crates/stead-cli/src/opener.rs
             crates/stead-cli/src/terminal_io.rs
             crates/stead-cli/tests/common/e2e.rs
             crates/stead-cli/tests/common/pty.rs
             crates/stead-cli/tests/config.rs
             crates/stead-cli/tests/connect.rs
+            crates/stead-cli/tests/opener.rs
             crates/stead-client/src/lib.rs
             crates/stead-client/tests/keepalive.rs
             crates/stead-daemon/src/connections.rs

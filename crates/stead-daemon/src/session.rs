@@ -92,6 +92,10 @@ impl Requests for SteadyRequests {
             RequestBody::SettingsSchema => Ok(Outcome::Result(ResponseBody::SettingsSchema {
                 schema: settings::registry().schema().clone(),
             })),
+            // Nothing in Steady goes by what is viewed yet (#197).
+            RequestBody::ViewActivity { .. } => {
+                Ok(Outcome::Result(ResponseBody::ViewActivityNoted))
+            }
             _ => Ok(unknown_request()),
         }
     }

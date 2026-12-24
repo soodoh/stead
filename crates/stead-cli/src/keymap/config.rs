@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
+use stead_protocol::request::Page;
 
 use super::action::Action;
 use super::{ComposerMode, Context};
@@ -35,9 +37,9 @@ pub struct KeysConfig {
     pub conversation: Bindings,
     /// Keys for the composer, by its mode.
     pub composer: ComposerBindings,
-    /// Keys for a page, such as Needs you.
-    pub page: Bindings,
-    /// Keys for a popup.
+    /// Keys for a page, such as Needs you or Usage.
+    pub page: PageBindings,
+    /// Keys for a popup, and for a page's search field.
     pub popup: Bindings,
     /// Keys for a focused Terminal. Its program gets every other key.
     pub terminal: Bindings,
@@ -58,6 +60,57 @@ pub struct ComposerBindings {
     pub normal: Bindings,
     /// Keys in the emacs preset, which has no modes.
     pub emacs: Bindings,
+}
+
+/// The pages' keys: those of every page, and in a table of its own what is different on one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(default)]
+pub struct PageBindings {
+    /// Keys on every page.
+    #[serde(flatten)]
+    pub every: Bindings,
+    /// Keys on the Workflows page.
+    pub workflows: Bindings,
+    /// Keys on the Pull requests page.
+    pub pull_requests: Bindings,
+    /// Keys on the Issues page.
+    pub issues: Bindings,
+    /// Keys on the Usage page.
+    pub usage: Bindings,
+}
+
+// Not derived: serde's `flatten` would lose the line that a mistake is on.
+impl<'de> Deserialize<'de> for PageBindings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Tables;
+
+        impl<'de> Visitor<'de> for Tables {
+            type Value = PageBindings;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a table of keys")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PageBindings, A::Error> {
+                let mut bindings = PageBindings::default();
+                while let Some(name) = map.next_key::<String>()? {
+                    match name.as_str() {
+                        "workflows" => bindings.workflows = map.next_value()?,
+                        "pull_requests" => bindings.pull_requests = map.next_value()?,
+                        "issues" => bindings.issues = map.next_value()?,
+                        "usage" => bindings.usage = map.next_value()?,
+                        _ => {
+                            let remap = map.next_value()?;
+                            bindings.every.insert(name, remap);
+                        }
+                    }
+                }
+                Ok(bindings)
+            }
+        }
+
+        deserializer.deserialize_map(Tables)
+    }
 }
 
 /// A `[[keys.command]]`: a command that a key runs, whatever has the focus.
@@ -153,9 +206,10 @@ impl JsonSchema for Remap {
 }
 
 impl KeysConfig {
-    /// Every context's table.
-    pub(super) fn tables(&self) -> [(Context, &Bindings); 9] {
-        let composer = &self.composer;
+    /// Every context's table. The one of every page comes before each page's own, which goes over
+    /// it.
+    pub(super) fn tables(&self) -> [(Context, &Bindings); 13] {
+        let (composer, page) = (&self.composer, &self.page);
         [
             (Context::Global, &self.global),
             (Context::Sidebar, &self.sidebar),
@@ -163,7 +217,11 @@ impl KeysConfig {
             (Context::Composer(ComposerMode::Insert), &composer.insert),
             (Context::Composer(ComposerMode::Normal), &composer.normal),
             (Context::Composer(ComposerMode::Emacs), &composer.emacs),
-            (Context::Page, &self.page),
+            (Context::Page, &page.every),
+            (Context::OnPage(Page::Workflows), &page.workflows),
+            (Context::OnPage(Page::PullRequests), &page.pull_requests),
+            (Context::OnPage(Page::Issues), &page.issues),
+            (Context::OnPage(Page::Usage), &page.usage),
             (Context::Popup, &self.popup),
             (Context::Terminal, &self.terminal),
         ]

@@ -6,7 +6,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{ACCENT, Shell, page_name, width_of};
+use super::{ACCENT, Shell, width_of};
 use crate::app::{ConnectionState, Hit, NoticeKind, Toggle, ViewState};
 use crate::keymap::Action;
 use crate::text::{one_line, truncate};
@@ -86,7 +86,7 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &S
         names.push(thread.map_or("", |thread| thread.name()).to_owned());
     } else {
         names.extend(view.project_name());
-        names.extend(view.view.map(|page| page_name(page).to_owned()));
+        names.extend(view.view.map(|page| page.title().to_owned()));
     }
     let mut names: Vec<String> = names.iter().map(|name| one_line(name)).collect();
     // Without room for all of it, the title is what counts.
