@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::folding::has_ended;
 use super::gutter;
-use super::rows::{Piece, Row, cut, in_full, marked, wrapped};
+use super::rows::{Piece, Row, cut, cut_address, in_full, marked, wrapped};
 use crate::text::{counted, exact, one_line, truncate, truncate_start};
 
 /// How many lines of an edit show once the call is open, which are its first.
@@ -282,12 +282,12 @@ impl Call<'_> {
             }
             ToolKind::Read => match (text_in(self.input, PATH), text_in(self.input, FETCHED)) {
                 (Some(path), _) => at_path("Read", &path, width),
-                (None, Some(fetched)) => labelled("Read", &fetched, width),
+                (None, Some(fetched)) => labelled("Read", &fetched, true, width),
                 (None, None) => self.titled("Read", &title, width),
             },
             // A Harness may name a search after where it looks, but what it looks for says more.
             ToolKind::Search => match text_in(self.input, SOUGHT) {
-                Some(sought) => labelled("Search", &sought, width),
+                Some(sought) => labelled("Search", &sought, true, width),
                 None => self.titled("Search", &title, width),
             },
             ToolKind::Mcp | ToolKind::Other => {
@@ -311,7 +311,7 @@ impl Call<'_> {
         } else if first_word.eq_ignore_ascii_case(verb) {
             cut(title, Style::new(), width)
         } else {
-            labelled(verb, title, width)
+            labelled(verb, title, self.is_given(title), width)
         }
     }
 
@@ -324,8 +324,23 @@ impl Call<'_> {
         if about.is_empty() || room == 0 {
             return row;
         }
+        let cut = if self.is_given(about) {
+            cut_address
+        } else {
+            cut
+        };
         row.then("  ".into())
             .beside(cut(about, Style::new().dim(), room))
+    }
+
+    /// Whether `text` is the whole of a field that has what the call fetches or looks for. The call
+    /// was given that rather than saying something in it, so a web address there has its
+    /// punctuation in it.
+    fn is_given(self, text: &str) -> bool {
+        FETCHED.iter().chain(SOUGHT).any(|name| {
+            let field = self.input.get(name).and_then(Value::as_str);
+            field.is_some_and(|field| field.trim() == text)
+        })
     }
 
     /// What a call is about whose input has no field that is known to say so: its title, or else
@@ -388,14 +403,15 @@ impl Call<'_> {
         let mut rows = Vec::new();
         if let Some(command) = command {
             if !command.starts_with(title) {
-                rows.extend(in_full(title, bold, width));
+                rows.extend(given_in_full(title, self.is_given(title), bold, width));
             }
             rows.extend(in_full_command(&command, width));
             told.extend(field_in(self.input, COMMAND));
         } else if let Some(edit) = edit {
             let path = text_in(self.input, PATH);
             if path.as_deref() != Some(title) && !title.is_empty() {
-                rows.extend(in_full(title, Style::new(), width));
+                let is_given = self.is_given(title);
+                rows.extend(given_in_full(title, is_given, Style::new(), width));
             }
             let path = path.map(|path| in_full(&path, bold, width));
             rows.extend(path.into_iter().flatten());
@@ -405,7 +421,8 @@ impl Call<'_> {
         } else {
             rows.extend(in_full(&self.name(), bold, width));
             if !self.is_name(title) {
-                rows.extend(in_full(title, Style::new(), width));
+                let is_given = self.is_given(title);
+                rows.extend(given_in_full(title, is_given, Style::new(), width));
             }
         }
         match self.input {
@@ -515,10 +532,11 @@ fn quoted(word: &str) -> Cow<'_, str> {
     format!("'{}'", word.replace('\'', "'\\''")).into()
 }
 
-/// What a call is about, after a verb.
-fn labelled(verb: &str, about: &str, width: usize) -> Row {
+/// What a call is about, after a verb. If the call was given it, all of it can be one web address.
+fn labelled(verb: &str, about: &str, is_given: bool, width: usize) -> Row {
     let verb = format!("{verb} ").dim();
     let room = width.saturating_sub(verb.width());
+    let cut = if is_given { cut_address } else { cut };
     cut(&exact(about), Style::new(), room).after(verb)
 }
 
@@ -543,8 +561,23 @@ fn mcp_tool<'a>(name: &'a str, input: &'a Value) -> Option<(&'a str, &'a str)> {
 
 /// A field of a tool's input, after its name.
 fn field(name: &str, value: &Value, width: usize) -> Vec<Row> {
+    let piece = piece_of(FETCHED.contains(&name) || SOUGHT.contains(&name));
     let name = Piece::exact(&format!("{name}: "), Style::new().dim());
-    wrapped(&[name, Piece::exact(&shown(value), Style::new())], width)
+    wrapped(&[name, piece(&shown(value), Style::new())], width)
+}
+
+/// How to show all of a text, which the call was given or which says something about it.
+fn piece_of(is_given: bool) -> fn(&str, Style) -> Piece {
+    if is_given {
+        Piece::address
+    } else {
+        Piece::exact
+    }
+}
+
+/// All of `text` as rows, like [`piece_of`] shows it.
+fn given_in_full(text: &str, is_given: bool, style: Style, width: usize) -> Vec<Row> {
+    wrapped(&[piece_of(is_given)(text, style)], width)
 }
 
 fn shown(value: &Value) -> String {
@@ -697,4 +730,57 @@ fn compared(old: &str, new: &str) -> Vec<Change> {
         }
     }
     changes
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use stead_protocol::thread_log::{ItemStatus, ToolKind};
+
+    use super::{Call, Detail, Row, tool_call};
+
+    #[test]
+    fn what_a_tool_is_given_links_as_a_whole() {
+        let links = |rows: &[Row]| -> Vec<String> {
+            let links = rows.iter().flat_map(|row| &row.links);
+            links.map(|link| link.url().to_owned()).collect()
+        };
+        let url = "https://a.dev/東京（区）";
+        let fetch = json!({ "url": url });
+        // Codex's web search opens a page or looks for something.
+        let opened = json!({ "type": "open_page", "url": url });
+        let sought = json!({ "type": "search", "query": url });
+        let edit = json!({ "url": url, "old_string": "a", "new_string": "b" });
+        // A title can be the address, or say something else.
+        let calls = [
+            ("WebFetch", ToolKind::Read, &fetch, url),
+            ("WebFetch", ToolKind::Read, &fetch, "Fetch the page"),
+            ("web_search", ToolKind::Search, &opened, url),
+            ("web_search", ToolKind::Search, &sought, url),
+            ("web_search", ToolKind::Search, &sought, "Search the web"),
+            ("browser_open", ToolKind::Other, &fetch, url),
+            ("edit_page", ToolKind::Edit, &edit, url),
+        ];
+        for (tool_name, tool_kind, input, title) in calls {
+            let call = Call {
+                tool_name,
+                tool_kind,
+                input,
+                title,
+            };
+            let row = tool_call(call, "", ItemStatus::Completed, Detail::Row, 60);
+            assert_eq!(links(&row), [url], "{tool_name} {title}");
+            assert_eq!(links(&call.detail(60)), [url], "{tool_name} {title}");
+        }
+        // Text that a tool returns is text like any other.
+        let call = Call {
+            tool_name: "WebFetch",
+            tool_kind: ToolKind::Read,
+            input: &fetch,
+            title: url,
+        };
+        let said = "https://a.dev/x，然后继续";
+        let rows = tool_call(call, said, ItemStatus::Completed, Detail::Output(1), 60);
+        assert_eq!(links(&rows), [url, "https://a.dev/x"]);
+    }
 }
