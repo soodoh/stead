@@ -49,12 +49,11 @@ fn claude() -> String {
 
 fn pi() -> String {
     let launch = HeadlessLaunchRequest::new_session("/work").with_state_dir("/state");
-    let question = json!({"type": "extension_ui_request", "id": "d1", "method": "input",
-        "title": "Name?"});
+    let question = |id: &str| json!({"type": "extension_ui_request", "id": id, "method": "input", "title": "Name?"});
     check_adapter(Entry {
         adapter: PiAdapter::new(launch.session.clone()),
         launch,
-        opening: &[(Capability::Questions, vec![question])],
+        opening: &[(Capability::Questions, vec![question("d1"), question("d2")])],
     })
 }
 
