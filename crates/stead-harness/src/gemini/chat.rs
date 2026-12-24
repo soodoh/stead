@@ -245,10 +245,14 @@ impl Chat {
             Some(_) => id,
         };
         let from = self.order.iter().position(|known| known == from);
+        let mut is_sent = false;
         for id in &self.order[from.unwrap_or_default()..] {
-            if let Some(entry) = self.entries.get_mut(id)
-                && entry.is_told()
-            {
+            let Some(entry) = self.entries.get_mut(id) else {
+                continue;
+            };
+            // `id` can name what was only shown to the user before the message that goes.
+            is_sent |= !events::is_for_user_only(&entry.message);
+            if is_sent && entry.is_told() {
                 entry.place = Place::TakenBack;
             }
         }

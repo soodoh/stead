@@ -53,6 +53,12 @@ git_sha: string, };
 export type CheckpointRef = string;
 
 /**
+ * The id of a [`QuestionChoice`], unique within its prompt. Labels can repeat, so this is
+ * what an answer names a choice by.
+ */
+export type ChoiceId = string;
+
+/**
  * What kind of client sent a [`Hello`].
  */
 export type ClientKind = "stead" | "web" | "other";
@@ -419,7 +425,15 @@ request_id: HarnessRequestId,
  * What it asks. A Harness can ask several things at once, which are answered
  * together.
  */
-prompts: Array<QuestionPrompt>, } | { "type": "plan", 
+prompts: Array<QuestionPrompt>, 
+/**
+ * Whether the agent waits for the answer before it goes on. Absent means it does.
+ *
+ * Only a blocking question makes the Thread `waiting_on_user` and makes Steady refuse a
+ * steer. No Harness Stead drives yet sends `false`: it is reserved for native Codex,
+ * which can ask while it keeps working.
+ */
+blocking: boolean, } | { "type": "plan", 
 /**
  * The latest plan, as Markdown.
  */
@@ -655,24 +669,47 @@ export type ProfileSlug = string;
 export type ProfileSwitch = "native" | "handoff";
 
 /**
- * The answer to one [`QuestionPrompt`].
+ * The answer to one [`QuestionPrompt`]. One with no choices and no text skips the prompt.
  */
 export type PromptAnswer = { 
 /**
- * The labels of the choices picked.
+ * The prompt this answers.
  */
-choices: Array<string>, 
+prompt_id: PromptId, 
 /**
- * The answer the user typed instead of picking a choice, or beside the ones picked.
+ * The choices picked.
+ */
+choices: Array<ChoiceId>, 
+/**
+ * The answer typed instead of picking a choice, or beside the ones picked, where
+ * [`QuestionPrompt::free_text`] allows it.
  */
 other?: string | null, };
+
+/**
+ * The answer that a [`QuestionPrompt`] starts from.
+ */
+export type PromptDefault = { "type": "text", 
+/**
+ * The text.
+ */
+text: string, } | { "type": "choices", 
+/**
+ * The choices.
+ */
+choices: Array<ChoiceId>, };
+
+/**
+ * The id of a [`QuestionPrompt`], unique within its question.
+ */
+export type PromptId = string;
 
 /**
  * The answer to an [`ItemKind::Question`].
  */
 export type QuestionAnswer = { "type": "answered", 
 /**
- * The answer to each of the question's prompts, in the same order.
+ * One answer to each of the question's prompts.
  */
 answers: Array<PromptAnswer>, } | { "type": "dismissed" } | { "type": "cancelled" };
 
@@ -681,18 +718,30 @@ answers: Array<PromptAnswer>, } | { "type": "dismissed" } | { "type": "cancelled
  */
 export type QuestionChoice = { 
 /**
- * The answer, which names it among the prompt's choices.
+ * The id to answer with.
+ */
+id: ChoiceId, 
+/**
+ * The answer as the user reads it. Two choices of a prompt can have the same label.
  */
 label: string, 
 /**
  * What picking it means, if the Harness says.
  */
-description?: string | null, };
+description?: string | null, 
+/**
+ * What picking it would give, such as a mockup or some code, as Markdown.
+ */
+preview?: string | null, };
 
 /**
- * One thing an [`ItemKind::Question`] asks. The user can always type an answer of their own.
+ * One thing an [`ItemKind::Question`] asks.
  */
 export type QuestionPrompt = { 
+/**
+ * The id to answer with.
+ */
+id: PromptId, 
 /**
  * A few words that say what it is about, if the Harness gives any.
  */
@@ -708,7 +757,29 @@ choices: Array<QuestionChoice>,
 /**
  * Whether the user may pick more than one choice.
  */
-multi_select: boolean, };
+multi_select: boolean, 
+/**
+ * Whether the user may type an answer of their own. Some Harnesses only take a choice.
+ */
+free_text: boolean, 
+/**
+ * Whether the prompt can't be skipped.
+ */
+required: boolean, 
+/**
+ * The answer to start from, if the Harness gives one. It is no answer until the user
+ * sends it.
+ */
+default?: PromptDefault | null, 
+/**
+ * The fewest choices an answer that picks any can have, if there is a limit.
+ */
+min_choices?: number | null, 
+/**
+ * The most choices an answer can have, if there is a limit. Without
+ * [`multi_select`](Self::multi_select) it is 1 in any case.
+ */
+max_choices?: number | null, };
 
 /**
  * Why the server refused a [`Hello`].
@@ -834,9 +905,14 @@ export type Resolution = {
 answer: JsonValue, 
 /**
  * The Device that answered, or `None` when the answer came over the Unix socket or SSH,
- * which need no Device, or when nobody answered.
+ * which need no Device, when a Thread answered, or when nobody did.
  */
-device_id?: DeviceId | null, };
+device_id?: DeviceId | null, 
+/**
+ * The Thread that answered, if one did instead of the user: a parent can answer the
+ * question of its Delegated thread. A Thread never answers an approval request.
+ */
+thread_id?: ThreadId | null, };
 
 /**
  * The server's answer to a [`Request`].
@@ -1014,8 +1090,9 @@ export type TabId = string;
 export type TerminalId = string;
 
 /**
- * A Terminal's size changed, so the View starts over from a fresh snapshot, whose bytes
- * follow in binary frames.
+ * The View starts over from a fresh snapshot, whose bytes follow in binary frames. Either the
+ * Terminal's size changed, or the client fell behind and the server dropped output, in which
+ * case the size can be the same as before.
  */
 export type TerminalResync = { 
 /**

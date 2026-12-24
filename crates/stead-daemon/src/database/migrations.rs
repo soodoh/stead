@@ -220,6 +220,27 @@ pub const MIGRATIONS: &[&str] = &[
         )
     ) FROM added;
 ",
+    "
+    -- The Environment index's records as they are now. A value is its JSON.
+    CREATE TABLE index_records (
+        kind TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (kind, key)
+    ) STRICT;
+
+    -- The changes that made them so, for a client to resume through. The old ones go, but the
+    -- last one always stays: the next takes the seq after it.
+    CREATE TABLE index_changes (
+        seq INTEGER PRIMARY KEY,
+        -- Unix time in milliseconds.
+        recorded_at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        key TEXT NOT NULL,
+        -- The record's new value, as JSON, or NULL when the record was removed.
+        value TEXT
+    ) STRICT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

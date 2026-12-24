@@ -1070,6 +1070,39 @@ fn what_gemini_shows_survives_that_it_writes_its_history_again() {
 }
 
 #[test]
+fn a_command_before_a_request_that_was_taken_back_is_still_told() {
+    // The notice and the call were never sent, so they are removed along with the prompt.
+    for rollback in rollbacks(&["3", "4", "5"]) {
+        let home = Home::new();
+        let mut own = at("10:05:01", gemini("4", ""));
+        own["toolCalls"] = json!([slash_command_call("save_memory", json!({}))]);
+        home.log(
+            "work/chats/session-a.jsonl",
+            &[
+                header("a"),
+                user("1", "go"),
+                gemini("2", "done"),
+                shown_line("3", "info", "Attempting to save to memory: \"x\""),
+                own,
+                at("10:06:00", user("5", "more")),
+                rollback.clone(),
+                shown_line("6", "error", "[API Error: quota]"),
+            ],
+        );
+
+        let events = home.read("a");
+
+        assert_eq!(said(&events), ["user go", "gemini done"], "{rollback}");
+        assert_eq!(outcomes(&events), [TurnOutcome::Completed], "{rollback}");
+        let found = lines(&events);
+        assert!(
+            found.contains(&r#"call save_memory Other "save_memory""#.to_owned()),
+            "{rollback}: {found:#?}"
+        );
+    }
+}
+
+#[test]
 fn a_new_order_leaves_what_was_taken_back_where_it_was() {
     let home = Home::new();
     home.log(
@@ -1274,7 +1307,7 @@ fn thoughts_attachments_and_what_the_user_typed_are_read() {
         lines(&home.read("a"))[..4],
         [
             "turn_started",
-            r#"user [{"type":"text","text":"/review"},{"type":"attachment","attachment":{"type":"native","media_type":"image/png","block":{"inlineData":{"data":"AA==","mimeType":"image/png"}}}}]"#,
+            r#"user [{"type":"text","text":"/review"},{"type":"attachment","attachment":{"type":"native","media_type":"image/png","block":{"inlineData":{"mimeType":"image/png","data":"AA=="}}}}]"#,
             "reasoning_started",
             r#"reasoning "**Plan** look first""#,
         ]

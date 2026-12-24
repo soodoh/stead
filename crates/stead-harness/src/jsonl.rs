@@ -1,4 +1,4 @@
-//! JSON lines, which Claude and pi speak over their stdio: splitting output into lines, keeping
+//! JSON lines, which Harnesses speak over their stdio: splitting output into lines, keeping
 //! the unfinished one across reads and restarts, and parsing and writing them.
 
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,11 @@ fn replace_lone_surrogates(line: &[u8]) -> Vec<u8> {
     fixed
 }
 
-/// One JSON line for a Harness's stdin.
+/// One JSON line for a Harness's stdin. Its keys are sorted, as in the recorded transcripts,
+/// which `serde_json` does by itself only without its `preserve_order` feature. The ACP crate
+/// turns that on.
 pub(crate) fn line(message: &Value) -> Vec<u8> {
+    let mut message = message.clone();
+    message.sort_all_objects();
     format!("{message}\n").into_bytes()
 }

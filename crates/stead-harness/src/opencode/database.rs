@@ -97,6 +97,27 @@ pub(super) struct Assistant {
     /// When the last call ended that failed with 1.x's words for one the user turned down.
     /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
     pub(super) turned_down_at: Option<i64>,
+    /// Set on a step that 2.x imported from 1.x with a call the user turned down.
+    pub(super) imported_stop: Option<ImportedStop>,
+}
+
+/// What says when such an imported step ended.
+#[derive(Clone, Copy)]
+pub(super) enum ImportedStop {
+    /// `completed_at`, taken from 1.x's row.
+    ByStep,
+    /// `turned_down_at`: without 1.x's row, `completed_at` is 2.x's date, which can be late.
+    ByCall,
+}
+
+impl Assistant {
+    /// When an imported step that the user stopped ended.
+    pub(super) fn imported_stop_at(&self) -> Option<i64> {
+        match self.imported_stop? {
+            ImportedStop::ByStep => self.completed_at,
+            ImportedStop::ByCall => self.turned_down_at,
+        }
+    }
 }
 
 pub(super) struct Failure {
@@ -337,6 +358,12 @@ impl<'a> Database<'a> {
             parts.push(data);
         }
 
+        let v1_step_ends = if session.is_v1 {
+            BTreeMap::new()
+        } else {
+            self.v1_step_ends(session)?
+        };
+
         let rows = self.rows(messages, params![session.id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -357,13 +384,23 @@ impl<'a> Database<'a> {
                 serde_json::from_str::<Value>(text)
                     .map_err(|error| undecodable(format!("message {id} isn't JSON: {error}")))
             };
-            let data = json(&data)?;
+            let mut data = json(&data)?;
+            // Only an imported step has a row in both, and 2.x's date for its end can be late.
+            if kind.as_deref() == Some("assistant")
+                && let Some(&ended) = v1_step_ends.get(&id)
+                && let Some(completed) = data.pointer_mut("/time/completed")
+            {
+                *completed = ended.into();
+            }
             let parts = parts
                 .iter()
                 .map(|part| json(part))
                 .collect::<Result<Vec<_>, _>>()?;
             let (seq, body) = match kind {
-                Some(kind) => (seq, v2_body(kind, data, parts)),
+                Some(kind) => (
+                    seq,
+                    v2_body(kind, data, parts, v1_step_ends.contains_key(&id)),
+                ),
                 None => (index, v1_body(data, parts)),
             };
             messages.push(Message {
@@ -375,6 +412,29 @@ impl<'a> Database<'a> {
             });
         }
         Ok(messages)
+    }
+
+    /// When 1.x saw each step of an imported session end, by message id. 2.x keeps 1.x's rows,
+    /// and its import dates a step's end from when its row was last written instead, which for a
+    /// copy that a 1.x fork made is when it forked.
+    fn v1_step_ends(&self, session: &Session) -> Result<BTreeMap<String, i64>, ReaderError> {
+        if !self.has_v1 {
+            return Ok(BTreeMap::new());
+        }
+        let ends = self.rows(
+            "SELECT id, CASE WHEN json_valid(data) THEN data ->> '$.time.completed' END \
+             FROM message WHERE session_id = ?1",
+            params![session.id],
+            |row| {
+                // What isn't a time leaves 2.x's date to stand.
+                let ended = row.get_ref(1)?.as_i64().ok();
+                Ok((row.get::<_, String>(0)?, ended))
+            },
+        )?;
+        Ok(ends
+            .into_iter()
+            .filter_map(|(id, ended)| Some((id, ended?)))
+            .collect())
     }
 
     /// The place of a message in its 2.x session, if the session still has it.
@@ -546,7 +606,15 @@ fn assistant(step: Assistant) -> Body {
     Body::Assistant(step)
 }
 
-fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
+/// Whether text that opencode added, a part or a row, is how 1.x words the report of its `task`
+/// tool.
+fn is_task_report(added: &Value) -> bool {
+    added["text"]
+        .as_str()
+        .is_some_and(|text| text.starts_with("<task id="))
+}
+
+fn v2_body(kind: String, data: Value, parts: Vec<Value>, dated_by_1x: bool) -> Body {
     #[derive(Deserialize)]
     struct User {
         text: String,
@@ -606,11 +674,20 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
             "assistant" => {
                 let step: Step = decode(&kind, &data)?;
                 let parts: Vec<Part> = parts.into_iter().chain(step.content).map(v2_part).collect();
+                // A step 2.x imported from 1.x keeps its calls' errors, and no marker ends its
+                // Turn. 2.x keeps 1.x's words for a dismissed question in its own steps, which it
+                // fails and follows with a marker.
+                let turned_down_at = turned_down_at(&data, &parts);
+                // 2.x gives a step of its own that it stops an error, and its import adds none.
+                let imported_stop =
+                    (turned_down_at.is_some() && step.error.is_none()).then_some(if dated_by_1x {
+                        ImportedStop::ByStep
+                    } else {
+                        ImportedStop::ByCall
+                    });
                 let step = Assistant {
-                    // A step 2.x imported from 1.x keeps its calls' errors, and no marker ends
-                    // its Turn. 2.x keeps 1.x's words for a dismissed question in its own
-                    // steps, which it fails and follows with a marker.
-                    turned_down_at: turned_down_at(&data, &parts),
+                    turned_down_at,
+                    imported_stop,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
@@ -648,6 +725,10 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
                     },
                 })
             }
+            // How 2.x's import keeps a 1.x report. 2.x words its own otherwise. The import also
+            // puts the added text of a prompt in such a row, after the prompt's, where a report
+            // splits nothing.
+            "synthetic" if is_task_report(&data) => Body::Report,
             // Written by opencode itself, or about its own settings.
             "agent-switched" | "compaction" | "location-switched" | "skill" | "synthetic"
             | "system" => Body::Quiet,
@@ -663,6 +744,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
 fn v2_part(part: Value) -> Part {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
+    #[expect(clippy::large_enum_variant, reason = "it is taken apart at once")]
     enum Wire {
         Text {
             text: String,
@@ -758,11 +840,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 match part["type"].as_str() {
                     Some("text") if !added => texts.extend(part["text"].as_str()),
                     Some("file") => files.push(part.clone()),
-                    // How opencode words the report of its `task` tool.
-                    Some("text") if part["synthetic"] == true => {
-                        let text = part["text"].as_str();
-                        is_report |= text.is_some_and(|text| text.starts_with("<task id="));
-                    }
+                    Some("text") if part["synthetic"] == true => is_report |= is_task_report(part),
                     _ => {}
                 }
             }
@@ -777,6 +855,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
                 let step = Assistant {
                     turned_down_at: turned_down_at(&data, &parts),
+                    imported_stop: None,
                     parts,
                     completed_at: completed_at(&data),
                     finish: step.finish,
@@ -808,7 +887,8 @@ fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
     ];
     let completed = completed_at(data)?;
     // 2.x's import dates the step's end from when its row was last written, which can be long
-    // after the call's. So the step's end only stands in for a call that records none.
+    // after the call's, and a 2.x fork's copy of the step keeps that date. So the step's end only
+    // stands in for a call that records none.
     parts
         .iter()
         .filter_map(|part| match part {
