@@ -1963,7 +1963,9 @@ fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
     // A rejected call shows that a step without an error was imported, also without 1.x's row.
     let turned_down =
         [true, false].map(|kept| (None, rejected.clone(), kept, TurnOutcome::Interrupted));
-    for (kind, content, kept, outcome) in errored.chain(turned_down) {
+    // So is one that was cut off, which only 1.x's row shows to have been imported.
+    let cut_off = (None, json!([]), true, TurnOutcome::Interrupted);
+    for (kind, content, kept, outcome) in errored.chain(turned_down).chain([cut_off]) {
         // Alone, or with prompts sent while the step ran.
         for sent in [&["first"][..], &["first", "meanwhile", "also"]] {
             for marker in [
@@ -1974,8 +1976,10 @@ fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
                 let home = Home::recorded(V2);
                 let (main, _) = home.main_and_child();
                 let before = home.read(&main).len();
+                // Neither an error nor a call that failed.
+                let is_cut_off = kind.is_none() && content == json!([]);
                 if kept {
-                    let finish = kind.is_none().then_some("tool-calls");
+                    let finish = (kind.is_none() && !is_cut_off).then_some("tool-calls");
                     keep_in_1x(
                         &home,
                         &main,
@@ -1989,6 +1993,11 @@ fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
                 say_in_2x(&home, &main, sent[0], time);
                 if let Some(kind) = kind {
                     add_errored_step(&home, &main, "stopped", time + 1, time + 40, kind, &content);
+                } else if is_cut_off {
+                    let step = json!({
+                        "time": {"created": time + 1, "completed": time + 40}, "content": content,
+                    });
+                    add_to_2x(&home, &main, "stopped", "assistant", time + 1, &step);
                 } else {
                     import_a_failed_call(&home, &main, "stopped", time + 1, time + 40, REJECTED);
                 }
@@ -2253,6 +2262,335 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
     }
 }
 
+#[test]
+fn an_imported_turn_that_the_user_stopped_during_a_retry_wait_ends_at_the_next_prompt() {
+    let time = 1_798_100_000_000_i64;
+    // Without 1.x's row, nothing says that the step was imported, and it reads as 2.x's own.
+    for kept in [true, false] {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        if kept {
+            keep_in_1x(&home, &main, "stopped", time + 1, None, time + 5, time + 60);
+        }
+        say_in_2x(&home, &main, "first", time);
+        let step = json!({"time": {"created": time + 1, "completed": time + 60}, "content": []});
+        add_to_2x(&home, &main, "stopped", "assistant", time + 1, &step);
+        say_in_2x(&home, &main, "next", time + 10);
+        answer_in_2x(&home, &main, "answer", time + 11);
+
+        let events = home.read(&main);
+        let (turns, ended) = if kept {
+            (
+                vec![vec!["first"], vec!["next"]],
+                vec![TurnOutcome::Interrupted, TurnOutcome::Completed],
+            )
+        } else {
+            (vec![vec!["first", "next"]], vec![TurnOutcome::Completed])
+        };
+        assert_eq!(prompts_by_turn(&events[before..]), turns, "kept: {kept}");
+        assert_eq!(outcomes(&events[before..]), ended, "kept: {kept}");
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn an_imported_step_that_only_called_the_shell_before_the_user_stopped_a_retry_wait_is_no_command()
+{
+    let time = 1_798_100_000_000_i64;
+    // What the call is left with, in 1.x's rows and in 2.x's, by whether it was over when the user
+    // stopped.
+    for (state, imported) in [
+        (
+            json!({"status": "completed", "input": {"command": "ls"}, "output": "notes.txt"}),
+            json!({
+                "status": "completed", "input": {"command": "ls"},
+                "content": [{"type": "text", "text": "notes.txt"}],
+            }),
+        ),
+        (
+            json!({"status": "error", "input": {"command": "ls"}, "error": "Tool execution aborted"}),
+            json!({
+                "status": "error", "input": {"command": "ls"},
+                "error": {"type": "tool.execution", "message": "Tool execution aborted"},
+            }),
+        ),
+    ] {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        keep_in_1x(&home, &main, "stopped", time + 1, None, time + 5, time + 60);
+        // A step of the model's starts with `step-start`, which the import leaves out.
+        let start = json!({"type": "step-start"});
+        let call = json!({"type": "tool", "tool": "bash", "callID": "call_cut", "state": state});
+        home.execute(&format!(
+            "DELETE FROM part WHERE message_id = 'msg_stopped'; \
+             INSERT INTO part VALUES \
+             ('prt_stopped_0', 'msg_stopped', '{main}', {time}, {time}, '{start}'), \
+             ('prt_stopped_1', 'msg_stopped', '{main}', {time}, {time}, '{call}')"
+        ));
+        say_in_2x(&home, &main, "first", time);
+        let step = json!({
+            "time": {"created": time + 1, "completed": time + 60},
+            "content": [{
+                "type": "tool", "id": "call_cut", "name": "bash", "state": imported,
+                "time": {"created": time + 1, "completed": time + 3},
+            }],
+        });
+        add_to_2x(&home, &main, "stopped", "assistant", time + 1, &step);
+
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), [TurnOutcome::Interrupted]);
+        check_home(&home.reader());
+
+        say_in_2x(&home, &main, "next", time + 10);
+        answer_in_2x(&home, &main, "answer", time + 11);
+        let events = home.read(&main);
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            [vec!["first"], vec!["next"]]
+        );
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Interrupted, TurnOutcome::Completed]
+        );
+        check_home(&home.reader());
+    }
+}
+
+/// Adds 1.x's rows of a compaction that opencode started after a step overflowed the context:
+/// the request with an `overflow` part, made at `time`, and its summary step, made a moment later,
+/// which ended with `finish` and an error named `error`. For an import, adds what 2.x keeps of
+/// them too: no summary step, and the request as a `compaction` row unless that step failed.
+fn overflow_compaction(
+    home: &Home,
+    session: &NativeSessionId,
+    time: i64,
+    finish: Option<&str>,
+    error: Option<&str>,
+    layout: Layout,
+) {
+    let part = json!({"type": "compaction", "auto": true, "overflow": true});
+    send_part_in_1x(home, session, "compact", time, &part);
+    summarize_in_1x(
+        home,
+        session,
+        ("summary", "compact"),
+        time + 1,
+        finish,
+        error,
+    );
+    if layout == Layout::Imported && error.is_none() {
+        let compaction = json!({"time": {"created": time}});
+        add_to_2x(home, session, "compact", "compaction", time, &compaction);
+    }
+}
+
+#[test]
+fn an_imported_context_overflow_and_the_replay_of_its_prompt_stay_in_one_turn() {
+    let time = 1_798_100_000_000_i64;
+    // With and without a prompt sent while the step ran, which the compaction then replays.
+    for sent_meanwhile in [false, true] {
+        let home = Home::recorded(V2);
+        let (main, _) = home.main_and_child();
+        let before = home.read(&main).len();
+        keep_in_1x(
+            &home,
+            &main,
+            "overflowed",
+            time + 1,
+            None,
+            time + 5,
+            time + 60,
+        );
+        say_in_2x(&home, &main, "first", time);
+        let step = json!({"time": {"created": time + 1, "completed": time + 60}, "content": []});
+        add_to_2x(&home, &main, "overflowed", "assistant", time + 1, &step);
+        let mut prompts = vec!["first"];
+        if sent_meanwhile {
+            say_in_both(&home, &main, "meanwhile", time + 2);
+            prompts.push("meanwhile");
+        }
+        let finish = Some("stop");
+        overflow_compaction(&home, &main, time + 10, finish, None, Layout::Imported);
+        say_in_both(&home, &main, "replayed", time + 13);
+        answer_in_both(&home, &main, "answer", time + 14);
+        prompts.push("replayed");
+
+        let events = home.read(&main);
+        assert_eq!(prompts_by_turn(&events[before..]), [prompts]);
+        assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+        check_home(&home.reader());
+    }
+}
+
+/// A history whose first step overflowed the context, at `time`, and was over at `time + 5`.
+fn overflowed_home(layout: Layout, time: i64) -> (Home, NativeSessionId) {
+    let (home, main) = match layout {
+        Layout::V1 => {
+            let home = Home::recorded(V1);
+            let (main, _) = home.main_and_child();
+            (home, main)
+        }
+        Layout::Imported => imported_home(),
+    };
+    end_without_finish_in_1x(&home, &main, "overflowed", time + 1);
+    match layout {
+        Layout::V1 => say_in_1x(&home, &main, "first", time, &json!({"role": "user"})),
+        Layout::Imported => {
+            say_in_both(&home, &main, "first", time);
+            // The import dates the step's end from when 1.x last wrote its row.
+            let step =
+                json!({"time": {"created": time + 1, "completed": time + 90}, "content": []});
+            add_to_2x(&home, &main, "overflowed", "assistant", time + 1, &step);
+        }
+    }
+    (home, main)
+}
+
+/// The Turns of the history that `overflowed_home` starts, once `next` has been sent and answered
+/// if `answered`.
+fn turns_after_overflow(
+    home: &Home,
+    session: &NativeSessionId,
+    time: i64,
+    answered: bool,
+    layout: Layout,
+) -> String {
+    if answered {
+        match layout {
+            Layout::V1 => {
+                say_in_1x(home, session, "next", time + 70, &json!({"role": "user"}));
+                answer_in_1x(home, session, "answer", time + 71);
+            }
+            Layout::Imported => {
+                say_in_both(home, session, "next", time + 70);
+                answer_in_both(home, session, "answer", time + 71);
+            }
+        }
+    }
+    if layout == Layout::V1 {
+        set_1x_updated(home, time);
+    }
+    turns_from(&check_session(&home.reader(), session), "first")
+}
+
+/// A compaction that never wrote its summary explains no step: the run stopped there, when its
+/// summary step ended and as that one did. So the Turn holds what was sent while it ran, and ends
+/// as it does in 1.x's own layout, though the import leaves the summary step out.
+#[test]
+fn an_imported_context_overflow_whose_compaction_wrote_no_summary_ends_as_the_compaction_did() {
+    let time = now();
+    for (error, outcome) in unwritten_summaries() {
+        let outcome = match outcome {
+            TurnOutcome::Failed { .. } => "failed",
+            _ => "interrupted",
+        };
+        // Nothing, or what was sent while the compaction ran, and the prompts its Turn then has.
+        for (sent, prompts) in [
+            (None, "first"),
+            (Some(Next::Prompt), "first meanwhile"),
+            (Some(Next::Report), "first"),
+            (Some(Next::Command), "first"),
+        ] {
+            for answered in [true, false] {
+                for layout in [Layout::V1, Layout::Imported] {
+                    let case = format!("{error:?}, {sent:?}, answered: {answered}, {layout:?}");
+                    println!("{case}");
+                    let (home, main) = overflowed_home(layout, time);
+                    overflow_compaction(&home, &main, time + 10, None, error, layout);
+                    // The summary step takes a while.
+                    home.execute(&format!(
+                        "UPDATE message SET data = json_set(data, '$.time.completed', {}) \
+                             WHERE id = 'msg_summary'",
+                        time + 60
+                    ));
+                    match sent {
+                        None => {}
+                        Some(Next::Prompt) if layout == Layout::Imported => {
+                            say_in_both(&home, &main, "meanwhile", time + 20);
+                        }
+                        Some(Next::Prompt) => {
+                            let user = json!({"role": "user"});
+                            say_in_1x(&home, &main, "meanwhile", time + 20, &user);
+                        }
+                        Some(Next::Report) => {
+                            report_in_1x(&home, &main, "report", time + 20);
+                            if layout == Layout::Imported {
+                                add_synthetic_to_2x(&home, &main, "report", time + 20, REPORT);
+                            }
+                        }
+                        Some(Next::Command) => command_in_1x(&home, &main, "command", time + 20),
+                    }
+
+                    let read = turns_after_overflow(&home, &main, time, answered, layout);
+                    let mut expected = format!("{prompts}: {outcome}");
+                    if answered {
+                        expected.push_str(" | next: completed");
+                    }
+                    assert_eq!(read, expected, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Without a summary step that ended, nothing says when the compaction did, so the Turn ends where
+/// the step that overflowed did.
+#[test]
+fn an_imported_context_overflow_whose_compaction_never_ended_ends_at_its_step() {
+    let time = now();
+    for has_summary in [false, true] {
+        let (home, main) = overflowed_home(Layout::Imported, time);
+        let part = json!({"type": "compaction", "auto": true, "overflow": true});
+        send_part_in_1x(&home, &main, "compact", time + 10, &part);
+        if has_summary {
+            let summary = json!({
+                "role": "assistant", "parentID": "msg_compact", "summary": true,
+                "time": {"created": time + 11},
+            });
+            say_in_1x(&home, &main, "summary", time + 11, &summary);
+        }
+
+        let read = turns_after_overflow(&home, &main, time, true, Layout::Imported);
+        assert_eq!(
+            read, "first: interrupted | next: completed",
+            "{has_summary}"
+        );
+    }
+}
+
+/// A `!command` has no `step-start` in 1.x's rows, which is what tells it from a step of the
+/// model's that was cut off.
+#[test]
+fn a_shell_command_2x_imported_with_its_1x_rows_reads_outside_any_turn() {
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    run_a_1x_command(&home, &main, time);
+    let text = "The following tool was executed by the user";
+    add_synthetic_to_2x(&home, &main, "cmd", time, text);
+    let step = json!({
+        "time": {"created": time, "completed": time},
+        "content": [{
+            "type": "tool", "id": "call_ran", "name": "bash",
+            "state": {
+                "status": "completed", "input": {"command": "ls"},
+                "content": [{"type": "text", "text": "notes.txt"}],
+            },
+        }],
+    });
+    add_to_2x(&home, &main, "ran", "assistant", time + 1, &step);
+
+    let events = home.read(&main);
+    assert_eq!(
+        shape(&events[before..]),
+        ["tool_call_started", "tool_call_finished"]
+    );
+    assert_tells_the_command(&events);
+    check_home(&home.reader());
+}
+
 /// A `synthetic` row that 2.x imported from 1.x: text that opencode added by itself.
 fn add_synthetic_to_2x(home: &Home, session: &NativeSessionId, id: &str, time: i64, text: &str) {
     let row = json!({"text": text, "time": {"created": time}});
@@ -2395,6 +2733,27 @@ fn summarize_in_both(home: &Home, session: &NativeSessionId, time: i64) {
     add_synthetic_to_2x(home, session, "summarize", time, SUMMARIZE);
 }
 
+/// Reverts a 2.x session back to the message `msg_{id}`. 2.x first only stages that, and commits it
+/// at the next prompt, which deletes its own rows and leaves 1.x's.
+fn revert_in_2x(home: &Home, session: &NativeSessionId, id: &str, revert: Revert) {
+    match revert {
+        Revert::Staged => home.execute(&format!(
+            "UPDATE session_v2 SET revert = '{{\"messageID\":\"msg_{id}\"}}' \
+             WHERE id = '{session}'"
+        )),
+        Revert::Committed => home.execute(&format!(
+            "DELETE FROM session_message WHERE session_id = '{session}' AND seq >= \
+             (SELECT seq FROM session_message WHERE id = 'msg_{id}')"
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Revert {
+    Staged,
+    Committed,
+}
+
 /// The texts of each Turn of `events`, which start at a Turn.
 fn texts_by_turn(events: &[SessionEvent]) -> Vec<Vec<&str>> {
     events
@@ -2467,7 +2826,7 @@ fn an_imported_subtask_command_that_opencode_was_interrupted_in_ends_as_interrup
 /// not come back.
 #[test]
 fn a_subtask_command_that_2x_reverted_stays_gone() {
-    for staged in [true, false] {
+    for revert in [Revert::Staged, Revert::Committed] {
         let (home, main) = imported_home();
         let before = home.read(&main).len();
         let time = 1_798_100_000_000_i64;
@@ -2479,32 +2838,24 @@ fn a_subtask_command_that_2x_reverted_stays_gone() {
         run_a_subtask_in_1x(&home, &main, "ran", time + 11, None);
         summarize_in_both(&home, &main, time + 13);
         answer_in_both(&home, &main, "reviewed", time + 14);
-        if staged {
-            home.execute(&format!(
-                "UPDATE session_v2 SET revert = '{{\"messageID\":\"msg_second\"}}' \
-                 WHERE id = '{main}'"
-            ));
-        } else {
-            home.execute(&format!(
-                "DELETE FROM session_message WHERE session_id = '{main}' AND seq >= \
-                 (SELECT seq FROM session_message WHERE id = 'msg_second')"
-            ));
+        revert_in_2x(&home, &main, "second", revert);
+        if revert == Revert::Committed {
             // What 2.x then ran itself is not in 1.x's tables.
             say_in_2x(&home, &main, "again", time + 30);
             answer_in_2x(&home, &main, "fresh", time + 31);
         }
 
         let events = home.read(&main);
-        let kept: &[&str] = if staged {
+        let kept: &[&str] = if revert == Revert::Staged {
             &["answer"]
         } else {
             &["answer", "fresh"]
         };
-        assert_eq!(texts(&events[before..]), kept, "staged: {staged}");
+        assert_eq!(texts(&events[before..]), kept, "{revert:?}");
         assert_eq!(
             outcomes(&events[before..]),
             vec![TurnOutcome::Completed; kept.len()],
-            "staged: {staged}"
+            "{revert:?}"
         );
         check_home(&home.reader());
     }
@@ -2549,7 +2900,7 @@ fn an_imported_subtask_command_that_opened_the_session_is_told() {
 fn a_revert_after_an_imported_subtask_command_keeps_it() {
     // A compaction has a row in 2.x only if it wrote its summary.
     for compacted in [None, Some(true), Some(false)] {
-        for staged in [true, false] {
+        for revert in [Revert::Staged, Revert::Committed] {
             let (home, main) = imported_home();
             let before = home.read(&main).len();
             let time = 1_798_100_000_000_i64;
@@ -2571,28 +2922,238 @@ fn a_revert_after_an_imported_subtask_command_keeps_it() {
             command_in_1x(&home, &main, "command", time + 10);
             run_a_subtask_in_1x(&home, &main, "stopped", time + 11, Some(CANCELLED));
             say_in_both(&home, &main, "next", time + 20);
-            if staged {
-                home.execute(&format!(
-                    "UPDATE session_v2 SET revert = '{{\"messageID\":\"msg_next\"}}' \
-                     WHERE id = '{main}'"
-                ));
-            } else {
-                home.execute("DELETE FROM session_message WHERE id = 'msg_next'");
-            }
+            revert_in_2x(&home, &main, "next", revert);
 
             let events = home.read(&main);
             assert_eq!(
                 outcomes(&events[before..]),
                 [TurnOutcome::Completed, TurnOutcome::Interrupted],
-                "compacted: {compacted:?}, staged: {staged}"
+                "compacted: {compacted:?}, {revert:?}"
             );
             check_home(&home.reader());
         }
     }
 }
 
+/// The Turns from the message `msg_{first}` on once a 2.x session has been reverted back to
+/// `msg_{reverted}`, after which 2.x runs the prompt `again` if the revert is committed. Checks that
+/// they are the same while `again` still runs, and that the home reads well.
+fn turns_after_revert(
+    home: &Home,
+    session: &NativeSessionId,
+    first: &str,
+    reverted: &str,
+    revert: Revert,
+    time: i64,
+) -> String {
+    revert_in_2x(home, session, reverted, revert);
+    if revert == Revert::Committed {
+        say_in_2x(home, session, "again", time);
+        // While its run goes on, the Turn before it is over all the same.
+        home.execute(&format!(
+            "UPDATE session_v2 SET time_busy = {time}, time_idle = NULL WHERE id = '{session}'"
+        ));
+        let running = turns_from(&check_session(&home.reader(), session), first);
+        answer_in_2x(home, session, "fresh", time + 1);
+        let idle = json!({"outcome": "succeeded"});
+        add_to_2x(home, session, "idle", "idle", time + 2, &idle);
+        home.execute(&format!(
+            "UPDATE session_v2 SET time_idle = {time} + 2 WHERE id = '{session}'"
+        ));
+        let done = turns_from(&check_session(&home.reader(), session), first);
+        assert_eq!(running, done.replace("again: completed", "again: open"));
+    }
+    check_home(&home.reader());
+    turns_from(&home.read(session), first)
+}
+
+/// What `turns_after_revert` gives if what the revert left of the Turn before reads as `left`.
+fn with_the_next_turn(left: &str, revert: Revert) -> String {
+    match revert {
+        Revert::Staged => left.to_owned(),
+        Revert::Committed => format!("{left} | again: completed"),
+    }
+}
+
+/// A revert can start at a prompt that was sent while a step of an earlier one's Turn ran. What it
+/// leaves of that Turn has no end of its own, and 1.x's rows still hold what followed.
+#[test]
+fn an_imported_turn_that_a_revert_in_2x_cut_short_ends_as_interrupted() {
+    let time = now() - 1000;
+    for revert in [Revert::Staged, Revert::Committed] {
+        // With and without another prompt that really joined the Turn.
+        for joined in [false, true] {
+            let (home, main) = imported_home();
+            say_in_both(&home, &main, "first", time);
+            add_last_step(
+                &home,
+                &main,
+                LastStep::CalledTool,
+                time + 1,
+                Layout::Imported,
+            );
+            if joined {
+                say_in_both(&home, &main, "joined", time + 2);
+            }
+            say_in_both(&home, &main, "meanwhile", time + 3);
+            answer_in_both(&home, &main, "answer", time + 6);
+
+            let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
+            let left = if joined {
+                "first joined: interrupted"
+            } else {
+                "first: interrupted"
+            };
+            assert_eq!(
+                read,
+                with_the_next_turn(left, revert),
+                "{revert:?}, joined: {joined}"
+            );
+        }
+    }
+}
+
+/// The import drops the command and its step, and only 1.x's rows hold them.
+#[test]
+fn an_imported_subtask_command_that_a_revert_in_2x_cut_short_ends_as_interrupted() {
+    let time = now() - 1000;
+    for revert in [Revert::Staged, Revert::Committed] {
+        let (home, main) = imported_home();
+        command_in_1x(&home, &main, "command", time);
+        run_a_subtask_in_1x(&home, &main, "ran", time + 1, None);
+        say_in_both(&home, &main, "meanwhile", time + 2);
+        summarize_in_both(&home, &main, time + 4);
+        answer_in_both(&home, &main, "reviewed", time + 5);
+
+        let read = turns_after_revert(&home, &main, "command", "meanwhile", revert, time + 100);
+        assert_eq!(
+            read,
+            with_the_next_turn("-: interrupted", revert),
+            "{revert:?}"
+        );
+    }
+}
+
+/// The compaction of an overflowed context says how its run went on or ended, unless the revert took
+/// that compaction back too.
+#[test]
+fn a_revert_in_2x_takes_back_the_compaction_of_an_imported_context_overflow() {
+    let time = now() - 1000;
+    let written = (Some("stop"), None);
+    let unwritten = unwritten_summaries().map(|(error, _)| (None, error));
+    for (finish, error) in unwritten.into_iter().chain([written]) {
+        for revert in [Revert::Staged, Revert::Committed] {
+            let (home, main) = overflowed_home(Layout::Imported, time);
+            say_in_both(&home, &main, "meanwhile", time + 2);
+            overflow_compaction(&home, &main, time + 10, finish, error, Layout::Imported);
+            if finish.is_some() {
+                say_in_both(&home, &main, "replayed", time + 13);
+                answer_in_both(&home, &main, "answer", time + 14);
+            }
+
+            let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
+            assert_eq!(
+                read,
+                with_the_next_turn("first: interrupted", revert),
+                "{finish:?}, {error:?}, {revert:?}"
+            );
+        }
+    }
+}
+
+/// Adds a Turn that 2.x ran itself: the prompt `first`, a step that called a tool, and the prompt
+/// `meanwhile`, which joined it, with its answer and the marker that ends the Turn.
+fn run_a_2x_turn(home: &Home, session: &NativeSessionId, time: i64) {
+    say_in_2x(home, session, "first", time);
+    let step = json!({
+        "finish": "tool-calls", "time": {"created": time + 1, "completed": time + 3},
+        "content": [{"type": "text", "text": "working"}],
+    });
+    add_to_2x(home, session, "last", "assistant", time + 1, &step);
+    say_in_2x(home, session, "meanwhile", time + 4);
+    answer_in_2x(home, session, "answer", time + 5);
+    let idle = json!({"outcome": "succeeded"});
+    add_to_2x(home, session, "idle", "idle", time + 6, &idle);
+}
+
+/// A revert is only staged in a session that nothing runs in, whichever opencode wrote it.
+#[test]
+fn a_turn_that_a_staged_revert_cut_short_ends_as_interrupted_in_a_history_of_either_opencode() {
+    let time = now();
+    for layout in [V1, V2] {
+        let home = Home::recorded(layout);
+        let (main, _) = home.main_and_child();
+        if layout == V1 {
+            let user = json!({"role": "user"});
+            say_in_1x(&home, &main, "first", time, &user);
+            add_last_step(&home, &main, LastStep::CalledTool, time + 1, Layout::V1);
+            say_in_1x(&home, &main, "meanwhile", time + 10, &user);
+            answer_in_1x(&home, &main, "answer", time + 11);
+            home.execute(&format!(
+                "UPDATE session SET revert = '{{\"messageID\":\"msg_meanwhile\"}}' \
+                 WHERE id = '{main}'"
+            ));
+        } else {
+            run_a_2x_turn(&home, &main, time);
+            revert_in_2x(&home, &main, "meanwhile", Revert::Staged);
+        }
+
+        let read = turns_from(&check_session(&home.reader(), &main), "first");
+        assert_eq!(read, "first: interrupted", "{layout}");
+        assert!(!is_listed_as_being_written(&home, &main), "{layout}");
+    }
+}
+
+/// Once 2.x has deleted what a revert took back from its own history, the rows left look as if the
+/// next prompt had joined the Turn. `docs/agents/harness-quirks.md` says why nothing else tells.
+#[test]
+fn a_2x_turn_that_a_committed_revert_cut_short_takes_in_the_next_prompt() {
+    let time = 1_798_100_000_000_i64;
+    let home = Home::recorded(V2);
+    let (main, _) = home.main_and_child();
+    run_a_2x_turn(&home, &main, time);
+
+    let read = turns_after_revert(
+        &home,
+        &main,
+        "first",
+        "meanwhile",
+        Revert::Committed,
+        time + 100,
+    );
+    assert_eq!(read, "first again: completed");
+}
+
 /// The import keeps a message that holds text beside its subtask, and still drops the step that
 /// called `task` for it.
+/// A step that the import dropped, and the reader gets back, can be cut off too: one that went on
+/// from a command's Subagent to call `task` again.
+#[test]
+fn a_dropped_step_stopped_during_a_retry_wait_ends_its_turn_once_2x_has_imported_it() {
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    let time = now();
+    say_in_both(&home, &main, "earlier", time - 10);
+    answer_in_both(&home, &main, "earlier_answer", time - 9);
+    command_in_1x(&home, &main, "command", time);
+    run_subtask_of_command_in_1x(&home, &main, "command", "ran", time + 1, None);
+    run_subtask_of_command_in_1x(&home, &main, "command", "again", time + 4, None);
+    home.execute("UPDATE message SET data = json_remove(data, '$.finish') WHERE id = 'msg_again'");
+    say_in_both(&home, &main, "next", time + 20);
+    answer_in_both(&home, &main, "answer", time + 21);
+
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]),
+        [
+            TurnOutcome::Completed,
+            TurnOutcome::Interrupted,
+            TurnOutcome::Completed
+        ]
+    );
+    check_home(&home.reader());
+}
+
 #[test]
 fn a_prompt_with_text_and_a_subtask_gets_back_the_step_the_import_dropped() {
     let (home, main) = imported_home();
@@ -4061,9 +4622,6 @@ enum Import {
     Same,
     /// The Turns are these.
     Reads(&'static str),
-    /// The Turns should be those of the 1.x session, but the reader doesn't tell them so yet. The
-    /// issue covers that. Its fix makes this `Same`.
-    KnownDefect(u32),
     /// There is no such import, for this reason.
     Impossible(&'static str),
 }
@@ -4152,17 +4710,17 @@ const TURN_BOUNDARIES: &[(LastStep, Next, Sent, Then, &str, Listed, Import)] = {
         (Rejected, Command, After, Answer, "first: interrupted | -: completed", Idle, Same),
         (Rejected, Command, After, Nothing, "first: interrupted | -: open", Written, Same),
         (CutOff, Prompt, During, Answer, "first next: completed", Idle, Same),
-        (CutOff, Prompt, During, Nothing, "first next: interrupted", Idle, KnownDefect(565)),
-        (CutOff, Prompt, After, Answer, "first: interrupted | next: completed", Idle, KnownDefect(565)),
-        (CutOff, Prompt, After, Nothing, "first: interrupted | next: open", Written, KnownDefect(565)),
+        (CutOff, Prompt, During, Nothing, "first next: interrupted", Idle, Same),
+        (CutOff, Prompt, After, Answer, "first: interrupted | next: completed", Idle, Same),
+        (CutOff, Prompt, After, Nothing, "first: interrupted | next: open", Written, Same),
         (CutOff, Report, During, Answer, "first: completed", Idle, Same),
-        (CutOff, Report, During, Nothing, "first: interrupted", Idle, KnownDefect(565)),
-        (CutOff, Report, After, Answer, "first: interrupted | -: completed", Idle, KnownDefect(565)),
-        (CutOff, Report, After, Nothing, "first: interrupted", Written, KnownDefect(565)),
+        (CutOff, Report, During, Nothing, "first: interrupted", Idle, Same),
+        (CutOff, Report, After, Answer, "first: interrupted | -: completed", Idle, Same),
+        (CutOff, Report, After, Nothing, "first: interrupted", Written, Same),
         (CutOff, Command, During, Answer, "first: completed", Idle, Same),
-        (CutOff, Command, During, Nothing, "first: interrupted", Idle, KnownDefect(565)),
-        (CutOff, Command, After, Answer, "first: interrupted | -: completed", Idle, KnownDefect(565)),
-        (CutOff, Command, After, Nothing, "first: interrupted | -: open", Written, KnownDefect(565)),
+        (CutOff, Command, During, Nothing, "first: interrupted", Idle, Same),
+        (CutOff, Command, After, Answer, "first: interrupted | -: completed", Idle, Same),
+        (CutOff, Command, After, Nothing, "first: interrupted | -: open", Written, Same),
         // The interrupt ends the run as an abort does.
         (CommandInterrupted, Prompt, During, Answer, "-: interrupted | next: completed", Idle, Same),
         (CommandInterrupted, Prompt, During, Nothing, "next: interrupted", Idle, Same),
@@ -4374,6 +4932,13 @@ fn add_last_step(
     }
 }
 
+/// What `events` tell from the message `msg_{id}` on, which starts a Turn, as `turns` gives it.
+fn turns_from(events: &[SessionEvent], id: &str) -> String {
+    let first = Some(Anchor::opencode_message_id(format!("msg_{id}")));
+    let from = events.iter().position(|told| told.event.anchor == first);
+    turns(&events[from.unwrap_or(events.len())..])
+}
+
 /// What `events` tell, in the notation of `TURN_BOUNDARIES`.
 fn turns(events: &[SessionEvent]) -> String {
     let mut turns: Vec<(Vec<&str>, String)> = Vec::new();
@@ -4417,13 +4982,10 @@ fn turns_end_where_opencodes_runs_do() {
     let mut wrong = Vec::new();
     for &(last, next, sent, then, expected, listed, import) in TURN_BOUNDARIES {
         for layout in [Layout::V1, Layout::Imported] {
-            let (expected, listed, known_defect) = match (layout, import) {
-                (Layout::V1, _) => (expected, listed, None),
-                (Layout::Imported, Import::Same) => (expected, Listed::Idle, None),
-                (Layout::Imported, Import::Reads(turns)) => (turns, Listed::Idle, None),
-                (Layout::Imported, Import::KnownDefect(issue)) => {
-                    (expected, Listed::Idle, Some(issue))
-                }
+            let (expected, listed) = match (layout, import) {
+                (Layout::V1, _) => (expected, listed),
+                (Layout::Imported, Import::Same) => (expected, Listed::Idle),
+                (Layout::Imported, Import::Reads(turns)) => (turns, Listed::Idle),
                 (Layout::Imported, Import::Impossible(_)) => continue,
             };
             let times = match sent {
@@ -4437,23 +4999,16 @@ fn turns_end_where_opencodes_runs_do() {
                 let (home, main) = turn_boundary_home(last, next, at, then, layout);
                 let events = check_session(&home.reader(), &main);
                 // What the recording holds comes before it.
-                let first = Some(Anchor::opencode_message_id("msg_first"));
-                let from = events.iter().position(|told| told.event.anchor == first);
-                let read = turns(&events[from.unwrap_or(events.len())..]);
+                let read = turns_from(&events, "first");
                 let read_listed = if is_listed_as_being_written(&home, &main) {
                     Listed::Written
                 } else {
                     Listed::Idle
                 };
-                let is_right = read == expected && read_listed == listed;
-                match known_defect {
-                    None if !is_right => wrong.push(format!(
+                if read != expected || read_listed != listed {
+                    wrong.push(format!(
                         "{case}:\n  expected {expected} ({listed:?})\n  read     {read} ({read_listed:?})"
-                    )),
-                    Some(issue) if is_right => wrong.push(format!(
-                        "{case}:\n  reads right now, so it is no known defect of #{issue}"
-                    )),
-                    _ => {}
+                    ));
                 }
             }
         }

@@ -20,17 +20,22 @@
 //!   answers, sent before the step ended, stays in its Turn, also once 2.x has imported it. A
 //!   2.x fork's copy of an imported step has no 1.x row, so there it starts its own Turn.
 //! - A later run of 2.x's that adds no prompt or step, such as a manual compaction, leaves the
-//!   Turn of an imported step that stopped opencode, as the two items above tell it, as it was.
+//!   Turn of an imported step that stopped opencode as it was.
 //! - A stop while 1.x waits to retry a request leaves a step with neither a `finish` nor an
 //!   error. Unless a compaction for a context overflow follows it, such a step stops opencode as
 //!   a failed one does, and its Turn ends as interrupted. A stream that ends without a finish
-//!   leaves one too, so a read made before the next step is stored tells the Turn as ended. This
-//!   doesn't hold for a session that 2.x has imported.
+//!   leaves one too, so a read made before the next step is stored tells the Turn as ended. A
+//!   session that 2.x has imported reads the same, going by 1.x's rows. A 2.x fork's copy of the
+//!   step has no 1.x row, so there the next prompt stays in its Turn, and one that only called
+//!   `bash` reads as a command.
 //! - In 1.x, a compaction that opencode starts itself is part of the Turn. Until it writes its
 //!   summary, its summary step ends or holds open the Turn as another step would, with none of
 //!   its text told. One that the user asked for is part of no Turn, unless a later run does it
-//!   again for a prompt, as 1.x does with one that was stopped. 2.x's import drops a compaction
-//!   without a summary, so this doesn't hold for a session that 2.x has imported.
+//!   again for a prompt, as 1.x does with one that was stopped. 2.x's import leaves out the
+//!   summary step that answers the request. For a compaction after an overflow, the step that
+//!   overflowed takes its end from 1.x's row of that summary step, so the Turn reads the same. For
+//!   one after a step that called a tool, how the summary step ended the Turn is lost once 2.x
+//!   has imported the session.
 //! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
 //!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
@@ -64,6 +69,13 @@
 //!     Only its own session counts here, not the Subagents under it.
 //! - While a Subagent's session can't be read, its finish is left out, and so is its start
 //!   unless a tool call names it. A Subagent without messages is told only by such a call too.
+//! - A revert, which opencode's `/undo` makes, can start at a prompt that was sent during another
+//!   one's Turn. It is only made while nothing runs, so what it leaves of that Turn ends there, as
+//!   its last step says and otherwise as interrupted. The database shows such a cut while the
+//!   revert is only staged and, for messages that 2.x imported, by 1.x's rows, which a revert in
+//!   2.x leaves alone. Once opencode has carried out one in a Turn of 2.x's own, or in 1.x, nothing
+//!   tells it from a Turn that went on, so the next prompt joins what is left. So it does in a 2.x
+//!   fork's copy of an imported Turn, which has no 1.x rows.
 //! - A revert that opencode has staged but not carried out takes back the Subagents started from
 //!   its message on: they are neither told nor listed.
 //! - A fork holds copies of the original's messages under new ids. Reading it with the anchor
@@ -326,9 +338,9 @@ fn last_write(session: &Session, messages: &[Message]) -> i64 {
 }
 
 fn is_being_written(session: &Session, messages: &[Message], now: i64) -> bool {
-    // An unset time sorts before every set one.
+    // An unset time sorts before every set one. 1.x only stages a revert while nothing runs.
     let unfinished = session.running_since > session.idle_since
-        || (session.is_v1 && events::awaits_more(messages));
+        || (session.is_v1 && session.revert.is_none() && events::awaits_more(messages));
     let changed = last_write(session, messages).max(session.running_since.unwrap_or_default());
     unfinished && now.saturating_sub(changed) < WRITING_WINDOW_MS
 }
