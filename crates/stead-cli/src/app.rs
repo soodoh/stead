@@ -34,7 +34,7 @@ use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, ItemId, ItemKind, Items, ThreadId,
+    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -56,6 +56,7 @@ pub(crate) use pointer::Hit;
 pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
 pub(crate) use sidebar::{Entry, PAGES, Row, Sidebar};
+use subagent_view::ComposerKey;
 
 /// The one-time hint about Option-composed characters, by its name in the client state.
 const OPTION_HINT: &str = "option_as_alt";
@@ -482,12 +483,12 @@ pub struct App {
     composer: Composer,
     /// The composers of the Subagent Views, by their Thread and the item that started the
     /// Subagent.
-    subagent_composers: BTreeMap<(ThreadId, ItemId), Composer>,
+    subagent_composers: BTreeMap<ComposerKey, Composer>,
     /// What shows where nothing has been written.
     no_composer: Composer,
     /// The messages written in Subagent Views that Steady hasn't answered, as each was asked and
     /// as it was written.
-    subagent_messages: Vec<(RequestBody, (ThreadId, ItemId), String)>,
+    subagent_messages: Vec<(RequestBody, ComposerKey, String)>,
     /// The text left in the composers of other Threads.
     composers: BTreeMap<ThreadId, Composer>,
     /// The text written for new Threads that the user has left before Steady created them.
@@ -743,6 +744,7 @@ impl App {
                             thread.replace(items, cursor.seq);
                         }
                     });
+                    return self.load_missing_starts().into_iter().collect();
                 }
             }
             ClientEvent::ThreadLogPage {
@@ -753,7 +755,9 @@ impl App {
                 if self.subscriber(subscription_id).is_some() {
                     self.in_place(|app| app.put_before(items, has_older));
                     self.keep_cursor_on_screen();
-                    return self.go_on_seeking().into_iter().collect();
+                    let mut effects: Vec<_> = self.go_on_seeking().into_iter().collect();
+                    effects.extend(self.load_missing_starts());
+                    return effects;
                 }
             }
             ClientEvent::ThreadLogPageFailed {
@@ -772,12 +776,19 @@ impl App {
                 cursor,
             } => {
                 if self.subscriber(subscription_id).is_some() {
+                    // Only a new item of a Subagent's can have a start that isn't held, and
+                    // text streams in too fast to look on every entry.
+                    let is_scoped =
+                        matches!(&entry.body, EntryBody::Create { item } if item.scope.is_some());
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
                             thread.head = cursor.seq;
                             thread.fold(&entry);
                         }
                     });
+                    if is_scoped {
+                        return self.load_missing_starts().into_iter().collect();
+                    }
                 }
             }
             ClientEvent::SubscribeFailed {
@@ -1175,8 +1186,8 @@ impl App {
         vec![self.remember(Memory::SidebarHidden(hidden))]
     }
 
-    /// Where the keys of the popup or the page's search, or else of the focused region, are looked
-    /// up.
+    /// Where the keys of the popup, the page's search or a query being typed for find, or else of
+    /// the focused region, are looked up.
     fn context(&self) -> Context {
         if self.popup.is_some() || self.page_state.is_searching || self.is_typing_find() {
             return Context::Popup;

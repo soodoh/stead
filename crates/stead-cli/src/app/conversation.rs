@@ -119,6 +119,14 @@ impl App {
             .then(|| self.load_older(subscription))
     }
 
+    /// Asks for older items while a Subagent's that are held have no start to show under.
+    pub(super) fn load_missing_starts(&mut self) -> Option<Effect> {
+        let thread = self.thread.as_ref()?;
+        let subscription = thread.subscription?;
+        let lacks = !thread.older.loading && thread.lacks_a_start();
+        lacks.then(|| self.load_older(subscription))
+    }
+
     pub(super) fn load_older(&mut self, subscription: SubscriptionId) -> Effect {
         if let Some(thread) = &mut self.thread {
             thread.older.loading = true;
@@ -271,11 +279,7 @@ impl App {
         let turns = conversation::turns(&self.view());
         let open = turns.iter().any(|(_, open, _)| !open);
         let cursor = self.block_at_cursor();
-        let screen = self.screen();
-        let row = |id: &BlockId| {
-            let placed = screen.blocks.iter().find(|placed| placed.id == *id)?;
-            Some((id.clone(), screen.row_of(placed).max(0)))
-        };
+        let row = |id: &BlockId| Some((id.clone(), self.row_of(id)?));
         // The cursor's block keeps its row, or else the Turn that it folds into does.
         let around = cursor.iter().flat_map(|it| it.around.first());
         let kept = cursor.iter().map(|it| &it.id).chain(around);
@@ -290,9 +294,9 @@ impl App {
         if self.view().scroll > 0 {
             self.keep(&kept);
         }
-        let height = self.view();
+        let view = self.view();
         let size = self.conversation_size();
-        let is_there = |id| conversation::start_of(&height, size.width, id).is_some();
+        let is_there = |id| conversation::start_of(&view, size.width, id).is_some();
         let cursor = kept.iter().map(|(id, _)| id).find(|id| is_there(id));
         let cursor = cursor.cloned();
         self.set_cursor(cursor);
@@ -312,9 +316,7 @@ impl App {
     }
 
     fn set_peek(&mut self, block: BlockId, peek: bool) {
-        let screen = self.screen();
-        let placed = screen.blocks.iter().find(|placed| placed.id == block);
-        let row = placed.map_or(0, |placed| screen.row_of(placed).max(0));
+        let row = self.row_of(&block).unwrap_or(0);
         self.keep_open();
         if let Some(thread) = &mut self.thread {
             thread.reading_mut().folds.set_peek(&block.item, peek);
@@ -347,10 +349,8 @@ impl App {
 
     /// Opens or folds a block, which gets the cursor and stays on its row of the screen.
     fn set_open(&mut self, block: BlockId, open: bool) {
-        let screen = self.screen();
-        let placed = screen.blocks.iter().find(|placed| placed.id == block);
         // It may start above the screen.
-        let row = placed.map_or(0, |placed| screen.row_of(placed).max(0));
+        let row = self.row_of(&block).unwrap_or(0);
         let inside = conversation::inside(&self.view(), &block);
         // What it is in stays open, even if it was only open for this block.
         self.keep_open();
@@ -414,10 +414,15 @@ impl App {
     }
 
     fn hold(&mut self) {
-        let unfinished = conversation::unfinished(&self.view());
+        let (items, turns) = conversation::unfinished(&self.view());
         if let Some(thread) = &mut self.thread {
-            let held = thread.reading_mut().folds.held.get_or_insert_default();
-            held.extend(unfinished);
+            let folds = &mut thread.reading_mut().folds;
+            // What was held before the user last got back to the end is let go.
+            if folds.held.is_none() {
+                folds.held_turns.clear();
+            }
+            folds.held.get_or_insert_default().extend(items);
+            folds.held_turns.extend(turns);
         }
     }
 }

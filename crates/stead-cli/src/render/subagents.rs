@@ -179,6 +179,16 @@ pub(super) fn peek_at(
                 lines.extend(said(text, dim.italic()));
             }
             ItemKind::Notice { text, .. } => lines.extend(said(text, dim)),
+            // One that it started is something it did, too.
+            ItemKind::SubagentStarted {
+                description,
+                status,
+                ..
+            } => {
+                let mark = status_mark(*status);
+                let room = room.saturating_sub(mark.width());
+                lines.push(cut(description.trim(), Style::new(), room).after(mark));
+            }
             _ => {}
         }
     }

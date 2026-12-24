@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use stead_protocol::thread_log::{
     HandoffReason, Item, ItemId, ItemKind, Items, NoticeLevel, Origin, ProfileSwitch, ThreadId,
-    ThreadRelation, ToolKind, TurnOutcome,
+    ThreadRelation, ToolKind, TurnId, TurnOutcome,
 };
 
 use super::folding::{
@@ -295,11 +295,12 @@ pub(crate) fn open_turns_again(
     folds.keep_open(again);
 }
 
-/// What isn't finished yet, of what the conversation has a block for.
-pub(crate) fn unfinished(view: &ViewState<'_>) -> HashSet<ItemId> {
-    let conversation = Conversation::new(view, 0);
-    let unfinished = conversation.layout.unfinished.into_iter();
-    unfinished.cloned().collect()
+/// What isn't finished yet, of what the conversation has a block for: the items, and the Turns.
+pub(crate) fn unfinished(view: &ViewState<'_>) -> (HashSet<ItemId>, HashSet<TurnId>) {
+    let layout = Conversation::new(view, 0).layout;
+    let items = layout.unfinished.into_iter().cloned().collect();
+    let turns = layout.unfinished_turns.into_iter().cloned().collect();
+    (items, turns)
 }
 
 /// What the blocks are drawn from.

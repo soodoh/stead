@@ -16,6 +16,10 @@ use crate::keymap::{Action, Context};
 use crate::render::folding::{BlockId, Folds, Level, has_ended, is_within};
 use crate::text::one_line;
 
+/// What a Subagent View's composer and messages are known by: the Thread, and the item that
+/// started the Subagent.
+pub(super) type ComposerKey = (ThreadId, ItemId);
+
 /// What the Harness's live capabilities let the user do with a running Subagent, by their names in
 /// `stead-harness`.
 const STOP: &str = "stop_subagent";
@@ -179,31 +183,39 @@ impl App {
         let thread_id = self.thread.as_ref()?.id.clone();
         let subagent = self.view().open_subagent()?;
         let subagent_id = subagent.id.clone();
-        let (body, told) = match action {
-            Action::StopSubagent if subagent.controls.stop => (
-                RequestBody::SubagentStop {
-                    thread_id,
-                    subagent_id,
-                },
-                "Stopping the Subagent",
-            ),
-            Action::BackgroundSubagent if subagent.controls.background => (
-                RequestBody::SubagentBackground {
-                    thread_id,
-                    subagent_id,
-                },
-                "Moving the Subagent to the background",
-            ),
-            Action::SteerSubagent if subagent.controls.steer => {
+        let controls = subagent.controls;
+        // What to ask of Steady, or why not.
+        let asked = match action {
+            Action::StopSubagent => controls
+                .stop
+                .then(|| {
+                    let body = RequestBody::SubagentStop {
+                        thread_id,
+                        subagent_id,
+                    };
+                    (body, "Stopping the Subagent")
+                })
+                .ok_or("This Subagent can't be stopped"),
+            Action::BackgroundSubagent => controls
+                .background
+                .then(|| {
+                    let body = RequestBody::SubagentBackground {
+                        thread_id,
+                        subagent_id,
+                    };
+                    (body, "Moving the Subagent to the background")
+                })
+                .ok_or("This Subagent can't be moved to the background"),
+            // Steering is writing to it.
+            _ if controls.steer => {
                 self.set_focus(Focus::Composer);
                 return None;
             }
-            action => {
-                let why = match action {
-                    Action::StopSubagent => "This Subagent can't be stopped",
-                    Action::BackgroundSubagent => "This Subagent can't be moved to the background",
-                    _ => "This Subagent can't be steered, but its parent can pass a message on",
-                };
+            _ => Err("This Subagent can't be steered, but its parent can pass a message on"),
+        };
+        let (body, told) = match asked {
+            Ok(asked) => asked,
+            Err(why) => {
                 self.inform(why.to_owned());
                 return None;
             }
@@ -214,9 +226,9 @@ impl App {
 
     /// Sends what was written in the Subagent View.
     pub(super) fn send_to_subagent(&mut self, text: String) -> Option<Effect> {
-        let view = self.composer_view()?;
+        let key = self.composer_key()?;
         let subagent = self.view().open_subagent()?;
-        let thread_id = view.0.clone();
+        let thread_id = key.0.clone();
         let (body, told) = if subagent.controls.steer {
             let subagent_id = subagent.id.clone();
             let text = text.clone();
@@ -236,12 +248,12 @@ impl App {
         } else if let Some(thread) = &mut self.thread {
             thread.reading_mut().scroll = 0;
         }
-        self.subagent_messages.push((body.clone(), view, text));
+        self.subagent_messages.push((body.clone(), key, text));
         Some(Effect::Request(body))
     }
 
     /// The Thread and the item of the Subagent whose composer shows, if one's does.
-    fn composer_view(&self) -> Option<(ThreadId, ItemId)> {
+    fn composer_key(&self) -> Option<ComposerKey> {
         let thread = self.thread.as_ref()?;
         let subagent = thread.subagents.last()?;
         Some((thread.id.clone(), subagent.item.clone()))
@@ -249,9 +261,9 @@ impl App {
 
     /// The composer that shows.
     pub(super) fn shown_composer(&self) -> &Composer {
-        match self.composer_view() {
-            Some(view) => {
-                let written = self.subagent_composers.get(&view);
+        match self.composer_key() {
+            Some(key) => {
+                let written = self.subagent_composers.get(&key);
                 written.unwrap_or(&self.no_composer)
             }
             None => &self.composer,
@@ -259,8 +271,8 @@ impl App {
     }
 
     pub(super) fn composer_mut(&mut self) -> &mut Composer {
-        match self.composer_view() {
-            Some(view) => self.subagent_composers.entry(view).or_default(),
+        match self.composer_key() {
+            Some(key) => self.subagent_composers.entry(key).or_default(),
             None => &mut self.composer,
         }
     }

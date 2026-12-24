@@ -139,7 +139,8 @@ pub enum RequestBody {
         seq: u64,
     },
     /// Stops one of a Thread's running Subagents, where its Harness's live capabilities include
-    /// that. Steady answers [`ResponseBody::SubagentStopRequested`].
+    /// that. Steady answers [`ResponseBody::SubagentStopRequested`]. One that doesn't carry
+    /// these requests out yet answers [`ErrorCode::UnknownRequest`].
     SubagentStop {
         /// The Thread.
         thread_id: ThreadId,

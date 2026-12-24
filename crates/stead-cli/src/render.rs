@@ -461,9 +461,13 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         Some(subagent) => subagent.status_name().to_owned(),
         None => status,
     };
-    let mut spans = vec![connection, " · ".dim(), status.into()];
+    let mut spans = vec![connection.clone(), " · ".dim(), status.into()];
     if let Some(find) = view.find {
         spans = find_status(view, find);
+        // That Steady can't be reached matters more than what is looked for.
+        if view.connection != ConnectionState::Connected {
+            spans.splice(..0, [connection, " · ".dim()]);
+        }
     }
     if view.loading_older {
         spans.extend([" · ".dim(), "loading earlier items".dim()]);
@@ -502,8 +506,9 @@ fn find_status(view: &ViewState<'_>, find: &Find) -> Vec<Span<'static>> {
     // There may be more in what isn't loaded.
     let more = if view.has_older { "+" } else { "" };
     let count = matches.len();
-    let at = find.at.as_ref().filter(|_| !find.typing);
-    let at = at.and_then(|at| matches.iter().rev().position(|it| it == at));
+    // Counted from the newest.
+    let at = find.place_in(&matches);
+    let at = at.map(|at| count - 1 - at);
     let ending = if count == 1 && more.is_empty() {
         ""
     } else {

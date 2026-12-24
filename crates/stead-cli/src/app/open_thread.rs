@@ -3,9 +3,11 @@
 //! The Thread log says when each Turn starts and ends and which one takes each message, which is
 //! sooner than the Thread's record does.
 
+use std::collections::HashSet;
+
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    Entry, EntryBody, Item, ItemId, ItemKind, Items, Origin, Patch, ThreadId, fold,
+    Entry, EntryBody, Item, ItemId, ItemKind, Items, Origin, Patch, SubagentId, ThreadId, fold,
 };
 
 use super::find::Find;
@@ -136,6 +138,24 @@ impl OpenThread {
         self.subagents.truncate(held);
     }
 
+    /// Whether what is held has items of a Subagent without the item that started it, which they
+    /// show under, and older items may have it.
+    pub(super) fn lacks_a_start(&self) -> bool {
+        if !self.older.possible {
+            return false;
+        }
+        let items = self.items.as_slice();
+        let started: HashSet<&SubagentId> = items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::SubagentStarted { subagent_id, .. } => Some(subagent_id),
+                _ => None,
+            })
+            .collect();
+        let mut scopes = items.iter().filter_map(|item| item.scope.as_ref());
+        scopes.any(|scope| !started.contains(scope))
+    }
+
     /// Gives up loading further back for a match.
     pub(super) fn stop_seeking(&mut self) {
         if let Some(find) = &mut self.reading_mut().find {
@@ -187,10 +207,7 @@ fn is_turn_running(items: &[Item], is_cut: bool) -> bool {
     match last_boundary {
         Some(item) => item.kind == ItemKind::TurnStarted,
         // It began before what is held, and nothing here has ended it.
-        None => {
-            let mut own = items.iter().filter(|item| item.scope.is_none());
-            is_cut && own.any(|item| item.turn_id.is_some())
-        }
+        None => is_cut && items.iter().any(|item| item.turn_id.is_some()),
     }
 }
 

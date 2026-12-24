@@ -770,3 +770,114 @@ fn the_subagent_view_searches_and_reads_only_its_own_items() {
     wait_to_read(&mut driver);
     assert_eq!(marked_up_to(&steady, 9), [9]);
 }
+
+#[test]
+fn an_empty_search_loads_nothing() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_on(&steady, &mut log, messages(TAIL + 1));
+    press(&mut driver, "/");
+    driver.key(KeyCode::Up);
+    driver.key(KeyCode::Enter);
+    press(&mut driver, "n");
+    assert_eq!(pages_asked(&steady), []);
+    // With nothing to look for, there is no search.
+    assert!(
+        status(&driver).starts_with("connected"),
+        "{}",
+        status(&driver)
+    );
+}
+
+#[test]
+fn a_changed_query_starts_from_the_newest_match_again() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let bodies = vec![
+        user("m1", "red one"),
+        user("m2", "red two"),
+        user("m3", "red rum"),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+    press(&mut driver, "/re");
+    driver.key(KeyCode::Up);
+    driver.key(KeyCode::Up);
+    assert!(status(&driver).contains("2 of 3"), "{}", status(&driver));
+    press(&mut driver, "d");
+    assert_eq!(status(&driver), "/red█  3 matches");
+    driver.key(KeyCode::Enter);
+    assert!(status(&driver).contains("1 of 3"), "{}", status(&driver));
+}
+
+#[test]
+fn a_match_far_along_a_line_of_output_shows() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let output = format!("{} needle", "hay ".repeat(60));
+    let bodies = vec![
+        tool("c", "cat barn", "completed"),
+        append_output("c", &output),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+    press(&mut driver, "/needle");
+    driver.key(KeyCode::Enter);
+    assert_eq!(highlighted(&driver), ["needle"]);
+}
+
+#[test]
+fn older_items_load_until_every_subagent_that_shows_has_its_start() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut bodies = vec![
+        user("u", "Go"),
+        set_turn("u"),
+        started(),
+        helper("s", "Look around", "in_progress"),
+    ];
+    bodies.extend((0..TAIL + 10).map(|at| {
+        let mut body = tool(&format!("c{at}"), "ls", "completed");
+        body["item"]["scope"] = "s".into();
+        body
+    }));
+    let mut driver = open_on(&steady, &mut log, bodies);
+    // Nothing of the Thread's own is in the window, and the Turn still runs.
+    assert_shows(&driver, "working");
+    driver.wait_for(is_page);
+    assert_shows(&driver, "● Look around");
+    assert_hides(&driver, "Ran 1 command");
+    assert_eq!(pages_asked(&steady).len(), 1);
+}
+
+#[test]
+fn a_turn_that_ended_while_the_user_read_back_stays_open_when_older_items_load() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut bodies = vec![user("u", "Go"), set_turn("u"), started()];
+    bodies.extend((0..TAIL + 10).map(|at| {
+        let title = format!("echo {at:03}");
+        tool(&format!("c{at}"), &title, "failed")
+    }));
+    let mut driver = open_on(&steady, &mut log, bodies);
+    driver.key(KeyCode::PageUp);
+    log.stream(
+        &mut driver,
+        [text("a", "assistant_message", "Done"), completed("end")],
+    );
+    press(&mut driver, "gg");
+    driver.wait_for(is_page);
+    assert_hides(&driver, "Worked");
+    assert_shows(&driver, "$ echo 010");
+}
+
+#[test]
+fn peek_shows_that_a_subagent_started_another() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut bodies = a_review("in_progress");
+    bodies.truncate(7);
+    let mut driver = open_on(&steady, &mut log, bodies);
+    press(&mut driver, "k");
+    press(&mut driver, "o");
+    assert_shows(&driver, "│ ✓ Check the tests");
+    assert_hides(&driver, "Nothing yet");
+}

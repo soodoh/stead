@@ -64,14 +64,17 @@ impl Opened {
     }
 }
 
-/// What the conversation of an open Thread shows by more than its log and the settings. It lasts
-/// until the user leaves the Thread.
+/// What a View of a Thread log shows by more than the log and the settings. The conversation's
+/// lasts until the user leaves the Thread, and a Subagent View's until they leave that.
 #[derive(Debug, Default)]
 pub(crate) struct Folds {
     opened: Opened,
     /// While the user reads back, what was unfinished at some point since they scrolled up. It
     /// keeps the form that it had then.
     pub(crate) held: Option<HashSet<ItemId>>,
+    /// The Turns that were running then, which count while `held` is there. They are known by
+    /// their ids, since loading older items changes which item a Turn starts with.
+    pub(crate) held_turns: HashSet<TurnId>,
     /// When each Subagent ended, as far as it was seen to.
     pub(crate) ended: HashMap<ItemId, Timestamp>,
     /// The block that the cursor was put on.
@@ -140,6 +143,10 @@ impl Folds {
 
     pub(super) fn is_held(&self, id: &ItemId) -> bool {
         self.held.as_ref().is_some_and(|held| held.contains(id))
+    }
+
+    fn is_turn_held(&self, id: &TurnId) -> bool {
+        self.held.is_some() && self.held_turns.contains(id)
     }
 }
 
@@ -214,6 +221,8 @@ pub(super) struct Layout<'a> {
     pub(super) blocks: Vec<Block>,
     /// What isn't finished yet, or is held as if it weren't.
     pub(super) unfinished: Vec<&'a ItemId>,
+    /// The Turns that are running, or are held as if they were.
+    pub(super) unfinished_turns: Vec<&'a TurnId>,
     /// Where the items of each Subagent are.
     pub(super) scopes: HashMap<&'a SubagentId, Vec<usize>>,
 }
@@ -291,6 +300,7 @@ impl<'a> Layout<'a> {
             layout: Self {
                 blocks: Vec::new(),
                 unfinished: Vec::new(),
+                unfinished_turns: Vec::new(),
                 scopes,
             },
         };
@@ -488,9 +498,11 @@ impl<'a> Builder<'a> {
 
     fn turn(&mut self, turn: &Turn<'a>) {
         let first = turn.items[0];
-        let is_held = self.folds.is_held(&self.items[first].id);
-        if turn.finished.is_none() || is_held {
-            self.layout.unfinished.push(&self.items[first].id);
+        let is_held = turn.id.is_some_and(|id| self.folds.is_turn_held(id));
+        if let Some(id) = turn.id
+            && (turn.finished.is_none() || is_held)
+        {
+            self.layout.unfinished_turns.push(id);
         }
         let over = turn.finished.is_some() && !is_held;
         // Without the item that started it, such as before the tail window, how long it took isn't
@@ -1757,8 +1769,10 @@ mod tests {
         let mut folds = Folds::default();
         let layout = Layout::new(running.as_slice(), &settings, &folds, None);
         let unfinished = layout.unfinished.into_iter().cloned().collect();
+        let turns = layout.unfinished_turns.into_iter().cloned().collect();
         let before = outline(&running, &settings, &folds);
         folds.held = Some(unfinished);
+        folds.held_turns = turns;
         assert_eq!(outline(&running, &settings, &folds), before);
         let after = outline(&steered(ALL), &settings, &folds);
         // The commit began and ended afterwards.

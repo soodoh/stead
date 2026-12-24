@@ -68,7 +68,8 @@ pub(super) fn hit_header(
     toggles.find_map(|(toggle, _, area)| area.contains(at).then_some(Hit::Toggle(toggle)))
 }
 
-/// The button, `Project / parent Thread / title`, and the toggles.
+/// The button, `Project / parent Thread / title` or in a Subagent View
+/// `Project / title / Subagent`, and the toggles.
 pub(super) fn draw_header(frame: &mut Frame<'_>, view: &ViewState<'_>, shell: &Shell, area: Rect) {
     let toggles = toggles(view, shell);
     let end = toggles.first().map_or(area.right(), |(.., first)| first.x);

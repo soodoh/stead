@@ -28,6 +28,14 @@ pub(crate) struct Find {
     pub(super) seeking: bool,
 }
 
+impl Find {
+    /// Where among `matches` the one that was gone to is.
+    pub(crate) fn place_in(&self, matches: &[(ItemId, usize)]) -> Option<usize> {
+        let at = self.at.as_ref()?;
+        matches.iter().position(|it| it == at)
+    }
+}
+
 impl ViewState<'_> {
     /// Every match for `query` in what is loaded, from the oldest, each as its item and which of
     /// the matches in that item it is.
@@ -80,12 +88,19 @@ impl App {
     pub(super) fn write_find(&mut self, write: impl FnOnce(&mut String)) {
         if let Some(find) = self.find() {
             write(&mut find.query);
+            // Another query has other matches, so none of them has been gone to.
+            find.at = None;
+            find.row = None;
+            find.seeking = false;
         }
     }
 
     /// Takes a key that is bound in popups while the query is being typed.
     pub(super) fn find_action(&mut self, action: Action) -> Vec<Effect> {
         match action {
+            Action::Open if self.view().find.is_some_and(|find| find.query.is_empty()) => {
+                self.close_find();
+            }
             Action::Open => {
                 self.end_find_typing();
                 return self.step_find(true).into_iter().collect();
@@ -117,12 +132,13 @@ impl App {
     /// Goes to the next match further up, or with `up` false further down, around the ends. From
     /// the oldest one that is loaded, up loads what may have more.
     pub(super) fn step_find(&mut self, up: bool) -> Option<Effect> {
+        // Stepping on gives up a match that was still being looked for.
+        self.find()?.seeking = false;
         let view = self.view();
-        let find = view.find?;
+        let find = view.find.filter(|find| !find.query.is_empty())?;
         let matches = view.matches(&find.query);
         let has_older = view.has_older;
-        let at = find.at.as_ref();
-        let at = at.and_then(|at| matches.iter().position(|it| it == at));
+        let at = find.place_in(&matches);
         let count = matches.len();
         let to = match at {
             Some(0) | None if up && has_older && (at.is_some() || count == 0) => {
@@ -150,8 +166,7 @@ impl App {
         let find = view.find.filter(|find| find.seeking)?;
         let matches = view.matches(&find.query);
         let has_older = view.has_older;
-        let at = find.at.as_ref();
-        let at = at.and_then(|at| matches.iter().position(|it| it == at));
+        let at = find.place_in(&matches);
         let older = at.unwrap_or(matches.len()).checked_sub(1);
         match older {
             Some(older) => self.go_to_match(matches[older].clone()),
