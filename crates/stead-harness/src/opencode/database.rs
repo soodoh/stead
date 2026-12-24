@@ -101,8 +101,9 @@ pub(super) struct Assistant {
     /// When the last call ended that failed with 1.x's words for one the user turned down.
     /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
     pub(super) turned_down_at: Option<i64>,
-    /// Set on a step that 2.x imported from 1.x and that stopped opencode: one that failed or
-    /// was aborted, or whose call the user turned down.
+    /// Set on a step that 2.x imported from 1.x and that stopped opencode: one whose call the
+    /// user turned down, or, where 1.x's row shows that it was imported, one that failed or was
+    /// aborted.
     pub(super) imported_stop: Option<ImportedStop>,
 }
 

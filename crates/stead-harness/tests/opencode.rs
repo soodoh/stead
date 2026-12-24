@@ -1691,18 +1691,23 @@ fn add_errored_step(
     add_to_2x(home, session, id, "assistant", time, &step);
 }
 
-#[test]
-fn an_imported_prompt_that_nothing_answers_after_a_failed_or_aborted_step_stays_in_a_finished_turn()
-{
-    let time = 1_798_100_000_000_i64;
-    let rejected = json!([{
+/// The content of a step made at `time` whose call the user rejected at `time + 2`.
+fn rejected_call(time: i64) -> Value {
+    json!([{
         "type": "tool", "id": "call_stopped", "name": "bash",
         "state": {
             "status": "error", "input": {"command": "ls"},
             "error": {"type": "tool.execution", "message": REJECTED},
         },
-        "time": {"created": time + 1, "completed": time + 3},
-    }]);
+        "time": {"created": time, "completed": time + 2},
+    }])
+}
+
+#[test]
+fn an_imported_prompt_that_nothing_answers_after_a_failed_or_aborted_step_stays_in_a_finished_turn()
+{
+    let time = 1_798_100_000_000_i64;
+    let rejected = rejected_call(time + 1);
     for (kind, outcome) in imported_errors() {
         // A step can also hold a call that the user rejected, here at `time + 3`.
         for content in [&json!([]), &rejected] {
@@ -1753,6 +1758,66 @@ fn an_imported_prompt_that_nothing_answers_after_a_failed_or_aborted_step_stays_
                     [outcome.clone(), TurnOutcome::Completed],
                     "{case}"
                 );
+                check_home(&home.reader());
+            }
+        }
+    }
+}
+
+/// A run of 2.x's that only compacts a session adds no prompt or step, and still writes a marker.
+/// The import writes none, so that marker says nothing of how the imported Turn ended.
+#[test]
+fn a_compaction_2x_then_ran_leaves_a_joined_prompt_in_its_failed_or_aborted_turn() {
+    let time = 1_798_100_000_000_i64;
+    let rejected = rejected_call(time + 1);
+    let failed = json!({"type": "unknown", "message": "Compaction failed"});
+    for (kind, outcome) in imported_errors() {
+        for content in [&json!([]), &rejected] {
+            for marker in [
+                json!({"outcome": "succeeded"}),
+                json!({"outcome": "failed", "error": failed}),
+                json!({"outcome": "interrupted"}),
+            ] {
+                let home = Home::recorded(V2);
+                let (main, _) = home.main_and_child();
+                let before = home.read(&main).len();
+                keep_in_1x(
+                    &home,
+                    &main,
+                    "stopped",
+                    time + 1,
+                    None,
+                    time + 40,
+                    time + 40,
+                );
+                say_in_2x(&home, &main, "first", time);
+                add_errored_step(&home, &main, "stopped", time + 1, time + 40, kind, content);
+                say_in_2x(&home, &main, "meanwhile", time + 10);
+                say_in_2x(&home, &main, "also", time + 11);
+                let compaction = json!({"time": {"created": time + 50}});
+                add_to_2x(
+                    &home,
+                    &main,
+                    "compacted",
+                    "compaction",
+                    time + 50,
+                    &compaction,
+                );
+                add_to_2x(&home, &main, "idle", "idle", time + 51, &marker);
+                let case = format!("{kind}, {content}, {marker}");
+
+                let events = home.read(&main);
+                assert_eq!(
+                    prompts_by_turn(&events[before..]),
+                    [["first", "meanwhile", "also"]],
+                    "{case}"
+                );
+                assert_eq!(
+                    outcomes(&events[before..]),
+                    std::slice::from_ref(&outcome),
+                    "{case}"
+                );
+                assert_eq!(shape(&events).last().unwrap(), "turn_finished", "{case}");
                 check_home(&home.reader());
             }
         }
