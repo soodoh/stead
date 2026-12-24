@@ -1,13 +1,13 @@
 # Harness sources
 
-Where the code or schema that settles a question about a **Harness** is, and how to run and record one. How each one behaves is in [Harness quirks](harness-quirks.md). Locations and recipes were checked on 2026-12-24 at the versions named.
+Where the code or schema that settles a question about a **Harness** is, and how to run and record one. How each one behaves is in [Harness quirks](harness-quirks.md). Locations and recipes were checked on 2026-12-24 at the versions named. Correct a line that has stopped being true.
 
 ## Every harness
 
 - **Read the version you care about**, the fixtures' or the one you're driving. `npm pack <package>@<version>` in a new temporary directory, then `tar xzf *.tgz`, reads a package without installing it.
 - **Record with xtask where it can.** The module docs of [`record.rs`](../../xtask/src/record.rs) (`cargo xtask record-harness`, and Claude), [`record_codex.rs`](../../xtask/src/record_codex.rs), [`record_copilot.rs`](../../xtask/src/record_copilot.rs) and [`record_opencode.rs`](../../xtask/src/record_opencode.rs) say what each one needs.
 - **Isolate a run by hand** with a throwaway `HOME`, a cleared environment (`env -i PATH="$PATH" HOME=…`) and a working directory outside every repo. A harness otherwise picks up the user's skills and instructions, and they land in the recording.
-- **Scrubber.** A committed fixture must come out of [`scrub.rs`](../../xtask/src/scrub.rs) unchanged. Only the recorders run it, so a fixture made any other way has to be in that form already: ids numbered, clocks and durations zeroed. Check with `cargo nextest run -p xtask -E 'test(scrubbed)'`.
+- **Scrubber.** A committed fixture must come out of [`scrub.rs`](../../xtask/src/scrub.rs) unchanged. Only the recorders run it, so a fixture made any other way has to be in that form already: ids numbered, and, except in Codex's and Copilot's session files, timestamps and `_ms` or `Ms` durations blanked. Check with `cargo nextest run -p xtask -E 'test(scrubbed)'`.
 - **SQLite in a real home.** A plain read-only open of a WAL database leaves `-wal` and `-shm` files beside it. Open `file:<path>?immutable=1` instead. That skips whatever is still in an existing `-wal`, so to see it, copy the database and its `-wal` to a temporary directory and open the copy.
 
 ## Research branches
@@ -22,13 +22,13 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 
 ## Claude
 
-- **Types:** npm `@anthropic-ai/claude-agent-sdk`, `sdk.d.ts` for the wire protocol and `sdk-tools.d.ts` for tool inputs and outputs. `claudeCodeVersion` in its `package.json` names the CLI (0.3.348 is 2.1.348).
+- **Types:** npm `@anthropic-ai/claude-agent-sdk`, `sdk.d.ts` for the wire protocol and `sdk-tools.d.ts` for tool inputs and outputs. `claudeCodeVersion` in its `package.json` names the Claude Code version (0.3.348 is 2.1.348).
 - **Implementation:** the 2.1.353 binary holds its strings but no readable JS. `@anthropic-ai/claude-code` 2.1.112, the last with a `cli.js`, is minified but readable. It is older than the fixtures, so confirm what you find there by running.
 - **Record:** the recorder drives the `claude` on `PATH` and files the fixture under its version, and the default one is often newer than `fixtures/claude/`. To record an older one: `PATH="$(mise where aqua:anthropics/claude-code@<version>):$PATH" cargo xtask record-harness claude <scenario>`.
 
 ## pi
 
-- **Source:** npm `@earendil-works/pi-coding-agent`, chiefly `dist/modes/rpc/rpc-mode.js` and `dist/core/agent-session.js`. Don't take its `docs/` on trust for `abort` with queued messages ([quirks](harness-quirks.md#pi)).
+- **Source:** npm `@earendil-works/pi-coding-agent`, chiefly `dist/modes/rpc/rpc-mode.js` and `dist/core/agent-session.js`. `docs/rpc-commands.md` says `abort` continues queued messages; check [what it really does](harness-quirks.md#pi).
 - **Record:** there is no `record-harness pi`. The committed transcripts are real `pi --mode rpc` runs with Stead's extension (launch arguments in [`pi/launch.rs`](../../crates/stead-harness/src/pi/launch.rs)) and a scripted model, in the format [`tests/replay/mod.rs`](../../crates/stead-harness/tests/replay/mod.rs) describes.
 - **No login:** set `HOME` and `PI_CODING_AGENT_DIR` to empty directories. Both, because pi also reads skills from `~/.agents/skills`. Put a `models.json` in the latter that points at a local server streaming Chat Completions, and pass `--offline --provider scripted --model small`. Session files land in its `sessions/`.
 
@@ -56,9 +56,9 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## Copilot
 
 - **Schemas:** the first run, even `copilot --version`, unpacks `schemas/*.schema.json` into `$HOME/.cache/copilot/pkg/<platform>/<version>/`.
-- **Documented types of the session events:** npm `@github/copilot-sdk`, `dist/generated/session-events.d.ts`. It has its own version numbers, and `copilotCliVersion` in its `package.json` names the CLI it was built for (1.0.34 is for 1.0.112).
+- **Documented types of the session events:** npm `@github/copilot-sdk`, `dist/generated/session-events.d.ts`. It has its own version numbers, and `copilotCliVersion` in its `package.json` names the Copilot version it was built for (1.0.34 is for 1.0.112).
 - **Implementation:** the runtime is native code (`prebuilds/*/runtime.node`).
-- **Record:** all scenarios but `session` need no login ([`record_copilot.rs`](../../xtask/src/record_copilot.rs)).
+- **No login:** `COPILOT_OFFLINE=true`, throwaway homes and a mock of the OpenAI API. [`record_copilot.rs`](../../xtask/src/record_copilot.rs) sets these up, and [quirks](harness-quirks.md#copilot) says where a `--headless` server takes its provider from.
 
 ## agy (Antigravity)
 
