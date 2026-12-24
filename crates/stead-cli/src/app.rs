@@ -9,6 +9,7 @@
 //! index has no Threads and Projects, is asked for a `thread_list` instead, and each Thread's
 //! directory stands in for its Project.
 
+mod conversation;
 pub mod filter_bar;
 mod index;
 mod navigation;
@@ -30,14 +31,17 @@ use stead_client::{ClientEvent, RequestId};
 use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread_log::{Entry as LogEntry, Items, ThreadId, changed_item};
+use stead_protocol::thread_log::{
+    ApprovalAnswer, ApprovalDecision, ItemId, ItemKind, Items, ThreadId,
+};
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::composer::Composer;
 use crate::config::{ClientState, Filters, LoadedConfig, ProjectKey, View};
 use crate::connect::{EnvironmentEvent, EnvironmentName};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
-use crate::render::{self, conversation};
+use crate::render;
+use crate::render::folding::Folds;
 use crate::text::one_line;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
@@ -54,6 +58,9 @@ const OPTION_HINT: &str = "option_as_alt";
 
 /// How many ticks the hint stays, which is 20 seconds.
 const TIP_TICKS: usize = 200;
+
+/// The message that has the agent carry out the plan it proposed.
+const IMPLEMENT: &str = "Implement the plan.";
 
 /// How many lines PageUp and PageDown move a sheet.
 const SHEET_PAGE: isize = 10;
@@ -279,6 +286,7 @@ pub struct ViewState<'a> {
     pub(crate) items: &'a Items,
     /// How many lines the conversation is scrolled up from its end.
     pub(crate) scroll: usize,
+    pub(crate) folds: &'a Folds,
     pub(crate) composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
@@ -362,6 +370,36 @@ impl ViewState<'_> {
             .cloned()
     }
 
+    /// The plan that the agent proposed and that waits for the user, if there is one: the
+    /// Thread's last, as long as no Turn runs, the user has neither said anything nor allowed
+    /// anything since, and the agent hasn't gone on to work.
+    pub(crate) fn proposed_plan(&self) -> Option<&ItemId> {
+        if self.status != ThreadStatus::Idle {
+            return None;
+        }
+        let items = self.items.as_slice().iter().rev();
+        let mut of_thread = items.filter(|it| it.scope.is_none() && it.rewound_by.is_none());
+        let last = of_thread.find(|item| {
+            let is_allowed = || {
+                let answer = item.resolution.as_ref().map(|it| it.answer.clone());
+                let answer = answer.map(serde_json::from_value::<ApprovalAnswer>);
+                let decision = answer.and_then(Result::ok).map(|it| it.decision);
+                let allowed = [ApprovalDecision::AllowOnce, ApprovalDecision::AllowAlways];
+                decision.is_some_and(|decision| allowed.contains(&decision))
+            };
+            match item.kind {
+                ItemKind::Plan { .. }
+                | ItemKind::UserMessage { .. }
+                | ItemKind::FreshSession
+                | ItemKind::ToolCall { .. } => true,
+                ItemKind::ApprovalRequest { .. } => is_allowed(),
+                _ => false,
+            }
+        });
+        let plan = last.filter(|item| matches!(item.kind, ItemKind::Plan { .. }));
+        plan.map(|item| &item.id)
+    }
+
     /// What the open Project is called.
     pub(crate) fn project_name(&self) -> Option<String> {
         Some(match self.project? {
@@ -433,6 +471,7 @@ pub struct App {
     ticks: usize,
     /// What a View that isn't a Thread has for items.
     no_items: Items,
+    no_folds: Folds,
 }
 
 impl App {
@@ -478,6 +517,7 @@ impl App {
             now: None,
             ticks: 0,
             no_items: Items::new(),
+            no_folds: Folds::default(),
         }
     }
 
@@ -508,6 +548,7 @@ impl App {
             status: self.status(),
             items: thread.map_or(&self.no_items, |thread| &thread.items),
             scroll: thread.map_or(0, |thread| thread.scroll),
+            folds: thread.map_or(&self.no_folds, |thread| &thread.folds),
             composer: &self.composer,
             composers: &self.composers,
             sending: self.sending(),
@@ -532,6 +573,7 @@ impl App {
                 let effects = self.tty_event(event);
                 // Any of them may have changed how much of the conversation shows.
                 self.clamp_scroll();
+                self.hold_or_let_go();
                 effects
             }
             AppInput::Config { loaded, error } => {
@@ -539,7 +581,7 @@ impl App {
                 // was asked for.
                 self.pending = Pending::default();
                 self.withdraw_quit_question();
-                self.loaded = *loaded;
+                self.in_place(|app| app.loaded = *loaded);
                 self.config_error = error;
                 Vec::new()
             }
@@ -636,10 +678,13 @@ impl App {
                 items,
                 ..
             } => {
-                if let Some(thread) = self.subscriber(subscription_id) {
-                    thread.items = items;
-                    thread.loaded = true;
-                    self.clamp_scroll();
+                if self.subscriber(subscription_id).is_some() {
+                    self.in_place(|app| {
+                        if let Some(thread) = &mut app.thread {
+                            thread.items = items;
+                            thread.loaded = true;
+                        }
+                    });
                 }
             }
             ClientEvent::ThreadLogEntry {
@@ -648,7 +693,11 @@ impl App {
                 ..
             } => {
                 if self.subscriber(subscription_id).is_some() {
-                    self.fold_entry(&entry);
+                    self.in_place(|app| {
+                        if let Some(thread) = &mut app.thread {
+                            thread.fold(&entry);
+                        }
+                    });
                 }
             }
             ClientEvent::SubscribeFailed {
@@ -928,23 +977,6 @@ impl App {
         self.state.folds.get(group).copied().unwrap_or(comes_folded)
     }
 
-    /// Folds an entry in. A conversation that is scrolled up stays where it is when something
-    /// below what it shows changes height.
-    fn fold_entry(&mut self, entry: &LogEntry) {
-        let id = changed_item(entry);
-        let width = self.conversation_size().width;
-        let Some(thread) = &mut self.thread else {
-            return;
-        };
-        let height = |items: &Items| conversation::height_of(items, &id, width);
-        let is_below = conversation::lines_after(&thread.items, &id, width) < thread.scroll;
-        let before = is_below.then(|| height(&thread.items));
-        thread.fold(entry);
-        if let Some(before) = before {
-            thread.scroll = (thread.scroll + height(&thread.items)).saturating_sub(before);
-        }
-    }
-
     fn tty_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key),
@@ -1157,12 +1189,15 @@ impl App {
             Action::StopTurn => return self.interrupt().into_iter().collect(),
             Action::Send => return self.send(),
             Action::Newline => self.composer.insert("\n"),
+            Action::ImplementPlan => return self.implement_plan(),
             Action::SelectNext
             | Action::SelectPrevious
             | Action::SelectFirst
             | Action::SelectLast => self.move_to(action),
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
+            Action::Open if self.focus == Focus::Conversation => self.open_or_fold_block(),
+            Action::Fold if self.focus == Focus::Conversation => self.fold_around_cursor(),
             Action::Close => self.page_state.sheet = None,
             // Behind a sheet, nothing folds.
             Action::Fold if self.shows_sheet() => {}
@@ -1185,7 +1220,7 @@ impl App {
 
     /// A key that isn't bound.
     fn plain_key(&mut self, key: KeyEvent) {
-        let page = usize::from(self.conversation_size().height).max(1);
+        let page = self.page_height();
         match key.code {
             KeyCode::PageUp if self.shows_sheet() => return self.scroll_sheet(-SHEET_PAGE),
             KeyCode::PageDown if self.shows_sheet() => return self.scroll_sheet(SHEET_PAGE),
@@ -1213,7 +1248,7 @@ impl App {
         }
     }
 
-    /// Moves through the sidebar's entries, or scrolls the conversation.
+    /// Moves through the sidebar's entries, the page's or the conversation's blocks.
     fn move_to(&mut self, action: Action) {
         match (self.focus, action) {
             (Focus::Page, _) if self.shows_sheet() => self.scroll_sheet(match action {
@@ -1243,10 +1278,10 @@ impl App {
                 };
                 self.selection = entries.get(to).cloned();
             }
-            (Focus::Conversation, Action::SelectNext) => self.scroll_down(1),
-            (Focus::Conversation, Action::SelectPrevious) => self.scroll_up(1),
-            (Focus::Conversation, Action::SelectFirst) => self.scroll_up(usize::MAX),
-            (Focus::Conversation, Action::SelectLast) => self.scroll_down(usize::MAX),
+            (Focus::Conversation, Action::SelectNext) => self.next_block(),
+            (Focus::Conversation, Action::SelectPrevious) => self.previous_block(),
+            (Focus::Conversation, Action::SelectFirst) => self.first_block(),
+            (Focus::Conversation, Action::SelectLast) => self.last_block(),
             _ => {}
         }
     }
@@ -1341,17 +1376,32 @@ impl App {
 
     /// Sends the message, unless it is blank or there is no Thread to send it to yet.
     fn send(&mut self) -> Vec<Effect> {
+        if self.thread.is_none() || self.composer.text().trim().is_empty() {
+            return Vec::new();
+        }
+        let text = self.composer.take();
+        self.send_text(text)
+    }
+
+    /// Sends the open Thread a message, and goes to the end of the conversation.
+    fn send_text(&mut self, text: String) -> Vec<Effect> {
         let Some(thread) = &mut self.thread else {
             return Vec::new();
         };
-        if self.composer.text().trim().is_empty() {
-            return Vec::new();
-        }
         thread.scroll = 0;
         vec![Effect::Request(RequestBody::ThreadSend {
             thread_id: thread.id.clone(),
-            text: self.composer.take(),
+            text,
         })]
+    }
+
+    /// Has the agent carry out the plan it proposed. What is in the composer stays there.
+    fn implement_plan(&mut self) -> Vec<Effect> {
+        if self.view().proposed_plan().is_none() {
+            self.inform("There is no plan to implement".to_owned());
+            return Vec::new();
+        }
+        self.send_text(IMPLEMENT.to_owned())
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.
@@ -1385,37 +1435,6 @@ impl App {
         };
         let is_send = |body: &&RequestBody| matches!(body, RequestBody::ThreadSend { thread_id, .. } if *thread_id == thread.id);
         self.unanswered.values().filter(is_send).count()
-    }
-
-    fn conversation_size(&self) -> Size {
-        render::conversation_size(&self.view(), self.size)
-    }
-
-    fn scroll_up(&mut self, lines: usize) {
-        if let Some(thread) = &mut self.thread {
-            thread.scroll = thread.scroll.saturating_add(lines);
-        }
-        self.clamp_scroll();
-    }
-
-    fn scroll_down(&mut self, lines: usize) {
-        if let Some(thread) = &mut self.thread {
-            thread.scroll = thread.scroll.saturating_sub(lines);
-        }
-    }
-
-    /// Keeps the conversation from scrolling past its first line.
-    fn clamp_scroll(&mut self) {
-        if self.thread.as_ref().is_none_or(|thread| thread.scroll == 0) {
-            return;
-        }
-        let size = self.conversation_size();
-        let height = usize::from(size.height);
-        if let Some(thread) = &mut self.thread {
-            let wanted = thread.scroll.saturating_add(height);
-            let lines = conversation::tail(&thread.items, size.width, wanted).len();
-            thread.scroll = thread.scroll.min(lines.saturating_sub(height));
-        }
     }
 }
 

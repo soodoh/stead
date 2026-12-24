@@ -104,7 +104,7 @@ actions! {
         SelectFirst "select_first" "To the top",
         SelectLast "select_last" "To the bottom",
         Open "open" "Open or choose",
-        Fold "fold" "Fold or unfold the group",
+        Fold "fold" "Fold, or unfold a group",
         Close "close" "Close",
         ArchiveOrDeleteThread "archive_or_delete_thread" "Archive or delete the Thread",
         Find "find" "Find in the Thread",
@@ -112,6 +112,7 @@ actions! {
         CopyThreadId "copy_thread_id" "Copy the Thread id",
         ForkThread "fork_thread" "Fork from the item",
         RewindThread "rewind_thread" "Rewind to the item",
+        ImplementPlan "implement_plan" "Implement the plan",
     }
     reserved: {
         FocusPaneLeft "focus_pane_left" "To the Pane on the left",

@@ -1,0 +1,22 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+ ── Harness profile: claude → claude-work ──────────────────────────────────────────────────────────────────────────────
+
+ ── Harness profile: claude → claude-work, with a Handoff ──────────────────────────────────────────────────────────────
+
+ ── Handoff to the new Harness profile ─────────────────────────────────────────────────────────────────────────────────
+
+ ── Handoff for the Fork ───────────────────────────────────────────────────────────────────────────────────────────────
+
+ ── Handoff for the Rewind ─────────────────────────────────────────────────────────────────────────────────────────────
+
+ ── Handoff, since the Harness session was lost ────────────────────────────────────────────────────────────────────────
+
+ ── Fresh session: the agent knows nothing from before ─────────────────────────────────────────────────────────────────
+
+ ── Another program wrote to the Harness session ───────────────────────────────────────────────────────────────────────
+
+ i Claude 9.9 is newer than the versions Stead was tested with, so some things may look different.
+ ! Couldn't fetch origin/main.
+ ✗ The Worktree is gone.

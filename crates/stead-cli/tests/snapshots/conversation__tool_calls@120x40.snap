@@ -1,0 +1,17 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+ ✓ $ cargo test   --workspace
+ ● $ ls -la
+   │ total 0 see https://a.dev
+ ✗ $ cargo clippy
+ ✓ Edit /work/stead/src/a.rs +2 −1
+ ✓ Edit src/new.rs +12
+ ✓ apply_patch +1 −1
+ ✗ Edit src/b.rs
+ ✓ Read /work/stead/src/lib.rs
+ ✓ Read https://b.dev/x
+ ✓ Search fn main
+ ✓ github · create_issue
+ ● docs · search  Search the docs
+ ○ Skill  tdd

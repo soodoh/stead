@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -20,8 +21,10 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_ignored = "0.1.14"
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+similar = { version = "3.3.0", default-features = false }
 stead-client = { path = "../stead-client" }
 stead-protocol = { path = "../stead-protocol" }
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
 # `config.toml`: read through serde, and edited in place with its comments kept.
 toml_edit = { version = "0.25.22", features = ["serde"] }
 unicode-segmentation = "1.14.0"

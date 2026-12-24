@@ -35,7 +35,7 @@ C-x o                   Focus the next region
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
-z                       Fold or unfold the group
+z                       Fold, or unfold a group
 D                       Archive or delete the Thread
 
 [conversation]
@@ -49,11 +49,13 @@ k, Up                   Up
 g g                     To the top
 G                       To the bottom
 Enter                   Open or choose
+z                       Fold, or unfold a group
 /                       Find in the Thread
 y                       Copy the item
 Y                       Copy the Thread id
 f                       Fork from the item
 r                       Rewind to the item
+C-c y                   Implement the plan
 
 [page]
 C-x C-c                 Quit; Steady keeps running
@@ -63,7 +65,7 @@ S-Tab, Left             Previous tab of the page
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
-z                       Fold or unfold the group
+z                       Fold, or unfold a group
 
 [page.usage]
 C-x C-c                 Quit; Steady keeps running
@@ -76,7 +78,7 @@ o                       Open the link in the browser
 j, Down                 Down
 k, Up                   Up
 Enter                   Open or choose
-z                       Fold or unfold the group
+z                       Fold, or unfold a group
 Esc                     Close
 
 [popup]
@@ -94,3 +96,4 @@ C-j, S-Enter            New line
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c C-s                 Stop the Turn
+C-c y                   Implement the plan

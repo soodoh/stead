@@ -1,0 +1,62 @@
+---
+source: crates/stead-cli/tests/folding.rs
+---
+                       ╭───────────────────────────────────╮
+                       │ Where does the archive code live? │
+                       ╰───────────────────────────────────╯
+
+ ✓ Read crates/stead-daemon/src/archive.rs
+
+   It lives in archive.rs.
+
+   Worked for 12s
+
+                ╭──────────────────────────────────────────╮
+                │ The archive test fails now and then. Fix │
+                │ it.                                      │
+                ╰──────────────────────────────────────────╯
+~~~ next page ~~~
+
+   Thought for 7s ⌄
+     The archive path removes the directory before the
+     holder has gone.
+     The holder then writes its spool, which makes the
+     directory again.
+     So I should wait for the holder to exit.
+     Let me read how it says that it has.
+ ✓ Read crates/stead-daemon/src/archive.rs
+ ✓ Read crates/stead-daemon/src/holder.rs
+ ✓ Search wait_for_exit
+ ✗ $ cargo test archive
+
+   The directory goes while the holder still writes to it.
+~~~ next page ~~~
+
+   Thought for 3s ⌄
+     Waiting for the exit event is better than a sleep.
+ ✓ Edit crates/stead-daemon/src/archive.rs +1
+ ✓ $ cargo test archive
+
+   The test passes now.
+
+               ╭───────────────────────────────────────────╮
+               │ Also have the change reviewed, and commit │
+               │ it.                                       │
+               ╰───────────────────────────────────────────╯
+
+ ● Review the change  Waiting for Check the tests     8m 21s
+~~~ next page ~~~
+     Waiting for the exit event is better than a sleep.
+ ✓ Edit crates/stead-daemon/src/archive.rs +1
+ ✓ $ cargo test archive
+
+   The test passes now.
+
+               ╭───────────────────────────────────────────╮
+               │ Also have the change reviewed, and commit │
+               │ it.                                       │
+               ╰───────────────────────────────────────────╯
+
+ ● Review the change  Waiting for Check the tests     8m 21s
+   ● Check the tests  $ cargo test archive            8m 19s
+ ● $ cargo clippy

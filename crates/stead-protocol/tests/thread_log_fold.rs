@@ -204,6 +204,7 @@ fn subagent(id: &str, status: ItemStatus) -> ItemKind {
         subagent_id: SubagentId::new(id),
         description: format!("Work of {id}"),
         harness_ids: vec![HarnessSubagentId::new(format!("toolu_{id}"))],
+        model: None,
         status,
     }
 }

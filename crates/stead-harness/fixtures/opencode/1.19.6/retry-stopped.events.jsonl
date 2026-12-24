@@ -1,0 +1,9 @@
+{"timestamp":1798125664244,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0001"},"type":"turn_started"}}
+{"timestamp":1798125664244,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0001"},"type":"user_message","content":[{"type":"text","text":"Name a colour."}]}}
+{"timestamp":1798125665140,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0002"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
+{"timestamp":1798125665680,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0003"},"type":"turn_started"}}
+{"timestamp":1798125665680,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0003"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
+{"timestamp":1798125665689,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"assistant_message_started","message_id":"msg_0004"}}
+{"timestamp":1798125665689,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"assistant_text_delta","message_id":"msg_0004","delta":"Oak."}}
+{"timestamp":1798125665689,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"assistant_message_finished","message_id":"msg_0004"}}
+{"timestamp":1798125665689,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"turn_finished","outcome":{"type":"completed"}}}

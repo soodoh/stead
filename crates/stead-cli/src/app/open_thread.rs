@@ -4,7 +4,11 @@
 //! sooner than the Thread's record does.
 
 use stead_protocol::stream::SubscriptionId;
-use stead_protocol::thread_log::{Entry, Item, ItemKind, Items, Origin, ThreadId, fold};
+use stead_protocol::thread_log::{
+    Entry, EntryBody, Item, ItemKind, Items, Origin, Patch, ThreadId, fold,
+};
+
+use crate::render::folding::{Folds, is_done};
 
 /// The Thread whose conversation shows.
 #[derive(Debug)]
@@ -17,6 +21,8 @@ pub(super) struct OpenThread {
     pub(super) items: Items,
     /// How many lines the conversation is scrolled up from its end.
     pub(super) scroll: usize,
+    /// What of the conversation the user has opened, and what it holds for them.
+    pub(super) folds: Folds,
 }
 
 impl OpenThread {
@@ -27,11 +33,23 @@ impl OpenThread {
             loaded: false,
             items: Items::new(),
             scroll: 0,
+            folds: Folds::default(),
         }
     }
 
     pub(super) fn fold(&mut self, entry: &Entry) {
         self.items = fold(std::mem::take(&mut self.items), entry);
+        if let EntryBody::Patch {
+            item_id,
+            patch: Patch::SetStatus { .. },
+        } = &entry.body
+            && let Some(item) = self.items.get(item_id)
+            && matches!(item.kind, ItemKind::SubagentStarted { .. })
+            && is_done(item)
+        {
+            let ended = &mut self.folds.ended;
+            ended.insert(item_id.clone(), entry.timestamp);
+        }
     }
 
     /// Whether a Turn is running, or is about to.

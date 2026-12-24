@@ -8,8 +8,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroU16;
 use std::ops::Range;
 
+use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::layout::Rect;
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::text::{is_url, urls};
@@ -28,6 +31,18 @@ impl Link {
             columns,
             url: url.to_owned(),
         })
+    }
+
+    /// The columns it takes up.
+    #[cfg(test)]
+    pub(super) fn columns(&self) -> &Range<usize> {
+        &self.columns
+    }
+
+    /// Where it leads.
+    #[cfg(test)]
+    pub(super) fn url(&self) -> &str {
+        &self.url
     }
 
     /// The link `by` columns further to the right.
@@ -81,8 +96,21 @@ pub(super) fn in_lines(lines: &[String], text: &str) -> Vec<Vec<Link>> {
     links
 }
 
+/// Draws `lines` in `area`, each with its links.
+pub(super) fn draw_lines(
+    frame: &mut Frame<'_>,
+    lines: impl IntoIterator<Item = (Line<'static>, Vec<Link>)>,
+    area: Rect,
+) {
+    let (lines, links): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
+    frame.render_widget(Paragraph::new(lines), area);
+    for (row, links) in area.rows().zip(links) {
+        write(frame.buffer_mut(), row, &links);
+    }
+}
+
 /// Makes `links` of what `line` shows. Where two are in the same place, the first one counts.
-pub(super) fn write(buffer: &mut Buffer, line: Rect, links: &[Link]) {
+fn write(buffer: &mut Buffer, line: Rect, links: &[Link]) {
     let line = line.intersection(buffer.area);
     if line.is_empty() {
         return;

@@ -6,6 +6,7 @@
 //!   supported size;
 //! - [`e2e`]: runs the real `stead` and `steady` on an isolated `STEAD_HOME`, with
 //!   `stead-fake-harness` on `PATH` as `claude`;
+//! - [`open_thread`]: a Thread that is open in the TUI, and the entries of its log;
 //! - [`pty`]: runs a command in a pseudo-terminal and reads its screen.
 
 // Every test file compiles its own copy of this module, and none uses all of it.
@@ -14,6 +15,7 @@
 pub mod app_driver;
 pub mod e2e;
 pub mod fake_steady;
+pub mod open_thread;
 pub mod probe_app;
 pub mod pty;
 

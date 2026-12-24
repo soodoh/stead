@@ -1,0 +1,72 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+█✓ $ cargo test
+█    --workspace
+█  │ line 1
+█  │ line 2
+█  │ line 3
+█  │ line 4
+█  │ line 5
+█  │ line 6
+█  │ line 7
+█  │ line 8
+█  │ line 9
+█  │ line 10
+█  │ line 11
+█  │ line 12
+┃● $ ls -la
+┃  │ total 0 see https://a.dev
+┃✗ $ cargo clippy
+┃  │ No output
+┃✓ Edit /work/stead/src/a.rs +2 −1
+┃  │       one();
+┃  │ -     two();
+┃  │ +     2();
+┃  │       three();
+┃  │ +     four();
+┃  │   }
+┃✓ Edit src/new.rs +12
+┃  │ + line 1
+┃  │ + line 2
+┃  │ + line 3
+┃  │ + line 4
+┃  │ + line 5
+┃  │ + line 6
+┃  │ + line 7
+┃  │ + line 8
+~~~ next page ~~~
+┃  │       three();
+┃  │ +     four();
+┃  │   }
+┃✓ Edit src/new.rs +12
+┃  │ + line 1
+┃  │ + line 2
+┃  │ + line 3
+┃  │ + line 4
+┃  │ + line 5
+┃  │ + line 6
+┃  │ + line 7
+┃  │ + line 8
+┃  │ + line 9
+┃  │ + line 10
+┃  │ + line 11
+┃  │ + line 12
+┃  │ \ No newline at the end
+┃✓ apply_patch +1 −1
+┃  │ *** Update File: src/lib.rs
+┃  │ @@
+┃  │ - old
+┃  │ + new
+┃✗ Edit src/b.rs
+┃  │ No such file
+┃✓ Read /work/stead/src/lib.rs
+┃  │ what it read
+┃✓ Read https://b.dev/x
+┃  │ No output
+┃✓ Search fn main
+┃  │ No output
+┃✓ github · create_issue
+┃  │ No output
+┃● docs · search  Search the docs
+█○ Skill  tdd
