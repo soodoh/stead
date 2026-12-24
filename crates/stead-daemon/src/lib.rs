@@ -9,6 +9,7 @@
 //! - [`listener`]: the Unix socket listener and its peer-uid check;
 //! - [`connections`]: the open connections, each running the protocol's server session;
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
+//! - [`settings`]: `steady.toml`, its schema and its hot reload;
 //! - [`threads`]: the requests on Threads;
 //! - [`profile`]: the implicit Harness profile;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
@@ -36,6 +37,7 @@ pub mod profile;
 pub mod random;
 pub mod serve;
 pub mod session;
+pub mod settings;
 pub mod start;
 pub mod startup;
 pub mod t3_store;
