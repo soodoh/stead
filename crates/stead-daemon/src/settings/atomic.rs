@@ -1,4 +1,7 @@
 //! Replaces a file in one step.
+//!
+//! `stead` replaces its own files in the same way, with code of its own, because it can't depend
+//! on this crate (ADR 0014).
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -14,13 +17,18 @@ pub(super) enum Access {
     Private,
 }
 
-/// Makes `contents` the file at `path`, so that whoever reads it finds the old file or the new
-/// one, also after a crash. A link stays, and the file that it leads to is replaced. The directory
-/// is made if it's missing.
+/// A file that is written, beside the one it is to replace. It goes when it is dropped instead.
+pub(super) struct Replacement {
+    unfinished: PathBuf,
+    target: PathBuf,
+}
+
+/// Writes `contents` to replace the file at `path`. A link stays, and the file that it leads to is
+/// replaced. The directory is made if it's missing.
 ///
 /// The unfinished file always has the same name, so one that a crash left behind doesn't stay.
 /// Only one thread at a time may replace a file.
-pub(super) fn replace(path: &Path, contents: &[u8], access: Access) -> io::Result<()> {
+pub(super) fn prepare(path: &Path, contents: &[u8], access: Access) -> io::Result<Replacement> {
     let target = follow(path)?;
     let mut name = std::ffi::OsString::from(".");
     name.push(target.file_name().unwrap_or_default());
@@ -30,31 +38,41 @@ pub(super) fn replace(path: &Path, contents: &[u8], access: Access) -> io::Resul
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&unfinished)?;
-        if access == Access::Unchanged
-            && let Ok(old) = fs::metadata(&target)
-        {
-            file.set_permissions(old.permissions())?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&unfinished)?;
+    let replacement = Replacement { unfinished, target };
+    if access == Access::Unchanged
+        && let Ok(old) = fs::metadata(&replacement.target)
+    {
+        file.set_permissions(old.permissions())?;
+    }
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(replacement)
+}
+
+impl Replacement {
+    /// Puts it in place, so that whoever reads the file finds the old one or this, also after a
+    /// crash.
+    pub(super) fn put_in_place(self) -> io::Result<()> {
+        fs::rename(&self.unfinished, &self.target)?;
+        // Without this, a power loss could bring the old file back. Some file systems can't do
+        // it, and the new file is in place either way.
+        if let Some(directory) = self.target.parent() {
+            let _ = File::open(directory).and_then(|directory| directory.sync_all());
         }
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::rename(&unfinished, &target)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&unfinished);
+        Ok(())
     }
-    written?;
-    // Without this, a power loss could bring the old file back. Some file systems can't do it,
-    // and the new file is in place either way.
-    if let Some(directory) = target.parent() {
-        let _ = File::open(directory).and_then(|directory| directory.sync_all());
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        // Once it is in place, there is nothing here.
+        let _ = fs::remove_file(&self.unfinished);
     }
-    Ok(())
 }
 
 /// The file itself, where `path` is a link to it. It may be missing, but its directory is there

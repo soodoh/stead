@@ -11,7 +11,7 @@ use std::io::{self, ErrorKind, Read};
 use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
 use stead_protocol::settings::RESERVED_SECRET_PREFIX;
@@ -21,11 +21,8 @@ use super::Registry;
 use super::atomic::{self, Access};
 use super::sections::{SecretReference, SecretValue};
 
-/// The secret store. Its clones share it.
-#[derive(Clone)]
-pub struct SecretStore(Arc<Store>);
-
-struct Store {
+/// The secret store.
+pub struct SecretStore {
     path: PathBuf,
     /// Locked while the file is read, changed and written.
     changing: Mutex<()>,
@@ -37,10 +34,10 @@ type Secrets = BTreeMap<String, String>;
 impl SecretStore {
     /// The store in the file at `path`, which there may not be yet. Steady makes one of these.
     pub fn new(path: PathBuf) -> Self {
-        Self(Arc::new(Store {
+        Self {
             path,
             changing: Mutex::new(()),
-        }))
+        }
     }
 
     /// The names of the secrets, without Steady's own.
@@ -90,7 +87,7 @@ impl SecretStore {
 
     /// Every secret, Steady's own among them.
     pub(super) fn read(&self) -> io::Result<Secrets> {
-        let mut file = match File::open(&self.0.path) {
+        let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Secrets::new()),
             Err(error) => return Err(error),
@@ -109,7 +106,7 @@ impl SecretStore {
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Secrets) -> T) -> io::Result<T> {
-        let changing = self.0.changing.lock();
+        let changing = self.changing.lock();
         let _changing = changing.unwrap_or_else(PoisonError::into_inner);
         let old = self.read()?;
         let mut new = old.clone();
@@ -117,7 +114,7 @@ impl SecretStore {
         if new != old {
             let mut text = serde_json::to_string_pretty(&new)?;
             text.push('\n');
-            atomic::replace(&self.0.path, text.as_bytes(), Access::Private)?;
+            atomic::prepare(&self.path, text.as_bytes(), Access::Private)?.put_in_place()?;
         }
         Ok(result)
     }
@@ -157,7 +154,7 @@ impl fmt::Display for UnresolvedSecret {
 impl std::error::Error for UnresolvedSecret {}
 
 /// A `steady.toml` whose credentials have to go into the secret store.
-pub struct MovedSecrets {
+pub struct ExtractedSecrets {
     /// The file's text, with a reference in place of each.
     pub text: String,
     /// The credentials, by the names that the references have.
@@ -171,11 +168,11 @@ impl Registry {
     ///
     /// Each is named for its setting, such as `profiles.work.api_key`. When `stored` has another
     /// secret with that name, a number behind it keeps them apart.
-    pub fn move_secrets(
+    pub fn extract_secrets(
         &self,
         text: &str,
         stored: &BTreeMap<String, String>,
-    ) -> Option<MovedSecrets> {
+    ) -> Option<ExtractedSecrets> {
         // `toml_edit` doesn't count the mark where it says where things are.
         let (mark, text) = super::edit::split_mark(text);
         let document = Document::parse(text).ok()?;
@@ -219,7 +216,7 @@ impl Registry {
             secrets.insert(name, value);
         }
         new.push_str(&text[kept_from..]);
-        Some(MovedSecrets { text: new, secrets })
+        Some(ExtractedSecrets { text: new, secrets })
     }
 }
 

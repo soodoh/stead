@@ -471,7 +471,8 @@ pub enum ErrorCode {
     /// A `thread_interrupt` names a Thread that has no Turn to interrupt.
     ThreadNotWorking,
     /// `steady.toml` has changed since the revision that a `settings_edit` or `settings_replace`
-    /// is for. Nothing was written.
+    /// is for. Nothing was written, unless Steady stopped just before it could answer: then the
+    /// change can be this request's own. Either way, the client asks for the text again.
     SettingsConflict,
     /// Steady would refuse the `steady.toml` that a `settings_edit` or `settings_replace` comes
     /// to, so nothing was written. The message says what is wrong with it, and on which line.

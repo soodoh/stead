@@ -125,20 +125,19 @@ impl Changing<'_> {
         let Some(new) = self.stored_secrets_of(text)? else {
             return Ok(None);
         };
+        let replacement = atomic::prepare(&self.files.path, new.as_bytes(), Access::Unchanged)?;
+        // As late as possible, since an editor may save the file at any time.
         if fs::read(&self.files.path)? != text.as_bytes() {
             return Ok(None);
         }
-        atomic::replace(&self.files.path, new.as_bytes(), Access::Unchanged)?;
+        replacement.put_in_place()?;
         Ok(Some(new))
     }
 
     fn read_at(&self, base: &SettingsRevision) -> Result<Vec<u8>, RequestError> {
         let old = self.files.read()?;
         if revision_of(&old) != *base {
-            return Err(RequestError {
-                code: ErrorCode::SettingsConflict,
-                message: "steady.toml has changed since that revision".to_owned(),
-            });
+            return Err(conflict());
         }
         Ok(old)
     }
@@ -158,8 +157,14 @@ impl Changing<'_> {
             })?
             .unwrap_or(new);
         if new.as_bytes() != old {
-            atomic::replace(&self.files.path, new.as_bytes(), Access::Unchanged)
-                .map_err(|error| file_failed("written", &error.to_string()))?;
+            let failed = |error: io::Error| file_failed("written", &error.to_string());
+            let replacement = atomic::prepare(&self.files.path, new.as_bytes(), Access::Unchanged)
+                .map_err(failed)?;
+            // An editor may have saved the file in the meantime.
+            if self.files.read()? != old {
+                return Err(conflict());
+            }
+            replacement.put_in_place().map_err(failed)?;
         }
         Ok(revision_of(new.as_bytes()))
     }
@@ -172,18 +177,21 @@ impl Changing<'_> {
     fn stored_secrets_of(&self, text: &str) -> io::Result<Option<String>> {
         let registry = self.files.registry;
         // Most files have none, and don't need the store.
-        if registry.move_secrets(text, &Default::default()).is_none() {
+        if registry
+            .extract_secrets(text, &Default::default())
+            .is_none()
+        {
             return Ok(None);
         }
         let store = &self.files.secrets;
-        let Some(moved) = registry.move_secrets(text, &store.read()?) else {
+        let Some(extracted) = registry.extract_secrets(text, &store.read()?) else {
             return Ok(None);
         };
-        store.add(&moved.secrets)?;
-        for name in moved.secrets.keys() {
+        store.add(&extracted.secrets)?;
+        for name in extracted.secrets.keys() {
             tracing::info!(secret = %name, "moved a credential from the settings into the secret store");
         }
-        Ok(Some(moved.text))
+        Ok(Some(extracted.text))
     }
 }
 
@@ -193,6 +201,13 @@ impl From<SettingsError> for RequestError {
             code: ErrorCode::InvalidSettings,
             message: error.to_string(),
         }
+    }
+}
+
+fn conflict() -> RequestError {
+    RequestError {
+        code: ErrorCode::SettingsConflict,
+        message: "steady.toml has changed since that revision".to_owned(),
     }
 }
 

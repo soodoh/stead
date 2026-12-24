@@ -96,7 +96,9 @@ pub enum SettingsEdit {
         /// Its slug, which isn't blank.
         slug: String,
     },
-    /// Gives a Harness profile another slug, also where other settings in the file name it.
+    /// Gives a Harness profile another slug, also where other settings in the file name it. It
+    /// goes on running the same Harness, so when only the old slug says which, that becomes its
+    /// `harness`.
     RenameProfile {
         /// The slug it has.
         from: String,

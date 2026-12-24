@@ -219,9 +219,10 @@ impl RequestHandler for SteadyCore {
 impl SteadyCore {
     /// Applies `body`, which changes the settings' files, and records its outcome for dedupe.
     ///
-    /// The files aren't part of the transaction, so a crash can come between the two. The repeat
-    /// is then applied again. That does no harm: an edit is refused as a conflict, because the
-    /// file is no longer at its base, and a secret is as it was asked to be.
+    /// The files aren't part of the transaction, so a crash can come between the two, and dedupe
+    /// (ADR 0011) then doesn't know of the request. The files still end up as the client asked,
+    /// but its repeat can get another answer: an edit that was made is a conflict, because the
+    /// file is no longer at its base, and a secret that was removed is unknown.
     fn change_settings(
         &self,
         key: DedupeKey,

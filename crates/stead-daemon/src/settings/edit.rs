@@ -55,12 +55,17 @@ impl Registry {
             }
             SettingsEdit::Clear { scope, key } => {
                 let mut new = remove(text, &path_in(scope, key)?)?;
+                if let SettingsScope::Profile { slug } = scope {
+                    // The last of its settings may have been all there was of it.
+                    if has_profile(text, slug)? && !has_profile(&new, slug)? {
+                        new = add_profile(&new, slug, newline)?;
+                    }
+                    return Ok(new);
+                }
                 // Under its old name, the setting would still apply.
-                if !matches!(scope, SettingsScope::Profile { .. }) {
-                    for (old, current) in &self.renames {
-                        if current.names().starts_with(key) {
-                            new = remove(&new, &path_in(scope, &old.names())?)?;
-                        }
+                for (old, current) in &self.renames {
+                    if current.names().starts_with(key) {
+                        new = remove(&new, &path_in(scope, &old.names())?)?;
                     }
                 }
                 Ok(new)
@@ -225,6 +230,13 @@ fn rename_profile(text: &str, from: &str, to: &str, newline: &str) -> Result<Str
         new = replaced(&new, span, &new_name);
     }
 
+    // Without this setting, the slug says which Harness it runs.
+    let mut harness = profile(to);
+    harness.push("harness".to_owned());
+    if find(parse(&new)?.as_item(), &harness).is_none() {
+        new = set(&new, &harness, &written(Value::from(from)), newline)?;
+    }
+
     let mut scopes = vec![Vec::new()];
     if let Some(projects) = parse(&new)?.get(PROJECTS).and_then(Item::as_table_like) {
         let repo_paths = projects.iter().filter(|(name, _)| name.starts_with('/'));
@@ -328,13 +340,22 @@ fn remove(text: &str, path: &[String]) -> Result<String, RequestError> {
         let Some(value) = values_of(item).into_iter().next() else {
             return Ok(text.to_owned());
         };
-        let before = values_in(table)
-            .into_iter()
-            .take_while(|it| it.start < value.start)
-            .last();
+        let values = values_in(table);
+        let before = values.iter().rfind(|it| it.start < value.start);
+        let next = values.iter().find(|it| it.start > value.start);
+        let line = start_of_line(text, value.start)..end_of_line(text, value.end);
+        let comma = after_comma(text, value.end);
+        let has_its_lines = before.map_or(around.start + 1, |it| it.end) <= line.start
+            && line.end < around.end
+            && comma <= line.end
+            && next.is_none_or(|next| {
+                next.start >= line.end && !text[line.clone()].trim_start().starts_with(',')
+            });
         let range = match before {
+            // Its own comment goes with it, and the others stay.
+            _ if has_its_lines => line,
             Some(before) => before.end..value.end,
-            None => around.start + 1..after_comma(text, value.end),
+            None => around.start + 1..comma,
         };
         // A table of dotted keys has more than one value.
         return remove(&replaced(text, range, ""), path);
@@ -348,8 +369,7 @@ fn remove(text: &str, path: &[String]) -> Result<String, RequestError> {
     let mut kept_from = 0;
     spans.sort_by_key(|span| span.start);
     for span in spans {
-        let start = text[..span.start].rfind('\n').map_or(0, |at| at + 1);
-        rest.push_str(&text[kept_from..start]);
+        rest.push_str(&text[kept_from..start_of_line(text, span.start)]);
         kept_from = end_of_line(text, span.end);
     }
     Ok(rest + &text[kept_from..])
@@ -405,6 +425,11 @@ fn dotted(path: &[String]) -> String {
 
 fn replaced(text: &str, range: Range<usize>, new: &str) -> String {
     format!("{}{new}{}", &text[..range.start], &text[range.end..])
+}
+
+/// Where the line that `at` is on starts.
+fn start_of_line(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |end| end + 1)
 }
 
 /// Where the line that `at` is on ends, with its line ending.

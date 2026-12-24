@@ -176,6 +176,47 @@ fn an_override_that_is_cleared_leaves_the_environments_setting() {
 }
 
 #[test]
+fn a_setting_is_cleared_from_an_inline_table_with_its_own_comment() {
+    let text =
+        |lines: &str| format!("threads.default_model = {{\n  # Why\n{lines}  # the end\n}}\n");
+    let profile = "  profile = \"a\", # about the profile\n";
+    let model = "  model = \"m\", # about the model\n";
+    let options = "  options = { fast = true, effort = \"high\" } # about them\n";
+    let all = text(&format!("{profile}{model}{options}"));
+    let clear = |key: &str| edited(&all, &[clear(&format!("threads default_model {key}"))]);
+    assert_eq!(clear("model"), text(&format!("{profile}{options}")));
+    assert_eq!(clear("options"), text(&format!("{profile}{model}")));
+    assert_eq!(
+        clear("options fast"),
+        all.replace("{ fast = true, effort", "{ effort")
+    );
+
+    let commas_first = "threads.default_model = {\n  profile = \"a\"\n  , model = \"m\"\n  , \
+                        options = {}\n}\n";
+    for key in ["model", "options"] {
+        let edits = [clear_in(
+            SettingsScope::Environment,
+            &format!("threads default_model {key}"),
+        )];
+        let left = edited(commas_first, &edits);
+        let gone = format!(", {key} =");
+        assert!(!left.contains(&gone) && left.contains("profile"), "{left}");
+    }
+}
+
+#[test]
+fn a_harness_profile_stays_when_its_last_setting_is_cleared() {
+    assert_eq!(
+        edited(
+            "profiles.work.color = \"red\"\n",
+            &[clear_in(profile("work"), "color")]
+        ),
+        "[profiles.work]\n"
+    );
+    assert_eq!(edited("", &[clear_in(profile("work"), "color")]), "");
+}
+
+#[test]
 fn a_setting_is_cleared_under_its_old_name_too() {
     let text = "[settle]\nafter_days = 3\non_pr_close = false\n";
     assert_eq!(
@@ -250,6 +291,7 @@ A = "old"
 [profiles . "old"] # here
 # old
 usage.account = "old"
+harness = "pi"
 "#;
     let expected = r#"text_generation = { profile = "my work", model = "old" }
 threads.default_model.profile = "my work" # mine
@@ -268,21 +310,25 @@ A = "old"
 [profiles . "my work"] # here
 # old
 usage.account = "old"
+harness = "pi"
 "#;
     assert_eq!(edited(text, &[rename_profile("old", "my work")]), expected);
 
+    // The slug said which Harness it runs.
     for (text, expected) in [
         (
             "profiles.old.color = \"red\"\nkeep_awake = true\nprofiles.old.args = []\n",
-            "profiles.new.color = \"red\"\nkeep_awake = true\nprofiles.new.args = []\n",
+            "profiles.new.color = \"red\"\nkeep_awake = true\nprofiles.new.args = []\n\
+             profiles.new.harness = \"old\"\n",
         ),
         (
             "profiles = { old = { color = \"red\" } }\n",
-            "profiles = { new = { color = \"red\" } }\n",
+            "profiles = { new = { color = \"red\", harness = \"old\" } }\n",
         ),
         (
             "[profiles]\nold.color = \"red\"\nold.usage.account = \"a\"\n",
-            "[profiles]\nnew.color = \"red\"\nnew.usage.account = \"a\"\n",
+            "[profiles]\nnew.color = \"red\"\nnew.usage.account = \"a\"\n\
+             new.harness = \"old\"\n",
         ),
     ] {
         assert_eq!(edited(text, &[rename_profile("old", "new")]), expected);
@@ -371,7 +417,7 @@ fn an_edit_that_cannot_be_made_is_refused() {
 /// `text` once its credentials are in a store that has `stored`, and what goes in there.
 fn moved(text: &str, stored: &[(&str, &str)]) -> (String, BTreeMap<String, String>) {
     let moved = registry()
-        .move_secrets(text, &secrets(stored))
+        .extract_secrets(text, &secrets(stored))
         .unwrap_or_else(|| panic!("nothing moves:\n{text}"));
     registry()
         .load(&moved.text, &Default::default())
@@ -442,7 +488,7 @@ Known = { secret = \"known\" }
     ];
     assert_eq!(stored, secrets(&expected));
 
-    assert!(registry().move_secrets(&new, &stored).is_none());
+    assert!(registry().extract_secrets(&new, &stored).is_none());
 }
 
 #[test]
