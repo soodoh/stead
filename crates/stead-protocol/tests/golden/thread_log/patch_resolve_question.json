@@ -9,6 +9,7 @@
 			"type": "resolve",
 			"resolution": {
 				"answer": {
+					"type": "answered",
 					"answers": [
 						{
 							"choices": ["SQLite"]
@@ -17,8 +18,7 @@
 							"choices": [],
 							"other": "stead-store"
 						}
-					],
-					"type": "answered"
+					]
 				},
 				"device_id": "01KCRT0000DEVC000000000001"
 			}
