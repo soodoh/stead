@@ -16,7 +16,39 @@ use crate::config::{ClientState, Filters, View};
 use crate::keymap::{Action, Context};
 use crate::render;
 use crate::text::{is_url, wire_name};
-use route::{PageRoute, Tab};
+use route::{PageRoute, PageTab};
+
+/// What a page without any content yet says.
+const NOT_BUILT: &str = "This page isn't built yet.";
+
+/// What the user is doing on the open page. Leaving the page, or a tab of it, forgets it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageState {
+    /// What the user moved to.
+    pub(crate) selection: Option<Target>,
+    /// The row that a page route led to. Until the user folds or filters something, it shows
+    /// whatever is folded or filtered.
+    shown_record: Option<String>,
+    /// Whether the user is writing in the search, which holds only while the page has the focus.
+    pub(super) is_searching: bool,
+    /// The sheet that was opened. It only shows on a narrow screen.
+    pub(super) sheet: Option<OpenSheet>,
+}
+
+/// A sheet with a row's detail.
+#[derive(Clone, Debug)]
+pub(super) struct OpenSheet {
+    /// The row's id.
+    row: String,
+    /// How many lines it is scrolled down.
+    scroll: usize,
+}
+
+impl OpenSheet {
+    fn new(row: String) -> Self {
+        Self { row, scroll: 0 }
+    }
+}
 
 /// The name of `page` in the client state.
 pub(super) fn name(page: Page) -> String {
@@ -30,17 +62,17 @@ pub(super) fn context(view: Option<&View>) -> Context {
 }
 
 /// The tab of `page` that was open last, or else its first.
-fn tab_of(page: Page, state: &ClientState) -> Tab {
-    let tabs = Tab::of(page);
+fn tab_of(page: Page, state: &ClientState) -> PageTab {
+    let tabs = PageTab::of(page);
     let last = state.page_tabs.get(&name(page));
     let last = last.and_then(|last| tabs.iter().find(|tab| tab.name() == last));
     *last.unwrap_or(&tabs[0])
 }
 
 /// The filters that `tab` offers, as far as their options are known without its content.
-fn offered(tab: Tab) -> Vec<Filter> {
+fn offered(tab: PageTab) -> Vec<Filter> {
     match tab {
-        Tab::Runs => vec![Filter::many(
+        PageTab::Runs => vec![Filter::many(
             "state",
             "State",
             &[
@@ -55,7 +87,7 @@ fn offered(tab: Tab) -> Vec<Filter> {
                 ("cancelled", "Cancelled"),
             ],
         )],
-        Tab::PullRequests => vec![
+        PageTab::PullRequests => vec![
             Filter::many(
                 "state",
                 "State",
@@ -84,7 +116,7 @@ fn offered(tab: Tab) -> Vec<Filter> {
                 ],
             ),
         ],
-        Tab::Issues => vec![Filter::one(
+        PageTab::Issues => vec![Filter::one(
             "involvement",
             "Involvement",
             &[
@@ -93,7 +125,11 @@ fn offered(tab: Tab) -> Vec<Filter> {
                 ("mentioned", "Mentions me"),
             ],
         )],
-        Tab::Workflows | Tab::Pools | Tab::Store | Tab::Quota | Tab::CostAndTokens => Vec::new(),
+        PageTab::Workflows
+        | PageTab::Pools
+        | PageTab::Store
+        | PageTab::Quota
+        | PageTab::CostAndTokens => Vec::new(),
     }
 }
 
@@ -116,21 +152,26 @@ impl ViewState<'_> {
     /// The outline page that is open, if the View is one.
     pub(crate) fn outline(&self, is_narrow: bool) -> Option<Outline> {
         match self.view? {
+            View::Thread { .. } => None,
             View::NeedsYou => Some(self.needs_you()),
+            View::Settings => Some(Outline {
+                empty: NOT_BUILT.to_owned(),
+                ..Outline::default()
+            }),
             view => Some(self.page(view.page()?, is_narrow)),
         }
     }
 
     /// The tab that is open, on a page that has any.
-    fn tab(&self) -> Option<Tab> {
+    fn tab(&self) -> Option<PageTab> {
         Some(tab_of(self.view?.page()?, self.remembered))
     }
 
-    /// What `tab` is filtered by. A record that a route led to shows all the same, so until the
-    /// user does something about the filters, there are none then.
-    pub(crate) fn filters(&self, tab: Tab) -> Filters {
+    /// What `tab` is filtered by. A record that a page route led to shows all the same, so until
+    /// the user does something about the filters, there are none then.
+    pub(crate) fn filters(&self, tab: PageTab) -> Filters {
         let filters = self.remembered.page_filters.get(tab.name());
-        let filters = filters.filter(|_| self.shown_record.is_none());
+        let filters = filters.filter(|_| self.page_state.shown_record.is_none());
         filters.cloned().unwrap_or_default()
     }
 
@@ -138,19 +179,21 @@ impl ViewState<'_> {
         let context = Context::OnPage(page);
         let hint = |action, label| self.hint(context, action, label);
         let tab = tab_of(page, self.remembered);
-        let tabs = Tab::of(page);
+        let tabs = PageTab::of(page);
         let filters = self.filters(tab);
         let offered = offered(tab);
 
+        let is_searching = self.page_state.is_searching;
+        let shown_record = self.page_state.shown_record.as_ref();
         let list = self.lists.get(&tab);
         let mut groups = list.cloned().unwrap_or_default();
         for group in &mut groups {
-            let has_record = |id| group.rows.iter().any(|row| row.id == id);
-            group.folded = self.is_folded(&group.name, group.folded)
-                && !self.shown_record.is_some_and(has_record);
+            let has_record = |id: &String| group.rows.iter().any(|row| row.id == *id);
+            group.folded =
+                self.is_folded(&group.name, group.folded) && !shown_record.is_some_and(has_record);
             for row in &mut group.rows {
                 // The keys are text then.
-                if self.searching {
+                if is_searching {
                     row.hints.clear();
                     continue;
                 }
@@ -163,7 +206,7 @@ impl ViewState<'_> {
             }
         }
         let empty = match list {
-            None => "This page isn't built yet.",
+            None => NOT_BUILT,
             Some(_) if filters.is_empty() => "Nothing here.",
             Some(_) => "Nothing matches the search and the filters.",
         };
@@ -172,13 +215,15 @@ impl ViewState<'_> {
             in_search(Action::Open, "keep"),
             in_search(Action::Close, "clear"),
             None,
+            None,
         ];
         let page_hints = [
             hint(Action::SearchPage, "search"),
             hint(Action::FilterPage, "filter").filter(|_| !offered.is_empty()),
             hint(Action::NextPageTab, "next tab").filter(|_| tabs.len() > 1),
+            hint(Action::Fold, "fold").filter(|_| !groups.is_empty()),
         ];
-        let hints = if self.searching {
+        let hints = if is_searching {
             search_hints
         } else {
             page_hints
@@ -192,10 +237,11 @@ impl ViewState<'_> {
                 })
                 .collect(),
             tab: tabs.iter().position(|it| *it == tab).unwrap_or(0),
-            filter_bar: FilterBar::new(&offered, &filters, self.searching),
+            filter_bar: FilterBar::new(&offered, &filters, is_searching),
             groups,
             empty: empty.to_owned(),
-            fold_hints: hint(Action::Fold, "fold or unfold").into_iter().collect(),
+            // It is among the page's.
+            fold_hints: Vec::new(),
             hints: hints.into_iter().flatten().collect(),
             is_narrow,
         }
@@ -204,27 +250,25 @@ impl ViewState<'_> {
     /// The sheet with the selected row's detail, if it is open. It takes the screen's place where
     /// that is narrow.
     pub(crate) fn sheet(&self) -> Option<Sheet> {
-        let scroll = self.sheet_scroll.filter(|_| self.focus == Focus::Page)?;
-        let context = context(self.view);
+        let open = self.page_state.sheet.as_ref();
+        let open = open.filter(|_| self.focus == Focus::Page)?;
         // The detail is there already, so its key isn't among the row's.
         let outline = self.outline(false)?;
-        let mut row = outline.selected_row(self.page_selection)?.clone();
-        // Another row would stand in for one that is gone, or that isn't there yet.
-        if matches!(self.page_selection, Some(Target::Row(id)) if *id != row.id) {
-            return None;
-        }
+        let row = outline.selected_row(self.page_state.selection.as_ref());
+        // Another row is selected while this one isn't listed.
+        let mut row = row.filter(|row| row.id == open.row)?.clone();
         let mut hints = std::mem::take(&mut row.hints);
-        hints.extend(self.hint(context, Action::Close, "close"));
+        hints.extend(self.hint(context(self.view), Action::Close, "close"));
         Some(Sheet {
             back: self.tab()?.title().to_owned(),
             row,
             hints,
-            scroll,
+            scroll: open.scroll,
         })
     }
 
     /// The filters that the open page offers, and what is chosen of them.
-    pub(crate) fn open_filters(&self) -> (Vec<Filter>, Filters) {
+    pub(crate) fn offered_filters(&self) -> (Vec<Filter>, Filters) {
         let tab = self.tab();
         let filters = tab.map(|tab| (offered(tab), self.filters(tab)));
         filters.unwrap_or_default()
@@ -242,36 +286,33 @@ impl App {
     /// Sets what `tab` lists. Its rows are what comes through [its filters](Filters), and the
     /// row of a record that a [`PageRoute`] leads to has [`Record::row_id`](route::Record::row_id)
     /// for its id. A group's `folded` is how it comes, before the user folds or unfolds it.
-    pub fn list(&mut self, tab: Tab, groups: Vec<Group>) {
+    pub fn list(&mut self, tab: PageTab, groups: Vec<Group>) {
         self.lists.insert(tab, groups);
     }
 
     /// Opens what a link into a page leads to. The record it names is selected, or will be once
     /// the page lists it.
-    pub fn open_route(&mut self, route: PageRoute) -> Vec<Effect> {
+    pub fn open_page(&mut self, route: PageRoute) -> Vec<Effect> {
         let (view, tab, record) = route.into_parts();
         let mut effects = self.show(view);
-        self.searching = false;
         if let Some(tab) = tab.filter(|tab| self.view().tab() != Some(*tab)) {
             effects.push(self.turn_to(tab));
         }
-        self.shown_record = None;
-        self.sheet_scroll = None;
         if let Some(record) = record {
             let id = record.row_id();
-            self.page_selection = Some(Target::Row(id.clone()));
-            self.shown_record = Some(id);
-            self.sheet_scroll = render::is_narrow(self.size).then_some(0);
+            self.page_state = PageState {
+                selection: Some(Target::Row(id.clone())),
+                shown_record: Some(id.clone()),
+                sheet: render::is_narrow(self.size).then(|| OpenSheet::new(id)),
+                is_searching: false,
+            };
+        } else {
+            self.page_state = PageState {
+                selection: self.page_state.selection.take(),
+                ..PageState::default()
+            };
         }
         effects
-    }
-
-    /// Forgets what the user did on a page that is left, or on a tab of it.
-    pub(super) fn reset_page(&mut self) {
-        self.page_selection = None;
-        self.shown_record = None;
-        self.sheet_scroll = None;
-        self.searching = false;
     }
 
     /// Tells Steady that the open View shows a page, if it does.
@@ -294,7 +335,7 @@ impl App {
         let Some(page) = page else {
             return Vec::new();
         };
-        match act(&page, &mut self.page_selection) {
+        match act(&page, &mut self.page_state.selection) {
             Some(outcome) => self.page_outcome(&page, outcome),
             None => Vec::new(),
         }
@@ -310,12 +351,14 @@ impl App {
 
     pub(super) fn move_on_page(&mut self, to: Move) {
         if let Some(page) = self.outline() {
-            page.go(&mut self.page_selection, to);
+            self.page_state.sheet = None;
+            page.go(&mut self.page_state.selection, to);
         }
     }
 
     pub(super) fn click_page(&mut self, part: Part) -> Vec<Effect> {
         self.set_focus(Focus::Page);
+        self.page_state.sheet = None;
         self.on_page(|page, selection| page.click(selection, part.clone()))
     }
 
@@ -332,24 +375,23 @@ impl App {
             // each page.
             Outcome::Open(id) => {
                 if render::is_narrow(self.size) && !self.shows_sheet() {
-                    self.page_selection = Some(Target::Row(id));
-                    self.sheet_scroll = Some(0);
+                    self.page_state.sheet = Some(OpenSheet::new(id));
                 }
                 Vec::new()
             }
             Outcome::Fold(group) => {
                 let shown = page.groups.iter().find(|it| it.name == group);
                 let folded = !shown.is_some_and(|it| it.folded);
-                self.shown_record = None;
+                self.page_state.shown_record = None;
                 vec![self.remember(Memory::Folded { group, folded })]
             }
             Outcome::Tab(at) => {
-                let tabs = self.view.as_ref().and_then(View::page).map(Tab::of);
+                let tabs = self.view.as_ref().and_then(View::page).map(PageTab::of);
                 let tab = tabs.and_then(|tabs| tabs.get(at));
                 tab.map(|tab| self.turn_to(*tab)).into_iter().collect()
             }
             Outcome::Filter => {
-                if self.view().open_filters().0.is_empty() {
+                if self.view().offered_filters().0.is_empty() {
                     self.start_search();
                 } else {
                     self.open_filters();
@@ -359,15 +401,15 @@ impl App {
         }
     }
 
-    fn turn_to(&mut self, tab: Tab) -> Effect {
-        self.reset_page();
+    fn turn_to(&mut self, tab: PageTab) -> Effect {
+        self.page_state = PageState::default();
         self.remember(Memory::Turned(tab))
     }
 
     /// Opens the selected row's web address.
     pub(super) fn open_link(&mut self) -> Option<Effect> {
         let page = self.outline().filter(|_| self.focus == Focus::Page)?;
-        let row = page.selected_row(self.page_selection.as_ref());
+        let row = page.selected_row(self.page_state.selection.as_ref());
         match row
             .and_then(|row| row.url.clone())
             .filter(|url| is_url(url))
@@ -387,7 +429,7 @@ impl App {
 
     pub(super) fn scroll_sheet(&mut self, by: isize) {
         let last = render::sheet_max_scroll(&self.view(), self.size);
-        if let Some(scroll) = &mut self.sheet_scroll {
+        if let Some(OpenSheet { scroll, .. }) = &mut self.page_state.sheet {
             *scroll = (*scroll).min(last).saturating_add_signed(by).min(last);
         }
     }
@@ -395,9 +437,9 @@ impl App {
     /// Puts the cursor in the page's search.
     pub(super) fn start_search(&mut self) {
         if self.focus == Focus::Page && self.view().tab().is_some() {
-            self.shown_record = None;
-            self.sheet_scroll = None;
-            self.searching = true;
+            self.page_state.shown_record = None;
+            self.page_state.sheet = None;
+            self.page_state.is_searching = true;
         }
     }
 
@@ -415,7 +457,9 @@ impl App {
 
     /// Remembers what was searched for, once the user has left the search.
     pub(super) fn save_search(&mut self) -> Option<Effect> {
-        let tab = self.unsaved_search.take_if(|_| !self.searching)?;
+        let tab = self
+            .unsaved_search
+            .take_if(|_| !self.page_state.is_searching)?;
         let filters = self.state.page_filters.get(tab.name());
         let filters = filters.cloned().unwrap_or_default();
         Some(Effect::Remember(Memory::Filtered { tab, filters }))
@@ -426,23 +470,20 @@ impl App {
     pub(super) fn search_action(&mut self, action: Action) -> Vec<Effect> {
         match action {
             Action::SelectNext | Action::SelectPrevious => self.move_to(action),
-            Action::Open => self.searching = false,
+            Action::Open => self.page_state.is_searching = false,
             Action::Close => self.clear_search(),
             action => {
-                self.searching = false;
+                self.page_state.is_searching = false;
                 return self.act(action, None);
             }
         }
         Vec::new()
     }
 
-    /// Takes a key that isn't bound while the user writes in the search.
+    /// Takes a key that is neither bound nor text while the user writes in the search.
     pub(super) fn search_key(&mut self, key: KeyEvent) {
         match (key.code, key.modifiers) {
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => self.clear_search(),
-            (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                self.write_search(|search| search.push(typed));
-            }
             (KeyCode::Backspace, _) => self.write_search(|search| {
                 search.pop();
             }),
@@ -452,7 +493,7 @@ impl App {
 
     fn clear_search(&mut self) {
         self.write_search(String::clear);
-        self.searching = false;
+        self.page_state.is_searching = false;
     }
 
     /// Opens the popup with the page's filters, or says that it has none.
@@ -460,11 +501,11 @@ impl App {
         if self.focus != Focus::Page || self.view().tab().is_none() {
             return;
         }
-        self.shown_record = None;
-        if self.view().open_filters().0.is_empty() {
+        self.page_state.shown_record = None;
+        if self.view().offered_filters().0.is_empty() {
             self.inform("There are no filters here".to_owned());
         } else {
-            self.sheet_scroll = None;
+            self.page_state.sheet = None;
             self.open_popup(Popup::Filters { at: 0 });
         }
     }
@@ -475,7 +516,7 @@ impl App {
             *selected = at;
         }
         let tab = self.view().tab()?;
-        let (offered, mut filters) = self.view().open_filters();
+        let (offered, mut filters) = self.view().offered_filters();
         let (filter, option) = filter_options(&offered).nth(at)?;
         filter.toggle(&mut filters, &option.name);
         Some(self.remember(Memory::Filtered { tab, filters }))

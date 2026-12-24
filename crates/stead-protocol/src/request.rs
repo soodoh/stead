@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::stream::{Stream, SubscriptionId};
@@ -192,7 +192,7 @@ impl RequestBody {
 /// What a View shows, in a [`RequestBody::ViewActivity`].
 ///
 /// Later work may add more, so matches outside this crate need a wildcard arm.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -202,10 +202,31 @@ pub enum ViewedObject {
         /// The page.
         page: Page,
     },
-    /// An object of a kind this build doesn't know. It still decodes, so that the request doesn't
-    /// close the connection.
-    #[serde(other)]
+    /// An object of a kind, or a page, that this build doesn't know. It still decodes, so that
+    /// the request doesn't close the connection.
     Unsupported,
+}
+
+// Not derived: `other` would only catch the kinds, not the pages.
+impl<'de> Deserialize<'de> for ViewedObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Wire {
+            Page {
+                page: Value,
+            },
+            #[serde(other)]
+            Unsupported,
+        }
+
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Page { page } => {
+                Page::deserialize(page).map_or(Self::Unsupported, |page| Self::Page { page })
+            }
+            Wire::Unsupported => Self::Unsupported,
+        })
+    }
 }
 
 /// One of Stead's pages.
@@ -221,6 +242,16 @@ pub enum Page {
     Issues,
     /// Usage: quota, and cost and tokens.
     Usage,
+}
+
+impl Page {
+    /// Every page, in the order that Stead lists them.
+    pub const ALL: [Self; 4] = [
+        Self::Workflows,
+        Self::PullRequests,
+        Self::Issues,
+        Self::Usage,
+    ];
 }
 
 /// The server's answer to a [`Request`].

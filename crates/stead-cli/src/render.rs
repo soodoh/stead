@@ -258,7 +258,7 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
         Some(_) => {
             let (_, inner) = page_areas(body);
             let page = view.outline(is_narrow(size))?;
-            outline::part_at(&page, view.page_selection, inner, at).map(Hit::Page)
+            outline::part_at(&page, view.page_state.selection.as_ref(), inner, at).map(Hit::Page)
         }
     }
 }
@@ -438,15 +438,12 @@ fn page_areas(area: Rect) -> (Rect, Rect) {
     (edge, inner.inner(Margin::new(1, 0)))
 }
 
-/// A page. Settings has nothing to show yet.
+/// A View that isn't a Thread's.
 fn draw_page(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let (edge, inner) = page_areas(area);
     draw_edge(frame, edge, view.focus == Focus::Page);
     if let Some(page) = view.outline(is_narrow(frame.area().as_size())) {
-        outline::draw(frame, &page, view.page_selection, inner);
-    } else {
-        let line = Line::from("This page isn't built yet.").dim();
-        frame.render_widget(line, inner);
+        outline::draw(frame, &page, view.page_state.selection.as_ref(), inner);
     }
 }
 

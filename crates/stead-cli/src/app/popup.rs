@@ -1,6 +1,6 @@
 //! What opens over the shell: the help, the Thread and Project pickers, the Command Palette and a
-//! page's filters. A popup takes every
-//! key but the global layer's, and a click outside it closes it.
+//! page's filters. A popup takes every key but the global layer's, and a click outside it closes
+//! it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::thread_log::ThreadId;
@@ -47,7 +47,7 @@ pub(crate) enum Choice {
     /// The Project with this id.
     Project(String),
     /// A page, or a tab of it.
-    Route(PageRoute),
+    Page(PageRoute),
 }
 
 /// How well `name` answers `query`, where less is better: it has the query in one piece, or else
@@ -108,7 +108,7 @@ impl ViewState<'_> {
                 .into_iter()
                 .map(|route| {
                     let name = route.title();
-                    (Choice::Route(route), name)
+                    (Choice::Page(route), name)
                 })
                 .collect(),
         };
@@ -153,7 +153,7 @@ impl App {
 
     pub(super) fn open_popup(&mut self, popup: Popup) {
         self.popup = Some(popup);
-        self.searching = false;
+        self.page_state.is_searching = false;
         self.pending = Default::default();
     }
 
@@ -264,7 +264,7 @@ impl App {
                 }
             }
             Some(Popup::Filters { at }) => {
-                let (offered, _) = self.view().open_filters();
+                let (offered, _) = self.view().offered_filters();
                 let last = pages::filter_options(&offered).count().saturating_sub(1);
                 let at = moved(*at, last);
                 self.popup = Some(Popup::Filters { at });
@@ -304,7 +304,7 @@ impl App {
         match choice {
             Choice::Thread(id) => self.open_thread_anywhere(&id),
             Choice::Project(id) => self.switch_project(&id),
-            Choice::Route(route) => self.open_route(route),
+            Choice::Page(route) => self.open_page(route),
         }
     }
 }

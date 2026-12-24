@@ -1,6 +1,6 @@
 //! The outline page (#52): tabs, foldable groups of rows, the detail inline under the selected
-//! row or in a sheet of its own, and that row's keys on the bottom line. Needs you, Settings and the pages of #132 are all
-//! one, drawn by [`render::outline`](crate::render::outline).
+//! row or in a sheet of its own, and that row's keys on the bottom line. Needs you, Settings and
+//! the pages of #132 are all one, drawn by [`render::outline`](crate::render::outline).
 //!
 //! A page builds an [`Outline`] of what it has now, and keeps the selected [`Target`] and the
 //! folds itself. Keys and clicks move the selection, and come to an [`Outcome`] when the page has

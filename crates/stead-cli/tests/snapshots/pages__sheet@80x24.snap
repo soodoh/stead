@@ -22,6 +22,6 @@ source: crates/stead-cli/tests/pages.rs
 " ▶ Workflows                     │┃                                             "
 "▌⇅ Pull requests                 │┃                                             "
 " ◎ Issues                        │┃                                             "
-" ▤ Usage                         │┃                                             "
-" ⚙ Settings                      │┃   o open link · / search · F filter         "
+" ▤ Usage                         │┃   o open link · / search · F filter         "
+" ⚙ Settings                      │┃   z fold                                    "
 " stead  ● local                                                         F1 keys "

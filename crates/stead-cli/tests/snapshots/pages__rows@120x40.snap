@@ -39,5 +39,5 @@ source: crates/stead-cli/tests/pages.rs
 "▌⇅ Pull requests                 │┃                                                                                     "
 " ◎ Issues                        │┃                                                                                     "
 " ▤ Usage                         │┃                                                                                     "
-" ⚙ Settings                      │┃   o open link · / search · F filter                                                 "
+" ⚙ Settings                      │┃   o open link · / search · F filter · z fold                                        "
 " stead  ● local  Opened stead, the Project of this directory                                                    F1 keys "

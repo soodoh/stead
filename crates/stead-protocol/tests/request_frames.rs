@@ -164,9 +164,13 @@ fn a_view_activity_names_the_object_that_a_view_shows() {
     );
 
     // A newer client's object doesn't end the connection.
-    let object: ViewedObject =
-        serde_json::from_value(json!({ "type": "hologram", "id": 3 })).unwrap();
-    assert_eq!(object, ViewedObject::Unsupported);
+    for object in [
+        json!({ "type": "hologram", "id": 3 }),
+        json!({ "type": "page", "page": "holograms" }),
+    ] {
+        let object: ViewedObject = serde_json::from_value(object).unwrap();
+        assert_eq!(object, ViewedObject::Unsupported);
+    }
 }
 
 #[test]

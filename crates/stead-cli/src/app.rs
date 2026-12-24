@@ -41,8 +41,9 @@ use crate::render::{self, conversation};
 use crate::text::one_line;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
-use outline::{Group, Move, Target};
-use pages::route::{PageRoute, Tab};
+use outline::{Group, Move};
+use pages::PageState;
+use pages::route::{PageRoute, PageTab};
 pub(crate) use pointer::Hit;
 pub(crate) use popup::{Choice, PickerKind, Popup};
 pub(crate) use quit::CancelStep;
@@ -119,11 +120,11 @@ pub enum Memory {
         folded: bool,
     },
     /// This tab of its page was opened.
-    Turned(Tab),
+    Turned(PageTab),
     /// This is what a page's tab is filtered by now.
     Filtered {
         /// The tab.
-        tab: Tab,
+        tab: PageTab,
         /// Its filters.
         filters: Filters,
     },
@@ -265,18 +266,12 @@ pub struct ViewState<'a> {
     /// What this Device remembers.
     remembered: &'a ClientState,
     /// What each page's tab lists.
-    lists: &'a BTreeMap<Tab, Vec<Group>>,
+    lists: &'a BTreeMap<PageTab, Vec<Group>>,
     pub(crate) popup: Option<&'a Popup>,
     /// The note that shows over the View, if one does.
     pub(crate) tip: Option<&'a str>,
-    /// What the user moved to on the outline page.
-    pub(crate) page_selection: Option<&'a Target>,
-    /// The row that a route led to, which shows whatever is folded or filtered.
-    shown_record: Option<&'a str>,
-    /// Whether the user is writing in the page's search.
-    searching: bool,
-    /// How far the sheet with the selected row's detail is scrolled, if it was opened.
-    sheet_scroll: Option<usize>,
+    /// What the user is doing on the outline page.
+    pub(crate) page_state: &'a PageState,
     pub(crate) details: bool,
     /// Whether the right panel is open.
     pub(crate) panel: bool,
@@ -415,20 +410,12 @@ pub struct App {
     quit_asked: Option<(Action, Context)>,
     /// The Thread opened last, and the one opened before it.
     recent: [Option<ThreadId>; 2],
-    /// What the user moved to on the outline page.
-    page_selection: Option<Target>,
+    /// What the user is doing on the outline page.
+    page_state: PageState,
     /// What each page's tab lists.
-    lists: BTreeMap<Tab, Vec<Group>>,
-    /// The row that a route led to. Until the user folds or filters something, or leaves, it
-    /// shows whatever is folded or filtered.
-    shown_record: Option<String>,
-    /// Whether the user is writing in the page's search, which holds only while it has the focus.
-    searching: bool,
+    lists: BTreeMap<PageTab, Vec<Group>>,
     /// The tab whose search has changed since it was last remembered.
-    unsaved_search: Option<Tab>,
-    /// How far the sheet with the selected row's detail is scrolled, if it was opened. It only
-    /// shows on a narrow screen.
-    sheet_scroll: Option<usize>,
+    unsaved_search: Option<PageTab>,
     /// When the user last pressed a key or used the mouse.
     last_input: Option<Timestamp>,
     details: bool,
@@ -477,12 +464,9 @@ impl App {
             tip: None,
             quit_asked: None,
             recent: [None, None],
-            page_selection: None,
+            page_state: PageState::default(),
             lists: BTreeMap::new(),
-            shown_record: None,
-            searching: false,
             unsaved_search: None,
-            sheet_scroll: None,
             last_input: None,
             details: false,
             panel: false,
@@ -518,10 +502,7 @@ impl App {
             lists: &self.lists,
             popup: self.popup.as_ref(),
             tip: self.tip.as_ref().map(|tip| tip.text.as_str()),
-            page_selection: self.page_selection.as_ref(),
-            shown_record: self.shown_record.as_deref(),
-            searching: self.searching,
-            sheet_scroll: self.sheet_scroll,
+            page_state: &self.page_state,
             details: self.details,
             panel: self.panel,
             status: self.status(),
@@ -905,7 +886,7 @@ impl App {
                     self.new_composers.insert(id, composer);
                 }
             }
-            self.reset_page();
+            self.page_state = PageState::default();
             if let View::Thread { thread_id, .. } = &view {
                 if self.recent[0].as_ref() != Some(thread_id) {
                     self.recent = [Some(thread_id.clone()), self.recent[0].take()];
@@ -971,7 +952,7 @@ impl App {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
                     self.paste_in_popup(&text);
-                } else if self.searching {
+                } else if self.page_state.is_searching {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.focus == Focus::Composer {
                     self.composer.insert(&text);
@@ -1003,7 +984,7 @@ impl App {
     fn set_focus(&mut self, focus: Focus) {
         if self.focus != focus {
             self.focus = focus;
-            self.searching = false;
+            self.page_state.is_searching = false;
             self.pending = Pending::default();
         }
     }
@@ -1059,7 +1040,7 @@ impl App {
     /// Where the keys of the popup or the page's search, or else of the focused region, are looked
     /// up.
     fn context(&self) -> Context {
-        if self.popup.is_some() || self.searching {
+        if self.popup.is_some() || self.page_state.is_searching {
             return Context::Popup;
         }
         match self.focus {
@@ -1076,6 +1057,15 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.notice = None;
+        if self.page_state.is_searching
+            && self.pending == Pending::default()
+            && let (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) =
+                (key.code, key.modifiers)
+        {
+            // Whatever `[keys.popup]` has for it.
+            self.write_search(|search| search.push(typed));
+            return Vec::new();
+        }
         let context = self.context();
         let keymap = &self.loaded.keymap;
         let resolution = keymap.resolve(&mut self.pending, context, key);
@@ -1086,11 +1076,13 @@ impl App {
         };
         match resolution {
             Resolution::Action(action) if self.popup.is_some() => self.popup_action(action),
-            Resolution::Action(action) if self.searching => self.search_action(action),
+            Resolution::Action(action) if self.page_state.is_searching => {
+                self.search_action(action)
+            }
             Resolution::Action(action) => self.act(action, asked),
             Resolution::Command(command) => {
                 self.close_popup();
-                self.searching = false;
+                self.page_state.is_searching = false;
                 self.not_yet(&format!("Running `{}`", command.command));
                 Vec::new()
             }
@@ -1100,7 +1092,7 @@ impl App {
                 for key in keys {
                     if self.popup.is_some() {
                         effects.extend(self.popup_key(key));
-                    } else if self.searching {
+                    } else if self.page_state.is_searching {
                         self.search_key(key);
                     } else {
                         self.plain_key(key);
@@ -1171,7 +1163,7 @@ impl App {
             | Action::SelectLast => self.move_to(action),
             Action::Open if self.focus == Focus::Sidebar => return self.open_selected(),
             Action::Fold if self.focus == Focus::Sidebar => return self.fold_selected(),
-            Action::Close => self.sheet_scroll = None,
+            Action::Close => self.page_state.sheet = None,
             // Behind a sheet, nothing folds.
             Action::Fold if self.shows_sheet() => {}
             Action::Open => return self.on_page(outline::Outline::open),
@@ -1275,7 +1267,7 @@ impl App {
     fn open_entry(&mut self, entry: Entry) -> Vec<Effect> {
         match entry {
             Entry::View(view) => match view.page() {
-                Some(page) => self.open_route(PageRoute::page(page)),
+                Some(page) => self.open_page(PageRoute::page(page)),
                 None => self.show(view),
             },
             Entry::NewThread => self.new_thread(),

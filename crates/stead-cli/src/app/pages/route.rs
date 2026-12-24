@@ -8,7 +8,7 @@ use crate::config::View;
 
 /// A tab of a page. A page with only one doesn't show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Tab {
+pub enum PageTab {
     /// The Workflows page's Runs.
     Runs,
     /// The Workflows page's Workflows.
@@ -27,7 +27,7 @@ pub enum Tab {
     CostAndTokens,
 }
 
-impl Tab {
+impl PageTab {
     /// The tabs of `page`, from the left.
     pub fn of(page: Page) -> &'static [Self] {
         match page {
@@ -118,7 +118,7 @@ impl Record {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageRoute {
     page: Page,
-    tab: Option<Tab>,
+    tab: Option<PageTab>,
     record: Option<Record>,
 }
 
@@ -133,7 +133,7 @@ impl PageRoute {
     }
 
     /// To a tab.
-    pub fn tab(tab: Tab) -> Self {
+    pub fn tab(tab: PageTab) -> Self {
         Self {
             page: tab.page(),
             tab: Some(tab),
@@ -141,7 +141,7 @@ impl PageRoute {
         }
     }
 
-    fn record(tab: Tab, record: Record) -> Self {
+    fn record(tab: PageTab, record: Record) -> Self {
         Self {
             record: Some(record),
             ..Self::tab(tab)
@@ -152,7 +152,7 @@ impl PageRoute {
     pub fn run(environment_id: Ulid, run_id: impl Into<String>) -> Self {
         let run_id = run_id.into();
         Self::record(
-            Tab::Runs,
+            PageTab::Runs,
             Record::Run {
                 environment_id,
                 run_id,
@@ -162,16 +162,16 @@ impl PageRoute {
 
     /// To the pull request at `url`.
     pub fn pull_request(url: impl Into<String>) -> Self {
-        Self::record(Tab::PullRequests, Record::Url(url.into()))
+        Self::record(PageTab::PullRequests, Record::Url(url.into()))
     }
 
     /// To the issue at `url`.
     pub fn issue(url: impl Into<String>) -> Self {
-        Self::record(Tab::Issues, Record::Url(url.into()))
+        Self::record(PageTab::Issues, Record::Url(url.into()))
     }
 
     /// The View that it opens, the tab if it names one, and the record if it names one.
-    pub(super) fn into_parts(self) -> (View, Option<Tab>, Option<Record>) {
+    pub(super) fn into_parts(self) -> (View, Option<PageTab>, Option<Record>) {
         (View::of_page(self.page), self.tab, self.record)
     }
 
@@ -187,16 +187,10 @@ impl PageRoute {
 
     /// Every page, each followed by its tabs if it shows them.
     pub(crate) fn all() -> Vec<Self> {
-        let pages = [
-            Page::Workflows,
-            Page::PullRequests,
-            Page::Issues,
-            Page::Usage,
-        ];
-        pages
+        Page::ALL
             .into_iter()
             .flat_map(|page| {
-                let tabs = Some(Tab::of(page)).filter(|tabs| tabs.len() > 1);
+                let tabs = Some(PageTab::of(page)).filter(|tabs| tabs.len() > 1);
                 let tabs = tabs.unwrap_or_default().iter().copied().map(Self::tab);
                 std::iter::once(Self::page(page)).chain(tabs)
             })

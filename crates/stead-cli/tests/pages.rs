@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Size;
 use serde_json::json;
 use stead_cli::app::outline::{Group, Row};
-use stead_cli::app::pages::route::{PageRoute, Tab};
+use stead_cli::app::pages::route::{PageRoute, PageTab};
 use stead_cli::config::{ClientState, View};
 use stead_client::ClientEvent;
 use stead_protocol::request::{Outcome, Page, RequestBody, ResponseBody, ViewedObject};
@@ -60,7 +60,7 @@ fn start(steady: &FakeSteady, state: ClientState) -> Driver {
 
 fn open(steady: &FakeSteady, route: PageRoute) -> Driver {
     let mut driver = start(steady, ClientState::default());
-    driver.open_route(route);
+    driver.open_page(route);
     driver
 }
 
@@ -192,7 +192,7 @@ fn pull_requests() -> Vec<Group> {
 /// The Pull requests page with rows.
 fn listed(steady: &FakeSteady) -> Driver {
     let mut driver = open(steady, PageRoute::page(Page::PullRequests));
-    driver.list(Tab::PullRequests, pull_requests());
+    driver.list(PageTab::PullRequests, pull_requests());
     driver
 }
 
@@ -200,29 +200,24 @@ fn listed(steady: &FakeSteady) -> Driver {
 fn a_page_opens_from_the_sidebar_with_its_tabs_and_tells_steady() {
     let steady = a_steady();
     let mut driver = start(&steady, ClientState::default());
-    for (entry, page, tabs) in [
+    for (entry, name, page, tabs) in [
         (
             "Workflows",
+            "workflows",
             Page::Workflows,
             " Runs   Workflows   Pools   Store ",
         ),
-        ("Pull requests", Page::PullRequests, ""),
-        ("Issues", Page::Issues, ""),
-        ("Usage", Page::Usage, " Quota   Cost & tokens "),
+        ("Pull requests", "pull_requests", Page::PullRequests, ""),
+        ("Issues", "issues", Page::Issues, ""),
+        ("Usage", "usage", Page::Usage, " Quota   Cost & tokens "),
     ] {
         click_on(&mut driver, entry);
         assert_shows(&driver, &format!("stead / {entry}"));
         assert_shows(&driver, tabs);
         steady.wait_for_request(|body| *body == viewed(page));
+        assert_app_snapshots!(driver, name);
     }
-    let pages = [
-        Page::Workflows,
-        Page::PullRequests,
-        Page::Issues,
-        Page::Usage,
-    ];
-    assert_eq!(asked(&steady), pages.map(viewed));
-    assert_app_snapshots!(driver, "usage");
+    assert_eq!(asked(&steady), Page::ALL.map(viewed));
 }
 
 #[test]
@@ -270,7 +265,7 @@ fn a_route_selects_its_record_once_the_page_lists_it() {
     let route = PageRoute::pull_request(pull_request(60));
     let mut driver = open(&steady, route.clone());
     assert_shows(&driver, "stead / Pull requests");
-    driver.list(Tab::PullRequests, pull_requests());
+    driver.list(PageTab::PullRequests, pull_requests());
     assert!(line_with(&driver, "#60").contains("›"));
     assert_shows(&driver, "Not yet.");
 
@@ -280,11 +275,11 @@ fn a_route_selects_its_record_once_the_page_lists_it() {
     press(&mut driver, "/spike");
     driver.key(KeyCode::Enter);
     let remembered = driver.app().remembered();
-    driver.open_route(route);
+    driver.open_page(route);
     assert!(line_with(&driver, "#60").contains("›"));
     assert_hides(&driver, "/spike");
     assert_eq!(driver.app().remembered(), remembered);
-    driver.open_route(PageRoute::page(Page::PullRequests));
+    driver.open_page(PageRoute::page(Page::PullRequests));
     assert_hides(&driver, "#60");
     assert_shows(&driver, "/spike");
 
@@ -305,9 +300,9 @@ fn a_route_selects_its_record_once_the_page_lists_it() {
         folded: false,
         rows: vec![first, run],
     };
-    driver.list(Tab::Runs, vec![runs]);
-    driver.open_route(PageRoute::tab(Tab::Pools));
-    driver.open_route(PageRoute::run(ENVIRONMENT_ID.parse().unwrap(), "run-2"));
+    driver.list(PageTab::Runs, vec![runs]);
+    driver.open_page(PageRoute::tab(PageTab::Pools));
+    driver.open_page(PageRoute::run(ENVIRONMENT_ID.parse().unwrap(), "run-2"));
     assert!(line_with(&driver, "Triage #272").contains("›"));
 }
 
@@ -319,15 +314,15 @@ fn the_tab_the_folds_and_the_filters_last_across_a_restart() {
     press(&mut driver, "/opus");
     driver.key(KeyCode::Enter);
 
-    driver.open_route(PageRoute::page(Page::PullRequests));
-    driver.list(Tab::PullRequests, pull_requests());
+    driver.open_page(PageRoute::page(Page::PullRequests));
+    driver.list(PageTab::PullRequests, pull_requests());
     press(&mut driver, "z");
     press(&mut driver, "F");
     press(&mut driver, " ");
     driver.key(KeyCode::Esc);
 
     let mut driver = start(&steady, driver.app().remembered());
-    driver.open_route(PageRoute::page(Page::Usage));
+    driver.open_page(PageRoute::page(Page::Usage));
     assert_shows(&driver, " /opus ");
     let state = driver.app().remembered();
     assert_eq!(state.page_tabs["usage"], "cost_and_tokens");
@@ -335,8 +330,8 @@ fn the_tab_the_folds_and_the_filters_last_across_a_restart() {
     driver.key(KeyCode::Tab);
     assert_hides(&driver, "opus");
 
-    driver.open_route(PageRoute::page(Page::PullRequests));
-    driver.list(Tab::PullRequests, pull_requests());
+    driver.open_page(PageRoute::page(Page::PullRequests));
+    driver.list(PageTab::PullRequests, pull_requests());
     assert_shows(&driver, " State: Open ");
     assert_shows(&driver, "▸ Open");
     assert_hides(&driver, "#57");
@@ -380,7 +375,7 @@ fn the_search_takes_plain_keys_until_enter_or_esc() {
         filters["pull_requests"].text.clone()
     };
     assert_eq!(text(&driver), "a");
-    driver.open_route(PageRoute::page(Page::PullRequests));
+    driver.open_page(PageRoute::page(Page::PullRequests));
     press(&mut driver, "/b");
     click_on(&mut driver, "#58");
     assert_eq!(text(&driver), "ab");
@@ -389,6 +384,30 @@ fn the_search_takes_plain_keys_until_enter_or_esc() {
     press(&mut driver, "d");
     assert!(driver.app().exit.is_some());
     assert_eq!(text(&driver), "abc");
+}
+
+#[test]
+fn a_click_in_a_search_is_on_what_was_there() {
+    let steady = a_steady();
+    let mut driver = listed(&steady);
+    driver.resize(NARROW);
+    // Leaving the empty search takes its line away.
+    press(&mut driver, "/");
+    click_on(&mut driver, "#58");
+    assert!(line_with(&driver, "#58").contains("›"));
+    assert!(driver.app().remembered().folds.is_empty());
+}
+
+#[test]
+fn letters_bound_in_popups_are_still_text_in_the_search() {
+    let steady = a_steady();
+    let mut driver = listed(&steady);
+    driver.save_config("[keys.popup]\n'q' = 'close'\n'C-g' = 'close'");
+    press(&mut driver, "/req");
+    assert_shows(&driver, "/req");
+    assert_eq!(hints(&driver), "Enter keep · Esc clear");
+    driver.key(control('g'));
+    assert_hides(&driver, "/req");
 }
 
 #[test]
@@ -420,10 +439,10 @@ fn the_filters_popup_sets_the_chips_over_the_rows() {
     assert!(!filters.chosen.contains_key("checks"));
 
     // A tab without filters says so.
-    driver.open_route(PageRoute::tab(Tab::Quota));
+    driver.open_page(PageRoute::tab(PageTab::Quota));
     press(&mut driver, "F");
     assert_shows(&driver, "There are no filters here");
-    assert_hides(&driver, "Space toggles");
+    assert_hides(&driver, "Enter toggles");
     // So its bar leads back to the search.
     press(&mut driver, "/pro");
     driver.key(KeyCode::Enter);
@@ -486,7 +505,7 @@ fn web_addresses_are_hyperlinks_and_o_opens_the_selected_rows() {
         folded: false,
         rows: vec![row],
     };
-    driver.list(Tab::PullRequests, vec![group]);
+    driver.list(PageTab::PullRequests, vec![group]);
     let links = driver.links();
     assert_eq!(links[0].1, long["See ".len()..]);
     assert!(links[0].0.starts_with("https://stead.dev"), "{links:?}");
@@ -500,7 +519,7 @@ fn only_web_addresses_are_opened() {
     let mut driver = open(&steady, PageRoute::page(Page::PullRequests));
     let mut groups = pull_requests();
     groups[0].rows[0].url = Some("file:///etc/passwd".to_owned());
-    driver.list(Tab::PullRequests, groups);
+    driver.list(PageTab::PullRequests, groups);
     assert!(!hints(&driver).contains("open link"));
     press(&mut driver, "o");
     assert_eq!(driver.opened(), [""; 0]);
@@ -516,18 +535,18 @@ fn only_web_addresses_are_opened() {
 fn the_pages_keys_can_be_remapped_and_are_listed() {
     let steady = a_steady();
     let mut driver = listed(&steady);
-    let default = "o open link · / search · F filter";
+    let default = "o open link · / search · F filter · z fold";
     assert_eq!(hints(&driver), default);
     driver.save_config(
         "[keys.page.pull_requests]\n'/' = 'none'\n's' = 'search_page'\n'F' = 'none'\n\
          'C-f' = 'filter_page'\n'o' = 'none'\n'b' = 'open_link'",
     );
-    let remapped = "b open link · s search · C-f filter";
+    let remapped = "b open link · s search · C-f filter · z fold";
     assert_eq!(hints(&driver), remapped);
     press(&mut driver, "/ob");
     assert_eq!(driver.opened(), [pull_request(57)]);
     driver.key(control('f'));
-    assert_shows(&driver, "Space toggles");
+    assert_shows(&driver, "Enter toggles");
     driver.key(KeyCode::Esc);
     press(&mut driver, "srel");
     assert_shows(&driver, "/rel");
@@ -545,9 +564,9 @@ fn the_pages_keys_can_be_remapped_and_are_listed() {
     driver.key(KeyCode::Esc);
 
     // The other pages keep theirs.
-    driver.open_route(PageRoute::page(Page::Workflows));
+    driver.open_page(PageRoute::page(Page::Workflows));
     assert_eq!(hints(&driver), "/ search · F filter · Tab next tab");
-    driver.open_route(PageRoute::page(Page::Usage));
+    driver.open_page(PageRoute::page(Page::Usage));
     assert_eq!(hints(&driver), "/ search · Tab next tab");
 }
 
@@ -559,7 +578,7 @@ fn a_page_with_rows_shows_the_detail_or_a_sheet_of_it() {
     driver.resize(NARROW);
     // One region at a time: the row, or its detail.
     assert_hides(&driver, "Checks pass.");
-    assert!(hints(&driver).starts_with("Enter details · o open"));
+    assert_shows(&driver, "Enter details · o open link");
     driver.key(KeyCode::Enter);
     assert_app_snapshots!(driver, "sheet");
     assert_shows(&driver, "Checks pass.");
@@ -588,21 +607,28 @@ fn a_page_with_rows_shows_the_detail_or_a_sheet_of_it() {
     // A link to a record opens its sheet, and never another record's while it isn't listed.
     let mut groups = pull_requests();
     let drafts = groups.pop().unwrap();
-    driver.list(Tab::PullRequests, groups.clone());
-    driver.open_route(PageRoute::pull_request(pull_request(60)));
+    driver.list(PageTab::PullRequests, groups.clone());
+    driver.open_page(PageRoute::pull_request(pull_request(60)));
     assert_shows(&driver, "#58");
     groups.push(drafts);
-    driver.list(Tab::PullRequests, groups);
+    driver.list(PageTab::PullRequests, groups);
     assert_shows(&driver, "Not yet.");
     assert_hides(&driver, "#57");
 
     // A row that goes takes its sheet along, and the next one opens at once.
-    driver.list(Tab::PullRequests, pull_requests()[..1].to_vec());
+    driver.list(PageTab::PullRequests, pull_requests()[..1].to_vec());
     assert_shows(&driver, "#58");
     assert_hides(&driver, "Checks pass.");
+    // Only Enter opens one, not going to a row.
     driver.key(KeyCode::Down);
+    assert_hides(&driver, "Pins every action.");
     driver.key(KeyCode::Enter);
     assert_shows(&driver, "Pins every action.");
+    // Nor does the screen, once another row was selected on a wide one.
+    driver.resize(SIZES[0]);
+    press(&mut driver, "k");
+    driver.resize(NARROW);
+    assert_shows(&driver, "#58");
 }
 
 #[test]
@@ -611,7 +637,7 @@ fn a_long_sheet_scrolls() {
     let mut driver = open(&steady, PageRoute::page(Page::PullRequests));
     let mut groups = pull_requests();
     groups[0].rows[0].detail = (1..=40).map(|at| format!("Line {at}.")).collect();
-    driver.list(Tab::PullRequests, groups);
+    driver.list(PageTab::PullRequests, groups);
     driver.resize(NARROW);
     driver.key(KeyCode::Enter);
     assert_shows(&driver, "Line 1.");
@@ -648,7 +674,7 @@ fn a_narrow_page_abbreviates_its_tabs() {
         driver.app().remembered().page_tabs["workflows"],
         "workflows"
     );
-    driver.open_route(PageRoute::page(Page::Usage));
+    driver.open_page(PageRoute::page(Page::Usage));
     assert_shows(&driver, " Quota   Cost ");
 }
 
@@ -666,9 +692,9 @@ fn a_state_that_another_stead_wrote_does_not_break_a_page() {
         .page_filters
         .insert("pull_requests".to_owned(), filters);
     let mut driver = start(&steady, state);
-    driver.open_route(PageRoute::page(Page::Usage));
+    driver.open_page(PageRoute::page(Page::Usage));
     assert_shows(&driver, " Quota   Cost & tokens ");
-    driver.open_route(PageRoute::page(Page::PullRequests));
+    driver.open_page(PageRoute::page(Page::PullRequests));
     // An option that isn't offered still shows, since the rows may go by it.
     assert_shows(&driver, " State: merged, Open ");
 }
@@ -692,7 +718,7 @@ fn pages_draw_on_the_smallest_screens() {
             for height in [1, 2, 3, 6, 9] {
                 driver.resize(Size::new(width, height));
                 driver.screen();
-                click(&mut driver, width - 1, height - 1);
+                use_mouse_at(&mut driver, width - 1, height - 1);
             }
         }
         driver.resize(NARROW);
@@ -707,11 +733,17 @@ fn pages_draw_on_the_smallest_screens() {
     );
 }
 
-fn click(driver: &mut Driver, column: u16, row: u16) {
-    driver.mouse(MouseEvent {
-        kind: MouseEventKind::ScrollDown,
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    });
+/// Clicks, and turns the wheel, at this place.
+fn use_mouse_at(driver: &mut Driver, column: u16, row: u16) {
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::ScrollDown,
+    ] {
+        driver.mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
 }

@@ -12,7 +12,7 @@ use super::sidebar::status;
 use super::{ACCENT, gutter, spread};
 use crate::app::{Choice, Hit, PickerKind, Popup, ViewState};
 use crate::config::ProjectKey;
-use crate::keymap::Context;
+use crate::keymap::{Action, Context};
 use crate::text::{one_line, truncate, wrap};
 
 const WIDTH: u16 = 76;
@@ -108,12 +108,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
         }
         Popup::Filters { at } => {
             let filters = FiltersPopup::new(view, *at, area);
-            draw_frame(
-                frame,
-                filters.outer,
-                "Filters",
-                "Space toggles · Esc closes",
-            );
+            let key_for = |action| view.loaded.keymap.key_for(Context::Popup, action);
+            let toggle = key_for(Action::Open).map(|key| format!("{key} toggles"));
+            let close = key_for(Action::Close).map(|key| format!("{key} closes"));
+            let keys: Vec<String> = toggle.into_iter().chain(close).collect();
+            draw_frame(frame, filters.outer, "Filters", &keys.join(" · "));
             let lines = filters.lines.into_iter().skip(filters.first);
             let lines: Vec<_> = lines.map(|(line, _)| line).collect();
             frame.render_widget(Paragraph::new(lines), inside(filters.outer));
@@ -243,7 +242,7 @@ struct FiltersPopup {
 impl FiltersPopup {
     /// The popup over `area`, with the option at `selected` selected.
     fn new(view: &ViewState<'_>, selected: usize, area: Rect) -> Self {
-        let (offered, filters) = view.open_filters();
+        let (offered, filters) = view.offered_filters();
         let mut lines: Vec<(Line<'static>, Option<usize>)> = Vec::new();
         let mut selected_line = 0;
         let mut at = 0;
@@ -323,7 +322,7 @@ fn row(view: &ViewState<'_>, choice: &Choice, is_selected: bool, width: u16) -> 
             view.index.project_name(id),
             view.index.project_path(id).unwrap_or_default(),
         ),
-        Choice::Route(route) => (route.title(), "page".to_owned()),
+        Choice::Page(route) => (route.title(), "page".to_owned()),
     };
     let right = truncate(&one_line(&right), usize::from(width) / 2);
     let right = Span::raw(format!(" {right} ")).dim();

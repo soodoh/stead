@@ -57,18 +57,10 @@ pub enum ComposerMode {
     Emacs,
 }
 
-/// The pages with keys of their own.
-const PAGES: [Page; 4] = [
-    Page::Workflows,
-    Page::PullRequests,
-    Page::Issues,
-    Page::Usage,
-];
-
 impl Context {
     /// Where a binding for this context is bound: here, and if this is every page, on each.
     fn bound_in(self) -> impl Iterator<Item = Self> {
-        let pages = PAGES.into_iter().filter(move |_| self == Self::Page);
+        let pages = Page::ALL.into_iter().filter(move |_| self == Self::Page);
         std::iter::once(self).chain(pages.map(Self::OnPage))
     }
 

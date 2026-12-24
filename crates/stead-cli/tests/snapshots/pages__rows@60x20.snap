@@ -18,6 +18,6 @@ source: crates/stead-cli/tests/pages.rs
 "┃                                                           "
 "┃                                                           "
 "┃                                                           "
-"┃                                                           "
 "┃   Enter details · o open link · / search · F filter       "
+"┃   z fold                                                  "
 " stead  ● local  Opened stead, the Project of this… F1 keys "

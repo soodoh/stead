@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{Event, KeyEvent, MouseEvent};
 use ratatui::layout::Size;
 use ratatui::{Frame, Terminal};
 use stead_cli::app::outline::Group;
-use stead_cli::app::pages::route::{PageRoute, Tab};
+use stead_cli::app::pages::route::{PageRoute, PageTab};
 use stead_cli::app::{App, AppInput, Effect, Exit};
 use stead_cli::config::{ClientState, ClientStateFile, ConfigFile};
 use stead_cli::connect::{Connections, EnvironmentEvent, EnvironmentName};
@@ -289,13 +289,13 @@ pub fn without_links(text: &str) -> String {
 
 impl AppDriver<SteadTui> {
     /// Sets what a page's tab lists.
-    pub fn list(&mut self, tab: Tab, groups: Vec<Group>) {
+    pub fn list(&mut self, tab: PageTab, groups: Vec<Group>) {
         self.app.app.list(tab, groups);
     }
 
     /// Follows a link into a page.
-    pub fn open_route(&mut self, route: PageRoute) {
-        let effects = self.app.app.open_route(route);
+    pub fn open_page(&mut self, route: PageRoute) {
+        let effects = self.app.app.open_page(route);
         self.app.carry_out(effects, self.connection.client());
     }
 

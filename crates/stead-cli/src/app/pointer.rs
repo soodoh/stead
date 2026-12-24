@@ -54,9 +54,11 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
                 self.quit_asked = None;
-                self.searching = false;
                 let at = Position::new(mouse.column, mouse.row);
-                if let Some(hit) = render::hit(&self.view(), self.size, at) {
+                let hit = render::hit(&self.view(), self.size, at);
+                // Only now, since what is under the search moves up when that goes.
+                self.page_state.is_searching = false;
+                if let Some(hit) = hit {
                     return self.click(hit);
                 }
             }
@@ -93,7 +95,7 @@ impl App {
             Hit::Conversation => self.set_focus(Focus::Conversation),
             Hit::Composer => self.set_focus(Focus::Composer),
             Hit::Page(part) => return self.click_page(part),
-            Hit::CloseSheet => self.sheet_scroll = None,
+            Hit::CloseSheet => self.page_state.sheet = None,
             Hit::Choice(choice) => return self.choose(choice),
             Hit::FilterOption(at) => return self.toggle_filter(at).into_iter().collect(),
             Hit::Popup => {}
