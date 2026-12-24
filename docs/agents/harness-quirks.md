@@ -1,6 +1,6 @@
 # Harness quirks
 
-How each **Harness** really behaves where it affects Stead: instructions, MCP tools, questions, steering, and work that outlives a Turn. It covers behaviour only. What Stead does about it is in the specs, tickets and [ADRs](../adr/).
+How each **Harness** really behaves where it affects Stead: instructions, MCP tools, questions, steering, and work that outlives a Turn. It covers behaviour only. What Stead does about it is in the specs, tickets and [ADRs](../adr/), and where each one's source is and how to record it is in [Harness sources](harness-sources.md).
 
 ## How to use and update this page
 
