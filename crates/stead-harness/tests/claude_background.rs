@@ -542,17 +542,12 @@ fn work_that_isnt_running_cant_be_stopped() {
 
 // --- A background Subagent's approval --------------------------------------------------------
 
-#[test]
-fn a_background_subagent_asks_for_approval_with_no_turn_running() {
+/// An idle adapter with a background Subagent `s` launched by tool call `toolu_s`.
+fn idle_with_background_subagent() -> ClaudeAdapter {
     let mut adapter = ready();
     let input = json!({"description": "do s", "prompt": "Make a file.",
         "run_in_background": true});
     let launch = json!({"type": "tool_use", "id": "toolu_s", "name": "Agent", "input": input});
-    let touch = json!({"type": "tool_use", "id": "toolu_t", "name": "Bash",
-        "input": {"command": "touch one.txt"}});
-    let mut inside = assistant("msg_2", "a-2", touch);
-    inside["parent_tool_use_id"] = json!("toolu_s");
-    inside["agent_id"] = json!("s");
     feed(
         &mut adapter,
         &[
@@ -562,9 +557,21 @@ fn a_background_subagent_asks_for_approval_with_no_turn_running() {
             task_started("s", "toolu_s", "local_agent"),
             tool_result("t-1", "toolu_s", json!("launched"), false),
             success(),
-            inside,
         ],
     );
+    adapter.drain_outputs();
+    adapter
+}
+
+#[test]
+fn a_background_subagent_asks_for_approval_with_no_turn_running() {
+    let mut adapter = idle_with_background_subagent();
+    let touch = json!({"type": "tool_use", "id": "toolu_t", "name": "Bash",
+        "input": {"command": "touch one.txt"}});
+    let mut inside = assistant("msg_2", "a-2", touch);
+    inside["parent_tool_use_id"] = json!("toolu_s");
+    inside["agent_id"] = json!("s");
+    feed(&mut adapter, &[inside]);
     adapter.drain_outputs();
 
     let ask = json!({"type": "control_request", "request_id": "ask-1", "request": {
@@ -621,6 +628,68 @@ fn a_subagent_killed_by_an_interrupt_does_not_claim_a_later_turn() {
 }
 
 #[test]
+fn a_subagent_killed_while_a_turn_aborts_after_the_interrupt_answer_does_not_claim_a_later_turn() {
+    let mut adapter = idle_with(&[task("s", "local_agent"), command_task("c")]);
+    feed(&mut adapter, &[message_init(), reply("working")]);
+    adapter.drain_outputs();
+    adapter.handle_command(Command::interrupt(CommandId::new("cmd-1")));
+    let (_, interrupt) = written(&mut adapter);
+    let interrupted = json!({"type": "control_response", "response": {"subtype": "success",
+        "request_id": interrupt["request_id"], "response": {"still_queued": []}}});
+    let mut aborted = success();
+    aborted["is_error"] = json!(true);
+    aborted["terminal_reason"] = json!("aborted_tools");
+
+    let causes = causes(
+        &mut adapter,
+        &[
+            interrupted,
+            task_ended("s", "stopped"),
+            running(&[command_task("c")]),
+            aborted,
+            task_ended("c", "completed"),
+            running(&[]),
+            init(),
+            reply("noticed"),
+            woken_result("c"),
+        ],
+    );
+
+    assert_eq!(causes, [finished(vec![command_work("c")])]);
+}
+
+#[test]
+fn an_unexplained_turn_while_a_command_runs_has_the_harness_cause() {
+    let mut adapter = idle_with(&[command_task("c")]);
+
+    let causes = causes(&mut adapter, &[init(), reply("hello"), success()]);
+
+    assert_eq!(causes, [TurnCause::Harness]);
+}
+
+#[test]
+fn a_message_turn_does_not_clear_an_announced_wake_up() {
+    let mut adapter = idle_with(&[task("m", "monitor_ws")]);
+    let wake_up = json!({"type": "command_lifecycle", "command_uuid": "w-1",
+        "state": "started", "wakeup_source": "loop_wakeup"});
+
+    let causes = causes(
+        &mut adapter,
+        &[
+            message_init(),
+            wake_up,
+            reply("for the message"),
+            success(),
+            init(),
+            reply("awake"),
+            success(),
+        ],
+    );
+
+    assert_eq!(causes, [TurnCause::Message, TurnCause::Harness]);
+}
+
+#[test]
 fn a_result_without_prior_activity_gets_its_cause_from_its_origin() {
     // Even if nothing was tracked (as after restoring older state), the result's origin tells.
     let mut adapter = ready();
@@ -633,7 +702,7 @@ fn a_result_without_prior_activity_gets_its_cause_from_its_origin() {
     );
 
     // Without a task origin, running background work doesn't turn an unexplained result into one.
-    let mut adapter = idle_with(&[command_task("c")]);
+    let mut adapter = idle_with(&[task("m", "monitor_ws")]);
     let mut harness_failure = success();
     harness_failure["is_error"] = json!(true);
     harness_failure["result"] = json!("Not logged in");
@@ -669,22 +738,7 @@ fn a_cancelled_scheduled_wake_up_does_not_hide_finished_work() {
 
 #[test]
 fn a_background_subagents_approval_is_scoped_even_before_its_tool_call_is_seen() {
-    let mut adapter = ready();
-    let input = json!({"description": "do s", "prompt": "Make a file.",
-        "run_in_background": true});
-    let launch = json!({"type": "tool_use", "id": "toolu_s", "name": "Agent", "input": input});
-    feed(
-        &mut adapter,
-        &[
-            message_init(),
-            assistant("msg_1", "a-1", launch),
-            running(&[task("s", "local_agent")]),
-            task_started("s", "toolu_s", "local_agent"),
-            tool_result("t-1", "toolu_s", json!("launched"), false),
-            success(),
-        ],
-    );
-    adapter.drain_outputs();
+    let mut adapter = idle_with_background_subagent();
 
     let ask = json!({"type": "control_request", "request_id": "ask-1", "request": {
         "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "toolu_unseen",

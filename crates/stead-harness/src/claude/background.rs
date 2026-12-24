@@ -34,6 +34,8 @@ pub(super) struct Background {
     is_waking: bool,
     /// Why the Turn starts that the latest `init` began.
     next_cause: Option<TurnCause>,
+    /// Whether an interrupt is aborting the running Turn.
+    interrupting_turn: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,16 +46,27 @@ struct EndedWork {
 }
 
 impl Background {
-    /// Why Claude starts a Turn now that takes no message.
-    fn own_cause(&self) -> TurnCause {
-        let is_running = self.entries.as_ref().is_some_and(|work| !work.is_empty());
-        if self.is_waking || (self.ended.is_empty() && !is_running) {
-            return TurnCause::Harness;
-        }
-        // If none has ended, one that still runs had something to report.
+    fn finished_cause(&self) -> TurnCause {
         TurnCause::BackgroundWork {
             finished: self.ended.iter().map(|ended| ended.work.clone()).collect(),
         }
+    }
+
+    /// Why Claude starts a Turn now that takes no message.
+    fn own_cause(&self) -> TurnCause {
+        let reports_while_running = self.entries.as_ref().is_some_and(|work| {
+            work.iter().any(|entry| {
+                matches!(
+                    entry.kind,
+                    BackgroundWorkKind::Monitor | BackgroundWorkKind::Other
+                )
+            })
+        });
+        if self.is_waking || (self.ended.is_empty() && !reports_while_running) {
+            return TurnCause::Harness;
+        }
+        // If none has ended, one that still runs had something to report.
+        self.finished_cause()
     }
 
     /// Notes that Claude announced a scheduled wake-up.
@@ -85,9 +98,7 @@ impl Background {
     pub(super) fn refine_from_result(&mut self, result: &wire::TurnResult) {
         if result.is_from_task() {
             if !matches!(self.next_cause, Some(TurnCause::BackgroundWork { .. })) {
-                self.next_cause = Some(TurnCause::BackgroundWork {
-                    finished: self.ended.iter().map(|ended| ended.work.clone()).collect(),
-                });
+                self.next_cause = Some(self.finished_cause());
             }
         } else if self.next_cause != Some(TurnCause::Message) {
             self.next_cause = Some(TurnCause::Harness);
@@ -97,11 +108,25 @@ impl Background {
     /// Why the Turn starts that Claude now shows activity of.
     pub(super) fn turn_cause(&mut self) -> TurnCause {
         let cause = self.next_cause.take().unwrap_or_else(|| self.own_cause());
-        self.is_waking = false;
+        if cause == TurnCause::Harness {
+            self.is_waking = false;
+        }
         if let TurnCause::BackgroundWork { finished } = &cause {
             self.ended.retain(|ended| !finished.contains(&ended.work));
         }
         cause
+    }
+
+    /// Notes that an interrupt was sent while `turn_active`.
+    pub(super) fn start_interrupt(&mut self, turn_active: bool) {
+        if turn_active {
+            self.interrupting_turn = true;
+        }
+    }
+
+    /// Clears per-Turn interrupt tracking once the Turn finishes or the interrupt is refused.
+    pub(super) fn finish_turn(&mut self) {
+        self.interrupting_turn = false;
     }
 
     /// Notes that Claude told the model about the end of the task run `run_id` during a Turn, so
@@ -121,6 +146,7 @@ impl Background {
         // an interrupt killed; it does for a Subagent stopped on its own.
         let is_quiet = task.status == "stopped"
             && (is_interrupting
+                || self.interrupting_turn
                 || matches!(
                     work.kind,
                     BackgroundWorkKind::Command | BackgroundWorkKind::Monitor
@@ -136,7 +162,7 @@ impl Background {
 
 impl ClaudeAdapter {
     /// Reports the Background work of a new process, which is none.
-    pub(super) fn start_background(&mut self) {
+    pub(super) fn report_initial_background(&mut self) {
         let entries = self.background.entries.take().unwrap_or_default();
         self.report_background(entries);
     }

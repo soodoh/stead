@@ -485,7 +485,10 @@ impl ClaudeAdapter {
             }
             (None, _) if self.unechoed_answers.remove(&request_id) => return,
             // An answer nobody waits for, or a refusal.
-            (None, _) | (Some(ControlRequest::Initialize | ControlRequest::Interrupt), Err(_)) => {}
+            (None, _) | (Some(ControlRequest::Initialize), Err(_)) => {}
+            (Some(ControlRequest::Interrupt), Err(_)) => {
+                self.background.finish_turn();
+            }
         }
         self.emit_unrecognized(wire::wire_type(&raw), raw);
     }
@@ -544,7 +547,7 @@ impl ClaudeAdapter {
         if let Some(notice) = notice {
             self.outputs.push_back(AdapterOutput::event(notice));
         }
-        self.start_background();
+        self.report_initial_background();
         if let Some(mode) = answer.current_permission_mode {
             self.observe_mode(&mode);
         }
@@ -817,7 +820,10 @@ impl ClaudeAdapter {
             // would wait for the next one.
             CommandBody::Steer { content } => self.message(command_id, content, Some("next")),
             CommandBody::WithdrawSteer { steer } => return Ok(self.withdraw(steer)),
-            CommandBody::Interrupt => self.control_request(ControlRequest::Interrupt, json!({})),
+            CommandBody::Interrupt => {
+                self.background.start_interrupt(self.turn_active);
+                self.control_request(ControlRequest::Interrupt, json!({}))
+            }
             CommandBody::AnswerApproval {
                 request_id,
                 option_id,
@@ -892,7 +898,7 @@ impl ClaudeAdapter {
 
     fn finish_turn(&mut self, result: wire::TurnResult) {
         if !self.turn_active {
-            if result.is_empty() {
+            if result.is_empty_task_result() {
                 self.background.discard_empty_turn();
                 return;
             }
@@ -904,6 +910,7 @@ impl ClaudeAdapter {
         self.fail_open_calls(|call| call.scope.is_none());
         self.report_turn_usage(&result);
         self.turn_active = false;
+        self.background.finish_turn();
         let outcome = turn_outcome(result);
         self.emit(None, None, EventKind::TurnFinished { outcome });
     }

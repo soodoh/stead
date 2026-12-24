@@ -286,7 +286,7 @@ impl User {
         self.is_replay && !self.is_synthetic && from_user && self.local_command_run.is_none()
     }
 
-    /// The run of a background task whose end this tells the model.
+    /// The run of Background work whose end this tells the model.
     pub(super) fn ended_run(&self) -> Option<&str> {
         let origin = self.origin.as_ref()?;
         origin.run_id.as_deref().filter(|_| origin.is_task())
@@ -306,13 +306,13 @@ impl User {
 #[derive(Deserialize)]
 pub(super) struct Origin {
     kind: String,
-    /// The run of the background task it is about.
+    /// The run of the Background work it is about.
     #[serde(rename = "runId")]
     run_id: Option<String>,
 }
 
 impl Origin {
-    /// Whether it is a background task.
+    /// Whether it is Background work.
     fn is_task(&self) -> bool {
         self.kind == "task-notification"
     }
@@ -459,15 +459,15 @@ impl TurnResult {
         )
     }
 
-    /// Whether Claude says background work started this Turn.
+    /// Whether Claude says Background work started this Turn.
     pub(super) fn is_from_task(&self) -> bool {
         self.origin.as_ref().is_some_and(Origin::is_task)
     }
 
-    /// Whether this only says that Claude tells the model about a finished task together with
-    /// another one's, so that there was no Turn. One that failed or was interrupted before the
-    /// model answered still was.
-    pub(super) fn is_empty(&self) -> bool {
+    /// Whether this only says that Claude tells the model about finished Background work together
+    /// with another one's, so that there was no Turn. One that failed or was interrupted before
+    /// the model answered still was.
+    pub(super) fn is_empty_task_result(&self) -> bool {
         self.num_turns == Some(0)
             && self.is_from_task()
             && self.subtype == "success"
