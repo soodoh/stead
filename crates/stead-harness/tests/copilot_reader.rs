@@ -1000,8 +1000,8 @@ fn subagent_completed(number: u32) -> String {
     of_subagent(number, "subagent.completed", r#"{"toolCallId":"c"}"#)
 }
 
-/// What Copilot logs when it cancels a Subagent, and as its session shuts down for one that
-/// had already finished.
+/// What Copilot logs when it cancels a Subagent, and as its server ends for one that had
+/// already finished.
 fn subagent_cancelled(number: u32) -> String {
     let data = r#"{"toolCallId":"c","cancelled":true}"#;
     of_subagent(number, "subagent.completed", data)
@@ -1029,8 +1029,16 @@ fn subagent_task(number: u32, text: &str) -> String {
     of_subagent(number, "user.message", &data)
 }
 
-/// The `subagent_finished` lines of a session in which the Subagent finished its first task,
-/// and then `after` was logged.
+/// The `subagent_finished` lines of the session.
+fn finishes(home: &TempHome) -> Vec<String> {
+    sketch_of(home)
+        .into_iter()
+        .filter(|line| line.contains("subagent_finished"))
+        .collect()
+}
+
+/// The finishes of a session in which the Subagent finished its first task, and then `after`
+/// was logged.
 fn finishes_after(after: &[String]) -> Vec<String> {
     let home = TempHome::new();
     let log = [
@@ -1041,10 +1049,7 @@ fn finishes_after(after: &[String]) -> Vec<String> {
         after.concat(),
     ];
     home.write(SESSION, "events.jsonl", &log.concat());
-    sketch_of(&home)
-        .into_iter()
-        .filter(|line| line.contains("subagent_finished"))
-        .collect()
+    finishes(&home)
 }
 
 #[test]
@@ -1198,6 +1203,27 @@ fn more_work_that_ends_with_a_reply_finishes_without_a_record_of_it() {
 }
 
 #[test]
+fn more_work_that_never_replied_reports_no_result() {
+    let home = TempHome::new();
+    let log = [
+        subagent_started(1),
+        subagent_call(3, 0, "one"),
+        subagent_completed(6),
+        subagent_task(10, "b"),
+        subagent_cancelled(11),
+    ];
+    home.write(SESSION, "events.jsonl", &log.concat());
+    let results: Vec<Option<String>> = session_checks::check_session(&home.reader(), &id(SESSION))
+        .into_iter()
+        .filter_map(|read| match read.event.kind {
+            EventKind::SubagentFinished { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [Some("one".to_owned()), None]);
+}
+
+#[test]
 fn more_work_does_not_end_with_a_reply_the_subagent_goes_on_from() {
     // Its reply was cut off, or a `subagentStop` hook sent it back.
     let cut_off = subagent_call(20, 1, "six");
@@ -1238,13 +1264,7 @@ fn more_work_does_not_end_with_a_reply_the_subagent_goes_on_from() {
             ],
             "{lines:?}"
         );
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.starts_with("subagent_finished"))
-                .count(),
-            2,
-        );
+        assert_eq!(finishes(&home).len(), 2, "{lines:?}");
     }
 }
 
@@ -1268,12 +1288,8 @@ fn a_nested_subagents_further_work_finishes_in_the_scope_that_started_it() {
         subagent_call(11, 0, "two"),
     ];
     home.write(SESSION, "events.jsonl", &log.concat());
-    let finishes: Vec<String> = sketch_of(&home)
-        .into_iter()
-        .filter(|line| line.contains("subagent_finished"))
-        .collect();
     assert_eq!(
-        finishes,
+        finishes(&home),
         [
             "[outer] subagent_finished s Completed",
             "[outer] subagent_finished s Completed",

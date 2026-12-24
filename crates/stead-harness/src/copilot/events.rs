@@ -55,24 +55,24 @@ struct Mapper {
     prompts: HashMap<String, String>,
     /// The Subagent each tool call started.
     subagents: HashMap<String, SubagentScope>,
-    /// The last reply of each Subagent.
+    /// The last reply of each Subagent to what it was last asked.
     last_replies: HashMap<SubagentScope, String>,
-    /// The Subagents that have finished, which may be sent more work.
+    /// The Subagents that have finished at least once, which may be sent more work.
     finished: HashMap<SubagentScope, Finished>,
     /// The tool calls of the commands the user ran, in the whole session.
     user_calls: HashSet<String>,
 }
 
-/// A Subagent that has finished.
+/// A Subagent that has finished at least once.
 struct Finished {
     /// The scope that started it.
     starter: Option<SubagentScope>,
-    since: Since,
+    since: SinceFinish,
 }
 
 /// What a Subagent has done since it last finished.
 #[derive(Clone, Copy, PartialEq)]
-enum Since {
+enum SinceFinish {
     Nothing,
     /// Work that no reply has ended.
     Working,
@@ -113,19 +113,19 @@ impl Mapper {
             }
             "tool.execution_complete" => self.tool_finished(record, scope),
             "subagent.started" => self.subagent_started(record),
-            // One with nothing new to report repeats the last: as a session shuts down,
-            // Copilot cancels the Subagents that had already finished.
+            // One with nothing new to report repeats the last: as its server ends, Copilot
+            // cancels the Subagents that had already finished.
             "subagent.completed" if !self.has_nothing_new(record) => {
                 let outcome = if record.data["cancelled"] == true {
                     SubagentOutcome::Stopped
                 } else {
                     SubagentOutcome::Completed
                 };
-                self.subagent_finished(record, outcome);
+                self.finish_from_record(record, outcome);
             }
             "subagent.failed" => {
                 let error = record.text("error").unwrap_or_default().to_owned();
-                self.subagent_finished(record, SubagentOutcome::Failed { error });
+                self.finish_from_record(record, SubagentOutcome::Failed { error });
             }
             "abort" if scope.is_none() => self.finish_turn(record, TurnOutcome::Interrupted),
             "session.error" if scope.is_none() && !self.carries_on(later) => {
@@ -450,7 +450,8 @@ impl Mapper {
         self.emit(record, self.starter(record), kind);
     }
 
-    fn subagent_finished(&mut self, record: &Record, outcome: SubagentOutcome) {
+    /// Finishes the Subagent of a `subagent.*` record.
+    fn finish_from_record(&mut self, record: &Record, outcome: SubagentOutcome) {
         let Some(subagent) = Self::subagent(record) else {
             return;
         };
@@ -467,7 +468,7 @@ impl Mapper {
     ) {
         let finished = Finished {
             starter: starter.clone(),
-            since: Since::Nothing,
+            since: SinceFinish::Nothing,
         };
         self.finished.insert(subagent.clone(), finished);
         let kind = EventKind::SubagentFinished {
@@ -482,7 +483,7 @@ impl Mapper {
     fn has_nothing_new(&self, record: &Record) -> bool {
         Self::subagent(record)
             .and_then(|subagent| self.finished.get(&subagent))
-            .is_some_and(|finished| finished.since == Since::Nothing)
+            .is_some_and(|finished| finished.since == SinceFinish::Nothing)
     }
 
     /// Notes what a Subagent does after it has finished.
@@ -491,13 +492,20 @@ impl Mapper {
             return;
         };
         finished.since = match record.kind.as_str() {
-            "assistant.message" if asks_for_no_tool(record) => Since::Replied,
-            "assistant.message"
-            | "user.message"
-            | "tool.execution_start"
-            | "tool.execution_complete" => Since::Working,
+            "assistant.message" if asks_for_no_tool(record) => SinceFinish::Replied,
+            "user.message" => {
+                // A new task, which the reply to the one before says nothing about.
+                if is_from_agent(record) {
+                    self.last_replies.remove(subagent);
+                }
+                SinceFinish::Working
+            }
+            // A call's completion alone can be of work from before.
+            "assistant.message" | "tool.execution_start" => SinceFinish::Working,
             // Another call of the model, so the reply before it wasn't the last word.
-            "assistant.turn_start" if finished.since == Since::Replied => Since::Working,
+            "assistant.turn_start" if finished.since == SinceFinish::Replied => {
+                SinceFinish::Working
+            }
             _ => return,
         };
     }
@@ -508,7 +516,7 @@ impl Mapper {
         let Some(finished) = self.finished.get(subagent) else {
             return;
         };
-        if finished.since == Since::Replied && !self.subagent_is_sent_back(subagent, later) {
+        if finished.since == SinceFinish::Replied && !self.subagent_is_sent_back(subagent, later) {
             let starter = finished.starter.clone();
             self.finish_subagent(
                 record,
