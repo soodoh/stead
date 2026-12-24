@@ -278,6 +278,11 @@ fn each_scenario_shows_what_it_was_recorded_for() {
             "questions" => {
                 // Two other extensions registered the name too: one of the profile's while it
                 // loaded, and an installed one once the session started.
+                let rivals = [
+                    "profile.ts registered ask_user_question",
+                    "installed.ts registered ask_user_question",
+                ];
+                assert_eq!(notices(&events), rivals, "{name}");
                 let declared = declared(&transcript, "ask_user_question");
                 assert_eq!(declared.len(), 1, "{name}");
                 assert!(declared[0].starts_with("Ask the user one or more questions"));

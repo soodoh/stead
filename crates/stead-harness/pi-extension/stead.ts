@@ -28,7 +28,7 @@ type Report =
 const KEY = "stead";
 
 /** The tool that asks the user. Another extension can have one of the same name. */
-const ASK_TOOL = "ask_user_question";
+const QUESTION_TOOL_NAME = "ask_user_question";
 /** The title of the dialog that holds all the questions of a call. */
 const QUESTIONS_DIALOG = "stead:questions";
 
@@ -62,7 +62,19 @@ export default function stead(pi: ExtensionAPI): void {
 		if (ctx.mode === "rpc") {
 			const id = ctx.sessionManager.getSessionId();
 			report(ctx, { type: "session", id, version: VERSION });
-			provideQuestionTool(pi);
+			// Of the tools with one name, pi takes the one whose extension comes first, and Stead
+			// launches pi with this one before any other. It is registered only now, because pi says
+			// only now which mode it is in, and refuses to start if two extensions register the same
+			// name while they load.
+			pi.registerTool(QUESTION_TOOL);
+			activateQuestionTool(pi);
+		}
+	});
+
+	// A Rewind, among others.
+	pi.on("session_tree", (_event, ctx) => {
+		if (ctx.mode === "rpc") {
+			activateQuestionTool(pi);
 		}
 	});
 
@@ -180,24 +192,18 @@ function lastToKeep(session: SessionManager, target: string): string {
 }
 
 /**
- * Gives the agent the question tool, in place of another extension's.
- *
- * Of the tools with one name, pi takes the one whose extension comes first, and Stead launches pi
- * with this one before any other. It is registered only once the session starts, because pi says
- * only then which mode it is in, and refuses to start if two extensions have registered the same
- * name by then.
+ * Turns the question tool on. pi goes by what the session says, which can be that the name was
+ * off: pi's own TUI may have had no such tool, or another extension may have turned its own off.
  */
-function provideQuestionTool(pi: ExtensionAPI): void {
-	pi.registerTool(QUESTION_TOOL);
-	// pi keeps the name inactive if it is in a session that another extension's was turned off in.
+function activateQuestionTool(pi: ExtensionAPI): void {
 	const active = pi.getActiveTools();
-	if (!active.includes(ASK_TOOL)) {
-		pi.setActiveTools([...active, ASK_TOOL]);
+	if (!active.includes(QUESTION_TOOL_NAME)) {
+		pi.setActiveTools([...active, QUESTION_TOOL_NAME]);
 	}
 }
 
 const QUESTION_TOOL: ToolDefinition<AskInput> = {
-	name: ASK_TOOL,
+	name: QUESTION_TOOL_NAME,
 	label: "Ask the user",
 	description: `Ask the user one or more questions and wait for the answers. Use it when you need a decision that is the user's to make and that you can't settle from the request, the code or a sensible default.
 
@@ -271,7 +277,7 @@ const QUESTION_TOOL: ToolDefinition<AskInput> = {
 	async execute(callId, { questions }, signal, _onUpdate, ctx) {
 		const asked = JSON.stringify({
 			call_id: callId,
-			questions: questions.map(toStead),
+			questions: questions.map(toSteadQuestion),
 		});
 		// It has no timeout: the user can take as long as they want.
 		const reply = await ctx.ui.input(QUESTIONS_DIALOG, asked, { signal });
@@ -294,7 +300,7 @@ function idAt(index: number): string {
 }
 
 /** A question the way Stead's `Question` has it. */
-function toStead(
+function toSteadQuestion(
 	{ question, header, multiSelect, options }: AskInput["questions"][number],
 	index: number,
 ) {

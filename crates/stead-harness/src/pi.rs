@@ -11,8 +11,8 @@
 //!
 //! It also gives the agent `ask_user_question`, because pi has no tool to ask the user with. One
 //! call asks all its questions in one `input` dialog, as JSON, so that it is one request here. In
-//! a Thread it takes the place of another extension's tool of that name. pi's own TUI, as in a
-//! Takeover, doesn't get it.
+//! RPC mode it takes the place of another extension's tool of that name. pi's own TUI doesn't get
+//! it, so there an installed extension's tool works as usual.
 //!
 //! # Anchors
 //!
@@ -424,6 +424,7 @@ struct OpenCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OpenDialog {
     id: String,
+    // The name it had when it could only be a dialog, which saved states still have.
     #[serde(rename = "dialog")]
     ask: Ask,
     /// When pi stops waiting. A dialog with a timeout gets it with the first tick after it opened.

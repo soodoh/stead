@@ -70,6 +70,7 @@ function start(
 ) {
 	const handlers = new Map<string, Handler>();
 	const tools = new Map<string, ToolDefinition<never>>();
+	let toolsAtTarget: string[] | undefined;
 	/** The dialogs that wait for an answer. */
 	const dialogs: Dialog[] = [];
 	let rewind: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
@@ -91,6 +92,9 @@ function start(
 		waitForIdle: async () => {},
 		navigateTree: async (id: string): Promise<{ cancelled: boolean }> => {
 			session.leaf = id;
+			// pi goes back to the tools that were active there.
+			active = toolsAtTarget ?? active;
+			await emit("session_tree");
 			return { cancelled: false };
 		},
 	} satisfies ExtensionCommandContext;
@@ -132,6 +136,9 @@ function start(
 	return {
 		ctx,
 		emit,
+		setToolsAtTarget(names: string[]) {
+			toolsAtTarget = names;
+		},
 		ask,
 		tools,
 		activeTools: () => active,
@@ -268,12 +275,22 @@ test("the question tool takes over the name from an active one", async () => {
 	expect(pi.activeTools()).toEqual(active);
 });
 
+test("a rewind to where the question tool was off leaves it on", async () => {
+	const session = new Session("s1");
+	session.add("user");
+	const pi = start(session, "rpc");
+	await pi.emit("session_start");
+	pi.setToolsAtTarget(["read"]);
+	await pi.rewind("e1");
+	expect(pi.activeTools()).toEqual(["read", "ask_user_question"]);
+});
+
 test("other modes leave the question tool of another extension alone", async () => {
 	for (const mode of ["tui", "json", "print"] as const) {
 		const active = ["read", "ask_user_question"];
 		const pi = start(new Session("s1"), mode, active);
 		await pi.emit("session_start");
-		await pi.emit("message_start");
+		await pi.emit("session_tree");
 		expect(pi.tools.size).toBe(0);
 		expect(pi.activeTools()).toBe(active);
 	}
