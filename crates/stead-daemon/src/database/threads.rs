@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::thread::{Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
 
+use super::thread_log::{from_sql, to_sql};
 use super::{WriteTx, json};
 
 /// Adds a Thread with an empty log. It fails when there is already one with its id.
@@ -57,6 +58,25 @@ pub fn set_state(
     tx.prepare_cached("UPDATE threads SET state = ?2 WHERE id = ?1")?
         .execute(params![thread_id.as_str(), json::encode(&state)?])?;
     Ok(())
+}
+
+/// Moves a Thread's read watermark on to `seq`. One that is there or further stays.
+pub fn mark_read(tx: &mut WriteTx<'_>, thread_id: &ThreadId, seq: u64) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET read_seq = max(read_seq, ?2) WHERE id = ?1")?
+        .execute(params![thread_id.as_str(), to_sql(seq)])?;
+    Ok(())
+}
+
+/// A Thread's read watermark: the seq of the last entry of its log that the user has read, or 0.
+/// It is `None` when there is no such Thread.
+pub fn read_watermark(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<u64>> {
+    connection
+        .prepare_cached("SELECT read_seq FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| row.get(0).map(from_sql))
+        .optional()
 }
 
 fn decode(row: &Row<'_>) -> rusqlite::Result<Thread> {

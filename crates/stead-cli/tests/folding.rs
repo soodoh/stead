@@ -231,8 +231,10 @@ fn a_subagent_opens_to_what_it_did() {
     assert_shows(&driver, "claude-haiku-5-5 · 8m 21s");
     assert_hides(&driver, "Read 1 file ›");
     click_on(&mut driver, "Review the change");
-    assert_shows(&driver, "┃    Read 1 file ›");
-    assert_shows(&driver, "┃  ● Check the tests  $ cargo test archive");
+    // It opens in its own View.
+    assert_shows(&driver, "┃  Read 1 file ›");
+    assert_shows(&driver, "● Check the tests  $ cargo test archive");
+    press(&mut driver, "h");
 
     // Its end was seen, so its time is exact.
     stream(&steady, &mut driver, REVIEW..53);
@@ -390,10 +392,13 @@ fn what_was_open_in_a_folded_block_does_not_keep_the_turn_open() {
     click_on(&mut driver, "Read 1 file ›");
     click_on(&mut driver, "✓ Read a.rs");
     click_on(&mut driver, "Read 1 file ⌄");
-    click_on(&mut driver, "● Help");
-    click_on(&mut driver, "Ran 1 command ›");
-    click_on(&mut driver, "✓ $ ls");
-    click_on(&mut driver, "● Help");
+    // Find opens the Subagent in place, with what hides the call in it.
+    press(&mut driver, "/ls");
+    driver.key(KeyCode::Enter);
+    driver.key(KeyCode::Esc);
+    assert_shows(&driver, "Ran 1 command ⌄");
+    // Folding the call, then its run, then the Subagent.
+    press(&mut driver, "zzz");
     assert_hides(&driver, "⌄");
     log.stream(
         &mut driver,
@@ -467,7 +472,10 @@ fn what_opens_while_the_user_reads_back_does_not_fold_either() {
     let mut driver = open(&steady);
     driver.resize(SIZES[2]);
     driver.key(KeyCode::PageUp);
-    click_on(&mut driver, "● Help");
+    // Find opens the Subagent in place.
+    driver.key(KeyCode::Esc);
+    press(&mut driver, "/ls");
+    driver.key(KeyCode::Enter);
     assert_shows(&driver, "● $ ls");
     log.stream(&mut driver, [set_status("t1", "completed")]);
     assert_shows(&driver, "✓ $ ls");
@@ -568,7 +576,8 @@ fn a_click_on_any_row_opens_what_is_folded() {
     driver.save_config("conversation.subagents = 'cards'");
     driver.resize(Size::new(100, 60));
     click_on(&mut driver, "Waiting for Check the tests");
-    assert_shows(&driver, "Read 1 file ›");
+    assert_shows(&driver, "── via parent");
+    press(&mut driver, "h");
     // The space after the text counts too.
     let row = find(&driver, "Worked for 12s ›").y;
     driver.mouse(MouseEvent {

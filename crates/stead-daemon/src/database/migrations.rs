@@ -241,6 +241,11 @@ pub const MIGRATIONS: &[&str] = &[
         value TEXT
     ) STRICT;
 ",
+    "
+    -- Each Thread's read watermark, which every Device shares: the seq of the last entry of its
+    -- log that the user has read, or 0.
+    ALTER TABLE threads ADD COLUMN read_seq INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

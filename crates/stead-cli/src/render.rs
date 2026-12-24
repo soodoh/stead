@@ -12,6 +12,7 @@ mod filter_bar;
 pub(crate) mod folding;
 mod highlight;
 mod hyperlink;
+pub(crate) mod item_text;
 mod markdown;
 pub mod outline;
 mod popup;
@@ -26,8 +27,9 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::Timestamp;
+use unicode_width::UnicodeWidthStr;
 
-use crate::app::{CancelStep, ConnectionState, Focus, Hit, ThreadStatus, ViewState};
+use crate::app::{CancelStep, ConnectionState, Find, Focus, Hit, ThreadStatus, ViewState};
 use crate::composer::Composer;
 use crate::config::View;
 use crate::keymap::{Action, Context};
@@ -219,6 +221,17 @@ pub(crate) fn conversation_size(view: &ViewState<'_>, size: Size) -> Size {
     ThreadAreas::new(view.composer, body).conversation.as_size()
 }
 
+/// Whether the end of the open Thread's conversation is on a screen of this size.
+pub(crate) fn shows_head(view: &ViewState<'_>, size: Size) -> bool {
+    let body = Shell::new(view, whole(size)).main.and_then(|it| it.body);
+    let conversation = body.map(|body| ThreadAreas::new(view.composer, body).conversation);
+    view.popup.is_none()
+        && view.open_thread().is_some()
+        && view.open_subagent().is_none()
+        && view.scroll == 0
+        && conversation.is_some_and(|area| !area.is_empty())
+}
+
 /// Whether the right panel shows on a screen of this size.
 pub(crate) fn shows_panel(view: &ViewState<'_>, size: Size) -> bool {
     Shell::new(view, whole(size)).panel.is_some()
@@ -341,6 +354,22 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     draw_conversation(frame, view, &areas);
     let has_focus = view.focus == Focus::Composer;
     frame.render_widget(horizontal(areas.border, has_focus), areas.border);
+    // Says where what is written in a Subagent View goes.
+    if let Some(subagent) = view.open_subagent() {
+        let how = if subagent.controls.steer {
+            " steer "
+        } else {
+            " via parent "
+        };
+        let area = areas.border.inner(Margin::new(2, 0));
+        frame.render_widget(
+            Line::from(how).style(border(has_focus)),
+            Rect {
+                width: area.width.min(how.len() as u16),
+                ..area
+            },
+        );
+    }
     // Under a popup, the cursor is the popup's.
     let has_cursor = has_focus && view.popup.is_none();
     draw_composer(frame, view.composer, has_cursor, areas.composer);
@@ -412,17 +441,80 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ThreadStatus::Working => format!("{spinner} working"),
         ThreadStatus::Interrupting => format!("{spinner} interrupting"),
     };
-    let mut spans = vec![connection, " · ".dim(), status.into()];
+    let subagent = view.open_subagent();
+    let status = match &subagent {
+        Some(subagent) => subagent.status_name().to_owned(),
+        None => status,
+    };
+    let mut spans = vec![connection.clone(), " · ".dim(), status.into()];
+    if let Some(find) = view.find {
+        spans = find_status(view, find, area.width);
+        // That Steady can't be reached matters more than what is looked for.
+        if view.connection != ConnectionState::Connected {
+            spans.splice(..0, [connection, " · ".dim()]);
+        }
+    }
+    if view.loading_older {
+        spans.extend([" · ".dim(), "loading earlier items".dim()]);
+    }
     if view.sending > 0 && view.connection != ConnectionState::Connected {
         spans.extend([" · ".dim(), format!("{} sending", view.sending).yellow()]);
     }
-    let hint = if view.scroll > 0 {
+    let hint = if view.find.is_some() {
+        None
+    } else if let Some(subagent) = subagent.filter(|_| view.focus == Focus::Conversation) {
+        // At least two spaces go between the two sides.
+        let room = usize::from(area.width).saturating_sub(width_of(&spans) + 2);
+        let hint = subagent.hint(view, false);
+        Some(if hint.width() > room {
+            subagent.hint(view, true)
+        } else {
+            hint
+        })
+    } else if view.scroll > 0 {
         Some("↓ more below".to_owned())
     } else {
         key_hint(view)
     };
     let hint = hint.map(|hint| hint.dim()).into_iter().collect();
     frame.render_widget(spread(spans, hint, area.width), area);
+}
+
+/// What is being looked for, and how far along its matches that is.
+fn find_status(view: &ViewState<'_>, find: &Find, width: u16) -> Vec<Span<'static>> {
+    // The status line is as wide as the conversation.
+    let matches = conversation::matches(view, width, &find.query);
+    let cursor = if find.typing { "█" } else { "" };
+    let mut spans = vec![format!("/{}{cursor}", find.query).into()];
+    if find.query.is_empty() {
+        return spans;
+    }
+    // There may be more in what isn't loaded.
+    let more = if view.has_older { "+" } else { "" };
+    let count = matches.len();
+    // Counted from the newest.
+    let at = find.place_in(&matches);
+    let at = at.map(|at| count - 1 - at);
+    let ending = if count == 1 && more.is_empty() {
+        ""
+    } else {
+        "es"
+    };
+    let told = match at {
+        Some(at) => format!("{} of {count}{more}", at + 1),
+        None if count == 0 && more.is_empty() => "no matches".to_owned(),
+        None => format!("{count}{more} match{ending}"),
+    };
+    spans.extend(["  ".into(), told.dim()]);
+    if !find.typing {
+        let key_for = |action| view.loaded.keymap.key_for(Context::Conversation, action);
+        let step = key_for(Action::FindNext).zip(key_for(Action::FindPrevious));
+        if let Some((next, previous)) = step {
+            spans.push(format!(" · {next} {previous} step").dim());
+        }
+        spans.push(" · Esc close".dim());
+    }
+    spans
 }
 
 /// The keys that interrupt the running Turn, or else the ones that quit, if there are any where

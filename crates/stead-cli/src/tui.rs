@@ -7,11 +7,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::clipboard::CopyToClipboard;
 use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::execute;
 use stead_client::{Client, ClientEvent};
 use stead_protocol::{Timestamp, Ulid};
 
-use crate::app::{App, AppInput, Effect, Exit, Topic};
+use crate::app::{App, AppInput, Effect, Exit, TAIL, Topic};
 use crate::config::{ClientFiles, ClientStateFile, ConfigError, ConfigFile};
 use crate::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use crate::opener::Opener;
@@ -37,6 +39,8 @@ pub struct Outside<'a> {
     pub client_state: &'a ClientStateFile,
     /// Opens a web address in the user's browser.
     pub open_url: &'a dyn Fn(&str) -> io::Result<()>,
+    /// Puts text on the user's clipboard.
+    pub copy: &'a dyn Fn(&str) -> io::Result<()>,
 }
 
 /// Feeds `app` one input, and carries out what it asks. Returns why the app is done, once it is.
@@ -51,6 +55,7 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
         client,
         client_state,
         open_url,
+        copy,
     } = outside;
     for effect in effects {
         match effect {
@@ -62,15 +67,21 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
                 let id = match &topic {
                     Topic::EnvironmentIndex => client.subscribe_environment_index(),
                     Topic::ThreadLog(thread_id) => {
-                        client.subscribe_thread_log(thread_id.clone(), None)
+                        client.subscribe_thread_log_tail(thread_id.clone(), TAIL)
                     }
                 };
                 app.subscribed(&topic, id);
             }
             Effect::Unsubscribe(id) => client.unsubscribe(id),
+            Effect::LoadOlder(id) => client.load_older(id, TAIL),
             Effect::Remember(memory) => {
                 if let Err(error) = client_state.update(|state| memory.apply(state)) {
                     app.not_remembered(&error.to_string());
+                }
+            }
+            Effect::Copy(text) => {
+                if let Err(error) = copy(&text) {
+                    app.not_copied(&error.to_string());
                 }
             }
             Effect::OpenUrl(url) => {
@@ -123,6 +134,8 @@ pub(crate) fn run(
         client,
         client_state: &client_state,
         open_url: &|url| opener.open(url),
+        // With OSC 52, which reaches the clipboard of the terminal's machine, also over SSH.
+        copy: &|text| execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text)),
     };
 
     let _terminal_io = TerminalIo::enter()?;
