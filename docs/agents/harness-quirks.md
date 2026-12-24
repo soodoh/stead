@@ -96,6 +96,11 @@ agy speaks ACP v1 only.
 - **Background work:** cancelling a prompt also stops its Subagents and background tasks. **[docs]**
 - **Background work:** agy sometimes loses the wake for a finished command. T3 gives up after 30 minutes. **[T3]**
 
+## opencode
+
+- **Sessions:** 2.x's import of a 1.x step keeps `finish`, adds no `error`, keeps a failed call's message and end time, sets the step's `time.completed` from when its row was last written, and writes no `idle` rows. **[docs]** 2.6.7
+- **Sessions:** 2.x fails a step that it stops for a declined permission or a dismissed question with an `aborted` error. A declined call's error is "The user declined this tool call", but a dismissed question keeps 1.x's words. **[docs]** 2.6.7
+
 ## Generic ACP
 
 - **Instructions:** `systemPrompt: {mode: "append", …}` is standard, but allowed only where the agent advertises `sessionCapabilities.systemPrompt`. `claude-agent-acp` and `codex-acp` do. OpenCode and Gemini CLI don't. **[docs]**
