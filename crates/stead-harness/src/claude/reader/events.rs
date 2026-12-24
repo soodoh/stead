@@ -18,8 +18,8 @@ use crate::time::Timestamp;
 use super::store::Agent;
 use super::transcript::{self, Record};
 
-/// How Claude Code's own records that make Claude go on with a reply begin. The reply before one
-/// didn't end the Turn.
+/// How Claude Code's own records that make Claude go on begin. The reply or the command's output
+/// before one didn't end the Turn.
 const CONTINUATIONS: &[&str] = &[
     "Stop hook feedback",
     "Output token limit hit",
@@ -27,6 +27,8 @@ const CONTINUATIONS: &[&str] = &[
     "Your response above was cut off mid-stream",
     "Your response above was stopped by a safety classifier",
     "[Your previous response",
+    // `/goal` prints that the goal is set, and then Claude works towards it.
+    "A session-scoped Stop hook is now active",
 ];
 
 /// A record of the conversation that is read, or the one that shows a Subagent of it started.
@@ -96,8 +98,10 @@ impl At {
     }
 }
 
-/// A reply that asks for no tool, which ends the Turn once nothing more of it follows.
+/// A reply that asks for no tool, or what a command printed, which ends the Turn once nothing
+/// more of it follows.
 struct Reply {
+    /// Empty for a command's output, which is no message of Claude's.
     message_id: String,
     at: At,
     /// Whether more than its reasoning is there. Claude writes a message a block at a time.
@@ -334,7 +338,8 @@ impl Mapper<'_> {
         self.user_message(at, wire::echoed_content(prompt.clone()));
     }
 
-    /// What a command that Claude Code runs itself printed, which ends its Turn.
+    /// What a command that Claude Code runs itself printed, which ends its Turn unless Claude
+    /// goes on with what the command asked for.
     fn command_output(&mut self, at: &At, output: &str) {
         if self.turn.is_none() {
             return;
@@ -348,8 +353,11 @@ impl Mapper<'_> {
         if !text.is_empty() {
             self.block(at, at.uuid.clone(), BlockKind::Text, text);
         }
-        self.reply = None;
-        self.finish_turn(at, TurnOutcome::Completed);
+        self.reply = Some(Reply {
+            message_id: String::new(),
+            at: at.clone(),
+            complete: true,
+        });
     }
 
     fn assistant(&mut self, at: &At, value: &Value) {
@@ -440,6 +448,7 @@ impl Mapper<'_> {
             agent_type: input_text("subagent_type"),
             prompt: input_text("prompt"),
         });
+        let plan = tools::plan(&tool_name, &input);
         let started = EventKind::ToolCallStarted {
             tool_kind: tools::kind(&tool_name),
             title: tools::title(&tool_name, &input),
@@ -448,6 +457,9 @@ impl Mapper<'_> {
             input,
         };
         self.emit(at, started);
+        if let Some(plan) = plan {
+            self.emit(at, EventKind::PlanUpdated { plan });
+        }
         if let Some(subagent) = subagent {
             self.running.insert(call_scope(&call_id));
             self.emit(at, subagent);

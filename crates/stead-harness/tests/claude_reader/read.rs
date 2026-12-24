@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use stead_harness::claude::ClaudeReader;
-use stead_harness::event::{Anchor, EventKind, NativeSessionId, ToolKind};
+use stead_harness::event::{Anchor, EventKind, NativeSessionId, PlanContent, ToolKind};
 use stead_harness::reader::{FlagReason, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
@@ -693,6 +693,64 @@ fn a_reply_that_claude_goes_on_with_by_itself_does_not_end_the_turn() {
             "{note}"
         );
     }
+}
+
+#[test]
+fn a_goal_that_claude_works_towards_stays_in_the_turn_of_its_command() {
+    let home = Home::new();
+    let mut records = vec![
+        prompt(
+            "u1",
+            0,
+            "<command-name>/goal</command-name>\n<command-args>Sum it</command-args>",
+        ),
+        command_output("o1", 1, "Goal set: Sum it"),
+    ];
+    home.session(SESSION, &records);
+    let set = [
+        "turn_started @u1",
+        "user /goal Sum it @u1",
+        "text Goal set: Sum it @o1",
+    ];
+    // Nothing says yet that Claude goes on.
+    let lines = outline(&home.read(None));
+    assert_eq!(lines[..3], set);
+    assert_eq!(lines[3..], ["turn_finished completed @o1"]);
+
+    let note = "A session-scoped Stop hook is now active with condition: \"Sum it\".";
+    records.extend([meta("m1", 2, note), text("a1", 3, "msg_1", "It is 49.")]);
+    home.session(SESSION, &records);
+    let lines = outline(&home.read(None));
+    assert_eq!(lines[..3], set);
+    assert_eq!(
+        lines[3..],
+        ["text It is 49. @a1", "turn_finished completed @a1"]
+    );
+    check_growth(&home.reader(), &NativeSessionId::new(SESSION));
+}
+
+#[test]
+fn a_plan_that_claude_hands_over_is_reported_with_its_call() {
+    let home = Home::new();
+    let input = json!({"plan": "Create hello.txt", "planFilePath": "/work/plans/a.md"});
+    home.session(
+        SESSION,
+        &[
+            prompt("u1", 0, "Plan it"),
+            tool_use("a1", 1, "toolu_1", "ExitPlanMode", input),
+        ],
+    );
+    let events = home.read(Some("u1"));
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        events[0].event.kind,
+        EventKind::ToolCallStarted { .. }
+    ));
+    let plan = PlanContent::Markdown {
+        text: "Create hello.txt".to_owned(),
+    };
+    assert_eq!(events[1].event.kind, EventKind::PlanUpdated { plan });
+    assert_eq!(events[1].event.anchor, Some(Anchor::claude_uuid("a1")));
 }
 
 #[test]

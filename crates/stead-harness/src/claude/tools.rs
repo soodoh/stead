@@ -2,7 +2,9 @@
 
 use serde_json::Value;
 
-use crate::event::ToolKind;
+use crate::event::{PlanContent, ToolKind};
+
+use super::requests::PLAN_TOOL;
 
 /// The coarse category of a tool.
 pub(super) fn kind(name: &str) -> ToolKind {
@@ -18,6 +20,14 @@ pub(super) fn kind(name: &str) -> ToolKind {
         _ if name.starts_with("mcp__") => ToolKind::Mcp,
         _ => ToolKind::Other,
     }
+}
+
+/// The plan that a call hands over, if it is one that ends plan mode.
+pub(super) fn plan(name: &str, input: &Value) -> Option<PlanContent> {
+    let text = input["plan"].as_str().filter(|_| name == PLAN_TOOL)?;
+    Some(PlanContent::Markdown {
+        text: text.to_owned(),
+    })
 }
 
 /// A one-line title: what the call's input says it is about, or else the tool's name.

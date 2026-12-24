@@ -84,6 +84,7 @@ All of these are **[docs]**.
 - A rewind deletes nothing. What comes next gets the record that was rewound to as its parent, or none, so it is a sibling of what was taken back. It can be a caveat or an attachment ahead of the prompt. **[docs]** read in 2.1.100
 - "Summarize from here" writes a `compact_boundary` whose `logicalParentUuid` is the last message before the chosen one. It looks like a rewind but takes nothing back. **[docs]** read in 2.1.100
 - No record ends a Turn. **[tested]** 2.1.348
+- `/goal` stores its "Goal set" output, then an `isMeta` record ("A session-scoped Stop hook is now active…") that sets Claude to work in the same Turn. **[tested]** 2.1.353
 - A message sent while Claude works is stored under a new uuid. The one it was sent with is in `attachment.source_uuid`. **[tested]** 2.1.348
 - `/branch` copies the records with their uuids and adds `forkedFrom`. **[docs]** read in 2.1.100. `--fork-session` records no origin. **[tested]** 2.1.348
 - Older versions kept a Subagent's records in the session's own transcript, as a chain with `isSidechain: true` and no first parent. **[docs]** read in 1.0.60 and 2.0.0

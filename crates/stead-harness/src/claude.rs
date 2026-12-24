@@ -31,7 +31,7 @@ use crate::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersio
 use crate::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel,
-    PlanContent, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
+    SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
 };
 use crate::jsonl::{self, LineBuffer};
 use crate::launch::{HeadlessLaunchRequest, LaunchError, LaunchSpec};
@@ -859,10 +859,7 @@ impl ClaudeAdapter {
             scope: scope.cloned(),
             call_id: call_id.clone(),
         });
-        let plan = input["plan"]
-            .as_str()
-            .filter(|_| tool_name == requests::PLAN_TOOL);
-        let plan = plan.map(str::to_owned);
+        let plan = tools::plan(&tool_name, &input);
         let started = EventKind::ToolCallStarted {
             call_id,
             tool_kind: tools::kind(&tool_name),
@@ -871,8 +868,7 @@ impl ClaudeAdapter {
             input,
         };
         self.emit(scope, anchor, started);
-        if let Some(text) = plan {
-            let plan = PlanContent::Markdown { text };
+        if let Some(plan) = plan {
             self.emit(scope, anchor, EventKind::PlanUpdated { plan });
         }
     }
