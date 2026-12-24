@@ -73,6 +73,9 @@ pub(crate) struct Folds {
     pub(crate) ended: HashMap<ItemId, Timestamp>,
     /// The block that the cursor was put on.
     pub(crate) cursor: Option<BlockId>,
+    /// The item that find went to, and the Subagents it is in. No setting hides them, and all of
+    /// the item shows once it is open.
+    pub(crate) found: HashSet<ItemId>,
 }
 
 impl Folds {
@@ -457,7 +460,9 @@ impl<'a> Builder<'a> {
         if !over || self.settings.finished != FinishedTurns::Fold {
             let shown = items.iter().copied().filter(|at| {
                 let is_message = matches!(self.items[*at].kind, ItemKind::AssistantMessage { .. });
-                self.settings.messages == Messages::Show || !is_message || reply == Some(*at)
+                let is_found = self.folds.found.contains(&self.items[*at].id);
+                let is_hidden = self.settings.messages == Messages::Hide && is_message;
+                !is_hidden || reply == Some(*at) || is_found
             });
             let before = self.layout.blocks.len();
             self.body(&shown.collect::<Vec<_>>(), &within);
@@ -581,7 +586,7 @@ impl<'a> Builder<'a> {
             },
             _ => true,
         };
-        shows(item) && (within.all || by_setting)
+        shows(item) && (within.all || by_setting || self.folds.found.contains(&item.id))
     }
 
     /// Whether a call is running, or is held as if it were.

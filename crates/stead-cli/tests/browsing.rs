@@ -8,7 +8,8 @@ use common::fake_steady::FakeSteady;
 use common::open_thread::*;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Size;
-use serde_json::Value;
+use ratatui::style::{Color, Modifier};
+use serde_json::{Value, json};
 use stead_client::ClientEvent;
 use stead_protocol::request::RequestBody;
 use stead_protocol::stream::Stream;
@@ -255,4 +256,186 @@ fn y_copies_the_item_under_the_cursor_and_capital_y_the_thread_id() {
             THREAD,
         ]
     );
+}
+
+/// The line under the composer.
+fn status(driver: &AppDriver<SteadTui>) -> String {
+    let screen = driver.screen();
+    let rows: Vec<&str> = screen.lines().collect();
+    rows[rows.len() - 2].trim_matches('"').trim().to_owned()
+}
+
+/// The text of the cells that are highlighted as matches, one string for each stretch.
+fn highlighted(driver: &AppDriver<SteadTui>) -> Vec<String> {
+    let buffer = driver.buffer();
+    let mut found: Vec<String> = Vec::new();
+    let mut before = false;
+    for cell in buffer.content() {
+        let is_match = cell.modifier.contains(Modifier::REVERSED) && cell.fg == Color::Yellow;
+        if is_match {
+            match found.last_mut() {
+                Some(last) if before => last.push_str(cell.symbol()),
+                _ => found.push(cell.symbol().to_owned()),
+            }
+        }
+        before = is_match;
+    }
+    found
+}
+
+#[test]
+fn slash_finds_in_the_thread_with_smart_case_and_steps_through_the_matches() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let bodies = vec![
+        user("m1", "Fix the Build"),
+        user("m2", "the build is red"),
+        user("m3", "something else"),
+        user("m4", "build it again"),
+        started(),
+        set_turn("m1"),
+        set_turn("m2"),
+        set_turn("m3"),
+        set_turn("m4"),
+        completed("end"),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+
+    press(&mut driver, "/buil");
+    // It takes a key that would otherwise move the cursor.
+    press(&mut driver, "d");
+    assert_eq!(status(&driver), "/build█  3 matches");
+    assert_eq!(highlighted(&driver), ["Build", "build", "build"]);
+    driver.key(KeyCode::Enter);
+    assert_eq!(status(&driver), "/build  1 of 3 · n N step · Esc close");
+    let newest = find(&driver, "█").y;
+    press(&mut driver, "n");
+    assert_eq!(status(&driver), "/build  2 of 3 · n N step · Esc close");
+    // The cursor goes up to it, past the message without a match.
+    assert!(find(&driver, "█").y < newest);
+    // Past the oldest it goes round.
+    press(&mut driver, "nn");
+    assert_eq!(status(&driver), "/build  1 of 3 · n N step · Esc close");
+    press(&mut driver, "N");
+    assert_eq!(status(&driver), "/build  3 of 3 · n N step · Esc close");
+    driver.key(KeyCode::Esc);
+    assert!(status(&driver).starts_with("connected · idle"));
+    assert_eq!(highlighted(&driver), [] as [&str; 0]);
+
+    // With a capital, only its own case matches.
+    press(&mut driver, "/Buil");
+    assert_eq!(status(&driver), "/Buil█  1 match");
+    driver.key(KeyCode::Backspace);
+    press(&mut driver, "lds");
+    assert_eq!(status(&driver), "/Builds█  no matches");
+    driver.key(KeyCode::Esc);
+    assert!(status(&driver).starts_with("connected · idle"));
+}
+
+#[test]
+fn find_opens_whatever_hides_a_match() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let output = (0..100)
+        .map(|at| match at {
+            3 => "needle in the output".to_owned(),
+            at => format!("line {at}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let inside = |mut body: Value| {
+        body["item"]["scope"] = "s".into();
+        body
+    };
+    let bodies = vec![
+        user("u", "Go"),
+        set_turn("u"),
+        started(),
+        text("r", "reasoning", "A needle in a thought."),
+        tool("c", "cargo test", "completed"),
+        append_output("c", &output),
+        helper("s", "Look around", "completed"),
+        inside(text("s1", "assistant_message", "The needle is in the hay.")),
+        inside(tool("s2", "ls hay", "completed")),
+        text("a", "assistant_message", "Found it."),
+        completed("end"),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+    assert_hides(&driver, "needle");
+
+    press(&mut driver, "/needle");
+    assert_eq!(status(&driver), "/needle█  3 matches");
+    driver.key(KeyCode::Enter);
+    // The newest is in the Subagent, whose row has it too.
+    assert_shows(&driver, "The needle is in the hay.");
+    assert_eq!(highlighted(&driver), ["needle", "needle"]);
+    press(&mut driver, "n");
+    assert_shows(&driver, "needle in the output");
+    press(&mut driver, "n");
+    assert_shows(&driver, "A needle in a thought.");
+    assert_eq!(status(&driver), "/needle  3 of 3 · n N step · Esc close");
+    // What was opened stays open.
+    driver.key(KeyCode::Esc);
+    assert_shows(&driver, "$ cargo test");
+    assert_shows(&driver, "… 60 earlier lines");
+}
+
+#[test]
+fn find_shows_what_the_settings_hide() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let bodies = vec![
+        user("u", "Go"),
+        set_turn("u"),
+        started(),
+        text("r", "reasoning", "A needle in a thought."),
+        tool("c", "grep needle", "completed"),
+        text("a", "assistant_message", "Found it."),
+    ];
+    let mut driver = open_on(&steady, &mut log, bodies);
+    driver.save_config("conversation = { thinking = 'hide', tools = 'hide' }");
+    assert_hides(&driver, "needle");
+
+    press(&mut driver, "/needle");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "$ grep needle");
+    press(&mut driver, "n");
+    assert_shows(&driver, "A needle in a thought.");
+}
+
+#[test]
+fn find_pages_back_for_matches_that_are_not_loaded() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut bodies = messages(TAIL + 300);
+    bodies[9] = user("m010", "needle one");
+    bodies[449] = user("m450", "needle two");
+    let mut driver = open_on(&steady, &mut log, bodies);
+
+    press(&mut driver, "/needle");
+    // There may be more in what isn't loaded.
+    assert_eq!(status(&driver), "/needle█  1+ matches");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "needle two");
+    assert_eq!(status(&driver), "/needle  1 of 1+ · n N step · Esc close");
+    press(&mut driver, "n");
+    assert_shows(&driver, "loading earlier items");
+    // The first page has no match, so it goes on to the next.
+    driver.wait_for(is_page);
+    driver.wait_for(is_page);
+    assert_shows(&driver, "needle one");
+    assert_eq!(status(&driver), "/needle  2 of 2 · n N step · Esc close");
+    assert_eq!(pages_asked(&steady).len(), 2);
+}
+
+/// The start of a Subagent with this id, which calls itself `description`.
+fn helper(id: &str, description: &str, status: &str) -> Value {
+    let kind = json!({
+        "type": "subagent_started",
+        "subagent_id": id,
+        "description": description,
+        "harness_ids": ["agent-7"],
+        "status": status,
+    });
+    create(&format!("start-{id}"), kind)
 }

@@ -8,6 +8,7 @@ use stead_protocol::thread_log::{
     Entry, EntryBody, Item, ItemKind, Items, Origin, Patch, ThreadId, fold,
 };
 
+use super::find::Find;
 use crate::render::folding::{Folds, is_done};
 
 /// How many items a Thread opens with, and how many one page back loads.
@@ -45,6 +46,8 @@ pub(super) struct Reading {
     pub(super) scroll: usize,
     /// What of the conversation the user has opened, and what it holds for them.
     pub(super) folds: Folds,
+    /// What is being looked for in it, if something is.
+    pub(super) find: Option<Find>,
 }
 
 /// What is known of the items before the ones held.
@@ -110,6 +113,14 @@ impl OpenThread {
         self.older.loading = false;
         self.items = items;
         self.loaded = true;
+        self.stop_seeking();
+    }
+
+    /// Gives up loading further back for a match.
+    pub(super) fn stop_seeking(&mut self) {
+        if let Some(find) = &mut self.reading_mut().find {
+            find.seeking = false;
+        }
     }
 
     /// Puts a page of older items before the ones held.

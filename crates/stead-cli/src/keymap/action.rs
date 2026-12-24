@@ -108,6 +108,8 @@ actions! {
         Close "close" "Close",
         ArchiveOrDeleteThread "archive_or_delete_thread" "Archive or delete the Thread",
         Find "find" "Find in the Thread",
+        FindNext "find_next" "Next match, further up",
+        FindPrevious "find_previous" "Previous match, further down",
         CopyItem "copy_item" "Copy the item",
         CopyThreadId "copy_thread_id" "Copy the Thread id",
         ForkThread "fork_thread" "Fork from the item",

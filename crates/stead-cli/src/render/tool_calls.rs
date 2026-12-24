@@ -130,14 +130,16 @@ pub(super) fn tool_call(
             if let Some(command) = command.filter(|_| call.tool_kind == ToolKind::Command) {
                 rows = in_full_command(&command, width);
             }
-            let hidden = changes.iter().skip(EDIT_LINES);
+            // Without a limit on the output, there is none on the edit either.
+            let limit = if lines == usize::MAX {
+                usize::MAX
+            } else {
+                EDIT_LINES
+            };
+            let hidden = changes.iter().skip(limit);
             let hidden = hidden.filter(|it| it.sign != Sign::NoNewline).count();
             // What is said about the last line that shows has room too.
-            let shown = if hidden > 0 {
-                EDIT_LINES
-            } else {
-                changes.len()
-            };
+            let shown = if hidden > 0 { limit } else { changes.len() };
             let shown = changes.iter().take(shown);
             let shown = shown.map(|change| change.row(width.saturating_sub(2)).after(rail()));
             rows.extend(shown.chain(more(hidden, "more").map(|row| row.after(rail()))));

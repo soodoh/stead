@@ -28,7 +28,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::Timestamp;
 
-use crate::app::{CancelStep, ConnectionState, Focus, Hit, ThreadStatus, ViewState};
+use crate::app::{CancelStep, ConnectionState, Find, Focus, Hit, ThreadStatus, ViewState};
 use crate::composer::Composer;
 use crate::config::View;
 use crate::keymap::{Action, Context};
@@ -371,7 +371,22 @@ fn draw_conversation(frame: &mut Frame<'_>, view: &ViewState<'_>, areas: &Thread
             }
         }
     }
-    let rows = shown.into_iter().map(|shown| shown.row);
+    let rows = shown.into_iter().map(|shown| {
+        let Some(find) = view.find else {
+            return shown.row;
+        };
+        let style = Style::new().fg(Color::Yellow).reversed();
+        let is_current = find
+            .row
+            .as_ref()
+            .is_some_and(|(block, nth)| shown.block.as_ref() == Some(block) && shown.nth == *nth);
+        let style = if is_current {
+            style.bold().underlined()
+        } else {
+            style
+        };
+        shown.row.highlighted(&find.query, style)
+    });
     hyperlink::draw_lines(frame, rows.map(|row| (row.line, row.links)), area);
 }
 
@@ -424,19 +439,59 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ThreadStatus::Interrupting => format!("{spinner} interrupting"),
     };
     let mut spans = vec![connection, " · ".dim(), status.into()];
+    if let Some(find) = view.find {
+        spans = find_status(view, find);
+    }
     if view.loading_older {
         spans.extend([" · ".dim(), "loading earlier items".dim()]);
     }
     if view.sending > 0 && view.connection != ConnectionState::Connected {
         spans.extend([" · ".dim(), format!("{} sending", view.sending).yellow()]);
     }
-    let hint = if view.scroll > 0 {
+    let hint = if view.find.is_some() {
+        None
+    } else if view.scroll > 0 {
         Some("↓ more below".to_owned())
     } else {
         key_hint(view)
     };
     let hint = hint.map(|hint| hint.dim()).into_iter().collect();
     frame.render_widget(spread(spans, hint, area.width), area);
+}
+
+/// What is being looked for, and how far along its matches that is.
+fn find_status(view: &ViewState<'_>, find: &Find) -> Vec<Span<'static>> {
+    let matches = view.matches(&find.query);
+    let cursor = if find.typing { "█" } else { "" };
+    let mut spans = vec![format!("/{}{cursor}", find.query).into()];
+    if find.query.is_empty() {
+        return spans;
+    }
+    // There may be more in what isn't loaded.
+    let more = if view.has_older { "+" } else { "" };
+    let count = matches.len();
+    let at = find.at.as_ref().filter(|_| !find.typing);
+    let at = at.and_then(|at| matches.iter().rev().position(|it| it == at));
+    let ending = if count == 1 && more.is_empty() {
+        ""
+    } else {
+        "es"
+    };
+    let told = match at {
+        Some(at) => format!("{} of {count}{more}", at + 1),
+        None if count == 0 && more.is_empty() => "no matches".to_owned(),
+        None => format!("{count}{more} match{ending}"),
+    };
+    spans.extend(["  ".into(), told.dim()]);
+    if !find.typing {
+        let key_for = |action| view.loaded.keymap.key_for(Context::Conversation, action);
+        let step = key_for(Action::FindNext).zip(key_for(Action::FindPrevious));
+        if let Some((next, previous)) = step {
+            spans.push(format!(" · {next} {previous} step").dim());
+        }
+        spans.push(" · Esc close".dim());
+    }
+    spans
 }
 
 /// The keys that interrupt the running Turn, or else the ones that quit, if there are any where

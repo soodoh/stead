@@ -27,7 +27,7 @@ use super::{GUTTER, cards, gutter, markdown};
 use crate::app::{Hit, ViewState};
 use crate::config::{CommandOutput, Conversation as Settings};
 use crate::keymap::{Action, Context};
-use crate::text::{counted, duration, one_line, outcome_name};
+use crate::text::{counted, duration, matches_of, one_line, outcome_name};
 
 /// How far what is in an open block is from its left.
 const INDENT: usize = 2;
@@ -39,6 +39,8 @@ const LIVE_THOUGHT_LINES: usize = 3;
 pub(crate) struct Shown {
     pub(crate) row: Row,
     pub(crate) block: Option<BlockId>,
+    /// Which of its block's rows it is.
+    pub(crate) nth: usize,
 }
 
 /// Where a block is, counted in rows from the end of the conversation.
@@ -192,6 +194,59 @@ pub(crate) fn text_of(view: &ViewState<'_>, id: &BlockId) -> Option<String> {
     (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
+/// The outermost folded block that hides `item`, or some of what it says, with the items in it.
+pub(crate) fn hiding(view: &ViewState<'_>, item: &ItemId) -> Option<(BlockId, Vec<ItemId>)> {
+    let conversation = Conversation::new(view, 0);
+    let (layout, items) = (&conversation.layout, conversation.items);
+    let own = layout
+        .blocks
+        .iter()
+        .find(|block| block.level == Level::Item && items[block.at].id == *item);
+    let block = match own {
+        Some(own) => {
+            let hides = matches!(
+                own.kind,
+                BlockKind::Thought { open: false, .. } | BlockKind::Call { open: false, .. }
+            );
+            hides.then_some(own)?
+        }
+        None => layout.blocks.iter().find(|block| {
+            block.open() == Some(false) && layout.inside(block, items).contains(item)
+        })?,
+    };
+    let id = conversation.id(block.level, block.at);
+    Some((id, layout.inside(block, items)))
+}
+
+/// The block of `item`, and which of its rows has the `nth` match for `query` in it.
+pub(crate) fn match_row(
+    view: &ViewState<'_>,
+    width: u16,
+    item: &ItemId,
+    query: &str,
+    nth: usize,
+) -> Option<(Placed, usize)> {
+    let (blocks, _) = placed(view, width, usize::MAX);
+    let level = Level::Item;
+    let item = item.clone();
+    let id = BlockId { level, item };
+    let placed = blocks.into_iter().find(|placed| placed.id == id)?;
+    let conversation = Conversation::new(view, width);
+    let (_, rows) = conversation.block(conversation.find(&id)?, Colors::Off);
+    let counts: Vec<usize> = rows
+        .iter()
+        .map(|row| matches_of(&row.line.to_string(), query).len())
+        .collect();
+    let mut before = 0;
+    let row = counts.iter().position(|count| {
+        before += count;
+        before > nth
+    });
+    // What it says may show differently from how it is written.
+    let row = row.or_else(|| counts.iter().position(|count| *count > 0));
+    Some((placed, row.unwrap_or(0)))
+}
+
 /// The items in each finished Turn that is open.
 pub(crate) fn open_turns(items: &Items, settings: &Settings, folds: &Folds) -> Vec<Vec<ItemId>> {
     let items = items.as_slice();
@@ -292,10 +347,15 @@ impl<'a> Conversation<'a> {
                 }
                 let block = &self.layout.blocks[at];
                 let id = self.id(block.level, block.at);
-                let blank = blank.into_iter().map(|row| Shown { row, block: None });
-                let rows = rows.into_iter().map(|row| Shown {
+                let blank = blank.into_iter().map(|row| Shown {
+                    row,
+                    block: None,
+                    nth: 0,
+                });
+                let rows = rows.into_iter().enumerate().map(|(nth, row)| Shown {
                     row,
                     block: Some(id.clone()),
+                    nth,
                 });
                 let mut shown: Vec<Shown> = blank.chain(rows).collect();
                 shown.truncate(count - scroll.max(below));
@@ -394,7 +454,9 @@ impl<'a> Conversation<'a> {
                 let lines = usize::from(settings.output_lines);
                 // `panel` has no box to show the output in yet (#486).
                 let shows_output = settings.output != CommandOutput::Hide;
-                let detail = if *open {
+                let detail = if *open && self.view.folds.found.contains(&item.id) {
+                    Detail::Open(usize::MAX)
+                } else if *open {
                     Detail::Open(lines)
                 } else if *live && call.tool_kind == ToolKind::Command && shows_output {
                     Detail::Output(lines)

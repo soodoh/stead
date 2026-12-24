@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 use super::gutter;
 use super::hyperlink::{self, Link};
 use crate::app::Hit;
-use crate::text::{TAB, exact, is_url, one_line, printable, truncate, urls, wrap_line};
+use crate::text::{TAB, exact, is_url, matches_of, one_line, printable, truncate, urls, wrap_line};
 
 /// How a link looks.
 pub(super) const LINK: Style = Style::new().fg(Color::Blue).underlined();
@@ -64,6 +64,39 @@ impl Row {
         for span in &mut self.line.spans {
             span.style = style.patch(span.style);
         }
+        self
+    }
+
+    /// The row with `style` over its matches for `query`.
+    pub(super) fn highlighted(mut self, query: &str, style: Style) -> Self {
+        let text: String = self.line.spans.iter().map(|span| &*span.content).collect();
+        let found = matches_of(&text, query);
+        if found.is_empty() {
+            return self;
+        }
+        let mut spans = Vec::new();
+        let mut start = 0;
+        for span in self.line.spans {
+            let end = start + span.content.len();
+            let mut at = start;
+            let part = |range: Range<usize>, style| {
+                let text = span.content[range.start - start..range.end - start].to_owned();
+                Span::styled(text, style)
+            };
+            for found in found.iter().filter(|it| it.start < end && it.end > start) {
+                let (from, to) = (found.start.max(at), found.end.min(end));
+                if from > at {
+                    spans.push(part(at..from, span.style));
+                }
+                spans.push(part(from..to, span.style.patch(style)));
+                at = to;
+            }
+            if at < end {
+                spans.push(part(at..end, span.style));
+            }
+            start = end;
+        }
+        self.line.spans = spans;
         self
     }
 

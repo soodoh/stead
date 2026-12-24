@@ -37,7 +37,7 @@ impl Screen {
 }
 
 impl App {
-    fn conversation_size(&self) -> Size {
+    pub(super) fn conversation_size(&self) -> Size {
         render::conversation_size(&self.view(), self.size)
     }
 
@@ -110,7 +110,7 @@ impl App {
             .then(|| self.load_older(subscription))
     }
 
-    fn load_older(&mut self, subscription: SubscriptionId) -> Effect {
+    pub(super) fn load_older(&mut self, subscription: SubscriptionId) -> Effect {
         if let Some(thread) = &mut self.thread {
             thread.older.loading = true;
         }
@@ -226,6 +226,16 @@ impl App {
         }
     }
 
+    /// Scrolls so that the row with this many rows from it on is on the screen, about halfway
+    /// down if it wasn't.
+    pub(super) fn bring_on_screen(&mut self, from_end: usize) {
+        let height = self.page_height();
+        let scroll = self.view().scroll;
+        if from_end <= scroll || from_end > scroll.saturating_add(height) {
+            self.scroll_to(from_end.saturating_sub(height / 2 + 1));
+        }
+    }
+
     /// Puts what the block at the cursor says on the clipboard.
     pub(super) fn copy_item(&mut self) -> Option<Effect> {
         let block = self.block_at_cursor()?;
@@ -291,7 +301,7 @@ impl App {
     }
 
     /// Notes which blocks are open, so that they stay open when what is in them changes.
-    fn keep_open(&mut self) {
+    pub(super) fn keep_open(&mut self) {
         if !self.view().folds.has_open() {
             return;
         }

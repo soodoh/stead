@@ -11,6 +11,7 @@
 
 mod conversation;
 pub mod filter_bar;
+mod find;
 mod index;
 mod navigation;
 mod needs_you;
@@ -43,6 +44,7 @@ use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, 
 use crate::render;
 use crate::render::folding::Folds;
 use crate::text::one_line;
+pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
 use open_thread::OpenThread;
 pub(crate) use open_thread::TAIL;
@@ -295,6 +297,10 @@ pub struct ViewState<'a> {
     pub(crate) folds: &'a Folds,
     /// Whether a page of older items is on its way.
     pub(crate) loading_older: bool,
+    /// Whether there may be items before the ones held.
+    pub(crate) has_older: bool,
+    /// What is being looked for in the conversation, if something is.
+    pub(crate) find: Option<&'a Find>,
     pub(crate) composer: &'a Composer,
     /// The composers of the Threads that aren't open.
     composers: &'a BTreeMap<ThreadId, Composer>,
@@ -558,6 +564,8 @@ impl App {
             scroll: thread.map_or(0, |thread| thread.reading().scroll),
             folds: thread.map_or(&self.no_folds, |thread| &thread.reading().folds),
             loading_older: thread.is_some_and(|thread| thread.older.loading),
+            has_older: thread.is_some_and(|thread| thread.older.possible),
+            find: thread.and_then(|thread| thread.reading().find.as_ref()),
             composer: &self.composer,
             composers: &self.composers,
             sending: self.sending(),
@@ -723,6 +731,7 @@ impl App {
                 if self.subscriber(subscription_id).is_some() {
                     self.in_place(|app| app.put_before(items, has_older));
                     self.keep_cursor_on_screen();
+                    return self.go_on_seeking().into_iter().collect();
                 }
             }
             ClientEvent::ThreadLogPageFailed {
@@ -731,6 +740,7 @@ impl App {
             } => {
                 if let Some(thread) = self.subscriber(subscription_id) {
                     thread.older.loading = false;
+                    thread.stop_seeking();
                     self.fail(format!("Earlier items can't be loaded: {}", error.message));
                 }
             }
@@ -1033,6 +1043,8 @@ impl App {
                 self.withdraw_quit_question();
                 if self.popup.is_some() {
                     self.paste_in_popup(&text);
+                } else if self.is_typing_find() {
+                    self.write_find(|query| query.push_str(one_line(&text).trim()));
                 } else if self.page_state.is_searching {
                     self.write_search(|search| search.push_str(one_line(&text).trim()));
                 } else if self.focus == Focus::Composer {
@@ -1066,6 +1078,7 @@ impl App {
         if self.focus != focus {
             self.focus = focus;
             self.page_state.is_searching = false;
+            self.end_find_typing();
             self.pending = Pending::default();
         }
     }
@@ -1121,7 +1134,7 @@ impl App {
     /// Where the keys of the popup or the page's search, or else of the focused region, are looked
     /// up.
     fn context(&self) -> Context {
-        if self.popup.is_some() || self.page_state.is_searching {
+        if self.popup.is_some() || self.page_state.is_searching || self.is_typing_find() {
             return Context::Popup;
         }
         match self.focus {
@@ -1147,6 +1160,15 @@ impl App {
             self.write_search(|search| search.push(typed));
             return Vec::new();
         }
+        if self.popup.is_none()
+            && self.is_typing_find()
+            && self.pending == Pending::default()
+            && let (KeyCode::Char(typed), KeyModifiers::NONE | KeyModifiers::SHIFT) =
+                (key.code, key.modifiers)
+        {
+            self.write_find(|query| query.push(typed));
+            return Vec::new();
+        }
         let context = self.context();
         let keymap = &self.loaded.keymap;
         let resolution = keymap.resolve(&mut self.pending, context, key);
@@ -1160,6 +1182,7 @@ impl App {
             Resolution::Action(action) if self.page_state.is_searching => {
                 self.search_action(action)
             }
+            Resolution::Action(action) if self.is_typing_find() => self.find_action(action),
             Resolution::Action(action) => self.act(action, asked),
             Resolution::Command(command) => {
                 self.close_popup();
@@ -1175,6 +1198,8 @@ impl App {
                         effects.extend(self.popup_key(key));
                     } else if self.page_state.is_searching {
                         self.search_key(key);
+                    } else if self.is_typing_find() {
+                        self.find_key(key);
                     } else {
                         self.plain_key(key);
                     }
@@ -1257,6 +1282,9 @@ impl App {
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),
+            Action::Find if self.focus == Focus::Conversation => self.start_find(),
+            Action::FindNext => return self.step_find(true).into_iter().collect(),
+            Action::FindPrevious => return self.step_find(false).into_iter().collect(),
             Action::CopyItem => return self.copy_item().into_iter().collect(),
             Action::CopyThreadId => return self.copy_thread_id().into_iter().collect(),
             action => self.not_yet(&action.description()),
@@ -1281,6 +1309,7 @@ impl App {
                 self.panel = false;
                 return self.set_focus(self.main_region());
             }
+            KeyCode::Esc if self.focus == Focus::Conversation => return self.close_find(),
             _ => {}
         }
         if self.focus != Focus::Composer {

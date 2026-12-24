@@ -1,0 +1,221 @@
+//! Find-in-Thread: what is typed after `/`, its matches in what the View has loaded, and going to
+//! them. Matches that are further back than that are loaded as the user steps up to them.
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use stead_protocol::thread_log::{ItemId, ItemKind, SubagentId};
+
+use super::{App, Effect, ViewState};
+use crate::keymap::Action;
+use crate::render::conversation;
+use crate::render::folding::BlockId;
+use crate::render::item_text::item_text;
+use crate::text::matches_of;
+
+/// How many folded blocks one match can be in, which no log comes near to.
+const DEEPEST: usize = 64;
+
+/// What is being looked for.
+#[derive(Debug, Default)]
+pub(crate) struct Find {
+    pub(crate) query: String,
+    /// Whether it is still being typed.
+    pub(crate) typing: bool,
+    /// The match that was gone to: the item, and which of the matches in it.
+    pub(crate) at: Option<(ItemId, usize)>,
+    /// The block that has that match, and which of its rows.
+    pub(crate) row: Option<(BlockId, usize)>,
+    /// Whether an older match is being looked for in what is still to load.
+    pub(super) seeking: bool,
+}
+
+impl ViewState<'_> {
+    /// Every match for `query` in what is loaded, from the oldest, each as its item and which of
+    /// the matches in that item it is.
+    pub(crate) fn matches(&self, query: &str) -> Vec<(ItemId, usize)> {
+        let items = self.items.as_slice().iter();
+        let matches = items.flat_map(|item| {
+            let text = item_text(item).unwrap_or_default();
+            let count = matches_of(&text, query).len();
+            (0..count).map(|nth| (item.id.clone(), nth))
+        });
+        matches.collect()
+    }
+}
+
+impl App {
+    fn find(&mut self) -> Option<&mut Find> {
+        self.thread.as_mut()?.reading_mut().find.as_mut()
+    }
+
+    pub(super) fn is_typing_find(&self) -> bool {
+        // Not from the view, which asks this to say where the keys go.
+        let find = self.thread.as_ref().map(|thread| &thread.reading().find);
+        find.and_then(Option::as_ref)
+            .is_some_and(|find| find.typing)
+    }
+
+    pub(super) fn start_find(&mut self) {
+        if let Some(thread) = &mut self.thread {
+            thread.reading_mut().find = Some(Find {
+                typing: true,
+                ..Find::default()
+            });
+        }
+    }
+
+    pub(super) fn end_find_typing(&mut self) {
+        if let Some(find) = self.find() {
+            find.typing = false;
+        }
+    }
+
+    /// Takes the search away. What it opened stays open.
+    pub(super) fn close_find(&mut self) {
+        if let Some(thread) = &mut self.thread {
+            thread.reading_mut().find = None;
+        }
+    }
+
+    /// Changes what is being looked for.
+    pub(super) fn write_find(&mut self, write: impl FnOnce(&mut String)) {
+        if let Some(find) = self.find() {
+            write(&mut find.query);
+        }
+    }
+
+    /// Takes a key that is bound in popups while the query is being typed.
+    pub(super) fn find_action(&mut self, action: Action) -> Vec<Effect> {
+        match action {
+            Action::Open => {
+                self.end_find_typing();
+                return self.step_find(true).into_iter().collect();
+            }
+            Action::Close => self.close_find(),
+            // Up and Down.
+            Action::SelectPrevious => return self.step_find(true).into_iter().collect(),
+            Action::SelectNext => return self.step_find(false).into_iter().collect(),
+            action => {
+                self.end_find_typing();
+                return self.act(action, None);
+            }
+        }
+        Vec::new()
+    }
+
+    /// Takes a key that is neither bound nor text while the query is being typed.
+    pub(super) fn find_key(&mut self, key: KeyEvent) {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => self.close_find(),
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.write_find(String::clear),
+            (KeyCode::Backspace, _) => self.write_find(|query| {
+                query.pop();
+            }),
+            _ => {}
+        }
+    }
+
+    /// Goes to the next match further up, or with `up` false further down, around the ends. From
+    /// the oldest one that is loaded, up loads what may have more.
+    pub(super) fn step_find(&mut self, up: bool) -> Option<Effect> {
+        let view = self.view();
+        let find = view.find?;
+        let matches = view.matches(&find.query);
+        let has_older = view.has_older;
+        let at = find.at.as_ref();
+        let at = at.and_then(|at| matches.iter().position(|it| it == at));
+        let count = matches.len();
+        let to = match at {
+            Some(0) | None if up && has_older && (at.is_some() || count == 0) => {
+                return self.seek();
+            }
+            None => count.checked_sub(1)?,
+            Some(at) if up => (at + count - 1) % count,
+            Some(at) => (at + 1) % count,
+        };
+        self.go_to_match(matches[to].clone());
+        None
+    }
+
+    /// Loads older items to find the next match up in.
+    fn seek(&mut self) -> Option<Effect> {
+        let thread = self.thread.as_mut()?;
+        let subscription = thread.subscription?;
+        thread.reading_mut().find.as_mut()?.seeking = true;
+        (!thread.older.loading).then(|| self.load_older(subscription))
+    }
+
+    /// Goes to the match that was looked for once a page has it, or loads the next one.
+    pub(super) fn go_on_seeking(&mut self) -> Option<Effect> {
+        let view = self.view();
+        let find = view.find.filter(|find| find.seeking)?;
+        let matches = view.matches(&find.query);
+        let has_older = view.has_older;
+        let at = find.at.as_ref();
+        let at = at.and_then(|at| matches.iter().position(|it| it == at));
+        let older = at.unwrap_or(matches.len()).checked_sub(1);
+        match older {
+            Some(older) => self.go_to_match(matches[older].clone()),
+            None if has_older => return self.seek(),
+            None => self.inform("No older match".to_owned()),
+        }
+        if let Some(find) = self.find() {
+            find.seeking = false;
+        }
+        self.hold_or_let_go();
+        None
+    }
+
+    /// Opens whatever hides the match, puts the cursor on its block and brings it on the screen.
+    fn go_to_match(&mut self, at: (ItemId, usize)) {
+        let Some(find) = self.find() else {
+            return;
+        };
+        let query = find.query.clone();
+        find.at = Some(at.clone());
+        let (item, nth) = at;
+        let found = self.with_its_subagents(&item);
+        if let Some(thread) = &mut self.thread {
+            thread.reading_mut().folds.found = found.into_iter().collect();
+        }
+        for _ in 0..DEEPEST {
+            let Some((block, inside)) = conversation::hiding(&self.view(), &item) else {
+                break;
+            };
+            // What it is in stays open.
+            self.keep_open();
+            if let Some(thread) = &mut self.thread {
+                thread.reading_mut().folds.set(&block, &inside, true);
+            }
+        }
+        let width = self.conversation_size().width;
+        let row = conversation::match_row(&self.view(), width, &item, &query, nth);
+        let Some((placed, row)) = row else {
+            return;
+        };
+        if let Some(find) = self.find() {
+            find.row = Some((placed.id.clone(), row));
+        }
+        self.put_cursor_on(placed.id);
+        self.bring_on_screen(placed.start.saturating_sub(row));
+    }
+
+    /// `item`, and the items that started the Subagents it is in.
+    fn with_its_subagents(&self, item: &ItemId) -> Vec<ItemId> {
+        let items = self.view().items;
+        let start_of = |scope: &SubagentId| {
+            items.as_slice().iter().find(|item| {
+                matches!(&item.kind, ItemKind::SubagentStarted { subagent_id, .. }
+                    if subagent_id == scope)
+            })
+        };
+        let mut found = vec![item.clone()];
+        let mut next = items.get(item);
+        while let Some(start) = next.and_then(|item| item.scope.as_ref()).and_then(start_of)
+            && !found.contains(&start.id)
+        {
+            found.push(start.id.clone());
+            next = Some(start);
+        }
+        found
+    }
+}
