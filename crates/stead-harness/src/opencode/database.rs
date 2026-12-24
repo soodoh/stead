@@ -126,13 +126,14 @@ pub(super) struct Assistant {
     /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
     pub(super) turned_down_at: Option<i64>,
     /// Set on a step that 2.x imported from 1.x and that stopped opencode: one whose call the
-    /// user turned down, or, where 1.x's row shows that it was imported, one that failed or was
-    /// aborted.
+    /// user turned down, or, where 1.x's row shows that it was imported, one that failed, was
+    /// aborted or was cut off.
     pub(super) imported_stop: Option<ImportedStop>,
-    /// Set on a 1.x step that was cut off before it recorded why it ended: it has neither a
-    /// `finish` nor an error, and no context overflow explains that. A stop while opencode waits
-    /// to retry a request leaves one, and so does a stream that ends without a finish, after
-    /// which opencode goes on. Filled in once all of a session's messages are read.
+    /// Set on a step of 1.x's, imported or not, that was cut off before it recorded why it ended:
+    /// it has neither a `finish` nor an error, and no context overflow explains that. A stop while
+    /// opencode waits to retry a request leaves one, and so does a stream that ends without a
+    /// finish, after which opencode goes on. In a 1.x session, filled in once all of its messages
+    /// are read.
     pub(super) cut_off: bool,
     /// What 1.x's row says of the step's end. `None` on a step that 2.x ran itself, and on one
     /// whose row is gone, as for a 2.x fork's copy.
@@ -151,6 +152,19 @@ impl V1End {
     fn of(ended: Option<i64>) -> Self {
         ended.map_or(Self::Unrecorded, |_| Self::Recorded)
     }
+}
+
+/// What 1.x's rows keep of a message that 2.x imported from them, and 2.x's row leaves out.
+#[derive(Clone, Copy)]
+struct V1Row {
+    /// When 1.x saw it end, if it did.
+    ended: Option<i64>,
+    /// Whether it holds `step-start`, as a step of the model's does and a `!command` doesn't.
+    by_the_model: bool,
+    /// Whether it is a step that overflowed the context, and the compaction after it wrote its
+    /// summary, so that the run went on. Without a summary, the run stopped there, and 2.x has
+    /// nothing else of the compaction that says how.
+    overflowed: bool,
 }
 
 /// What says when such an imported step ended.
@@ -173,8 +187,8 @@ impl Assistant {
 }
 
 /// The imported stop of a step whose end 1.x's row dates.
-fn stop_dated_by_1x(turned_down_at: Option<i64>, failed: bool) -> Option<ImportedStop> {
-    (turned_down_at.is_some() || failed).then_some(ImportedStop::ByStep)
+fn stop_dated_by_1x(turned_down_at: Option<i64>, ended_badly: bool) -> Option<ImportedStop> {
+    (turned_down_at.is_some() || ended_badly).then_some(ImportedStop::ByStep)
 }
 
 pub(super) struct Failure {
@@ -405,10 +419,10 @@ impl<'a> Database<'a> {
 
         let mut parts_of = self.parts(parts, params![session.id])?;
 
-        let v1_ends = if session.is_v1 {
+        let v1_rows = if session.is_v1 {
             BTreeMap::new()
         } else {
-            self.v1_ends(session)?
+            self.v1_rows(session)?
         };
 
         let mut rows = self.rows(messages, params![session.id], |row| {
@@ -453,9 +467,9 @@ impl<'a> Database<'a> {
             };
             let mut data = json(&data)?;
             // Only an imported step has a row in both, and 2.x's date for its end can be late.
-            let v1_ended = v1_ends.get(&id).copied();
+            let v1_row = v1_rows.get(&id).copied();
             if kind.as_deref() == Some("assistant")
-                && let Some(Some(ended)) = v1_ended
+                && let Some(ended) = v1_row.and_then(|row| row.ended)
                 && let Some(completed) = data.pointer_mut("/time/completed")
             {
                 *completed = ended.into();
@@ -465,7 +479,7 @@ impl<'a> Database<'a> {
                 .map(|part| json(part))
                 .collect::<Result<Vec<_>, _>>()?;
             let (seq, body) = match kind {
-                Some(kind) => (seq, v2_body(kind, data, parts, v1_ended.map(V1End::of))),
+                Some(kind) => (seq, v2_body(kind, data, parts, v1_row)),
                 None if session.is_v1 => {
                     if parts.iter().any(is_asked_compaction) {
                         asked_compactions.insert(id.clone());
@@ -497,7 +511,7 @@ impl<'a> Database<'a> {
                 id,
                 created,
                 updated: updated.max(parts_updated),
-                by_v1: session.is_v1 || v1_ended.is_some(),
+                by_v1: session.is_v1 || v1_row.is_some(),
                 body,
             });
         }
@@ -507,24 +521,75 @@ impl<'a> Database<'a> {
         Ok(messages)
     }
 
-    /// When 1.x saw each message of an imported session end, if it did, by message id. 2.x keeps
-    /// 1.x's rows, and its import dates a step's end from when its row was last written instead,
-    /// which for a copy that a 1.x fork made is when it forked.
-    fn v1_ends(&self, session: &Session) -> Result<BTreeMap<String, Option<i64>>, ReaderError> {
+    /// What 1.x's rows keep of each message of an imported session, by message id. 2.x keeps those
+    /// rows, and its import leaves some of what they say out of its own. It dates a step's end
+    /// from when its row was last written, which for a copy that a 1.x fork made is when it
+    /// forked.
+    fn v1_rows(&self, session: &Session) -> Result<BTreeMap<String, V1Row>, ReaderError> {
         if !self.has_v1 {
             return Ok(BTreeMap::new());
         }
-        let ends = self.rows(
-            "SELECT id, data ->> '$.time.completed' \
-             FROM message WHERE session_id = ?1 AND json_valid(data)",
+        let mut by_the_model = BTreeSet::new();
+        let mut overflow_requests = BTreeSet::new();
+        for (message, kind) in self.rows(
+            "SELECT message_id, data ->> '$.type' FROM part WHERE session_id = ?1 \
+             AND CASE WHEN json_valid(data) THEN data ->> '$.type' = 'step-start' \
+             OR (data ->> '$.type' = 'compaction' AND data ->> '$.overflow') END",
+            params![session.id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )? {
+            if kind == "step-start" {
+                by_the_model.insert(message);
+            } else {
+                overflow_requests.insert(message);
+            }
+        }
+
+        // In the order opencode runs them, so that the step a request follows comes before it.
+        let messages = self.rows(
+            "SELECT id, data ->> '$.time.completed', data ->> '$.role' IS 'assistant', \
+             CASE WHEN data ->> '$.summary' = 1 AND data ->> '$.finish' IS NOT NULL \
+             AND data ->> '$.error' IS NULL THEN data ->> '$.parentID' END \
+             FROM message WHERE session_id = ?1 AND json_valid(data) ORDER BY time_created, id",
             params![session.id],
             |row| {
                 // What isn't a time leaves 2.x's date to stand.
                 let ended = row.get_ref(1)?.as_i64().ok();
-                Ok((row.get::<_, String>(0)?, ended))
+                let summarized = row.get_ref(3)?.as_str().ok().map(str::to_owned);
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ended,
+                    row.get::<_, bool>(2)?,
+                    summarized,
+                ))
             },
         )?;
-        Ok(ends.into_iter().collect())
+        // The requests whose compaction wrote its summary.
+        let written: BTreeSet<&String> = messages
+            .iter()
+            .filter_map(|(.., summarized)| summarized.as_ref())
+            .collect();
+        let mut overflowed = BTreeSet::new();
+        let mut last_step = None;
+        for (id, _, is_step, _) in &messages {
+            if *is_step {
+                last_step = Some(id);
+            } else if overflow_requests.contains(id) && written.contains(id) {
+                overflowed.extend(last_step);
+            }
+        }
+
+        Ok(messages
+            .iter()
+            .map(|(id, ended, ..)| {
+                let row = V1Row {
+                    ended: *ended,
+                    by_the_model: by_the_model.contains(id),
+                    overflowed: overflowed.contains(id),
+                };
+                (id.clone(), row)
+            })
+            .collect())
     }
 
     fn parts(
@@ -827,7 +892,7 @@ fn completed_at(data: &Value) -> Option<i64> {
 /// 1.x stores a `!command` as a step that completed with neither `finish` nor `error` and holds
 /// only the shell call, and 2.x imports it in that shape. It reads as a 2.x shell command does,
 /// outside any Turn. A 1.x step of the model's can be left in that shape too, but it starts with
-/// `step-start`, so it never comes here.
+/// `step-start`, so it never comes here, nor does its import while 1.x's rows are there.
 fn assistant(step: Assistant) -> Body {
     if step.completed_at.is_some()
         && step.finish.is_none()
@@ -863,7 +928,7 @@ fn is_task_report(added: &Value) -> bool {
         .is_some_and(|text| text.starts_with("<task id="))
 }
 
-fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_end: Option<V1End>) -> Body {
+fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_row: Option<V1Row>) -> Body {
     #[derive(Deserialize)]
     struct User {
         text: String,
@@ -926,11 +991,17 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_end: Option<V1End>) 
                 // A step 2.x imported from 1.x keeps its own error and its calls', and no marker
                 // ends its Turn.
                 let turned_down_at = turned_down_at(&data, &parts);
+                let v1_end = v1_row.map(|row| V1End::of(row.ended));
                 // An end in 1.x's row shows that a step was imported, whatever stopped it. Without
                 // one, an error may be 2.x's own: it fails a step that it stops, also for a dismissed
                 // question, for which it keeps 1.x's words, and then writes a marker.
-                let imported_stop = if matches!(v1_end, Some(V1End::Recorded)) {
-                    stop_dated_by_1x(turned_down_at, step.error.is_some())
+                let recorded = matches!(v1_end, Some(V1End::Recorded));
+                let cut_off = recorded
+                    && !v1_row.is_some_and(|row| row.overflowed)
+                    && step.finish.is_none()
+                    && step.error.is_none();
+                let imported_stop = if recorded {
+                    stop_dated_by_1x(turned_down_at, step.error.is_some() || cut_off)
                 } else {
                     (turned_down_at.is_some() && step.error.is_none())
                         .then_some(ImportedStop::ByCall)
@@ -938,7 +1009,7 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_end: Option<V1End>) 
                 let step = Assistant {
                     turned_down_at,
                     imported_stop,
-                    cut_off: false,
+                    cut_off,
                     v1_end,
                     parts,
                     completed_at: completed_at(&data),
@@ -948,7 +1019,11 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>, v1_end: Option<V1End>) 
                         message: error.message,
                     }),
                 };
-                assistant(step)
+                if v1_row.is_some_and(|row| row.by_the_model) {
+                    Body::Assistant(step)
+                } else {
+                    assistant(step)
+                }
             }
             "shell" => {
                 let command: Command = decode(&kind, &data)?;
