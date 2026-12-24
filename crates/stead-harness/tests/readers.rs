@@ -141,7 +141,7 @@ impl Impls {
 
 impl<'ast> Visit<'ast> for Impls {
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        if let Some((_, implemented, _)) = &node.trait_ {
+        if let Some((implemented, _)) = &node.trait_ {
             let implemented = &implemented.segments.last().unwrap().ident;
             let set = if implemented == "SessionReader" {
                 Some(&mut self.readers)

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,10 +13,13 @@ use serde_json::{Value, json};
 
 use crate::cli::CliOptions;
 use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger};
-use crate::scenario::{Action, Scenario, TurnOutcomeSpec, TurnResultSpec, TurnSpec};
+use crate::scenario::{Action, HoldSpec, Scenario, TurnOutcomeSpec, TurnResultSpec, TurnSpec};
 
 /// Default timeout in milliseconds for [`Action::WaitForInterrupt`] when unspecified.
 const DEFAULT_WAIT_FOR_INTERRUPT_MS: u64 = 30_000;
+
+/// The longest a [`HoldSpec`] holds a burst.
+const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Error returned while running a fake harness session.
 #[derive(Debug)]
@@ -360,6 +364,19 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         }
     }
 
+    /// Returns once `path` exists, or after [`HOLD_TIMEOUT`].
+    fn wait_for_file(&mut self, path: &Path) -> Result<StepFlow, RunError> {
+        let deadline = Instant::now() + HOLD_TIMEOUT;
+        while !path.exists() && Instant::now() < deadline {
+            if let StepFlow::Interrupted(req) =
+                self.wait_or_poll_mid_turn(Duration::from_millis(5), WaitKind::Delay)?
+            {
+                return Ok(StepFlow::Interrupted(req));
+            }
+        }
+        Ok(StepFlow::Continue)
+    }
+
     fn process_mid_turn_entry(
         &mut self,
         entry: StdinLogEntry,
@@ -484,6 +501,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         uuid: Option<&str>,
         chunks: I,
         chunk_delay_ms: u64,
+        hold: Option<&HoldSpec>,
     ) -> Result<StepFlow, RunError>
     where
         I: IntoIterator<Item = Cow<'c, str>>,
@@ -508,7 +526,12 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             });
         }
 
-        for chunk in chunks {
+        for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+            if let Some(hold) = hold.filter(|hold| hold.before_chunk == chunk_idx)
+                && let StepFlow::Interrupted(req) = self.wait_for_file(&hold.until_exists)?
+            {
+                return Ok(StepFlow::Interrupted(req));
+            }
             if let StepFlow::Interrupted(req) =
                 self.wait_or_poll_mid_turn(Duration::from_millis(chunk_delay_ms), WaitKind::Delay)?
             {
@@ -601,6 +624,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         uuid.as_deref(),
                         chunks.iter().map(|s| Cow::Borrowed(s.as_str())),
                         *chunk_delay_ms,
+                        None,
                     )? {
                         return Ok(StepFlow::Interrupted(req));
                     }
@@ -616,6 +640,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         uuid.as_deref(),
                         burst.chunks(),
                         burst.chunk_delay_ms,
+                        burst.hold.as_ref(),
                     )? {
                         return Ok(StepFlow::Interrupted(req));
                     }
