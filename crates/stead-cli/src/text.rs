@@ -84,47 +84,52 @@ pub(crate) fn one_line(text: &str) -> String {
 /// How a tab shows, since a terminal cell can't hold one.
 pub(crate) const TAB: &str = "    ";
 
-/// [`printable`] text as lines at most `width` columns wide. It breaks at spaces, and only
-/// breaks inside a word that is wider than a line. Indentation stays.
+/// [`printable`] text as lines at most `width` columns wide, broken like [`wrap_line`] breaks them.
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for line in printable(text).replace('\t', TAB).split('\n') {
-        let mut current = String::new();
-        let mut used = 0;
-        for word_and_space in line.split_inclusive(' ') {
-            let word = word_and_space.trim_end_matches(' ');
-            if used + word.width() > width && !current.trim_start().is_empty() {
-                lines.push(end_line(&mut current));
-                used = 0;
-            }
-            if used + word.width() > width {
-                for grapheme in word.graphemes(true) {
-                    if used + grapheme.width() > width && used > 0 {
-                        lines.push(end_line(&mut current));
-                        used = 0;
-                    }
-                    current.push_str(grapheme);
-                    used += grapheme.width();
-                }
-            } else {
-                current.push_str(word);
-                used += word.width();
-            }
-            // A space that a line ends at isn't shown.
-            if word.len() < word_and_space.len() && used < width {
-                current.push(' ');
-                used += 1;
-            }
-        }
-        lines.push(end_line(&mut current));
-    }
-    lines
+    let text = printable(text).replace('\t', TAB);
+    let rows = text.split('\n').flat_map(|line| {
+        let rows = wrap_line(line, width).into_iter();
+        rows.map(|row| line[row].to_owned())
+    });
+    rows.collect()
 }
 
-fn end_line(line: &mut String) -> String {
-    let mut ended = std::mem::take(line);
-    ended.truncate(ended.trim_end().len());
-    ended
+/// Where the rows of `line` are, each at most `width` columns wide. It breaks at spaces, and only
+/// breaks inside a word that is wider than a row. Indentation stays, and the spaces a row ends at
+/// are in none.
+pub(crate) fn wrap_line(line: &str, width: usize) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut end_row = |start: usize, end: usize| {
+        rows.push(start..start + line[start..end].trim_end().len());
+        end
+    };
+    // Where the row starts, how wide it is so far, and where the next word starts.
+    let (mut start, mut used, mut at) = (0, 0, 0);
+    for word_and_space in line.split_inclusive(' ') {
+        let word = word_and_space.trim_end_matches(' ');
+        if used + word.width() > width && !line[start..at].trim_start().is_empty() {
+            start = end_row(start, at);
+            used = 0;
+        }
+        if used + word.width() > width {
+            for (offset, grapheme) in word.grapheme_indices(true) {
+                if used + grapheme.width() > width && used > 0 {
+                    start = end_row(start, at + offset);
+                    used = 0;
+                }
+                used += grapheme.width();
+            }
+        } else {
+            used += word.width();
+        }
+        // A space that the row has no room for doesn't count.
+        if word.len() < word_and_space.len() && used < width {
+            used += 1;
+        }
+        at += word_and_space.len();
+    }
+    end_row(start, line.len());
+    rows
 }
 
 /// `line` cut to `width` columns, with an ellipsis if anything is missing.
@@ -146,6 +151,25 @@ pub(crate) fn truncate(line: &str, width: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// `line` cut to `width` columns like [`truncate`], but at its start, since a path's end says the
+/// most.
+pub(crate) fn truncate_start(line: &str, width: usize) -> String {
+    if line.width() <= width {
+        return line.to_owned();
+    }
+    let mut kept = line.len();
+    let mut used = 0;
+    for (at, grapheme) in line.grapheme_indices(true).rev() {
+        if used + grapheme.width() >= width {
+            break;
+        }
+        kept = at;
+        used += grapheme.width();
+    }
+    let ellipsis = if width > 0 { "…" } else { "" };
+    format!("{ellipsis}{}", &line[kept..])
 }
 
 /// Whether `text` is a web address and nothing else, so that a browser may be given it.
@@ -191,7 +215,7 @@ pub(crate) fn urls(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_url, truncate, urls, wrap};
+    use super::{is_url, truncate, truncate_start, urls, wrap};
 
     #[test]
     fn urls_leave_out_the_punctuation_around_them() {
@@ -226,6 +250,8 @@ mod tests {
         assert_eq!(wrap("exactly10! next", 10), ["exactly10!", "next"]);
         assert_eq!(wrap("a\tb", 10), ["a    b"]);
         assert_eq!(wrap("", 10), [""]);
+        assert_eq!(wrap("two  spaces   three", 6), ["two", "spaces", "three"]);
+        assert_eq!(wrap("    verylongword", 6), ["    ve", "rylong", "word"]);
     }
 
     #[test]
@@ -246,5 +272,9 @@ mod tests {
         assert_eq!(truncate("longer", 5), "long…");
         assert_eq!(truncate("日本語", 4), "日…");
         assert_eq!(truncate("any", 0), "");
+        assert_eq!(truncate_start("short", 5), "short");
+        assert_eq!(truncate_start("src/lib.rs", 7), "…lib.rs");
+        assert_eq!(truncate_start("日本語", 4), "…語");
+        assert_eq!(truncate_start("any", 0), "");
     }
 }

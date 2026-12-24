@@ -1,0 +1,32 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+ ┆ Migrated: from before Stead
+ ┆                                   ╭─────────────────────╮
+ ┆                                   │ From an old session │
+ ┆                                   ╰─────────────────────╯
+ ┆
+ ┆   One.
+ ┆
+ ┆   Two.
+ ┆
+ ┆ ✓ $ ls
+
+ ── Another program wrote to this session ──────────────────
+
+ ┆ External: from another program
+~~~ next page ~~~
+ ┆
+ ┆   Two.
+ ┆
+ ┆ ✓ $ ls
+
+ ── Another program wrote to this session ──────────────────
+
+ ┆ External: from another program
+ ┆ ✓ $ cargo test
+ ┆ ✓ $ cargo build
+
+                                               ╭───────────╮
+                                               │ From here │
+                                               ╰───────────╯

@@ -1,0 +1,72 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+                            ╭──────────────────────────────────────────────────────────────────────────────────────────╮
+                            │ Why does the build fail?                                                                 │
+                            │                                                                                          │
+                            │   cargo build                                                                            │
+                            │                                                                                          │
+                            │ The log is at https://ci.dev/runs/42, and it says more than I could make sense of when I │
+                            │ read it this morning.                                                                    │
+                            │ attached: /work/stead/build.log                                                          │
+                            │ attached: screenshot.png                                                                 │
+                            ╰──────────────────────────────────────────────────────────────────────────────────────────╯
+
+ · Reasoning: The user wants a green build. I should run it first.
+
+   The build
+
+   It fails in stead-cli, see the run:
+
+   │ rust
+   │ let x: u32 = "no"; // here
+
+   1. Fix the type
+   2. Run it again
+      • with --locked
+
+   Crate     │ State
+   ──────────┼───────
+   stead-cli │ fails
+   stead-vt  │ builds
+
+   ▎ Nothing else is wrong.
+
+ ── Turn completed ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+                                                                                                              ╭────────╮
+~~~ next page ~~~
+                            │                                                                                          │
+                            │   cargo build                                                                            │
+                            │                                                                                          │
+                            │ The log is at https://ci.dev/runs/42, and it says more than I could make sense of when I │
+                            │ read it this morning.                                                                    │
+                            │ attached: /work/stead/build.log                                                          │
+                            │ attached: screenshot.png                                                                 │
+                            ╰──────────────────────────────────────────────────────────────────────────────────────────╯
+
+ · Reasoning: The user wants a green build. I should run it first.
+
+   The build
+
+   It fails in stead-cli, see the run:
+
+   │ rust
+   │ let x: u32 = "no"; // here
+
+   1. Fix the type
+   2. Run it again
+      • with --locked
+
+   Crate     │ State
+   ──────────┼───────
+   stead-cli │ fails
+   stead-vt  │ builds
+
+   ▎ Nothing else is wrong.
+
+ ── Turn completed ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+                                                                                                              ╭────────╮
+                                                                                                              │ Thanks │
+                                                                                                              ╰────────╯

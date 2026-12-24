@@ -1,0 +1,651 @@
+//! Markdown in, rows out.
+
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+use super::highlight::{Code, highlight};
+use super::rows::{LINK, Piece, Row, marked, wrapped};
+use crate::text::{is_url, printable};
+
+/// Text gets no narrower than this, however deep it is in lists and quotes.
+const NARROWEST: usize = 10;
+
+/// A table whose columns would be narrower than this becomes one record per row.
+const NARROWEST_COLUMN: usize = 10;
+
+/// What is between two columns of a table.
+const COLUMN_GAP: &str = " │ ";
+
+/// `text` as rows at most `width` columns wide.
+pub(super) fn render(text: &str, code: Code, width: usize) -> Vec<Row> {
+    let text = printable(text);
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+    let mut renderer = Renderer::new(code, width.max(1));
+    for event in Parser::new_ext(&text, options) {
+        renderer.event(event);
+    }
+    renderer.end_text();
+    renderer.rows
+}
+
+/// What every row of a list's item or of a quote starts with.
+struct Prefix {
+    /// What the first row has instead, until it is drawn.
+    first: Option<Span<'static>>,
+    rest: Span<'static>,
+}
+
+struct Renderer {
+    colors: Code,
+    width: usize,
+    rows: Vec<Row>,
+    prefixes: Vec<Prefix>,
+    /// Whether a blank row comes before the next block.
+    gap: bool,
+    /// The text of the paragraph, heading, table cell or list item so far.
+    text: Vec<Piece>,
+    /// The style of what comes next, after those it goes back to.
+    styles: Vec<Style>,
+    /// The addresses of the links that what comes next is in, and where their text starts.
+    links: Vec<(String, usize)>,
+    /// The number of the next item of each open list, if it has numbers.
+    lists: Vec<Option<u64>>,
+    /// The language and the text of the open code block.
+    code: Option<(String, String)>,
+    /// The rows of the open table, the first of which is its head.
+    table: Vec<Vec<Vec<Piece>>>,
+}
+
+impl Renderer {
+    fn new(colors: Code, width: usize) -> Self {
+        Self {
+            colors,
+            width,
+            rows: Vec::new(),
+            prefixes: Vec::new(),
+            gap: false,
+            text: Vec::new(),
+            styles: vec![Style::new()],
+            links: Vec::new(),
+            lists: Vec::new(),
+            code: None,
+            table: Vec::new(),
+        }
+    }
+
+    fn event(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(tag) => self.start(tag),
+            Event::End(tag) => self.end(tag),
+            Event::Text(text) => match &mut self.code {
+                Some((_, code)) => code.push_str(&text),
+                None => self.push(&text, self.style()),
+            },
+            Event::Code(text) => self.push(&text, self.style().fg(Color::Yellow)),
+            // There are no pages here, so HTML shows as it was written.
+            Event::Html(text) | Event::InlineHtml(text) => self.push(&text, self.style()),
+            Event::SoftBreak => self.push(" ", self.style()),
+            Event::HardBreak => self.push("\n", self.style()),
+            Event::Rule => {
+                self.start_block();
+                let rule = "─".repeat(self.room());
+                self.add(vec![Line::from(rule.dim()).into()]);
+                self.gap = true;
+            }
+            Event::TaskListMarker(done) => {
+                let mark = if done { "☑ ".green() } else { "☐ ".dim() };
+                self.push(&mark.content, mark.style);
+            }
+            // Their options are off, so they are text.
+            Event::InlineMath(_) | Event::DisplayMath(_) | Event::FootnoteReference(_) => {}
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>) {
+        match tag {
+            Tag::Paragraph | Tag::HtmlBlock => self.start_block(),
+            Tag::Heading { level, .. } => {
+                self.start_block();
+                let style = self.style().bold();
+                self.styles.push(match level {
+                    HeadingLevel::H1 | HeadingLevel::H2 => style.underlined(),
+                    _ => style,
+                });
+            }
+            Tag::BlockQuote(_) => {
+                self.start_block();
+                let bar = "▎ ".dim();
+                self.indent(bar.clone(), bar);
+                self.styles.push(self.style().italic());
+            }
+            Tag::CodeBlock(kind) => {
+                self.start_block();
+                let language = match &kind {
+                    // What follows the language is for other programs.
+                    CodeBlockKind::Fenced(info) => info.split([' ', ',', '{']).next(),
+                    CodeBlockKind::Indented => None,
+                };
+                let language = language.unwrap_or_default().to_owned();
+                self.code = Some((language, String::new()));
+            }
+            Tag::List(first) => {
+                // In an item, the list follows the item's text.
+                if self.lists.is_empty() {
+                    self.start_block();
+                } else {
+                    self.end_text();
+                }
+                self.lists.push(first);
+            }
+            Tag::Item => {
+                let number = self.lists.last_mut().and_then(Option::as_mut);
+                let mark = match number {
+                    Some(number) => {
+                        let mark = format!("{number}. ");
+                        *number = number.saturating_add(1);
+                        mark
+                    }
+                    None => "• ".to_owned(),
+                };
+                self.flush_gap();
+                let blank = " ".repeat(mark.width()).into();
+                self.indent(mark.cyan(), blank);
+            }
+            Tag::Table(_) => self.start_block(),
+            Tag::TableHead => {
+                self.table.push(Vec::new());
+                self.styles.push(self.style().bold());
+            }
+            Tag::TableRow => self.table.push(Vec::new()),
+            Tag::Emphasis => self.styles.push(self.style().italic()),
+            Tag::Strong => self.styles.push(self.style().bold()),
+            Tag::Strikethrough => self.styles.push(self.style().crossed_out()),
+            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                let style = if is_url(&dest_url) {
+                    self.style().patch(LINK)
+                } else {
+                    self.style()
+                };
+                self.links.push((dest_url.to_string(), self.text.len()));
+                self.styles.push(style);
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::Paragraph | TagEnd::HtmlBlock => {
+                self.end_text();
+                self.gap = true;
+            }
+            TagEnd::Heading(_) => {
+                self.end_text();
+                self.styles.pop();
+                self.gap = true;
+            }
+            TagEnd::BlockQuote(_) => {
+                self.end_text();
+                self.styles.pop();
+                self.prefixes.pop();
+                self.gap = true;
+            }
+            TagEnd::CodeBlock => {
+                if let Some((language, code)) = self.code.take() {
+                    self.add_code(&language, &code);
+                }
+                self.gap = true;
+            }
+            TagEnd::List(_) => {
+                self.lists.pop();
+                // After an inner list, the outer one goes on as it was.
+                self.gap |= self.lists.is_empty();
+            }
+            TagEnd::Item => {
+                self.end_text();
+                // An item without anything in it still has its mark.
+                let is_drawn = self.prefixes.last().is_none_or(|it| it.first.is_none());
+                if !is_drawn {
+                    self.add(vec![Row::default()]);
+                }
+                self.prefixes.pop();
+            }
+            TagEnd::Table => {
+                let table = std::mem::take(&mut self.table);
+                let rows = lay_out(&table, self.room());
+                self.add(rows);
+                self.gap = true;
+            }
+            TagEnd::TableHead => {
+                self.styles.pop();
+            }
+            TagEnd::TableCell => {
+                let cell = std::mem::take(&mut self.text);
+                if let Some(row) = self.table.last_mut() {
+                    row.push(cell);
+                }
+            }
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
+                self.styles.pop();
+            }
+            TagEnd::Link | TagEnd::Image => {
+                self.styles.pop();
+                self.end_link();
+            }
+            _ => {}
+        }
+    }
+
+    fn style(&self) -> Style {
+        self.styles.last().copied().unwrap_or_default()
+    }
+
+    fn push(&mut self, text: &str, style: Style) {
+        let piece = Piece::new(text, style);
+        self.text.push(match self.links.last() {
+            Some((url, _)) => piece.to(url),
+            None => piece,
+        });
+    }
+
+    /// Ends a link. A terminal can only open a web address, so any other shows after the text,
+    /// unless the text says it already.
+    fn end_link(&mut self) {
+        let Some((url, start)) = self.links.pop() else {
+            return;
+        };
+        let text: String = self.text[start..].iter().map(Piece::text).collect();
+        if text.is_empty() {
+            let style = if is_url(&url) { LINK } else { Style::new() };
+            let style = self.style().patch(style);
+            self.text.push(Piece::new(&url, style).to(&url));
+        } else if !is_url(&url)
+            && !url.starts_with('#')
+            && !url.contains(&text)
+            && !text.contains(&url)
+        {
+            let style = self.style().dim();
+            self.text.push(Piece::new(&format!(" ({url})"), style));
+        }
+    }
+
+    /// Begins a block, after a blank row if it follows another.
+    fn start_block(&mut self) {
+        self.end_text();
+        self.flush_gap();
+    }
+
+    fn flush_gap(&mut self) {
+        if std::mem::take(&mut self.gap) {
+            // The mark of an item is for its first row with something on it.
+            let marks: Vec<_> = self.prefixes.iter_mut().map(|it| it.first.take()).collect();
+            self.add(vec![Row::default()]);
+            for (prefix, first) in self.prefixes.iter_mut().zip(marks) {
+                prefix.first = first;
+            }
+        }
+    }
+
+    /// Adds the text so far, if there is any.
+    fn end_text(&mut self) {
+        let mut text = std::mem::take(&mut self.text);
+        // HTML ends with a line break.
+        if let Some(last) = text.last_mut() {
+            last.trim_end();
+        }
+        if text.iter().any(|piece| !piece.text().is_empty()) {
+            let rows = wrapped(&text, self.room());
+            self.add(rows);
+            self.gap = false;
+        }
+    }
+
+    /// Goes one level into a list or a quote.
+    fn indent(&mut self, first: Span<'static>, rest: Span<'static>) {
+        self.prefixes.push(Prefix {
+            first: Some(first),
+            rest,
+        });
+    }
+
+    /// How many of the prefixes there is room for, and how wide they are.
+    fn prefixes(&self) -> (usize, usize) {
+        let mut used = 0;
+        let shown = self.prefixes.iter().take_while(|prefix| {
+            let wide = used + prefix.rest.width();
+            let fits = wide + NARROWEST <= self.width;
+            if fits {
+                used = wide;
+            }
+            fits
+        });
+        (shown.count(), used)
+    }
+
+    /// How wide a row can be.
+    fn room(&self) -> usize {
+        self.width - self.prefixes().1
+    }
+
+    /// Adds rows of at most [`room`](Self::room) columns.
+    fn add(&mut self, rows: Vec<Row>) {
+        let shown = self.prefixes().0;
+        for mut row in rows {
+            for (at, prefix) in self.prefixes.iter_mut().enumerate().rev() {
+                let first = prefix.first.take();
+                if at < shown {
+                    row = row.after(first.unwrap_or_else(|| prefix.rest.clone()));
+                }
+            }
+            self.rows.push(row);
+        }
+    }
+
+    fn add_code(&mut self, language: &str, code: &str) {
+        let width = self.room().saturating_sub(2).max(1);
+        let mut rows = Vec::new();
+        if !language.is_empty() {
+            rows.push(Row::from(Line::from(vec![
+                "│ ".dim(),
+                language.to_owned().dim(),
+            ])));
+        }
+        for line in highlight(language, code, self.colors) {
+            let line = wrapped(&line, width).into_iter().enumerate();
+            rows.extend(line.map(|(at, row)| {
+                // The rest of a line that is too long isn't a line of the code.
+                row.after(if at == 0 { "│ ".dim() } else { "┆ ".dim() })
+            }));
+        }
+        self.add(rows);
+    }
+}
+
+/// A table in `width` columns. Where it doesn't fit, its widest columns wrap.
+fn lay_out(table: &[Vec<Vec<Piece>>], width: usize) -> Vec<Row> {
+    let cell_width = |cell: &Vec<Piece>| -> usize { cell.iter().map(|it| it.text().width()).sum() };
+    let Some(head) = table.first().filter(|head| !head.is_empty()) else {
+        return Vec::new();
+    };
+    let mut columns: Vec<usize> = (0..head.len())
+        .map(|at| {
+            let cells = table.iter().filter_map(|row| row.get(at));
+            cells.map(cell_width).max().unwrap_or(0).max(1)
+        })
+        .collect();
+    let room = width.saturating_sub(COLUMN_GAP.width() * (columns.len() - 1));
+    let mut wraps = false;
+    while columns.iter().sum::<usize>() > room {
+        wraps = true;
+        match columns.iter_mut().max() {
+            Some(widest) if *widest > NARROWEST_COLUMN => *widest -= 1,
+            _ => return records(table, width),
+        }
+    }
+
+    let mut rows = Vec::new();
+    let rule = || {
+        let columns: Vec<_> = columns.iter().map(|width| "─".repeat(*width)).collect();
+        Row::from(Line::from(columns.join("─┼─").dim()))
+    };
+    for (at, row) in table.iter().enumerate() {
+        // Between rows of several lines, it takes a rule to see where one ends.
+        if at == 1 || wraps && at > 1 {
+            rows.push(rule());
+        }
+        rows.extend(table_row(row, &columns));
+    }
+    rows
+}
+
+/// A row of a table whose columns are this wide.
+fn table_row(cells: &[Vec<Piece>], columns: &[usize]) -> Vec<Row> {
+    let cells = columns.iter().enumerate().map(|(at, width)| {
+        let cell = cells.get(at).map_or(&[][..], Vec::as_slice);
+        wrapped(cell, *width)
+    });
+    let cells: Vec<Vec<Row>> = cells.collect();
+    let height = cells.iter().map(Vec::len).max().unwrap_or(0);
+    let row = |at: usize| {
+        let mut row = Row::default();
+        for (column, (cell, width)) in cells.iter().zip(columns).enumerate() {
+            let cell = cell.get(at).cloned().unwrap_or_default();
+            let fill = " ".repeat(width.saturating_sub(cell.line.width()));
+            if column > 0 {
+                row = row.then(COLUMN_GAP.dim());
+            }
+            row = row.beside(cell).then(fill.into());
+        }
+        row
+    };
+    (0..height).map(row).collect()
+}
+
+/// A table with too many columns for `width`, as its rows below each other: the first cell of
+/// each, and then every other one after the name of its column.
+fn records(table: &[Vec<Vec<Piece>>], width: usize) -> Vec<Row> {
+    let (head, body) = table.split_first().expect("a table has a head");
+    if body.is_empty() {
+        return head.iter().flat_map(|cell| wrapped(cell, width)).collect();
+    }
+    let mut rows = Vec::new();
+    for (at, record) in body.iter().enumerate() {
+        if at > 0 {
+            rows.push(Row::default());
+        }
+        for (column, (name, cell)) in head.iter().zip(record).enumerate() {
+            if column == 0 {
+                let bold = Style::new().bold();
+                let title = wrapped(cell, width).into_iter();
+                rows.extend(title.map(|row| row.styled(bold)));
+                continue;
+            }
+            let name = name
+                .iter()
+                .map(|it| Piece::new(it.text(), Style::new().dim()));
+            let separator = Piece::new(": ", Style::new().dim());
+            let pieces: Vec<_> = name
+                .chain([separator])
+                .chain(cell.iter().cloned())
+                .collect();
+            let field = wrapped(&pieces, width.saturating_sub(2).max(1));
+            rows.extend(marked("  ".into(), field));
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+    use crate::render::highlight::Code;
+    use crate::render::rows::tests::dump;
+
+    fn shown(text: &str, width: usize) -> String {
+        dump(&render(text, Code::Colored, width))
+    }
+
+    #[test]
+    fn text_has_the_look_of_its_markdown() {
+        let text = "# Title with `code`\n\nA *b* **c** ~~d~~ `e` and\na soft break.  \nHard.\n\n### Three\ntext\n\n---\nend";
+        insta::assert_snapshot!(shown(text, 40), @r"
+        {bold underlined}Title with {yellow bold underlined}code
+
+        A {italic}b{} {bold}c{} {struck}d{} {yellow}e{} and a soft break.
+        Hard.
+
+        {bold}Three
+
+        text
+
+        {dim}────────────────────────────────────────
+
+        end
+        ");
+    }
+
+    #[test]
+    fn lists_and_quotes_nest_and_wrap_under_their_marks() {
+        let text = "- one two three four five\n- two\n  - inner `x`\n  - inner 2\n- three\n\n1. a\n\n   more\n\n2. b\n\n> quoted *text* that wraps around\n> - x\n\n- [x] done\n- [ ] open\n\n9. nine\n10. ten";
+        insta::assert_snapshot!(shown(text, 20), @r"
+        {cyan}• {}one two three four
+          five
+        {cyan}• {}two
+          {cyan}• {}inner {yellow}x
+          {cyan}• {}inner 2
+        {cyan}• {}three
+
+        {cyan}1. {}a
+
+           more
+
+        {cyan}2. {}b
+
+        {dim}▎ {italic}quoted text that
+        {dim}▎ {italic}wraps around
+        {dim}▎
+        {dim}▎ {cyan}• {italic}x
+
+        {cyan}• {green}☑ {}done
+        {cyan}• {dim}☐ {}open
+
+        {cyan}9. {}nine
+        {cyan}10. {}ten
+        ");
+    }
+
+    #[test]
+    fn web_addresses_are_links_and_other_targets_show() {
+        let text = "See [the docs](https://a.dev), <https://b.dev>, https://c.dev/x_y_z. And [app.rs](/work/src/app.rs), [here](docs/x.md) ![shot](https://d.dev/e.png) [a](#b) `https://e.dev` ![](https://f.dev)";
+        insta::assert_snapshot!(shown(text, 40), @r"
+        See {blue underlined}the docs<https://a.dev>{}, {blue underlined}https://b.dev<https://b.dev>{},
+        {blue underlined}https://c.dev/x_y_z<https://c.dev/x_y_z>{}. And app.rs, here
+        {dim}(docs/x.md){} {blue underlined}shot<https://d.dev/e.png>{} a {blue underlined}https://e.dev<https://e.dev>
+        {blue underlined}https://f.dev<https://f.dev>
+        ");
+    }
+
+    #[test]
+    fn code_blocks_are_coloured_and_their_long_lines_wrap() {
+        let text = "Run:\n\n```rust,ignore\nfn main() {\n    println!(\"a long string that wraps\");\n}\n```\n- item\n  ```\n  plain\n  ```\n- next\n\nAnd:\n\n    indented";
+        insta::assert_snapshot!(shown(text, 30), @r#"
+        Run:
+
+        {dim}│ rust
+        {dim}│ {magenta}fn{} {blue}main{}() {
+        {dim}│ {}    {blue}println!{}({green}"a long string
+        {dim}┆ {green}that wraps"{});
+        {dim}│ {}}
+
+        {cyan}• {}item
+          {dim}│ {}plain
+
+        {cyan}• {}next
+
+        And:
+
+        {dim}│ {}indented
+        "#);
+    }
+
+    #[test]
+    fn a_table_that_fits_has_columns() {
+        let text = "| Name | What |\n|---|---:|\n| `a` | one |\n| b | [two](https://t.dev) |";
+        insta::assert_snapshot!(shown(text, 40), @r"
+        {bold}Name{}{dim} │ {bold}What{}
+        {dim}─────┼─────
+        {yellow}a{}   {dim} │ {}one
+        b   {dim} │ {blue underlined}two<https://t.dev>{}
+        ");
+    }
+
+    #[test]
+    fn a_table_that_does_not_fit_wraps_its_widest_columns() {
+        let text =
+            "| Name | What it is for |\n|---|---|\n| a | one two three four five |\n| b | short |";
+        insta::assert_snapshot!(shown(text, 24), @r"
+        {bold}Name{}{dim} │ {bold}What it is for{}
+        {dim}─────┼──────────────────
+        a   {dim} │ {}one two three
+            {dim} │ {}four five
+        {dim}─────┼──────────────────
+        b   {dim} │ {}short
+        ");
+    }
+
+    #[test]
+    fn a_table_with_too_many_columns_shows_a_record_per_row() {
+        let text = "| Name | What it is for | Third |\n|---|---|---|\n| a | one two three four five | x |\n| b | short | y z |";
+        insta::assert_snapshot!(shown(text, 24), @r"
+        {bold}a
+          {dim}What it is for: {}one
+          two three four five
+          {dim}Third: {}x
+
+        {bold}b
+          {dim}What it is for: {}short
+          {dim}Third: {}y z
+        ");
+    }
+
+    #[test]
+    fn html_and_maths_show_as_their_source() {
+        let text = "<details>\n<summary>S</summary>\n\nx <b>y</b>\n</details>\n\n$x^2$";
+        insta::assert_snapshot!(shown(text, 30), @r"
+        <details>
+        <summary>S</summary>
+
+        x <b>y</b>
+
+        </details>
+
+        $x^2$
+        ");
+    }
+
+    #[test]
+    fn an_empty_item_keeps_its_mark() {
+        let text = "- \n- a\n\n  b\n- c";
+        insta::assert_snapshot!(shown(text, 20), @r"
+        {cyan}•
+        {cyan}• {}a
+
+          b
+
+        {cyan}• {}c
+        ");
+    }
+
+    #[test]
+    fn deep_nesting_leaves_room_for_text() {
+        let text = "> > > > > > > > > > deep down below";
+        insta::assert_snapshot!(shown(text, 20), @r"
+        {dim}▎ ▎ ▎ ▎ ▎ {italic}deep down
+        {dim}▎ ▎ ▎ ▎ ▎ {italic}below
+        ");
+    }
+
+    #[test]
+    fn text_that_is_still_streaming_shows_as_it_is_so_far() {
+        let text = "half `open and **bold\n\n```rust\nlet x";
+        insta::assert_snapshot!(shown(text, 40), @r"
+        half `open and **bold
+
+        {dim}│ rust
+        {dim}│ {magenta}let{} x
+        ");
+    }
+
+    #[test]
+    fn escape_sequences_never_reach_the_terminal() {
+        let text = "a\u{1b}[31mb\u{7} [c\u{1b}]8;;x\u{7}](https://a.dev)\n\n```\n\u{1b}[2J\td\n```";
+        insta::assert_snapshot!(shown(text, 40), @r"
+        ab {blue underlined}c<https://a.dev>
+
+        {dim}│ {}    d
+        ");
+    }
+}

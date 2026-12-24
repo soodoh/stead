@@ -1,0 +1,17 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+ ╭─ Plan ────────────────────────────────────────────────  Space y Implement  ─╮
+ │ Fix the build                                                               │
+ │                                                                             │
+ │ 1. Read the error                                                           │
+ │ 2. Fix it                                                                   │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+
+ ╭─ Todos ─────────────────────────────────────────────────────── 1 of 3 done ─╮
+ │ ✓ Read the error                                                            │
+ │ ● Fix it, and make sure that it doesn't come back with the next release     │
+ │ ○ Run the tests                                                             │
+ ╰─────────────────────────────────────────────────────────────────────────────╯
+
+ ── Turn completed ─────────────────────────────────────────────────────────────

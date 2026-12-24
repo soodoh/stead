@@ -112,6 +112,7 @@ actions! {
         CopyThreadId "copy_thread_id" "Copy the Thread id",
         ForkThread "fork_thread" "Fork from the item",
         RewindThread "rewind_thread" "Rewind to the item",
+        ImplementPlan "implement_plan" "Implement the plan",
     }
     reserved: {
         FocusPaneLeft "focus_pane_left" "To the Pane on the left",

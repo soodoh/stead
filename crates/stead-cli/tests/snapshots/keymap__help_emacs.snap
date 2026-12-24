@@ -54,6 +54,7 @@ y                       Copy the item
 Y                       Copy the Thread id
 f                       Fork from the item
 r                       Rewind to the item
+C-c y                   Implement the plan
 
 [page]
 C-x C-c                 Quit; Steady keeps running
@@ -94,3 +95,4 @@ C-j, S-Enter            New line
 S-Tab                   Cycle supervised, accept edits and plan
 C-d                     Quit if empty, else delete forward
 C-c C-s                 Stop the Turn
+C-c y                   Implement the plan
