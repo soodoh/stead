@@ -66,6 +66,9 @@ pub(super) struct Message {
 pub(super) enum Body {
     /// Something the user sent.
     User(Vec<ContentBlock>),
+    /// What 1.x sends a session by itself when a background Subagent is over. It wakes a session
+    /// that had stopped.
+    Report,
     /// One step of the model's answer.
     Assistant(Assistant),
     /// A command the user ran in the shell.
@@ -86,13 +89,13 @@ pub(super) enum Body {
 
 pub(super) struct Assistant {
     pub(super) parts: Vec<Part>,
-    /// Whether opencode saw it end. It stays unset when opencode's process dies during the step.
-    pub(super) completed: bool,
+    /// When opencode saw it end. It stays unset when opencode's process dies during the step.
+    pub(super) completed_at: Option<i64>,
     /// Why the step ended, such as `stop` or `tool-calls`.
     pub(super) finish: Option<String>,
     pub(super) error: Option<Failure>,
-    /// When the step ended, if the user turned down one of its calls in a 1.x session. opencode
-    /// then stops, unless `experimental.continue_loop_on_deny` is set.
+    /// When the last call ended that failed with 1.x's words for one the user turned down.
+    /// opencode then stops, though 1.x goes on if `experimental.continue_loop_on_deny` is set.
     pub(super) turned_down_at: Option<i64>,
 }
 
@@ -507,9 +510,9 @@ fn child(name: &str, metadata: &Value) -> Option<Child> {
     })
 }
 
-/// Whether an assistant message, of either layout, records when it ended.
-fn is_completed(data: &Value) -> bool {
-    !data["time"]["completed"].is_null()
+/// When an assistant message, of either layout, records that it ended.
+fn completed_at(data: &Value) -> Option<i64> {
+    data["time"]["completed"].as_i64()
 }
 
 /// The body of an assistant message: a step of the model's answer, or a command the user ran.
@@ -517,7 +520,7 @@ fn is_completed(data: &Value) -> bool {
 /// only the shell call, and 2.x imports it in that shape. It reads as a 2.x shell command does,
 /// outside any Turn.
 fn assistant(step: Assistant) -> Body {
-    if step.completed
+    if step.completed_at.is_some()
         && step.finish.is_none()
         && step.error.is_none()
         && let [Part::Tool(tool)] = step.parts.as_slice()
@@ -602,15 +605,19 @@ fn v2_body(kind: String, data: Value, parts: Vec<Value>) -> Body {
             }
             "assistant" => {
                 let step: Step = decode(&kind, &data)?;
+                let parts: Vec<Part> = parts.into_iter().chain(step.content).map(v2_part).collect();
                 let step = Assistant {
-                    parts: parts.into_iter().chain(step.content).map(v2_part).collect(),
-                    completed: is_completed(&data),
+                    // A step 2.x imported from 1.x keeps its calls' errors, and no marker ends
+                    // its Turn. 2.x keeps 1.x's words for a dismissed question in its own
+                    // steps, which it fails and follows with a marker.
+                    turned_down_at: turned_down_at(&data, &parts),
+                    parts,
+                    completed_at: completed_at(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
                         aborted: error.kind == "aborted",
                         message: error.message,
                     }),
-                    turned_down_at: None,
                 };
                 assistant(step)
             }
@@ -744,26 +751,34 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
         Some("user") => {
             let mut texts = Vec::new();
             let mut files = Vec::new();
+            let mut is_report = false;
             for part in &parts {
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
                 match part["type"].as_str() {
                     Some("text") if !added => texts.extend(part["text"].as_str()),
                     Some("file") => files.push(part.clone()),
+                    // How opencode words the report of its `task` tool.
+                    Some("text") if part["synthetic"] == true => {
+                        let text = part["text"].as_str();
+                        is_report |= text.is_some_and(|text| text.starts_with("<task id="));
+                    }
                     _ => {}
                 }
             }
-            content(texts.join("\n"), files)
+            match content(texts.join("\n"), files) {
+                Body::Quiet if is_report => Body::Report,
+                body => body,
+            }
         }
         Some("assistant") => match decode::<Step>("assistant", &data) {
             Ok(Step { summary: true, .. }) => Body::Quiet,
             Ok(step) => {
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
-                let turned_down = parts.iter().any(is_turned_down);
                 let step = Assistant {
-                    turned_down_at: data["time"]["completed"].as_i64().filter(|_| turned_down),
+                    turned_down_at: turned_down_at(&data, &parts),
                     parts,
-                    completed: is_completed(&data),
+                    completed_at: completed_at(&data),
                     finish: step.finish,
                     error: step.error.map(|error| Failure {
                         aborted: error.name == "MessageAbortedError",
@@ -783,17 +798,28 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
     }
 }
 
-/// Whether a 1.x call failed because the user rejected its permission request or dismissed its
-/// question. A rejection with feedback has another error, and opencode goes on after it.
-fn is_turned_down(part: &Part) -> bool {
+/// When the last call of a step ended that failed because the user rejected its permission
+/// request or dismissed its question, in the words of 1.x. A rejection with feedback has another
+/// error, and opencode goes on after it. A step that hasn't ended has none.
+fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
     const ERRORS: [&str; 2] = [
         "The user rejected permission to use this specific tool call.",
         "The user dismissed this question",
     ];
-    matches!(
-        part,
-        Part::Tool(Tool { state: ToolState::Failed(error), .. }) if ERRORS.contains(&error.as_str())
-    )
+    let completed = completed_at(data)?;
+    // 2.x's import dates the step's end from when its row was last written, which can be long
+    // after the call's. So the step's end only stands in for a call that records none.
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Tool(Tool {
+                state: ToolState::Failed(error),
+                ended,
+                ..
+            }) if ERRORS.contains(&error.as_str()) => Some(ended.unwrap_or(completed)),
+            _ => None,
+        })
+        .max()
 }
 
 fn v1_part(part: Value) -> Option<Part> {

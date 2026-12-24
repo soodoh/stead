@@ -29,19 +29,27 @@ impl Home {
         Self { path }
     }
 
-    /// The home as the recorded opencode left it.
+    /// The home as the recorded opencode left it after its `session` scenario.
     pub fn recorded(version: &str) -> Self {
+        Self::scenario(version, "session")
+    }
+
+    /// The home as the recorded opencode left it after `scenario`.
+    pub fn scenario(version: &str, scenario: &str) -> Self {
         let home = Self::empty();
-        home.load(version);
+        home.load(version, scenario);
         home
     }
 
-    /// Adds the tables and rows recorded for `version` to the database.
-    pub fn load(&self, version: &str) {
+    /// Adds the tables and rows recorded for `scenario` of `version` to the database.
+    pub fn load(&self, version: &str, scenario: &str) {
         let mut database = self.database();
         // One commit for the lot, rather than one for each row.
         let database = database.transaction().unwrap();
-        for line in fs::read_to_string(fixture(version)).unwrap().lines() {
+        for line in fs::read_to_string(fixture(version, scenario))
+            .unwrap()
+            .lines()
+        {
             let record: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
             let (kind, value) = record.into_iter().next().unwrap();
             if kind == "schema" {
@@ -87,9 +95,30 @@ impl Drop for Home {
     }
 }
 
-pub fn fixture(version: &str) -> PathBuf {
+pub fn fixture(version: &str, scenario: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures/opencode")
         .join(version)
-        .join("session.jsonl")
+        .join(format!("{scenario}.jsonl"))
+}
+
+/// Every recording, as its version and scenario.
+pub fn recordings() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/opencode");
+    let mut recordings = Vec::new();
+    for version in fs::read_dir(root).unwrap() {
+        let version = version.unwrap();
+        for file in fs::read_dir(version.path()).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            let scenario = name
+                .strip_suffix(".jsonl")
+                .filter(|scenario| !scenario.ends_with(".events"));
+            if let Some(scenario) = scenario {
+                let version = version.file_name().into_string().unwrap();
+                recordings.push((version, scenario.to_owned()));
+            }
+        }
+    }
+    recordings.sort();
+    recordings
 }

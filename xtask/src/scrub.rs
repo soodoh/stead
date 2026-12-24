@@ -68,13 +68,7 @@ const SECRET_PREFIXES: &[&str] = &[
 
 /// Scrubs a transcript of one JSON record per line.
 pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
-    let mut scrubber = Scrubber {
-        literals,
-        kept_uuids: BTreeSet::new(),
-        placeholders: BTreeMap::new(),
-        counts: BTreeMap::new(),
-        fragments: BTreeMap::new(),
-    };
+    let mut scrubber = Scrubber::new(literals);
     let mut records = Vec::new();
     for (number, line) in raw.lines().enumerate() {
         let unreadable = |err: serde_json::Error| format!("transcript line {}: {err}", number + 1);
@@ -94,13 +88,84 @@ pub fn transcript(raw: &str, literals: &[Literal]) -> Result<String, String> {
     let mut scrubbed = String::new();
     for (number, (record, _)) in records.iter().enumerate() {
         let line = scrubber
-            .rewrite(record, &mut Vec::new(), number)
+            .rewrite(record, &mut Vec::new(), number, &blanked)
             .map_err(|err| format!("transcript line {}: {err}", number + 1))?;
         scrubbed.push_str(&line);
         scrubbed.push('\n');
     }
     Ok(scrubbed)
 }
+
+/// Scrubs the files of Copilot sessions together, so that an identifier gets the same
+/// placeholder in all of them. Each file is given and returned as its path inside
+/// `session-state/`, which is scrubbed too, and its text.
+///
+/// Unlike a Claude transcript, the session files keep their clocks, which the reader reports.
+/// The model provider's request ids and reasoning payloads are blanked. So are the prompts
+/// Copilot wrote for the model, which describe the recording machine and are GitHub's text.
+pub fn copilot_files(
+    files: &[(String, String)],
+    literals: &[Literal],
+) -> Result<Vec<(String, String)>, String> {
+    let mut scrubber = Scrubber::new(literals);
+    let mut scrubbed = Vec::new();
+    for (name, text) in files {
+        let text = if name.ends_with(".jsonl") {
+            let mut lines = String::new();
+            for (number, line) in text.lines().enumerate() {
+                let unreadable =
+                    |err: serde_json::Error| format!("{name} line {}: {err}", number + 1);
+                let record: &RawValue = serde_json::from_str(line).map_err(unreadable)?;
+                let value: Value = serde_json::from_str(line).map_err(unreadable)?;
+                let kind = value["type"].as_str().unwrap_or_default();
+                let blank = |_: &Value, path: &[String], key: &str, value: &str| {
+                    copilot_blanked(kind, path, key, value)
+                };
+                lines += &scrubber
+                    .rewrite(record, &mut Vec::new(), number, &blank)
+                    .map_err(unreadable)?;
+                lines.push('\n');
+            }
+            lines
+        } else {
+            scrubber.redacted(text)
+        };
+        scrubbed.push((scrubber.redacted(name), text));
+    }
+    Ok(scrubbed)
+}
+
+/// The blank for a member of a Copilot event, if it gets one. `kind` is the event's type and
+/// `path` leads to the object that holds the member.
+fn copilot_blanked(kind: &str, path: &[String], key: &str, value: &str) -> Option<String> {
+    let in_data = matches!(path, [data] if data == "data");
+    let blank = match (kind, key) {
+        ("system.message" | "instruction.update", "content") if in_data => "\"\"",
+        ("system.message", "contentBlocks") if in_data => "[]",
+        ("system.message", "metadata") if in_data => "{}",
+        ("user.message", "transformedContent") if in_data => "\"\"",
+        ("session.usage_checkpoint", "modelCacheState" | "promptCacheBreakState") if in_data => {
+            "[]"
+        }
+        // Ids that the model provider gave the account's requests.
+        (
+            _,
+            "apiCallId" | "clientRequestId" | "providerCallId" | "requestId" | "serviceRequestId"
+            | "usageId",
+        ) if value.starts_with('"') => "\"redacted\"",
+        (_, "reasoningBlocks" | "serverTools") if value.starts_with('{') => "{}",
+        // The account's usage limits and the user's GitHub login.
+        (_, "quotaSnapshots") => "{}",
+        (_, "actorLogin") if value.starts_with('"') => "\"\"",
+        (_, "reasoningOpaque" | "encryptedContent") if value.starts_with('"') => "\"redacted\"",
+        _ => return None,
+    };
+    Some(blank.to_owned())
+}
+
+/// Decides whether a member is blanked, from the object that holds it, the path to that object,
+/// and the member's name and value.
+type Blank<'a> = dyn Fn(&Value, &[String], &str, &str) -> Option<String> + 'a;
 
 struct Scrubber<'a> {
     literals: &'a [Literal],
@@ -143,7 +208,17 @@ impl<'de> Deserialize<'de> for Members<'de> {
 /// The fields of a streaming delta that carry a block's text a piece at a time.
 const FRAGMENT_FIELDS: &[&str] = &["partial_json", "text", "thinking"];
 
-impl Scrubber<'_> {
+impl<'a> Scrubber<'a> {
+    fn new(literals: &'a [Literal]) -> Self {
+        Self {
+            literals,
+            kept_uuids: BTreeSet::new(),
+            placeholders: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            fragments: BTreeMap::new(),
+        }
+    }
+
     /// Scrubs each streamed block as one string and cuts it back into its fragments, so
     /// that a value split between two of them is still found. A replacement goes into the
     /// fragment where the value starts.
@@ -196,6 +271,7 @@ impl Scrubber<'_> {
         raw: &RawValue,
         path: &mut Vec<String>,
         number: usize,
+        blank: &Blank<'_>,
     ) -> Result<String, serde_json::Error> {
         let text = raw.get();
         Ok(match text.as_bytes().first() {
@@ -205,11 +281,11 @@ impl Scrubber<'_> {
                 let mut written = Vec::new();
                 for (key, value) in members {
                     let new_key = serde_json::to_string(&self.redacted(&key))?;
-                    let new_value = match blanked(&object, path, &key, value.get()) {
+                    let new_value = match blank(&object, path, &key, value.get()) {
                         Some(blank) => blank,
                         None => {
                             path.push(key);
-                            let value = self.rewrite(value, path, number)?;
+                            let value = self.rewrite(value, path, number, blank)?;
                             path.pop();
                             value
                         }
@@ -222,7 +298,7 @@ impl Scrubber<'_> {
                 let items: Vec<&RawValue> = serde_json::from_str(text)?;
                 let mut written = Vec::new();
                 for item in items {
-                    written.push(self.rewrite(item, path, number)?);
+                    written.push(self.rewrite(item, path, number, blank)?);
                 }
                 format!("[{}]", written.join(","))
             }
@@ -514,7 +590,7 @@ fn user_name_at(text: &str, at: usize) -> Option<Range<usize>> {
 mod tests {
     use std::path::Path;
 
-    use super::{Literal, transcript};
+    use super::{Literal, copilot_files, transcript};
 
     fn literal(private: &str, placeholder: &str) -> Literal {
         Literal {
@@ -719,6 +795,57 @@ mod tests {
         name.ends_with(".jsonl") && !name.ends_with(".events.jsonl")
     }
 
+    #[test]
+    fn copilot_files_share_placeholders_and_lose_prompts_but_keep_clocks() {
+        let session = "e5d18f9b-c993-4e60-91b3-803f7b0531cd";
+        let file = |name: &str, text: String| (name.to_owned(), text);
+        let files = [
+            file(
+                &format!("{session}/events.jsonl"),
+                [
+                    format!(
+                        r#"{{"type":"session.start","data":{{"sessionId":"{session}","context":{{"cwd":"/tmp/rec-1/work"}}}},"timestamp":"2026-12-22T06:03:48.936Z"}}"#
+                    ),
+                    r#"{"type":"system.message","data":{"content":"prompt","contentBlocks":[{"content":"x"}],"metadata":{"os":"x"}}}"#.to_owned(),
+                    r#"{"type":"user.message","data":{"content":"hi","transformedContent":"<now>hi","actorLogin":"ann"}}"#.to_owned(),
+                    r#"{"type":"assistant.message","data":{"content":"prompt","reasoningOpaque":"abc","apiCallId":"gen-1","serviceRequestId":"s","reasoningBlocks":{"blocks":["x"]}}}"#.to_owned(),
+                ]
+                .map(|line| line + "\n")
+                .concat(),
+            ),
+            file(
+                &format!("{session}/workspace.yaml"),
+                format!("id: {session}\ncwd: /tmp/rec-1/work\n"),
+            ),
+        ];
+        let literals = [literal("/tmp/rec-1/work", "/work")];
+        let scrubbed = copilot_files(&files, &literals).unwrap();
+        assert_eq!(copilot_files(&scrubbed, &literals).unwrap(), scrubbed);
+        let id = "00000000-0000-4000-8000-000000000001";
+        assert_eq!(
+            scrubbed,
+            [
+                file(
+                    &format!("{id}/events.jsonl"),
+                    [
+                        format!(
+                            r#"{{"type":"session.start","data":{{"sessionId":"{id}","context":{{"cwd":"/work"}}}},"timestamp":"2026-12-22T06:03:48.936Z"}}"#
+                        ),
+                        r#"{"type":"system.message","data":{"content":"","contentBlocks":[],"metadata":{}}}"#.to_owned(),
+                        r#"{"type":"user.message","data":{"content":"hi","transformedContent":"","actorLogin":""}}"#.to_owned(),
+                        r#"{"type":"assistant.message","data":{"content":"prompt","reasoningOpaque":"redacted","apiCallId":"redacted","serviceRequestId":"redacted","reasoningBlocks":{}}}"#.to_owned(),
+                    ]
+                    .map(|line| line + "\n")
+                    .concat(),
+                ),
+                file(
+                    &format!("{id}/workspace.yaml"),
+                    format!("id: {id}\ncwd: /work\n"),
+                ),
+            ]
+        );
+    }
+
     /// Every committed transcript went through the scrubber, so scrubbing it again changes
     /// nothing. This catches a hand-edited or unscrubbed fixture.
     #[test]
@@ -728,10 +855,37 @@ mod tests {
             .unwrap()
             .join("crates/stead-harness/fixtures");
         let mut checked = 0;
+        // Copilot's session files share their placeholders, so each home is scrubbed as one.
+        let copilot = root.join("copilot");
+        for version in std::fs::read_dir(&copilot).unwrap() {
+            let sessions = version.unwrap().path().join("session-state");
+            let mut files = Vec::new();
+            for session in std::fs::read_dir(&sessions).unwrap() {
+                let session = session.unwrap().path();
+                for file in std::fs::read_dir(&session).unwrap() {
+                    let file = file.unwrap().path();
+                    let name = file.strip_prefix(&sessions).unwrap();
+                    let name = name.to_str().unwrap().to_owned();
+                    files.push((name, std::fs::read_to_string(&file).unwrap()));
+                }
+            }
+            // The order they were recorded in: session ids are numbered as they appear.
+            files.sort();
+            assert_eq!(
+                copilot_files(&files, &[]).unwrap(),
+                files,
+                "{}",
+                sessions.display()
+            );
+            checked += files.len();
+        }
         let mut dirs = vec![root];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
+                if path == copilot {
+                    continue;
+                }
                 if path.is_dir() {
                     dirs.push(path);
                 } else if is_transcript(&path) {

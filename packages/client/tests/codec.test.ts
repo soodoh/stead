@@ -191,6 +191,61 @@ describe("wire codec", () => {
 		}
 	});
 
+	const cursor = { epoch: "01KCRT0000EP0CH00000000001", seq: 4 };
+
+	test("decodes the Environment index frames, whatever JSON a record holds", () => {
+		const base = { subscription_id: 1 };
+		const upsert = (value: unknown) => ({
+			type: "upsert",
+			record: { kind: "test_note", key: "n1", value },
+		});
+		for (const frame of [
+			{
+				type: "environment_index_snapshot_chunk",
+				...base,
+				records: [
+					{ kind: "test_flag", key: "n1", value: null },
+					{ kind: "test_note", key: "n1", value: { type: "draft", tags: [1] } },
+				],
+			},
+			{ type: "environment_index_snapshot_end", ...base, cursor },
+			{
+				type: "environment_index_change",
+				...base,
+				cursor,
+				change: upsert(false),
+			},
+			{
+				type: "environment_index_change",
+				...base,
+				cursor,
+				change: { type: "delete", kind: "test_note", key: "n1" },
+			},
+		]) {
+			expect(decodeFrame(JSON.stringify(frame))).toEqual({
+				kind: "control",
+				frame,
+			} as Frame);
+		}
+	});
+
+	test("rejects malformed Environment index frames", () => {
+		const change = { type: "environment_index_change", subscription_id: 1 };
+		for (const frame of [
+			{
+				type: "environment_index_snapshot_chunk",
+				subscription_id: 1,
+				records: [{ kind: "test_note", key: "n1" }],
+			},
+			{ type: "environment_index_snapshot_end", subscription_id: 1 },
+			{ ...change, cursor, change: { type: "delete", kind: "test_note" } },
+			{ ...change, cursor, change: { type: "rename" } },
+			{ ...change, change: { type: "delete", kind: "test_note", key: "n1" } },
+		]) {
+			expect(() => decodeFrame(JSON.stringify(frame))).toThrow(CodecError);
+		}
+	});
+
 	test("rejects invalid stream ids when encoding", () => {
 		for (const badId of [-1, 1.5, 0x1_0000_0000, Number.NaN]) {
 			try {
