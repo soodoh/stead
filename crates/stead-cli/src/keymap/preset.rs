@@ -174,6 +174,7 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
 const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[
     (VIM_REGIONS, "C-c", Action::Cancel),
     (&[Context::Conversation], "i", Action::FocusComposer),
+    (&[Context::Conversation], "Space y", Action::ImplementPlan),
     (&[Context::Page], "L", Action::NextPageTab),
     (&[Context::Page], "H", Action::PreviousPageTab),
     (
@@ -189,11 +190,16 @@ const VIM_REGIONAL: &[(Contexts, &str, Action)] = &[
 ];
 
 /// In emacs `C-c` starts sequences (#52), so it can't cancel as well. `C-c C-s` is the prototype's
-/// key to stop a Turn (#37).
+/// key to stop a Turn (#37), and `C-c y`, like vim's `Space y`, the one to implement a plan.
 const EMACS_REGIONAL: &[(Contexts, &str, Action)] = &[
     (EMACS_REGIONS, "C-x o", Action::NextRegion),
     (EMACS_REGIONS, "C-x C-c", Action::Quit),
     (&[Context::Conversation, EMACS], "C-c C-s", Action::StopTurn),
+    (
+        &[Context::Conversation, EMACS],
+        "C-c y",
+        Action::ImplementPlan,
+    ),
 ];
 
 /// The preset's prefix key.

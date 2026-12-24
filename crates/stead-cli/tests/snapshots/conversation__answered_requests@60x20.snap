@@ -1,0 +1,62 @@
+---
+source: crates/stead-cli/tests/conversation.rs
+---
+ ╭─ Approval ─────────────────────────────── allowed once ─╮
+ │ $ ls                                                    │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Approval ───────────────────────────── always allowed ─╮
+ │ $ ls                                                    │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Approval ───────────────────────────────────── denied ─╮
+ │ $ ls                                                    │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Approval ────────────────────────────────── withdrawn ─╮
+ │ $ ls                                                    │
+~~~ next page ~~~
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Question ─────────────────────────────────── answered ─╮
+ │ Database  Which databases should the tests use?         │
+ │ → SQLite                                                │
+ │ → Postgres                                              │
+ │                                                         │
+ │ What should the crate be called?                        │
+ │ → stead-keep                                            │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Question ──────────────── answered by Review the diff ─╮
+ │ Database  Which databases should the tests use?         │
+ │ → Postgres                                              │
+~~~ next page ~~~
+ │                                                         │
+ │ What should the crate be called?                        │
+ │ skipped                                                 │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Question ────────────────────────────────── dismissed ─╮
+ │ Database  Which databases should the tests use?         │
+ │                                                         │
+ │ What should the crate be called?                        │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Question ─────────────────────────────────── answered ─╮
+ │ Database  Which databases should the tests use?         │
+ │                                                         │
+~~~ next page ~~~
+ │ skipped                                                 │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Question ────────────────────────────────── dismissed ─╮
+ │ Database  Which databases should the tests use?         │
+ │                                                         │
+ │ What should the crate be called?                        │
+ ╰─────────────────────────────────────────────────────────╯
+
+ ╭─ Question ─────────────────────────────────── answered ─╮
+ │ Database  Which databases should the tests use?         │
+ │                                                         │
+ │ What should the crate be called?                        │
+ ╰─────────────────────────────────────────────────────────╯
