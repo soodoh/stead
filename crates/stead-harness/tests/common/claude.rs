@@ -63,10 +63,26 @@ pub fn initialize_response(request_id: &Value) -> Value {
     }})
 }
 
+/// Drains what a new adapter writes, as JSON lines: `initialize`, the settings Stead always
+/// sets, and the question what the session has cost so far.
+pub fn startup(adapter: &mut ClaudeAdapter) -> [Value; 3] {
+    let outputs = adapter.drain_outputs().into_iter();
+    let lines: Vec<Value> = outputs
+        .map(|output| match output {
+            AdapterOutput::WriteBytes(write) => {
+                assert_eq!(write.command_id, None);
+                serde_json::from_slice(&write.bytes).unwrap()
+            }
+            other => panic!("expected only writes, got {other:?}"),
+        })
+        .collect();
+    lines.try_into().expect("three writes")
+}
+
 /// An adapter that finished its handshake, with nothing left to drain.
 pub fn ready() -> ClaudeAdapter {
     let mut adapter = adapter();
-    let (_, request) = written(&mut adapter);
+    let [request, ..] = startup(&mut adapter);
     feed(&mut adapter, &[initialize_response(&request["request_id"])]);
     adapter.drain_outputs();
     adapter

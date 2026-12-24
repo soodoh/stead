@@ -58,6 +58,30 @@ All of these are **[docs]**.
 - A background Subagent can ask for approval after its parent has replied, when no Turn is running. **[T3]**
 - The message of a denied `can_use_tool` reads as an error from the tool, which Claude ignores as the user's wish, unless it is worded like Claude Code's own rejection ("The user doesn't want to proceed with this tool use…"). **[tested]** 2.1.348
 
+### Usage, limits and sessions
+
+- `result.usage` counts one Turn's tokens without its Subagents', except on `/compact` Turns and those interrupted while Claude streams its answer (`aborted_streaming`), where it is all zeros while `model_usage_since_last_result` has the counts. A Turn interrupted during a tool call (`aborted_tools`) has its counts. `modelUsage` and `total_cost_usd` include Subagents' tokens, and are running totals that `--resume` restores and `/clear` restarts. **[tested]** 2.1.348
+- `init.model`, `modelUsage` and the `applied.model` of `get_settings` name a model with its variant, such as `claude-sonnet-4-6[1m]`, while `message_start` names only `claude-sonnet-4-6`. `modelUsage` lists each variant with its own `contextWindow`, but only once it has answered. After a switch during a Turn, the next request already goes to the new model, without another `init`. A request that Claude has already sent, its retries included, stays with the old one, even if `message_start` comes after `get_settings` names the new one. **[tested]** 2.1.353, against a fake API
+- `system/status` with `status: "requesting"` comes before every request outside a Subagent. **[tested]** 2.1.348. A retry doesn't repeat it. **[tested]** 2.1.353, against a fake API
+- When the API answers an alias such as `claude-haiku-4-5` with a dated name (`claude-haiku-4-5-20251001`), `message_start` has the dated name, while `init.model` and `modelUsage` keep the alias. **[tested]** 2.1.353, against a fake API
+- `get_usage` gives the total so far in `session.total_cost_usd`. **[tested]** 2.1.348 Without `skip_behaviors`, a later message waits for its answer. **[docs]** 2.1.348
+- `rate_limit_event` comes when the account's state changes, so a second refused Turn gets none. The `assistant` message of every refused request has `api_error: "usage_limit_reached"` and `api_error_params.rate_limit_info`. **[tested]** 2.1.348, against a fake API
+- `autoContinueAtUsageLimit`, on by default in interactive sessions, waits for a usage limit to reset and goes on. **[docs]** 2.1.348. `apply_flag_settings` turns it off. **[tested]** 2.1.348
+- In print mode, an `@path` anywhere in the prompt reads that file into it, even with no tools, unless `CLAUDE_CODE_DISABLE_FILE_MENTIONS` is set. A prompt that starts with `/` is a command, even with `--disable-slash-commands`. **[tested]** 2.1.348
+- `--output-format json` reports an API error as `subtype: "success"` with `is_error: true`, and the error as `result`. **[tested]** 2.1.348
+- After `/clear`, the new session's id is on the next `init`. `conversation_reset.new_conversation_id` is another id. **[tested]** 2.1.348
+
+### Subagents and todos
+
+- A Subagent's text is forwarded only with `--forward-subagent-text`, as whole messages rather than a stream. **[tested]** 2.1.348
+- `SendMessage` to a finished Subagent sends a `task_started` that names the `SendMessage` call, while the Subagent's messages still name the first call as their parent. Both carry its task id. **[tested]** 2.1.348
+- Subagents share the session's task list. **[tested]** 2.1.348 The task list survives `--resume`. **[docs]** The task tools don't repeat the whole list except on `TaskList` (in `tool_use_result.tasks`). **[tested]** 2.1.348
+- Task ids are never used twice, so deleted tasks leave gaps in them, also after `--resume`. A task that a `TaskCreated` hook refuses uses up its id too: its `TaskCreate` fails with "TaskCreated hook feedback:". So does one whose hook the user interrupts, which looks like any other interrupted call. A `TaskCreate` with invalid input, or one that a `PreToolUse` hook refuses, uses none. **[tested]** 2.1.353, against a fake API
+- A foreground Subagent's tool results have no `tool_use_result`; a backgrounded Subagent's completed result and a stopped Subagent's rejected result do. **[tested]** 2.1.348
+- A `task_notification` without a report, such as a stopped Subagent's, has the task's description as its `summary`. **[tested]** 2.1.348
+- `TaskUpdate` of a missing task is no error: its result says "Task not found", without `is_error`. **[tested]** 2.1.348
+- Print mode on Haiku offers no todo tool unless `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, which gives the task tools, or `TodoWrite` with `CLAUDE_CODE_ENABLE_TASKS=0`. **[tested]** 2.1.348
+
 ### Permission modes, model and commands
 
 - `set_permission_mode` refuses `auto` where settings turn it off, but a `setMode` to `auto` that comes with a plan's approval is accepted unchecked. **[tested]** 2.1.348

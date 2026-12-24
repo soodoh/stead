@@ -1,63 +1,61 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Ask me two questions in one call of your question tool: which color I want (Red or Blue, one answer), and which fruits (Apple, Pear or Fig, several answers). Then reply with my answers and nothing else."}]}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000070"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"AskUserQuestion","tool_kind":"other","input":{"questions":[{"question":"Which color do you want?","header":"Color","multiSelect":false,"options":[{"label":"Red","description":"Choose red"},{"label":"Blue","description":"Choose blue"}]},{"question":"Which fruits do you want?","header":"Fruits","multiSelect":true,"options":[{"label":"Apple","description":"Choose apple"},{"label":"Pear","description":"Choose pear"},{"label":"Fig","description":"Choose fig"}]}]},"title":"AskUserQuestion"}
-{"type":"question_asked","request_id":"8cd769cb-b34c-47f7-8d28-12bd2eff1b63","call_id":"toolu_0001","questions":[{"id":"1","header":"Color","text":"Which color do you want?","options":[{"id":"1","label":"Red","description":"Choose red"},{"id":"2","label":"Blue","description":"Choose blue"}],"multi_select":false,"free_text":true,"required":false},{"id":"2","header":"Fruits","text":"Which fruits do you want?","options":[{"id":"1","label":"Apple","description":"Choose apple"},{"id":"2","label":"Pear","description":"Choose pear"},{"id":"3","label":"Fig","description":"Choose fig"}],"multi_select":true,"free_text":true,"required":false}],"blocking":true}
+{"type":"question_asked","request_id":"ebd095b6-b015-4734-94db-c841fb8f095b","call_id":"toolu_0001","questions":[{"id":"1","header":"Color","text":"Which color do you want?","options":[{"id":"1","label":"Red","description":"Choose red"},{"id":"2","label":"Blue","description":"Choose blue"}],"multi_select":false,"free_text":true,"required":false},{"id":"2","header":"Fruits","text":"Which fruits do you want?","options":[{"id":"1","label":"Apple","description":"Choose apple"},{"id":"2","label":"Pear","description":"Choose pear"},{"id":"3","label":"Fig","description":"Choose fig"}],"multi_select":true,"free_text":true,"required":false}],"blocking":true}
+{"type":"context_usage","used_tokens":2634}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000074"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"The user answered: \"Which color do you want?\"=\"Blue\", \"Which fruits do you want?\"=\"Apple, kumquat\". Read the answers carefully — they may request clarification, changes, or that you not proceed — and follow what they actually say."}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000074"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"The user answered: \"Which color do you want?\"=\"Blue\", \"Which fruits do you want?\"=\"Apple, kumquat\". Read the answers carefully — they may request clarification, changes, or that you not proceed — and follow what they actually say."}
 {"type":"reasoning_started","reasoning_id":"msg_0002:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"I'm checking whether \""}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"k"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"umquat\" f"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"its the options"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":", and"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" it"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" do"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"esn't; it re"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ads as a cust"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"om \"Other\" answer the"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" user typed."}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" The inst"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ruct"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ions say to reply with answers"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" only, so I'm"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" we"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ighing whether to fl"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ag that"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" it's not in the list, and"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" I'm leaning toward"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" just"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" reporting it"}
-{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" as given."}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"The user pic"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ked blue and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" named"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" apple and kumquat as"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" their"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" fruits, typ"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ing kumquat in"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the Other field"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":". They asked for only"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" the answers, so I'll"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":" re"}
+{"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"ply with just those."}
 {"type":"reasoning_delta","reasoning_id":"msg_0002:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000128"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000106"},"type":"reasoning_finished","reasoning_id":"msg_0002:0"}
 {"type":"assistant_message_started","message_id":"msg_0002"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":"Color: Bl"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":"ue"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":"\nFruits: Apple"}
-{"type":"assistant_text_delta","message_id":"msg_0002","delta":", kumquat"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000135"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"Color: Blue"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"\nFruits: Ap"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"ple, kumquat"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000112"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":2858}
+{"type":"context_usage","used_tokens":2858,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4307,"cache_write_tokens":808,"output_tokens":373,"model":"claude-haiku-5-5","cost":{"nanos":330970,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Now ask me with the question tool which size I want: Small or Large."}]}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000176"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"AskUserQuestion","tool_kind":"other","input":{"questions":[{"question":"Which size do you want?","header":"Size","multiSelect":false,"options":[{"label":"Small","description":"Choose small"},{"label":"Large","description":"Choose large"}]}]},"title":"AskUserQuestion"}
-{"type":"question_asked","request_id":"38a5f794-aa61-470f-854c-d72379f2e72f","call_id":"toolu_0002","questions":[{"id":"1","header":"Size","text":"Which size do you want?","options":[{"id":"1","label":"Small","description":"Choose small"},{"id":"2","label":"Large","description":"Choose large"}],"multi_select":false,"free_text":true,"required":false}],"blocking":true}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000181"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"The user did not answer the questions."}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000181"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":"The user did not answer the questions."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000153"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"AskUserQuestion","tool_kind":"other","input":{"questions":[{"question":"Which size do you want?","header":"Size","multiSelect":false,"options":[{"label":"Small","description":"Choose small"},{"label":"Large","description":"Choose large"}]}]},"title":"AskUserQuestion"}
+{"type":"question_asked","request_id":"95cfc70b-22c5-4924-b43b-a067e1c4655e","call_id":"toolu_0002","questions":[{"id":"1","header":"Size","text":"Which size do you want?","options":[{"id":"1","label":"Small","description":"Choose small"},{"id":"2","label":"Large","description":"Choose large"}],"multi_select":false,"free_text":true,"required":false}],"blocking":true}
+{"type":"context_usage","used_tokens":3009,"window_tokens":1000000}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000158"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"The user did not answer the questions."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000158"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":"The user did not answer the questions."}
 {"anchor":{"kind":"claude_uuid","value":"45902f7a-34ab-538f-a4b4-6dcd43136cf8"},"type":"user_message","command_id":"cmd-5","content":[{"type":"text","text":"Never mind the size. Reply with the word: heron"}]}
 {"type":"reasoning_started","reasoning_id":"msg_0004:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"I'm going to answ"}
-{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"er with just"}
-{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" the word \"heron,\""}
-{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" since the user said"}
-{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" never mind the"}
-{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" size and as"}
-{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"ked for that re"}
-{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"ply."}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"I'm checking the request"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":": the user w"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"ants the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" word \"heron\" as"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" the reply, which com"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"es from their own"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" turn,"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" so I'll"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" answ"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"er with that."}
 {"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000206"},"type":"reasoning_finished","reasoning_id":"msg_0004:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000187"},"type":"reasoning_finished","reasoning_id":"msg_0004:0"}
 {"type":"assistant_message_started","message_id":"msg_0004"}
-{"type":"assistant_text_delta","message_id":"msg_0004","delta":"heron"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000210"},"type":"assistant_message_finished","message_id":"msg_0004"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"he"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"ron"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000192"},"type":"assistant_message_finished","message_id":"msg_0004"}
+{"type":"context_usage","used_tokens":3166,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":8,"cache_read_tokens":5592,"cache_write_tokens":407,"output_tokens":168,"model":"claude-haiku-5-5","cost":{"nanos":191595,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}

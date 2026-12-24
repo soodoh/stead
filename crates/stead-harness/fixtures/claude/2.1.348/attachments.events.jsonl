@@ -1,26 +1,26 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Which color is the image, and which word does the PDF name? Reply with those two words only."},{"type":"attachment","attachment":{"type":"native","media_type":"image/png","block":{"source":{"data":"iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC","media_type":"image/png","type":"base64"},"type":"image"}}},{"type":"attachment","attachment":{"type":"native","media_type":"application/pdf","block":{"source":{"data":"JVBERi0xLjQKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0tpZHNbMyAwIFJdL0NvdW50IDE+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL1BhcmVudCAyIDAgUi9NZWRpYUJveFswIDAgMzAwIDIwMF0vQ29udGVudHMgNCAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YxIDUgMCBSPj4+Pj4+ZW5kb2JqCjQgMCBvYmo8PC9MZW5ndGggNDg+PnN0cmVhbQpCVCAvRjEgMjQgVGYgNDAgMTAwIFRkIChUaGUgd29yZCBpcyBoZXJvbikgVGogRVQKZW5kc3RyZWFtIGVuZG9iago1IDAgb2JqPDwvVHlwZS9Gb250L1N1YnR5cGUvVHlwZTEvQmFzZUZvbnQvSGVsdmV0aWNhPj5lbmRvYmoKdHJhaWxlcjw8L1NpemUgNi9Sb290IDEgMCBSPj4KJSVFT0Y=","media_type":"application/pdf","type":"base64"},"type":"document"}}}]}
 {"type":"reasoning_started","reasoning_id":"msg_0001:0"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" can"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" see the image is a pl"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ain red square and the PDF"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" is lab"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"eled \"heron.\""}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" The user wants just two words,"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" a color and a word, so I"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"'ll answer with \""}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"Red heron\" since"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" the image is read"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"able stra"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ight from the prompt and"}
-{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" no tool is needed."}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"I'm checking the image"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":","}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" which is a pl"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ain red square, and the PD"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"F word, \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"heron.\" The user w"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ants just"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" two"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" words in"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":" reply, so I'm sett"}
+{"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"ling on \"Red heron.\""}
 {"type":"reasoning_delta","reasoning_id":"msg_0001:0","delta":"\n\n"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000041"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000035"},"type":"reasoning_finished","reasoning_id":"msg_0001:0"}
 {"type":"assistant_message_started","message_id":"msg_0001"}
 {"type":"assistant_text_delta","message_id":"msg_0001","delta":"Red he"}
 {"type":"assistant_text_delta","message_id":"msg_0001","delta":"ron"}
-{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000046"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000040"},"type":"assistant_message_finished","message_id":"msg_0001"}
+{"type":"context_usage","used_tokens":3354}
+{"type":"context_usage","used_tokens":3354,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1100,"cache_write_tokens":2163,"output_tokens":89,"model":"claude-haiku-5-5","cost":{"nanos":326075,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
