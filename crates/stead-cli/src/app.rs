@@ -94,9 +94,9 @@ pub enum Effect {
     /// Send this request, then tell the app its id with [`App::requested`].
     Request(RequestBody),
     /// Subscribe to this, then tell the app the id with [`App::subscribed`]. A Thread log starts
-    /// at a tail window of its last [`TAIL`] items.
+    /// at a tail window of its latest items.
     Subscribe(Topic),
-    /// Load up to [`TAIL`] items from before the ones that this subscription holds.
+    /// Load a page of the items before the ones that this subscription holds.
     LoadOlder(SubscriptionId),
     /// End this subscription.
     Unsubscribe(SubscriptionId),
