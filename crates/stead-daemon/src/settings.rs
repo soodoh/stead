@@ -15,15 +15,22 @@
 //! A file is taken whole or not at all. A key Steady doesn't know is no mistake: it stays in the
 //! file, does nothing, and gives a [`Warning`]. Loading never changes the file.
 //!
-//! [`watch`] follows the file on disk, and tells features when their settings change.
+//! [`watch`] follows the file on disk, and tells features when their settings change. [`files`]
+//! writes it, for the clients whose [`requests`] change the settings. Credentials that are in the
+//! file itself go into the secret store, in [`secrets`].
 
 use std::any::{Any, TypeId, type_name};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+mod atomic;
+mod edit;
+pub mod files;
 mod load;
 mod registry;
+pub mod requests;
+pub mod secrets;
 pub mod sections;
 pub(crate) mod status;
 mod values;

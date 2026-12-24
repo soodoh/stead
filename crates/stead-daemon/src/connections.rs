@@ -27,6 +27,7 @@ use stead_protocol::thread_log::ThreadId;
 use crate::database::Database;
 use crate::random;
 use crate::session::{Requests, SteadyCore, StorageFailure};
+use crate::settings::files::SettingsFiles;
 use crate::upgrade::Upgrader;
 
 /// About how many bytes the session hands the writer at a time.
@@ -120,65 +121,65 @@ impl Drop for Registered {
     }
 }
 
+/// What every session works with.
+pub struct Context {
+    /// This Steady's build.
+    pub build: Build,
+    /// Tells the time.
+    pub clock: Clock,
+    /// The requests Steady answers.
+    pub requests: Arc<dyn Requests>,
+    /// The database.
+    pub database: Arc<Database>,
+    /// `steady.toml` and the secret store.
+    pub settings: Arc<SettingsFiles>,
+    /// The open connections, which hear of the database's commits.
+    pub connections: OpenConnections,
+    /// Replaces this Steady when a client asks for it, or is newer.
+    pub upgrader: Arc<Upgrader>,
+    /// A session ends once its client has been quiet for this long.
+    pub dead_after: Duration,
+}
+
 /// Runs a server session on each connection it is given. Dropping it closes them all, and
 /// waits until their sessions have ended.
 pub struct Sessions {
-    /// This Steady's build.
-    build: Build,
-    clock: Clock,
-    requests: Arc<dyn Requests>,
-    database: Arc<Database>,
-    connections: OpenConnections,
-    upgrader: Arc<Upgrader>,
-    dead_after: Duration,
+    context: Context,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Sessions {
-    /// Sessions over `database`, whose commits `connections` hears of. Each ends once its client
-    /// has been quiet for `dead_after`.
-    pub fn new(
-        build: Build,
-        clock: Clock,
-        requests: Arc<dyn Requests>,
-        database: Arc<Database>,
-        connections: OpenConnections,
-        upgrader: Arc<Upgrader>,
-        dead_after: Duration,
-    ) -> Self {
+    /// Runs its sessions with `context`.
+    pub fn new(context: Context) -> Self {
         Self {
-            build,
-            clock,
-            requests,
-            database,
-            connections,
-            upgrader,
-            dead_after,
+            context,
             threads: Vec::new(),
         }
     }
 
     /// Starts a session on a connection from this Steady's own user.
     pub fn start(&mut self, stream: UnixStream) -> io::Result<()> {
+        let context = &self.context;
         let config = ServerConfig {
-            environment_id: self.database.environment_id(),
-            build: self.build.clone(),
+            environment_id: context.database.environment_id(),
+            build: context.build.clone(),
             capabilities: Capabilities::new(),
             listener: Listener::Local,
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
             outbound_queue_bytes: DEFAULT_OUTBOUND_QUEUE_BYTES,
         };
         let nonce = random::nonce()?;
-        let clock = Arc::clone(&self.clock);
-        let database = Arc::clone(&self.database);
-        let requests = Arc::clone(&self.requests);
-        let build = self.build.clone();
-        let upgrader = Arc::clone(&self.upgrader);
+        let clock = Arc::clone(&context.clock);
+        let database = Arc::clone(&context.database);
+        let requests = Arc::clone(&context.requests);
+        let settings = Arc::clone(&context.settings);
+        let build = context.build.clone();
+        let upgrader = Arc::clone(&context.upgrader);
         let stream = Arc::new(stream);
         let (inputs, inbox) = mpsc::channel();
         // Registered before the session reads any log or the index, so it hears of every later
         // change.
-        let registered = self
+        let registered = context
             .connections
             .register(inputs.clone(), Arc::clone(&stream));
         let activity = Arc::new(Activity::new());
@@ -188,7 +189,7 @@ impl Sessions {
             batches,
             resume,
             activity: Arc::clone(&activity),
-            dead_after: self.dead_after,
+            dead_after: context.dead_after,
         };
         thread::Builder::new()
             .name("steady-writer".to_owned())
@@ -210,6 +211,7 @@ impl Sessions {
                 let core = SteadyCore {
                     database,
                     requests,
+                    settings,
                     failure: failure.clone(),
                     build,
                     upgrader,
@@ -231,7 +233,7 @@ impl Sessions {
 
 impl Drop for Sessions {
     fn drop(&mut self) {
-        self.connections.close_all();
+        self.context.connections.close_all();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
