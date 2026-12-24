@@ -9,17 +9,17 @@
 			"type": "resolve",
 			"resolution": {
 				"answer": {
+					"type": "answered",
 					"answers": [
 						{
-							"choices": ["postgres"],
-							"prompt_id": "1"
+							"prompt_id": "1",
+							"choices": ["postgres"]
 						},
 						{
-							"choices": [],
-							"prompt_id": "2"
+							"prompt_id": "2",
+							"choices": []
 						}
-					],
-					"type": "answered"
+					]
 				},
 				"thread_id": "01KCRT0000THREAD0000000009"
 			}
