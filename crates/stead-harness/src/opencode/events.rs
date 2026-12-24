@@ -69,7 +69,8 @@ pub(super) enum OpenTurn {
 
 /// The Turn that the run of a compaction asked for at `asked_at` had going, if it had one, going
 /// by the `messages` before its summary step: one whose step it took the request during, or that
-/// holds a prompt or report that nothing answered.
+/// holds a prompt or report that nothing answered. Not one sent during a step that failed or whose
+/// call the user turned down, as that ended its run.
 pub(super) fn open_turn_at_compaction(messages: &[Message], asked_at: i64) -> Option<OpenTurn> {
     // When the last of the prompts and reports that no step follows was made.
     let mut waiting = None;
@@ -449,8 +450,15 @@ impl Teller<'_> {
                 Body::Idle(outcome) => ended = open.then(|| outcome.clone()),
                 Body::CompactionEnd { asked_at } => {
                     ended = open.then(|| match last_step {
-                        // The user didn't stop the run that took the request during its call.
-                        Some(step) if step.takes_compaction(*asked_at) => TurnOutcome::Completed,
+                        // The user didn't stop the run that took the request during its call. With
+                        // a prompt sent since the call's step ended, this may be that prompt's run
+                        // instead, which left it unanswered.
+                        Some(step)
+                            if step.takes_compaction(*asked_at)
+                                && last_prompt(&messages[..index]) < step.completed_at =>
+                        {
+                            TurnOutcome::Completed
+                        }
                         step => outcome_of(step),
                     });
                 }

@@ -148,17 +148,17 @@ impl V1Message {
 }
 
 /// When the compaction that a 1.x summary step is of was asked for, if the user asked for it. Its
-/// run took the step on `parent`, which requests the compaction itself unless opencode does it
-/// again, or got another user message after the request. `before` is what the session holds
+/// run took the step on `parent`, which requests the compaction itself unless the run does it
+/// again, or had got another user message after the request. `before` is what the session holds
 /// before the step.
 fn asked_at(before: &[V1Message], parent: &str) -> Option<i64> {
     let parent_message = before.iter().find(|message| message.id == parent)?;
-    let request = match parent_message.request() {
+    let requesting = match parent_message.request() {
         Some(_) => parent_message,
         None => request_to_do(before, parent)?,
     };
-    let is_asked = request.request().is_some_and(|request| request.is_asked);
-    is_asked.then_some(request.created)
+    let is_asked = requesting.request().is_some_and(|request| request.is_asked);
+    is_asked.then_some(requesting.created)
 }
 
 /// The request that a 1.x run takes next when its last user message is `parent`, picked from what
@@ -440,8 +440,9 @@ impl Assistant {
         self.completed_at.is_some() && self.finish.is_none() && self.error.is_none()
     }
 
-    /// Whether its run took a compaction that was asked for at `asked_at`: one asked for before
-    /// it ended, if the run goes on once its tool calls are done.
+    /// Whether a compaction asked for at `asked_at` joined its run: one asked for before it
+    /// ended, if the run goes on once its tool calls are done. It only says so of a compaction
+    /// that wasn't done before this step.
     pub(super) fn takes_compaction(&self, asked_at: i64) -> bool {
         self.goes_on_after_its_calls() && self.completed_at.is_some_and(|end| asked_at < end)
     }

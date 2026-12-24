@@ -4822,6 +4822,15 @@ fn summary_endings()
         .chain(unwritten)
 }
 
+/// How the Turn of a prompt ends whose run ended at a compaction without answering it: a written
+/// summary doesn't complete it.
+fn left_unanswered(compaction: TurnOutcome) -> TurnOutcome {
+    match compaction {
+        TurnOutcome::Completed => TurnOutcome::Interrupted,
+        outcome => outcome,
+    }
+}
+
 #[test]
 fn a_1x_compaction_asked_for_during_a_tool_call_ends_its_turn() {
     for (finish, error, outcome) in summary_endings() {
@@ -4887,11 +4896,7 @@ fn a_1x_compaction_stopped_during_a_call_and_redone_leaves_the_next_prompt_a_tur
             set_1x_updated(&home, time);
 
             let events = home.read(&main);
-            // Written, it leaves `next` unanswered, rather than completed.
-            let again = match again {
-                TurnOutcome::Completed => TurnOutcome::Interrupted,
-                again => again,
-            };
+            let again = left_unanswered(again);
             assert_eq!(
                 prompts_by_turn(&events[before..]),
                 [vec!["first"], vec!["next"]],
@@ -4925,6 +4930,29 @@ fn a_1x_compaction_still_running_after_a_call_leaves_its_turn_open() {
     let events = home.read(&main);
     assert_eq!(outcomes(&events[before..]), []);
     assert!(is_listed_as_being_written(&home, &main));
+    check_home(&home.reader());
+}
+
+/// opencode died between the call and the compaction, which the next prompt's run then does, and
+/// ends without answering.
+#[test]
+fn a_1x_compaction_asked_for_during_a_call_but_done_for_a_later_prompt_does_not_complete_it() {
+    let home = Home::recorded(V1);
+    let (main, _) = home.main_and_child();
+    let before = home.read(&main).len();
+    let time = now();
+    ask_for_compaction_during_a_1x_call(&home, &main, time);
+    say_in_1x(&home, &main, "next", time + 100, &json!({"role": "user"}));
+    let finish = Some("stop");
+    summarize_in_1x(&home, &main, ("again", "next"), time + 101, finish, None);
+    set_1x_updated(&home, time);
+
+    let events = home.read(&main);
+    assert_eq!(
+        outcomes(&events[before..]).last(),
+        Some(&TurnOutcome::Interrupted)
+    );
+    assert!(!is_listed_as_being_written(&home, &main));
     check_home(&home.reader());
 }
 
@@ -5066,11 +5094,7 @@ fn a_1x_compaction_asked_for_after_an_unanswered_prompt_ends_its_turn() {
             set_1x_updated(&home, time);
 
             let events = home.read(&main);
-            // Nothing answered the prompt, so it isn't completed.
-            let outcome = match outcome {
-                TurnOutcome::Completed => TurnOutcome::Interrupted,
-                outcome => outcome,
-            };
+            let outcome = left_unanswered(outcome);
             assert_eq!(prompts_by_turn(&events[before..]), prompts, "{case}");
             assert_eq!(outcomes(&events[before..]).last(), Some(&outcome), "{case}");
             assert!(!is_listed_as_being_written(&home, &main), "{case}");
