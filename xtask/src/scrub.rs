@@ -9,7 +9,8 @@
 //! - **Paths, email addresses, secrets and AWS resource names** get placeholders, including
 //!   ones that Claude split across streamed fragments.
 //! - **What describes the recording machine** (command, skill, plugin and model catalogues,
-//!   the account, clocks, thinking signatures and encrypted reasoning) is blanked.
+//!   the user's settings, the account, clocks, thinking signatures and encrypted reasoning) is
+//!   blanked.
 //!
 //! A line that can't be read is an error, so nothing is written unscrubbed.
 
@@ -30,20 +31,23 @@ pub struct Literal {
     pub is_path: bool,
 }
 
-/// Members of Claude's `init` message and `initialize` answer that list what is installed or
-/// who is signed in.
+/// Members of Claude's `init` message and of its answers to `initialize` and `get_settings` that
+/// list what is installed, what the user set or who is signed in.
 const CATALOGUES: &[&str] = &[
     "account",
     "agents",
     "apiKeySource",
     "available_output_styles",
     "commands",
+    "effective",
+    "errors",
     "mcp_servers",
     "memory_paths",
     "messaging_socket_path",
     "plugins",
     "skills",
     "slash_commands",
+    "sources",
     "terminal_slash_commands",
 ];
 
@@ -460,7 +464,7 @@ fn blanked(object: &Value, path: &[String], key: &str, value: &str) -> Option<St
 }
 
 /// The model catalogue depends on the account, so one made-up entry stands for it, holding
-/// what the adapter reads: whether any model can think.
+/// what the adapter reads: whether any model can think, takes an effort level or has auto mode.
 fn one_model(models: &str) -> String {
     let models: Vec<Value> = serde_json::from_str(models).unwrap_or_default();
     if models.is_empty() {
@@ -469,7 +473,11 @@ fn one_model(models: &str) -> String {
     let thinks = models
         .iter()
         .any(|model| model["supportsAdaptiveThinking"] != false);
-    format!(r#"[{{"value":"default","supportsAdaptiveThinking":{thinks}}}]"#)
+    let any = |field: &str| models.iter().any(|model| model[field] == true);
+    let (effort, auto_mode) = (any("supportsEffort"), any("supportsAutoMode"));
+    format!(
+        r#"[{{"value":"default","supportsAdaptiveThinking":{thinks},"supportsEffort":{effort},"supportsAutoMode":{auto_mode}}}]"#
+    )
 }
 
 fn starts_a_word(text: &str, at: usize) -> bool {
@@ -708,6 +716,7 @@ mod tests {
         let lines = [
             r#"{"stdout":{"type":"system","subtype":"init","tools":["Read"],"slash_commands":["mine"],"terminal_slash_commands":["x"],"agents":["a"],"skills":["s"],"plugins":[{"name":"p"}],"mcp_servers":[{"name":"bank"}],"apiKeySource":"apiKeyHelper","memory_paths":{"auto":"/x"},"messaging_socket_path":"/tmp/cc-socks/1.sock","written_at":"2026-12-22T06:05:21.486Z"}}"#,
             r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-1","response":{"commands":[{"name":"mine"}],"agents":[{"name":"a"}],"models":[{"value":"default","supportsAdaptiveThinking":true},{"value":"proxy/secret-model"}],"account":{"organization":"Acme"},"available_output_styles":["mine"],"pid":514987}}}}"#,
+            r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-2","response":{"effective":{"env":{"BANK":"mine"}},"sources":[{"source":"userSettings","settings":{"model":"mine"}}],"applied":{"model":"claude-haiku-5-5","effort":"low"}}}}}"#,
             r#"{"stdout":{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798000000}}}"#,
             r#"{"stdout":{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm","signature":"EqMBCkYICxgC"},{"type":"redacted_thinking","data":"EmwKAhgB"}]},"timestamp":"2026-12-22T06:03:48.936Z"}}"#,
             r#"{"stdout":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqMBCkYICxgC"}}}}"#,
@@ -717,7 +726,8 @@ mod tests {
             scrubbed(&lines, &[]),
             [
                 r#"{"stdout":{"type":"system","subtype":"init","tools":["Read"],"slash_commands":[],"terminal_slash_commands":[],"agents":[],"skills":[],"plugins":[],"mcp_servers":[],"apiKeySource":"","memory_paths":{},"messaging_socket_path":"","written_at":"1970-01-01T00:00:00.000Z"}}"#,
-                r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-1","response":{"commands":[],"agents":[],"models":[{"value":"default","supportsAdaptiveThinking":true}],"account":{},"available_output_styles":[],"pid":0}}}}"#,
+                r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-1","response":{"commands":[],"agents":[],"models":[{"value":"default","supportsAdaptiveThinking":true,"supportsEffort":false,"supportsAutoMode":false}],"account":{},"available_output_styles":[],"pid":0}}}}"#,
+                r#"{"stdout":{"type":"control_response","response":{"subtype":"success","request_id":"stead-2","response":{"effective":{},"sources":[],"applied":{"model":"claude-haiku-5-5","effort":"low"}}}}}"#,
                 r#"{"stdout":{"type":"rate_limit_event","rate_limit_info":{}}}"#,
                 r#"{"stdout":{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm","signature":"signature"},{"type":"redacted_thinking","data":"redacted"}]},"timestamp":"1970-01-01T00:00:00.000Z"}}"#,
                 r#"{"stdout":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signature"}}}}"#,
@@ -769,12 +779,12 @@ mod tests {
             )
         };
         let line = answer(
-            r#"[{"value":"acme","resolvedModel":"acme-profile","supportsAdaptiveThinking":false},{"value":"b","supportsAdaptiveThinking":true}]"#,
+            r#"[{"value":"acme","resolvedModel":"acme-profile","supportsAdaptiveThinking":false},{"value":"b","supportsAdaptiveThinking":true,"supportsEffort":true}]"#,
         );
         assert_eq!(
             scrubbed(&[&line], &[]),
             [answer(
-                r#"[{"value":"default","supportsAdaptiveThinking":true}]"#
+                r#"[{"value":"default","supportsAdaptiveThinking":true,"supportsEffort":true,"supportsAutoMode":false}]"#
             )]
         );
         assert_eq!(scrubbed(&[&answer("[]")], &[]), [answer("[]")]);

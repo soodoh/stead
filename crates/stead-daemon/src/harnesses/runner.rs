@@ -25,7 +25,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use stead_harness::{Adapter, AdapterOutput, ClaudeAdapter, Command, CommandId, ExitRequest};
+use stead_harness::{
+    Adapter, AdapterOutput, ApprovalOptionKind, ClaudeAdapter, Command, CommandBody, CommandId,
+    EventKind, ExitRequest,
+};
 use stead_holder::client::{ClientError, HolderClient, HolderReader, HolderWriter};
 use stead_holder::paths::HolderId;
 use stead_holder::protocol::{HolderMessage, Signal};
@@ -546,7 +549,13 @@ impl Process {
         let mut exit_request = None;
         while let Some(output) = self.adapter.poll_output() {
             match output {
-                AdapterOutput::Event { event } => events.push(event),
+                AdapterOutput::Event { event } => {
+                    if let Some(answer) = turn_down(&event.kind) {
+                        let id = CommandId::new(random::ulid(now)?.to_string());
+                        self.adapter.handle_command(Command::new(id, answer));
+                    }
+                    events.push(event);
+                }
                 AdapterOutput::WriteBytes(write) => {
                     let command_id = match write.command_id {
                         Some(id) => {
@@ -586,5 +595,76 @@ impl Process {
             }
         };
         self.adapter.feed_output(stream, bytes);
+    }
+}
+
+/// The answer to a request that waits for the user. Nothing shows these to the user yet, so the
+/// Harness would wait forever.
+fn turn_down(event: &EventKind) -> Option<CommandBody> {
+    match event {
+        EventKind::ApprovalRequested {
+            request_id,
+            options,
+            ..
+        } => {
+            let deny = options
+                .iter()
+                .find(|option| option.kind == ApprovalOptionKind::DenyOnce)?;
+            Some(CommandBody::AnswerApproval {
+                request_id: request_id.clone(),
+                option_id: deny.id.clone(),
+                message: None,
+            })
+        }
+        EventKind::QuestionAsked { request_id, .. } => Some(CommandBody::DismissQuestion {
+            request_id: request_id.clone(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use stead_harness::NativeSessionId;
+
+    use super::*;
+
+    /// What Steady writes back when Claude asks to use `tool`.
+    fn answer_to(tool: &str, input: Value) -> Value {
+        let mut process = Process {
+            holder_id: HolderId::new("01JFQ0000000000000000000AB").unwrap(),
+            socket: PathBuf::new(),
+            adapter: ClaudeAdapter::new(NativeSessionId::new("s")),
+            cursor: 0,
+        };
+        let now = Timestamp::from_unix_millis(0).unwrap();
+        process.digest(Vec::new(), Vec::new(), now).unwrap();
+        let request = json!({"type": "control_request", "request_id": "r-1", "request": {
+            "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "t", "input": input}});
+        let record = SpooledRecord {
+            seq: 1,
+            record: Record::Output {
+                stream: OutputStream::Stdout,
+                bytes: format!("{request}\n").into_bytes(),
+            },
+        };
+        let batch = process.digest(vec![record], Vec::new(), now).unwrap();
+        assert_eq!(batch.events.len(), 1);
+        let [input] = batch.inputs.as_slice() else {
+            panic!("expected one answer, got {}", batch.inputs.len());
+        };
+        let mut answer: Value = serde_json::from_slice(&input.bytes).unwrap();
+        assert_eq!(answer["response"]["request_id"], "r-1");
+        answer["response"]["response"].take()
+    }
+
+    #[test]
+    fn a_harness_never_waits_for_a_user_who_is_not_asked() {
+        let denied = answer_to("Bash", json!({"command": "ls"}));
+        assert_eq!(denied["behavior"], "deny");
+        let questions = json!([{"question": "Which?", "options": [{"label": "A"}]}]);
+        let dismissed = answer_to("AskUserQuestion", json!({"questions": questions}));
+        assert_eq!(dismissed["updatedInput"]["answers"], json!({}));
     }
 }

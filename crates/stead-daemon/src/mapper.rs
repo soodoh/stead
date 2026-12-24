@@ -363,6 +363,12 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                 tracing::warn!(?wire_type, "unrecognized Harness message");
                 tracing::debug!(%raw, "the unrecognized Harness message");
             }
+            // Expected in every session, but nothing keeps them yet.
+            kind @ (EventKind::ModeChanged { .. }
+            | EventKind::ModelChanged { .. }
+            | EventKind::CommandsChanged { .. }) => {
+                tracing::debug!(?kind, "left out a change to the Harness session");
+            }
             kind => {
                 tracing::warn!("a Harness event with no mapping");
                 tracing::debug!(?kind, "the Harness event with no mapping");

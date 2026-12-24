@@ -3,11 +3,18 @@
 //!
 //! The wire lines are trimmed copies of what `claude -p` 2.1.348 writes.
 
+#[path = "common/claude.rs"]
+mod common;
+
 use std::path::PathBuf;
 
+use common::{
+    SESSION, adapter, assistant, events, feed, init, initialize_response, ready, replay, restart,
+    success, tool_result, unrecognized, written,
+};
 use serde_json::{Value, json};
-use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
-use stead_harness::capabilities::{Capabilities, Capability, VersionCheck};
+use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
+use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
@@ -16,17 +23,12 @@ use stead_harness::event::{
 };
 use stead_harness::launch::{HeadlessLaunchRequest, LaunchError};
 
-const SESSION: &str = "92f49b02-96ed-4b03-bedf-f4a0a01f89ec";
 /// The message uuids the adapter derives from the command ids `cmd-1` and `cmd-2`: version 5
 /// UUIDs, computed here with Python's `uuid.uuid5`.
 const PROMPT_1: &str = "bd4ad887-f4e0-5b3f-87a4-43ff72d3095e";
 const PROMPT_2: &str = "119b1ed2-8eff-5d9f-a2fc-fd9ba6660613";
 
-fn adapter() -> ClaudeAdapter {
-    ClaudeAdapter::new(NativeSessionId::new(SESSION))
-}
-
-const WIRE_FLAGS: [&str; 12] = [
+const WIRE_FLAGS: [&str; 13] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -37,8 +39,9 @@ const WIRE_FLAGS: [&str; 12] = [
     "--replay-user-messages",
     "--thinking-display",
     "summarized",
-    "--permission-mode",
-    "bypassPermissions",
+    "--permission-prompt-tool",
+    "stdio",
+    "--allow-dangerously-skip-permissions",
 ];
 
 #[test]
@@ -52,6 +55,7 @@ fn new_session_launches_print_mode_at_full_access_with_its_id_upfront() {
     assert!(spec.env.is_empty());
     assert!(spec.home_files.is_empty());
     let mut expected = WIRE_FLAGS.to_vec();
+    expected.extend(["--permission-mode", "bypassPermissions"]);
     expected.extend(["--session-id", SESSION]);
     assert_eq!(spec.args, expected);
 
@@ -66,8 +70,34 @@ fn existing_session_launches_with_resume() {
     let spec = adapter().headless_launch_spec(&request).unwrap();
 
     let mut expected = WIRE_FLAGS.to_vec();
+    expected.extend(["--permission-mode", "bypassPermissions"]);
     expected.extend(["--resume", SESSION]);
     assert_eq!(spec.args, expected);
+}
+
+#[test]
+fn a_launch_starts_at_the_requested_access_level() {
+    let levels = [
+        (AccessLevel::Supervised, "default"),
+        (AccessLevel::AutoAcceptEdits, "acceptEdits"),
+        (AccessLevel::Auto, "auto"),
+        (AccessLevel::FullAccess, "bypassPermissions"),
+    ];
+    for (level, mode) in levels {
+        let mut request = HeadlessLaunchRequest::new_session("/work").with_access_level(level);
+        // The level is Stead's to decide, so a profile's own arguments can't raise it.
+        request.profile.extra_args = vec![
+            "--permission-mode".to_owned(),
+            "bypassPermissions".to_owned(),
+        ];
+        let spec = adapter().headless_launch_spec(&request).unwrap();
+        let flag = spec
+            .args
+            .iter()
+            .rposition(|arg| arg == "--permission-mode")
+            .unwrap();
+        assert_eq!(spec.args[flag + 1], mode, "{level:?}");
+    }
 }
 
 #[test]
@@ -109,70 +139,33 @@ fn launch_rejects_a_session_id_claude_would_refuse_or_that_is_not_the_adapters()
 
 // --- Handshake and commands ---------------------------------------------------------------
 
-/// Feeds each value to `adapter` as one stdout line.
-fn feed(adapter: &mut ClaudeAdapter, lines: &[Value]) {
-    for line in lines {
-        adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
-    }
-}
-
-/// Drains the events, failing on any other output.
-fn events(adapter: &mut ClaudeAdapter) -> Vec<Event> {
-    let outputs = adapter.drain_outputs().into_iter();
-    outputs
-        .map(|output| match output {
-            AdapterOutput::Event { event } => event,
-            other => panic!("expected only events, got {other:?}"),
-        })
-        .collect()
-}
-
-/// Drains the single stdin write the adapter queued, as its command id and JSON line.
-fn written(adapter: &mut ClaudeAdapter) -> (Option<CommandId>, Value) {
-    let outputs = adapter.drain_outputs();
-    let [AdapterOutput::WriteBytes(write)] = outputs.as_slice() else {
-        panic!("expected one write, got {outputs:?}");
-    };
-    let line = write.bytes.strip_suffix(b"\n").expect("a complete line");
-    assert!(!line.contains(&b'\n'), "one message per line");
-    (
-        write.command_id.clone(),
-        serde_json::from_slice(line).unwrap(),
-    )
-}
-
-fn initialize_response(request_id: &Value) -> Value {
-    json!({"type": "control_response", "response": {
-        "subtype": "success",
-        "request_id": request_id,
-        "response": {
-            "commands": [],
-            "models": [
-                {"value": "default", "supportsAdaptiveThinking": true},
-                {"value": "small", "supportsAdaptiveThinking": false},
-            ],
-            "claude_code_version": "2.1.348",
-            "current_permission_mode": "bypassPermissions",
-        },
-    }})
-}
-
-/// An adapter that finished its handshake, with nothing left to drain.
-fn ready() -> ClaudeAdapter {
-    let mut adapter = adapter();
-    let (_, request) = written(&mut adapter);
-    feed(&mut adapter, &[initialize_response(&request["request_id"])]);
-    adapter.drain_outputs();
-    adapter
-}
-
 fn all_capabilities() -> Capabilities {
     Capabilities::from_iter([
         Capability::Streaming,
         Capability::Reasoning,
         Capability::Interrupt,
         Capability::Resume,
+        Capability::PathAttachments,
+        Capability::NativeAttachments,
+        Capability::Steer,
+        Capability::Approvals,
+        Capability::Questions,
+        Capability::SupervisedAccess,
+        Capability::AutoAcceptEditsAccess,
+        Capability::AutoAccess,
+        Capability::FullAccess,
+        Capability::PlanMode,
+        Capability::SetModel,
+        Capability::SetEffort,
     ])
+}
+
+/// The permission mode that `initialize_response` reports, as an event.
+fn at_full_access() -> Event {
+    Event::new(EventKind::ModeChanged {
+        access_level: Some(AccessLevel::FullAccess),
+        plan_mode: false,
+    })
 }
 
 fn session_started(capabilities: Capabilities) -> Event {
@@ -192,7 +185,10 @@ fn handshake_sends_initialize_and_reports_the_session() {
     assert_eq!(request["request"], json!({"subtype": "initialize"}));
 
     feed(&mut adapter, &[initialize_response(&request["request_id"])]);
-    assert_eq!(events(&mut adapter), [session_started(all_capabilities())]);
+    assert_eq!(
+        events(&mut adapter),
+        [session_started(all_capabilities()), at_full_access()]
+    );
     assert_eq!(
         adapter.tested_versions().check_str("2.1.348"),
         VersionCheck::Tested
@@ -204,13 +200,16 @@ fn live_capabilities_drop_reasoning_when_no_model_can_think() {
     let mut adapter = adapter();
     let (_, request) = written(&mut adapter);
     let mut response = initialize_response(&request["request_id"]);
-    response["response"]["response"]["models"] =
-        json!([{"value": "default", "supportsAdaptiveThinking": false}]);
+    response["response"]["response"]["models"] = json!([{"value": "default", "supportsAdaptiveThinking": false, "supportsEffort": true,
+            "supportsAutoMode": true}]);
     feed(&mut adapter, &[response]);
 
     let mut narrowed = all_capabilities();
     narrowed.remove(Capability::Reasoning);
-    assert_eq!(events(&mut adapter), [session_started(narrowed)]);
+    assert_eq!(
+        events(&mut adapter),
+        [session_started(narrowed), at_full_access()]
+    );
 }
 
 #[test]
@@ -310,16 +309,6 @@ fn interrupt_writes_a_control_request_and_consumes_its_answer() {
 
 // --- Turns --------------------------------------------------------------------------------
 
-fn init() -> Value {
-    json!({"type": "system", "subtype": "init", "session_id": SESSION, "cwd": "/work",
-        "claude_code_version": "2.1.348", "uuid": "00000000-0000-4000-8000-000000000001"})
-}
-
-fn replay(uuid: &str, content: Value) -> Value {
-    json!({"type": "user", "message": {"role": "user", "content": content}, "uuid": uuid,
-        "session_id": SESSION, "parent_tool_use_id": null, "isReplay": true})
-}
-
 /// A streaming event. Its uuid never reaches the Harness session, so it must not become an
 /// anchor.
 fn stream(event: Value) -> Value {
@@ -341,29 +330,6 @@ fn block_delta(index: u32, delta: Value) -> Value {
 
 fn block_stop(index: u32) -> Value {
     stream(json!({"type": "content_block_stop", "index": index}))
-}
-
-fn assistant(message_id: &str, uuid: &str, block: Value) -> Value {
-    json!({"type": "assistant", "message": {"id": message_id, "role": "assistant",
-        "content": [block]}, "parent_tool_use_id": null, "session_id": SESSION, "uuid": uuid})
-}
-
-fn tool_result(uuid: &str, call_id: &str, content: Value, is_error: bool) -> Value {
-    json!({"type": "user", "message": {"role": "user", "content": [
-        {"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": is_error},
-    ]}, "parent_tool_use_id": null, "session_id": SESSION, "uuid": uuid})
-}
-
-fn success() -> Value {
-    json!({"type": "result", "subtype": "success", "is_error": false, "result": "done",
-        "terminal_reason": "completed", "total_cost_usd": 0.0035318, "session_id": SESSION})
-}
-
-fn unrecognized(wire_type: &str, raw: Value) -> Event {
-    Event::new(EventKind::Unrecognized {
-        wire_type: Some(wire_type.to_owned()),
-        raw,
-    })
 }
 
 fn turn_finished(outcome: TurnOutcome) -> Event {
@@ -1020,7 +986,7 @@ fn unknown_messages_are_reported_and_the_session_goes_on() {
 }
 
 #[test]
-fn known_messages_without_an_m1_event_are_ignored() {
+fn known_messages_without_an_event_are_ignored() {
     let mut adapter = ready();
     feed(
         &mut adapter,
@@ -1034,31 +1000,6 @@ fn known_messages_without_an_m1_event_are_ignored() {
     );
     adapter.feed_output(OutputStream::Stderr, b"{\"type\":\"result\"}\n");
     assert_eq!(adapter.drain_outputs(), []);
-}
-
-#[test]
-fn a_request_from_claude_is_refused_so_it_never_waits() {
-    let mut adapter = ready();
-    let request = json!({"type": "control_request", "request_id": "r-9",
-        "request": {"subtype": "can_use_tool", "tool_name": "Bash"}});
-    feed(&mut adapter, std::slice::from_ref(&request));
-
-    let mut outputs = adapter.drain_outputs();
-    assert_eq!(
-        outputs.pop(),
-        Some(AdapterOutput::event(unrecognized(
-            "control_request",
-            request
-        )))
-    );
-    let [AdapterOutput::WriteBytes(write)] = outputs.as_slice() else {
-        panic!("expected one write, got {outputs:?}");
-    };
-    assert_eq!(write.command_id, None);
-    let answer: Value = serde_json::from_slice(&write.bytes).unwrap();
-    assert_eq!(answer["type"], "control_response");
-    assert_eq!(answer["response"]["subtype"], "error");
-    assert_eq!(answer["response"]["request_id"], "r-9");
 }
 
 #[test]
@@ -1115,12 +1056,6 @@ fn output_ending_between_turns_emits_nothing() {
 }
 
 // --- Saving and restoring -------------------------------------------------------------------
-
-/// Round-trips the adapter through the bytes Steady stores.
-fn restart(adapter: &ClaudeAdapter) -> ClaudeAdapter {
-    let bytes = adapter.save_state().unwrap().to_bytes().unwrap();
-    ClaudeAdapter::restore_state(&StateBlob::from_bytes(&bytes).unwrap()).unwrap()
-}
 
 /// Two Turns, the first interrupted while its answer is outstanding, as raw stdout records.
 /// The adapter that reads them is `interrupted_adapter`.
@@ -1232,7 +1167,10 @@ fn a_restart_keeps_the_outstanding_handshake_and_numbers_requests_onwards() {
         &mut restored,
         &[initialize_response(&initialize["request_id"])],
     );
-    assert_eq!(events(&mut restored), [session_started(all_capabilities())]);
+    assert_eq!(
+        events(&mut restored),
+        [session_started(all_capabilities()), at_full_access()]
+    );
 }
 
 #[test]

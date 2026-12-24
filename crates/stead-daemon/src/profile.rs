@@ -2,16 +2,18 @@
 
 use std::path::PathBuf;
 
+use stead_harness::AccessLevel;
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
 
 /// The slug of the implicit Claude profile, which every Thread runs under.
 pub const IMPLICIT_CLAUDE: &str = "claude";
 
 /// How the implicit Claude profile launches a Harness session in `cwd`: with `claude` from
-/// PATH, Claude's own home and nothing added. The Claude adapter runs it at full access.
+/// PATH, Claude's own home and nothing added, at full access.
 pub fn implicit_claude(cwd: PathBuf, session: HeadlessSession) -> HeadlessLaunchRequest {
     HeadlessLaunchRequest {
         session,
+        access_level: AccessLevel::FullAccess,
         ..HeadlessLaunchRequest::new_session(cwd)
     }
 }

@@ -1312,6 +1312,7 @@ impl Adapter for PiAdapter {
         &self,
         request: &HeadlessLaunchRequest,
     ) -> Result<LaunchSpec, LaunchError> {
+        request.check_access_level(&self.static_capabilities())?;
         launch::headless(&self.launched, request)
     }
 

@@ -56,10 +56,20 @@ All of these are **[docs]**.
 - Option previews are off by default. `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` turns them on, as read in the Agent SDK's code but not run. **[docs]**
 - An unanswered question is `skipped`, `replied_in_chat` or `dismissed`, but only when the session lists `ask_user_question_unanswered_v1`. **[docs]**
 - A background Subagent can ask for approval after its parent has replied, when no Turn is running. **[T3]**
+- The message of a denied `can_use_tool` reads as an error from the tool, which Claude ignores as the user's wish, unless it is worded like Claude Code's own rejection ("The user doesn't want to proceed with this tool use…"). **[tested]** 2.1.348
+
+### Permission modes, model and commands
+
+- `set_permission_mode` refuses `auto` where settings turn it off, but a `setMode` to `auto` that comes with a plan's approval is accepted unchecked. **[tested]** 2.1.348
+- `set_permission_mode` refuses `bypassPermissions` unless the launch passed `--allow-dangerously-skip-permissions`. With that flag, plan mode still asks. **[tested]** 2.1.348
+- In plan mode, the suggestions of a `can_use_tool` request can still include a broader mode. Taking it ends plan mode without an approved plan. **[tested]** 2.1.348
+- `apply_flag_settings` reports success for an effort it doesn't know, and ignores it. `get_settings` says what applies, next to all of the user's settings. **[tested]** 2.1.348
+- Skills are listed among the commands. Only the `init` that starts a Turn names which ones are skills. **[tested]** 2.1.348
 
 ### Steering and background work
 
 - `priority: "now"` with a `uuid` and `origin: {"kind": "human"}` moves a running command to the background, and Claude reads the message in the same Turn. Without the origin, it waits for the command and the Turn ends as aborted. **[tested]** 2.1.353, with a command but not a Subagent
+- `priority: "next"` is read at the next tool boundary of the running Turn, as a message without a priority is. `later` waits for the next Turn. **[tested]** 2.1.348
 - `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353
 - An interrupt leaves background commands running. `/clear` leaves them running inside the new session. **[tested]** 2.1.353
 - When a background task ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353
