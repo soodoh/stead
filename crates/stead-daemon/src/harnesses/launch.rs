@@ -1,9 +1,10 @@
 //! Launching a Thread's Harness in a holder.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -11,7 +12,8 @@ use serde_json::{Map, Value};
 use stead_harness::catalogue::Harness;
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, HomeFile, StateFile};
 use stead_harness::{
-    Anchor, Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec, NativeSessionId,
+    Anchor, AnchorKind, Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec,
+    NativeSessionId,
 };
 use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -25,6 +27,7 @@ use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, Se
 use crate::database::holders::{self, Holder, HolderKind, HolderState};
 use crate::database::{outbox, thread_log, threads, untested_notices};
 use crate::profile::{ContinuationKey, Profiles};
+use crate::settings::atomic;
 use crate::{handoff, random};
 
 /// How many times `launch` immediately re-prepares when concurrent catch-up or a Handoff changes
@@ -284,6 +287,33 @@ fn prepare(
         (Some(_), true) => session.pending_rewind.clone(),
         _ => None,
     };
+    let agy_cursors =
+        if profile.harness.id == "agy" && session.resumable && session.native_id.is_some() {
+            let last_anchor = session
+                .last_anchor
+                .clone()
+                .filter(|anchor| anchor.kind == AnchorKind::AgyStepIndex);
+            let session_index = session.index;
+            let (parent_from_log, children) = context.database.read(|connection| {
+                let mapping = harness_sessions::mapping(connection, thread_id)?;
+                let scopes: BTreeMap<_, _> = mapping
+                    .subagent_scopes()
+                    .map(|(id, scope)| (id.clone(), NativeSessionId::new(scope.as_str())))
+                    .collect();
+                thread_log::agy_step_cursors(connection, thread_id, session_index, &scopes)
+            })?;
+            let parent_cursor = match (last_anchor, parent_from_log) {
+                (Some(a), Some(b)) => {
+                    let sa = a.value.parse::<u64>().unwrap_or(0);
+                    let sb = b.value.parse::<u64>().unwrap_or(0);
+                    Some(if sa >= sb { a } else { b })
+                }
+                (a, b) => a.or(b),
+            };
+            Some((parent_cursor, children))
+        } else {
+            None
+        };
     let session = match session.native_id {
         Some(session_id) if session.resumable => HeadlessSession::Resume { session_id },
         // The Harness may have kept the id of a session it never started a Turn in, and
@@ -299,6 +329,9 @@ fn prepare(
             .for_process(holder_id, access_level);
         if let Some(anchor) = pending_rewind {
             adapter = adapter.with_pending_rewind(anchor);
+        }
+        if let Some((parent_cursor, subagent_cursors)) = agy_cursors {
+            adapter = adapter.with_agy_cursors(parent_cursor, subagent_cursors);
         }
         let capabilities = adapter.static_capabilities();
         let at_launch = adapter.launch_settings();
@@ -431,8 +464,10 @@ fn write_home_files(home_dir: &Path, files: &[HomeFile]) -> Result<(), LaunchErr
             )));
         }
         let joined = home_dir.join(&file.relative_path);
-        // Follow an existing symlink so dotfiles stays linked rather than replaced.
-        let target = fs::canonicalize(&joined).unwrap_or(joined);
+        // Follow symlinks (including dangling ones) and create missing parent directories via
+        // `settings::atomic::follow`, matching Steady's own config writes.
+        let target = atomic::follow(&joined)
+            .map_err(|err| LaunchError::InvalidRequest(format!("resolve {joined:?}: {err}")))?;
         let bytes = merged_home_file_bytes(&target, file)?;
         let expected_mode = file.mode.map(|mode| mode & 0o777);
         let unchanged = match fs::metadata(&target) {
@@ -446,42 +481,10 @@ fn write_home_files(home_dir: &Path, files: &[HomeFile]) -> Result<(), LaunchErr
         if unchanged {
             continue;
         }
-        if let Some(dir) = target.parent() {
-            fs::create_dir_all(dir)
-                .map_err(|err| LaunchError::InvalidRequest(format!("create {dir:?}: {err}")))?;
-        }
-        let temp_name = format!(
-            ".{}.{}.tmp",
-            target.file_name().and_then(OsStr::to_str).unwrap_or("home"),
-            random::uuid()
-                .map_err(|err| LaunchError::InvalidRequest(format!("generate temp name: {err}")))?
-        );
-        let unfinished = target.with_file_name(temp_name);
-        let create_mode = expected_mode.unwrap_or(0o600);
-        let write_result = (|| -> io::Result<()> {
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(create_mode)
-                .open(&unfinished)?;
-            out.write_all(&bytes)?;
-            out.sync_all()?;
-            drop(out);
-            if let Some(mode) = expected_mode {
-                fs::set_permissions(&unfinished, fs::Permissions::from_mode(mode))?;
-            }
-            fs::rename(&unfinished, &target)?;
-            if let Some(dir) = target.parent() {
-                let _ = File::open(dir).and_then(|dir| dir.sync_all());
-            }
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&unfinished);
-            return Err(LaunchError::InvalidRequest(format!(
-                "write {target:?}: {err}"
-            )));
-        }
+        let access = expected_mode.map_or(atomic::Access::Unchanged, atomic::Access::Mode);
+        atomic::prepare(&target, &bytes, access)
+            .and_then(atomic::Replacement::put_in_place)
+            .map_err(|err| LaunchError::InvalidRequest(format!("write {target:?}: {err}")))?;
     }
     Ok(())
 }
@@ -490,9 +493,20 @@ fn merged_home_file_bytes(target: &Path, file: &HomeFile) -> Result<Vec<u8>, Lau
     if file.relative_path.extension() != Some(OsStr::new("json")) {
         return Ok(file.contents.clone());
     }
+    let incoming: Value = serde_json::from_slice(&file.contents).map_err(|err| {
+        LaunchError::InvalidRequest(format!("parse incoming {:?}: {err}", file.relative_path))
+    })?;
     let existing_bytes = match fs::read(target) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut created = incoming;
+            if let Value::Object(map) = &mut created {
+                strip_null_values(map);
+                let mut text = serde_json::to_string_pretty(&created)
+                    .map_err(|err| LaunchError::InvalidRequest(err.to_string()))?;
+                text.push('\n');
+                return Ok(text.into_bytes());
+            }
             return Ok(file.contents.clone());
         }
         Err(err) => {
@@ -503,9 +517,6 @@ fn merged_home_file_bytes(target: &Path, file: &HomeFile) -> Result<Vec<u8>, Lau
     };
     let mut existing: Value = serde_json::from_slice(&existing_bytes)
         .map_err(|err| LaunchError::InvalidRequest(format!("parse {target:?}: {err}")))?;
-    let incoming: Value = serde_json::from_slice(&file.contents).map_err(|err| {
-        LaunchError::InvalidRequest(format!("parse incoming {:?}: {err}", file.relative_path))
-    })?;
     match (&mut existing, incoming) {
         (Value::Object(existing_map), Value::Object(incoming_map)) => {
             merge_json_object(existing_map, incoming_map);
@@ -520,17 +531,42 @@ fn merged_home_file_bytes(target: &Path, file: &HomeFile) -> Result<Vec<u8>, Lau
     }
 }
 
+/// RFC 7396 JSON Merge Patch for objects: `Value::Null` removes a key, and nested objects that
+/// become empty after key removal are pruned so cleared sections leave no stale wrapper behind.
 fn merge_json_object(target: &mut Map<String, Value>, incoming: Map<String, Value>) {
     for (key, value) in incoming {
         match (target.get_mut(&key), value) {
+            (_, Value::Null) => {
+                target.remove(&key);
+            }
             (Some(Value::Object(existing_child)), Value::Object(incoming_child)) => {
                 merge_json_object(existing_child, incoming_child);
+                if existing_child.is_empty() {
+                    target.remove(&key);
+                }
+            }
+            (_, Value::Object(mut incoming_child)) => {
+                strip_null_values(&mut incoming_child);
+                if !incoming_child.is_empty() {
+                    target.insert(key, Value::Object(incoming_child));
+                }
             }
             (_, new_value) => {
                 target.insert(key, new_value);
             }
         }
     }
+}
+
+fn strip_null_values(map: &mut Map<String, Value>) {
+    map.retain(|_, value| match value {
+        Value::Null => false,
+        Value::Object(child) => {
+            strip_null_values(child);
+            !child.is_empty()
+        }
+        _ => true,
+    });
 }
 
 #[cfg(test)]
@@ -641,6 +677,61 @@ mod tests {
         fs::write(&target, "{not json").unwrap();
         assert!(spawn_spec(spec, Some(&home)).is_err());
 
+        // Switching auth mode with null merge-patch keys clears stale modelProvider and emptied gcp.
+        fs::write(
+            &target,
+            r#"{"theme":"dark","modelProvider":"gemini","auth":{"type":"gemini-api-key","keep":true},"gcp":{"project":"old","location":"us"}}"#,
+        )
+        .unwrap();
+        let mut switched = LaunchSpec::new("agy", "/repo");
+        switched.home_files.push(
+            HomeFile::utf8(
+                "antigravity-cli/settings.json",
+                r#"{"modelProvider":null,"auth":{"type":"oauth-personal"},"gcp":{"project":null,"location":null}}"#,
+            )
+            .with_mode(0o600),
+        );
+        spawn_spec(switched.clone(), Some(&home)).unwrap();
+        let cleared: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(
+            cleared,
+            serde_json::json!({
+                "theme": "dark",
+                "auth": { "type": "oauth-personal", "keep": true }
+            })
+        );
+
+        // Creating a new file strips nulls cleanly.
+        let fresh_home =
+            std::env::temp_dir().join(format!("stead-home-fresh-{}", random::uuid().unwrap()));
+        spawn_spec(switched.clone(), Some(&fresh_home)).unwrap();
+        let fresh: Value = serde_json::from_str(
+            &fs::read_to_string(fresh_home.join("antigravity-cli/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fresh,
+            serde_json::json!({ "auth": { "type": "oauth-personal" } })
+        );
+
+        // Dangling symlink target is written through while preserving the symlink.
+        let linked_home =
+            std::env::temp_dir().join(format!("stead-home-link-{}", random::uuid().unwrap()));
+        let link_path = linked_home.join("antigravity-cli/settings.json");
+        let real_target = linked_home.join("real/settings.json");
+        fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+        spawn_spec(switched, Some(&linked_home)).unwrap();
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(real_target.exists());
+
         fs::remove_dir_all(&home).unwrap();
+        fs::remove_dir_all(&fresh_home).unwrap();
+        fs::remove_dir_all(&linked_home).unwrap();
     }
 }

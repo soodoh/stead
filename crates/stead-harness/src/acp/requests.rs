@@ -234,6 +234,7 @@ pub(super) fn form(params: &Value, flavor: FormFlavor) -> Result<Form, String> {
         if flavor == FormFlavor::Agy
             && let Some(number) = agy_other_index(&name)
             && !is_required
+            && question.default.is_none()
             && matches!(
                 kind,
                 FieldKind::Text {
@@ -252,7 +253,10 @@ pub(super) fn form(params: &Value, flavor: FormFlavor) -> Result<Form, String> {
         let mut other_name = None;
         let sort_key = if flavor == FormFlavor::Agy {
             if let Some(number) = agy_question_index(&name) {
-                if let Some((companion, _, _)) = other_fields.remove(&number) {
+                if !question.required
+                    && matches!(kind, FieldKind::Choice { .. } | FieldKind::Choices { .. })
+                    && let Some((companion, _, _)) = other_fields.remove(&number)
+                {
                     question.free_text = true;
                     other_name = Some(companion);
                 }

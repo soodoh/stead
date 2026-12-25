@@ -152,6 +152,21 @@ impl HarnessAdapter {
         }
     }
 
+    /// Seeds persisted per-conversation step anchors on a resumed Antigravity adapter.
+    #[must_use]
+    pub fn with_agy_cursors(
+        self,
+        parent_cursor: Option<Anchor>,
+        subagent_cursors: std::collections::BTreeMap<NativeSessionId, Anchor>,
+    ) -> Self {
+        match self {
+            Self::Agy(adapter) => Self::Agy(Box::new(
+                adapter.with_cursors(parent_cursor, subagent_cursors),
+            )),
+            other => other,
+        }
+    }
+
     /// Arms a pending Claude Rewind cut so the resumed launch passes `--resume-session-at`.
     #[must_use]
     pub fn with_pending_rewind(self, anchor: Anchor) -> Self {

@@ -362,14 +362,7 @@ impl Runner {
             {
                 let before_prompt = agenda.commands.drain(..first_prompt).collect();
                 let records = std::mem::take(&mut arrived.records);
-                self.ingest(
-                    &mut process,
-                    records,
-                    before_prompt,
-                    writer,
-                    agy_reader.as_ref(),
-                    false,
-                )?;
+                self.ingest(&mut process, records, before_prompt, writer, None, false)?;
                 progress.retry = FIRST_RETRY;
                 if arrived.disconnected {
                     return Ok(Attempt::Disconnected);
@@ -431,7 +424,7 @@ impl Runner {
                     arrived.records,
                     commands,
                     writer,
-                    agy_reader.as_ref(),
+                    agy_reader.as_ref().filter(|_| agy_poll_due),
                     only_if_changed,
                 )? {
                     IngestOutcome::Committed => progress.retry = FIRST_RETRY,

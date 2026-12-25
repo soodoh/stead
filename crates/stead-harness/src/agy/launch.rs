@@ -90,10 +90,13 @@ pub(super) fn one_shot(request: &OneShotLaunchRequest) -> Result<LaunchSpec, Lau
     let profile = &request.profile;
     let mut spec = base_spec(profile, &request.cwd);
     spec.args.extend(profile.extra_args.iter().cloned());
-    if let Some(settings) = settings_object(profile)? {
-        let json = serde_json::to_string(&Value::Object(settings))
-            .map_err(|err| LaunchError::InvalidRequest(err.to_string()))?;
-        spec.args.extend(["--settings".to_owned(), json]);
+    if let Some(mut settings) = settings_object(profile)? {
+        strip_nulls(&mut settings);
+        if !settings.is_empty() {
+            let json = serde_json::to_string(&Value::Object(settings))
+                .map_err(|err| LaunchError::InvalidRequest(err.to_string()))?;
+            spec.args.extend(["--settings".to_owned(), json]);
+        }
     }
     spec.args.extend([
         format!("-p={}", request.prompt),
@@ -151,6 +154,7 @@ fn settings_object(profile: &LaunchProfile) -> Result<Option<Map<String, Value>>
                 "type".to_owned(),
                 Value::String("oauth-personal".to_owned()),
             );
+            root.insert("modelProvider".to_owned(), Value::Null);
         }
         Some(AgyAuth::ApiKey) => {
             auth.insert(
@@ -167,6 +171,7 @@ fn settings_object(profile: &LaunchProfile) -> Result<Option<Map<String, Value>>
                 "type".to_owned(),
                 Value::String("agent-platform".to_owned()),
             );
+            root.insert("modelProvider".to_owned(), Value::Null);
         }
         Some(AgyAuth::Business) => {
             return Err(LaunchError::Unsupported(
@@ -185,32 +190,39 @@ fn settings_object(profile: &LaunchProfile) -> Result<Option<Map<String, Value>>
         root.insert("auth".to_owned(), Value::Object(auth));
     }
 
+    let project = non_empty(profile.gcp_project.as_deref());
+    let location = non_empty(profile.gcp_location.as_deref());
+    if root.is_empty() && project.is_none() && location.is_none() {
+        return Ok(None);
+    }
+    // Emit `null` for unset Stead-managed GCP keys so RFC 7396 merge clears stale values when
+    // switching auth modes or removing `gcp_project`/`gcp_location`.
     let mut gcp = Map::new();
-    if let Some(project) = profile
-        .gcp_project
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        gcp.insert("project".to_owned(), Value::String(project.to_owned()));
-    }
-    if let Some(location) = profile
-        .gcp_location
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        gcp.insert("location".to_owned(), Value::String(location.to_owned()));
-    }
-    if !gcp.is_empty() {
-        root.insert("gcp".to_owned(), Value::Object(gcp));
-    }
-    Ok((!root.is_empty()).then_some(root))
+    gcp.insert(
+        "project".to_owned(),
+        project.map_or(Value::Null, |p| Value::String(p.to_owned())),
+    );
+    gcp.insert(
+        "location".to_owned(),
+        location.map_or(Value::Null, |l| Value::String(l.to_owned())),
+    );
+    root.insert("gcp".to_owned(), Value::Object(gcp));
+    Ok(Some(root))
+}
+
+fn strip_nulls(map: &mut Map<String, Value>) {
+    map.retain(|_, value| match value {
+        Value::Null => false,
+        Value::Object(child) => {
+            strip_nulls(child);
+            !child.is_empty()
+        }
+        _ => true,
+    });
 }
 
 #[derive(Deserialize)]
 struct OneShotResult {
-    #[serde(default)]
     status: String,
     response: Option<String>,
     error: Option<String>,
@@ -218,14 +230,18 @@ struct OneShotResult {
 
 /// Extracts the generated text from `agy -p=... --output-format json` stdout.
 pub(super) fn parse_one_shot(stdout: &[u8]) -> Result<String, OutputError> {
-    let mut lines = LineBuffer::default();
-    let mut complete = lines.push(stdout);
-    complete.push(lines.take());
-    let answer = complete
-        .iter()
-        .rev()
-        .filter_map(|line| OneShotResult::deserialize(jsonl::parse(line)?).ok())
-        .next()
+    let answer = serde_json::from_slice::<OneShotResult>(stdout)
+        .ok()
+        .or_else(|| {
+            let mut lines = LineBuffer::default();
+            let mut complete = lines.push(stdout);
+            complete.push(lines.take());
+            complete
+                .iter()
+                .rev()
+                .filter_map(|line| OneShotResult::deserialize(jsonl::parse(line)?).ok())
+                .next()
+        })
         .ok_or_else(|| OutputError::Malformed("it has no JSON result".to_owned()))?;
     let response = answer.response.unwrap_or_default().trim().to_owned();
     if answer.status != "SUCCESS" {

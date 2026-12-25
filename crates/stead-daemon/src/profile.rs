@@ -272,16 +272,16 @@ impl Profiles {
                 || api_key.is_some());
         let mut home_dir =
             (settings.home.is_some() || needs_agy_settings).then(|| self.home_dir(profile));
-        if harness.id != "agy"
-            && harness.protocol == Protocol::Acp
+        if harness.protocol == Protocol::Acp
             && let Some(home) = &harness.home
+            && let Some(variable) = home.variable
             && let Some(dir) = home_dir.take()
         {
             // Generic ACP has no way of its own to tell an agent its home, so its adapter takes
-            // none. `agy` receives `--gemini-dir` and `antigravity-cli/settings.json` instead.
+            // none. Harnesses with `variable: None` (such as `agy`) receive `home_dir` directly.
             let dir = dir.into_os_string().into_string();
             let dir = dir.map_err(|_| ProfileError::RelativeHome(slug.clone()))?;
-            env.insert(home.variable.to_owned(), dir);
+            env.insert(variable.to_owned(), dir);
         }
         let own_args = harness.args.iter().map(|arg| (*arg).to_owned());
         Ok(LaunchProfile {
@@ -318,7 +318,7 @@ impl Profiles {
         }
         let user_home = PathBuf::from(self.variable(profile, "HOME").unwrap_or_default());
         match &profile.harness.home {
-            Some(home) => match self.variable(profile, home.variable) {
+            Some(home) => match home.variable.and_then(|var| self.variable(profile, var)) {
                 Some(dir) if !dir.is_empty() => dir.into(),
                 _ => user_home.join(home.default),
             },
@@ -887,6 +887,39 @@ mod tests {
         assert_eq!(
             default_launch.auth_method,
             Some(stead_harness::AgyAuth::Personal)
+        );
+
+        // `GEMINI_HOME` is ignored by agy and must not divert `home_dir` or `continuation_key`.
+        let mut with_gemini_home = scratch.profiles(
+            r#"
+            [profiles.agy-plain]
+            harness = "agy"
+
+            [profiles.agy-auth]
+            harness = "agy"
+            auth_method = "personal"
+            "#,
+        );
+        let bin = scratch.0.join("bin");
+        with_gemini_home.variables = Arc::new(move |name| match name {
+            "PATH" => Some(bin.clone().into()),
+            "HOME" => Some("/home/dev".into()),
+            "GEMINI_HOME" => Some("/custom/gemini".into()),
+            _ => None,
+        });
+        let plain = with_gemini_home.offered("agy-plain").unwrap();
+        let auth = with_gemini_home.offered("agy-auth").unwrap();
+        assert_eq!(
+            with_gemini_home.continuation_key(&plain).home_dir,
+            Path::new("/home/dev/.gemini")
+        );
+        assert_eq!(
+            with_gemini_home.continuation_key(&auth).home_dir,
+            Path::new("/home/dev/.gemini")
+        );
+        assert_eq!(
+            with_gemini_home.resolve(&auth).unwrap().home_dir,
+            Some("/home/dev/.gemini".into())
         );
     }
 

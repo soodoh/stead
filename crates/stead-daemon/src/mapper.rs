@@ -491,6 +491,12 @@ impl MappingState {
         self.accepted.values()
     }
 
+    /// The Harness scope id assigned to each Steady `SubagentId`, for seeding session-reader
+    /// cursors when resuming a Harness session.
+    pub fn subagent_scopes(&self) -> impl Iterator<Item = (&SubagentId, &SubagentScope)> {
+        self.scopes.iter().map(|(scope, id)| (id, scope))
+    }
+
     /// The state for the Thread's next Harness session, once the process of this one has ended.
     /// The messages that still wait go to that session.
     pub fn into_next_session(self) -> Self {

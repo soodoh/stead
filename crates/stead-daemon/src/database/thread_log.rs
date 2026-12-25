@@ -260,6 +260,69 @@ pub fn items_at(
     Ok(items)
 }
 
+/// The highest `agy_step_index` anchor recorded in `session_index` for each conversation:
+/// the unscoped parent session and each scoped child Subagent mapped via `scopes`.
+pub fn agy_step_cursors(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    session_index: u32,
+    scopes: &std::collections::BTreeMap<
+        stead_protocol::thread_log::SubagentId,
+        stead_harness::NativeSessionId,
+    >,
+) -> rusqlite::Result<(
+    Option<stead_harness::Anchor>,
+    std::collections::BTreeMap<stead_harness::NativeSessionId, stead_harness::Anchor>,
+)> {
+    let mut parent: Option<(u64, stead_harness::Anchor)> = None;
+    let mut children: std::collections::BTreeMap<
+        stead_harness::NativeSessionId,
+        (u64, stead_harness::Anchor),
+    > = std::collections::BTreeMap::new();
+    let mut statement = connection
+        .prepare_cached("SELECT entry FROM thread_log WHERE thread_id = ?1 ORDER BY seq")?;
+    for entry in statement.query_map([thread_id.as_str()], decode_entry)? {
+        let entry = entry?;
+        let EntryBody::Create { item } = entry.body else {
+            continue;
+        };
+        if item.session_index != session_index {
+            continue;
+        }
+        let Some(anchor) = item.anchor else {
+            continue;
+        };
+        let Ok(step) = anchor.as_str().parse::<u64>() else {
+            continue;
+        };
+        let harness_anchor = stead_harness::Anchor::agy_step_index(step.to_string());
+        match item.scope {
+            None => {
+                if parent.as_ref().is_none_or(|(best, _)| step > *best) {
+                    parent = Some((step, harness_anchor));
+                }
+            }
+            Some(scope_id) => {
+                if let Some(native_id) = scopes.get(&scope_id) {
+                    let entry = children
+                        .entry(native_id.clone())
+                        .or_insert_with(|| (step, harness_anchor.clone()));
+                    if step > entry.0 {
+                        *entry = (step, harness_anchor);
+                    }
+                }
+            }
+        }
+    }
+    Ok((
+        parent.map(|(_, anchor)| anchor),
+        children
+            .into_iter()
+            .map(|(id, (_, anchor))| (id, anchor))
+            .collect(),
+    ))
+}
+
 fn decode_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     json::get(row, 0)
 }
@@ -491,6 +554,79 @@ mod tests {
                 session_anchors(tx, &thread_id, 1)?,
                 BTreeSet::from(["u-moved".to_owned()])
             );
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_step_cursors_picks_max_numeric_step_per_conversation_in_session() {
+        use std::collections::BTreeMap;
+
+        use stead_harness::{Anchor, NativeSessionId};
+        use stead_protocol::thread_log::{HarnessAnchor, SubagentId};
+
+        let dir = std::env::temp_dir().join(format!("stead-agy-cur-{}", random::uuid().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let thread_id = ThreadId::new("t-agy");
+        let sub_a = SubagentId::new("sub-a");
+        let native_a = NativeSessionId::new("conv-a");
+        let scopes = BTreeMap::from([(sub_a.clone(), native_a.clone())]);
+        let make =
+            |id: &str, session_index: u32, scope: Option<SubagentId>, value: &str| NewEntry {
+                timestamp: Timestamp::from_unix_millis(0).unwrap(),
+                turn_id: None,
+                body: EntryBody::Create {
+                    item: Item {
+                        id: ItemId::new(id),
+                        turn_id: None,
+                        scope,
+                        session_index,
+                        anchor: Some(HarnessAnchor::new(value)),
+                        origin: Origin::Live,
+                        rewound_by: None,
+                        resolution: None,
+                        kind: ItemKind::AssistantMessage {
+                            text: "hi".to_owned(),
+                        },
+                    },
+                },
+            };
+        db.write(move |tx| {
+            threads::create(
+                tx,
+                &Thread {
+                    id: thread_id.clone(),
+                    project_id: None,
+                    cwd: "/".to_owned(),
+                    title: None,
+                    state: ThreadState::Idle,
+                    profile: "agy".to_owned(),
+                    model: None,
+                    effort: None,
+                    access_level: AccessLevel::FullAccess,
+                    plan_mode: false,
+                    parent: None,
+                },
+            )?;
+            append(tx, &thread_id, make("p-9", 1, None, "9"))?;
+            append(tx, &thread_id, make("p-10", 1, None, "10"))?;
+            append(tx, &thread_id, make("p-old", 0, None, "99"))?;
+            append(tx, &thread_id, make("p-non-numeric", 1, None, "step-500"))?;
+            append(tx, &thread_id, make("c-2", 1, Some(sub_a.clone()), "2"))?;
+            append(tx, &thread_id, make("c-12", 1, Some(sub_a), "12"))?;
+            let (parent, children) = agy_step_cursors(tx, &thread_id, 1, &scopes)?;
+            assert_eq!(parent, Some(Anchor::agy_step_index("10")));
+            assert_eq!(children.get(&native_a), Some(&Anchor::agy_step_index("12")));
             Ok(())
         })
         .unwrap();

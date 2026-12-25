@@ -253,7 +253,8 @@ fn headless_launch_writes_settings_and_env_without_exposing_api_key_in_json() {
         "API key must go in GEMINI_API_KEY env, never settings.json"
     );
 
-    // Personal and AgentPlatform auth methods write the expected auth.type values.
+    // Personal and AgentPlatform auth methods write the expected auth.type values and clear
+    // modelProvider + unset gcp keys via `null` so RFC 7396 merge removes stale settings.
     for (auth, expected) in [
         (AgyAuth::Personal, "oauth-personal"),
         (AgyAuth::AgentPlatform, "agent-platform"),
@@ -264,6 +265,8 @@ fn headless_launch_writes_settings_and_env_without_exposing_api_key_in_json() {
         let spec = adapter.headless_launch_spec(&req).unwrap();
         let json: Value = serde_json::from_slice(&spec.home_files[0].contents).unwrap();
         assert_eq!(json["auth"]["type"], expected);
+        assert_eq!(json["modelProvider"], Value::Null);
+        assert_eq!(json["gcp"], json!({ "project": null, "location": null }));
     }
 
     // `business` auth is unsupported in agy 1.5-1.6.
@@ -554,6 +557,146 @@ fn steer_sends_second_prompt_and_keeps_turn_open_until_both_finish() {
             outcome: TurnOutcome::Completed
         }
     )));
+
+    // 1. Prompt 1 returns early end_turn with usage before any session/update while steer is open.
+    adapter.handle_command(Command::prompt_text(CommandId::new("u1"), "Immediate"));
+    let uw1 = drain_writes(&mut adapter);
+    adapter.handle_command(Command::new(
+        CommandId::new("u2"),
+        CommandBody::Steer {
+            content: vec![ContentBlock::text("Follow")],
+        },
+    ));
+    let uw2 = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": uw1[0]["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 4, "outputTokens": 2, "totalTokens": 6 }
+            }
+        }),
+    );
+    let u_mid = drain_events(&mut adapter);
+    let turn_pos = u_mid
+        .iter()
+        .position(|e| matches!(e.kind, EventKind::TurnStarted { .. }))
+        .expect("TurnStarted before UserMessage");
+    let msg_pos = u_mid
+        .iter()
+        .position(|e| matches!(e.kind, EventKind::UserMessage { .. }))
+        .expect("UserMessage");
+    assert!(turn_pos < msg_pos);
+    // 2. Interrupt then refuse steer -> closes as Interrupted (not Completed) and keeps prompt 1 usage.
+    adapter.handle_command(Command::new(CommandId::new("ui"), CommandBody::Interrupt));
+    let _ = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": uw2[0]["id"],
+            "error": { "code": -32800, "message": "cancelled" }
+        }),
+    );
+    let u_end = drain_events(&mut adapter);
+    assert!(u_end.iter().any(|e| matches!(
+        e.kind,
+        EventKind::TurnUsage {
+            input_tokens: 4,
+            output_tokens: 2,
+            ..
+        }
+    )));
+    assert!(u_end.iter().any(|e| matches!(
+        e.kind,
+        EventKind::TurnFinished {
+            outcome: TurnOutcome::Interrupted
+        }
+    )));
+
+    // 3. Single agy prompt completing immediately with usage and no session/update preserves usage.
+    adapter.handle_command(Command::prompt_text(CommandId::new("solo"), "Instant"));
+    let sw = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": sw[0]["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 9, "outputTokens": 5, "totalTokens": 14 }
+            }
+        }),
+    );
+    let solo_events = drain_events(&mut adapter);
+    assert!(solo_events.iter().any(|e| matches!(
+        e.kind,
+        EventKind::TurnUsage {
+            input_tokens: 9,
+            output_tokens: 5,
+            ..
+        }
+    )));
+
+    // 4. Prompt 1 refused after starting output while steer is open, then steer also refused -> closes Turn.
+    adapter.handle_command(Command::prompt_text(
+        CommandId::new("r1"),
+        "Fail after start",
+    ));
+    let rw1 = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Partial" },
+                    "messageId": "step-9"
+                }
+            }
+        }),
+    );
+    let _ = drain_events(&mut adapter);
+    adapter.handle_command(Command::new(
+        CommandId::new("r2"),
+        CommandBody::Steer {
+            content: vec![ContentBlock::text("Also fails")],
+        },
+    ));
+    let rw2 = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": rw1[0]["id"],
+            "error": { "code": -32000, "message": "boom" }
+        }),
+    );
+    assert!(
+        !drain_events(&mut adapter)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnFinished { .. }))
+    );
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": rw2[0]["id"],
+            "error": { "code": -32000, "message": "still boom" }
+        }),
+    );
+    let double_refusal = drain_events(&mut adapter);
+    assert!(double_refusal.iter().any(|e| matches!(
+        e.kind,
+        EventKind::TurnFinished {
+            outcome: TurnOutcome::Failed { .. }
+        }
+    )));
 }
 
 #[test]
@@ -628,6 +771,43 @@ fn promptless_activity_opens_harness_turn_and_ends_at_next_usage_update() {
             outcome: TurnOutcome::Completed
         }
     )));
+
+    // Interrupting a promptless wake Turn ends it as Interrupted on the next usage_update.
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Wake again" },
+                    "messageId": "step-6"
+                }
+            }
+        }),
+    );
+    let _ = drain_events(&mut adapter);
+    adapter.handle_command(Command::new(CommandId::new("wi"), CommandBody::Interrupt));
+    let _ = drain_writes(&mut adapter);
+    feed_json(
+        &mut adapter,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": { "sessionUpdate": "usage_update", "used": 80, "size": 100000 }
+            }
+        }),
+    );
+    assert!(drain_events(&mut adapter).iter().any(|e| matches!(
+        e.kind,
+        EventKind::TurnFinished {
+            outcome: TurnOutcome::Interrupted
+        }
+    )));
 }
 
 #[test]
@@ -656,8 +836,15 @@ fn agy_form_pairs_qn_with_qn_other_and_sorts_numerically() {
                         "q1_other": { "type": "string", "title": "Other" },
                         "q3": { "type": "string", "title": "Three?", "oneOf": [{ "const": "1", "title": "Yes" }] },
                         "q3_other": { "type": "string", "title": "Other", "minLength": 2 },
+                        "q4": { "type": "string", "title": "Four?", "oneOf": [{ "const": "1", "title": "Yes" }] },
+                        "q4_other": { "type": "string", "title": "Other" },
+                        "q5": { "type": "string", "title": "Five?" },
+                        "q5_other": { "type": "string", "title": "Other" },
+                        "q6": { "type": "string", "title": "Six?", "oneOf": [{ "const": "1", "title": "Yes" }] },
+                        "q6_other": { "type": "string", "title": "Other", "default": "fallback" },
                         "q99_other": { "type": "string", "title": "Orphan" }
-                    }
+                    },
+                    "required": ["q4"]
                 }
             }
         }),
@@ -675,7 +862,23 @@ fn agy_form_pairs_qn_with_qn_other_and_sorts_numerically() {
         })
         .unwrap();
     let ids: Vec<&str> = questions.iter().map(|q| q.id.as_str()).collect();
-    assert_eq!(ids, ["q1", "q2", "q3", "q3_other", "q10", "q99_other"]);
+    assert_eq!(
+        ids,
+        [
+            "q1",
+            "q2",
+            "q3",
+            "q3_other",
+            "q4",
+            "q4_other",
+            "q5",
+            "q5_other",
+            "q6",
+            "q6_other",
+            "q10",
+            "q99_other"
+        ]
+    );
     assert_eq!(questions[0].header.as_deref(), Some("One?"));
     assert_eq!(questions[0].text, "Three questions.");
     assert!(questions[0].free_text);
@@ -685,7 +888,15 @@ fn agy_form_pairs_qn_with_qn_other_and_sorts_numerically() {
         !questions[2].free_text,
         "constrained q3_other must stay standalone"
     );
-    assert!(questions[4].free_text);
+    assert!(
+        !questions[4].free_text,
+        "required q4 must not fold q4_other into free_text"
+    );
+    assert!(
+        !questions[8].free_text,
+        "defaulted q6_other must stay standalone"
+    );
+    assert!(questions[10].free_text);
 
     adapter.handle_command(Command::new(
         CommandId::new("c2"),
@@ -713,6 +924,36 @@ fn agy_form_pairs_qn_with_qn_other_and_sorts_numerically() {
                     text: Some("ok".to_owned()),
                 },
                 QuestionAnswer {
+                    question_id: QuestionId::new("q4"),
+                    selected: vec![OptionId::new("1")],
+                    text: None,
+                },
+                QuestionAnswer {
+                    question_id: QuestionId::new("q4_other"),
+                    selected: Vec::new(),
+                    text: None,
+                },
+                QuestionAnswer {
+                    question_id: QuestionId::new("q5"),
+                    selected: Vec::new(),
+                    text: Some("text-only".to_owned()),
+                },
+                QuestionAnswer {
+                    question_id: QuestionId::new("q5_other"),
+                    selected: Vec::new(),
+                    text: None,
+                },
+                QuestionAnswer {
+                    question_id: QuestionId::new("q6"),
+                    selected: vec![OptionId::new("1")],
+                    text: None,
+                },
+                QuestionAnswer {
+                    question_id: QuestionId::new("q6_other"),
+                    selected: Vec::new(),
+                    text: None,
+                },
+                QuestionAnswer {
                     question_id: QuestionId::new("q10"),
                     selected: Vec::new(),
                     text: Some("free only".to_owned()),
@@ -736,6 +977,9 @@ fn agy_form_pairs_qn_with_qn_other_and_sorts_numerically() {
                 "q2": ["1", "2"],
                 "q3": "1",
                 "q3_other": "ok",
+                "q4": "1",
+                "q5": "text-only",
+                "q6": "1",
                 "q10_other": "free only"
             }
         })
@@ -784,6 +1028,20 @@ fn one_shot_and_usage_probe_specs_and_parsers() {
         adapter.parse_one_shot(br#"{"status":"SUCCESS","response":"  Short Title \n"}"#),
         Ok("Short Title".to_owned())
     );
+    assert_eq!(
+        adapter.parse_one_shot(b"{\n  \"status\": \"SUCCESS\",\n  \"response\": \"Pretty\"\n}\n"),
+        Ok("Pretty".to_owned())
+    );
+    assert_eq!(
+        adapter.parse_one_shot(
+            b"{\"status\":\"SUCCESS\",\"response\":\"Title\"}\n{\"note\":\"ignored\"}\n"
+        ),
+        Ok("Title".to_owned())
+    );
+    assert!(matches!(
+        adapter.parse_one_shot(b"{}"),
+        Err(OutputError::Malformed(_))
+    ));
     assert!(matches!(
         adapter.parse_one_shot(br#"{"status":"ERROR","error":"auth failed"}"#),
         Err(OutputError::Failed(msg)) if msg == "auth failed"
@@ -883,23 +1141,35 @@ fn child_work_polls_subagents_with_per_child_anchors_and_survives_restore() {
 
     let mut adapter = AgyAdapter::new(
         Path::new("/work"),
-        HeadlessSession::Resume { session_id: parent },
+        HeadlessSession::Resume {
+            session_id: parent.clone(),
+        },
     )
     .unwrap()
     .with_access_level(AccessLevel::FullAccess);
 
     let first = adapter.poll_child_work(&reader).unwrap();
     assert!(!first.is_empty());
+    let child_events: Vec<_> = first.iter().filter(|e| e.scope.is_some()).collect();
+    assert!(!child_events.is_empty());
     assert!(
-        first
+        child_events
             .iter()
             .all(|e| e.scope == Some(SubagentScope::new(child.as_str()))),
         "all child events must carry the child's own SubagentScope"
     );
-    assert!(!first.iter().any(|e| matches!(
+    assert!(!child_events.iter().any(|e| matches!(
         e.kind,
         EventKind::TurnStarted { .. } | EventKind::TurnFinished { .. }
     )));
+    assert!(
+        first.iter().any(|e| e.scope.is_none()
+            && matches!(
+                &e.kind,
+                EventKind::SubagentFinished { subagent, .. } if subagent.as_str() == child.as_str()
+            )),
+        "parent transcript SubagentFinished must be surfaced live"
+    );
     assert_eq!(
         adapter.subagent_cursor(&child).map(|a| a.kind),
         Some(AnchorKind::AgyStepIndex)
@@ -910,6 +1180,76 @@ fn child_work_polls_subagents_with_per_child_anchors_and_survives_restore() {
     let mut restored = AgyAdapter::restore_state(&blob).unwrap();
     assert_eq!(restored.tracked_subagents(), vec![child.clone()]);
     assert!(restored.poll_child_work(&reader).unwrap().is_empty());
+
+    // A fresh resumed adapter seeded via `with_cursors` emits no duplicates either.
+    let mut seeded = AgyAdapter::new(
+        Path::new("/work"),
+        HeadlessSession::Resume {
+            session_id: parent.clone(),
+        },
+    )
+    .unwrap()
+    .with_cursors(
+        Some(Anchor::agy_step_index("999")),
+        [(
+            child.clone(),
+            adapter.subagent_cursor(&child).unwrap().clone(),
+        )]
+        .into(),
+    );
+    assert!(seeded.poll_child_work(&reader).unwrap().is_empty());
+
+    // Staging prevents losing child A's events when child B fails to decode.
+    let bad_child = NativeSessionId::new("00000000-0000-4000-8000-000000000099");
+    let bad_path = fixture
+        .path()
+        .join("brain")
+        .join(bad_child.as_str())
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+    std::fs::write(&bad_path, "{not valid json\n").unwrap();
+    let child_transcript = fixture.transcript(child.as_str());
+    let mut text = std::fs::read_to_string(&child_transcript).unwrap();
+    text.push_str(
+        r#"{"step_index":99,"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-20T18:05:09Z","content":"New step."}"#,
+    );
+    text.push('\n');
+    std::fs::write(&child_transcript, text).unwrap();
+    let mut staged = AgyAdapter::new(
+        Path::new("/work"),
+        HeadlessSession::Resume { session_id: parent },
+    )
+    .unwrap()
+    .with_cursors(
+        Some(Anchor::agy_step_index("999")),
+        [
+            (
+                child.clone(),
+                adapter.subagent_cursor(&child).unwrap().clone(),
+            ),
+            (bad_child.clone(), Anchor::agy_step_index("0")),
+        ]
+        .into(),
+    );
+    let partial = staged.poll_child_work(&reader).unwrap();
+    assert!(
+        partial
+            .iter()
+            .any(|e| e.scope == Some(SubagentScope::new(child.as_str())))
+    );
+    assert_eq!(
+        staged.subagent_cursor(&child),
+        Some(&Anchor::agy_step_index("99"))
+    );
+    assert_eq!(
+        staged.subagent_cursor(&bad_child),
+        Some(&Anchor::agy_step_index("0"))
+    );
+    assert!(staged.poll_child_work(&reader).is_err());
+    assert_eq!(
+        staged.subagent_cursor(&bad_child),
+        Some(&Anchor::agy_step_index("0"))
+    );
 
     // Live invoke_subagent result also registers the child subagent and emits SubagentStarted.
     let (mut live, _) = open_session("1.6.4", None, "parent-live");
@@ -1027,4 +1367,131 @@ fn child_work_polls_subagents_with_per_child_anchors_and_survives_restore() {
             NativeSessionId::new("child-live-2"),
         ]
     );
+
+    // `manage_subagents` kill emits Stopped once; `send_message` resumes tracking for a later kill.
+    feed_json(
+        &mut live,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "parent-live",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-kill",
+                    "name": "manage_subagents",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "title": "Kill child",
+                    "rawInput": { "Action": "kill", "ConversationIds": ["child-live"] }
+                }
+            }
+        }),
+    );
+    feed_json(
+        &mut live,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "parent-live",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-kill",
+                    "status": "completed",
+                    "rawOutput": { "output": "Killed." }
+                }
+            }
+        }),
+    );
+    assert!(drain_events(&mut live).iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SubagentFinished {
+            subagent,
+            outcome: stead_harness::event::SubagentOutcome::Stopped,
+            ..
+        } if subagent.as_str() == "child-live"
+    )));
+    feed_json(
+        &mut live,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "parent-live",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-send",
+                    "name": "send_message",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "title": "Resume child",
+                    "rawInput": { "Recipient": "child-live", "Message": "Continue" }
+                }
+            }
+        }),
+    );
+    feed_json(
+        &mut live,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "parent-live",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-send",
+                    "status": "completed",
+                    "rawOutput": { "output": "Sent." }
+                }
+            }
+        }),
+    );
+    feed_json(
+        &mut live,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "parent-live",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-kill-all",
+                    "name": "manage_subagents",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "title": "Kill all",
+                    "rawInput": { "Action": "kill_all" }
+                }
+            }
+        }),
+    );
+    feed_json(
+        &mut live,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "parent-live",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-kill-all",
+                    "status": "completed",
+                    "rawOutput": { "output": "Killed all." }
+                }
+            }
+        }),
+    );
+    let stopped_ids: Vec<_> = drain_events(&mut live)
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EventKind::SubagentFinished {
+                subagent,
+                outcome: stead_harness::event::SubagentOutcome::Stopped,
+                ..
+            } => Some(subagent.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped_ids, ["child-live", "child-live-2"]);
 }

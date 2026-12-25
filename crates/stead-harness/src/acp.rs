@@ -1375,18 +1375,31 @@ impl AcpAdapter {
                 if keep_turn_open {
                     // On agy, sending a steer makes agy answer the first `session/prompt` with
                     // `end_turn` immediately while its running command continues.
+                    if !self.turn_active {
+                        self.start_turn();
+                    }
                     if let Some(prompt) = unreported {
                         self.report_prompt(prompt, None);
                     }
                     if let Some(usage) = usage {
                         self.meter.report(usage);
                     }
-                    self.deferred_turn_outcome.get_or_insert(outcome);
-                } else if self.flavor == Flavor::Agy
-                    && let Some(usage) = usage
-                {
+                    if self.deferred_turn_outcome.is_none() || outcome == TurnOutcome::Interrupted {
+                        self.deferred_turn_outcome = Some(outcome);
+                    }
+                } else if self.flavor == Flavor::Agy {
+                    if !self.turn_active {
+                        self.start_turn();
+                    }
                     // Sum with any earlier prompt's usage when a steer kept the Turn open.
-                    self.meter.report(usage);
+                    if let Some(usage) = usage {
+                        self.meter.report(usage);
+                    }
+                    let outcome = if self.interrupted {
+                        TurnOutcome::Interrupted
+                    } else {
+                        outcome
+                    };
                     self.finish_prompt(unreported, outcome, None);
                 } else {
                     self.finish_prompt(unreported, outcome, usage);
@@ -1394,18 +1407,37 @@ impl AcpAdapter {
             }
             (PromptAnswer::Refused(outcome), protocol) => {
                 self.cursors.name_prompt(command_id.as_str(), None);
+                let refused_interrupted = self.interrupted || outcome == TurnOutcome::Interrupted;
                 match unreported {
                     // The agent did nothing about it, so a running Turn is another prompt's.
                     Some(prompt) => {
                         self.settle_untaken(prompt, outcome);
                         if !keep_turn_open && let Some(deferred) = self.deferred_turn_outcome.take()
                         {
-                            self.finish_prompt(None, deferred, None);
+                            let final_outcome = if refused_interrupted {
+                                TurnOutcome::Interrupted
+                            } else {
+                                deferred
+                            };
+                            self.finish_prompt(None, final_outcome, None);
                         }
                     }
                     None if protocol == Protocol::V1 && !keep_turn_open => {
-                        let outcome = self.deferred_turn_outcome.take().unwrap_or(outcome);
-                        self.finish_prompt(None, outcome, None);
+                        let deferred = self.deferred_turn_outcome.take();
+                        let final_outcome =
+                            if refused_interrupted || deferred == Some(TurnOutcome::Interrupted) {
+                                TurnOutcome::Interrupted
+                            } else {
+                                deferred.unwrap_or(outcome)
+                            };
+                        self.finish_prompt(None, final_outcome, None);
+                    }
+                    None if protocol == Protocol::V1
+                        && keep_turn_open
+                        && (self.deferred_turn_outcome.is_none()
+                            || outcome == TurnOutcome::Interrupted) =>
+                    {
+                        self.deferred_turn_outcome = Some(outcome);
                     }
                     None => {}
                 }
@@ -1767,7 +1799,12 @@ impl AcpAdapter {
                     && self.in_flight.is_empty()
                     && self.requests.is_empty()
                 {
-                    self.finish_turn(Ending::unspecified(TurnOutcome::Completed, None));
+                    let outcome = if self.interrupted {
+                        TurnOutcome::Interrupted
+                    } else {
+                        TurnOutcome::Completed
+                    };
+                    self.finish_turn(Ending::unspecified(outcome, None));
                 }
             }
             Update::TokenUsage(usage) => {

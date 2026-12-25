@@ -84,7 +84,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## agy (Antigravity)
 
 - **Source:** none is public. `google-antigravity/antigravity-cli` on GitHub holds the changelog, a README and examples, and `agy changelog` prints the changes.
-- **Record:** there is no recorder. The fixtures are [made up](../../crates/stead-harness/fixtures/agy/README.md).
+- **Record:** there is no automated recorder. `1.6.1/` session fixtures are [made up](../../crates/stead-harness/fixtures/agy/README.md); `1.6.4/` ACP wire fixtures are recorded offline against a local fake Gemini SSE server with no account or credentials.
 
 ## ACP
 
