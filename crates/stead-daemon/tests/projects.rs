@@ -5,16 +5,20 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use common::claude::{FakeClaude, Follower, says};
 use common::process::Scratch;
 use common::{Home, next_event, outcome, wait_for};
 use serde_json::json;
 use stead_client::{Client, ClientEvent};
+use stead_daemon::database::holders::{self, Holder, HolderKind, HolderState};
 use stead_daemon::database::{Database, MIGRATIONS, projects as db_projects};
 use stead_daemon::projects::git::{
     CloneSpec, ResolveError, clone as git_clone, normalize_remote_url, parse_clone_source,
@@ -23,12 +27,14 @@ use stead_daemon::projects::git::{
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_fake_harness::{Action, Scenario};
+use stead_holder::paths::{HolderId, HolderPaths};
 use stead_protocol::environment_index::{IndexChange, IndexRecords};
 use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId};
 use stead_protocol::request::{
     ErrorCode, MAX_TITLE_LEN, Outcome, RequestBody, RequestError, ResponseBody,
 };
 use stead_protocol::thread::{AccessLevel, Thread};
+use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, UuidV7};
 
 /// A scratch directory of real git repositories that cleans up on drop.
@@ -201,6 +207,7 @@ fn remote_url_prefers_upstream_then_origin_and_normalizes_all_formats() {
         ),
         ("file:///tmp/origin.git", "file:///tmp/origin"),
         ("/tmp/origin.git", "file:///tmp/origin"),
+        ("FILE:///tmp/origin.git", "file:///tmp/origin"),
         ("/srv/日本", "file:///srv/日本"),
     ] {
         assert_eq!(
@@ -289,6 +296,7 @@ fn clone_source_parses_urls_and_owner_repo_and_rejects_unsafe_inputs() {
         "owner/repo with space",
         "owner/日本",
         "https://github.com/",
+        "ssh://-oProxyCommand=evil/repo",
         "ext::/bin/sh/repo",
         "fd::17/repo",
         "git@[::1]::/repo",
@@ -300,7 +308,7 @@ fn clone_source_parses_urls_and_owner_repo_and_rejects_unsafe_inputs() {
     let origin = repos.init("origin-repo");
     let dest = repos.path("cloned-repo");
     let url = format!("file://{}", origin.display());
-    git_clone(&url, &dest, None, "request", "attempt").unwrap();
+    git_clone(&url, &dest, None, "request", "attempt", &|| false).unwrap();
     assert_eq!(
         resolve_repo(&dest).unwrap(),
         fs::canonicalize(&dest).unwrap().to_str().unwrap()
@@ -312,6 +320,36 @@ fn options(home: &Home) -> Options {
         requests: Arc::new(SteadyRequests),
         ..home.options()
     }
+}
+
+/// The database of a Steady that isn't running.
+fn open_database(home: &Home) -> Database {
+    let paths = home.paths();
+    Database::open(
+        &paths.database(),
+        &paths.progress_note(),
+        MIGRATIONS,
+        Timestamp::from_unix_millis(1).unwrap(),
+        |_| (),
+    )
+    .unwrap()
+}
+
+/// Deletes a Project with its Threads, as a Steady that crashes right after it commits that.
+fn delete_project(home: &Home, project: &Project) {
+    let id = project.id.clone();
+    let now = Timestamp::from_unix_millis(1).unwrap();
+    let deleted = open_database(home)
+        .write(move |tx| db_projects::delete_with_threads(tx, &id, now))
+        .unwrap();
+    assert_eq!(deleted, Some(1));
+}
+
+/// The holders that the Steady on `home`, which isn't running, knows of for a Thread.
+fn holders_of(home: &Home, thread_id: &ThreadId) -> Vec<Holder> {
+    open_database(home)
+        .read(|connection| holders::of_thread(connection, thread_id))
+        .unwrap()
 }
 
 fn configure(home: &Home, text: &str) {
@@ -809,6 +847,78 @@ fn a_slow_project_clone_leaves_its_connection_and_other_requests_running() {
 }
 
 #[test]
+fn a_steady_that_stops_ends_its_clones_and_the_next_one_clones_again() {
+    let repos = TempRepos::new();
+    let origin = repos.init("slow");
+    let gate = repos.path("gate");
+    let home = Home::new();
+    gate_ssh_clones(&home.paths().config.parent().unwrap().join("user"), &gate);
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let cloning = client.request(RequestBody::ProjectClone {
+        source: format!("elsewhere:{}", origin.display()),
+        destination: Some(repos.path("cloned").to_str().unwrap().to_owned()),
+        title: None,
+    });
+    let unfinished = || {
+        let mut entries = fs::read_dir(&repos.root).unwrap();
+        entries.any(|entry| {
+            let name = entry.unwrap().file_name();
+            name.to_string_lossy().starts_with(".cloned.")
+        })
+    };
+    wait_for("the clone to start", || unfinished().then_some(()));
+
+    // The gate stays shut, so the clone would never end by itself.
+    let stopping = thread::spawn(move || drop(steady));
+    wait_for("Steady to stop", || stopping.is_finished().then_some(()));
+    assert!(!unfinished());
+
+    // The client sends the request again, because it never got an answer.
+    let _steady = home.start(options(&home));
+    fs::write(&gate, "").unwrap();
+    let cloned = outcome(&client, cloning);
+    assert!(
+        matches!(cloned, Outcome::Result(ResponseBody::ProjectCloned { .. })),
+        "{cloned:?}"
+    );
+}
+
+#[test]
+fn a_project_move_that_the_database_fails_leaves_the_overrides_where_they_were() {
+    let repos = TempRepos::new();
+    let old = repos.init("old");
+    let new = repos.init("new");
+    let home = Home::new();
+    let settings = format!("[projects.\"{}\".archive]\nafter_days = 3\n", old.display());
+    configure(&home, &settings);
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let project = add_project(&client, &old, None);
+    drop((client, steady));
+    open_database(&home)
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER broken BEFORE UPDATE OF path ON projects
+                 BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+            )
+        })
+        .unwrap();
+
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    client.request(RequestBody::ProjectMove {
+        project_id: project.id,
+        path: new.to_str().unwrap().to_owned(),
+    });
+    // A failure of the database drops the connection.
+    while !matches!(next_event(&client), ClientEvent::Disconnected) {}
+    drop((client, steady));
+    let text = fs::read_to_string(home.paths().config.join("steady.toml")).unwrap();
+    assert_eq!(text, settings);
+}
+
+#[test]
 fn project_rename_and_move_update_database_index_and_settings_overrides() {
     let repos = TempRepos::new();
     let repo_a = repos.init("repo-a");
@@ -1268,26 +1378,78 @@ fn a_harness_that_outlives_the_delete_of_its_thread_is_stopped_by_the_next_stead
     assert_eq!(home.holder_sockets().len(), 1);
 
     // A Steady that crashes right after it commits the delete.
-    let paths = home.paths();
-    let now = Timestamp::from_unix_millis(1).unwrap();
-    let database = Database::open(
-        &paths.database(),
-        &paths.progress_note(),
-        MIGRATIONS,
-        now,
-        |_| (),
-    )
-    .unwrap();
-    let deleted = database
-        .write(move |tx| db_projects::delete_with_threads(tx, &project.id, now))
-        .unwrap();
-    assert_eq!(deleted, Some(1));
-    drop(database);
-
+    delete_project(&home, &project);
     let _steady = home.start(options(&home));
     wait_for("the deleted Thread's holder to stop", || {
         home.holder_sockets().is_empty().then_some(())
     });
+}
+
+#[test]
+fn a_deleted_threads_holder_that_was_killed_leaves_nothing_behind() {
+    let repos = TempRepos::new();
+    let repo = repos.init("doomed");
+    let home = Home::new();
+    let scenario =
+        Scenario::claude().with_turn(says("Working").with_action(Action::wait_for_interrupt()));
+    FakeClaude::install(&home, &scenario);
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let project = add_project(&client, &repo, None);
+    let thread = create_thread(&client, &repo);
+    let running = Follower::follow(home.connect().0, thread.id.clone());
+    running.send("Start");
+    running.wait_for_text("Working");
+    drop((running, client, steady));
+    delete_project(&home, &project);
+    let holder = holders_of(&home, &thread.id).pop().unwrap();
+    let pid = holder.pid.unwrap().to_string();
+    let killed = Command::new("kill").args(["-KILL", &pid]).status().unwrap();
+    assert!(killed.success());
+    wait_for("the holder to go", || {
+        UnixStream::connect(&holder.paths.socket).err()
+    });
+    assert_eq!(home.holder_sockets().len(), 1);
+
+    let steady = home.start(options(&home));
+    wait_for("the stale files to go", || {
+        (home.holder_sockets().is_empty() && home.spools().is_empty()).then_some(())
+    });
+    drop(steady);
+    assert_eq!(holders_of(&home, &thread.id), []);
+}
+
+#[test]
+fn a_deleted_threads_holder_that_was_still_starting_is_waited_for() {
+    let home = Home::new();
+    let deleted = ThreadId::new("01HF7YAT00DELETED000000001");
+    let id = HolderId::new("starting").unwrap();
+    let paths = home.paths();
+    paths.prepare().unwrap();
+    let holder = Holder {
+        id: id.clone(),
+        kind: HolderKind::Pipe,
+        thread_id: deleted.clone(),
+        paths: HolderPaths::from_dirs(&paths.runtime, &paths.state, &id),
+        pid: None,
+        protocol_version: None,
+        state: HolderState::Spawning,
+        cursor: 0,
+    };
+    let socket = holder.paths.socket.clone();
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    open_database(&home)
+        .write(move |tx| holders::insert(tx, &holder))
+        .unwrap();
+
+    let steady = home.start(options(&home));
+    thread::sleep(Duration::from_millis(100));
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    wait_for("Steady to reach the holder", || listener.accept().ok());
+    // It didn't answer, so it may still run, and stays known.
+    drop(steady);
+    assert_eq!(holders_of(&home, &deleted).len(), 1);
 }
 
 #[test]

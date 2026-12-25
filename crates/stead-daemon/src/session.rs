@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use rusqlite::Connection;
@@ -176,47 +176,59 @@ impl StorageFailure {
     }
 }
 
-/// The requests a session has begun and doesn't wait for, each on a thread of its own. Dropping
-/// it waits for them.
-pub struct BegunRequests {
-    answer: Arc<dyn Fn(u64, rusqlite::Result<Outcome>) + Send + Sync>,
-    threads: Vec<JoinHandle<()>>,
-}
+/// The threads of the requests that sessions have begun. A request goes on when its connection is
+/// gone, so that the client finds the outcome when it asks again.
+#[derive(Clone, Default)]
+pub struct RequestThreads(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
-impl BegunRequests {
-    /// Passes the id and the outcome of each request to `answer`.
-    pub fn new(answer: impl Fn(u64, rusqlite::Result<Outcome>) + Send + Sync + 'static) -> Self {
-        Self {
-            answer: Arc::new(answer),
-            threads: Vec::new(),
+impl RequestThreads {
+    /// Waits until every request is done. No session may begin one any more.
+    pub fn join(&self) {
+        for thread in self.lock().drain(..) {
+            let _ = thread.join();
         }
     }
 
-    fn begin(
-        &mut self,
-        id: u64,
-        apply: impl FnOnce() -> rusqlite::Result<Outcome> + Send + 'static,
-    ) {
-        self.threads.retain(|thread| !thread.is_finished());
+    fn lock(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Begins the requests that a session doesn't wait for, each on a thread of its own.
+pub struct BegunRequests {
+    answer: Arc<dyn Fn(u64, rusqlite::Result<Outcome>) + Send + Sync>,
+    threads: RequestThreads,
+}
+
+impl BegunRequests {
+    /// Passes the id and the outcome of each request to `answer`, and leaves its thread to
+    /// `threads`.
+    pub fn new(
+        threads: RequestThreads,
+        answer: impl Fn(u64, rusqlite::Result<Outcome>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            answer: Arc::new(answer),
+            threads,
+        }
+    }
+
+    fn begin(&self, id: u64, apply: impl FnOnce() -> rusqlite::Result<Outcome> + Send + 'static) {
         let answer = Arc::clone(&self.answer);
         let thread = thread::Builder::new()
             .name("steady-request".to_owned())
             .spawn(move || answer(id, apply()));
         match thread {
-            Ok(thread) => self.threads.push(thread),
+            Ok(thread) => {
+                let mut threads = self.threads.lock();
+                threads.retain(|thread| !thread.is_finished());
+                threads.push(thread);
+            }
             // The connection then drops, and the client sends the request again.
             Err(error) => (self.answer)(
                 id,
                 Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
             ),
-        }
-    }
-}
-
-impl Drop for BegunRequests {
-    fn drop(&mut self) {
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
         }
     }
 }
@@ -268,7 +280,8 @@ impl RequestHandler for SteadyCore {
         key: DedupeKey,
         now: Timestamp,
     ) -> Option<RequestBody> {
-        if !projects::is_slow(&body) {
+        // `handle_request` refuses it once the database has failed, as it may just have.
+        if self.failure.happened() || !projects::is_slow(&body) {
             return Some(body);
         }
         let projects = self.projects.clone();

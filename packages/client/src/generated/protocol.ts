@@ -1156,7 +1156,7 @@ items: Array<Item>,
  */
 has_older: boolean, } | { "type": "terminal_resized" } | { "type": "thread_created", 
 /**
- * The new Thread. Boxed so every response isn't sized for a `Thread`.
+ * The new Thread.
  */
 thread: Thread, } | { "type": "thread_list", 
 /**
@@ -1168,7 +1168,7 @@ threads: Array<Thread>, } | { "type": "thread_sent",
  */
 item_id: ItemId, } | { "type": "thread_interrupt_requested" } | { "type": "thread_options_set", 
 /**
- * The Thread as it is now. Boxed so every response isn't sized for a `Thread`.
+ * The Thread as it is now.
  */
 thread: Thread, } | { "type": "thread_fresh_session_started" } | { "type": "thread_marked_read" } | { "type": "subagent_stop_requested" } | { "type": "subagent_background_requested" } | { "type": "subagent_steer_requested" } | { "type": "settings_schema", 
 /**

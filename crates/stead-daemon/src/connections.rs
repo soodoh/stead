@@ -29,7 +29,7 @@ use crate::database::Database;
 use crate::profile::ProfileSource;
 use crate::projects::ProjectContext;
 use crate::random;
-use crate::session::{BegunRequests, Requests, SteadyCore, StorageFailure};
+use crate::session::{BegunRequests, RequestThreads, Requests, SteadyCore, StorageFailure};
 use crate::settings::files::SettingsFiles;
 use crate::upgrade::Upgrader;
 
@@ -154,6 +154,8 @@ pub struct Context {
 /// waits until their sessions have ended.
 pub struct Sessions {
     context: Context,
+    /// The requests that go on without their sessions.
+    begun: RequestThreads,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -162,6 +164,7 @@ impl Sessions {
     pub fn new(context: Context) -> Self {
         Self {
             context,
+            begun: RequestThreads::default(),
             threads: Vec::new(),
         }
     }
@@ -183,6 +186,7 @@ impl Sessions {
         let requests = Arc::clone(&context.requests);
         let settings = Arc::clone(&context.settings);
         let projects = context.projects.clone();
+        let begun = self.begun.clone();
         let profiles = context.profiles.clone();
         let build = context.build.clone();
         let upgrader = Arc::clone(&context.upgrader);
@@ -225,7 +229,7 @@ impl Sessions {
                     requests,
                     settings,
                     projects,
-                    begun: BegunRequests::new(move |id, outcome| {
+                    begun: BegunRequests::new(begun, move |id, outcome| {
                         // It fails only when the session has ended.
                         let _ = answers.send(Input::Answered(id, outcome));
                     }),
@@ -252,9 +256,12 @@ impl Sessions {
 impl Drop for Sessions {
     fn drop(&mut self) {
         self.context.connections.close_all();
+        // Only once no client can take the outcome of a clone that is cut short for its answer.
+        self.context.projects.clones.stop();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        self.begun.join();
     }
 }
 

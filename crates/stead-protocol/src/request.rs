@@ -521,7 +521,8 @@ pub enum ResponseBody {
     TerminalResized,
     /// The answer to [`RequestBody::ThreadCreate`].
     ThreadCreated {
-        /// The new Thread. Boxed so every response isn't sized for a `Thread`.
+        /// The new Thread.
+        // Boxed, so that not every response is as large as a Thread.
         thread: Box<Thread>,
     },
     /// The answer to [`RequestBody::ThreadList`].
@@ -538,7 +539,8 @@ pub enum ResponseBody {
     ThreadInterruptRequested,
     /// The answer to [`RequestBody::ThreadSetOptions`].
     ThreadOptionsSet {
-        /// The Thread as it is now. Boxed so every response isn't sized for a `Thread`.
+        /// The Thread as it is now.
+        // Boxed, so that not every response is as large as a Thread.
         thread: Box<Thread>,
     },
     /// The answer to [`RequestBody::ThreadFreshSession`].

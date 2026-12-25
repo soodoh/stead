@@ -101,15 +101,6 @@ impl SettingsFiles {
         self.registry.load(text, &projects)
     }
 
-    /// Loads `text` as `steady.toml`, matching overrides against `projects`.
-    pub(super) fn load_with_projects(
-        &self,
-        text: &str,
-        projects: &BTreeSet<String>,
-    ) -> Result<Settings, SettingsError> {
-        self.registry.load(text, projects)
-    }
-
     fn read(&self) -> Result<Vec<u8>, RequestError> {
         match fs::read(&self.path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
@@ -152,14 +143,13 @@ impl Changing<'_> {
     }
 
     /// Rewrites `[projects."<from>"]` overrides in `steady.toml` to `[projects."<to>"]` via
-    /// compare-and-swap, validating against `projects`. Returns `Ok(None)` without touching the
-    /// file when `steady.toml` has no overrides for `from`.
+    /// compare-and-swap. Returns `Ok(None)` without touching the file when `steady.toml` has no
+    /// overrides for `from`.
     pub fn rename_project(
         &self,
         base: &SettingsRevision,
         from: &str,
         to: &str,
-        projects: &BTreeSet<String>,
     ) -> Result<Option<SettingsRevision>, RequestError> {
         let old = self.read_at(base)?;
         let text = std::str::from_utf8(&old).map_err(|error| RequestError {
@@ -169,7 +159,7 @@ impl Changing<'_> {
         let Some(new) = self.files.registry.rename_project(text, from, to)? else {
             return Ok(None);
         };
-        self.write_with_projects(&old, new, projects).map(Some)
+        self.write(&old, new).map(Some)
     }
 
     /// The secret store.
@@ -204,22 +194,11 @@ impl Changing<'_> {
 
     /// Makes `new` the file in place of `old`, if it is good.
     fn write(&self, old: &[u8], new: String) -> Result<SettingsRevision, RequestError> {
-        let projects = self.files.projects();
-        self.write_with_projects(old, new, &projects)
-    }
-
-    /// Makes `new` the file in place of `old`, validating against `projects`.
-    fn write_with_projects(
-        &self,
-        old: &[u8],
-        new: String,
-        projects: &BTreeSet<String>,
-    ) -> Result<SettingsRevision, RequestError> {
         if new.len() > MAX_SETTINGS_LEN {
             let message = format!("steady.toml can't be longer than {MAX_SETTINGS_LEN} bytes");
             return Err(SettingsError::new(None, &message).into());
         }
-        self.files.load_with_projects(&new, projects)?;
+        self.files.load(&new)?;
         let extracted = self.store_secrets_of(&new).map_err(|error| RequestError {
             code: ErrorCode::SecretStoreFailed,
             message: format!("a credential can't go into the secret store: {error}"),

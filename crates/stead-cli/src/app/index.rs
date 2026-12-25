@@ -251,11 +251,11 @@ impl Index {
     }
 
     fn add(&mut self, thread: Thread, project_id: Option<String>, empty: bool) {
-        let project_id = project_id.or_else(|| {
-            thread
-                .project_id
-                .map(|project_id| project_id.as_str().to_owned())
-        });
+        // Steady knows better than the paths do, which don't show whose a git worktree is.
+        let project_id = thread
+            .project_id
+            .map(|project_id| project_id.as_str().to_owned())
+            .or(project_id);
         let record = ThreadRecord {
             cwd: thread.cwd,
             title: thread.title,

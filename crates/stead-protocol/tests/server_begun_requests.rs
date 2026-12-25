@@ -50,6 +50,21 @@ fn later_requests_are_answered_while_a_begun_one_is_under_way() {
 }
 
 #[test]
+fn only_a_request_that_is_under_way_is_answered() {
+    let mut session = open_session(Steady::default(), DEFAULT_OUTBOUND_QUEUE_BYTES);
+    send(&mut session, a_slow_request(7));
+    let removed = || Outcome::Result(ResponseBody::ProjectRemoved);
+    session.answer_later(8, removed());
+    assert_eq!(drain(&mut session), []);
+    assert!(session.owes_answers());
+
+    session.answer_later(7, removed());
+    drain(&mut session);
+    session.answer_later(7, removed());
+    assert_eq!(drain(&mut session), []);
+}
+
+#[test]
 fn a_begun_request_is_not_answered_once_the_session_has_closed() {
     let mut session = open_session(Steady::default(), DEFAULT_OUTBOUND_QUEUE_BYTES);
     send(&mut session, a_slow_request(7));

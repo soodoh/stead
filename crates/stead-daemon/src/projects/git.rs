@@ -5,9 +5,12 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 /// Ambient git variables that could redirect `git -C <dir>` away from `<dir>`.
 const STRIPPED_GIT_ENV: &[&str] = &[
@@ -23,6 +26,9 @@ const STRIPPED_GIT_ENV: &[&str] = &[
 
 /// Maximum length of a `git clone` failure message returned to clients.
 const MAX_CLONE_ERROR_LEN: usize = 512;
+
+/// How often a clone looks whether it is done, or to be cut short.
+const CLONE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Why a directory could not be resolved to a git repository.
 #[derive(Debug)]
@@ -181,15 +187,15 @@ pub fn normalize_remote_url(raw: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(rest) = trimmed.strip_prefix("file://") {
-        return normalize_file_url(rest);
-    }
     if trimmed.starts_with('/') {
         return normalize_file_url(trimmed);
     }
 
     if let Some((scheme, rest)) = split_scheme(trimmed) {
         let scheme = scheme.to_ascii_lowercase();
+        if scheme == "file" {
+            return normalize_file_url(rest);
+        }
         let rest = strip_query_and_fragment(rest);
         let (authority, path) = rest.split_once('/')?;
         let host_port = strip_userinfo(authority);
@@ -245,7 +251,8 @@ pub fn parse_clone_source(raw: &str) -> Option<CloneSpec> {
             strip_query_and_fragment(rest)
         } else {
             let (authority, path) = strip_query_and_fragment(rest).split_once('/')?;
-            if strip_userinfo(authority).is_empty() {
+            let host = strip_userinfo(authority);
+            if host.is_empty() || host.starts_with('-') {
                 return None;
             }
             path
@@ -297,13 +304,15 @@ pub fn parse_clone_source(raw: &str) -> Option<CloneSpec> {
 ///
 /// The clone goes to a hidden directory beside `destination` first, named after `attempt_of` and
 /// `attempt`, so that `destination` only ever holds a whole clone. What earlier attempts of the
-/// same `attempt_of` left when Steady crashed is removed.
+/// same `attempt_of` left when Steady crashed is removed. The clone is cut short once
+/// `is_stopping`.
 pub fn clone(
     url: &str,
     destination: &Path,
     home: Option<&OsStr>,
     attempt_of: &str,
     attempt: &str,
+    is_stopping: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
         return Err("the destination isn't the path of a directory".to_owned());
@@ -315,7 +324,7 @@ pub fn clone(
         }
     }
     let unfinished = parent.join(format!("{prefix}{attempt}"));
-    let cloned = run_clone(url, &unfinished, home)
+    let cloned = run_clone(url, &unfinished, home, is_stopping)
         .map_err(|reason| {
             reason.replace(
                 &*unfinished.to_string_lossy(),
@@ -338,23 +347,58 @@ pub fn clone(
     cloned
 }
 
-fn run_clone(url: &str, destination: &Path, home: Option<&OsStr>) -> Result<(), String> {
-    let output = git_command(home)
+fn run_clone(
+    url: &str,
+    destination: &Path,
+    home: Option<&OsStr>,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let mut command = git_command(home);
+    command
         // Gives up on an HTTP server that sends nothing for 5 minutes.
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
         .env("GIT_HTTP_LOW_SPEED_TIME", "300")
         .args(["-c", "protocol.ext.allow=never", "clone", "--"])
         .arg(url)
         .arg(destination)
-        .output()
-        .map_err(|error| format!("cannot run `git clone`: {error}"))?;
-    if output.status.success() {
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: the closure runs in the forked child before exec and calls only `setsid`, which is
+    // async-signal-safe.
+    unsafe {
+        // The process group is for `kill_group`. Without a terminal, ssh fails where it would ask.
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let failed = |error: io::Error| format!("cannot run `git clone`: {error}");
+    let mut git = command.spawn().map_err(failed)?;
+    let mut pipe = git.stderr.take().expect("it is piped");
+    let reading = thread::spawn(move || {
+        let mut stderr = Vec::new();
+        let _ = pipe.read_to_end(&mut stderr);
+        stderr
+    });
+    let status = loop {
+        if let Some(status) = git.try_wait().map_err(failed)? {
+            break status;
+        }
+        if is_stopping() {
+            kill_group(&git);
+            let _ = git.wait();
+            return Err("Steady is stopping".to_owned());
+        }
+        thread::sleep(CLONE_POLL_INTERVAL);
+    };
+    let stderr = reading.join().unwrap_or_default();
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&stderr);
     let reason = redact_credentials(stderr.trim());
     if reason.is_empty() {
-        return Err(format!("`git clone` failed with {}", output.status));
+        return Err(format!("`git clone` failed with {status}"));
     }
     let mut message = reason.replace('\n', "; ");
     if message.len() > MAX_CLONE_ERROR_LEN {
@@ -362,6 +406,17 @@ fn run_clone(url: &str, destination: &Path, home: Option<&OsStr>) -> Result<(), 
         message.push('…');
     }
     Err(format!("`git clone` failed: {message}"))
+}
+
+/// Kills `leader`, which leads its process group and hasn't been waited for, with all its group,
+/// such as the `ssh` that git runs.
+fn kill_group(leader: &Child) {
+    let group = libc::pid_t::try_from(leader.id()).expect("a process id fits");
+    // SAFETY: `kill` takes no pointers, and no other group can have the id of a process that
+    // hasn't been waited for.
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
 }
 
 fn git_command(home: Option<&OsStr>) -> Command {

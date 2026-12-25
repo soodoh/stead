@@ -491,8 +491,9 @@ pub struct ServerSession<S> {
     behind: VecDeque<SubscriptionId>,
     /// How many [`TerminalViewId`]s the session has given out.
     view_ids: u64,
-    /// How many requests Steady core [has begun](RequestHandler::begin_request) and not answered.
-    begun: usize,
+    /// The ids of the requests that Steady core [has begun](RequestHandler::begin_request) and not
+    /// answered. A client can use an id twice.
+    begun: Vec<u64>,
 }
 
 impl<S> ServerSession<S>
@@ -524,7 +525,7 @@ where
             subscriptions: BTreeMap::new(),
             behind: VecDeque::new(),
             view_ids: 0,
-            begun: 0,
+            begun: Vec::new(),
         };
         session.send(ControlFrame::ServerHello(server_hello));
         session
@@ -577,9 +578,13 @@ where
     }
 
     /// Answers the request with this `id`, which Steady core
-    /// [began](RequestHandler::begin_request) before.
+    /// [began](RequestHandler::begin_request) before. It does nothing when no such request is
+    /// under way.
     pub fn answer_later(&mut self, id: u64, outcome: Outcome) {
-        self.begun -= 1;
+        let Some(at) = self.begun.iter().position(|begun| *begun == id) else {
+            return;
+        };
+        self.begun.swap_remove(at);
         if self.state != State::Closed {
             self.respond(id, outcome);
         }
@@ -588,7 +593,7 @@ where
     /// Whether the client is still owed the answer to a request that Steady core
     /// [began](RequestHandler::begin_request).
     pub fn owes_answers(&self) -> bool {
-        self.begun > 0 && self.state != State::Closed
+        !self.begun.is_empty() && self.state != State::Closed
     }
 
     /// Tells the session that the log of `thread_id` has changed: entries were appended, or
@@ -734,7 +739,7 @@ where
             body => match self.dedupe_or_hand_over(id, principal, client_request_id, body, now) {
                 Some(outcome) => outcome,
                 None => {
-                    self.begun += 1;
+                    self.begun.push(id);
                     return;
                 }
             },

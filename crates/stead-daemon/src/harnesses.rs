@@ -228,7 +228,17 @@ impl Supervisor {
 
     /// Ends the holders whose exit the last Steady committed and may not have acknowledged.
     fn end_exited(&self) -> rusqlite::Result<()> {
-        for holder in self.context.database.read(holders::exited)? {
+        let (exited, deleted) = self.context.database.read(|connection| {
+            Ok((
+                holders::exited(connection)?,
+                holders::deleted_threads(connection)?,
+            ))
+        })?;
+        for holder in exited {
+            // `end_deleted` ends these.
+            if deleted.contains(&holder.thread_id) {
+                continue;
+            }
             // A holder takes its socket along once its exit is acknowledged.
             if holder.paths.socket.exists()
                 && let Err(error) = runner::acknowledge_exit(&holder.paths.socket, holder.cursor)
@@ -310,10 +320,7 @@ impl Supervisor {
 /// Ends every holder of a deleted Thread, whose runner has ended, and forgets it.
 fn end_holders(database: &Database, thread_id: &ThreadId) -> rusqlite::Result<()> {
     for holder in database.read(|connection| holders::of_thread(connection, thread_id))? {
-        // A holder takes its socket along when it ends.
-        if holder.paths.socket.exists()
-            && let Err(error) = runner::stop_holder(&holder.paths.socket)
-        {
+        if let Err(error) = runner::end_holder(&holder) {
             tracing::warn!(holder_id = %holder.id, %error, "cannot stop a deleted Thread's holder");
             continue;
         }

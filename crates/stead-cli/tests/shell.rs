@@ -15,6 +15,7 @@ use stead_cli::app::Exit;
 use stead_cli::config::{ClientState, ProjectKey, View};
 use stead_client::ClientEvent;
 use stead_protocol::environment_index::{IndexChange, IndexRecord};
+use stead_protocol::project::ProjectId;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::{Cursor, Epoch, Stream};
 use stead_protocol::thread::ThreadState;
@@ -1032,6 +1033,31 @@ fn a_new_thread_opened_from_the_index_before_the_answer_gets_its_text() {
     driver.wait_for(is_response);
     assert!(header(&driver).contains("stead / Created"));
     assert_shows(&driver, "› Hello ");
+}
+
+/// Steady knows which Project a git worktree belongs to, wherever it is.
+#[test]
+fn a_new_thread_goes_to_the_project_that_steady_says_it_is_in() {
+    let steady = a_busy_steady();
+    steady.append_thread_log(&ThreadId::new("created"), []);
+    steady.respond_with(|body, _| {
+        let RequestBody::ThreadCreate { cwd, .. } = body else {
+            return None;
+        };
+        let mut thread = fake_steady::a_thread("created", cwd, None, ThreadState::Idle);
+        thread.project_id = Some(ProjectId::new("blog"));
+        Some(Outcome::Result(ResponseBody::ThreadCreated {
+            thread: Box::new(thread),
+        }))
+    });
+    let mut driver = open(&steady);
+    driver.key(alt('n'));
+    driver.wait_for(is_response);
+    assert!(
+        header(&driver).contains("blog / New thread"),
+        "{}",
+        driver.screen()
+    );
 }
 
 #[test]

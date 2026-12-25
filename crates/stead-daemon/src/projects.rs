@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -60,9 +61,20 @@ pub struct ProjectContext {
 pub struct Clones {
     under_way: Mutex<HashSet<DedupeKey>>,
     ended: Condvar,
+    stopping: AtomicBool,
 }
 
 impl Clones {
+    /// Cuts short every clone, those that begin later too, because Steady is stopping. None
+    /// records its outcome, so the client's next try clones again.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     fn begin(&self, key: DedupeKey) -> Cloning<'_> {
         let under_way = self
             .under_way
@@ -436,10 +448,23 @@ fn clone_project(
             check_vacant(&target, &known)?;
             let home = (ctx.profiles.variables)("HOME");
             let request = key.client_request_id.to_string();
-            git::clone(&url, &target, home.as_deref(), &request, &attempt)
-                .map_err(|reason| refusal(ErrorCode::CloneFailed, reason))?;
+            let is_stopping = || ctx.clones.is_stopping();
+            git::clone(
+                &url,
+                &target,
+                home.as_deref(),
+                &request,
+                &attempt,
+                &is_stopping,
+            )
+            .map_err(|reason| refusal(ErrorCode::CloneFailed, reason))?;
             prepare_existing_repo(&target.to_string_lossy())
         });
+    if let Err(error) = &cloned
+        && ctx.clones.is_stopping()
+    {
+        return Ok(Outcome::Error(error.clone()));
+    }
 
     let outcome = ctx.database.write(move |tx| {
         dedupe::once(tx, &key, now, |tx| {
@@ -505,9 +530,11 @@ fn clone_target(
 /// has its repository there, even if that is missing now. It makes the directory `target` goes in.
 fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<(), RequestError> {
     let failed = |message: String| refusal(ErrorCode::CloneFailed, message);
-    let parent = target
-        .parent()
-        .ok_or_else(|| failed("the destination can't be `/`".to_owned()))?;
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(failed(
+            "the destination isn't the path of a directory".to_owned(),
+        ));
+    };
     fs::create_dir_all(parent).map_err(|error| {
         failed(format!(
             "cannot create clone directory `{}`: {error}",
@@ -516,17 +543,15 @@ fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<(), RequestEr
     })?;
     let parent = fs::canonicalize(parent)
         .map_err(|error| failed(format!("cannot read `{}`: {error}", parent.display())))?;
-    let path = match target.file_name() {
-        Some(name) => parent.join(name),
-        None => parent,
-    };
+    let path = parent.join(name);
     if path.to_str().is_some_and(|path| known.contains(path)) {
         return Err(refusal(
             ErrorCode::ProjectExists,
             format!("a Project already exists at `{}`", path.display()),
         ));
     }
-    if target.exists() {
+    // A link that leads nowhere is something too.
+    if target.symlink_metadata().is_ok() {
         return Err(failed(format!(
             "destination `{}` already exists",
             target.display()
@@ -595,16 +620,13 @@ fn move_project(
 
     let mut rewrote_settings = None;
     if prepared.path != old_project.path {
-        let mut next_projects = ctx.database.read(db_projects::paths)?;
-        next_projects.remove(&old_project.path);
-        next_projects.insert(prepared.path.clone());
         let mut last_error = None;
         for _ in 0..MOVE_CAS_ATTEMPTS {
             let rewrite = ctx.settings.text().and_then(|(base, text)| {
                 if text.is_empty() {
                     Ok(None)
                 } else {
-                    files.rename_project(&base, &old_project.path, &prepared.path, &next_projects)
+                    files.rename_project(&base, &old_project.path, &prepared.path)
                 }
             });
             match rewrite {
@@ -629,7 +651,7 @@ fn move_project(
 
     let new_path = prepared.path.clone();
     let new_remote = prepared.remote_url.clone();
-    let outcome = ctx.database.write(move |tx| {
+    let moved = ctx.database.write(move |tx| {
         dedupe::once(tx, &key, now, |tx| {
             if let Some(other) = db_projects::by_path(tx, &new_path)?
                 && other.id != project_id
@@ -641,20 +663,22 @@ fn move_project(
                 None => Ok(unknown_project()),
             }
         })
-    })?;
+    });
 
-    if !matches!(outcome, Outcome::Result(ResponseBody::ProjectMoved { .. }))
-        && let Some(revision) = rewrote_settings
+    // Also when the database failed, which leaves the Project where it was.
+    if !matches!(
+        moved,
+        Ok(Outcome::Result(ResponseBody::ProjectMoved { .. }))
+    ) && let Some(revision) = rewrote_settings
+        && let Err(error) = files.rename_project(&revision, &prepared.path, &old_project.path)
     {
-        let current_projects = ctx.database.read(db_projects::paths)?;
-        let _ = files.rename_project(
-            &revision,
-            &prepared.path,
-            &old_project.path,
-            &current_projects,
+        tracing::error!(
+            message = error.message,
+            "cannot put a Project's overrides back"
         );
     }
     drop(files);
+    let outcome = moved?;
 
     if matches!(outcome, Outcome::Result(ResponseBody::ProjectMoved { .. })) {
         refresh_live_settings(ctx);
