@@ -19,7 +19,7 @@ use serde_json::json;
 use stead_client::{Client, ClientEvent};
 use stead_daemon::database::open_items::{self, OpenItemsError, TerminalPlacement};
 use stead_daemon::database::terminals::TerminalCommand;
-use stead_daemon::database::{Database, MIGRATIONS};
+use stead_daemon::database::{Database, MIGRATIONS, threads as db_threads};
 use stead_daemon::serve::Options;
 use stead_daemon::session::SteadyRequests;
 use stead_daemon::terminals::{SpawnTerminal, SpawnWorktreeSetup};
@@ -1241,12 +1241,12 @@ fn migration_backfills_open_items_for_existing_projects_threads_and_terminals() 
     let thread_id = ThreadId::new("01HF7YAT00LEGACYT000000001");
     let terminal_id = TerminalId::new("01HF7YAT00LEGACYM000000001");
 
-    // Seed database at schema version 10 (just before migration 11 added open_items tables).
+    // Seed database at schema version 11 (just before migration 12 added open_items tables).
     {
         let db = Database::open(
             &paths.database(),
             &paths.progress_note(),
-            &MIGRATIONS[..MIGRATIONS.len() - 1],
+            &MIGRATIONS[..11],
             ts(1_700_000_000_000),
             |_| (),
         )
@@ -1279,7 +1279,7 @@ fn migration_backfills_open_items_for_existing_projects_threads_and_terminals() 
         .unwrap();
     }
 
-    // Starting Steady runs migration 11 and backfills the Environment index record in `resume()`.
+    // Starting Steady runs migration 12 and backfills the Environment index record in `resume()`.
     let _steady = home.start(steady_options(&home));
     let (client, _) = home.connect();
     let sub = subscribe_index(&client);
@@ -1742,4 +1742,135 @@ fn failed_terminal_spawn_preserves_layout_revision_and_split_weights() {
 
     broken_steady.terminals().close(&trm_1.id).unwrap();
     broken_steady.terminals().close(&trm_2.id).unwrap();
+}
+
+#[test]
+fn deleting_a_thread_removes_it_and_its_terminals_from_open_items_preserving_siblings() {
+    let home = Home::new();
+    let repo = home.paths().data.join("repo");
+    init_git_repo(&repo);
+    let steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+    let sub = subscribe_index(&client);
+
+    let project_id = add_project(&client, &repo);
+    let thread_a = create_thread(&client, &repo, "to-delete");
+    let thread_b = create_thread(&client, &repo, "sibling");
+
+    let trm_a1 = spawn_placed_script(
+        &steady,
+        &project_id,
+        &thread_a,
+        &repo,
+        "sleep 60",
+        TerminalOnExit::Keep,
+        TerminalPlacement::NewTab {
+            position: TabPosition::End,
+            tab_id: None,
+            name: None,
+        },
+    )
+    .unwrap();
+    let trm_a2 = spawn_placed_script(
+        &steady,
+        &project_id,
+        &thread_a,
+        &repo,
+        "sleep 60",
+        TerminalOnExit::Keep,
+        TerminalPlacement::Split {
+            target: trm_a1.id.clone(),
+            direction: SplitDirection::Beside,
+        },
+    )
+    .unwrap();
+    let trm_b1 = spawn_placed_script(
+        &steady,
+        &project_id,
+        &thread_b,
+        &repo,
+        "sleep 60",
+        TerminalOnExit::Keep,
+        TerminalPlacement::ConversationPane,
+    )
+    .unwrap();
+    let trm_proj = spawn_sleeping_terminal(&steady, Some(project_id.clone()), None, &repo, false);
+
+    let before = wait_for_open_items(&client, sub, &project_id, "all items open", |r| {
+        r.threads == [thread_a.clone(), thread_b.clone()]
+            && r.terminals
+                == [
+                    trm_a1.id.clone(),
+                    trm_a2.id.clone(),
+                    trm_b1.id.clone(),
+                    trm_proj.clone(),
+                ]
+    });
+    let expected_b_layout = before.layouts[&thread_b].clone();
+
+    // Drain any buffered events so we can also observe the Environment index changes produced by
+    // deleting `thread_a`.
+    while client.events().try_recv().is_ok() {}
+
+    let deleted = steady
+        .database()
+        .write({
+            let thread_a = thread_a.clone();
+            move |tx| db_threads::delete(tx, &thread_a, ts(1_700_000_050_000))
+        })
+        .unwrap();
+    assert!(deleted);
+
+    let mut open_items_updates = 0usize;
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "timed out waiting for thread_a deletion in open_items"
+        );
+        if let Ok(ClientEvent::EnvironmentIndexChange {
+            change: stead_protocol::environment_index::IndexChange::Upsert { record },
+            ..
+        }) = client
+            .events()
+            .recv_timeout(left.min(Duration::from_millis(50)))
+            && record.kind == OPEN_ITEMS_RECORD_KIND
+            && record.key == project_id.as_str()
+        {
+            open_items_updates += 1;
+            let parsed: OpenItemsRecord =
+                serde_json::from_value(record.value).expect("valid OpenItemsRecord JSON");
+            if !parsed.threads.contains(&thread_a) {
+                assert_eq!(parsed.threads, vec![thread_b.clone()]);
+                assert_eq!(parsed.terminals, vec![trm_b1.id.clone(), trm_proj.clone()]);
+                assert_eq!(
+                    parsed.layouts,
+                    BTreeMap::from([(thread_b.clone(), expected_b_layout.clone())])
+                );
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        open_items_updates, 1,
+        "deleting a Thread with multiple Terminals should publish one open_items update"
+    );
+
+    assert_eq!(
+        steady
+            .database()
+            .read(|conn| open_items::get(conn, &project_id))
+            .unwrap()
+            .unwrap(),
+        OpenItemsRecord {
+            project_id: project_id.clone(),
+            threads: vec![thread_b.clone()],
+            terminals: vec![trm_b1.id.clone(), trm_proj.clone()],
+            layouts: BTreeMap::from([(thread_b, expected_b_layout)]),
+        }
+    );
+
+    steady.terminals().close(&trm_b1.id).unwrap();
+    steady.terminals().close(&trm_proj).unwrap();
 }

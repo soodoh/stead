@@ -515,11 +515,13 @@ fn plan_terminal_open(
             let planned = match plan_placement(
                 connection,
                 &record,
-                project_id,
-                thread_id,
-                terminal_id,
-                placement,
-                true,
+                PlacementTarget {
+                    project_id,
+                    thread_id,
+                    terminal_id,
+                    placement,
+                },
+                TerminalMembership::Opening,
                 now,
             )? {
                 Ok(planned) => planned,
@@ -603,11 +605,13 @@ fn place_terminal_returning_tab(
     let planned = match plan_placement(
         tx,
         &record,
-        project_id,
-        thread_id,
-        terminal_id,
-        placement,
-        false,
+        PlacementTarget {
+            project_id,
+            thread_id,
+            terminal_id,
+            placement,
+        },
+        TerminalMembership::Existing,
         now,
     )? {
         Ok(planned) => planned,
@@ -624,26 +628,39 @@ fn place_terminal_returning_tab(
     Ok(committed.map(|layout| (layout, planned.tab_id)))
 }
 
+struct PlacementTarget<'a> {
+    project_id: &'a ProjectId,
+    thread_id: &'a ThreadId,
+    terminal_id: &'a TerminalId,
+    placement: TerminalPlacement,
+}
+
+enum TerminalMembership {
+    /// The Terminal row already exists in `open_item_terminals` and `terminals`.
+    Existing,
+    /// The Terminal is being opened in this transaction and is not yet inserted.
+    Opening,
+}
+
 struct PlannedPlacement {
     expected_revision: u64,
     next: ThreadLayout,
     tab_id: Option<TabId>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper shared by open_terminal_atomically and place_terminal"
-)]
 fn plan_placement(
     connection: &Connection,
     record: &OpenItemsRecord,
-    project_id: &ProjectId,
-    thread_id: &ThreadId,
-    terminal_id: &TerminalId,
-    placement: TerminalPlacement,
-    allow_new_terminal: bool,
+    target: PlacementTarget<'_>,
+    membership: TerminalMembership,
     now: Timestamp,
 ) -> rusqlite::Result<Result<PlannedPlacement, OpenItemsError>> {
+    let PlacementTarget {
+        project_id,
+        thread_id,
+        terminal_id,
+        placement,
+    } = target;
     let Some(current) = record.layouts.get(thread_id) else {
         return Ok(Err(OpenItemsError::ThreadNotOpen(thread_id.clone())));
     };
@@ -656,7 +673,7 @@ fn plan_placement(
         Err(error) => return Ok(Err(error)),
     };
     let mut allowed = allowed_thread_terminals(connection, project_id, thread_id)?;
-    if allow_new_terminal {
+    if matches!(membership, TerminalMembership::Opening) {
         allowed.insert(terminal_id.clone());
     }
     if let Err(violation) = next.validate(|id| allowed.contains(id)) {
@@ -818,18 +835,7 @@ pub fn remove_terminal(
         } else {
             current.revision + 1
         };
-        let layout_json = json::encode(&next)?;
-        tx.prepare_cached(
-            "UPDATE open_item_threads
-             SET layout = ?3, revision = ?4
-             WHERE project_id = ?1 AND thread_id = ?2",
-        )?
-        .execute(params![
-            project_id.as_str(),
-            thread_id.as_str(),
-            layout_json,
-            to_sql(next.revision),
-        ])?;
+        update_thread_layout_row(tx, &project_id, thread_id, current.revision, &next)?;
         layout_changed = true;
     }
     if deleted_row > 0 || layout_changed {
