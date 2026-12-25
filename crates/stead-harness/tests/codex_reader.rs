@@ -55,7 +55,7 @@ fn outline(events: &[SessionEvent]) -> Vec<String> {
             };
             let start = |text: &str| text.chars().take(24).collect::<String>();
             let what = match &event.event.kind {
-                EventKind::TurnStarted => "turn".to_owned(),
+                EventKind::TurnStarted { .. } => "turn".to_owned(),
                 EventKind::TurnFinished { outcome } => format!("turn {outcome:?}"),
                 EventKind::UserMessage { content, .. } => match content.as_slice() {
                     [ContentBlock::Text { text }] => format!("user {}", start(text)),

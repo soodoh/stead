@@ -59,7 +59,7 @@ fn sketch(events: &[SessionEvent]) -> Vec<String> {
         .map(|read| {
             let event = &read.event;
             let what = match &event.kind {
-                EventKind::TurnStarted => "turn_started".to_owned(),
+                EventKind::TurnStarted { .. } => "turn_started".to_owned(),
                 EventKind::TurnFinished { outcome } => format!("turn_finished {outcome:?}"),
                 EventKind::UserMessage { content, .. } => {
                     format!("user {}", serde_json::to_value(content).unwrap()[0]["text"])

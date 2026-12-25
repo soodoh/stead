@@ -109,7 +109,7 @@ pub fn record_events(
             harness_sessions::report(tx, thread_id, &update)?;
         }
         match &event.kind {
-            EventKind::TurnStarted if saves_session => {
+            EventKind::TurnStarted { .. } if saves_session => {
                 harness_sessions::set_resumable(tx, thread_id)?;
             }
             EventKind::SessionSwitched { to, cause, .. } if *cause != SwitchCause::Fork => {

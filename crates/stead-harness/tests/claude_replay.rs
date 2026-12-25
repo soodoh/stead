@@ -10,16 +10,24 @@ use stead_harness::capabilities::{AccessLevel, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{CommandId, ContentBlock};
 use stead_harness::event::{
-    Cost, Event, EventKind, NativeSessionId, PlanContent, SubagentOutcome, SwitchCause, TodoStatus,
-    ToolCallStatus, TurnOutcome, WithdrawalOutcome,
+    BackgroundWork, BackgroundWorkKind, BackgroundWorkReport, Cost, Event, EventKind,
+    NativeSessionId, PlanContent, SubagentOutcome, SwitchCause, TodoStatus, ToolCallStatus,
+    TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::request::QuestionOption;
 
 use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
 
-const SCENARIOS: [&str; 23] = [
+const SCENARIOS: [&str; 30] = [
     "approvals",
     "attachments",
+    "background_approval",
+    "background_clear",
+    "background_command",
+    "background_interrupt",
+    "background_monitor",
+    "background_several",
+    "background_stop",
     "compact",
     "fresh_session",
     "goal",
@@ -121,6 +129,40 @@ fn subagents(events: &[Event]) -> (Vec<&str>, Vec<(&str, &SubagentOutcome)>) {
     (started, finished)
 }
 
+fn descriptions(work: &[BackgroundWork]) -> Vec<&str> {
+    work.iter().map(|work| work.description.as_str()).collect()
+}
+
+/// The descriptions in each list of Background work reported, without the empty one that every
+/// process starts with.
+fn background_lists(events: &[Event]) -> Vec<Vec<&str>> {
+    let lists = events.iter().filter_map(|event| match &event.kind {
+        EventKind::BackgroundWorkChanged {
+            report: BackgroundWorkReport::Reported { entries },
+        } => Some(descriptions(entries)),
+        _ => None,
+    });
+    let mut lists: Vec<Vec<&str>> = lists.collect();
+    assert!(lists.remove(0).is_empty());
+    lists
+}
+
+/// Why each Turn started: `message`, `harness`, or what finished.
+fn causes(events: &[Event]) -> Vec<Vec<&str>> {
+    let causes = events.iter().filter_map(|event| match &event.kind {
+        EventKind::TurnStarted { cause } => Some(cause),
+        _ => None,
+    });
+    causes
+        .map(|cause| match cause {
+            TurnCause::Message => vec!["message"],
+            TurnCause::Harness => vec!["harness"],
+            TurnCause::BackgroundWork { finished } => descriptions(finished),
+            other => panic!("unknown cause {other:?}"),
+        })
+        .collect()
+}
+
 /// Each todo list reported, as its entries.
 fn todo_lists(events: &[Event]) -> Vec<Vec<(&str, TodoStatus)>> {
     events
@@ -175,6 +217,38 @@ fn total_cost(transcript: &Transcript) -> u64 {
         .next_back()
         .expect("a result");
     Cost::from_amount(total, "USD").unwrap().nanos
+}
+
+/// Claude says why a Turn started only once it ends, and the adapter tells from the start.
+#[test]
+fn each_turns_cause_is_the_one_that_claude_names_when_it_ends() {
+    for transcript in transcripts() {
+        let results = transcript.records.iter().filter_map(|record| {
+            let Record::Stdout(line) = record else {
+                return None;
+            };
+            let line: serde_json::Value = serde_json::from_slice(line).unwrap();
+            let is_task = line["origin"]["kind"] == "task-notification";
+            let is_turn = line["type"] == "result" && !(is_task && line["num_turns"] == 0);
+            is_turn.then_some(is_task)
+        });
+        let events = replay::replayed_events(&transcript, launch, Writes::MayBeSilent);
+        let causes = events.iter().filter_map(|event| match &event.kind {
+            EventKind::TurnStarted { cause } => Some(cause),
+            _ => None,
+        });
+        let from_work = causes.map(|cause| match cause {
+            TurnCause::Message => false,
+            TurnCause::BackgroundWork { .. } => true,
+            other => panic!("{}: {other:?}", transcript.name),
+        });
+        assert_eq!(
+            from_work.collect::<Vec<_>>(),
+            results.collect::<Vec<_>>(),
+            "{}",
+            transcript.name
+        );
+    }
 }
 
 /// What each scenario exists to show, stated apart from the pinned events so that a
@@ -632,6 +706,138 @@ fn each_scenario_shows_what_it_was_recorded_for() {
                 });
                 assert_eq!(resumed.map(|l| &l.session_id), Some(*to), "{name}");
                 assert_eq!(costs(&events).len(), 3, "{name}");
+            }
+            "background_command" => {
+                assert_eq!(
+                    background_lists(&events),
+                    [vec!["short wait"], vec![]],
+                    "{name}"
+                );
+                assert_eq!(causes(&events), [["message"], ["short wait"]], "{name}");
+                let kind = |k: &EventKind| match k {
+                    EventKind::BackgroundWorkChanged {
+                        report: BackgroundWorkReport::Reported { entries },
+                    } => entries.first().map(|work| (work.kind, work.started_at)),
+                    _ => None,
+                };
+                let (kind, started_at) = events.iter().find_map(|e| kind(&e.kind)).unwrap();
+                assert_eq!(kind, BackgroundWorkKind::Command, "{name}");
+                assert!(started_at.is_some(), "{name}");
+            }
+            "background_several" => {
+                assert_eq!(
+                    background_lists(&events),
+                    [
+                        vec!["a"],
+                        vec!["a", "b"],
+                        vec!["a", "b", "c"],
+                        vec!["b", "c"],
+                        vec!["c"],
+                        vec![],
+                    ],
+                    "{name}"
+                );
+                // Claude sent a result for each command, and the one in the middle is empty.
+                assert_eq!(
+                    causes(&events),
+                    [vec!["message"], vec!["a"], vec!["b", "c"]],
+                    "{name}"
+                );
+                assert_eq!(outcomes(&events), vec![TurnOutcome::Completed; 3], "{name}");
+            }
+            "background_interrupt" => {
+                assert_eq!(
+                    outcomes(&events),
+                    [
+                        TurnOutcome::Interrupted,
+                        TurnOutcome::Completed,
+                        TurnOutcome::Completed,
+                    ],
+                    "{name}"
+                );
+                // The command went on through the interrupt and the next Turn.
+                assert_eq!(
+                    background_lists(&events),
+                    [vec!["slow wait"], vec![]],
+                    "{name}"
+                );
+                assert_eq!(
+                    causes(&events),
+                    [["message"], ["message"], ["slow wait"]],
+                    "{name}"
+                );
+            }
+            "background_stop" => {
+                assert_eq!(
+                    background_lists(&events),
+                    [vec!["slow wait"], vec![], vec!["slow agent"], vec![]],
+                    "{name}"
+                );
+                // Claude starts no Turn for a stopped command, but does for a Subagent.
+                assert_eq!(
+                    causes(&events),
+                    [["message"], ["message"], ["slow agent"]],
+                    "{name}"
+                );
+                let stopped = SubagentOutcome::Stopped;
+                let (started, finished) = subagents(&events);
+                assert_eq!(finished, [(started[0], &stopped)], "{name}");
+            }
+            "background_clear" => {
+                let position = |matches: fn(&EventKind) -> bool| {
+                    events.iter().rposition(|e| matches(&e.kind)).unwrap()
+                };
+                let switched = position(|k| matches!(k, EventKind::SessionSwitched { .. }));
+                let changed = position(|k| matches!(k, EventKind::BackgroundWorkChanged { .. }));
+                // It is stopped in the new session, and until then nothing says that it ended.
+                assert!(switched < changed, "{name}");
+                assert_eq!(
+                    background_lists(&events),
+                    [vec!["slow wait"], vec![]],
+                    "{name}"
+                );
+                assert_eq!(causes(&events), [["message"]; 3], "{name}");
+            }
+            "background_approval" => {
+                let position = |matches: fn(&EventKind) -> bool| {
+                    events.iter().position(|e| matches(&e.kind)).unwrap()
+                };
+                let replied = position(|k| matches!(k, EventKind::TurnFinished { .. }));
+                let asked_at = position(|k| matches!(k, EventKind::ApprovalRequested { .. }));
+                let reported = position(|k| matches!(k, EventKind::SubagentFinished { .. }));
+                assert!(replied < asked_at && asked_at < reported, "{name}");
+                assert_eq!(asked(&events), 1, "{name}");
+                let (started, _) = subagents(&events);
+                let scope = events[asked_at].scope.as_ref().map(|scope| scope.as_str());
+                assert_eq!(scope, Some(started[0]), "{name}");
+                // The command ran, and only the Subagent's report started a Turn.
+                let is_turn = |e: &Event| matches!(e.kind, EventKind::TurnStarted { .. });
+                assert!(!events[asked_at..reported].iter().any(is_turn), "{name}");
+                assert!(
+                    !has(|k| matches!(
+                        k,
+                        EventKind::ToolCallFinished {
+                            status: ToolCallStatus::Failed,
+                            ..
+                        }
+                    )),
+                    "{name}"
+                );
+                assert_eq!(causes(&events), [["message"], ["make file"]], "{name}");
+            }
+            "background_monitor" => {
+                assert!(
+                    has(|k| matches!(k, EventKind::BackgroundWorkChanged {
+                        report: BackgroundWorkReport::Reported { entries },
+                    } if entries.iter().any(|work| work.kind == BackgroundWorkKind::Monitor))),
+                    "{name}"
+                );
+                // What it saw while it ran started a Turn too.
+                assert_eq!(
+                    causes(&events),
+                    [vec!["message"], vec![], vec!["ticks"]],
+                    "{name}"
+                );
             }
             "goal" => {
                 // Claude took the goal and worked towards it, all in one Turn.

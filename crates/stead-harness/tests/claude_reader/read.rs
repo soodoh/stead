@@ -2,13 +2,14 @@
 
 use serde_json::{Value, json};
 use stead_harness::claude::ClaudeReader;
-use stead_harness::event::{Anchor, EventKind, NativeSessionId, PlanContent, ToolKind};
+use stead_harness::event::{Anchor, EventKind, NativeSessionId, PlanContent, ToolKind, TurnCause};
 use stead_harness::reader::{FlagReason, GrowthCheck, ReaderError, SessionReader};
 use stead_harness::time::Timestamp;
 
 use crate::home::{
     Home, SESSION, after, agent_session, assistant, command_output, launched, meta, millis,
-    outline, over_sdk, prompt, queued, subagent_record, summary, text, tool_result, tool_use,
+    notifying, outline, over_sdk, prompt, queued, queued_notification, subagent_record, summary,
+    text, tool_result, tool_use,
 };
 use crate::session_checks::{check_growth, check_home};
 
@@ -385,6 +386,207 @@ fn a_background_subagent_ends_with_its_notification() {
             "text It is done. @a3",
             "turn_finished completed @a3",
         ]
+    );
+}
+
+/// A scheduled wake-up as Claude Code stores it: an `isMeta` system prompt with no `origin`.
+fn wake_up(uuid: &str, second: u32) -> Value {
+    let mut record = meta(uuid, second, "Check the build");
+    record["promptSource"] = json!("system");
+    record
+}
+
+/// Writes `records`, checks session and growth invariants, and returns the cause of each Turn.
+fn turn_causes(records: &[Value]) -> Vec<TurnCause> {
+    let home = Home::new();
+    home.session(SESSION, records);
+    check_home(&home.reader());
+    check_growth(&home.reader(), &NativeSessionId::new(SESSION));
+    home.read(None)
+        .into_iter()
+        .filter_map(|event| match event.event.kind {
+            EventKind::TurnStarted { cause } => Some(cause),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_turn_says_why_it_started() {
+    let note = "<task-notification>\n<task-id>abc</task-id>\n</task-notification>";
+    let causes = turn_causes(&[
+        prompt("u1", 0, "Go"),
+        text("a1", 1, "msg_1", "Started."),
+        notifying(prompt("n1", 10, note)),
+        text("a2", 11, "msg_2", "It is done."),
+        wake_up("w1", 20),
+        text("a3", 21, "msg_3", "Checked."),
+        // Claude takes this one during the Turn of the message.
+        prompt("u2", 30, "Go on"),
+        tool_use("a4", 31, "toolu_1", "Read", json!({})),
+        tool_result("r1", 32, "toolu_1", "12"),
+        queued_notification("n2", 33, note),
+        text("a5", 34, "msg_5", "Both are done."),
+        wake_up("w2", 40),
+        text("a6", 41, "msg_6", "Checked again."),
+        // This one comes after the answer, so it starts a Turn of its own.
+        queued_notification("n3", 50, note),
+        text("a7", 51, "msg_7", "That is done too."),
+    ]);
+
+    let finished = TurnCause::BackgroundWork {
+        finished: Vec::new(),
+    };
+    assert_eq!(
+        causes,
+        [
+            TurnCause::Message,
+            finished.clone(),
+            TurnCause::Harness,
+            TurnCause::Message,
+            TurnCause::Harness,
+            finished,
+        ]
+    );
+}
+
+#[test]
+fn an_unanswered_notification_does_not_claim_a_later_harness_turn() {
+    let note = "<task-notification>\n<task-id>abc</task-id>\n</task-notification>";
+    let killed = "<task-notification>\n<task-id>abc</task-id>\n<status>killed</status>\n</task-notification>";
+    let stopped = "Background agent \"One\" was stopped by the user.";
+    let placeholder = |uuid, second| {
+        let mut record = text(uuid, second, "msg_s", "No response requested.");
+        record["message"]["model"] = json!("<synthetic>");
+        record
+    };
+
+    // 1a: Mid-turn queued notification followed by user interrupt.
+    assert_eq!(
+        turn_causes(&[
+            prompt("u1", 0, "Work"),
+            tool_use("a1", 1, "toolu_1", "Read", json!({})),
+            tool_result("r1", 2, "toolu_1", "12"),
+            queued_notification("n1", 3, note),
+            prompt("i1", 4, "[Request interrupted by user]"),
+            text("a2", 10, "msg_2", "Checked."),
+        ]),
+        [TurnCause::Message, TurnCause::Harness]
+    );
+
+    // 1b: Idle task notification interrupted before Claude answers.
+    assert_eq!(
+        turn_causes(&[
+            prompt("u1", 0, "Go"),
+            text("a1", 1, "msg_1", "Started."),
+            notifying(prompt("n1", 5, note)),
+            prompt("i1", 6, "[Request interrupted by user]"),
+            text("a2", 10, "msg_2", "Checked."),
+        ]),
+        [TurnCause::Message, TurnCause::Harness]
+    );
+
+    // 2a: Held/quiet notification followed by a scheduled wake-up.
+    for held in [
+        notifying(prompt("n1", 5, killed)),
+        notifying(prompt("n1", 5, stopped)),
+    ] {
+        assert_eq!(
+            turn_causes(&[
+                prompt("u1", 0, "Go"),
+                text("a1", 1, "msg_1", "Started."),
+                held,
+                wake_up("w1", 10),
+                text("a2", 11, "msg_2", "Checked."),
+            ]),
+            [TurnCause::Message, TurnCause::Harness]
+        );
+    }
+
+    // 2b: Held notification followed by a compaction summary.
+    assert_eq!(
+        turn_causes(&[
+            prompt("u1", 0, "Go"),
+            text("a1", 1, "msg_1", "Started."),
+            notifying(prompt("n1", 5, killed)),
+            summary("s1", 10, "This session is being continued from before."),
+            text("a2", 11, "msg_2", "Continued."),
+        ]),
+        [TurnCause::Message, TurnCause::Harness]
+    );
+
+    // 2c: A plain system reminder between a notification and its reply preserves the cause.
+    let finished = TurnCause::BackgroundWork {
+        finished: Vec::new(),
+    };
+    assert_eq!(
+        turn_causes(&[
+            prompt("u1", 0, "Go"),
+            text("a1", 1, "msg_1", "Started."),
+            notifying(prompt("n1", 5, note)),
+            meta("m1", 6, "<system-reminder>be brief</system-reminder>"),
+            text("a2", 7, "msg_2", "It is done."),
+        ]),
+        [TurnCause::Message, finished.clone()]
+    );
+
+    // 3: Held notification followed by a non-human, non-notification origin.
+    for kind in ["peer", "channel", "coordinator"] {
+        let mut message = prompt("p1", 6, "Sync up");
+        message["origin"] = json!({"kind": kind});
+        assert_eq!(
+            turn_causes(&[
+                prompt("u1", 0, "Go"),
+                text("a1", 1, "msg_1", "Started."),
+                notifying(prompt("n1", 5, killed)),
+                message,
+                text("a2", 7, "msg_2", "Synced."),
+            ]),
+            [TurnCause::Message, TurnCause::Harness],
+            "{kind}"
+        );
+    }
+
+    // 4: Notification closed by a synthetic placeholder reply before a later Harness Turn.
+    assert_eq!(
+        turn_causes(&[
+            prompt("u1", 0, "Go"),
+            text("a1", 1, "msg_1", "Started."),
+            notifying(prompt("n1", 5, note)),
+            placeholder("s1", 6),
+            text("a2", 10, "msg_2", "Checked."),
+        ]),
+        [TurnCause::Message, TurnCause::Harness]
+    );
+
+    // 5: Queued non-prompt attachments: peer/meta clear `notified`, while `!` bash lines keep it.
+    let mut queued_peer = queued("q1", "", 6, "Sync up");
+    queued_peer["attachment"]["origin"] = json!({"kind": "peer"});
+    let mut queued_wake = queued("q1", "", 6, "Check the build");
+    queued_wake["attachment"]["isMeta"] = json!(true);
+    for record in [queued_peer, queued_wake] {
+        assert_eq!(
+            turn_causes(&[
+                prompt("u1", 0, "Go"),
+                text("a1", 1, "msg_1", "Started."),
+                notifying(prompt("n1", 5, killed)),
+                record,
+                text("a2", 7, "msg_2", "Handled."),
+            ]),
+            [TurnCause::Message, TurnCause::Harness]
+        );
+    }
+    let mut queued_bash = queued("q1", "", 6, "ls");
+    queued_bash["attachment"]["commandMode"] = json!("bash");
+    assert_eq!(
+        turn_causes(&[
+            prompt("u1", 0, "Go"),
+            text("a1", 1, "msg_1", "Started."),
+            notifying(prompt("n1", 5, note)),
+            queued_bash,
+            text("a2", 7, "msg_2", "It is done."),
+        ]),
+        [TurnCause::Message, finished]
     );
 }
 

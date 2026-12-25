@@ -70,10 +70,10 @@ pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 pub use copilot::CopilotReader;
 pub use driver::{DEFAULT_READ_BUFFER_SIZE, Driver, DriverError, DriverEvent};
 pub use event::{
-    Anchor, AnchorKind, Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId,
-    NativeSessionId, NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope,
-    SwitchCause, TodoItem, TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
-    WithdrawalOutcome,
+    Anchor, AnchorKind, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport,
+    Cost, Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId,
+    NoticeLevel, PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem,
+    TodoStatus, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 pub use launch::{
     HeadlessLaunchRequest, HeadlessSession, HomeFile, LaunchError, LaunchProfile, LaunchSpec,

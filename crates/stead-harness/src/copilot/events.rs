@@ -9,7 +9,7 @@ use super::tools;
 use crate::command::{Attachment, ContentBlock};
 use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
-    ToolCallStatus, ToolKind, TurnOutcome,
+    ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
 use crate::reader::SessionEvent;
 
@@ -182,7 +182,13 @@ impl Mapper {
     fn start_turn(&mut self, record: &Record) {
         if !self.turn_open {
             self.turn_open = true;
-            self.emit(record, None, EventKind::TurnStarted);
+            self.emit(
+                record,
+                None,
+                EventKind::TurnStarted {
+                    cause: TurnCause::Message,
+                },
+            );
         }
         self.answered = false;
     }

@@ -11,7 +11,7 @@ use stead_harness::adapter::{Adapter, ClockTick, ExitRequest, StateBlob};
 use stead_harness::capabilities::{Capabilities, Capability};
 use stead_harness::command::{Command, CommandId};
 use stead_harness::driver::{Driver, DriverError, DriverEvent};
-use stead_harness::event::{Event, EventKind, MessageId, NativeSessionId, TurnOutcome};
+use stead_harness::event::{Event, EventKind, MessageId, NativeSessionId, TurnCause, TurnOutcome};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 
 /// Custom `AsyncWrite` that accepts at most `max_chunk` bytes per write call, verifying
@@ -153,7 +153,9 @@ async fn driver_runs_handshake_commands_streaming_and_eof_over_duplex_streams() 
     assert_eq!(
         received,
         vec![
-            DriverEvent::Event(Event::new(EventKind::TurnStarted)),
+            DriverEvent::Event(Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            })),
             DriverEvent::Event(Event::new(EventKind::AssistantTextDelta {
                 message_id: MessageId::new("msg-1"),
                 delta: "hi".to_owned(),
@@ -219,7 +221,9 @@ async fn driver_handles_chunked_writes_ticks_and_eof_mid_turn() {
     assert_eq!(
         rest,
         vec![
-            DriverEvent::Event(Event::new(EventKind::TurnStarted)),
+            DriverEvent::Event(Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            })),
             DriverEvent::Event(Event::new(EventKind::AssistantTextDelta {
                 message_id: MessageId::new("msg-1"),
                 delta: "partial".to_owned(),
@@ -268,7 +272,9 @@ async fn driver_save_and_restore_resumes_mid_line_on_new_stream() {
     assert_eq!(
         resumed_events,
         vec![
-            DriverEvent::Event(Event::new(EventKind::TurnStarted)),
+            DriverEvent::Event(Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            })),
             DriverEvent::Event(Event::new(EventKind::AssistantTextDelta {
                 message_id: MessageId::new("msg-1"),
                 delta: "resumed".to_owned(),
@@ -294,7 +300,9 @@ async fn driver_save_state_between_coalesced_events_preserves_remaining_events()
     let first = driver1.next().await.unwrap().expect("turn started");
     assert_eq!(
         first,
-        DriverEvent::Event(Event::new(EventKind::TurnStarted))
+        DriverEvent::Event(Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message
+        }))
     );
     assert!(!driver1.has_pending_events());
 

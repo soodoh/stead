@@ -287,7 +287,7 @@ pub fn outline(events: &[SessionEvent]) -> Vec<String> {
         .iter()
         .filter_map(|SessionEvent { event, .. }| {
             let detail = match &event.kind {
-                EventKind::TurnStarted => "turn_started".to_owned(),
+                EventKind::TurnStarted { .. } => "turn_started".to_owned(),
                 EventKind::TurnFinished { outcome } => {
                     let outcome = serde_json::to_value(outcome).unwrap();
                     format!("turn_finished {}", outcome["type"].as_str().unwrap())

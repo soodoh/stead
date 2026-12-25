@@ -12,7 +12,7 @@ use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, Version
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
-    ToolCallId, ToolCallStatus, ToolKind, TurnOutcome,
+    ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError};
 
@@ -510,7 +510,9 @@ fn interrupt(adapter: &mut AcpAdapter) -> Value {
 }
 
 fn turn_started() -> Event {
-    Event::new(EventKind::TurnStarted)
+    Event::new(EventKind::TurnStarted {
+        cause: TurnCause::Message,
+    })
 }
 
 fn turn_finished(outcome: TurnOutcome) -> Event {

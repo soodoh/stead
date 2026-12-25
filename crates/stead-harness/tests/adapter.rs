@@ -14,7 +14,7 @@ use stead_harness::adapter::{
 };
 use stead_harness::capabilities::NativeSessionSynthesis;
 use stead_harness::command::{Command, CommandId};
-use stead_harness::event::{Event, EventKind, TurnOutcome};
+use stead_harness::event::{Event, EventKind, TurnCause, TurnOutcome};
 use stead_harness::launch::{
     LaunchError, LaunchProfile, OneShotLaunchRequest, OutputError, ProbeKind, ProbeLaunchRequest,
     ProbeReport, SignInLaunchRequest,
@@ -109,7 +109,9 @@ fn adapter_output_and_clock_tick_roundtrip() {
     );
 
     let outputs = [
-        AdapterOutput::event(Event::new(EventKind::TurnStarted)),
+        AdapterOutput::event(Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        })),
         AdapterOutput::WriteBytes(WriteBytes {
             command_id: Some(CommandId::new("cmd-9")),
             bytes: b"hello\n".to_vec(),

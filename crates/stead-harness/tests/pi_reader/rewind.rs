@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use stead_harness::reader::{GrowthCheck, SessionEvent, SessionReader};
-use stead_harness::{EventKind, ToolCallStatus, TurnOutcome};
+use stead_harness::{EventKind, ToolCallStatus, TurnCause, TurnOutcome};
 
 use crate::home::{
     Home, anchor, answer, assistant, call, id, kinds, message, said, tool_result, turns, user,
@@ -178,7 +178,9 @@ fn a_name_is_read_with_what_follows_it() {
             EventKind::TitleChanged {
                 title: "Files".to_owned()
             },
-            EventKind::TurnStarted,
+            EventKind::TurnStarted {
+                cause: TurnCause::Message
+            },
         ]
     );
     assert_eq!(said(&events), ["Again"]);
@@ -257,7 +259,13 @@ fn a_prompt_after_a_turn_was_left_starts_a_new_one() {
 
         // The Thread has seen it end.
         let events = read(&home, after);
-        assert_eq!(events[0].event.kind, EventKind::TurnStarted, "{case}");
+        assert_eq!(
+            events[0].event.kind,
+            EventKind::TurnStarted {
+                cause: TurnCause::Message
+            },
+            "{case}"
+        );
         assert_eq!(
             turns(&events),
             [None, Some(TurnOutcome::Completed)],

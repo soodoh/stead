@@ -1,0 +1,25 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the bash command `sleep 5` with run_in_background true, with the description 'short wait'. Then reply at once with the single word: started. When you are told that it finished, reply with the single word: noticed"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000022"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 5","description":"short wait","run_in_background":true},"title":"short wait"}
+{"type":"context_usage","used_tokens":2553}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"bi1130fey","kind":"command","description":"short wait","started_at":1798149565060}]}}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000028"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Command running in background with ID: bi1130fey. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/bi1130fey.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000028"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Command running in background with ID: bi1130fey. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/bi1130fey.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"started"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000033"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":2693}
+{"type":"context_usage","used_tokens":2693,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2452,"cache_write_tokens":2688,"output_tokens":102,"model":"claude-haiku-5-5","cost":{"nanos":411920,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"bi1130fey","kind":"command","description":"short wait","started_at":1798149565060}]}}
+{"type":"assistant_message_started","message_id":"msg_0003"}
+{"type":"assistant_text_delta","message_id":"msg_0003","delta":"noticed"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"assistant_message_finished","message_id":"msg_0003"}
+{"type":"context_usage","used_tokens":3075,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2688,"cache_write_tokens":378,"output_tokens":5,"model":"claude-haiku-5-5","cost":{"nanos":77030,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}

@@ -12,7 +12,7 @@ use stead_harness::capabilities::{AccessLevel, Capability, VersionCheck};
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
     Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
-    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnOutcome, WithdrawalOutcome,
+    SwitchCause, ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome, WithdrawalOutcome,
 };
 use stead_harness::launch::{
     HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchProfile, OneShotLaunchRequest,
@@ -594,7 +594,12 @@ fn a_prompt_becomes_a_turn_with_its_messages_anchored_at_their_entries() {
     ];
     feed(&mut adapter, &lines);
     // The echo waits for its entry.
-    assert_eq!(events(&mut adapter), [event(EventKind::TurnStarted)]);
+    assert_eq!(
+        events(&mut adapter),
+        [event(EventKind::TurnStarted {
+            cause: TurnCause::Message
+        })]
+    );
     feed(&mut adapter, &[entry("e1", "user", 1)]);
     assert_eq!(events(&mut adapter), [at("e1", echo(Some("cmd-1"), "go"))]);
 
@@ -706,7 +711,9 @@ fn a_message_whose_entry_is_never_named_goes_on_without_an_anchor() {
     assert_eq!(
         events(&mut adapter),
         [
-            event(EventKind::TurnStarted),
+            event(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            }),
             event(echo(Some("cmd-1"), "go"))
         ]
     );
@@ -849,7 +856,13 @@ fn a_message_the_model_never_gets_has_a_turn_of_its_own() {
     feed(&mut adapter, &[disposition("cmd-1", "handled")]);
     let turn = |outcome| {
         let echo = event(echo(Some("cmd-1"), "/hello"));
-        [event(EventKind::TurnStarted), echo, outcome]
+        [
+            event(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            }),
+            echo,
+            outcome,
+        ]
     };
     assert_eq!(events(&mut adapter), turn(finished(TurnOutcome::Completed)));
 
@@ -1099,7 +1112,9 @@ fn an_interrupt_ends_the_turn_and_a_message_pi_had_not_taken_starts_the_next() {
     assert_eq!(
         events(&mut adapter),
         [
-            event(EventKind::TurnStarted),
+            event(EventKind::TurnStarted {
+                cause: TurnCause::Message
+            }),
             at("e5", echo(Some("cmd-2"), "wait"))
         ]
     );
@@ -2259,7 +2274,12 @@ fn messages_given_back_as_the_turn_ends_start_the_next_one() {
     ];
     feed(&mut adapter, &lines);
     let (events, written) = drain(&mut adapter);
-    assert_eq!(events.last(), Some(&event(EventKind::TurnStarted)));
+    assert_eq!(
+        events.last(),
+        Some(&event(EventKind::TurnStarted {
+            cause: TurnCause::Message
+        }))
+    );
     assert!(written.is_empty(), "{written:?}");
 }
 
