@@ -6,7 +6,7 @@ use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::json;
 use stead_protocol::request::Page;
 
@@ -22,7 +22,7 @@ const NONE: &str = "none";
 /// sequence have spaces between them, `prefix` stands for the prefix key, and `C-`, `A-` and `S-`
 /// for Control, Alt and Shift.
 // Reading it checks the names. `Keymap::new` checks the keys.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct KeysConfig {
     /// The bindings to start from.
@@ -51,7 +51,7 @@ pub struct KeysConfig {
 pub type Bindings = BTreeMap<String, Remap>;
 
 /// The composer's keys, by its mode.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ComposerBindings {
     /// Keys in vim's INSERT mode.
@@ -63,7 +63,7 @@ pub struct ComposerBindings {
 }
 
 /// The pages' keys: those of every page, and in a table of its own what is different on one.
-#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct PageBindings {
     /// Keys on every page.
@@ -114,7 +114,7 @@ impl<'de> Deserialize<'de> for PageBindings {
 }
 
 /// A `[[keys.command]]`: a command that a key runs, whatever has the focus.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KeyCommand {
     /// The key, such as `prefix g`.
@@ -171,6 +171,15 @@ pub enum Remap {
     Action(Action),
     /// The key does nothing in this context any more, so it falls through to the next.
     None,
+}
+
+impl Serialize for Remap {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Action(action) => serializer.serialize_str(&action.name()),
+            Self::None => serializer.serialize_str(NONE),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Remap {

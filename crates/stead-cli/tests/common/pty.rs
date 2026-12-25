@@ -132,6 +132,19 @@ impl Pty {
         settings.c_lflag & (libc::ICANON | libc::ECHO) == libc::ICANON | libc::ECHO
     }
 
+    /// Sends `signal` to the command.
+    pub fn signal(&self, signal: libc::c_int) {
+        // SAFETY: `self.child.id()` is a valid PID owned by this `Pty`.
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, signal);
+        }
+    }
+
+    /// Sends `SIGINT` to the command.
+    pub fn interrupt(&self) {
+        self.signal(libc::SIGINT);
+    }
+
     /// Waits for the command to exit.
     #[track_caller]
     pub fn wait(&mut self) -> ExitStatus {
