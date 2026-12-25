@@ -3220,6 +3220,288 @@ fn an_imported_duplicate_summary_for_the_same_request_adds_no_turn() {
     }
 }
 
+/// A dropped written summary ends Turn 1 at its own position even when a pre-compact prompt,
+/// subtask command, or background report preceded it, so a later background report still starts
+/// Turn 2 in both layouts.
+#[test]
+fn an_imported_dropped_written_summary_splits_report_turn_after_pre_compact_message() {
+    let time = now() - 1000;
+    for (pre, expected) in [
+        (Next::Prompt, "first meanwhile: completed | -: completed"),
+        (Next::Command, "first: completed | -: completed"),
+        (Next::Report, "first: completed | -: completed"),
+    ] {
+        for during_summary in [false, true] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let case = format!("{pre:?}, during_summary: {during_summary}, {layout:?}");
+                let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+                end_in_1x(&home, "last", time + 10);
+                match pre {
+                    Next::Prompt => say(&home, &main, "meanwhile", time + 3, layout),
+                    Next::Command => command_in_1x(&home, &main, "command", time + 3),
+                    Next::Report => {
+                        report_in_1x(&home, &main, "report1", time + 3);
+                        if layout == Layout::Imported {
+                            add_synthetic_to_2x(&home, &main, "report1", time + 3, REPORT);
+                        }
+                    }
+                }
+                ask_for_compaction_in_1x(&home, &main, "compact", time + 5);
+                summarize_until_in_1x(
+                    &home,
+                    &main,
+                    ("summary", "compact"),
+                    (time + 11, time + 20),
+                    (Some("stop"), None),
+                );
+                let (report_at, answer_at) = if during_summary {
+                    ask_for_compaction_in_1x(&home, &main, "compact2", time + 15);
+                    (time + 12, time + 25)
+                } else {
+                    (time + 70, time + 71)
+                };
+                report_in_1x(&home, &main, "report2", report_at);
+                if layout == Layout::Imported {
+                    maybe_add_compaction_to_2x(&home, &main, "compact", time + 5, None, layout);
+                    add_synthetic_to_2x(&home, &main, "report2", report_at, REPORT);
+                    answer_in_both(&home, &main, "answer", answer_at);
+                } else {
+                    answer_in_1x(&home, &main, "answer", answer_at);
+                }
+                let read = turns_after_compaction(&home, &main, time, false, layout);
+                assert_eq!(read, expected, "{case}");
+            }
+        }
+    }
+}
+
+/// When a post-step prompt shares the same creation millisecond as a dropped written summary
+/// (`completes == false`) and sorts before it by message id, the prompt stays in Turn 1 in both
+/// layouts.
+#[test]
+fn an_imported_dropped_written_summary_same_timestamp_as_pre_prompt_keeps_pre_in_turn() {
+    let time = now() - 1000;
+    for (during_summary, expected) in [
+        (false, "first pre: interrupted | next: completed"),
+        (true, "first pre: interrupted | meanwhile: completed"),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let case = format!("during_summary: {during_summary}, {layout:?}");
+            let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+            end_in_1x(&home, "last", time + 10);
+            say(&home, &main, "pre", time + 10, layout);
+            // When `during_summary` is false, place the request at `time + 10` after `msg_pre` so
+            // 1.x does not treat `pre` as a later user message that the run went on to answer.
+            let (compact_id, compact_at, summary_id) = if during_summary {
+                ("compact1", time + 5, "summary1")
+            } else {
+                ("z_compact1", time + 10, "z_summary1")
+            };
+            ask_for_compaction_in_1x(&home, &main, compact_id, compact_at);
+            summarize_until_in_1x(
+                &home,
+                &main,
+                (summary_id, compact_id),
+                (time + 10, time + 20),
+                (Some("stop"), None),
+            );
+            maybe_add_compaction_to_2x(&home, &main, compact_id, compact_at, None, layout);
+            if during_summary {
+                say(&home, &main, "meanwhile", time + 12, layout);
+                ask_for_compaction_in_1x(&home, &main, "compact2", time + 15);
+                match layout {
+                    Layout::V1 => answer_in_1x(&home, &main, "answer", time + 25),
+                    Layout::Imported => answer_in_both(&home, &main, "answer", time + 25),
+                }
+            }
+            let read = turns_after_compaction(&home, &main, time, !during_summary, layout);
+            assert_eq!(read, expected, "{case}");
+        }
+    }
+}
+
+/// A dropped unwritten asked-compaction summary restored at its own position keeps a pre-compact
+/// prompt in Turn 1 even when a prompt or report arrives before the summary records its end and
+/// starts the next run.
+#[test]
+fn an_imported_dropped_unwritten_summary_keeps_pre_prompt_in_its_turn() {
+    let time = now() - 1000;
+    for (error, outcome) in [
+        ("MessageAbortedError", "interrupted"),
+        ("APIError", "failed"),
+    ] {
+        for is_report in [false, true] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let case = format!("{error}, report: {is_report}, {layout:?}");
+                let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+                end_in_1x(&home, "last", time + 10);
+                say(&home, &main, "pre", time + 3, layout);
+                ask_for_compaction_in_1x(&home, &main, "compact", time + 5);
+                summarize_until_in_1x(
+                    &home,
+                    &main,
+                    ("summary", "compact"),
+                    (time + 11, time + 20),
+                    (None, Some(error)),
+                );
+                if is_report {
+                    report_in_1x(&home, &main, "report", time + 15);
+                    if layout == Layout::Imported {
+                        add_synthetic_to_2x(&home, &main, "report", time + 15, REPORT);
+                    }
+                } else {
+                    say(&home, &main, "next", time + 15, layout);
+                }
+                match layout {
+                    Layout::V1 => answer_in_1x(&home, &main, "answer", time + 25),
+                    Layout::Imported => answer_in_both(&home, &main, "answer", time + 25),
+                }
+                let expected = if is_report {
+                    format!("first pre: {outcome} | -: completed")
+                } else {
+                    format!("first pre: {outcome} | next: completed")
+                };
+                let read = turns_after_compaction(&home, &main, time, false, layout);
+                assert_eq!(read, expected, "{case}");
+            }
+        }
+    }
+}
+
+/// A `/compact` asked for during a mid-run summary step after a post-step prompt still ends Turn 1
+/// without leaking summary text, both after an auto-compaction (kept or dropped) and in a
+/// two-compaction chain.
+#[test]
+fn an_imported_compaction_asked_during_mid_run_summary_after_post_step_prompt_ends_its_turn() {
+    let time = now() - 1000;
+    // Member 1: post-step prompt + auto-compaction + `/compact` during the auto-compaction.
+    for continues in [true, false] {
+        for (finish, error, outcome) in summary_endings() {
+            let outcome = in_turns_notation(&left_unanswered(outcome));
+            for layout in [Layout::V1, Layout::Imported] {
+                let case =
+                    format!("auto continues: {continues}, {finish:?}, {error:?}, {layout:?}");
+                let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+                end_in_1x(&home, "last", time + 10);
+                say(&home, &main, "meanwhile", time + 10, layout);
+                let part = json!({"type": "compaction", "auto": true, "overflow": false});
+                send_part_in_1x(&home, &main, "earlier", time + 10, &part);
+                summarize_until_in_1x(
+                    &home,
+                    &main,
+                    ("earlier_summary", "earlier"),
+                    (time + 11, time + 20),
+                    (Some("stop"), None),
+                );
+                ask_for_compaction_in_1x(&home, &main, "asked", time + 15);
+                let parent = if continues {
+                    add_synthetic_to_1x(&home, &main, "continue", time + 20, "Continue");
+                    "continue"
+                } else {
+                    "asked"
+                };
+                summarize_until_in_1x(
+                    &home,
+                    &main,
+                    ("last_summary", parent),
+                    (time + 21, time + 30),
+                    (finish, error),
+                );
+                if layout == Layout::Imported {
+                    maybe_add_compaction_to_2x(&home, &main, "earlier", time + 10, None, layout);
+                    if continues {
+                        add_synthetic_to_2x(&home, &main, "continue", time + 20, "Continue");
+                        add_kept_summary_to_2x(
+                            &home,
+                            &main,
+                            "last_summary",
+                            (time + 21, time + 40),
+                            (finish, error),
+                        );
+                    } else {
+                        maybe_add_compaction_to_2x(&home, &main, "asked", time + 15, error, layout);
+                    }
+                }
+                say(&home, &main, "next", time + 70, layout);
+                match layout {
+                    Layout::V1 => {
+                        answer_in_1x(&home, &main, "answer", time + 71);
+                        set_1x_updated(&home, time);
+                    }
+                    Layout::Imported => answer_in_both(&home, &main, "answer", time + 71),
+                }
+                let events = check_session(&home.reader(), &main);
+                assert_eq!(
+                    turns_from(&events, "first"),
+                    format!("first meanwhile: {outcome} | next: completed"),
+                    "{case}"
+                );
+                assert!(!texts(&events).contains(&"last_summary"), "{case}");
+            }
+        }
+    }
+
+    // Member 2: two-compaction chain after a post-step prompt.
+    for (finish, error, outcome) in summary_endings() {
+        let outcome = in_turns_notation(&left_unanswered(outcome));
+        for layout in [Layout::V1, Layout::Imported] {
+            let case = format!("chain {finish:?}, {error:?}, {layout:?}");
+            let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+            end_in_1x(&home, "last", time + 10);
+            ask_for_compaction_in_1x(&home, &main, "compact1", time + 5);
+            say(&home, &main, "meanwhile", time + 11, layout);
+            summarize_until_in_1x(
+                &home,
+                &main,
+                ("summary1", "meanwhile"),
+                (time + 12, time + 20),
+                (Some("stop"), None),
+            );
+            ask_for_compaction_in_1x(&home, &main, "compact2", time + 14);
+            say(&home, &main, "prompt2", time + 15, layout);
+            summarize_until_in_1x(
+                &home,
+                &main,
+                ("summary2", "prompt2"),
+                (time + 21, time + 30),
+                (finish, error),
+            );
+            if layout == Layout::Imported {
+                add_kept_summary_to_2x(
+                    &home,
+                    &main,
+                    "summary1",
+                    (time + 12, time + 40),
+                    (Some("stop"), None),
+                );
+                add_kept_summary_to_2x(
+                    &home,
+                    &main,
+                    "summary2",
+                    (time + 21, time + 41),
+                    (finish, error),
+                );
+            }
+            say(&home, &main, "next", time + 70, layout);
+            match layout {
+                Layout::V1 => {
+                    answer_in_1x(&home, &main, "answer", time + 71);
+                    set_1x_updated(&home, time);
+                }
+                Layout::Imported => answer_in_both(&home, &main, "answer", time + 71),
+            }
+            let events = check_session(&home.reader(), &main);
+            assert_eq!(
+                turns_from(&events, "first"),
+                format!("first meanwhile prompt2: {outcome} | next: completed"),
+                "{case}"
+            );
+            assert!(!texts(&events).contains(&"summary1"), "{case}");
+            assert!(!texts(&events).contains(&"summary2"), "{case}");
+        }
+    }
+}
+
 /// Only an overflow explains a step with no `finish`, and a step whose call the user turned down
 /// stopped opencode by itself. A compaction that a later prompt's run then starts and that writes
 /// no summary does not date their end.

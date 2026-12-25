@@ -37,14 +37,16 @@
 //!   prompt since, and otherwise leaves it interrupted. A summary step that wrote none ends the
 //!   Turn as it ended. After an answer, the Turn ends as the answer did, however the compaction
 //!   ended.
-//! - 2.x's import leaves out the summary step that answers a compaction's request. The step
-//!   before it takes its end from 1.x's row of it, so the Turn reads the same, when opencode
+//! - 2.x's import leaves out the summary step that answers a compaction's request. When opencode
 //!   started the compaction and its summary step ended without writing a summary (after a step
-//!   that overflowed the context, or one that called a tool and had none turned down), or when
-//!   the user asked for one while a step that called a tool (and had none turned down) still ran
-//!   and its summary step ended. Once 2.x has imported the session, an answer's Turn reads as
-//!   the answer left it, however the compaction after it ended. And the next prompt joins the
-//!   Turn of a tool call if opencode died during the compaction after it.
+//!   that overflowed the context, or one that called a tool and had none turned down), the step
+//!   before it takes its end from 1.x's row of it, so the Turn reads the same. When the user
+//!   asked for one while a step that called a tool (and had none turned down) still ran, or
+//!   while a later compaction of its run did, and the summary step ended, an imported session
+//!   reads the summary step from 1.x's rows so the Turn ends there too. Once 2.x has imported
+//!   the session, an answer's Turn reads as the answer left it, however the compaction after it
+//!   ended. And the next prompt joins the Turn of a tool call if opencode died during the
+//!   compaction after it.
 //! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
 //!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
