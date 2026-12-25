@@ -1066,7 +1066,7 @@ fn a_session_from_before_profiles_is_resumed_and_belongs_to_claude() {
     let claude = FakeClaude::install(&home, &turns(&["Hello"]));
     let paths = home.paths();
     paths.prepare().unwrap();
-    // Migration 7 adds profiles and Thread options.
+    // Migration 7 (the profiles migration) adds Thread options and session/outbox columns beside profile.
     let old = Database::open(
         &paths.database(),
         &paths.progress_note(),
@@ -1091,9 +1091,9 @@ fn a_session_from_before_profiles_is_resumed_and_belongs_to_claude() {
     );
 
     // Keep exercising migration 7 even when later migrations exist.
-    let mut opts = options(&home);
-    opts.migrations.push("SELECT 1;");
-    let _steady = home.start(opts);
+    let mut options = options(&home);
+    options.migrations.push("SELECT 1;");
+    let _steady = home.start(options);
     assert!(
         paths.data.join("steady.db.bak-6").exists(),
         "Steady should migrate from version 6 and run migration 7"
