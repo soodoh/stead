@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Ambient git variables that could redirect `git -C <dir>` away from `<dir>`.
 const STRIPPED_GIT_ENV: &[&str] = &[
@@ -24,11 +24,14 @@ const STRIPPED_GIT_ENV: &[&str] = &[
     "GIT_SUPER_PREFIX",
 ];
 
-/// Maximum length of a `git clone` failure message returned to clients.
-const MAX_CLONE_ERROR_LEN: usize = 512;
+/// Maximum length of a git command failure message returned or logged.
+const MAX_GIT_ERROR_LEN: usize = 512;
 
-/// How often a clone looks whether it is done, or to be cut short.
-const CLONE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How often a cancellable git command checks whether it is done or to be cut short.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Maximum wall-clock duration allowed for a background `git fetch`.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Why a directory could not be resolved to a git repository.
 #[derive(Debug)]
@@ -56,6 +59,112 @@ impl fmt::Display for ResolveError {
 }
 
 impl std::error::Error for ResolveError {}
+
+/// Status of a git working tree as reported by `git status --porcelain=v2 --branch -z`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoStatus {
+    /// Current branch name, or `None` when `HEAD` is detached.
+    pub branch: Option<String>,
+    /// Number of dirty working tree entries (staged, unstaged, conflicted, or untracked).
+    pub dirty_count: u64,
+    /// Commits on `HEAD` ahead of its upstream tracking branch, or `None` without an upstream.
+    pub ahead: Option<u64>,
+    /// Commits on the upstream tracking branch ahead of `HEAD`, or `None` without an upstream.
+    pub behind: Option<u64>,
+}
+
+/// Inspects `dir`'s working tree status with `--no-optional-locks` so polling never contends on
+/// `.git/index.lock`.
+pub fn status(dir: &Path) -> Result<RepoStatus, ResolveError> {
+    let output = git_command(None)
+        .env("LC_ALL", "C")
+        .args(["--no-optional-locks", "-C"])
+        .arg(dir)
+        .args([
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=normal",
+        ])
+        .output()
+        .map_err(ResolveError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
+        {
+            return Err(ResolveError::NotAGitRepository);
+        }
+        let reason = stderr.lines().next().unwrap_or_default().to_owned();
+        return Err(ResolveError::Io(io::Error::other(reason)));
+    }
+    Ok(parse_status(&output.stdout))
+}
+
+/// Parses raw output of `git status --porcelain=v2 --branch -z`.
+pub fn parse_status(bytes: &[u8]) -> RepoStatus {
+    let mut status = RepoStatus::default();
+    let mut fields = bytes
+        .split(|&byte| byte == 0)
+        .filter(|field| !field.is_empty());
+    while let Some(field) = fields.next() {
+        if let Some(header) = field.strip_prefix(b"# ") {
+            if let Some(head) = header.strip_prefix(b"branch.head ") {
+                if head != b"(detached)" {
+                    status.branch = Some(String::from_utf8_lossy(head).into_owned());
+                }
+            } else if let Some(ab) = header.strip_prefix(b"branch.ab ") {
+                let ab = String::from_utf8_lossy(ab);
+                let mut parts = ab.split_whitespace();
+                if let (Some(ahead), Some(behind)) = (parts.next(), parts.next()) {
+                    status.ahead = ahead.strip_prefix('+').and_then(|n| n.parse().ok());
+                    status.behind = behind.strip_prefix('-').and_then(|n| n.parse().ok());
+                }
+            }
+        } else if let Some(&tag) = field.first()
+            && field.get(1) == Some(&b' ')
+        {
+            match tag {
+                b'1' | b'u' | b'?' => status.dirty_count += 1,
+                b'2' => {
+                    status.dirty_count += 1;
+                    // Renamed/copied records carry the original path as the next NUL field.
+                    let _ = fields.next();
+                }
+                _ => {}
+            }
+        }
+    }
+    status
+}
+
+/// Runs `git fetch` in `dir`, using `home` as `HOME` when given so git reads that user's
+/// configuration without prompting. Skips repositories with no configured remote. Cuts the fetch
+/// short once `is_stopping` returns `true` or `FETCH_TIMEOUT` elapses.
+pub fn fetch(
+    dir: &Path,
+    home: Option<&OsStr>,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    if !has_remote(dir, home) {
+        return Ok(());
+    }
+    let mut command = git_command(home);
+    command
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "30")
+        .args(["-c", "protocol.ext.allow=never", "-C"])
+        .arg(dir)
+        .arg("fetch");
+    run_cancellable_git(command, "git fetch", Some(FETCH_TIMEOUT), is_stopping)
+}
+
+fn has_remote(dir: &Path, home: Option<&OsStr>) -> bool {
+    let Ok(output) = git_command(home).arg("-C").arg(dir).arg("remote").output() else {
+        return false;
+    };
+    output.status.success() && !output.stdout.iter().all(u8::is_ascii_whitespace)
+}
 
 /// A validated clone source and the directory name it defaults to under `project.clone_dir`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,9 +469,17 @@ fn run_clone(
         .env("GIT_HTTP_LOW_SPEED_TIME", "300")
         .args(["-c", "protocol.ext.allow=never", "clone", "--"])
         .arg(url)
-        .arg(destination)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .arg(destination);
+    run_cancellable_git(command, "git clone", None, is_stopping)
+}
+
+fn run_cancellable_git(
+    mut command: Command,
+    label: &str,
+    timeout: Option<Duration>,
+    is_stopping: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
     // SAFETY: the closure runs in the forked child before exec and calls only `setsid`, which is
     // async-signal-safe.
     unsafe {
@@ -372,7 +489,7 @@ fn run_clone(
             _ => Ok(()),
         });
     }
-    let failed = |error: io::Error| format!("cannot run `git clone`: {error}");
+    let failed = |error: io::Error| format!("cannot run `{label}`: {error}");
     let mut git = command.spawn().map_err(failed)?;
     let mut pipe = git.stderr.take().expect("it is piped");
     let reading = thread::spawn(move || {
@@ -380,6 +497,7 @@ fn run_clone(
         let _ = pipe.read_to_end(&mut stderr);
         stderr
     });
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let status = loop {
         if let Some(status) = git.try_wait().map_err(failed)? {
             break status;
@@ -389,7 +507,12 @@ fn run_clone(
             let _ = git.wait();
             return Err("Steady is stopping".to_owned());
         }
-        thread::sleep(CLONE_POLL_INTERVAL);
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            kill_group(&git);
+            let _ = git.wait();
+            return Err(format!("`{label}` timed out"));
+        }
+        thread::sleep(POLL_INTERVAL);
     };
     let stderr = reading.join().unwrap_or_default();
     if status.success() {
@@ -398,14 +521,14 @@ fn run_clone(
     let stderr = String::from_utf8_lossy(&stderr);
     let reason = redact_credentials(stderr.trim());
     if reason.is_empty() {
-        return Err(format!("`git clone` failed with {status}"));
+        return Err(format!("`{label}` failed with {status}"));
     }
     let mut message = reason.replace('\n', "; ");
-    if message.len() > MAX_CLONE_ERROR_LEN {
-        message.truncate(message.floor_char_boundary(MAX_CLONE_ERROR_LEN));
+    if message.len() > MAX_GIT_ERROR_LEN {
+        message.truncate(message.floor_char_boundary(MAX_GIT_ERROR_LEN));
         message.push('…');
     }
-    Err(format!("`git clone` failed: {message}"))
+    Err(format!("`{label}` failed: {message}"))
 }
 
 /// Kills `leader`, which leads its process group and hasn't been waited for, with all its group,

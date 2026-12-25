@@ -309,6 +309,32 @@ name: string,
 is_shell: boolean, };
 
 /**
+ * Live git status for a Project's repository or a Thread's workspace, published to the
+ * Environment index under [`GIT_STATUS_RECORD_KIND`].
+ */
+export type GitStatusRecord = { 
+/**
+ * Current branch name, or `None` when `HEAD` is detached.
+ */
+branch?: string | null, 
+/**
+ * Number of dirty working tree entries (staged, unstaged, conflicted, or untracked).
+ */
+dirty_count: number, 
+/**
+ * Commits on `HEAD` ahead of its upstream tracking branch, or `None` without an upstream.
+ */
+ahead?: number | null, 
+/**
+ * Commits on the upstream tracking branch ahead of `HEAD`, or `None` without an upstream.
+ */
+behind?: number | null, 
+/**
+ * Optional pull request badge populated by the forge.
+ */
+pull_request?: PullRequestBadge | null, };
+
+/**
  * Why a Handoff was needed.
  */
 export type HandoffReason = "profile_switch" | "fork" | "rewind" | "recovery";
@@ -883,6 +909,26 @@ choices: Array<ChoiceId>, };
 export type PromptId = string;
 
 /**
+ * The pull request badge slot on a [`GitStatusRecord`], populated by the forge.
+ */
+export type PullRequestBadge = { 
+/**
+ * The pull request number.
+ */
+number: number, 
+/**
+ * The pull request's state.
+ */
+state: PullRequestState, };
+
+/**
+ * Where a pull request stands, for the badge on a [`GitStatusRecord`].
+ *
+ * Later work may add states, so matches outside this crate need a wildcard arm.
+ */
+export type PullRequestState = "open" | "draft" | "merged" | "closed";
+
+/**
  * The answer to an [`ItemKind::Question`].
  */
 export type QuestionAnswer = { "type": "answered", 
@@ -1261,7 +1307,11 @@ focused: boolean,
 /**
  * When the user last pressed a key or used the mouse in the client.
  */
-last_input: Timestamp, } | { "type": "steady_restart", 
+last_input: Timestamp, } | { "type": "view_close", 
+/**
+ * What the closed View showed.
+ */
+object: ViewedObject, } | { "type": "steady_restart", 
 /**
  * The `steady` to run: an absolute path on the Environment.
  */
@@ -1406,7 +1456,7 @@ project: Project, } | { "type": "project_removed" } | { "type": "project_deleted
 /**
  * How many Threads were permanently deleted along with the Project.
  */
-deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "steady_restarted" };
+deleted_threads: number, } | { "type": "view_activity_noted" } | { "type": "view_closed" } | { "type": "steady_restarted" };
 
 /**
  * The id of the Rewind that marked an item as rewound (a ULID).
@@ -2089,7 +2139,7 @@ export type Upgrade = "client" | "server" | "either";
 export type UuidV7 = string;
 
 /**
- * What a View shows, in a [`RequestBody::ViewActivity`].
+ * What a View shows, in a [`RequestBody::ViewActivity`] or [`RequestBody::ViewClose`].
  *
  * Later work may add more, so matches outside this crate need a wildcard arm.
  */
@@ -2097,7 +2147,15 @@ export type ViewedObject = { "type": "page",
 /**
  * The page.
  */
-page: Page, } | { "type": "unsupported" };
+page: Page, } | { "type": "thread", 
+/**
+ * The Thread.
+ */
+thread_id: ThreadId, } | { "type": "project", 
+/**
+ * The Project.
+ */
+project_id: ProjectId, } | { "type": "unsupported" };
 
 /**
  * A [`SplitChild`]'s weight: a finite number. [`ThreadLayout::validate`] checks that it is

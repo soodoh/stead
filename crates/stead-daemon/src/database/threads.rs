@@ -3,6 +3,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
+use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
 use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{THREAD_RECORD_KIND, Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
@@ -57,6 +58,7 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()> {
         json::encode_optional(thread.parent.as_deref())?,
         thread.title.is_some(),
     ])?;
+    tx.git_targets_changed();
     Ok(())
 }
 
@@ -328,6 +330,7 @@ pub fn delete(
         .execute([thread_id.as_str()])?;
     if deleted > 0 {
         environment_index::delete(tx, THREAD_RECORD_KIND, thread_id.as_str(), now)?;
+        environment_index::delete(tx, GIT_STATUS_RECORD_KIND, thread_id.as_str(), now)?;
         tx.thread_deleted(thread_id);
     }
     Ok(deleted > 0)

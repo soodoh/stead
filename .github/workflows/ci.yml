@@ -63,6 +63,7 @@ jobs:
             crates/stead-client/tests/keepalive.rs
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database/identity.rs
+            crates/stead-daemon/src/git_status.rs
             crates/stead-daemon/src/harnesses/runner.rs
             crates/stead-daemon/src/hold.rs
             crates/stead-daemon/src/listener.rs
@@ -84,6 +85,7 @@ jobs:
             crates/stead-daemon/tests/catch_up.rs
             crates/stead-daemon/tests/common/process.rs
             crates/stead-daemon/tests/durability.rs
+            crates/stead-daemon/tests/git_status.rs
             crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
             crates/stead-daemon/tests/profiles.rs

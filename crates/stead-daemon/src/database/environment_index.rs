@@ -4,7 +4,7 @@
 //! One seq numbers every change, whatever its record's kind, from 1 with no gaps.
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::{
     INDEX_RETENTION, IndexChange, IndexRecord, IndexRecords, MAX_RECORD_LEN,
@@ -132,6 +132,18 @@ pub fn changes_after(
         .query_map([to_sql(seq), limit], decode_change)?
         .collect::<rusqlite::Result<_>>()
         .map(Some)
+}
+
+/// The value of the record with this kind and key, if there is one.
+pub fn get(
+    connection: &Connection,
+    kind: &str,
+    key: &str,
+) -> rusqlite::Result<Option<serde_json::Value>> {
+    connection
+        .prepare_cached("SELECT value FROM index_records WHERE kind = ?1 AND key = ?2")?
+        .query_row([kind, key], |row| json::get(row, 0))
+        .optional()
 }
 
 /// Every record, and the seq of the last change in them.

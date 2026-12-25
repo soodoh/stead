@@ -21,6 +21,7 @@ use stead_protocol::keepalive;
 use crate::build;
 use crate::connections::{self, Clock, OpenConnections, Sessions};
 use crate::database::{self, Changes, Database, projects as db_projects};
+use crate::git_status;
 use crate::harnesses::{self, Harnesses, Notifications, Notifier};
 use crate::listener::{self, ConnectionHandler};
 use crate::lock::{InstanceLock, LockError};
@@ -37,6 +38,7 @@ use crate::startup::{self, Recovery};
 use crate::terminals::{self, Terminals, TerminalsRuntime};
 use crate::upgrade::Upgrader;
 use crate::upgrade::descriptors::Inherited;
+use crate::view_activity::ViewActivityTracker;
 
 /// `steady serve`'s exit code when another Steady holds the single-instance lock.
 /// `stead`'s auto-start treats it as "already running" (EX_TEMPFAIL in sysexits).
@@ -182,11 +184,12 @@ pub fn start_in_process(
         .spawn(move || startup::run(&mut steady))
         .map_err(failed("start"))?;
     // The sender is dropped without a message when the start fails.
-    if let Ok(terminals) = listens.recv() {
+    if let Ok((terminals, view_activity)) = listens.recv() {
         return Ok(RunningSteady {
             socket: paths.socket(),
             stopping,
             terminals,
+            view_activity,
             thread: Some(thread),
         });
     }
@@ -205,6 +208,7 @@ pub struct RunningSteady {
     socket: PathBuf,
     stopping: Arc<AtomicBool>,
     terminals: Arc<Terminals>,
+    view_activity: Arc<ViewActivityTracker>,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -212,6 +216,11 @@ impl RunningSteady {
     /// Handle to this Steady's [`Terminals`] manager, for tests and in-process callers.
     pub fn terminals(&self) -> &Arc<Terminals> {
         &self.terminals
+    }
+
+    /// Handle to this Steady's [`ViewActivityTracker`], for tests and in-process callers.
+    pub fn view_activity(&self) -> &Arc<ViewActivityTracker> {
+        &self.view_activity
     }
 }
 
@@ -229,8 +238,10 @@ impl Drop for RunningSteady {
 
 /// Steady's recovery start, and what each phase leaves for the ones after it.
 struct Steady {
-    // Fields drop in order, so the settings' watcher, the Projects monitor, the Harnesses and
-    // the Terminals stop before the database closes, and that before the lock is released.
+    // Fields drop in order, so the git status monitor, settings' watcher, the Projects monitor,
+    // the Harnesses and the Terminals stop before the database closes, and that before the lock
+    // is released.
+    git_status: Option<git_status::Monitor>,
     projects: Option<projects::Monitor>,
     clones: Arc<projects::Clones>,
     settings: Option<Watcher>,
@@ -238,6 +249,7 @@ struct Steady {
     harnesses: Option<Harnesses>,
     terminals_runtime: Option<TerminalsRuntime>,
     terminals: Option<Arc<Terminals>>,
+    view_activity: Arc<ViewActivityTracker>,
     database: Option<Arc<Database>>,
     notifier: Notifier,
     /// Taken by the Harnesses when they start.
@@ -245,11 +257,14 @@ struct Steady {
     terminal_notifier: terminals::Notifier,
     /// Taken by the Terminals supervisor when it starts.
     terminal_notifications: Option<terminals::Notifications>,
+    git_status_notifier: git_status::Notifier,
+    /// Taken by the git status monitor when it starts.
+    git_status_notifications: Option<git_status::Notifications>,
     connections: OpenConnections,
     paths: Paths,
     options: Options,
     /// Told once connections are accepted.
-    listening: Option<Sender<Arc<Terminals>>>,
+    listening: Option<Sender<(Arc<Terminals>, Arc<ViewActivityTracker>)>>,
     stopping: Arc<AtomicBool>,
     /// Changes the log's level, if this Steady has the log. Taken by the settings.
     log_level: Option<LevelHandle>,
@@ -263,9 +278,11 @@ impl Steady {
     fn new(paths: Paths, lock: InstanceLock, options: Options) -> Self {
         let (notifier, notifications) = harnesses::notifier();
         let (terminal_notifier, terminal_notifications) = terminals::notifier();
+        let (git_status_notifier, git_status_notifications) = git_status::notifier();
         let settings_files =
             SettingsFiles::new(paths.settings(), paths.secrets(), settings::registry());
         Self {
+            git_status: None,
             projects: None,
             clones: Arc::default(),
             settings: None,
@@ -273,11 +290,14 @@ impl Steady {
             harnesses: None,
             terminals_runtime: None,
             terminals: None,
+            view_activity: Arc::default(),
             database: None,
             notifier,
             notifications: Some(notifications),
             terminal_notifier,
             terminal_notifications: Some(terminal_notifications),
+            git_status_notifier,
+            git_status_notifications: Some(git_status_notifications),
             connections: OpenConnections::default(),
             paths,
             options,
@@ -304,6 +324,7 @@ impl Recovery for Steady {
         let connections = self.connections.clone();
         let notifier = self.notifier.clone();
         let terminal_notifier = self.terminal_notifier.clone();
+        let git_status_notifier = self.git_status_notifier.clone();
         let settings_files = Arc::clone(&self.settings_files);
         let database = Database::open(
             &self.paths.database(),
@@ -326,6 +347,9 @@ impl Recovery for Steady {
                 }
                 for terminal_id in &changes.deleted_terminals {
                     terminal_notifier.terminal_deleted(terminal_id);
+                }
+                if changes.git_targets_changed {
+                    git_status_notifier.targets_changed();
                 }
             },
         )
@@ -356,11 +380,23 @@ impl Recovery for Steady {
         let reloader = watcher.reloader();
         self.settings = Some(watcher);
         self.projects = Some(projects::Monitor::start(
-            database,
-            clock,
+            Arc::clone(&database),
+            Arc::clone(&clock),
             self.profiles(),
             reloader,
             Arc::clone(&self.clones),
+        )?);
+        let git_status_notifications = self
+            .git_status_notifications
+            .take()
+            .expect("the phase runs once");
+        self.git_status = Some(git_status::Monitor::start(
+            database,
+            clock,
+            self.profiles(),
+            Arc::clone(&self.view_activity),
+            &self.git_status_notifier,
+            git_status_notifications,
         )?);
         Ok(())
     }
@@ -441,6 +477,7 @@ impl Recovery for Steady {
                 settings: Arc::clone(&self.settings_files),
                 projects,
                 terminals: Arc::clone(&terminals),
+                view_activity: Arc::clone(&self.view_activity),
                 profiles: self.profiles(),
                 connections: self.connections.clone(),
                 upgrader: Arc::clone(&self.upgrader),
@@ -461,7 +498,7 @@ impl Recovery for Steady {
         let listener = self.upgrader.listen(listener);
         tracing::info!(socket = %socket.display(), inherited = is_inherited, "listening");
         if let Some(listening) = self.listening.take() {
-            let _ = listening.send(terminals);
+            let _ = listening.send((terminals, Arc::clone(&self.view_activity)));
         }
         listener::serve(listener, &self.upgrader, effective_uid(), &mut handler)
     }
