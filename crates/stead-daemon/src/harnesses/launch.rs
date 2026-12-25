@@ -42,10 +42,10 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         native_id,
         continuation_key,
         runs_with,
-        plan_mode,
+        opening: bodies,
         profile_slug,
         harness,
-    } = match prepare(context, thread_id)? {
+    } = match prepare(context, thread_id, &holder_id)? {
         Ok(prepared) => prepared,
         Err(problem) => return give_up(context, thread_id, None, &*problem),
     };
@@ -55,9 +55,8 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
     // What the adapter opens with is in the outbox before the holder exists, so whichever
     // Steady connects to the holder sends it.
     let mut opening = Vec::new();
-    if plan_mode {
+    for body in bodies {
         let id = CommandId::new(random::ulid(now)?.to_string());
-        let body = CommandBody::SetPlanMode { enabled: true };
         opening.push(Command::new(id, body));
     }
     let opening = process.digest(Vec::new(), opening, now)?;
@@ -144,13 +143,18 @@ struct Prepared {
     native_id: Option<NativeSessionId>,
     continuation_key: ContinuationKey,
     runs_with: RunsWith,
-    plan_mode: bool,
+    /// The commands to start with.
+    opening: Vec<CommandBody>,
     profile_slug: String,
     harness: &'static Harness,
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
-fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, Error>, Error> {
+fn prepare(
+    context: &Context,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+) -> Result<Result<Prepared, Error>, Error> {
     let profiles = context.profiles.current();
     let (thread, mut session) = context.database.read(|connection| {
         let thread = threads::get(connection, thread_id)?;
@@ -192,17 +196,36 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
     };
     let native_id = session.session_id().cloned();
 
-    let build = || -> Result<(HarnessAdapter, SpawnSpec), Error> {
+    let build = || -> Result<(HarnessAdapter, SpawnSpec, Vec<CommandBody>), Error> {
         let cwd = PathBuf::from(&thread.cwd);
-        let adapter = HarnessAdapter::new(protocol, &cwd, &session)?;
-        if thread.plan_mode && !adapter.static_capabilities().supports(Capability::PlanMode) {
+        let access_level = adapter::access_level(thread.access_level);
+        let adapter =
+            HarnessAdapter::new(protocol, &cwd, &session)?.for_process(holder_id, access_level);
+        let capabilities = adapter.static_capabilities();
+        let at_launch = adapter.launch_settings();
+        if thread.plan_mode && !capabilities.supports(Capability::PlanMode) {
             return Err(LaunchError::Unsupported("plan mode".to_owned()).into());
+        }
+        // A Harness that can't be launched with a setting may take it once it runs. The launch
+        // refuses any other setting it doesn't have.
+        let mut opening = Vec::new();
+        let (mut model, mut effort) = (thread.model.clone(), thread.effort.clone());
+        if !at_launch.model && capabilities.supports(Capability::SetModel) {
+            let model = model.take();
+            opening.extend(model.map(|model| CommandBody::SetModel { model }));
+        }
+        if !at_launch.effort && capabilities.supports(Capability::SetEffort) {
+            let effort = effort.take();
+            opening.extend(effort.map(|effort| CommandBody::SetEffort { effort }));
+        }
+        if thread.plan_mode {
+            opening.push(CommandBody::SetPlanMode { enabled: true });
         }
         let request = HeadlessLaunchRequest {
             session: session.clone(),
-            access_level: adapter::access_level(thread.access_level),
-            model: thread.model.clone(),
-            effort: thread.effort.clone(),
+            access_level,
+            model,
+            effort,
             state_dir: Some(context.paths.state.clone()),
             profile: profiles.resolve(&profile)?,
             ..HeadlessLaunchRequest::new_session(cwd)
@@ -211,15 +234,15 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
         for file in std::mem::take(&mut launch.state_files) {
             stage(&context.paths.state, &file)?;
         }
-        Ok((adapter, spawn_spec(launch)?))
+        Ok((adapter, spawn_spec(launch)?, opening))
     };
-    Ok(build().map(|(adapter, spawn)| Prepared {
+    Ok(build().map(|(adapter, spawn, opening)| Prepared {
         adapter,
         spawn,
         native_id,
         continuation_key,
         runs_with: RunsWith::of(&thread, &profile),
-        plan_mode: thread.plan_mode,
+        opening,
         profile_slug: profile.slug,
         harness: profile.harness,
     }))

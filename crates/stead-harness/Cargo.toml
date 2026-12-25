@@ -9,7 +9,11 @@ repository.workspace = true
 
 [dependencies]
 # Only the schema types: the ACP adapter keeps its own JSON-RPC state, so that it can be saved.
-agent-client-protocol = { version = "5.9.0", default-features = false, features = ["unstable_protocol_v2"] }
+agent-client-protocol = { version = "5.9.0", default-features = false, features = [
+    "unstable_protocol_v2",
+    "unstable_session_fork",
+    "unstable_session_rewind",
+] }
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # `bundled` compiles SQLite in, so reading a Harness's database never depends on the host's.
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
@@ -30,6 +34,8 @@ yaml-rust2 = { version = "0.13.2", default-features = false }
 libc = "0.2.192"
 
 [dev-dependencies]
+# Drives `stead-fake-harness` in-process against the real adapters.
+stead-fake-harness = { path = "../stead-fake-harness" }
 # `tests/impl_scan` finds the reader and adapter impls in `src`.
 syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3.27.0"

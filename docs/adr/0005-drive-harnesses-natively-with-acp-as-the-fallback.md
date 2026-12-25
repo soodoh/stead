@@ -4,7 +4,7 @@ Steady talks to a **Harness** through that harness's richest headless protocol. 
 
 ## Considered Options
 
-- **ACP for every harness**, as Toad and Zed do, reaching Claude through `claude-agent-acp`. That would mean one protocol and one adapter. We rejected it because ACP drops what makes Claude worth driving: steering priority, conversation rewind, effort control and the full list of slash commands. Generic ACP v1 also has no steering, fork or rewind.
+- **ACP for every harness**, as Toad and Zed do, reaching Claude through `claude-agent-acp`. That would mean one protocol and one adapter. We rejected it because ACP drops what makes Claude worth driving: steering priority, conversation rewind, effort control and the full list of slash commands. Generic ACP v1 also has no steering or rewind, and can fork a session only as a whole, where the agent offers that.
 - **Community Rust SDKs** for Claude and pi (`claude-codes`, `pi-codes`). We rejected them because these protocols are the part most exposed to upstream change, and we need to be able to patch them the same day. We keep our own wire layer in the workspace and use the official `agent-client-protocol` crate for ACP.
 
 ## Consequences

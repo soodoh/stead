@@ -11,7 +11,7 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use stead_cli::build;
 use stead_client::{Backoff, Client, ClientConfig, Connection, Keepalive};
-use stead_protocol::codec::{Frame, length_prefixed};
+use stead_protocol::codec::{Frame, MAX_FRAME_LEN, length_prefixed};
 use stead_protocol::environment_index::{IndexChange, IndexRecord, IndexRecords};
 use stead_protocol::handshake::{Build, Capabilities, ClientKind};
 use stead_protocol::request::{ErrorCode, Outcome, Request, RequestBody, RequestError};
@@ -45,6 +45,54 @@ const EPOCH: &str = "01KCRT0000EP0CH00000000001";
 
 type Responder = Box<dyn FnMut(&RequestBody, &IndexRecords) -> Option<Outcome> + Send>;
 
+/// Lifecycle state of a scripted Terminal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TerminalState {
+    Running(TerminalSnapshot),
+    Ended(TerminalSnapshot),
+    NotAttachable(RequestError),
+}
+
+impl TerminalState {
+    fn snapshot(&self) -> Option<&TerminalSnapshot> {
+        match self {
+            Self::Running(snapshot) | Self::Ended(snapshot) => Some(snapshot),
+            Self::NotAttachable(_) => None,
+        }
+    }
+
+    fn snapshot_mut(&mut self) -> Option<&mut TerminalSnapshot> {
+        match self {
+            Self::Running(snapshot) | Self::Ended(snapshot) => Some(snapshot),
+            Self::NotAttachable(_) => None,
+        }
+    }
+}
+
+/// One scripted Terminal held by the fake Steady.
+struct ScriptedTerminal {
+    state: TerminalState,
+    /// Attached Views, keyed by `(connection_id, view_id)` because `TerminalViewId` is only
+    /// unique within one session.
+    views: Vec<(u64, TerminalViewId)>,
+}
+
+/// One binary input frame received on a Terminal stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedTerminalInput {
+    pub terminal_id: TerminalId,
+    pub view: TerminalViewId,
+    pub bytes: Vec<u8>,
+}
+
+/// One `terminal_resize` request handled for an attached Terminal View.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedTerminalResize {
+    pub terminal_id: TerminalId,
+    pub view: TerminalViewId,
+    pub size: TerminalSize,
+}
+
 /// Everything the fake Steady holds, shared by every connection.
 #[derive(Default)]
 struct Storage {
@@ -55,31 +103,49 @@ struct Storage {
     responders: Vec<Responder>,
     recorded_responses: HashMap<DedupeKey, RecordedResponse>,
     requests: Vec<Request>,
+    /// Raw JSON of every incoming request frame (`{ id, client_request_id?, body }`), keeping
+    /// fields of request types this protocol build decodes as `RequestBody::Unsupported`.
+    raw_requests: Vec<Value>,
+    terminals: HashMap<TerminalId, ScriptedTerminal>,
+    terminal_inputs: Vec<RecordedTerminalInput>,
+    terminal_resizes: Vec<RecordedTerminalResize>,
 }
 
-/// The storage as a server session's Steady core.
-#[derive(Clone, Default)]
-struct Core(Arc<Mutex<Storage>>);
+/// One connection's handle to the shared storage as a server session's Steady core.
+struct ConnCore {
+    id: u64,
+    storage: Arc<Mutex<Storage>>,
+    terminal_recorded: Arc<Condvar>,
+}
 
-impl Core {
+impl ConnCore {
     fn lock(&self) -> MutexGuard<'_, Storage> {
-        lock(&self.0)
+        lock(&self.storage)
     }
 }
 
-impl BuildMismatchPolicy for Core {
+impl Drop for ConnCore {
+    fn drop(&mut self) {
+        let mut storage = self.lock();
+        for terminal in storage.terminals.values_mut() {
+            terminal.views.retain(|(conn_id, _)| *conn_id != self.id);
+        }
+    }
+}
+
+impl BuildMismatchPolicy for ConnCore {
     fn local_build_mismatch(&mut self, _: &Build) -> BuildMismatchDecision {
         BuildMismatchDecision::Refuse
     }
 }
 
-impl DedupeStore for Core {
+impl DedupeStore for ConnCore {
     fn recorded_response(&mut self, key: &DedupeKey) -> Option<RecordedResponse> {
         self.lock().recorded_responses.get(key).cloned()
     }
 }
 
-impl RequestHandler for Core {
+impl RequestHandler for ConnCore {
     fn handle_request(
         &mut self,
         _: Principal,
@@ -113,37 +179,78 @@ impl RequestHandler for Core {
     }
 }
 
-/// The fake Steady serves no Terminals yet (#255), so it refuses every attach.
-impl TerminalSource for Core {
+impl TerminalSource for ConnCore {
     fn attach_terminal(
         &mut self,
-        _: TerminalViewId,
-        _: &TerminalId,
-        _: TerminalSize,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        _size: TerminalSize,
     ) -> Result<TerminalSnapshot, RequestError> {
-        Err(RequestError {
-            code: ErrorCode::UnknownTerminal,
-            message: "the fake Steady has no Terminals".to_owned(),
-        })
+        let mut storage = self.lock();
+        let Some(terminal) = storage.terminals.get_mut(terminal_id) else {
+            return Err(RequestError {
+                code: ErrorCode::UnknownTerminal,
+                message: "the fake Steady has no such Terminal".to_owned(),
+            });
+        };
+        let snapshot = match &terminal.state {
+            TerminalState::Running(snapshot) | TerminalState::Ended(snapshot) => snapshot.clone(),
+            TerminalState::NotAttachable(error) => return Err(error.clone()),
+        };
+        terminal.views.push((self.id, view));
+        Ok(snapshot)
     }
 
-    fn resize_terminal_view(&mut self, _: TerminalViewId, _: &TerminalId, _: TerminalSize) {}
+    fn resize_terminal_view(
+        &mut self,
+        view: TerminalViewId,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+    ) {
+        self.lock().terminal_resizes.push(RecordedTerminalResize {
+            terminal_id: terminal_id.clone(),
+            view,
+            size,
+        });
+        self.terminal_recorded.notify_all();
+    }
 
-    fn terminal_input(&mut self, _: TerminalViewId, _: &TerminalId, _: Vec<u8>) {}
+    fn terminal_input(&mut self, view: TerminalViewId, terminal_id: &TerminalId, bytes: Vec<u8>) {
+        self.lock().terminal_inputs.push(RecordedTerminalInput {
+            terminal_id: terminal_id.clone(),
+            view,
+            bytes,
+        });
+        self.terminal_recorded.notify_all();
+    }
 
     fn resync_terminal_view(
         &mut self,
-        _: TerminalViewId,
-        _: TerminalViewId,
-        _: &TerminalId,
+        view: TerminalViewId,
+        renewed: TerminalViewId,
+        terminal_id: &TerminalId,
     ) -> Option<TerminalSnapshot> {
-        None
+        let mut storage = self.lock();
+        let terminal = storage.terminals.get_mut(terminal_id)?;
+        let at = terminal
+            .views
+            .iter()
+            .position(|&(conn_id, it)| conn_id == self.id && it == view)?;
+        let snapshot = terminal.state.snapshot()?.clone();
+        terminal.views[at] = (self.id, renewed);
+        Some(snapshot)
     }
 
-    fn detach_terminal(&mut self, _: TerminalViewId, _: &TerminalId) {}
+    fn detach_terminal(&mut self, view: TerminalViewId, terminal_id: &TerminalId) {
+        if let Some(terminal) = self.lock().terminals.get_mut(terminal_id) {
+            terminal
+                .views
+                .retain(|&(conn_id, it)| !(conn_id == self.id && it == view));
+        }
+    }
 }
 
-impl ThreadLogSource for Core {
+impl ThreadLogSource for ConnCore {
     fn thread_log_head(&mut self, thread_id: &ThreadId) -> Option<ThreadLogHead> {
         let storage = self.lock();
         let entries = storage.thread_logs.get(thread_id)?;
@@ -182,7 +289,7 @@ impl ThreadLogSource for Core {
     }
 }
 
-impl EnvironmentIndexSource for Core {
+impl EnvironmentIndexSource for ConnCore {
     fn environment_index_head(&mut self) -> Option<EnvironmentIndexHead> {
         Some(EnvironmentIndexHead {
             cursor: end_of_index(&self.lock().index_changes),
@@ -230,6 +337,16 @@ fn end_of_index(changes: &[RecordedIndexChange]) -> Cursor {
     }
 }
 
+fn record_index_change(storage: &mut Storage, change: IndexChange) {
+    let seq = end_of_index(&storage.index_changes).seq + 1;
+    storage.index.apply(change.clone());
+    storage.index_changes.push(RecordedIndexChange {
+        seq,
+        recorded_at: now(),
+        change,
+    });
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A failed assertion in a responder poisons the lock. Teardown must still work, and
     // reports it.
@@ -256,13 +373,14 @@ fn now() -> Timestamp {
 
 /// One client's connection.
 struct Served {
+    id: u64,
     stream: UnixStream,
-    session: Mutex<ServerSession<Core>>,
+    session: Mutex<ServerSession<ConnCore>>,
 }
 
 impl Served {
     /// Feeds the session with `input`, then does what it asks.
-    fn drive(&self, input: impl FnOnce(&mut ServerSession<Core>)) {
+    fn drive(&self, input: impl FnOnce(&mut ServerSession<ConnCore>)) {
         let mut session = lock(&self.session);
         input(&mut session);
         while let Some(output) = session.poll_output() {
@@ -280,12 +398,58 @@ impl Served {
 /// The open connections, each with the thread that reads it.
 type Connections = Vec<(Arc<Served>, JoinHandle<()>)>;
 
+/// Extracts raw JSON payloads from length-prefixed frames in lockstep with
+/// [`length_prefixed::Decoder`], so request types that decode as `RequestBody::Unsupported` keep
+/// their original JSON for assertions.
+#[derive(Default)]
+struct RawRequestReader {
+    buf: Vec<u8>,
+    consumed: usize,
+}
+
+impl RawRequestReader {
+    fn push(&mut self, bytes: &[u8]) {
+        if self.consumed > 0 {
+            self.buf.drain(..self.consumed);
+            self.consumed = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Consumes the next complete frame and returns its JSON object (without the envelope's
+    /// `"type": "request"`) if it was a control request frame.
+    fn next_request(&mut self) -> Option<Value> {
+        let pending = &self.buf[self.consumed..];
+        let (prefix, rest) = pending.split_first_chunk::<4>()?;
+        let len = u32::from_be_bytes(*prefix) as usize;
+        if len == 0 || len > MAX_FRAME_LEN || rest.len() < len {
+            return None;
+        }
+        let kind = rest[0];
+        let payload = &rest[1..len];
+        self.consumed += 4 + len;
+        if kind != 0 {
+            return None;
+        }
+        let mut value: Value = serde_json::from_slice(payload).ok()?;
+        let map = value.as_object_mut()?;
+        if map.get("type").and_then(Value::as_str) != Some("request") {
+            return None;
+        }
+        map.remove("type");
+        Some(value)
+    }
+}
+
 /// What the test's handle, the accept thread and every connection share.
 struct Shared {
     build: Build,
-    core: Core,
+    storage: Arc<Mutex<Storage>>,
+    next_connection_id: AtomicU64,
     /// Notified after each recorded request.
     request_recorded: Condvar,
+    /// Notified after each recorded Terminal input or resize.
+    terminal_recorded: Arc<Condvar>,
     /// `None` once the fake Steady has stopped.
     connections: Mutex<Option<Connections>>,
 }
@@ -294,10 +458,16 @@ impl Shared {
     fn new(build: Build) -> Arc<Self> {
         Arc::new(Self {
             build,
-            core: Core::default(),
+            storage: Arc::new(Mutex::new(Storage::default())),
+            next_connection_id: AtomicU64::new(1),
             request_recorded: Condvar::new(),
+            terminal_recorded: Arc::new(Condvar::new()),
             connections: Mutex::new(Some(Vec::new())),
         })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Storage> {
+        lock(&self.storage)
     }
 
     /// Runs a session on `stream` until the client goes or the fake Steady stops.
@@ -314,10 +484,17 @@ impl Shared {
             snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
             outbound_queue_bytes: DEFAULT_OUTBOUND_QUEUE_BYTES,
         };
+        let id = self.next_connection_id.fetch_add(1, Ordering::Relaxed);
         let nonce = Nonce::from_bytes([7; Nonce::LEN]);
+        let core = ConnCore {
+            id,
+            storage: Arc::clone(&self.storage),
+            terminal_recorded: Arc::clone(&self.terminal_recorded),
+        };
         let served = Arc::new(Served {
+            id,
             stream,
-            session: Mutex::new(ServerSession::new(config, nonce, self.core.clone())),
+            session: Mutex::new(ServerSession::new(config, nonce, core)),
         });
         let reader = {
             let (shared, served) = (Arc::clone(self), Arc::clone(&served));
@@ -331,12 +508,20 @@ impl Shared {
         // The server speaks first.
         served.drive(|_| {});
         let mut decoder = length_prefixed::Decoder::new();
+        let mut raw_reader = RawRequestReader::default();
         let mut buf = [0; 4096];
         while let Ok(read @ 1..) = (&served.stream).read(&mut buf) {
             decoder.push(&buf[..read]);
+            raw_reader.push(&buf[..read]);
             while let Some(frame) = decoder.next_frame().expect("the client's frames decode") {
+                let raw_request = raw_reader.next_request();
                 if let Frame::Control(ControlFrame::Request(request)) = &frame {
-                    self.core.lock().requests.push(request.clone());
+                    let mut storage = self.lock();
+                    storage.requests.push(request.clone());
+                    if let Some(raw) = raw_request {
+                        storage.raw_requests.push(raw);
+                    }
+                    drop(storage);
                     self.request_recorded.notify_all();
                 }
                 served.drive(|session| session.handle_frame(frame, now()));
@@ -436,7 +621,7 @@ impl FakeSteady {
         entries: impl IntoIterator<Item = Entry>,
     ) {
         {
-            let mut storage = self.shared.core.lock();
+            let mut storage = self.shared.lock();
             let log = storage.thread_logs.entry(thread_id.clone()).or_default();
             for entry in entries {
                 let next = end_of(log).seq + 1;
@@ -452,7 +637,153 @@ impl FakeSteady {
     /// Forgets the log of `thread_id`, as a Steady on another database would. A client
     /// learns of it when it next subscribes.
     pub fn remove_thread_log(&self, thread_id: &ThreadId) {
-        self.shared.core.lock().thread_logs.remove(thread_id);
+        self.shared.lock().thread_logs.remove(thread_id);
+    }
+
+    /// Seeds an attachable Terminal with its current `size` and snapshot `bytes`.
+    pub fn seed_terminal(
+        &self,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+        snapshot: impl Into<Vec<u8>>,
+    ) {
+        let state = TerminalState::Running(TerminalSnapshot {
+            size,
+            bytes: snapshot.into(),
+        });
+        let mut storage = self.shared.lock();
+        let terminal = storage
+            .terminals
+            .entry(terminal_id.clone())
+            .or_insert_with(|| ScriptedTerminal {
+                state: state.clone(),
+                views: Vec::new(),
+            });
+        terminal.state = state;
+    }
+
+    /// Marks a seeded Terminal as ended with `reason` and optional `exit_status`.
+    ///
+    /// The Terminal keeps its last snapshot so late attaches still see its final screen, drops
+    /// further [`terminal_output`](Self::terminal_output), and publishes `state: "ended"`,
+    /// `end_reason`, and `exit_status` on its `"terminal"` Environment index record.
+    pub fn end_terminal(
+        &self,
+        terminal_id: &TerminalId,
+        reason: impl Into<String>,
+        exit_status: Option<i32>,
+    ) {
+        let reason = reason.into();
+        {
+            let mut storage = self.shared.lock();
+            let terminal = storage
+                .terminals
+                .get_mut(terminal_id)
+                .unwrap_or_else(|| panic!("the fake Steady has no Terminal {terminal_id}"));
+            let snapshot = terminal
+                .state
+                .snapshot()
+                .unwrap_or_else(|| panic!("Terminal {terminal_id} is not attachable"))
+                .clone();
+            terminal.state = TerminalState::Ended(snapshot);
+            let mut fields = match storage.index.get("terminal", terminal_id.as_str()) {
+                Some(Value::Object(map)) => map.clone(),
+                _ => serde_json::Map::new(),
+            };
+            fields.insert("state".to_owned(), Value::String("ended".to_owned()));
+            fields.insert("end_reason".to_owned(), Value::String(reason));
+            fields.insert(
+                "exit_status".to_owned(),
+                exit_status.map_or(Value::Null, Value::from),
+            );
+            record_index_change(
+                &mut storage,
+                IndexChange::Upsert {
+                    record: IndexRecord {
+                        kind: "terminal".to_owned(),
+                        key: terminal_id.as_str().to_owned(),
+                        value: Value::Object(fields),
+                    },
+                },
+            );
+        }
+        self.notify_index_changed();
+    }
+
+    /// Marks a Terminal as not attachable, refusing future attaches with `error`.
+    pub fn set_terminal_not_attachable(&self, terminal_id: &TerminalId, error: RequestError) {
+        let state = TerminalState::NotAttachable(error);
+        let mut storage = self.shared.lock();
+        let terminal = storage
+            .terminals
+            .entry(terminal_id.clone())
+            .or_insert_with(|| ScriptedTerminal {
+                state: state.clone(),
+                views: Vec::new(),
+            });
+        terminal.state = state;
+    }
+
+    /// Appends live output `bytes` to a running Terminal and delivers them to every attached
+    /// View. Output for an ended or not-attachable Terminal is ignored.
+    pub fn terminal_output(&self, terminal_id: &TerminalId, bytes: &[u8]) {
+        let views = {
+            let mut storage = self.shared.lock();
+            let terminal = storage
+                .terminals
+                .get_mut(terminal_id)
+                .unwrap_or_else(|| panic!("the fake Steady has no Terminal {terminal_id}"));
+            let TerminalState::Running(snapshot) = &mut terminal.state else {
+                return;
+            };
+            snapshot.bytes.extend_from_slice(bytes);
+            terminal.views.clone()
+        };
+        self.for_terminal_views(&views, |session, view| session.terminal_output(view, bytes));
+    }
+
+    /// Replaces a seeded Terminal's snapshot and size, and sends `terminal_resync` to every
+    /// attached View.
+    pub fn terminal_resync(
+        &self,
+        terminal_id: &TerminalId,
+        size: TerminalSize,
+        snapshot: impl Into<Vec<u8>>,
+    ) {
+        let snapshot = TerminalSnapshot {
+            size,
+            bytes: snapshot.into(),
+        };
+        let views = {
+            let mut storage = self.shared.lock();
+            let terminal = storage
+                .terminals
+                .get_mut(terminal_id)
+                .unwrap_or_else(|| panic!("the fake Steady has no Terminal {terminal_id}"));
+            let stored = terminal
+                .state
+                .snapshot_mut()
+                .unwrap_or_else(|| panic!("Terminal {terminal_id} is not attachable"));
+            *stored = snapshot.clone();
+            terminal.views.clone()
+        };
+        self.for_terminal_views(&views, |session, view| {
+            session.terminal_resync(view, &snapshot);
+        });
+    }
+
+    fn for_terminal_views(
+        &self,
+        views: &[(u64, TerminalViewId)],
+        mut send: impl FnMut(&mut ServerSession<ConnCore>, TerminalViewId),
+    ) {
+        for (served, _) in lock(&self.shared.connections).iter().flatten() {
+            for &(conn_id, view) in views {
+                if conn_id == served.id {
+                    served.drive(|session| send(session, view));
+                }
+            }
+        }
     }
 
     /// Upserts an Environment index record, and delivers the change to the index's
@@ -477,16 +808,11 @@ impl FakeSteady {
     }
 
     fn change_index(&self, change: IndexChange) {
-        {
-            let mut storage = self.shared.core.lock();
-            let seq = end_of_index(&storage.index_changes).seq + 1;
-            storage.index.apply(change.clone());
-            storage.index_changes.push(RecordedIndexChange {
-                seq,
-                recorded_at: now(),
-                change,
-            });
-        }
+        record_index_change(&mut self.shared.lock(), change);
+        self.notify_index_changed();
+    }
+
+    fn notify_index_changed(&self) {
         for (served, _) in lock(&self.shared.connections).iter().flatten() {
             served.drive(ServerSession::environment_index_changed);
         }
@@ -507,31 +833,108 @@ impl FakeSteady {
         &self,
         respond: impl FnMut(&RequestBody, &IndexRecords) -> Option<Outcome> + Send + 'static,
     ) {
-        self.shared.core.lock().responders.push(Box::new(respond));
+        self.shared.lock().responders.push(Box::new(respond));
     }
 
     /// Every request received so far, in order, re-sends included.
     pub fn requests(&self) -> Vec<Request> {
-        self.shared.core.lock().requests.clone()
+        self.shared.lock().requests.clone()
+    }
+
+    /// Raw JSON of every request received so far (`{ id, client_request_id?, body }`), in order,
+    /// preserving payloads of request types that this protocol build decodes as
+    /// `RequestBody::Unsupported` (such as `terminal_open`, `terminal_close`,
+    /// `terminal_restart`, `terminal_palette`, and `open_items_layout_edit`).
+    pub fn raw_requests(&self) -> Vec<Value> {
+        self.shared.lock().raw_requests.clone()
+    }
+
+    /// Every Terminal binary input frame received so far, in order.
+    pub fn terminal_inputs(&self) -> Vec<RecordedTerminalInput> {
+        self.shared.lock().terminal_inputs.clone()
+    }
+
+    /// Every Terminal resize handled for an attached View so far, in order.
+    pub fn terminal_resizes(&self) -> Vec<RecordedTerminalResize> {
+        self.shared.lock().terminal_resizes.clone()
     }
 
     /// The first request received whose body matches, waiting for it if need be.
     pub fn wait_for_request(&self, matches: impl Fn(&RequestBody) -> bool) -> Request {
-        let find = |storage: &Storage| {
-            let mut requests = storage.requests.iter();
-            requests.find(|request| matches(&request.body)).cloned()
-        };
-        let (storage, _) = self
-            .shared
-            .request_recorded
-            .wait_timeout_while(self.shared.core.lock(), PATIENCE, |storage| {
+        self.wait_for_recorded(&self.shared.request_recorded, "request", |storage| {
+            storage
+                .requests
+                .iter()
+                .find(|request| matches(&request.body))
+                .cloned()
+        })
+    }
+
+    /// The first raw JSON request received whose `"body"` matches, waiting for it if need be.
+    pub fn wait_for_raw_request(&self, matches: impl Fn(&Value) -> bool) -> Value {
+        self.wait_for_recorded(&self.shared.request_recorded, "raw request", |storage| {
+            storage
+                .raw_requests
+                .iter()
+                .find(|request| matches(&request["body"]))
+                .cloned()
+        })
+    }
+
+    /// The first Terminal binary input frame matching `matches`, waiting for it if need be.
+    pub fn wait_for_terminal_input(
+        &self,
+        matches: impl Fn(&RecordedTerminalInput) -> bool,
+    ) -> RecordedTerminalInput {
+        self.wait_for_recorded(
+            &self.shared.terminal_recorded,
+            "terminal input",
+            |storage| {
+                storage
+                    .terminal_inputs
+                    .iter()
+                    .find(|it| matches(it))
+                    .cloned()
+            },
+        )
+    }
+
+    /// The first Terminal resize matching `matches`, waiting for it if need be.
+    pub fn wait_for_terminal_resize(
+        &self,
+        matches: impl Fn(&RecordedTerminalResize) -> bool,
+    ) -> RecordedTerminalResize {
+        self.wait_for_recorded(
+            &self.shared.terminal_recorded,
+            "terminal resize",
+            |storage| {
+                storage
+                    .terminal_resizes
+                    .iter()
+                    .find(|it| matches(it))
+                    .cloned()
+            },
+        )
+    }
+
+    fn wait_for_recorded<T>(
+        &self,
+        condvar: &Condvar,
+        what: &str,
+        find: impl Fn(&Storage) -> Option<T>,
+    ) -> T {
+        let (storage, _) = condvar
+            .wait_timeout_while(self.shared.lock(), PATIENCE, |storage| {
                 find(storage).is_none()
             })
             .unwrap_or_else(PoisonError::into_inner);
         find(&storage).unwrap_or_else(|| {
             panic!(
-                "the request never arrived; received: {:#?}",
-                storage.requests
+                "the {what} never arrived; requests: {:#?}, raw_requests: {:#?}, inputs: {:#?}, resizes: {:#?}",
+                storage.requests,
+                storage.raw_requests,
+                storage.terminal_inputs,
+                storage.terminal_resizes,
             )
         })
     }

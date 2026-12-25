@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       test-os: ${{ steps.scope.outputs.test-os }}
+      stress: ${{ steps.stress.outputs.stress }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -56,6 +57,7 @@ jobs:
             crates/stead-cli/tests/config_cli.rs
             crates/stead-cli/tests/config_e2e.rs
             crates/stead-cli/tests/connect.rs
+            crates/stead-cli/tests/e2e.rs
             crates/stead-cli/tests/opener.rs
             crates/stead-client/src/lib.rs
             crates/stead-client/tests/keepalive.rs
@@ -121,6 +123,21 @@ jobs:
           echo "Testing on $test_os"
           echo "test-os=$test_os" >> "$GITHUB_OUTPUT"
 
+      - name: Look for changed integration tests
+        id: stress
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # The same files as TEST_SOURCES in scripts/check-stress.ts. If git can't compare the
+          # commits, the stress jobs run.
+          stress=true
+          if [[ $EVENT != pull_request ]] ||
+            git diff --quiet HEAD^1 HEAD -- ':(glob)crates/*/tests/**/*.rs'; then
+            stress=false
+          fi
+          echo "Stress run needed: $stress"
+          echo "stress=$stress" >> "$GITHUB_OUTPUT"
+
   skills:
     name: Vendored Skills
     runs-on: ubuntu-latest
@@ -167,10 +184,39 @@ jobs:
         # x86_64 Linux, and arm64 macOS when the scope job asks for it.
         os: ${{ fromJSON(needs.scope.outputs.test-os) }}
     runs-on: ${{ matrix.os }}
-    # A change to tests/common/ stress-runs every integration test binary in that crate (20
-    # iterations). On macOS, building, testing and stress-running them runs past 30 minutes (~10m to
-    # build and test, ~25m to stress-run at ~76s per iteration).
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 30 }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # cargo nextest, doc tests, bun test and the web UI build. See mise.toml.
+      - name: Run tests
+        run: mise run check:test
+
+  # Runs each changed integration test binary 20 times, so a racy test fails here. One run of them can
+  # use every core for 45 seconds, so the runs are shared out over jobs. macOS stress-runs every night
+  # instead, in macos.yml: its runners are scarce, and 20 runs there can take 25 minutes.
+  stress:
+    name: Stress (${{ matrix.shard }}/4)
+    needs: scope
+    if: ${{ needs.scope.outputs.stress == 'true' }}
+    strategy:
+      # One failure already proves a race.
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -185,20 +231,18 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The cache that the test job saves on main: its key holds that job's id.
+          shared-key: test
+          save-if: false
 
-      # cargo nextest, doc tests, bun test and the web UI build. See mise.toml.
-      - name: Run tests
-        run: mise run check:test
-
-      # Runs each changed binary repeatedly, so a racy test fails here. See mise.toml.
       - name: Stress-run changed integration tests
         env:
           # The base to find the changed binaries against: the merge commit's first parent, the
           # commit on main that the PR was merged with. The event's base SHA can be older, which
-          # counts main's changes as the PR's. Without a PR, HEAD is compared with itself, so
-          # nothing is stress-run.
-          STRESS_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD' }}
+          # counts main's changes as the PR's.
+          STRESS_BASE: HEAD^1
+          # Times 4 jobs makes 20.
+          STRESS_COUNT: 5
         run: mise run check:stress
 
   # Linux releases ship only musl (ADR 0016), which has its own libc behaviour.
@@ -250,7 +294,7 @@ jobs:
 
   gate:
     name: CI gate
-    needs: [scope, skills, lint, test, test-musl, supply-chain]
+    needs: [scope, skills, lint, test, stress, test-musl, supply-chain]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -259,7 +303,8 @@ jobs:
     steps:
       # Every needed job must succeed. A failed, cancelled, or skipped job fails
       # the gate, which is the only CI check of this workflow the ruleset requires.
-      # The one exception is a PR's macOS job that never got a runner.
+      # The exceptions are a PR's macOS job that never got a runner, and the stress jobs when the scope
+      # job found nothing for them to run.
       - name: Verify required jobs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -268,6 +313,8 @@ jobs:
           SKILLS: ${{ needs.skills.result }}
           LINT: ${{ needs.lint.result }}
           TEST: ${{ needs.test.result }}
+          STRESS: ${{ needs.stress.result }}
+          STRESS_NEEDED: ${{ needs.scope.outputs.stress }}
           TEST_MUSL: ${{ needs.test-musl.result }}
           SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
         run: |
@@ -292,8 +339,13 @@ jobs:
             TEST=success
           fi
 
+          if [[ $STRESS == skipped && $STRESS_NEEDED == false ]]; then
+            echo "No integration test changed, so there was nothing to stress-run."
+            STRESS=success
+          fi
+
           status=0
-          for job in "Test scope=$SCOPE" "Vendored Skills=$SKILLS" "Lint=$LINT" "Test=$TEST" "Test (x86_64 musl)=$TEST_MUSL" "Supply chain=$SUPPLY_CHAIN"; do
+          for job in "Test scope=$SCOPE" "Vendored Skills=$SKILLS" "Lint=$LINT" "Test=$TEST" "Stress=$STRESS" "Test (x86_64 musl)=$TEST_MUSL" "Supply chain=$SUPPLY_CHAIN"; do
             name=${job%%=*}
             result=${job#*=}
             if [[ $result == success ]]; then

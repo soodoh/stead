@@ -87,11 +87,6 @@
 {"timestamp":1798126147946,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0004"},"type":"turn_finished","outcome":{"type":"interrupted"}}}
 {"timestamp":1798126148075,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0007"},"type":"turn_started"}}
 {"timestamp":1798126148075,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0007"},"type":"user_message","content":[{"type":"text","text":"Name a metal."}]}}
-{"timestamp":1798126148080,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_message_started","message_id":"msg_0008"}}
-{"timestamp":1798126148080,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_text_delta","message_id":"msg_0008","delta":"The user asked for a colour and a tree, and got blue."}}
-{"timestamp":1798126148080,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"assistant_message_finished","message_id":"msg_0008"}}
-{"timestamp":1798126148080,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0008"},"type":"turn_finished","outcome":{"type":"completed"}}}
-{"timestamp":1798126148091,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0009"},"type":"turn_started"}}
 {"timestamp":1798126148091,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0009"},"type":"user_message","content":[{"type":"text","text":"Name a tree."}]}}
 {"timestamp":1798126148093,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0010"},"type":"assistant_message_started","message_id":"msg_0010"}}
 {"timestamp":1798126148093,"event":{"anchor":{"kind":"opencode_message_id","value":"msg_0010"},"type":"assistant_text_delta","message_id":"msg_0010","delta":"Oak."}}

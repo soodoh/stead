@@ -18,38 +18,55 @@ use stead_harness::request::QuestionOption;
 
 use replay::{Fixtures, Record, Writes, assistant_text, echoes_by_turn, outcomes, withdrawals};
 
-const SCENARIOS: [&str; 30] = [
-    "approvals",
-    "attachments",
-    "background_approval",
-    "background_clear",
-    "background_command",
-    "background_interrupt",
-    "background_monitor",
-    "background_several",
-    "background_stop",
-    "compact",
-    "fresh_session",
-    "goal",
-    "interrupt",
-    "plan_mode",
-    "question_previews",
-    "questions",
-    "resume",
-    "settings",
-    "slash_command",
-    "steer",
-    "steer_priority",
-    "streaming",
-    "subagent",
-    "subagent_controls",
-    "todo_write",
-    "todos",
-    "withdraw_prompt",
-    "withdraw_steer",
-    "withdraw_too_late",
-    "withdrawn",
-];
+macro_rules! scenarios {
+    ($($name:ident),+ $(,)?) => {
+        const SCENARIOS: &[&str] = &[$(stringify!($name)),+];
+
+        mod every_record_boundary_resumes_to_the_same_output {
+            use super::*;
+
+            $(
+                #[test]
+                fn $name() {
+                    assert_scenario_resumes(stringify!($name));
+                }
+            )+
+        }
+    };
+}
+
+scenarios!(
+    approvals,
+    attachments,
+    background_approval,
+    background_clear,
+    background_command,
+    background_interrupt,
+    background_monitor,
+    background_several,
+    background_stop,
+    compact,
+    fresh_session,
+    goal,
+    interrupt,
+    plan_mode,
+    question_previews,
+    questions,
+    resume,
+    settings,
+    slash_command,
+    steer,
+    steer_priority,
+    streaming,
+    subagent,
+    subagent_controls,
+    todo_write,
+    todos,
+    withdraw_prompt,
+    withdraw_steer,
+    withdraw_too_late,
+    withdrawn,
+);
 
 #[derive(Deserialize)]
 struct Launch {
@@ -72,19 +89,23 @@ fn launch(launch: &Launch) -> ClaudeAdapter {
     ClaudeAdapter::new(launch.session_id.clone())
 }
 
+fn assert_scenario_resumes(scenario: &str) {
+    let transcripts: Vec<Transcript> = fixtures().scenario_transcripts(scenario);
+    assert!(
+        !transcripts.is_empty(),
+        "no recorded transcripts for scenario {scenario}"
+    );
+    replay::assert_every_cut_resumes(&transcripts, launch, Writes::MayBeSilent);
+}
+
 #[test]
 fn every_version_records_every_scenario() {
-    fixtures().assert_every_version_has(&SCENARIOS);
+    fixtures().assert_every_version_has(SCENARIOS);
 }
 
 #[test]
 fn recorded_events_and_wire_bytes_match() {
     replay::assert_pinned_events(transcripts(), launch, Writes::MayBeSilent);
-}
-
-#[test]
-fn every_record_boundary_resumes_to_the_same_output() {
-    replay::assert_every_cut_resumes(&transcripts(), launch, Writes::MayBeSilent);
 }
 
 /// How many approvals and questions the user was asked, none of which Claude took back.
