@@ -6,11 +6,15 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{ErrorKind, Read, Write};
 use std::ops::{Deref, DerefMut};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use stead_cli::connect::{
@@ -193,6 +197,73 @@ impl E2e {
         self.command(&self.binaries.steady)
     }
 
+    /// The real `stead-fake-harness` binary.
+    pub fn fake_harness(&self) -> &Path {
+        &self.binaries.fake_harness
+    }
+
+    /// Starts a detached `steady hold --pty` Terminal holder inside this isolated `STEAD_HOME`
+    /// and connects to it over holder protocol v0.
+    pub fn spawn_pty_holder(
+        &self,
+        id: &str,
+        columns: u16,
+        rows: u16,
+        program: &str,
+        args: &[&str],
+    ) -> PtyHolder {
+        let socket = self.home().join("run").join(format!("{id}.sock"));
+        let spool = self.home().join("state").join(format!("{id}.spool"));
+        for dir in [socket.parent().unwrap(), spool.parent().unwrap()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut command = self.steady();
+        command
+            .args(["hold", "--id", id])
+            .arg("--cwd")
+            .arg(self.home())
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--spool")
+            .arg(&spool)
+            .args(["--pty", &format!("{columns}x{rows}"), "--", program])
+            .args(args);
+        let output = command.output().expect("steady hold starts");
+        assert!(output.status.success(), "{output:?}");
+        let started: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let pid = i32::try_from(started["pid"].as_i64().unwrap()).unwrap();
+        let socket = PathBuf::from(started["socket"].as_str().unwrap());
+        let stream = connect_holder(&socket);
+        PtyHolder {
+            pid,
+            socket,
+            stream,
+            pending: Vec::new(),
+            consumed: 0,
+            snapshot_parts: Vec::new(),
+            inputs: 0,
+        }
+    }
+
+    /// Starts `stead-fake-harness --sign-in` inside a real detached `steady hold --pty`
+    /// Terminal holder. When `scenario` is `Some`, it is passed via `--scenario-json` without
+    /// overwriting `fake-harness.json`.
+    pub fn spawn_sign_in_holder(
+        &self,
+        id: &str,
+        columns: u16,
+        rows: u16,
+        scenario: Option<&Scenario>,
+    ) -> PtyHolder {
+        let program = self.fake_harness().to_str().unwrap().to_owned();
+        let scenario_json = scenario.map(|it| serde_json::to_string(it).unwrap());
+        let mut args = vec!["--sign-in"];
+        if let Some(json) = &scenario_json {
+            args.extend(["--scenario-json", json.as_str()]);
+        }
+        self.spawn_pty_holder(id, columns, rows, &program, &args)
+    }
+
     /// Starts `command` with its stdio piped, to be killed when the result is dropped.
     pub fn spawn(&self, mut command: Command) -> Process {
         command
@@ -253,6 +324,257 @@ impl Drop for E2e {
             }
         }
     }
+}
+
+/// Signal sent to a [`PtyHolder`]'s child process (holder protocol v0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HolderSignal {
+    Interrupt = 1,
+    Terminate = 2,
+    Kill = 3,
+    Hangup = 4,
+}
+
+/// Terminal metadata reported by a [`PtyHolder`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderReport {
+    Title(String),
+    WorkingDirectory(PathBuf),
+    Bell { count: u64 },
+    ForegroundProgram { name: String, is_shell: bool },
+}
+
+/// How a [`PtyHolder`]'s child process exited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HolderExit {
+    Code(i32),
+    Signal(i32),
+}
+
+/// Message received from a [`PtyHolder`] over holder protocol v0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderEvent {
+    Snapshot {
+        columns: u16,
+        rows: u16,
+        resync: bool,
+        bytes: Vec<u8>,
+    },
+    Output(Vec<u8>),
+    Report(HolderReport),
+    InputWritten {
+        command_id: String,
+    },
+    Exit {
+        seq: u64,
+        status: HolderExit,
+    },
+}
+
+/// A real detached `steady hold --pty` Terminal holder driven over holder protocol v0.
+pub struct PtyHolder {
+    pid: i32,
+    socket: PathBuf,
+    stream: UnixStream,
+    pending: Vec<u8>,
+    consumed: usize,
+    snapshot_parts: Vec<u8>,
+    inputs: u64,
+}
+
+impl PtyHolder {
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Asks the holder for a screen snapshot followed by live output.
+    pub fn attach(&mut self) {
+        send_holder_frame(&mut self.stream, 7, &[]);
+    }
+
+    /// Resizes the PTY and requests a fresh snapshot at the new size.
+    pub fn resize(&mut self, columns: u16, rows: u16) {
+        let mut body = Vec::with_capacity(4);
+        body.extend_from_slice(&columns.to_be_bytes());
+        body.extend_from_slice(&rows.to_be_bytes());
+        send_holder_frame(&mut self.stream, 8, &body);
+    }
+
+    /// Writes `bytes` to the PTY once under a fresh command id.
+    pub fn write_input(&mut self, bytes: &[u8]) {
+        self.inputs += 1;
+        let command_id = format!("e2e-input-{}", self.inputs);
+        let id_bytes = command_id.as_bytes();
+        let mut body = Vec::with_capacity(4 + id_bytes.len() + bytes.len());
+        body.extend_from_slice(&u32::try_from(id_bytes.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(id_bytes);
+        body.extend_from_slice(bytes);
+        send_holder_frame(&mut self.stream, 3, &body);
+    }
+
+    /// Streams spool records after `cursor`.
+    pub fn read_from(&mut self, cursor: u64) {
+        send_holder_frame(&mut self.stream, 1, &cursor.to_be_bytes());
+    }
+
+    /// Acknowledges spool records up to `seq` (letting an exited holder stop).
+    pub fn acknowledge(&mut self, seq: u64) {
+        send_holder_frame(&mut self.stream, 2, &seq.to_be_bytes());
+    }
+
+    /// Sends `signal` to the child process.
+    pub fn signal(&mut self, signal: HolderSignal) {
+        send_holder_frame(&mut self.stream, 4, &[signal as u8]);
+    }
+
+    /// Opens a fresh connection to the same running holder.
+    pub fn reconnect(&mut self) {
+        self.stream = connect_holder(&self.socket);
+        self.pending.clear();
+        self.consumed = 0;
+        self.snapshot_parts.clear();
+    }
+
+    /// Reads the next decoded event, returning `None` if `timeout` elapses or the holder closes.
+    pub fn next_event(&mut self, timeout: Duration) -> Option<HolderEvent> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            while let Some((tag, body)) = self.try_take_frame() {
+                if let Some(event) = self.decode_event(tag, &body) {
+                    return Some(event);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            self.stream.set_read_timeout(Some(remaining)).unwrap();
+            let mut chunk = [0; 64 * 1024];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(read) => {
+                    if self.consumed > 0 {
+                        self.pending.drain(..self.consumed);
+                        self.consumed = 0;
+                    }
+                    self.pending.extend_from_slice(&chunk[..read]);
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    return None;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => panic!("holder socket read failed: {error}"),
+            }
+        }
+    }
+
+    fn try_take_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        let rest = &self.pending[self.consumed..];
+        let (prefix, after_prefix) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_be_bytes(*prefix) as usize;
+        assert!(len > 0, "empty holder protocol frame");
+        let frame = after_prefix.get(..len)?;
+        let tag = frame[0];
+        let body = frame[1..].to_vec();
+        self.consumed += 4 + len;
+        Some((tag, body))
+    }
+
+    fn decode_event(&mut self, tag: u8, body: &[u8]) -> Option<HolderEvent> {
+        match tag {
+            2 => {
+                // Record: seq (u64), kind (u8), payload.
+                let seq = u64::from_be_bytes(body[..8].try_into().unwrap());
+                let kind = body[8];
+                let payload = &body[9..];
+                match kind {
+                    3 => Some(HolderEvent::InputWritten {
+                        command_id: String::from_utf8(payload.to_vec()).unwrap(),
+                    }),
+                    4 => {
+                        let status_kind = payload[0];
+                        let number = i32::from_be_bytes(payload[1..5].try_into().unwrap());
+                        let status = match status_kind {
+                            0 => HolderExit::Code(number),
+                            1 => HolderExit::Signal(number),
+                            other => panic!("unknown exit status kind {other}"),
+                        };
+                        Some(HolderEvent::Exit { seq, status })
+                    }
+                    _ => None,
+                }
+            }
+            6 => {
+                // Snapshot: columns (u16), rows (u16), resync (u8), more (u8), bytes.
+                let columns = u16::from_be_bytes(body[0..2].try_into().unwrap());
+                let rows = u16::from_be_bytes(body[2..4].try_into().unwrap());
+                let resync = body[4] != 0;
+                let more = body[5] != 0;
+                self.snapshot_parts.extend_from_slice(&body[6..]);
+                if more {
+                    return None;
+                }
+                Some(HolderEvent::Snapshot {
+                    columns,
+                    rows,
+                    resync,
+                    bytes: std::mem::take(&mut self.snapshot_parts),
+                })
+            }
+            7 => Some(HolderEvent::Output(body.to_vec())),
+            8 => {
+                // TerminalReport: kind (u8), payload.
+                let report = match body[0] {
+                    1 => HolderReport::Title(String::from_utf8(body[1..].to_vec()).unwrap()),
+                    2 => HolderReport::WorkingDirectory(PathBuf::from(OsString::from_vec(
+                        body[1..].to_vec(),
+                    ))),
+                    3 => HolderReport::Bell {
+                        count: u64::from_be_bytes(body[1..9].try_into().unwrap()),
+                    },
+                    4 => HolderReport::ForegroundProgram {
+                        is_shell: body[1] != 0,
+                        name: String::from_utf8(body[2..].to_vec()).unwrap(),
+                    },
+                    other => panic!("unknown holder report kind {other}"),
+                };
+                Some(HolderEvent::Report(report))
+            }
+            other => panic!("unexpected holder message tag {other}"),
+        }
+    }
+}
+
+fn send_holder_frame(stream: &mut UnixStream, tag: u8, body: &[u8]) {
+    let len = u32::try_from(1 + body.len()).unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&[tag]).unwrap();
+    stream.write_all(body).unwrap();
+}
+
+fn connect_holder(socket: &Path) -> UnixStream {
+    let mut stream = UnixStream::connect(socket).expect("connect to holder socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    // Hello: protocol_version = 0 (u32), role = Steady (0u8).
+    send_holder_frame(&mut stream, 0, &[0, 0, 0, 0, 0]);
+    let mut len_buf = [0; 4];
+    stream.read_exact(&mut len_buf).unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut frame = vec![0; len];
+    stream.read_exact(&mut frame).unwrap();
+    assert_eq!(frame[0], 0, "expected Welcome, got tag {}", frame[0]);
+    let version = u32::from_be_bytes(frame[1..5].try_into().unwrap());
+    assert_eq!(version, 0, "expected holder protocol v0, got v{version}");
+    stream
 }
 
 /// `kill -9`s a process this test started.
