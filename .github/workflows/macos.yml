@@ -56,7 +56,9 @@ jobs:
     needs: scope
     if: ${{ needs.scope.outputs.needed == 'true' }}
     runs-on: macos-latest
-    timeout-minutes: 45
+    # About 10 minutes to build and test, and up to 50 to stress-run. A job that times out counts as
+    # untested, so the later tries would repeat it.
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -68,10 +70,19 @@ jobs:
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
+        with:
+          # PRs restore this cache, so a racy test must not keep it from being saved.
+          cache-on-failure: true
 
       # cargo nextest, doc tests, bun test and the web UI build. See mise.toml.
       - name: Run tests
         run: mise run check:test
+
+      # PRs stress-run their changed integration tests on Linux only. See ci.yml.
+      - name: Stress-run every integration test
+        env:
+          STRESS_ALL: 1
+        run: mise run check:stress
 
   report:
     name: Report failure
@@ -97,6 +108,6 @@ jobs:
             exit 0
           fi
           body=$(printf '%s\n\n%s\n' \
-            "\`mise run check:test\` failed or timed out on macOS at $GITHUB_SHA. See the [run]($RUN_URL)." \
-            "PRs that touch no path in \`os_paths\`, or that found no macOS runner, merge without a macOS test, so any PR since the last passing macOS run can be the cause.")
+            "\`mise run check:test\` or \`STRESS_ALL=1 mise run check:stress\` failed or timed out on macOS at $GITHUB_SHA. See the [run]($RUN_URL). A stress run that fails after the tests passed means a racy test." \
+            "PRs that touch no path in \`os_paths\`, or that found no macOS runner, merge without a macOS test, and no PR is stress-run on macOS, so any PR since the last passing macOS run can be the cause.")
           gh issue create --title "$title" --body "$body"

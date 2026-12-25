@@ -6,11 +6,14 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{ErrorKind, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use stead_cli::connect::{
@@ -18,7 +21,7 @@ use stead_cli::connect::{
 };
 use stead_fake_harness::{ENV_SCENARIO_JSON, ENV_SCENARIO_PATH, ENV_STDIN_LOG, Scenario};
 
-use super::{Scratch, wait_for};
+use super::{PATIENCE, Scratch, wait_for};
 
 /// The real binaries, which cargo builds side by side.
 #[derive(Clone, Debug)]
@@ -193,6 +196,73 @@ impl E2e {
         self.command(&self.binaries.steady)
     }
 
+    /// The real `stead-fake-harness` binary.
+    pub fn fake_harness(&self) -> &Path {
+        &self.binaries.fake_harness
+    }
+
+    /// Starts a detached `steady hold --pty` Terminal holder inside this isolated `STEAD_HOME`
+    /// and connects to it over holder protocol v0.
+    pub fn spawn_pty_holder(
+        &self,
+        id: &str,
+        columns: u16,
+        rows: u16,
+        program: &str,
+        args: &[&str],
+    ) -> PtyHolder {
+        let socket = self.home().join("run").join(format!("{id}.sock"));
+        let spool = self.home().join("state").join(format!("{id}.spool"));
+        for dir in [socket.parent().unwrap(), spool.parent().unwrap()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut command = self.steady();
+        command
+            .args(["hold", "--id", id])
+            .arg("--cwd")
+            .arg(self.home())
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--spool")
+            .arg(&spool)
+            .args(["--pty", &format!("{columns}x{rows}"), "--", program])
+            .args(args);
+        let output = command.output().expect("steady hold starts");
+        assert!(output.status.success(), "{output:?}");
+        let started: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let pid = i32::try_from(started["pid"].as_i64().unwrap()).unwrap();
+        let socket = PathBuf::from(started["socket"].as_str().unwrap());
+        let stream = connect_holder(&socket);
+        PtyHolder {
+            pid,
+            socket,
+            stream,
+            pending: Vec::new(),
+            consumed: 0,
+            snapshot_parts: Vec::new(),
+            inputs: 0,
+        }
+    }
+
+    /// Starts `stead-fake-harness --sign-in` inside a real detached `steady hold --pty`
+    /// Terminal holder. When `scenario` is `Some`, it is passed via `--scenario-json` without
+    /// overwriting `fake-harness.json`.
+    pub fn spawn_sign_in_holder(
+        &self,
+        id: &str,
+        columns: u16,
+        rows: u16,
+        scenario: Option<&Scenario>,
+    ) -> PtyHolder {
+        let program = self.fake_harness().to_str().unwrap().to_owned();
+        let scenario_json = scenario.map(|it| serde_json::to_string(it).unwrap());
+        let mut args = vec!["--sign-in"];
+        if let Some(json) = &scenario_json {
+            args.extend(["--scenario-json", json.as_str()]);
+        }
+        self.spawn_pty_holder(id, columns, rows, &program, &args)
+    }
+
     /// Starts `command` with its stdio piped, to be killed when the result is dropped.
     pub fn spawn(&self, mut command: Command) -> Process {
         command
@@ -253,6 +323,259 @@ impl Drop for E2e {
             }
         }
     }
+}
+
+/// Holder protocol v0 frame limit (16 MiB).
+const MAX_HOLDER_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+// Client-to-holder message tags (holder protocol v0).
+const TAG_HELLO: u8 = 0;
+const TAG_READ_FROM: u8 = 1;
+const TAG_ACKNOWLEDGE: u8 = 2;
+const TAG_WRITE_INPUT: u8 = 3;
+const TAG_ATTACH: u8 = 7;
+const TAG_RESIZE: u8 = 8;
+
+// Holder-to-client message tags (holder protocol v0).
+const TAG_WELCOME: u8 = 0;
+const TAG_RECORD: u8 = 2;
+const TAG_SNAPSHOT: u8 = 6;
+const TAG_TERMINAL_OUTPUT: u8 = 7;
+const TAG_TERMINAL_REPORT: u8 = 8;
+
+// Spool record kinds (format v1).
+const RECORD_INPUT_WRITTEN: u8 = 3;
+const RECORD_EXIT: u8 = 4;
+
+const EXIT_CODE: u8 = 0;
+const EXIT_SIGNAL: u8 = 1;
+
+/// How a [`PtyHolder`]'s child process exited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HolderExit {
+    Code(i32),
+    Signal(i32),
+}
+
+/// Message received from a [`PtyHolder`] over holder protocol v0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderEvent {
+    Snapshot {
+        columns: u16,
+        rows: u16,
+        resync: bool,
+        bytes: Vec<u8>,
+    },
+    Output(Vec<u8>),
+    Exit {
+        seq: u64,
+        status: HolderExit,
+    },
+}
+
+/// A real detached `steady hold --pty` Terminal holder driven over holder protocol v0.
+pub struct PtyHolder {
+    pid: i32,
+    socket: PathBuf,
+    stream: UnixStream,
+    pending: Vec<u8>,
+    consumed: usize,
+    snapshot_parts: Vec<u8>,
+    inputs: u64,
+}
+
+impl PtyHolder {
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    /// Asks the holder for a screen snapshot followed by live output.
+    pub fn attach(&mut self) {
+        send_holder_frame(&mut self.stream, TAG_ATTACH, &[]);
+    }
+
+    /// Resizes the PTY and requests a fresh snapshot at the new size.
+    pub fn resize(&mut self, columns: u16, rows: u16) {
+        let mut body = Vec::with_capacity(4);
+        body.extend_from_slice(&columns.to_be_bytes());
+        body.extend_from_slice(&rows.to_be_bytes());
+        send_holder_frame(&mut self.stream, TAG_RESIZE, &body);
+    }
+
+    /// Writes `bytes` to the PTY once under a fresh command id.
+    pub fn write_input(&mut self, bytes: &[u8]) {
+        self.inputs += 1;
+        let command_id = format!("e2e-input-{}", self.inputs);
+        let id_bytes = command_id.as_bytes();
+        let mut body = Vec::with_capacity(4 + id_bytes.len() + bytes.len());
+        body.extend_from_slice(&u32::try_from(id_bytes.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(id_bytes);
+        body.extend_from_slice(bytes);
+        send_holder_frame(&mut self.stream, TAG_WRITE_INPUT, &body);
+    }
+
+    /// Streams spool records after `cursor`.
+    pub fn read_from(&mut self, cursor: u64) {
+        send_holder_frame(&mut self.stream, TAG_READ_FROM, &cursor.to_be_bytes());
+    }
+
+    /// Acknowledges spool records up to `seq` (letting an exited holder stop).
+    pub fn acknowledge(&mut self, seq: u64) {
+        send_holder_frame(&mut self.stream, TAG_ACKNOWLEDGE, &seq.to_be_bytes());
+    }
+
+    /// Opens a fresh connection to the same running holder.
+    pub fn reconnect(&mut self) {
+        self.stream = connect_holder(&self.socket);
+        self.pending.clear();
+        self.consumed = 0;
+        self.snapshot_parts.clear();
+    }
+
+    /// Reads the next decoded event, returning `None` if `timeout` elapses or the holder closes.
+    pub fn next_event(&mut self, timeout: Duration) -> Option<HolderEvent> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            while let Some((tag, body)) = self.try_take_frame() {
+                if let Some(event) = self.decode_event(tag, &body) {
+                    return Some(event);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            set_read_timeout(&self.stream, remaining);
+            let mut chunk = [0; 64 * 1024];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(read) => {
+                    if self.consumed > 0 {
+                        self.pending.drain(..self.consumed);
+                        self.consumed = 0;
+                    }
+                    self.pending.extend_from_slice(&chunk[..read]);
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    return None;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => panic!("holder socket read failed: {error}"),
+            }
+        }
+    }
+
+    fn try_take_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        let rest = &self.pending[self.consumed..];
+        let (prefix, after_prefix) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_be_bytes(*prefix) as usize;
+        assert!(
+            (1..=MAX_HOLDER_FRAME_LEN).contains(&len),
+            "invalid holder protocol frame length {len}"
+        );
+        let frame = after_prefix.get(..len)?;
+        let tag = frame[0];
+        let body = frame[1..].to_vec();
+        self.consumed += 4 + len;
+        Some((tag, body))
+    }
+
+    fn decode_event(&mut self, tag: u8, body: &[u8]) -> Option<HolderEvent> {
+        match tag {
+            TAG_RECORD => {
+                let (seq_bytes, rest) = body
+                    .split_first_chunk::<8>()
+                    .expect("record frame carries seq");
+                let (&kind, payload) = rest.split_first().expect("record frame carries kind");
+                let seq = u64::from_be_bytes(*seq_bytes);
+                match kind {
+                    RECORD_INPUT_WRITTEN => None,
+                    RECORD_EXIT => {
+                        let (&status_kind, rest) = payload
+                            .split_first()
+                            .expect("exit record carries status kind");
+                        let (number_bytes, trailing) = rest
+                            .split_first_chunk::<4>()
+                            .expect("exit record carries status value");
+                        assert!(trailing.is_empty(), "exit record has trailing bytes");
+                        let number = i32::from_be_bytes(*number_bytes);
+                        let status = match status_kind {
+                            EXIT_CODE => HolderExit::Code(number),
+                            EXIT_SIGNAL => HolderExit::Signal(number),
+                            other => panic!("unknown exit status kind {other}"),
+                        };
+                        Some(HolderEvent::Exit { seq, status })
+                    }
+                    _ => None,
+                }
+            }
+            TAG_SNAPSHOT => {
+                let (header, bytes) = body
+                    .split_first_chunk::<6>()
+                    .expect("snapshot frame carries header");
+                let columns = u16::from_be_bytes([header[0], header[1]]);
+                let rows = u16::from_be_bytes([header[2], header[3]]);
+                let resync = header[4] != 0;
+                let more = header[5] != 0;
+                self.snapshot_parts.extend_from_slice(bytes);
+                if more {
+                    return None;
+                }
+                Some(HolderEvent::Snapshot {
+                    columns,
+                    rows,
+                    resync,
+                    bytes: std::mem::take(&mut self.snapshot_parts),
+                })
+            }
+            TAG_TERMINAL_OUTPUT => Some(HolderEvent::Output(body.to_vec())),
+            TAG_TERMINAL_REPORT => None,
+            other => panic!("unexpected holder message tag {other}"),
+        }
+    }
+}
+
+fn send_holder_frame(stream: &mut UnixStream, tag: u8, body: &[u8]) {
+    let len = u32::try_from(1 + body.len()).unwrap();
+    stream.write_all(&len.to_be_bytes()).unwrap();
+    stream.write_all(&[tag]).unwrap();
+    stream.write_all(body).unwrap();
+}
+
+fn set_read_timeout(stream: &UnixStream, timeout: Duration) {
+    match stream.set_read_timeout(Some(timeout)) {
+        Ok(()) => {}
+        // macOS refuses socket options once the holder has closed the connection, even with
+        // messages still buffered. Reads can't block then, so no timeout is needed.
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
+        Err(err) => panic!("cannot set holder socket read timeout: {err}"),
+    }
+}
+
+fn connect_holder(socket: &Path) -> UnixStream {
+    let mut stream = UnixStream::connect(socket).expect("connect to holder socket");
+    set_read_timeout(&stream, PATIENCE);
+    // Hello: protocol_version = 0 (u32), role = Steady (0u8).
+    send_holder_frame(&mut stream, TAG_HELLO, &[0, 0, 0, 0, 0]);
+    let mut len_buf = [0; 4];
+    stream.read_exact(&mut len_buf).unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    assert!(
+        (5..=MAX_HOLDER_FRAME_LEN).contains(&len),
+        "invalid holder handshake frame length {len}"
+    );
+    let mut frame = vec![0; len];
+    stream.read_exact(&mut frame).unwrap();
+    assert_eq!(
+        frame[0], TAG_WELCOME,
+        "expected Welcome, got tag {}",
+        frame[0]
+    );
+    let version = u32::from_be_bytes(frame[1..5].try_into().unwrap());
+    assert_eq!(version, 0, "expected holder protocol v0, got v{version}");
+    stream
 }
 
 /// `kill -9`s a process this test started.

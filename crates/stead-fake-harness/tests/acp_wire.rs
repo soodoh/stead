@@ -258,7 +258,40 @@ fn acp_v1_rejects_v2_init_streams_updates_permissions_plans_modes_models_command
     assert!(has_update("sess-v1", "tool_call_update"));
     assert!(has_update("sess-v1", "usage_update"));
     assert!(has_update("sess-v1", "agent_message_chunk"));
+    assert!(has_update("sess-v1", "subagent_update"));
     assert!(has_update("child-1", "agent_message_chunk"));
+
+    let subagent_updates: Vec<_> = frames
+        .iter()
+        .filter(|f| {
+            f["method"] == "session/update"
+                && f["params"]["sessionId"] == "sess-v1"
+                && f["params"]["update"]["sessionUpdate"] == "subagent_update"
+                && f["params"]["update"]["sessionId"] == "child-1"
+        })
+        .collect();
+    assert_eq!(subagent_updates.len(), 2);
+    assert_eq!(
+        subagent_updates[0]["params"]["update"]["capabilities"]["cancel"],
+        json!({})
+    );
+    assert_eq!(
+        subagent_updates[0]["params"]["update"]["state"]["state"],
+        "running"
+    );
+    assert_eq!(
+        subagent_updates[1]["params"]["update"]["state"]["state"],
+        "idle"
+    );
+    assert_eq!(
+        subagent_updates[1]["params"]["update"]["state"]["stopReason"],
+        "end_turn"
+    );
+    assert!(
+        subagent_updates[1]["params"]["update"]["state"]
+            .get("background")
+            .is_none()
+    );
 
     let tool_outputs: Vec<&str> = frames
         .iter()

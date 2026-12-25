@@ -8,12 +8,12 @@ mod record_copilot;
 mod record_opencode;
 mod scripted_model;
 mod scrub;
+mod update_prices;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str =
-    "usage: cargo xtask <check-deps | gen-ts [--check] | record-harness <harness> <scenario>>";
+const USAGE: &str = "usage: cargo xtask <check-deps | gen-ts [--check] | record-harness <harness> <scenario> | update-prices>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,6 +23,7 @@ fn main() -> ExitCode {
         ["gen-ts"] => gen_ts::write(&root().join(gen_ts::OUTPUT)),
         ["gen-ts", "--check"] => gen_ts::check(&root().join(gen_ts::OUTPUT)),
         ["record-harness", harness, scenario] => record::run(&root(), harness, scenario),
+        ["update-prices"] => update_prices::run(&root().join(update_prices::OUTPUT)),
         _ => Err(USAGE.to_owned()),
     };
     match result {
