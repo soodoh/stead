@@ -62,6 +62,14 @@ pub struct CliOptions {
     pub include_partial_messages: bool,
     /// Whether `--replay-user-messages` was passed.
     pub replay_user_messages: bool,
+    /// Optional `--mode` flag passed for pi (currently `"rpc"`).
+    pub mode: Option<String>,
+    /// Optional `--fork <parent>` parent session id passed for pi.
+    pub fork_from: Option<String>,
+    /// Optional `--mcp-config <path-or-inline-json>` value.
+    pub mcp_config: Option<String>,
+    /// Whether `--sign-in` was passed to run the interactive sign-in screen.
+    pub sign_in: bool,
     /// Explicit scenario file path from `--scenario`.
     pub scenario_path: Option<PathBuf>,
     /// Inline scenario JSON from `--scenario-json`.
@@ -138,12 +146,30 @@ impl CliOptions {
                 opts.include_partial_messages = true;
             } else if arg == "--replay-user-messages" {
                 opts.replay_user_messages = true;
+            } else if arg == "--sign-in" {
+                opts.sign_in = true;
             } else if let Some(val) = take_opt(&args, &mut i, "--scenario")? {
                 opts.scenario_path = Some(PathBuf::from(val));
             } else if let Some(val) = take_opt(&args, &mut i, "--scenario-json")? {
                 opts.scenario_json = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--stdin-log")? {
                 opts.stdin_log = Some(PathBuf::from(val));
+            } else if let Some(val) = take_opt(&args, &mut i, "--mode")? {
+                if val != "rpc" {
+                    return Err(ConfigError::InvalidArgs(format!(
+                        "unsupported --mode {val:?} (expected \"rpc\")"
+                    )));
+                }
+                opts.mode = Some(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--fork")? {
+                if val.is_empty() {
+                    return Err(ConfigError::InvalidArgs(
+                        "--fork requires a non-empty value".to_owned(),
+                    ));
+                }
+                opts.fork_from = Some(val);
+            } else if let Some(val) = take_opt(&args, &mut i, "--mcp-config")? {
+                opts.mcp_config = Some(val);
             } else if let Some(val) = take_opt(&args, &mut i, "--session-id")? {
                 if val.is_empty() {
                     return Err(ConfigError::InvalidArgs(
@@ -151,10 +177,11 @@ impl CliOptions {
                     ));
                 }
                 new_session_id = Some(val);
-            } else if let Some(val) = take_opt_alias(&args, &mut i, "--resume", "-r")? {
+            } else if let Some(val) = take_opt_any(&args, &mut i, &["--resume", "-r", "--session"])?
+            {
                 if val.is_empty() {
                     return Err(ConfigError::InvalidArgs(
-                        "--resume requires a non-empty value".to_owned(),
+                        "--resume/--session requires a non-empty value".to_owned(),
                     ));
                 }
                 resume_session_id = Some(val);
@@ -170,7 +197,7 @@ impl CliOptions {
                         "unsupported --input-format {val:?} (expected \"stream-json\")"
                     )));
                 }
-            } else if is_known_claude_value_flag(arg) {
+            } else if is_known_harness_value_flag(arg) {
                 if !arg.contains('=') {
                     if i + 1 >= args.len() {
                         return Err(ConfigError::InvalidArgs(format!(
@@ -179,23 +206,28 @@ impl CliOptions {
                     }
                     i += 1;
                 }
-            } else if is_known_claude_bool_flag(arg) {
-                // Accepted for drop-in compatibility when invoked as `claude`.
+            } else if is_known_harness_bool_flag(arg) {
+                // Accepted for drop-in compatibility when invoked as `claude` or `pi`.
             } else {
                 return Err(ConfigError::InvalidArgs(format!("unknown flag {arg:?}")));
             }
             i += 1;
         }
 
-        opts.session_flag = match (new_session_id, resume_session_id) {
-            (Some(_), Some(_)) => {
+        opts.session_flag = match (new_session_id, resume_session_id, &opts.fork_from) {
+            (Some(_), Some(_), _) => {
                 return Err(ConfigError::InvalidArgs(
-                    "--session-id and --resume cannot be combined".to_owned(),
+                    "--session-id and --resume/--session cannot be combined".to_owned(),
                 ));
             }
-            (Some(session_id), None) => SessionFlag::New { session_id },
-            (None, Some(session_id)) => SessionFlag::Resume { session_id },
-            (None, None) => SessionFlag::Unspecified,
+            (_, Some(_), Some(_)) => {
+                return Err(ConfigError::InvalidArgs(
+                    "--fork and --resume/--session cannot be combined".to_owned(),
+                ));
+            }
+            (Some(session_id), None, _) => SessionFlag::New { session_id },
+            (None, Some(session_id), _) => SessionFlag::Resume { session_id },
+            (None, None, _) => SessionFlag::Unspecified,
         };
 
         Ok(opts)
@@ -292,19 +324,20 @@ fn take_opt(args: &[String], index: &mut usize, name: &str) -> Result<Option<Str
     }
 }
 
-fn take_opt_alias(
+fn take_opt_any(
     args: &[String],
     index: &mut usize,
-    long: &str,
-    short: &str,
+    names: &[&str],
 ) -> Result<Option<String>, ConfigError> {
-    if let Some(val) = take_opt(args, index, long)? {
-        return Ok(Some(val));
+    for name in names {
+        if let Some(val) = take_opt(args, index, name)? {
+            return Ok(Some(val));
+        }
     }
-    take_opt(args, index, short)
+    Ok(None)
 }
 
-fn is_known_claude_bool_flag(arg: &str) -> bool {
+fn is_known_harness_bool_flag(arg: &str) -> bool {
     matches!(
         arg,
         "--verbose"
@@ -319,12 +352,18 @@ fn is_known_claude_bool_flag(arg: &str) -> bool {
             | "--forward-subagent-text"
             | "--no-chrome"
             | "--no-optional-locks"
+            | "--no-session"
+            | "--no-tools"
+            | "--no-mcp"
+            | "--no-skills"
+            | "--no-prompt-templates"
+            | "--no-context-files"
             | "-c"
             | "--continue"
     )
 }
 
-fn is_known_claude_value_flag(arg: &str) -> bool {
+fn is_known_harness_value_flag(arg: &str) -> bool {
     let flag = arg.split('=').next().unwrap_or(arg);
     matches!(
         flag,
@@ -335,11 +374,11 @@ fn is_known_claude_value_flag(arg: &str) -> bool {
             | "--fallback-model"
             | "--effort"
             | "--thinking"
+            | "--extension"
             | "--max-thinking-tokens"
             | "--thinking-display"
             | "--max-turns"
             | "--max-budget-usd"
-            | "--mcp-config"
             | "--setting-sources"
             | "--settings"
             | "--managed-settings"
@@ -357,4 +396,20 @@ fn is_known_claude_value_flag(arg: &str) -> bool {
             | "--json-schema"
             | "--debug-file"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliOptions, SessionFlag};
+
+    #[test]
+    fn resume_accepts_flag_like_value_without_eagerly_parsing_session_flag() {
+        let parsed = CliOptions::parse(["--resume", "--session"]).expect("parse --resume value");
+        assert_eq!(
+            parsed.session_flag,
+            SessionFlag::Resume {
+                session_id: "--session".to_owned(),
+            }
+        );
+    }
 }

@@ -9,17 +9,22 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cli::CliOptions;
 use crate::log::{StdinFrameKind, StdinLogEntry, StdinLogger};
-use crate::scenario::{Action, HoldSpec, Scenario, TurnOutcomeSpec, TurnResultSpec, TurnSpec};
+use crate::mcp;
+use crate::scenario::{
+    Action, ApprovalSpec, HoldSpec, McpCallSpec, Scenario, SubagentSpec, TurnOutcomeSpec,
+    TurnResultSpec, TurnSpec, TurnUsageSpec, WireProtocol,
+};
 
 /// Default timeout in milliseconds for [`Action::WaitForInterrupt`] when unspecified.
-const DEFAULT_WAIT_FOR_INTERRUPT_MS: u64 = 30_000;
+pub(crate) const DEFAULT_WAIT_FOR_INTERRUPT_MS: u64 = 30_000;
 
 /// The longest a [`HoldSpec`] holds a burst.
-const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Error returned while running a fake harness session.
 #[derive(Debug)]
@@ -44,6 +49,15 @@ pub enum RunError {
         /// Received prompt text.
         prompt: String,
     },
+    /// A scripted action is not supported on the scenario's wire protocol.
+    UnsupportedAction {
+        /// Wire protocol name.
+        wire: &'static str,
+        /// Action description.
+        action: String,
+    },
+    /// Spawning or calling an injected stdio MCP server failed.
+    Mcp(String),
 }
 
 impl fmt::Display for RunError {
@@ -66,6 +80,10 @@ impl fmt::Display for RunError {
                 f,
                 "received user prompt {prompt:?} after all {scripted_turns} scripted turns completed"
             ),
+            Self::UnsupportedAction { wire, action } => {
+                write!(f, "action {action} is not supported on {wire} wire")
+            }
+            Self::Mcp(msg) => write!(f, "MCP call failed: {msg}"),
         }
     }
 }
@@ -75,7 +93,10 @@ impl std::error::Error for RunError {
         match self {
             Self::Io(err) => Some(err),
             Self::Json(err) => Some(err),
-            Self::PromptMismatch { .. } | Self::UnexpectedTurn { .. } => None,
+            Self::PromptMismatch { .. }
+            | Self::UnexpectedTurn { .. }
+            | Self::UnsupportedAction { .. }
+            | Self::Mcp(_) => None,
         }
     }
 }
@@ -92,7 +113,7 @@ impl From<serde_json::Error> for RunError {
     }
 }
 
-enum InboundEvent {
+pub(crate) enum InboundEvent {
     Entry(StdinLogEntry),
     Eof,
     IoError(io::Error),
@@ -132,11 +153,13 @@ struct InterruptRequest {
 enum ControlOutcome {
     Handled,
     Interrupt(InterruptRequest),
+    StopSubagent,
 }
 
 enum StepFlow {
     Continue,
     Interrupted(InterruptRequest),
+    StoppedSubagent,
     Exited(i32),
 }
 
@@ -148,7 +171,203 @@ enum WaitKind {
     InterruptBarrier,
 }
 
+#[derive(Debug, Clone)]
+struct SubagentScopeFrame {
+    task_id: String,
+    tool_use_id: String,
+}
+
+/// Persisted state shared across crash-and-resume invocations when [`Scenario::state_file`] is set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct CrashResumeState {
+    #[serde(default)]
+    pub(crate) next_turn: usize,
+    #[serde(default)]
+    pub(crate) resume_next_turn: usize,
+    #[serde(default)]
+    pub(crate) session_id: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
+    #[serde(default)]
+    pub(crate) permission_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) cumulative_cost_usd: f64,
+    #[serde(default)]
+    pub(crate) claude_uuid_seq: u64,
+    #[serde(default)]
+    pub(crate) claude_msg_seq: u64,
+    #[serde(default)]
+    pub(crate) claude_req_seq: u64,
+    #[serde(default)]
+    pub(crate) pi_entries: Vec<Value>,
+    #[serde(default)]
+    pub(crate) pi_leaf_id: Option<String>,
+    #[serde(default)]
+    pub(crate) pi_session_name: Option<String>,
+    #[serde(default)]
+    pub(crate) pi_seq: u64,
+    #[serde(default)]
+    pub(crate) pi_timestamp_ms: i64,
+    #[serde(default)]
+    pub(crate) acp_history: Vec<Value>,
+    #[serde(default)]
+    pub(crate) acp_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) acp_model: Option<String>,
+    #[serde(default)]
+    pub(crate) acp_seq: u64,
+}
+
+impl CrashResumeState {
+    pub(crate) fn load(path: Option<&Path>) -> Result<Self, RunError> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let bytes = std::fs::read(path)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub(crate) fn save(&self, path: Option<&Path>) -> Result<(), RunError> {
+        let Some(path) = path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub(crate) fn advance_turn(&mut self, using_resume_turns: bool) {
+        if using_resume_turns {
+            self.resume_next_turn += 1;
+        } else {
+            self.next_turn += 1;
+        }
+    }
+
+    pub(crate) fn starting_turns<'a>(
+        &self,
+        scenario: &'a Scenario,
+        resumed: bool,
+    ) -> (bool, VecDeque<(usize, &'a TurnSpec)>) {
+        let use_resume = resumed && !scenario.resume_turns.is_empty();
+        let (list, start) = if use_resume {
+            (&scenario.resume_turns, self.resume_next_turn)
+        } else {
+            (&scenario.turns, self.next_turn)
+        };
+        let queue = list.iter().enumerate().skip(start).collect();
+        (use_resume, queue)
+    }
+}
+
+pub(crate) fn next_inbound_entry(
+    rx: &Receiver<InboundEvent>,
+    stdin_eof: &mut bool,
+    deadline: Option<Instant>,
+    stop_on_eof: bool,
+) -> Result<Option<StdinLogEntry>, RunError> {
+    match rx.try_recv() {
+        Ok(InboundEvent::Entry(entry)) => return Ok(Some(entry)),
+        Ok(InboundEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
+            *stdin_eof = true;
+        }
+        Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
+        Err(mpsc::TryRecvError::Empty) => {}
+    }
+
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Ok(None);
+    };
+    if remaining.is_zero() {
+        return Ok(None);
+    }
+    if *stdin_eof {
+        if !stop_on_eof {
+            thread::sleep(remaining);
+        }
+        return Ok(None);
+    }
+    match rx.recv_timeout(remaining) {
+        Ok(InboundEvent::Entry(entry)) => Ok(Some(entry)),
+        Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
+            *stdin_eof = true;
+            if !stop_on_eof
+                && let Some(left) = deadline.checked_duration_since(Instant::now())
+                && !left.is_zero()
+            {
+                thread::sleep(left);
+            }
+            Ok(None)
+        }
+        Ok(InboundEvent::IoError(err)) => Err(RunError::Io(err)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+    }
+}
+
+pub(crate) fn spawn_stdin_reader<R>(
+    stdin: R,
+    mut logger: Option<StdinLogger>,
+) -> Receiver<InboundEvent>
+where
+    R: Read + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<InboundEvent>();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdin);
+        let mut local_seq = 0_u64;
+        for line_res in reader.lines() {
+            match line_res {
+                Ok(line) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let entry = match &mut logger {
+                        Some(log) => match log.record_line(&line) {
+                            Ok(entry) => entry,
+                            Err(err) => {
+                                let _ = tx.send(InboundEvent::IoError(err));
+                                return;
+                            }
+                        },
+                        None => {
+                            let e = StdinLogEntry::from_line(local_seq, &line);
+                            local_seq += 1;
+                            e
+                        }
+                    };
+                    if tx.send(InboundEvent::Entry(entry)).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(InboundEvent::IoError(err));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(InboundEvent::Eof);
+    });
+    rx
+}
+
 struct EngineContext<'a, W, E> {
+    cli: &'a CliOptions,
+    env: &'a BTreeMap<String, String>,
     scenario: &'a Scenario,
     session_id: String,
     resumed: bool,
@@ -158,13 +377,22 @@ struct EngineContext<'a, W, E> {
     stderr: E,
     rx: Receiver<InboundEvent>,
     queued_users: VecDeque<StdinLogEntry>,
+    active_command_uuids: Vec<String>,
     stdin_eof: bool,
     uuid_seq: u64,
     msg_seq: u64,
+    req_seq: u64,
     last_text: Option<String>,
     /// The model and effort that `apply_flag_settings` last set.
     model: Option<String>,
     effort: Option<String>,
+    permission_mode: String,
+    active_subagent: Option<SubagentScopeFrame>,
+    turn_usage: Option<TurnUsageSpec>,
+    turn_model: Option<String>,
+    cumulative_cost_usd: f64,
+    state: CrashResumeState,
+    using_resume_turns: bool,
 }
 
 impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
@@ -178,11 +406,48 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         format!("msg_{:04}", self.msg_seq)
     }
 
+    fn next_request_id(&mut self, prefix: &str) -> String {
+        self.req_seq += 1;
+        format!("{prefix}_{}", self.req_seq)
+    }
+
+    fn active_model(&self) -> &str {
+        self.turn_usage
+            .as_ref()
+            .and_then(|u| u.model.as_deref())
+            .or(self.turn_model.as_deref())
+            .or(self.model.as_deref())
+            .unwrap_or(&self.scenario.model)
+    }
+
+    fn parent_tool_use_id(&self) -> Option<&str> {
+        self.active_subagent
+            .as_ref()
+            .map(|frame| frame.tool_use_id.as_str())
+    }
+
+    fn active_agent_id(&self) -> Option<&str> {
+        self.active_subagent
+            .as_ref()
+            .map(|frame| frame.task_id.as_str())
+    }
+
     fn write_stdout_json(&mut self, value: &Value) -> Result<(), RunError> {
         serde_json::to_writer(&mut self.stdout, value)?;
         self.stdout.write_all(b"\n")?;
         self.stdout.flush()?;
         Ok(())
+    }
+
+    fn emit_command_lifecycle(&mut self, command_uuid: &str, state: &str) -> Result<(), RunError> {
+        let uuid = self.next_uuid();
+        self.write_stdout_json(&json!({
+            "type": "command_lifecycle",
+            "command_uuid": command_uuid,
+            "state": state,
+            "uuid": uuid,
+            "session_id": self.session_id,
+        }))
     }
 
     fn write_stream_event(&mut self, message_id: &str, event: Value) -> Result<(), RunError> {
@@ -194,7 +459,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             "type": "stream_event",
             "event": event,
             "session_id": self.session_id,
-            "parent_tool_use_id": null,
+            "parent_tool_use_id": self.parent_tool_use_id(),
             "uuid": stream_uuid,
             "api_message_id": message_id,
         }))
@@ -208,22 +473,26 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         aborted: bool,
         wire_tool_inputs: Option<Value>,
     ) -> Result<(), RunError> {
+        let model = self.active_model().to_owned();
         let mut frame = json!({
             "type": "assistant",
             "message": {
                 "id": message_id,
                 "type": "message",
                 "role": "assistant",
-                "model": self.scenario.model,
+                "model": model,
                 "content": content,
                 "stop_reason": null,
                 "stop_sequence": null,
                 "usage": { "input_tokens": 10, "output_tokens": 10 }
             },
-            "parent_tool_use_id": null,
+            "parent_tool_use_id": self.parent_tool_use_id(),
             "session_id": self.session_id,
             "uuid": uuid,
         });
+        if let Some(agent_id) = self.active_agent_id() {
+            frame["agent_id"] = Value::String(agent_id.to_owned());
+        }
         if aborted {
             frame["aborted"] = Value::Bool(true);
         }
@@ -233,23 +502,46 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         self.write_stdout_json(&frame)
     }
 
+    fn persist_state(&mut self) -> Result<(), RunError> {
+        self.state.session_id = Some(self.session_id.clone());
+        self.state.model.clone_from(&self.model);
+        self.state.effort.clone_from(&self.effort);
+        self.state.permission_mode = Some(self.permission_mode.clone());
+        self.state.cumulative_cost_usd = self.cumulative_cost_usd;
+        self.state.claude_uuid_seq = self.uuid_seq;
+        self.state.claude_msg_seq = self.msg_seq;
+        self.state.claude_req_seq = self.req_seq;
+        self.state.save(self.scenario.state_file.as_deref())
+    }
+
     fn handle_initialize(&mut self, request_id: &str) -> Result<(), RunError> {
         if self.scenario.initialize.delay_ms > 0 {
             thread::sleep(Duration::from_millis(self.scenario.initialize.delay_ms));
         }
-        let frame =
-            build_initialize_response(self.scenario, request_id, &self.session_id, self.resumed);
+        let frame = build_initialize_response(
+            self.scenario,
+            request_id,
+            &self.session_id,
+            self.resumed,
+            &self.permission_mode,
+        );
         self.write_stdout_json(&frame)
     }
 
     fn send_interrupt_ack(&mut self, interrupt: &InterruptRequest) -> Result<(), RunError> {
         let mut response_body = json!({ "still_queued": [] });
         if interrupt.cancel_queued {
-            let cancelled: Vec<String> = self
-                .queued_users
-                .drain(..)
-                .map(|entry| queued_entry_id(&entry))
-                .collect();
+            let drained: Vec<StdinLogEntry> = self.queued_users.drain(..).collect();
+            let mut cancelled = Vec::with_capacity(drained.len());
+            for entry in &drained {
+                if let Some(uuid) = entry.raw.get("uuid").and_then(Value::as_str) {
+                    self.emit_command_lifecycle(uuid, "cancelled")?;
+                }
+                cancelled.push(queued_entry_id(entry));
+            }
+            if !cancelled.is_empty() {
+                self.persist_state()?;
+            }
             response_body["cancelled"] = json!(cancelled);
         } else {
             let still_queued: Vec<String> = self.queued_users.iter().map(queued_entry_id).collect();
@@ -287,6 +579,79 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     cancel_queued,
                 }))
             }
+            Some("cancel_async_message") => {
+                let target = entry
+                    .raw
+                    .pointer("/request/message_uuid")
+                    .and_then(Value::as_str);
+                let removed = target.and_then(|uuid| {
+                    let pos = self
+                        .queued_users
+                        .iter()
+                        .position(|e| e.raw.get("uuid").and_then(Value::as_str) == Some(uuid))?;
+                    self.queued_users.remove(pos)?;
+                    Some(uuid.to_owned())
+                });
+                let response = match removed {
+                    Some(uuid) => {
+                        self.emit_command_lifecycle(&uuid, "cancelled")?;
+                        self.persist_state()?;
+                        json!({ "cancelled": true, "message_uuid": uuid })
+                    }
+                    None => json!({ "cancelled": false }),
+                };
+                self.write_stdout_json(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req_id,
+                        "response": response,
+                    }
+                }))?;
+                Ok(ControlOutcome::Handled)
+            }
+            Some("background_tasks") => {
+                let tool_use_id = entry
+                    .raw
+                    .pointer("/request/tool_use_id")
+                    .and_then(Value::as_str);
+                let backgrounded = self
+                    .active_subagent
+                    .as_ref()
+                    .is_some_and(|frame| tool_use_id.is_none_or(|id| frame.tool_use_id == id));
+                self.write_stdout_json(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req_id,
+                        "response": { "backgrounded": backgrounded },
+                    }
+                }))?;
+                Ok(ControlOutcome::Handled)
+            }
+            Some("stop_task") => {
+                let task_id = entry
+                    .raw
+                    .pointer("/request/task_id")
+                    .and_then(Value::as_str);
+                let matches_active = self
+                    .active_subagent
+                    .as_ref()
+                    .is_some_and(|frame| task_id.is_none_or(|id| frame.task_id == id));
+                self.write_stdout_json(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": req_id,
+                        "response": {},
+                    }
+                }))?;
+                if matches_active {
+                    Ok(ControlOutcome::StopSubagent)
+                } else {
+                    Ok(ControlOutcome::Handled)
+                }
+            }
             // What Stead's Claude adapter opens every session with, and changes its settings with.
             Some(
                 subtype @ ("apply_flag_settings"
@@ -296,12 +661,20 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             ) => {
                 let request = &entry.raw["request"];
                 let response = match subtype {
-                    "get_usage" => json!({"session": {"total_cost_usd": 0}}),
+                    "get_usage" => {
+                        json!({"session": {"total_cost_usd": self.cumulative_cost_usd}})
+                    }
                     "get_settings" => {
                         let model = self.model.as_ref().unwrap_or(&self.scenario.model);
                         json!({"applied": {"model": model, "effort": self.effort}})
                     }
-                    "set_permission_mode" => json!({"mode": request["mode"]}),
+                    "set_permission_mode" => {
+                        if let Some(mode) = request["mode"].as_str() {
+                            self.permission_mode = mode.to_owned();
+                            self.persist_state()?;
+                        }
+                        json!({"mode": self.permission_mode})
+                    }
                     _ => {
                         let set = |setting: &str| request["settings"][setting].as_str();
                         if let Some(model) = set("model") {
@@ -310,6 +683,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         if let Some(effort) = set("effortLevel") {
                             self.effort = Some(effort.to_owned());
                         }
+                        self.persist_state()?;
                         json!({})
                     }
                 };
@@ -343,96 +717,103 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         duration: Duration,
         kind: WaitKind,
     ) -> Result<StepFlow, RunError> {
-        loop {
-            match self.rx.try_recv() {
-                Ok(InboundEvent::Entry(entry)) => {
-                    if let Some(interrupt) = self.process_mid_turn_entry(entry)? {
-                        return Ok(StepFlow::Interrupted(interrupt));
-                    }
-                }
-                Ok(InboundEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
-                    self.stdin_eof = true;
-                    break;
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(mpsc::TryRecvError::Empty) => break,
+        let stop_on_eof = kind == WaitKind::InterruptBarrier;
+        let deadline = (!duration.is_zero()).then(|| Instant::now() + duration);
+        while let Some(entry) =
+            next_inbound_entry(&self.rx, &mut self.stdin_eof, deadline, stop_on_eof)?
+        {
+            match self.process_mid_turn_entry(entry)? {
+                StepFlow::Continue => {}
+                flow => return Ok(flow),
             }
         }
-
-        if duration.is_zero() {
-            return Ok(StepFlow::Continue);
-        }
-
-        if self.stdin_eof {
-            if kind == WaitKind::Delay {
-                thread::sleep(duration);
-            }
-            return Ok(StepFlow::Continue);
-        }
-
-        let deadline = Instant::now() + duration;
-        loop {
-            let now = Instant::now();
-            let Some(remaining) = deadline.checked_duration_since(now) else {
-                return Ok(StepFlow::Continue);
-            };
-            if remaining.is_zero() {
-                return Ok(StepFlow::Continue);
-            }
-            if self.stdin_eof {
-                if kind == WaitKind::Delay {
-                    thread::sleep(remaining);
-                }
-                return Ok(StepFlow::Continue);
-            }
-            match self.rx.recv_timeout(remaining) {
-                Ok(InboundEvent::Entry(entry)) => {
-                    if let Some(interrupt) = self.process_mid_turn_entry(entry)? {
-                        return Ok(StepFlow::Interrupted(interrupt));
-                    }
-                }
-                Ok(InboundEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    self.stdin_eof = true;
-                    if kind == WaitKind::InterruptBarrier {
-                        return Ok(StepFlow::Continue);
-                    }
-                }
-                Ok(InboundEvent::IoError(err)) => return Err(RunError::Io(err)),
-                Err(RecvTimeoutError::Timeout) => return Ok(StepFlow::Continue),
-            }
-        }
+        Ok(StepFlow::Continue)
     }
 
     /// Returns once `path` exists, or after [`HOLD_TIMEOUT`].
     fn wait_for_file(&mut self, path: &Path) -> Result<StepFlow, RunError> {
         let deadline = Instant::now() + HOLD_TIMEOUT;
         while !path.exists() && Instant::now() < deadline {
-            if let StepFlow::Interrupted(req) =
-                self.wait_or_poll_mid_turn(Duration::from_millis(5), WaitKind::Delay)?
-            {
-                return Ok(StepFlow::Interrupted(req));
+            match self.wait_or_poll_mid_turn(Duration::from_millis(5), WaitKind::Delay)? {
+                StepFlow::Continue => {}
+                flow => return Ok(flow),
             }
         }
         Ok(StepFlow::Continue)
     }
 
-    fn process_mid_turn_entry(
+    fn wait_for_control_response(
         &mut self,
-        entry: StdinLogEntry,
-    ) -> Result<Option<InterruptRequest>, RunError> {
+        request_id: &str,
+        timeout: Duration,
+    ) -> Result<StepFlow, RunError> {
+        let deadline = Some(Instant::now() + timeout);
+        while let Some(entry) = next_inbound_entry(&self.rx, &mut self.stdin_eof, deadline, true)? {
+            if entry.kind == StdinFrameKind::ControlResponse
+                && entry.request_id.as_deref() == Some(request_id)
+            {
+                self.apply_permission_response(&entry.raw)?;
+                return Ok(StepFlow::Continue);
+            }
+            match self.process_mid_turn_entry(entry)? {
+                StepFlow::Continue => {}
+                StepFlow::Interrupted(req) => {
+                    self.write_stdout_json(&json!({
+                        "type": "control_cancel_request",
+                        "request_id": request_id,
+                    }))?;
+                    return Ok(StepFlow::Interrupted(req));
+                }
+                flow => return Ok(flow),
+            }
+        }
+        Ok(StepFlow::Continue)
+    }
+
+    fn apply_permission_response(&mut self, raw: &Value) -> Result<(), RunError> {
+        let Some(updates) = raw
+            .pointer("/response/response/updatedPermissions")
+            .and_then(Value::as_array)
+        else {
+            return Ok(());
+        };
+        let mut changed = false;
+        for update in updates {
+            if update.get("type").and_then(Value::as_str) == Some("setMode")
+                && let Some(mode) = update.get("mode").and_then(Value::as_str)
+            {
+                self.permission_mode = mode.to_owned();
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_state()?;
+        }
+        Ok(())
+    }
+
+    fn process_mid_turn_entry(&mut self, entry: StdinLogEntry) -> Result<StepFlow, RunError> {
         match entry.kind {
             StdinFrameKind::ControlRequest => match self.handle_control_request(&entry)? {
-                ControlOutcome::Handled => Ok(None),
-                ControlOutcome::Interrupt(req) => Ok(Some(req)),
+                ControlOutcome::Handled => Ok(StepFlow::Continue),
+                ControlOutcome::Interrupt(req) => Ok(StepFlow::Interrupted(req)),
+                ControlOutcome::StopSubagent => Ok(StepFlow::StoppedSubagent),
             },
             StdinFrameKind::User => {
+                if let Some(uuid) = entry.raw.get("uuid").and_then(Value::as_str) {
+                    self.emit_command_lifecycle(uuid, "queued")?;
+                }
                 self.queued_users.push_back(entry);
-                Ok(None)
+                Ok(StepFlow::Continue)
             }
             StdinFrameKind::KeepAlive
+            | StdinFrameKind::ControlResponse
             | StdinFrameKind::ControlCancelRequest
+            | StdinFrameKind::ExtensionUiResponse
+            | StdinFrameKind::RpcCommand
+            | StdinFrameKind::JsonRpc
             | StdinFrameKind::Other
-            | StdinFrameKind::Malformed => Ok(None),
+            | StdinFrameKind::Malformed => Ok(StepFlow::Continue),
         }
     }
 
@@ -454,6 +835,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         let message_id = requested_id
             .map(str::to_owned)
             .unwrap_or_else(|| self.next_message_id());
+        let model = self.active_model().to_owned();
         self.write_stream_event(
             &message_id,
             json!({
@@ -462,7 +844,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     "id": message_id,
                     "type": "message",
                     "role": "assistant",
-                    "model": self.scenario.model,
+                    "model": model,
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
@@ -483,12 +865,19 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         message_id: &str,
         stop_reason: Option<&str>,
     ) -> Result<(), RunError> {
+        let usage = if self.active_subagent.is_none()
+            && let Some(spec) = &self.turn_usage
+        {
+            message_delta_usage(spec)
+        } else {
+            json!({ "output_tokens": 10 })
+        };
         self.write_stream_event(
             message_id,
             json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": stop_reason, "stop_sequence": null },
-                "usage": { "output_tokens": 10 }
+                "usage": usage,
             }),
         )?;
         self.write_stream_event(message_id, json!({ "type": "message_stop" }))
@@ -566,15 +955,17 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         }
 
         for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
-            if let Some(hold) = hold.filter(|hold| hold.before_chunk == chunk_idx)
-                && let StepFlow::Interrupted(req) = self.wait_for_file(&hold.until_exists)?
-            {
-                return Ok(StepFlow::Interrupted(req));
+            if let Some(hold) = hold.filter(|hold| hold.before_chunk == chunk_idx) {
+                match self.wait_for_file(&hold.until_exists)? {
+                    StepFlow::Continue => {}
+                    flow => return Ok(flow),
+                }
             }
-            if let StepFlow::Interrupted(req) =
-                self.wait_or_poll_mid_turn(Duration::from_millis(chunk_delay_ms), WaitKind::Delay)?
+            match self
+                .wait_or_poll_mid_turn(Duration::from_millis(chunk_delay_ms), WaitKind::Delay)?
             {
-                return Ok(StepFlow::Interrupted(req));
+                StepFlow::Continue => {}
+                flow => return Ok(flow),
             }
             if let Some(open) = open_message.as_mut()
                 && let Some(ActiveBlock {
@@ -629,26 +1020,25 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         emitted_result: &mut bool,
     ) -> Result<StepFlow, RunError> {
         for action in actions {
-            if let StepFlow::Interrupted(req) =
-                self.wait_or_poll_mid_turn(Duration::ZERO, WaitKind::Delay)?
-            {
-                return Ok(StepFlow::Interrupted(req));
+            match self.wait_or_poll_mid_turn(Duration::ZERO, WaitKind::Delay)? {
+                StepFlow::Continue => {}
+                flow => return Ok(flow),
             }
             match action {
                 Action::Delay { ms } => {
-                    if let StepFlow::Interrupted(req) =
-                        self.wait_or_poll_mid_turn(Duration::from_millis(*ms), WaitKind::Delay)?
-                    {
-                        return Ok(StepFlow::Interrupted(req));
+                    match self.wait_or_poll_mid_turn(Duration::from_millis(*ms), WaitKind::Delay)? {
+                        StepFlow::Continue => {}
+                        flow => return Ok(flow),
                     }
                 }
                 Action::WaitForInterrupt { timeout_ms } => {
                     let wait = timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_INTERRUPT_MS);
-                    if let StepFlow::Interrupted(req) = self.wait_or_poll_mid_turn(
+                    match self.wait_or_poll_mid_turn(
                         Duration::from_millis(wait),
                         WaitKind::InterruptBarrier,
                     )? {
-                        return Ok(StepFlow::Interrupted(req));
+                        StepFlow::Continue => {}
+                        flow => return Ok(flow),
                     }
                 }
                 Action::Text {
@@ -657,7 +1047,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     chunks,
                     chunk_delay_ms,
                 } => {
-                    if let StepFlow::Interrupted(req) = self.stream_text_block(
+                    match self.stream_text_block(
                         open_message,
                         message_id.as_deref(),
                         uuid.as_deref(),
@@ -665,7 +1055,8 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         *chunk_delay_ms,
                         None,
                     )? {
-                        return Ok(StepFlow::Interrupted(req));
+                        StepFlow::Continue => {}
+                        flow => return Ok(flow),
                     }
                 }
                 Action::TextBurst {
@@ -673,7 +1064,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     uuid,
                     burst,
                 } => {
-                    if let StepFlow::Interrupted(req) = self.stream_text_block(
+                    match self.stream_text_block(
                         open_message,
                         message_id.as_deref(),
                         uuid.as_deref(),
@@ -681,7 +1072,8 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                         burst.chunk_delay_ms,
                         burst.hold.as_ref(),
                     )? {
-                        return Ok(StepFlow::Interrupted(req));
+                        StepFlow::Continue => {}
+                        flow => return Ok(flow),
                     }
                 }
                 Action::Thinking {
@@ -714,11 +1106,12 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     }
 
                     for chunk in chunks {
-                        if let StepFlow::Interrupted(req) = self.wait_or_poll_mid_turn(
+                        match self.wait_or_poll_mid_turn(
                             Duration::from_millis(*chunk_delay_ms),
                             WaitKind::Delay,
                         )? {
-                            return Ok(StepFlow::Interrupted(req));
+                            StepFlow::Continue => {}
+                            flow => return Ok(flow),
                         }
                         if let Some(open) = open_message.as_mut()
                             && let Some(ActiveBlock {
@@ -818,11 +1211,12 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     };
 
                     for fragment in fragments {
-                        if let StepFlow::Interrupted(req) = self.wait_or_poll_mid_turn(
+                        match self.wait_or_poll_mid_turn(
                             Duration::from_millis(*chunk_delay_ms),
                             WaitKind::Delay,
                         )? {
-                            return Ok(StepFlow::Interrupted(req));
+                            StepFlow::Continue => {}
+                            flow => return Ok(flow),
                         }
                         self.write_stream_event(
                             &msg_id,
@@ -886,7 +1280,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                                 "is_error": is_error,
                             }]
                         },
-                        "parent_tool_use_id": null,
+                        "parent_tool_use_id": self.parent_tool_use_id(),
                         "session_id": self.session_id,
                         "uuid": result_uuid,
                         "tool_use_result": {
@@ -897,6 +1291,69 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                             "noOutputExpected": false,
                         }
                     }))?;
+                }
+                Action::Approval(spec) => match self.run_approval(open_message, spec)? {
+                    StepFlow::Continue => {}
+                    flow => return Ok(flow),
+                },
+                Action::Question {
+                    request_id,
+                    tool_use_id,
+                    questions,
+                    timeout_ms,
+                } => {
+                    match self.run_question(
+                        open_message,
+                        request_id.as_deref(),
+                        tool_use_id,
+                        questions,
+                        *timeout_ms,
+                    )? {
+                        StepFlow::Continue => {}
+                        flow => return Ok(flow),
+                    }
+                }
+                Action::Subagent(spec) => {
+                    match self.run_subagent(open_message, spec, emitted_result)? {
+                        StepFlow::Continue => {}
+                        flow => return Ok(flow),
+                    }
+                }
+                Action::TurnUsage(spec) => {
+                    if let Some(cost) = spec.cost_usd {
+                        self.cumulative_cost_usd += cost;
+                        self.persist_state()?;
+                    }
+                    self.turn_usage = Some(spec.clone());
+                }
+                Action::ConsumeSteers => {
+                    self.consume_steers()?;
+                }
+                Action::Commands { commands } => {
+                    let uuid = self.next_uuid();
+                    self.write_stdout_json(&json!({
+                        "type": "system",
+                        "subtype": "commands_changed",
+                        "commands": commands,
+                        "session_id": self.session_id,
+                        "uuid": uuid,
+                    }))?;
+                }
+                Action::McpCall(spec) => match self.run_mcp_call(open_message, spec)? {
+                    StepFlow::Continue => {}
+                    flow => return Ok(flow),
+                },
+                Action::ToolOutput { .. }
+                | Action::Dialog(_)
+                | Action::Plan { .. }
+                | Action::Mode { .. }
+                | Action::Model { .. }
+                | Action::ChildSession { .. }
+                | Action::Notify { .. } => {
+                    return Err(RunError::UnsupportedAction {
+                        wire: "claude",
+                        action: format!("{action:?}"),
+                    });
                 }
                 Action::RawJson { value } => {
                     self.write_stdout_json(value)?;
@@ -913,6 +1370,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     *emitted_result = true;
                 }
                 Action::Exit { code } => {
+                    self.persist_state()?;
                     self.stdout.flush()?;
                     self.stderr.flush()?;
                     return Ok(StepFlow::Exited(*code));
@@ -920,6 +1378,283 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             }
         }
         Ok(StepFlow::Continue)
+    }
+
+    fn run_approval(
+        &mut self,
+        open_message: &mut Option<OpenAssistantMessage>,
+        spec: &ApprovalSpec,
+    ) -> Result<StepFlow, RunError> {
+        if let Some(open) = open_message.take() {
+            self.close_assistant_message(&open.message_id, Some("tool_use"))?;
+        }
+        let req_id = spec
+            .request_id
+            .clone()
+            .unwrap_or_else(|| self.next_request_id("req_perm"));
+        let mut request = json!({
+            "subtype": "can_use_tool",
+            "tool_name": spec.tool_name,
+            "tool_use_id": spec.tool_use_id,
+            "input": spec.input,
+        });
+        if let Some(title) = &spec.title {
+            request["title"] = Value::String(title.clone());
+        }
+        if let Some(reason) = &spec.decision_reason {
+            request["decision_reason"] = Value::String(reason.clone());
+        }
+        if !spec.permission_suggestions.is_empty() {
+            request["permission_suggestions"] = Value::Array(spec.permission_suggestions.clone());
+        }
+        if spec.suppress_always_allow_rule {
+            request["suppress_always_allow_rule"] = Value::Bool(true);
+        }
+        if spec.auto_mode_unchecked {
+            request["auto_mode_unchecked"] = Value::Bool(true);
+        }
+        self.write_stdout_json(&json!({
+            "type": "control_request",
+            "request_id": req_id,
+            "request": request,
+        }))?;
+        let timeout =
+            Duration::from_millis(spec.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_INTERRUPT_MS));
+        self.wait_for_control_response(&req_id, timeout)
+    }
+
+    fn run_question(
+        &mut self,
+        open_message: &mut Option<OpenAssistantMessage>,
+        request_id: Option<&str>,
+        tool_use_id: &str,
+        questions: &[Value],
+        timeout_ms: Option<u64>,
+    ) -> Result<StepFlow, RunError> {
+        if let Some(open) = open_message.take() {
+            self.close_assistant_message(&open.message_id, Some("tool_use"))?;
+        }
+        let req_id = request_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.next_request_id("req_ask"));
+        self.write_stdout_json(&json!({
+            "type": "control_request",
+            "request_id": req_id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "display_name": "AskUserQuestion",
+                "tool_use_id": tool_use_id,
+                "requires_user_interaction": true,
+                "input": { "questions": questions },
+            },
+        }))?;
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_INTERRUPT_MS));
+        self.wait_for_control_response(&req_id, timeout)
+    }
+
+    fn run_mcp_call(
+        &mut self,
+        open_message: &mut Option<OpenAssistantMessage>,
+        spec: &McpCallSpec,
+    ) -> Result<StepFlow, RunError> {
+        let server_cfg = mcp::resolve_server(spec, self.cli, self.env, &BTreeMap::new())
+            .map_err(RunError::Mcp)?;
+        let outcome = mcp::call_tool(&server_cfg, spec, self.env).map_err(RunError::Mcp)?;
+        if !spec.emit_tool_events {
+            return Ok(StepFlow::Continue);
+        }
+        let call_id = spec
+            .call_id
+            .clone()
+            .unwrap_or_else(|| self.next_request_id("toolu_mcp"));
+        let tool_name = format!("mcp__{}__{}", spec.server, spec.tool);
+        let (msg_id, block_idx) = self.ensure_message_open(open_message, None)?;
+        self.write_stream_event(
+            &msg_id,
+            json!({
+                "type": "content_block_start",
+                "index": block_idx,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": tool_name,
+                    "input": {}
+                }
+            }),
+        )?;
+        let partial = serde_json::to_string(&spec.arguments)?;
+        self.write_stream_event(
+            &msg_id,
+            json!({
+                "type": "content_block_delta",
+                "index": block_idx,
+                "delta": { "type": "input_json_delta", "partial_json": partial }
+            }),
+        )?;
+        let block_uuid = self.next_uuid();
+        self.write_assistant_snapshot(
+            &msg_id,
+            block_uuid,
+            json!([{
+                "type": "tool_use",
+                "id": call_id,
+                "name": tool_name,
+                "input": spec.arguments,
+            }]),
+            false,
+            Some(json!({ call_id.clone(): spec.arguments })),
+        )?;
+        self.write_stream_event(
+            &msg_id,
+            json!({ "type": "content_block_stop", "index": block_idx }),
+        )?;
+        if let Some(open) = open_message.take() {
+            self.close_assistant_message(&open.message_id, Some("tool_use"))?;
+        }
+        let result_uuid = self.next_uuid();
+        let text = outcome.text();
+        self.write_stdout_json(&json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": outcome.content,
+                    "is_error": outcome.is_error,
+                }]
+            },
+            "parent_tool_use_id": self.parent_tool_use_id(),
+            "session_id": self.session_id,
+            "uuid": result_uuid,
+            "tool_use_result": {
+                "stdout": text,
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false,
+                "noOutputExpected": false,
+            }
+        }))?;
+        Ok(StepFlow::Continue)
+    }
+
+    fn run_subagent(
+        &mut self,
+        open_message: &mut Option<OpenAssistantMessage>,
+        spec: &SubagentSpec,
+        emitted_result: &mut bool,
+    ) -> Result<StepFlow, RunError> {
+        if let Some(open) = open_message.take() {
+            self.close_assistant_message(&open.message_id, Some("tool_use"))?;
+        }
+        let started_uuid = self.next_uuid();
+        let mut started = json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": spec.task_id,
+            "tool_use_id": spec.tool_use_id,
+            "description": spec.description,
+            "is_backgrounded": spec.is_backgrounded,
+            "task_type": "local_agent",
+            "uuid": started_uuid,
+            "session_id": self.session_id,
+        });
+        if let Some(agent_type) = &spec.subagent_type {
+            started["subagent_type"] = Value::String(agent_type.clone());
+        }
+        if let Some(prompt) = &spec.prompt {
+            started["prompt"] = Value::String(prompt.clone());
+        }
+        self.write_stdout_json(&started)?;
+
+        let prev_scope = self.active_subagent.replace(SubagentScopeFrame {
+            task_id: spec.task_id.clone(),
+            tool_use_id: spec.tool_use_id.clone(),
+        });
+        let mut sub_open = None;
+        let flow = self.execute_actions(&spec.actions, &mut sub_open, emitted_result)?;
+        // Close or abort while `active_subagent` is still set so snapshots stay scoped.
+        match &flow {
+            StepFlow::Continue => {
+                if let Some(open) = sub_open.take() {
+                    self.close_assistant_message(&open.message_id, Some("end_turn"))?;
+                }
+            }
+            StepFlow::StoppedSubagent | StepFlow::Interrupted(_) => {
+                self.abort_open_assistant_message(&mut sub_open)?;
+            }
+            StepFlow::Exited(_) => {}
+        }
+        self.active_subagent = prev_scope;
+
+        let (status, summary, return_flow) = match flow {
+            StepFlow::Continue => (
+                spec.status.as_str(),
+                spec.summary.as_str(),
+                StepFlow::Continue,
+            ),
+            StepFlow::StoppedSubagent => ("stopped", spec.description.as_str(), StepFlow::Continue),
+            StepFlow::Interrupted(req) => {
+                return Ok(StepFlow::Interrupted(req));
+            }
+            StepFlow::Exited(code) => return Ok(StepFlow::Exited(code)),
+        };
+
+        let notif_uuid = self.next_uuid();
+        let mut notif = json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": spec.task_id,
+            "tool_use_id": spec.tool_use_id,
+            "status": status,
+            "summary": summary,
+            "uuid": notif_uuid,
+            "session_id": self.session_id,
+        });
+        if status == "completed" {
+            if spec.summary_is_report {
+                notif["summary_is_report"] = Value::Bool(true);
+            }
+            if !spec.report_message_uuids.is_empty() {
+                notif["report_message_uuids"] = json!(spec.report_message_uuids);
+            }
+        }
+        self.write_stdout_json(&notif)?;
+        Ok(return_flow)
+    }
+
+    fn consume_steers(&mut self) -> Result<(), RunError> {
+        let queued: Vec<StdinLogEntry> = self.queued_users.drain(..).collect();
+        for entry in queued {
+            let uuid = entry
+                .raw
+                .get("uuid")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if self.replay_users {
+                let user_uuid = uuid.clone().unwrap_or_else(|| self.next_uuid());
+                let prompt = entry.prompt_text.as_deref().unwrap_or_default();
+                let message_obj = entry
+                    .raw
+                    .get("message")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "role": "user", "content": prompt }));
+                self.write_stdout_json(&json!({
+                    "type": "user",
+                    "message": message_obj,
+                    "session_id": self.session_id,
+                    "parent_tool_use_id": null,
+                    "uuid": user_uuid,
+                    "isReplay": true,
+                }))?;
+            }
+            if let Some(u) = uuid {
+                self.emit_command_lifecycle(&u, "started")?;
+                self.active_command_uuids.push(u);
+            }
+        }
+        Ok(())
     }
 
     fn run_action_sequence_allowing_interrupts(
@@ -932,7 +1667,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         while !remaining.is_empty() {
             match self.execute_actions(remaining, open_message, emitted_result)? {
                 StepFlow::Exited(code) => return Ok(Some(code)),
-                StepFlow::Continue => break,
+                StepFlow::Continue | StepFlow::StoppedSubagent => break,
                 StepFlow::Interrupted(req) => {
                     self.send_interrupt_ack(&req)?;
                     self.abort_open_assistant_message(open_message)?;
@@ -952,8 +1687,13 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         user_entry: &StdinLogEntry,
     ) -> Result<Option<i32>, RunError> {
         let Some((turn_idx, turn_spec)) = turns.pop_front() else {
+            let scripted_turns = if self.using_resume_turns {
+                self.scenario.resume_turns.len()
+            } else {
+                self.scenario.turns.len()
+            };
             return Err(RunError::UnexpectedTurn {
-                scripted_turns: self.scenario.turns.len(),
+                scripted_turns,
                 prompt: user_entry.prompt_text.clone().unwrap_or_default(),
             });
         };
@@ -984,6 +1724,19 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         }
 
         self.last_text = None;
+        self.turn_usage = None;
+        self.turn_model = turn.actions.iter().find_map(|action| match action {
+            Action::TurnUsage(spec) => spec.model.clone(),
+            _ => None,
+        });
+        // Advance and persist before executing actions so a crash mid-Turn resumes on the next Turn.
+        self.state.advance_turn(self.using_resume_turns);
+        self.persist_state()?;
+
+        if let Some(uuid) = user_entry.raw.get("uuid").and_then(Value::as_str) {
+            self.emit_command_lifecycle(uuid, "started")?;
+            self.active_command_uuids.push(uuid.to_owned());
+        }
 
         if self.scenario.emit_system_init {
             let init_uuid = self.next_uuid();
@@ -994,8 +1747,8 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                 "session_id": self.session_id,
                 "tools": ["Bash", "Edit", "Read"],
                 "mcp_servers": [],
-                "model": self.scenario.model,
-                "permissionMode": self.scenario.initialize.current_permission_mode,
+                "model": self.active_model(),
+                "permissionMode": self.permission_mode,
                 "slash_commands": ["compact", "clear"],
                 "claude_code_version": self.scenario.claude_code_version,
                 "capabilities": self.scenario.initialize.capabilities,
@@ -1035,7 +1788,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
 
         match self.execute_actions(&turn.actions, &mut open_message, &mut emitted_result)? {
             StepFlow::Exited(code) => return Ok(Some(code)),
-            StepFlow::Continue => {
+            StepFlow::Continue | StepFlow::StoppedSubagent => {
                 if let Some(open) = open_message.take() {
                     self.close_assistant_message(&open.message_id, Some("end_turn"))?;
                 }
@@ -1069,12 +1822,28 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             }
         }
 
+        self.persist_state()?;
         Ok(None)
     }
 
     fn emit_result(&mut self, spec: &TurnResultSpec) -> Result<(), RunError> {
         let result_uuid = spec.uuid.clone().unwrap_or_else(|| self.next_uuid());
-        let frame = match spec.outcome {
+        let usage_override = self.turn_usage.clone();
+        let usage_json = |default_in: u64, default_out: u64| match &usage_override {
+            Some(u) => json!({
+                "input_tokens": u.input_tokens,
+                "cache_creation_input_tokens": u.cache_write_tokens,
+                "cache_read_input_tokens": u.cache_read_tokens,
+                "output_tokens": u.output_tokens,
+            }),
+            None => json!({
+                "input_tokens": default_in,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": default_out,
+            }),
+        };
+        let mut frame = match spec.outcome {
             TurnOutcomeSpec::Completed => {
                 let text = spec
                     .result
@@ -1093,13 +1862,8 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     "duration_ms": 10,
                     "duration_api_ms": 5,
                     "num_turns": 1,
-                    "total_cost_usd": 0.0,
-                    "usage": {
-                        "input_tokens": 10,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0,
-                        "output_tokens": 10,
-                    },
+                    "total_cost_usd": self.cumulative_cost_usd,
+                    "usage": usage_json(10, 10),
                 })
             }
             TurnOutcomeSpec::Failed => {
@@ -1120,13 +1884,8 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     "duration_ms": 10,
                     "duration_api_ms": 0,
                     "num_turns": 1,
-                    "total_cost_usd": 0.0,
-                    "usage": {
-                        "input_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0,
-                        "output_tokens": 0,
-                    },
+                    "total_cost_usd": self.cumulative_cost_usd,
+                    "usage": usage_json(0, 0),
                 })
             }
             TurnOutcomeSpec::Interrupted => {
@@ -1146,17 +1905,41 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
                     "duration_ms": 10,
                     "duration_api_ms": 0,
                     "num_turns": 1,
-                    "total_cost_usd": 0.0,
-                    "usage": {
-                        "input_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0,
-                        "output_tokens": 0,
-                    },
+                    "total_cost_usd": self.cumulative_cost_usd,
+                    "usage": usage_json(0, 0),
                 })
             }
         };
-        self.write_stdout_json(&frame)
+        if let Some(u) = &usage_override
+            && let Some(window) = u.context_window
+        {
+            let model = u
+                .model
+                .as_deref()
+                .or(self.turn_model.as_deref())
+                .or(self.model.as_deref())
+                .unwrap_or(&self.scenario.model);
+            frame["modelUsage"] = json!({
+                model: { "contextWindow": window }
+            });
+        }
+        // Persist updated sequence counters before writing `result` so an external kill right after
+        // the terminal frame never resumes with stale counters.
+        self.persist_state()?;
+        self.write_stdout_json(&frame)?;
+        let lifecycle_state = match spec.outcome {
+            TurnOutcomeSpec::Interrupted => "cancelled",
+            TurnOutcomeSpec::Completed | TurnOutcomeSpec::Failed => "completed",
+        };
+        let active = std::mem::take(&mut self.active_command_uuids);
+        let emitted_lifecycle = !active.is_empty();
+        for uuid in active {
+            self.emit_command_lifecycle(&uuid, lifecycle_state)?;
+        }
+        if emitted_lifecycle {
+            self.persist_state()?;
+        }
+        Ok(())
     }
 }
 
@@ -1174,6 +1957,35 @@ where
     W: Write,
     E: Write,
 {
+    if cli.sign_in || scenario.wire == WireProtocol::SignIn {
+        return run_sign_in(scenario, stdin, stdout);
+    }
+    if scenario.wire == WireProtocol::Pi {
+        return crate::pi::run_pi(cli, scenario, env, stdin, stdout, stderr);
+    }
+    if scenario.wire == WireProtocol::AcpV1 {
+        return crate::acp::run_acp(
+            cli,
+            scenario,
+            env,
+            stdin,
+            stdout,
+            stderr,
+            crate::acp::AcpVersion::V1,
+        );
+    }
+    if scenario.wire == WireProtocol::AcpV2 {
+        return crate::acp::run_acp(
+            cli,
+            scenario,
+            env,
+            stdin,
+            stdout,
+            stderr,
+            crate::acp::AcpVersion::V2,
+        );
+    }
+
     let resolved_session = cli.resolve_session(scenario);
     let include_partials = scenario
         .include_partial_messages
@@ -1182,49 +1994,26 @@ where
         .replay_user_messages
         .unwrap_or(!cli.print_mode || cli.replay_user_messages);
 
-    let mut logger = match cli.resolve_stdin_log(scenario, env) {
+    let logger = match cli.resolve_stdin_log(scenario, env) {
         Some(path) => Some(StdinLogger::open(&path)?),
         None => None,
     };
 
-    let (tx, rx) = mpsc::channel::<InboundEvent>();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdin);
-        let mut local_seq = 0_u64;
-        for line_res in reader.lines() {
-            match line_res {
-                Ok(line) => {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let entry = match &mut logger {
-                        Some(log) => match log.record_line(&line) {
-                            Ok(entry) => entry,
-                            Err(err) => {
-                                let _ = tx.send(InboundEvent::IoError(err));
-                                return;
-                            }
-                        },
-                        None => {
-                            let e = StdinLogEntry::from_line(local_seq, &line);
-                            local_seq += 1;
-                            e
-                        }
-                    };
-                    if tx.send(InboundEvent::Entry(entry)).is_err() {
-                        return;
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.send(InboundEvent::IoError(err));
-                    return;
-                }
-            }
-        }
-        let _ = tx.send(InboundEvent::Eof);
-    });
+    let state = CrashResumeState::load(scenario.state_file.as_deref())?;
+    let (using_resume_turns, mut turns) = state.starting_turns(scenario, resolved_session.resumed);
+    let permission_mode = state
+        .permission_mode
+        .clone()
+        .unwrap_or_else(|| scenario.initialize.current_permission_mode.clone());
+    let model = state.model.clone();
+    let effort = state.effort.clone();
+    let cumulative_cost_usd = state.cumulative_cost_usd;
+
+    let rx = spawn_stdin_reader(stdin, logger);
 
     let mut ctx = EngineContext {
+        cli,
+        env,
         scenario,
         session_id: resolved_session.id,
         resumed: resolved_session.resumed,
@@ -1234,12 +2023,21 @@ where
         stderr,
         rx,
         queued_users: VecDeque::new(),
+        active_command_uuids: Vec::new(),
         stdin_eof: false,
-        uuid_seq: 0,
-        msg_seq: 0,
+        uuid_seq: state.claude_uuid_seq,
+        msg_seq: state.claude_msg_seq,
+        req_seq: state.claude_req_seq,
         last_text: None,
-        model: None,
-        effort: None,
+        model,
+        effort,
+        permission_mode,
+        active_subagent: None,
+        turn_usage: None,
+        turn_model: None,
+        cumulative_cost_usd,
+        state,
+        using_resume_turns,
     };
 
     if !scenario.on_start.is_empty() {
@@ -1252,9 +2050,8 @@ where
         )? {
             return Ok(code);
         }
+        ctx.persist_state()?;
     }
-
-    let mut turns: VecDeque<(usize, &TurnSpec)> = scenario.turns.iter().enumerate().collect();
 
     loop {
         if let Some(user_entry) = ctx.queued_users.pop_front() {
@@ -1287,7 +2084,11 @@ where
                     }
                 }
                 StdinFrameKind::KeepAlive
+                | StdinFrameKind::ControlResponse
                 | StdinFrameKind::ControlCancelRequest
+                | StdinFrameKind::ExtensionUiResponse
+                | StdinFrameKind::RpcCommand
+                | StdinFrameKind::JsonRpc
                 | StdinFrameKind::Other
                 | StdinFrameKind::Malformed => {}
             },
@@ -1295,6 +2096,61 @@ where
     }
 
     Ok(scenario.exit_code)
+}
+
+fn run_sign_in<R: Read, W: Write>(
+    scenario: &Scenario,
+    mut stdin: R,
+    mut stdout: W,
+) -> Result<i32, RunError> {
+    let spec = &scenario.sign_in;
+    writeln!(stdout, "{}", spec.banner)?;
+    write!(stdout, "{}", spec.prompt)?;
+    stdout.flush()?;
+
+    // Read a single chunk so any keypress in a PTY or line on a pipe completes sign-in immediately.
+    let mut buf = [0_u8; 64];
+    let _ = stdin.read(&mut buf)?;
+
+    writeln!(stdout, "\n{}", spec.success_message)?;
+    stdout.flush()?;
+    Ok(spec.exit_code)
+}
+
+fn message_delta_usage(spec: &TurnUsageSpec) -> Value {
+    if let Some(used) = spec.context_used {
+        let sum = spec
+            .input_tokens
+            .saturating_add(spec.cache_read_tokens)
+            .saturating_add(spec.cache_write_tokens)
+            .saturating_add(spec.output_tokens);
+        if sum == used {
+            return json!({
+                "input_tokens": spec.input_tokens,
+                "cache_creation_input_tokens": spec.cache_write_tokens,
+                "cache_read_input_tokens": spec.cache_read_tokens,
+                "output_tokens": spec.output_tokens,
+            });
+        }
+        let output = spec.output_tokens.min(used);
+        let rem = used - output;
+        let cache_write = spec.cache_write_tokens.min(rem);
+        let rem = rem - cache_write;
+        let cache_read = spec.cache_read_tokens.min(rem);
+        let input = rem - cache_read;
+        return json!({
+            "input_tokens": input,
+            "cache_creation_input_tokens": cache_write,
+            "cache_read_input_tokens": cache_read,
+            "output_tokens": output,
+        });
+    }
+    json!({
+        "input_tokens": spec.input_tokens,
+        "cache_creation_input_tokens": spec.cache_write_tokens,
+        "cache_read_input_tokens": spec.cache_read_tokens,
+        "output_tokens": spec.output_tokens,
+    })
 }
 
 fn queued_entry_id(entry: &StdinLogEntry) -> String {
@@ -1311,6 +2167,7 @@ fn build_initialize_response(
     request_id: &str,
     session_id: &str,
     resumed: bool,
+    permission_mode: &str,
 ) -> Value {
     if let Some(error) = &scenario.initialize.error {
         return json!({
@@ -1331,7 +2188,7 @@ fn build_initialize_response(
                 "claude_code_version": scenario.claude_code_version,
                 "session_id": session_id,
                 "resumed": resumed,
-                "current_permission_mode": scenario.initialize.current_permission_mode,
+                "current_permission_mode": permission_mode,
                 "commands": scenario.initialize.commands,
                 "models": scenario.initialize.models,
                 "agents": ["claude"],

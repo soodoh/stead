@@ -22,7 +22,9 @@ use stead_protocol::environment_index::IndexChange;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody};
 use stead_protocol::settings::{SecretText, SettingsEdit};
 use stead_protocol::thread::{AccessLevel, Thread, ThreadOptions, ThreadState};
-use stead_protocol::thread_log::{InterruptReason, Item, ItemKind, ThreadId, TurnOutcome};
+use stead_protocol::thread_log::{
+    InterruptReason, Item, ItemKind, NoticeLevel, ThreadId, TurnOutcome,
+};
 
 /// How the tests' Steady runs, answering the requests a released one does.
 fn options(home: &Home) -> Options {
@@ -853,6 +855,9 @@ fn acp_agent(loads: bool) -> String {
     .join("\n")
 }
 
+const UNTESTED_GEMINI: &str =
+    "notice: Stead wasn't tested with Gemini CLI. It still runs, but some things may not work.";
+
 #[test]
 fn a_message_that_an_agent_never_got_goes_to_its_next_process() {
     let home = Home::new();
@@ -866,17 +871,24 @@ fn a_message_that_an_agent_never_got_goes_to_its_next_process() {
     // The adapter keeps the message until the session is open, which it never is.
     agent.script(&acp_agent(true));
     let answered = ["user: Hi", "started", "assistant: Hello", "completed"];
-    assert_eq!(shape(&thread.wait_for_turns(1)), answered);
+    let first_answered = [
+        "user: Hi",
+        UNTESTED_GEMINI,
+        "started",
+        "assistant: Hello",
+        "completed",
+    ];
+    assert_eq!(shape(&thread.wait_for_turns(1)), first_answered);
     assert_eq!(agent.launches(), 2);
     assert_eq!(agent.beside("launches")[1], "--acp");
     assert_eq!(agent.sent("session/prompt").len(), 1);
 
-    // The agent named its session itself, and it is loaded again.
+    // The agent named its session itself, and it is loaded again without repeating the notice.
     let steady_toml = "[profiles.gemini]\nargs = [\"--debug\"]";
     reconfigure(&home, steady_toml);
     wait_for_no_process(&home);
     thread.send("Hi");
-    assert_eq!(shape(&thread.wait_for_turns(2))[4..], answered);
+    assert_eq!(shape(&thread.wait_for_turns(2))[5..], answered);
     assert_eq!(agent.beside("launches")[2], "--acp --debug");
     let loaded = agent.sent("session/load");
     assert_eq!(loaded.len(), 1);
@@ -1289,16 +1301,17 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
     thread.send("Again");
     let items = thread.wait_for_turns(2);
     assert_eq!(
-        shape(&items)[4..],
+        shape(&items)[5..],
         [
             "profile: gemini to gemini-two (Handoff)",
             "user: Again",
+            UNTESTED_GEMINI,
             "started",
             "assistant: Hello",
             "completed"
         ]
     );
-    assert_eq!(sessions(&items)[4..], [1; 5]);
+    assert_eq!(sessions(&items)[5..], [1; 6]);
     assert_eq!(agent.sent("session/new").len(), 2);
 
     // Switching back during a Turn also stays a Handoff, never claiming Native.
@@ -1323,7 +1336,7 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
     thread.interrupt();
     let items = thread.wait_for_turns(1);
     assert_eq!(
-        shape(&items)[3..5],
+        shape(&items)[4..6],
         [
             "profile: gemini to gemini-two (Handoff)",
             "profile: gemini-two to gemini (Handoff)"
@@ -1511,4 +1524,145 @@ fn switching_after_a_failed_launch_compares_with_the_old_profiles_continuation_k
     assert_eq!(said[4], "profile: same to claude (Native)", "{said:?}");
     assert!(sessions(&items).iter().all(|&index| index == 0));
     assert_eq!(claude.launches().len(), 2);
+}
+
+fn warnings(items: &[Item]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Notice {
+                level: NoticeLevel::Warning,
+                text,
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn untested_harness_notice_is_shown_once_per_profile_and_harness_while_running_normally() {
+    let home = Home::new();
+    let muse = Scripted::install(&home, "muse", &acp_agent(true));
+    let custom = Scripted::install(&home, "my-acp", &acp_agent(true));
+    let gemini = Scripted::install(&home, "gemini", &acp_agent(true));
+    configure(
+        &home,
+        &format!(
+            r#"
+            [profiles.muse]
+            binary_path = "{}"
+
+            [profiles.muse-work]
+            harness = "muse"
+            binary_path = "{}"
+
+            [profiles.custom]
+            harness = "acp"
+            binary_path = "{}"
+            args = ["--stdio"]
+
+            [profiles.gemini]
+            binary_path = "{}"
+            "#,
+            muse.path.display(),
+            muse.path.display(),
+            custom.path.display(),
+            gemini.path.display(),
+        ),
+    );
+    let expected_muse =
+        "Stead wasn't tested with Muse. It still runs, but some things may not work.";
+    let expected_acp =
+        "Stead wasn't tested with the ACP Harness. It still runs, but some things may not work.";
+    let expected_gemini = UNTESTED_GEMINI.strip_prefix("notice: ").unwrap();
+
+    {
+        let _steady = home.start(options(&home));
+
+        // First Thread on `muse`: emits one warning and completes the Turn normally.
+        let first = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("muse")));
+        first.send("Hi");
+        let items = first.wait_for_turns(1);
+        assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+        assert_eq!(warnings(&items), [expected_muse]);
+
+        // Second Turn on the same Thread: no repeat.
+        first.send("Again");
+        assert_eq!(warnings(&first.wait_for_turns(2)), [expected_muse]);
+
+        // Second Thread on the same `muse` profile: no notice.
+        let second = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("muse")));
+        second.send("Hi");
+        let items = second.wait_for_turns(1);
+        assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+        assert!(warnings(&items).is_empty(), "{items:?}");
+
+        // Distinct profile for the same Harness gets its own one-time notice.
+        let work = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("muse-work")));
+        work.send("Hi");
+        let items = work.wait_for_turns(1);
+        assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+        assert_eq!(warnings(&items), [expected_muse]);
+
+        // Plain `acp` profile also gets its one-time notice.
+        let plain = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("custom")));
+        plain.send("Hi");
+        let items = plain.wait_for_turns(1);
+        assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+        assert_eq!(warnings(&items), [expected_acp]);
+
+        // Renaming `muse-work` preserves its already-shown notice.
+        let ResponseBody::SettingsText { revision, .. } =
+            result(&work.client, RequestBody::SettingsText)
+        else {
+            panic!("there is no text");
+        };
+        result(
+            &work.client,
+            RequestBody::SettingsEdit {
+                base: revision,
+                edits: vec![SettingsEdit::RenameProfile {
+                    from: "muse-work".to_owned(),
+                    to: "muse-team".to_owned(),
+                }],
+            },
+        );
+        let renamed =
+            Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("muse-team")));
+        renamed.send("Hi");
+        let items = renamed.wait_for_turns(1);
+        assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+        assert!(warnings(&items).is_empty(), "{items:?}");
+    }
+
+    // Restarting Steady remembers the shown notice, while changing a profile's Harness emits the
+    // new Harness's notice once.
+    configure(
+        &home,
+        &format!(
+            r#"
+            [profiles.muse]
+            binary_path = "{}"
+
+            [profiles.custom]
+            harness = "gemini"
+            binary_path = "{}"
+            "#,
+            muse.path.display(),
+            gemini.path.display(),
+        ),
+    );
+    let _steady = home.start(options(&home));
+
+    let after_restart = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("muse")));
+    after_restart.send("Hi");
+    let items = after_restart.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+    assert!(warnings(&items).is_empty(), "{items:?}");
+
+    let changed = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("custom")));
+    changed.send("Hi");
+    let items = changed.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [TurnOutcome::Completed]);
+    assert_eq!(warnings(&items), [expected_gemini]);
 }

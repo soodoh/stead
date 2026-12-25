@@ -15,7 +15,7 @@ use stead_protocol::thread_log::{HandoffReason, ItemKind, ProfileSlug, ProfileSw
 
 use super::{add_item, fresh_command_id, leave_session, next_message_session, unknown_thread};
 use crate::database::harness_sessions::{HarnessSession, SessionStart};
-use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads};
+use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads, untested_notices};
 use crate::harnesses::adapter::{self, HarnessAdapter};
 use crate::harnesses::can_resume;
 use crate::harnesses::replacement::RunsWith;
@@ -388,7 +388,8 @@ fn access_rank(level: AccessLevel) -> u8 {
 /// Gives the Harness profile `from` its new slug `to` on every Thread that runs under it.
 pub fn rename_profile(tx: &mut WriteTx<'_>, from: &str, to: &str) -> rusqlite::Result<()> {
     threads::rename_profile(tx, from, to)?;
-    harness_sessions::rename_profile(tx, from, to)
+    harness_sessions::rename_profile(tx, from, to)?;
+    untested_notices::rename_profile(tx, from, to)
 }
 
 /// What a Harness can be set to.
