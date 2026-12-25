@@ -32,9 +32,14 @@ allow = [
 confidence-threshold = 0.93
 # The allow-list is policy, so entries no dependency uses yet are fine.
 unused-allowed-license = "allow"
-# Mozilla's root certificates, which are data. Only libghostty-vt's build script uses them, to
-# download libghostty-vt's source release, so they're in no binary we ship.
-exceptions = [{ crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] }]
+exceptions = [
+    # Mozilla's root certificates, which are data. Only libghostty-vt's build script uses them, to
+    # download libghostty-vt's source release, so they're in no binary we ship.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    # notify 9 needs xxhash-rust (for PollWatcher hashing) with no feature to disable it, so it
+    # ships in the binaries.
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+]
 
 [bans]
 wildcards = "deny"
