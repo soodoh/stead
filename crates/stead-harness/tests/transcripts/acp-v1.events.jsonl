@@ -1,6 +1,10 @@
-{"type":"session_started","session_id":"sess-v1","harness_version":"0.3.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","full_access"]}
+{"type":"session_started","session_id":"sess-v1","harness_version":"0.3.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","approvals","questions","supervised_access","full_access","plan_mode","set_model","rename","fork","system_prompt"]}
+{"type":"mode_changed","access_level":"supervised","plan_mode":false}
+{"type":"model_changed","model":"big-1"}
+{"type":"commands_changed","commands":[{"name":"init","kind":"command","description":"Set up"}]}
 {"type":"turn_started"}
 {"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the tests"},{"type":"attachment","attachment":{"type":"path","path":"/work/notes.md","media_type":"text/markdown"}}]}
+{"type":"plan_updated","plan":{"type":"steps","steps":[{"text":"Run cargo test","status":"in_progress"}]}}
 {"type":"reasoning_started","reasoning_id":"message-1"}
 {"type":"reasoning_delta","reasoning_id":"message-1","delta":"The tests"}
 {"type":"reasoning_delta","reasoning_id":"message-1","delta":" are in cargo."}
@@ -10,30 +14,49 @@
 {"type":"assistant_text_delta","message_id":"message-2","delta":" them. ✓"}
 {"type":"assistant_message_finished","message_id":"message-2"}
 {"type":"tool_call_started","call_id":"call-1","tool_name":"execute","tool_kind":"command","input":{"command":"cargo test"},"title":"cargo test"}
+{"type":"approval_requested","request_id":"cmd-1-1","call_id":"call-1","title":"cargo test","input":{"command":"cargo test"},"options":[{"id":"allow","kind":"allow_once","label":"Allow once"},{"id":"deny","kind":"deny_once","label":"Deny"}]}
 {"type":"tool_output_delta","call_id":"call-1","delta":"one\n"}
 {"type":"tool_output_delta","call_id":"call-1","delta":"two\n"}
 {"type":"tool_call_finished","call_id":"call-1","status":"completed","result":{"exitCode":0}}
+{"type":"question_asked","request_id":"cmd-1-2","questions":[{"id":"env","header":"env","text":"Confirm deploy","options":[{"id":"1","label":"staging"},{"id":"2","label":"prod"}],"multi_select":false,"free_text":false,"required":true},{"id":"confirm","text":"confirm","options":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}],"multi_select":false,"free_text":false,"required":true,"default":{"type":"options","selected":["yes"]}},{"id":"retries","text":"retries","multi_select":false,"free_text":true,"required":false}],"blocking":true}
+{"type":"subagent_started","subagent":"child-v1","description":"Helper"}
+{"type":"session_started","session_id":"sess-v1","harness_version":"0.3.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","approvals","questions","supervised_access","full_access","plan_mode","set_model","rename","stop_subagent","fork","system_prompt"]}
+{"scope":"child-v1","type":"assistant_message_started","message_id":"message-1"}
+{"scope":"child-v1","type":"assistant_text_delta","message_id":"message-1","delta":"Checking"}
+{"scope":"child-v1","type":"assistant_message_finished","message_id":"message-1"}
+{"type":"subagent_finished","subagent":"child-v1","outcome":{"type":"stopped"}}
 {"type":"context_usage","used_tokens":1000,"window_tokens":200000}
 {"type":"assistant_message_started","message_id":"message-3"}
 {"type":"assistant_text_delta","message_id":"message-3","delta":"They pass."}
 {"type":"assistant_message_finished","message_id":"message-3"}
 {"type":"turn_usage","input_tokens":20,"cache_read_tokens":900,"cache_write_tokens":100,"output_tokens":55,"model":"big-1","cost":{"nanos":250000000,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"model_changed","model":"small-1"}
+{"type":"title_changed","title":"Test run"}
 {"type":"turn_started"}
 {"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Look at this"},{"type":"attachment","attachment":{"type":"native","block":{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}}}]}
 {"type":"assistant_message_started","message_id":"m-1"}
 {"type":"assistant_text_delta","message_id":"m-1","delta":"A pict"}
 {"type":"assistant_message_finished","message_id":"m-1"}
 {"type":"tool_call_started","call_id":"call-2","tool_name":"other","tool_kind":"other","input":null,"title":"Zoom"}
+{"type":"approval_requested","request_id":"cmd-1-3","call_id":"call-2","title":"Zoom","input":null,"options":[{"id":"allow","kind":"allow_once","label":"Allow"}]}
+{"type":"request_withdrawn","request_id":"cmd-1-3"}
 {"type":"assistant_message_started","message_id":"m-1#2"}
 {"type":"assistant_text_delta","message_id":"m-1#2","delta":"ure"}
 {"type":"assistant_message_finished","message_id":"m-1#2"}
 {"type":"tool_call_finished","call_id":"call-2","status":"failed"}
 {"type":"turn_finished","outcome":{"type":"interrupted"}}
-{"type":"session_started","session_id":"sess-v1","harness_version":"0.3.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","full_access"]}
+{"type":"session_started","session_id":"sess-v1","harness_version":"0.3.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","approvals","questions","fork"]}
+{"type":"title_changed","title":"Test run"}
 {"type":"turn_started"}
 {"type":"user_message","command_id":"cmd-4","content":[{"type":"text","text":"And now?"}]}
 {"type":"assistant_message_started","message_id":"message-1"}
 {"type":"assistant_text_delta","message_id":"message-1","delta":"Now I"}
 {"type":"assistant_message_finished","message_id":"message-1"}
 {"type":"turn_finished","outcome":{"type":"failed","error":"The Harness's output ended before the Turn finished"}}
+{"type":"session_started","session_id":"sess-v1-fork","harness_version":"0.3.0","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","approvals","questions","fork"]}
+{"type":"session_switched","from":"sess-v1","to":"sess-v1-fork","cause":"fork"}
+{"type":"turn_started"}
+{"type":"user_message","command_id":"cmd-5","content":[{"type":"text","text":"Fork branch"}]}
+{"type":"turn_finished","outcome":{"type":"completed"}}

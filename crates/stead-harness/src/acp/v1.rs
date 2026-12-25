@@ -2,15 +2,18 @@
 
 use std::path::Path;
 
-use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::v2::schema as acp_v2;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use super::modes::{ConfigChange, Setting};
 use super::usage::TokenUsage;
+use super::v2;
 use super::wire::{
-    self, Agent, Change, Opened, Outgoing, PromptAnswer, PromptContent, Reopen, SessionUpdate,
-    Setup, ToolCallKind, ToolCallPatch, ToolCallProgress, Update,
+    self, Agent, Change, ConfigOption, Opened, Outgoing, Permission, PromptAnswer, PromptContent,
+    Reopen, SessionUpdate, Setup, Subject, ToolCallKind, ToolCallPatch, ToolCallProgress, Update,
 };
 use crate::blocks::BlockKind;
 use crate::command::ContentBlock;
@@ -21,15 +24,24 @@ const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 pub(super) fn initialize() -> Outgoing {
     let info = acp::Implementation::new("stead", env!("CARGO_PKG_VERSION")).title("Stead");
     // The default capabilities have neither `fs` nor `terminal`, so that agents use their own
-    // tools.
-    let request = acp::InitializeRequest::new(ProtocolVersion::V1).client_info(info);
+    // tools. Cursors are of no use here: a rewind needs v2, and a fork at one needs message ids
+    // that stay the same.
+    let forms = acp::ElicitationFormCapabilities::new();
+    let capabilities = acp::ClientCapabilities::new()
+        .elicitation(acp::ElicitationCapabilities::new().form(forms))
+        .plan(acp::PlanCapabilities::new())
+        .subagents(acp::SubagentCapabilities::new());
+    let request = acp::InitializeRequest::new(ProtocolVersion::V1)
+        .client_info(info)
+        .client_capabilities(capabilities);
     Outgoing::new(METHODS.initialize, request)
 }
 
 pub(super) fn agent(answer: &Value) -> serde_json::Result<Agent> {
     let answer = acp::InitializeResponse::deserialize(answer)?;
     let capabilities = answer.agent_capabilities;
-    let reopens = if capabilities.session_capabilities.resume.is_some() {
+    let session = capabilities.session_capabilities;
+    let reopens = if session.resume.is_some() {
         Some(Reopen::Resume)
     } else {
         capabilities.load_session.then_some(Reopen::Load)
@@ -47,6 +59,9 @@ pub(super) fn agent(answer: &Value) -> serde_json::Result<Agent> {
             audio: prompts.audio,
             embedded_context: prompts.embedded_context,
         },
+        forks: session.fork.is_some(),
+        renames: session.title.is_some(),
+        takes_instructions: session.system_prompt.is_some(),
     })
 }
 
@@ -57,44 +72,88 @@ pub(super) fn open(cwd: &Path, setup: &Setup<'_>) -> Outgoing {
             METHODS.session_resume,
             acp::ResumeSessionRequest::new(id.to_string(), cwd),
         ),
-        Setup::Existing(id, Reopen::Load) => Outgoing::new(
+        Setup::Existing(id, Reopen::Load) | Setup::Replayed(id) => Outgoing::new(
             METHODS.session_load,
             acp::LoadSessionRequest::new(id.to_string(), cwd),
+        ),
+        Setup::Fork(id, cursor_id) => Outgoing::new(
+            METHODS.session_fork,
+            acp::ForkSessionRequest::new(id.to_string(), cwd)
+                .cursor_id(cursor_id.map(|id| acp::CursorId::new(id.to_owned()))),
         ),
     }
 }
 
 pub(super) fn opened(answer: &Value) -> serde_json::Result<Opened> {
-    /// What the answers to `session/new`, `session/resume` and `session/load` share.
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
+    /// What the answers to `session/new`, `session/resume`, `session/load` and `session/fork`
+    /// share.
+    #[derive(Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
     struct Answer {
         session_id: Option<acp::SessionId>,
         config_options: Option<Vec<acp::SessionConfigOption>>,
+        modes: Option<acp::SessionModeState>,
+        models: Option<Models>,
     }
-    let answer = Option::<Answer>::deserialize(answer)?;
-    Ok(answer.map_or(
-        Opened {
-            session_id: None,
-            model: None,
-        },
-        |answer| Opened {
-            session_id: answer.session_id.map(|id| id.to_string()),
-            model: model(&answer.config_options.unwrap_or_default()),
-        },
-    ))
+    /// From before models were config options. The schema doesn't have it any more, but agents
+    /// still do.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Models {
+        current_model_id: String,
+    }
+    let answer = Option::<Answer>::deserialize(answer)?.unwrap_or_default();
+    let modes = answer.modes.map(|modes| {
+        let ids = modes.available_modes.iter().map(|mode| mode.id.to_string());
+        (modes.current_mode_id.to_string(), ids.collect())
+    });
+    Ok(Opened {
+        session_id: answer.session_id.map(|id| id.to_string()),
+        options: wire::config_options(answer.config_options.unwrap_or_default())?,
+        modes,
+        model: answer.models.map(|models| models.current_model_id),
+        commands: Vec::new(),
+    })
 }
 
-fn model(options: &[acp::SessionConfigOption]) -> Option<String> {
-    options
-        .iter()
-        .find_map(|option| match (&option.category, &option.kind) {
-            (
-                Some(acp::SessionConfigOptionCategory::Model),
-                acp::SessionConfigKind::Select(select),
-            ) => Some(select.current_value.to_string()),
-            _ => None,
-        })
+pub(super) fn configure(session_id: &NativeSessionId, change: &ConfigChange) -> Outgoing {
+    let session_id = session_id.to_string();
+    let value = change.value.clone();
+    match (&change.option_id, change.setting) {
+        (None, Setting::Mode) => Outgoing::new(
+            METHODS.session_set_mode,
+            acp::SetSessionModeRequest::new(session_id, value),
+        ),
+        // Like the models, this is no longer in the schema.
+        (None, Setting::Model | Setting::Effort) => Outgoing::new(
+            "session/set_model",
+            json!({"sessionId": session_id, "modelId": value}),
+        ),
+        (Some(option_id), _) => Outgoing::new(
+            METHODS.session_set_config_option,
+            acp::SetSessionConfigOptionRequest::new(
+                session_id,
+                option_id.clone(),
+                acp::SessionConfigOptionValue::value_id(value),
+            ),
+        ),
+    }
+}
+
+pub(super) fn options(answer: &Value) -> serde_json::Result<Vec<ConfigOption>> {
+    let answer = acp::SetSessionConfigOptionResponse::deserialize(answer)?;
+    wire::config_options(answer.config_options)
+}
+
+pub(super) fn permission(params: &Value) -> serde_json::Result<Permission> {
+    let request = acp::RequestPermissionRequest::deserialize(params)?;
+    Ok(Permission {
+        session_id: NativeSessionId::new(request.session_id.to_string()),
+        title: None,
+        reason: None,
+        subject: Subject::Call(tool_call(request.tool_call)?),
+        options: wire::approval_options(request.options)?,
+    })
 }
 
 pub(super) fn prompt(
@@ -128,6 +187,7 @@ pub(super) fn prompt_answer(answer: &Value) -> serde_json::Result<PromptAnswer> 
 
 pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate> {
     let notification = acp::SessionNotification::deserialize(params)?;
+    let raw = &params["update"];
     let update = match notification.update {
         acp::SessionUpdate::UserMessageChunk(chunk) => {
             let block = wire::reported_block(serde_json::to_value(chunk.content)?);
@@ -148,23 +208,33 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
             status: Some(progress(call.status)),
             content: Some(Change::Replace(wire::tool_contents(call.content)?)),
         }),
-        acp::SessionUpdate::ToolCallUpdate(call) => {
-            let fields = call.fields;
-            let content = fields.content.map(wire::tool_contents).transpose()?;
-            Update::ToolCall(ToolCallPatch {
-                id: ToolCallId::new(call.tool_call_id.to_string()),
-                name: fields.name,
-                title: fields.title,
-                kind: fields.kind.map(ToolCallKind::read).transpose()?,
-                input: fields.raw_input,
-                output: fields.raw_output,
-                status: fields.status.map(progress),
-                content: content.map(Change::Replace),
-            })
+        acp::SessionUpdate::ToolCallUpdate(call) => Update::ToolCall(tool_call(call)?),
+        // These are the same in v2, down to every field.
+        acp::SessionUpdate::Plan(_) => Update::Plan {
+            id: String::new(),
+            plan: v2::steps(Vec::deserialize(&raw["entries"])?),
+        },
+        acp::SessionUpdate::PlanUpdate(_) => v2::plan(acp_v2::PlanUpdate::deserialize(raw)?),
+        acp::SessionUpdate::SubagentUpdate(_) => {
+            v2::subagent(acp_v2::SubagentUpdate::deserialize(raw)?)
+        }
+        acp::SessionUpdate::PlanRemoved(plan) => Update::PlanRemoved {
+            id: plan.plan_id.to_string(),
+        },
+        acp::SessionUpdate::AvailableCommandsUpdate(commands) => {
+            Update::Commands(wire::commands(commands.available_commands)?)
+        }
+        acp::SessionUpdate::CurrentModeUpdate(mode) => {
+            Update::Mode(mode.current_mode_id.to_string())
         }
         acp::SessionUpdate::ConfigOptionUpdate(options) => {
-            model(&options.config_options).map_or(Update::Ignored, Update::Model)
+            Update::Options(wire::config_options(options.config_options)?)
         }
+        acp::SessionUpdate::SessionInfoUpdate(info) => match info.title {
+            MaybeUndefined::Undefined => Update::Ignored,
+            MaybeUndefined::Null => Update::Title(None),
+            MaybeUndefined::Value(title) => Update::Title(Some(title)),
+        },
         acp::SessionUpdate::UsageUpdate(usage) => Update::Usage {
             used: Some(Some(usage.used)),
             size: Some(Some(usage.size)),
@@ -172,25 +242,35 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
                 .cost
                 .map(|cost| wire::cost(cost.amount, &cost.currency)),
         },
-        // Not supported yet.
-        acp::SessionUpdate::Plan(_)
-        | acp::SessionUpdate::PlanUpdate(_)
-        | acp::SessionUpdate::PlanRemoved(_)
-        | acp::SessionUpdate::AvailableCommandsUpdate(_)
-        | acp::SessionUpdate::CurrentModeUpdate(_)
-        | acp::SessionUpdate::SessionInfoUpdate(_)
-        | acp::SessionUpdate::SubagentUpdate(_)
-        | acp::SessionUpdate::SessionMessage(_)
+        // Messages between an agent and its Subagents, which have no Harness event.
+        acp::SessionUpdate::SessionMessage(_)
         | acp::SessionUpdate::SessionMessageChunk(_)
         // Only for clients that ask for it, which Stead doesn't.
         | acp::SessionUpdate::Notice(_)
         | acp::SessionUpdate::CompactionUpdate(_)
-        | acp::SessionUpdate::CompactionSummaryChunk(_) => Update::Ignored,
+        | acp::SessionUpdate::CompactionSummaryChunk(_)
+        | acp::SessionUpdate::CursorUpdate(_)
+        | acp::SessionUpdate::SessionRewound(_) => Update::Ignored,
         _ => Update::Unknown(wire::update_name(params)),
     };
     Ok(SessionUpdate {
         session_id: NativeSessionId::new(notification.session_id.to_string()),
         update,
+    })
+}
+
+fn tool_call(call: acp::ToolCallUpdate) -> serde_json::Result<ToolCallPatch> {
+    let fields = call.fields;
+    let content = fields.content.map(wire::tool_contents).transpose()?;
+    Ok(ToolCallPatch {
+        id: ToolCallId::new(call.tool_call_id.to_string()),
+        name: fields.name,
+        title: fields.title,
+        kind: fields.kind.map(ToolCallKind::read).transpose()?,
+        input: fields.raw_input,
+        output: fields.raw_output,
+        status: fields.status.map(progress),
+        content: content.map(Change::Replace),
     })
 }
 

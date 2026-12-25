@@ -24,10 +24,45 @@ const ADAPTERS: &[fn() -> String] = &[acp, claude, pi];
 
 fn acp() -> String {
     let launch = HeadlessLaunchRequest::new_session("/work").with_binary("some-agent");
+    let init = json!({
+        "jsonrpc": "2.0", "id": 0, "result": {
+            "protocolVersion": 2,
+            "info": {"name": "some-agent", "version": "1.0.0"},
+            "capabilities": {"session": {}},
+        },
+    });
+    let opened = json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "sess-1"}});
+    let approval = json!({
+        "jsonrpc": "2.0", "id": 10, "method": "session/request_permission", "params": {
+            "sessionId": "sess-1",
+            "title": "Run cargo test",
+            "options": [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Reject", "kind": "reject_once"},
+            ],
+        },
+    });
+    let question = json!({
+        "jsonrpc": "2.0", "id": 11, "method": "elicitation/create", "params": {
+            "mode": "form",
+            "sessionId": "sess-1",
+            "message": "Pick a color",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "color": {"type": "string", "title": "Color", "enum": ["red", "blue"]},
+                },
+                "required": ["color"],
+            },
+        },
+    });
     check_adapter(Entry {
         adapter: AcpAdapter::new("/work", launch.session.clone()).unwrap(),
         launch,
-        opening: &[],
+        opening: &[
+            (Capability::Approvals, vec![init, opened, approval]),
+            (Capability::Questions, vec![question]),
+        ],
     })
 }
 

@@ -3,17 +3,25 @@
 
 use std::path::Path;
 
+use agent_client_protocol::v2::schema as acp;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::cursors::{CursorPatch, Entity};
+use super::modes::{ConfigChange, Setting};
+use super::subagents::SubagentPatch;
 use super::usage::TokenUsage;
 use super::{v1, v2};
 use crate::blocks::BlockKind;
 use crate::command::{Attachment, CommandId, ContentBlock};
-use crate::event::{Cost, NativeSessionId, NoticeLevel, ToolCallId, ToolKind, TurnOutcome};
+use crate::event::{
+    Cost, HarnessCommand, HarnessCommandKind, NativeSessionId, NoticeLevel, PlanContent,
+    SubagentScope, ToolCallId, ToolKind, TurnOutcome,
+};
+use crate::request::{ApprovalOption, ApprovalOptionKind, OptionId};
 
 /// The version of ACP a process is driven with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +55,15 @@ pub(super) struct Agent {
     /// How it opens an existing session, if it can.
     pub(super) reopens: Option<Reopen>,
     pub(super) takes: PromptContent,
+    /// Whether it can fork a session.
+    #[serde(default)]
+    pub(super) forks: bool,
+    /// Whether a session can be given a title.
+    #[serde(default)]
+    pub(super) renames: bool,
+    /// Whether a session can be given instructions of the client's.
+    #[serde(default)]
+    pub(super) takes_instructions: bool,
 }
 
 /// How an agent opens an existing session.
@@ -71,13 +88,31 @@ pub(super) struct PromptContent {
 pub(super) enum Setup<'a> {
     New,
     Existing(&'a NativeSessionId, Reopen),
+    /// An existing session with everything in it reported again, which only v2 can ask for.
+    Replayed(&'a NativeSessionId),
+    /// A copy of a session, up to a cursor or else as far as the agent can copy it.
+    Fork(&'a NativeSessionId, Option<&'a str>),
 }
 
 /// The answer to the request that opened the session.
+#[derive(Default)]
 pub(super) struct Opened {
     /// The id of a new session. An existing one keeps its own.
     pub(super) session_id: Option<String>,
+    pub(super) options: Vec<ConfigOption>,
+    /// The mode and all there are, where v1 has them apart from the options.
+    pub(super) modes: Option<(String, Vec<String>)>,
+    /// The model, where a v1 agent has it apart from the options.
     pub(super) model: Option<String>,
+    pub(super) commands: Vec<HarnessCommand>,
+}
+
+/// A config option for one of the settings that Stead knows.
+pub(super) struct ConfigOption {
+    pub(super) id: String,
+    pub(super) setting: Setting,
+    pub(super) current: String,
+    pub(super) values: Vec<String>,
 }
 
 /// The answer to a prompt.
@@ -119,12 +154,19 @@ pub(super) enum Update {
         output: Change<Vec<u8>>,
     },
     /// The agent works, or waits for the user in the middle of its work.
-    Working,
+    Working {
+        /// What goes on beside it, or `None` when it doesn't say.
+        background: Option<Background>,
+    },
     /// The agent's work is over.
     Idle {
         outcome: TurnOutcome,
         usage: Option<TokenUsage>,
         /// What goes on without it, or `None` when it doesn't say.
+        background: Option<Background>,
+    },
+    /// The agent lost sight of its work, which says nothing about how that goes.
+    OutOfSight {
         background: Option<Background>,
     },
     Usage {
@@ -134,7 +176,27 @@ pub(super) enum Update {
     },
     /// The tokens of one or more model calls.
     TokenUsage(TokenUsage),
-    Model(String),
+    /// All the config options.
+    Options(Vec<ConfigOption>),
+    /// The mode, which v1 has apart from the options.
+    Mode(String),
+    Plan {
+        /// Empty for the one plan that v1 gives no id.
+        id: String,
+        plan: PlanContent,
+    },
+    PlanRemoved {
+        id: String,
+    },
+    /// All the commands.
+    Commands(Vec<HarnessCommand>),
+    Title(Option<String>),
+    Cursor(CursorPatch),
+    /// The session went back to a cursor.
+    Rewound {
+        cursor_id: String,
+    },
+    Subagent(SubagentPatch),
     Notice {
         level: NoticeLevel,
         text: String,
@@ -145,11 +207,78 @@ pub(super) enum Update {
     Unknown(String),
 }
 
-/// Work that goes on while the agent is idle.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct Background {
-    pub(super) calls: Vec<ToolCallId>,
-    pub(super) terminals: Vec<String>,
+impl Update {
+    /// What it is about, if that has a place in the conversation.
+    pub(super) fn entity(&self) -> Option<Entity> {
+        match self {
+            Self::UserMessage { message_id, .. } => message_id.clone().map(Entity::UserMessage),
+            Self::Text {
+                kind, message_id, ..
+            } => message_id.clone().map(match kind {
+                BlockKind::Text => Entity::AgentMessage,
+                BlockKind::Thinking => Entity::AgentThought,
+            }),
+            Self::ToolCall(patch) => Some(Entity::ToolCall(patch.id.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// All the work that goes on beside the agent's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct Background(pub(super) Vec<Work>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum Work {
+    Call {
+        id: ToolCallId,
+    },
+    Terminal {
+        id: String,
+    },
+    Subagent {
+        id: SubagentScope,
+    },
+    /// Work of a type that isn't known. It goes on all the same.
+    Other {
+        wire_type: String,
+    },
+}
+
+impl Background {
+    pub(super) fn has_call(&self, call_id: &ToolCallId) -> bool {
+        let mut work = self.0.iter();
+        work.any(|work| matches!(work, Work::Call { id } if id == call_id))
+    }
+
+    pub(super) fn has_terminal(&self, terminal_id: &str) -> bool {
+        let mut work = self.0.iter();
+        work.any(|work| matches!(work, Work::Terminal { id } if id == terminal_id))
+    }
+}
+
+/// A request for the user's permission.
+pub(super) struct Permission {
+    pub(super) session_id: NativeSessionId,
+    /// What it is for, or `None` when only the tool call tells.
+    pub(super) title: Option<String>,
+    pub(super) reason: Option<String>,
+    pub(super) subject: Subject,
+    pub(super) options: Vec<ApprovalOption>,
+}
+
+/// What needs a permission.
+pub(super) enum Subject {
+    Call(ToolCallPatch),
+    Command {
+        call_id: Option<ToolCallId>,
+        terminal_id: Option<String>,
+        input: Value,
+    },
+    /// Something else, described as far as it is.
+    Other(Value),
 }
 
 /// How an update changes a value that can grow.
@@ -276,6 +405,28 @@ impl Protocol {
         }
     }
 
+    /// The request that changes a setting.
+    pub(super) fn configure(self, session_id: &NativeSessionId, change: &ConfigChange) -> Outgoing {
+        match self {
+            Self::V1 => v1::configure(session_id, change),
+            Self::V2 => v2::configure(session_id, change),
+        }
+    }
+
+    pub(super) fn options(self, answer: &Value) -> serde_json::Result<Vec<ConfigOption>> {
+        match self {
+            Self::V1 => v1::options(answer),
+            Self::V2 => v2::options(answer),
+        }
+    }
+
+    pub(super) fn permission(self, params: &Value) -> serde_json::Result<Permission> {
+        match self {
+            Self::V1 => v1::permission(params),
+            Self::V2 => v2::permission(params),
+        }
+    }
+
     pub(super) fn cancel(self, session_id: &NativeSessionId) -> Outgoing {
         match self {
             Self::V1 => v1::cancel(session_id),
@@ -333,6 +484,107 @@ pub(super) fn prompt_blocks<B: DeserializeOwned>(
         B::deserialize(block).map_err(|err| format!("an attachment isn't ACP content: {err}"))
     };
     content.iter().map(block).collect()
+}
+
+/// Reads the config options of either version, as far as Stead has a setting for them.
+pub(super) fn config_options<T: Serialize>(
+    options: Vec<T>,
+) -> serde_json::Result<Vec<ConfigOption>> {
+    let mut known = Vec::new();
+    for option in options {
+        let option = serde_json::to_value(option)?;
+        let text = |field: &str| option[field].as_str().map(str::to_owned);
+        let setting = option["category"].as_str().and_then(Setting::of_category);
+        // Only a choice between values has a text for the current one.
+        if let Some(setting) = setting
+            && let Some(id) = text("configId").or_else(|| text("id"))
+            && let Some(current) = text("currentValue")
+        {
+            let values = option["options"].as_array().into_iter().flatten();
+            // They can come in groups.
+            let values = values.flat_map(|value| match value["options"].as_array() {
+                Some(group) => group.iter().collect(),
+                None => vec![value],
+            });
+            let values = values.filter_map(|value| value["value"].as_str());
+            known.push(ConfigOption {
+                id,
+                setting,
+                current,
+                values: values.map(str::to_owned).collect(),
+            });
+        }
+    }
+    Ok(known)
+}
+
+/// Reads the commands of either version.
+pub(super) fn commands<T: Serialize>(commands: Vec<T>) -> serde_json::Result<Vec<HarnessCommand>> {
+    let mut known = Vec::new();
+    for command in commands {
+        let command = serde_json::to_value(command)?;
+        // Stead doesn't ask for the types that v2 has besides.
+        if command.get("type").is_some_and(|kind| kind != "command") {
+            continue;
+        }
+        let text = |text: &Value| {
+            let text = text.as_str().filter(|text| !text.is_empty());
+            text.map(str::to_owned)
+        };
+        if let Some(name) = text(&command["name"]) {
+            known.push(HarnessCommand {
+                name: name.strip_prefix('/').unwrap_or(&name).to_owned(),
+                kind: HarnessCommandKind::Command,
+                description: text(&command["description"]),
+                argument_hint: text(&command["input"]["hint"]),
+            });
+        }
+    }
+    Ok(known)
+}
+
+/// Reads the options of a permission request of either version. One of a kind that isn't known
+/// is left out, because nothing says whether it allows or denies.
+pub(super) fn approval_options<T: Serialize>(
+    options: Vec<T>,
+) -> serde_json::Result<Vec<ApprovalOption>> {
+    let mut known = Vec::new();
+    for option in options {
+        let option = serde_json::to_value(option)?;
+        let kind = match option["kind"].as_str().unwrap_or_default() {
+            "allow_once" => ApprovalOptionKind::AllowOnce,
+            "allow_always" => ApprovalOptionKind::AllowAlways,
+            "reject_once" => ApprovalOptionKind::DenyOnce,
+            "reject_always" => ApprovalOptionKind::DenyAlways,
+            _ => continue,
+        };
+        known.push(ApprovalOption {
+            id: OptionId::new(option["optionId"].as_str().unwrap_or_default()),
+            kind,
+            label: option["name"].as_str().unwrap_or_default().to_owned(),
+        });
+    }
+    if known.is_empty() {
+        return Err(de::Error::custom("a permission request without options"));
+    }
+    Ok(known)
+}
+
+/// The request that gives a session a title, which is the same in both versions.
+pub(super) fn rename(session_id: &NativeSessionId, title: &str) -> Outgoing {
+    let request = acp::SetSessionTitleRequest::new(session_id.to_string(), title);
+    Outgoing::new(acp::AGENT_METHOD_NAMES.session_set_title, request)
+}
+
+/// The title that the agent gave the session, which can differ from the one it was asked for.
+pub(super) fn renamed(answer: &Value) -> serde_json::Result<String> {
+    Ok(acp::SetSessionTitleResponse::deserialize(answer)?.title)
+}
+
+/// The request that goes back to a cursor, which only v2 has.
+pub(super) fn rewind(session_id: &NativeSessionId, cursor_id: &str) -> Outgoing {
+    let request = acp::RewindSessionRequest::new(session_id.to_string(), cursor_id);
+    Outgoing::new(acp::AGENT_METHOD_NAMES.session_rewind, request)
 }
 
 /// The type of the session update in a notification's `params`.
@@ -452,7 +704,7 @@ pub(super) fn cost(amount: f64, currency: &str) -> Option<Cost> {
 }
 
 /// The text of an error: its message, and what the agent adds to it.
-pub(super) fn error_text(error: &agent_client_protocol::v2::schema::Error) -> String {
+pub(super) fn error_text(error: &acp::Error) -> String {
     let detail = error.data.as_ref().and_then(|data| {
         let fields = ["details", "message"].map(|field| data.get(field));
         let texts = fields.into_iter().flatten().chain([data]);

@@ -7,14 +7,20 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use stead_harness::acp::AcpAdapter;
-use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
+use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream, StateBlob};
 use stead_harness::capabilities::{AccessLevel, Capabilities, Capability, VersionCheck};
 use stead_harness::command::{Attachment, Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, Cost, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
+    Anchor, BackgroundWork, BackgroundWorkId, BackgroundWorkKind, BackgroundWorkReport, Cost,
+    Event, EventKind, HarnessCommand, HarnessCommandKind, MessageId, NativeSessionId, NoticeLevel,
+    PlanContent, ReasoningId, SubagentOutcome, SubagentScope, SwitchCause, TodoItem, TodoStatus,
     ToolCallId, ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError};
+use stead_harness::request::{
+    AnswerError, ApprovalOption, ApprovalOptionKind, OptionId, Question, QuestionAnswer,
+    QuestionDefault, QuestionId, QuestionOption,
+};
 
 fn new_session() -> HeadlessSession {
     HeadlessSession::New { session_id: None }
@@ -161,19 +167,8 @@ fn a_launch_needs_a_binary_and_the_adapters_own_session() {
 }
 
 #[test]
-fn a_launch_with_less_than_full_access_is_refused() {
-    let request = HeadlessLaunchRequest::new_session("/work")
-        .with_binary("some-agent")
-        .with_access_level(AccessLevel::Supervised);
-    assert!(matches!(
-        adapter(new_session()).headless_launch_spec(&request),
-        Err(LaunchError::Unsupported(_))
-    ));
-}
-
-#[test]
 fn a_session_acp_cannot_open_is_refused_before_anything_is_launched() {
-    // The agent chooses the id of a new session.
+    // The agent chooses the id of a new or forked session.
     let chosen_id = HeadlessSession::New {
         session_id: Some(NativeSessionId::new("mine")),
     };
@@ -185,13 +180,22 @@ fn a_session_acp_cannot_open_is_refused_before_anything_is_launched() {
         AcpAdapter::new("work", new_session()),
         Err(LaunchError::InvalidRequest(_))
     ));
-    let fork = HeadlessSession::Fork {
+    let fork_chosen_id = HeadlessSession::Fork {
         parent_session_id: NativeSessionId::new("sess-1"),
         at: None,
+        session_id: Some(NativeSessionId::new("fork-1")),
+    };
+    assert!(matches!(
+        AcpAdapter::new("/work", fork_chosen_id),
+        Err(LaunchError::InvalidRequest(_))
+    ));
+    let fork_wrong_anchor = HeadlessSession::Fork {
+        parent_session_id: NativeSessionId::new("sess-1"),
+        at: Some(Anchor::claude_uuid("u-1")),
         session_id: None,
     };
     assert!(matches!(
-        AcpAdapter::new("/work", fork),
+        AcpAdapter::new("/work", fork_wrong_anchor),
         Err(LaunchError::Unsupported(_))
     ));
 }
@@ -206,7 +210,11 @@ fn initialize_offers_v2_and_a_v2_agent_gets_a_v2_session() {
     assert_eq!(initialize["method"], "initialize");
     assert_eq!(initialize["params"]["protocolVersion"], 2);
     assert_eq!(initialize["params"]["info"]["name"], "stead");
-    assert_eq!(initialize["params"]["capabilities"], json!({}));
+    assert_eq!(
+        initialize["params"]["capabilities"],
+        json!({"elicitation": {"form": {}}, "session": {"rewind": {}}})
+    );
+    assert!(initialize["params"]["capabilities"]["elicitation"]["url"].is_null());
 
     feed(&mut adapter, &[result(&initialize, &v2_agent())]);
     let new = written(&mut adapter);
@@ -271,6 +279,12 @@ fn an_agent_that_refuses_the_v2_offer_is_offered_v1_without_fs_or_terminal() {
     assert_eq!(client["fs"]["readTextFile"], false);
     assert_eq!(client["fs"]["writeTextFile"], false);
     assert_eq!(client["terminal"], false);
+    assert_eq!(client["elicitation"], json!({"form": {}}));
+    assert!(client["elicitation"]["url"].is_null());
+    assert_eq!(client["plan"], json!({}));
+    assert_eq!(client["subagents"], json!({}));
+    // Neither is of use in v1.
+    assert_eq!(client["session"], Value::Null, "cursors and rewinds");
 
     feed(&mut adapter, &[result(&second, &v1_agent())]);
     assert_eq!(written(&mut adapter)["method"], "session/new");
@@ -395,19 +409,21 @@ fn an_agent_that_cannot_resume_is_given_up_rather_than_starting_over() {
     assert_gave_up(&mut adapter, "resume");
 }
 
-/// The capabilities of a new session with an agent that answers `initialize` with `agent`.
-fn live_capabilities(agent: &Value) -> Capabilities {
+/// The capabilities of a new session with an agent that answers `initialize` with `agent` and
+/// `session/new` with `opened`.
+fn live_capabilities_with(agent: &Value, opened: &Value) -> Capabilities {
     let mut adapter = adapter(new_session());
     let initialize = written(&mut adapter);
     feed(&mut adapter, &[result(&initialize, agent)]);
     let new = written(&mut adapter);
-    feed(
-        &mut adapter,
-        &[result(&new, &json!({"sessionId": "sess-1"}))],
-    );
+    feed(&mut adapter, &[result(&new, opened)]);
     let live = capabilities(&events(&mut adapter));
     assert!(live.is_subset_of(&adapter.static_capabilities()));
     live
+}
+
+fn live_capabilities(agent: &Value) -> Capabilities {
+    live_capabilities_with(agent, &json!({"sessionId": "sess-1"}))
 }
 
 #[test]
@@ -417,7 +433,8 @@ fn live_capabilities_are_what_the_agent_advertises() {
         Capability::Reasoning,
         Capability::Interrupt,
         Capability::PathAttachments,
-        Capability::FullAccess,
+        Capability::Approvals,
+        Capability::Questions,
     ]);
     assert_eq!(live_capabilities(&json!({"protocolVersion": 1})), bare);
 
@@ -426,7 +443,7 @@ fn live_capabilities_are_what_the_agent_advertises() {
     assert_eq!(live_capabilities(&v1_agent()), loads);
     assert_eq!(live_capabilities(&v2_agent()), loads);
 
-    let mut full = loads;
+    let mut full = loads.clone();
     full.insert(Capability::NativeAttachments);
     let mut agent = v1_agent();
     agent["agentCapabilities"]["promptCapabilities"] = json!({"image": true});
@@ -434,6 +451,98 @@ fn live_capabilities_are_what_the_agent_advertises() {
     let mut agent = v2_agent();
     agent["capabilities"]["session"]["prompt"] = json!({"audio": {}});
     assert_eq!(live_capabilities(&agent), full);
+
+    // Optional session capabilities remain absent unless advertised.
+    let mut v1_rich = v1_agent();
+    v1_rich["agentCapabilities"]["sessionCapabilities"] = json!({
+        "fork": {},
+        "title": {},
+        "systemPrompt": {},
+    });
+    let v1_opened = json!({
+        "sessionId": "sess-1",
+        "modes": {
+            "currentModeId": "default",
+            "availableModes": [
+                {"id": "default", "name": "Default"},
+                {"id": "acceptEdits", "name": "Accept Edits"},
+                {"id": "plan", "name": "Plan"},
+            ],
+        },
+        "models": {"currentModelId": "m-1", "availableModels": [{"modelId": "m-1", "name": "M1"}]},
+    });
+    let v1_live = live_capabilities_with(&v1_rich, &v1_opened);
+    for cap in [
+        Capability::Fork,
+        Capability::Rename,
+        Capability::SystemPrompt,
+        Capability::SupervisedAccess,
+        Capability::AutoAcceptEditsAccess,
+        Capability::PlanMode,
+        Capability::SetModel,
+    ] {
+        assert!(v1_live.supports(cap), "expected {cap:?} in {v1_live:?}");
+    }
+    for cap in [
+        Capability::AutoAccess,
+        Capability::FullAccess,
+        Capability::SetEffort,
+        Capability::StopSubagent,
+        Capability::Rewind,
+    ] {
+        assert!(!v1_live.supports(cap), "unexpected {cap:?} in {v1_live:?}");
+    }
+
+    let mut v2_rich = v2_agent();
+    v2_rich["capabilities"]["session"] = json!({
+        "fork": {},
+        "title": {},
+        "systemPrompt": {},
+    });
+    let v2_opened = json!({
+        "sessionId": "sess-1",
+        "configOptions": [
+            {
+                "configId": "mode", "name": "Mode", "category": "mode", "type": "select",
+                "currentValue": "auto",
+                "options": [
+                    {"value": "auto", "name": "Auto"},
+                    {"value": "full-access", "name": "Full Access"},
+                ],
+            },
+            {
+                "configId": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "big-1",
+                "options": [{"value": "big-1", "name": "Big"}],
+            },
+            {
+                "configId": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}],
+            },
+        ],
+    });
+    let v2_live = live_capabilities_with(&v2_rich, &v2_opened);
+    for cap in [
+        Capability::Fork,
+        Capability::Rename,
+        Capability::SystemPrompt,
+        Capability::AutoAccess,
+        Capability::FullAccess,
+        Capability::SetModel,
+        Capability::SetEffort,
+    ] {
+        assert!(v2_live.supports(cap), "expected {cap:?} in {v2_live:?}");
+    }
+    for cap in [
+        Capability::SupervisedAccess,
+        Capability::AutoAcceptEditsAccess,
+        Capability::PlanMode,
+        Capability::Rewind,
+        Capability::StopSubagent,
+    ] {
+        assert!(!v2_live.supports(cap), "unexpected {cap:?} in {v2_live:?}");
+    }
 }
 
 #[test]
@@ -1379,6 +1488,16 @@ fn a_call_goes_on_while_its_terminal_is_in_the_background() {
     assert_eq!(
         events(&mut adapter)[1..],
         [
+            Event::new(EventKind::BackgroundWorkChanged {
+                report: BackgroundWorkReport::Reported {
+                    entries: vec![BackgroundWork {
+                        id: BackgroundWorkId::new("term-1"),
+                        kind: BackgroundWorkKind::Command,
+                        description: "Serve".to_owned(),
+                        started_at: None,
+                    }],
+                },
+            }),
             turn_finished(TurnOutcome::Completed),
             output("call-1", "ok"),
         ]
@@ -1387,11 +1506,14 @@ fn a_call_goes_on_while_its_terminal_is_in_the_background() {
     feed(&mut adapter, &[idle_with(json!([]))]);
     assert_eq!(
         events(&mut adapter),
-        [call_finished(
-            "call-1",
-            ToolCallStatus::Failed,
-            Some(json!([terminal]))
-        )]
+        [
+            call_finished("call-1", ToolCallStatus::Failed, Some(json!([terminal]))),
+            Event::new(EventKind::BackgroundWorkChanged {
+                report: BackgroundWorkReport::Reported {
+                    entries: Vec::new(),
+                },
+            }),
+        ]
     );
 }
 
@@ -1449,6 +1571,16 @@ fn a_turns_end_fails_its_open_calls_but_not_those_in_the_background() {
         events(&mut adapter)[2..],
         [
             call_finished("stuck", ToolCallStatus::Failed, None),
+            Event::new(EventKind::BackgroundWorkChanged {
+                report: BackgroundWorkReport::Reported {
+                    entries: vec![BackgroundWork {
+                        id: BackgroundWorkId::new("watch"),
+                        kind: BackgroundWorkKind::Other,
+                        description: "watch".to_owned(),
+                        started_at: None,
+                    }],
+                },
+            }),
             turn_finished(TurnOutcome::Completed),
         ]
     );
@@ -1979,5 +2111,2362 @@ fn a_command_the_adapter_does_not_support_writes_nothing_and_says_so() {
             level: NoticeLevel::Warning,
             text: "Stead can't do that with New Agent yet.".to_owned(),
         })]
+    );
+}
+
+// --- Permissions & approvals --------------------------------------------------------------
+
+fn round_trip(adapter: &AcpAdapter) -> AcpAdapter {
+    let blob = adapter.save_state().unwrap();
+    let bytes = blob.to_bytes().unwrap();
+    let restored = StateBlob::from_bytes(&bytes).unwrap();
+    AcpAdapter::restore_state(&restored).unwrap()
+}
+
+#[test]
+fn v1_and_v2_permission_requests_start_pending_calls_and_survive_restarts() {
+    // v1: pending tool call + session/request_permission with allow/deny options.
+    let (mut v1, _) = working_v1();
+    feed(
+        &mut v1,
+        &[
+            update(&json!({
+                "sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Run cargo",
+                "kind": "execute", "status": "pending", "rawInput": {"command": "cargo test"},
+            })),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sess-1",
+                    "toolCall": {
+                        "toolCallId": "call-1",
+                        "title": "Run cargo test",
+                        "kind": "execute",
+                        "rawInput": {"command": "cargo test"},
+                    },
+                    "options": [
+                        {"optionId": "allow-1", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "allow-all", "name": "Always allow", "kind": "allow_always"},
+                        {"optionId": "deny-1", "name": "Deny", "kind": "reject_once"},
+                        {"optionId": "deny-all", "name": "Never", "kind": "reject_always"},
+                    ],
+                },
+            }),
+        ],
+    );
+    let evs = events(&mut v1);
+    let [_, started, asked] = evs.as_slice() else {
+        panic!("expected message finished, call started, approval asked: {evs:?}");
+    };
+    assert!(matches!(
+        &started.kind,
+        EventKind::ToolCallStarted { call_id, .. } if call_id.as_str() == "call-1"
+    ));
+    let EventKind::ApprovalRequested {
+        request_id,
+        call_id,
+        title,
+        input,
+        options,
+        ..
+    } = &asked.kind
+    else {
+        panic!("expected ApprovalRequested, got {asked:?}");
+    };
+    assert_eq!(call_id.as_ref().map(ToolCallId::as_str), Some("call-1"));
+    assert_eq!(title, "Run cargo test");
+    assert_eq!(*input, json!({"command": "cargo test"}));
+    assert_eq!(
+        options,
+        &vec![
+            ApprovalOption {
+                id: OptionId::new("allow-1"),
+                kind: ApprovalOptionKind::AllowOnce,
+                label: "Allow once".to_owned(),
+            },
+            ApprovalOption {
+                id: OptionId::new("allow-all"),
+                kind: ApprovalOptionKind::AllowAlways,
+                label: "Always allow".to_owned(),
+            },
+            ApprovalOption {
+                id: OptionId::new("deny-1"),
+                kind: ApprovalOptionKind::DenyOnce,
+                label: "Deny".to_owned(),
+            },
+            ApprovalOption {
+                id: OptionId::new("deny-all"),
+                kind: ApprovalOptionKind::DenyAlways,
+                label: "Never".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(v1.open_requests(), vec![asked.clone()]);
+
+    // Restart preserves the exact RequestId and open_requests.
+    let mut v1 = round_trip(&v1);
+    assert_eq!(v1.open_requests(), vec![asked.clone()]);
+
+    // Unknown option emits warning and keeps request open.
+    v1.handle_command(Command::new(
+        CommandId::new("cmd-bad"),
+        CommandBody::AnswerApproval {
+            request_id: request_id.clone(),
+            option_id: OptionId::new("nope"),
+            message: None,
+        },
+    ));
+    assert!(matches!(
+        &events(&mut v1)[..],
+        [Event {
+            kind: EventKind::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            },
+            ..
+        }]
+    ));
+    assert_eq!(v1.open_requests().len(), 1);
+
+    // Valid option writes v1 selected outcome and clears open_requests.
+    v1.handle_command(Command::new(
+        CommandId::new("cmd-ok"),
+        CommandBody::AnswerApproval {
+            request_id: request_id.clone(),
+            option_id: OptionId::new("allow-1"),
+            message: None,
+        },
+    ));
+    let drained = drain(&mut v1);
+    assert!(drained.events.is_empty());
+    assert_eq!(
+        drained.writes,
+        [(
+            Some(CommandId::new("cmd-ok")),
+            json!({
+                "jsonrpc": "2.0", "id": 11,
+                "result": {"outcome": {"outcome": "selected", "optionId": "allow-1"}},
+            })
+        )]
+    );
+    assert!(v1.open_requests().is_empty());
+
+    // Answering again emits an info notice and writes nothing.
+    v1.handle_command(Command::new(
+        CommandId::new("cmd-late"),
+        CommandBody::AnswerApproval {
+            request_id: request_id.clone(),
+            option_id: OptionId::new("allow-1"),
+            message: None,
+        },
+    ));
+    assert!(matches!(
+        &events(&mut v1)[..],
+        [Event {
+            kind: EventKind::Notice {
+                level: NoticeLevel::Info,
+                ..
+            },
+            ..
+        }]
+    ));
+
+    // v2: tool_call subject, string JSON-RPC id, flat selected outcome.
+    let mut v2 = working_v2();
+    feed(
+        &mut v2,
+        &[json!({
+            "jsonrpc": "2.0", "id": "perm-2", "method": "session/request_permission",
+            "params": {
+                "sessionId": "sess-1",
+                "title": "Edit main.rs",
+                "description": "Applies a patch",
+                "subject": {
+                    "type": "tool_call",
+                    "toolCall": {
+                        "toolCallId": "call-2",
+                        "title": "Edit main.rs",
+                        "kind": "edit",
+                        "rawInput": {"path": "src/main.rs"},
+                    },
+                },
+                "options": [
+                    {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "no", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })],
+    );
+    let evs = events(&mut v2);
+    let EventKind::ApprovalRequested {
+        request_id, reason, ..
+    } = &evs[1].kind
+    else {
+        panic!("{evs:?}");
+    };
+    assert_eq!(reason.as_deref(), Some("Applies a patch"));
+    let mut v2 = round_trip(&v2);
+    v2.handle_command(Command::new(
+        CommandId::new("cmd-v2"),
+        CommandBody::AnswerApproval {
+            request_id: request_id.clone(),
+            option_id: OptionId::new("yes"),
+            message: None,
+        },
+    ));
+    let drained = drain(&mut v2);
+    assert_eq!(
+        drained.writes,
+        [(
+            Some(CommandId::new("cmd-v2")),
+            json!({
+                "jsonrpc": "2.0", "id": "perm-2",
+                "result": {"outcome": {"outcome": "selected", "optionId": "yes"}},
+            })
+        )]
+    );
+}
+
+#[test]
+fn permission_requests_withdraw_on_cancel_request_and_interrupt() {
+    let mut adapter = working_v2();
+    // Command subject tied to a pending tool call.
+    feed(
+        &mut adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "call-cmd",
+                "title": "Shell", "kind": "execute", "status": "pending",
+            })),
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sess-1",
+                    "title": "Run rm",
+                    "subject": {
+                        "type": "command",
+                        "command": "rm -rf target",
+                        "cwd": "/work",
+                        "toolCallId": "call-cmd",
+                    },
+                    "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+                },
+            }),
+        ],
+    );
+    let evs = events(&mut adapter);
+    assert!(matches!(
+        &evs[0].kind,
+        EventKind::ToolCallStarted { call_id, .. } if call_id.as_str() == "call-cmd"
+    ));
+    let EventKind::ApprovalRequested {
+        request_id: req1,
+        call_id,
+        input,
+        ..
+    } = &evs[1].kind
+    else {
+        panic!("{evs:?}");
+    };
+    assert_eq!(call_id.as_ref().map(ToolCallId::as_str), Some("call-cmd"));
+    assert_eq!(input["command"], "rm -rf target");
+
+    // Agent cancels via $/cancel_request.
+    feed(
+        &mut adapter,
+        &[json!({
+            "jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 21},
+        })],
+    );
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes,
+        [(
+            None,
+            json!({"jsonrpc": "2.0", "id": 21, "result": {"outcome": {"outcome": "cancelled"}}})
+        )]
+    );
+    assert_eq!(
+        drained.events,
+        [Event::new(EventKind::RequestWithdrawn {
+            request_id: req1.clone(),
+        })]
+    );
+    assert!(adapter.open_requests().is_empty());
+
+    // Open a second permission and interrupt the Turn.
+    feed(
+        &mut adapter,
+        &[json!({
+            "jsonrpc": "2.0", "id": 22, "method": "session/request_permission",
+            "params": {
+                "sessionId": "sess-1",
+                "title": "Continue?",
+                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+            },
+        })],
+    );
+    let EventKind::ApprovalRequested {
+        request_id: req2, ..
+    } = &events(&mut adapter)[0].kind
+    else {
+        panic!("expected approval");
+    };
+    let req2 = req2.clone();
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-stop"),
+        CommandBody::Interrupt,
+    ));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes,
+        [
+            (
+                Some(CommandId::new("cmd-stop")),
+                json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "sess-1"}})
+            ),
+            (
+                None,
+                json!({"jsonrpc": "2.0", "id": 22, "result": {"outcome": {"outcome": "cancelled"}}})
+            ),
+        ]
+    );
+    assert_eq!(
+        drained.events,
+        [Event::new(EventKind::RequestWithdrawn { request_id: req2 })]
+    );
+
+    // Late $/cancel_request for already-cancelled id is a clean no-op.
+    feed(
+        &mut adapter,
+        &[json!({
+            "jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 22},
+        })],
+    );
+    let drained = drain(&mut adapter);
+    assert!(drained.writes.is_empty());
+    assert!(drained.events.is_empty());
+}
+
+// --- Form elicitation / questions ---------------------------------------------------------
+
+#[test]
+fn form_elicitation_maps_all_supported_field_types_and_validates_numbers() {
+    let mut adapter = working_v2();
+    feed(
+        &mut adapter,
+        &[json!({
+            "jsonrpc": "2.0", "id": 31, "method": "elicitation/create",
+            "params": {
+                "sessionId": "sess-1",
+                "mode": "form",
+                "message": "Configure deployment",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "title": "Service name",
+                            "description": "Short slug",
+                            "minLength": 2,
+                            "maxLength": 10,
+                            "default": "api",
+                        },
+                        "env": {
+                            "type": "string",
+                            "title": "Environment",
+                            "enum": ["dev", "prod"],
+                            "default": "dev",
+                        },
+                        "region": {
+                            "type": "string",
+                            "title": "Region",
+                            "oneOf": [
+                                {"const": "us-east", "title": "Primary", "description": "Virginia"},
+                                {"const": "eu-west", "title": "Primary", "description": "Ireland"},
+                            ],
+                            "default": "eu-west",
+                        },
+                        "features": {
+                            "type": "array",
+                            "title": "Features",
+                            "minItems": 1,
+                            "maxItems": 2,
+                            "items": {
+                                "anyOf": [
+                                    {"const": "tls", "title": "TLS"},
+                                    {"const": "metrics", "title": "Metrics"},
+                                    {"const": "tracing", "title": "Tracing"},
+                                ],
+                            },
+                            "default": ["tls"],
+                        },
+                        "tags": {
+                            "type": "array",
+                            "title": "Tags",
+                            "minItems": 0,
+                            "items": {"type": "string", "enum": ["blue", "green"]},
+                        },
+                        "dry_run": {
+                            "type": "boolean",
+                            "title": "Dry run",
+                            "default": false,
+                        },
+                        "threshold": {
+                            "type": "number",
+                            "title": "Threshold",
+                            "minimum": 0.0,
+                            "maximum": 10.0,
+                            "default": 2.5,
+                        },
+                        "retries": {
+                            "type": "integer",
+                            "title": "Retries",
+                            "minimum": 1,
+                            "maximum": 5,
+                        },
+                    },
+                    "required": ["name", "region", "features", "tags", "dry_run", "threshold"],
+                },
+            },
+        })],
+    );
+    let evs = events(&mut adapter);
+    let [asked] = evs.as_slice() else {
+        panic!("{evs:?}");
+    };
+    let EventKind::QuestionAsked {
+        request_id,
+        questions,
+        blocking,
+        ..
+    } = &asked.kind
+    else {
+        panic!("{asked:?}");
+    };
+    assert!(*blocking);
+    assert_eq!(questions.len(), 8);
+
+    // Text field
+    assert_eq!(
+        questions[0],
+        Question {
+            id: QuestionId::new("name"),
+            header: Some("Service name".to_owned()),
+            text: "Configure deployment\n\nShort slug".to_owned(),
+            options: Vec::new(),
+            multi_select: false,
+            free_text: true,
+            required: true,
+            default: Some(QuestionDefault::Text {
+                text: "api".to_owned(),
+            }),
+            min_selected: None,
+            max_selected: None,
+        }
+    );
+    // Single-choice enum (optional)
+    assert!(!questions[1].required);
+    assert!(!questions[1].free_text);
+    assert_eq!(
+        questions[1].default,
+        Some(QuestionDefault::Options {
+            selected: vec![OptionId::new("1")],
+        })
+    );
+    // Single-choice titled oneOf with duplicate labels gets unique option ids.
+    assert_eq!(
+        questions[2].options,
+        vec![
+            QuestionOption {
+                id: OptionId::new("1"),
+                label: "Primary".to_owned(),
+                description: Some("Virginia".to_owned()),
+                preview: None,
+            },
+            QuestionOption {
+                id: OptionId::new("2"),
+                label: "Primary".to_owned(),
+                description: Some("Ireland".to_owned()),
+                preview: None,
+            },
+        ]
+    );
+    assert_eq!(
+        questions[2].default,
+        Some(QuestionDefault::Options {
+            selected: vec![OptionId::new("2")],
+        })
+    );
+    // Multi-choice with selection limits.
+    assert!(questions[3].multi_select);
+    assert!(questions[3].required);
+    assert_eq!(questions[3].min_selected, Some(1));
+    assert_eq!(questions[3].max_selected, Some(2));
+    // Required array with minItems: 0 maps to required: false so skipping sends [].
+    assert!(!questions[4].required);
+    assert_eq!(questions[4].min_selected, None);
+    // Boolean maps to Yes/No single choice.
+    assert_eq!(
+        questions[5].options,
+        vec![
+            QuestionOption {
+                id: OptionId::new("yes"),
+                label: "Yes".to_owned(),
+                description: None,
+                preview: None,
+            },
+            QuestionOption {
+                id: OptionId::new("no"),
+                label: "No".to_owned(),
+                description: None,
+                preview: None,
+            },
+        ]
+    );
+    assert_eq!(
+        questions[5].default,
+        Some(QuestionDefault::Options {
+            selected: vec![OptionId::new("no")],
+        })
+    );
+    // Number & integer map to free_text questions.
+    assert!(questions[6].free_text);
+    assert_eq!(
+        questions[6].default,
+        Some(QuestionDefault::Text {
+            text: "2.5".to_owned(),
+        })
+    );
+    assert!(questions[7].free_text);
+    assert!(!questions[7].required);
+
+    // Survives restart with the exact same RequestId.
+    let mut adapter = round_trip(&adapter);
+    assert_eq!(adapter.open_requests(), vec![asked.clone()]);
+
+    let base_answers = |name: &str, threshold: &str, retries: Option<&str>| {
+        vec![
+            QuestionAnswer {
+                question_id: QuestionId::new("name"),
+                selected: Vec::new(),
+                text: Some(name.to_owned()),
+            },
+            QuestionAnswer {
+                question_id: QuestionId::new("env"),
+                selected: Vec::new(),
+                text: None,
+            },
+            QuestionAnswer {
+                question_id: QuestionId::new("region"),
+                selected: vec![OptionId::new("2")],
+                text: None,
+            },
+            QuestionAnswer {
+                question_id: QuestionId::new("features"),
+                selected: vec![OptionId::new("1"), OptionId::new("3")],
+                text: None,
+            },
+            QuestionAnswer {
+                question_id: QuestionId::new("tags"),
+                selected: Vec::new(),
+                text: None,
+            },
+            QuestionAnswer {
+                question_id: QuestionId::new("dry_run"),
+                selected: vec![OptionId::new("yes")],
+                text: None,
+            },
+            QuestionAnswer {
+                question_id: QuestionId::new("threshold"),
+                selected: Vec::new(),
+                text: Some(threshold.to_owned()),
+            },
+            QuestionAnswer {
+                question_id: QuestionId::new("retries"),
+                selected: Vec::new(),
+                text: retries.map(str::to_owned),
+            },
+        ]
+    };
+
+    // Validation catches bad number, out-of-range number, non-integer, and short text.
+    assert!(matches!(
+        adapter.check_answers(request_id, &base_answers("api", "not-a-number", None)),
+        Err(AnswerError::Refused { question_id, .. }) if question_id.as_str() == "threshold"
+    ));
+    assert!(matches!(
+        adapter.check_answers(request_id, &base_answers("api", "12.5", None)),
+        Err(AnswerError::Refused { question_id, .. }) if question_id.as_str() == "threshold"
+    ));
+    assert!(matches!(
+        adapter.check_answers(request_id, &base_answers("api", "5", Some("2.5"))),
+        Err(AnswerError::Refused { question_id, .. }) if question_id.as_str() == "retries"
+    ));
+    assert!(matches!(
+        adapter.check_answers(request_id, &base_answers("x", "5", None)),
+        Err(AnswerError::Refused { question_id, .. }) if question_id.as_str() == "name"
+    ));
+
+    // Sending a bad answer through handle_command leaves the question open with a warning.
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-bad"),
+        CommandBody::AnswerQuestion {
+            request_id: request_id.clone(),
+            answers: base_answers("api", "NaN", None),
+        },
+    ));
+    let drained = drain(&mut adapter);
+    assert!(drained.writes.is_empty());
+    assert!(matches!(
+        &drained.events[..],
+        [Event {
+            kind: EventKind::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            },
+            ..
+        }]
+    ));
+    assert_eq!(adapter.open_requests().len(), 1);
+
+    // Valid answer omits skipped optional fields (env, retries) and sends [] for required tags.
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-answer"),
+        CommandBody::AnswerQuestion {
+            request_id: request_id.clone(),
+            answers: base_answers("web", "3.5", None),
+        },
+    ));
+    let drained = drain(&mut adapter);
+    assert!(drained.events.is_empty());
+    assert_eq!(
+        drained.writes,
+        [(
+            Some(CommandId::new("cmd-answer")),
+            json!({
+                "jsonrpc": "2.0", "id": 31,
+                "result": {
+                    "action": "accept",
+                    "content": {
+                        "name": "web",
+                        "region": "eu-west",
+                        "features": ["tls", "tracing"],
+                        "tags": [],
+                        "dry_run": true,
+                        "threshold": 3.5,
+                    },
+                },
+            })
+        )]
+    );
+    assert!(adapter.open_requests().is_empty());
+}
+
+#[test]
+fn form_elicitation_dismiss_interrupt_cancel_and_unrecognized_forms() {
+    let mut adapter = working_v2();
+    let simple_form = |id: u64| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "elicitation/create",
+            "params": {
+                "sessionId": "sess-1",
+                "mode": "form",
+                "message": "Enter token",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"token": {"type": "string"}},
+                    "required": ["token"],
+                },
+            },
+        })
+    };
+
+    // Dismissing sends decline.
+    feed(&mut adapter, &[simple_form(41)]);
+    let EventKind::QuestionAsked { request_id, .. } = &events(&mut adapter)[0].kind else {
+        panic!("expected QuestionAsked");
+    };
+    let req1 = request_id.clone();
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-dismiss"),
+        CommandBody::DismissQuestion { request_id: req1 },
+    ));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes,
+        [(
+            Some(CommandId::new("cmd-dismiss")),
+            json!({"jsonrpc": "2.0", "id": 41, "result": {"action": "decline"}})
+        )]
+    );
+    assert!(adapter.open_requests().is_empty());
+
+    // Interrupting the Turn sends cancel and withdraws the open question.
+    feed(&mut adapter, &[simple_form(42)]);
+    let EventKind::QuestionAsked { request_id, .. } = &events(&mut adapter)[0].kind else {
+        panic!("expected QuestionAsked");
+    };
+    let req2 = request_id.clone();
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-int"),
+        CommandBody::Interrupt,
+    ));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes,
+        [
+            (
+                Some(CommandId::new("cmd-int")),
+                json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "sess-1"}})
+            ),
+            (
+                None,
+                json!({"jsonrpc": "2.0", "id": 42, "result": {"action": "cancel"}})
+            ),
+        ]
+    );
+    assert_eq!(
+        drained.events,
+        [Event::new(EventKind::RequestWithdrawn { request_id: req2 })]
+    );
+
+    // $/cancel_request sends cancel and withdraws the open question.
+    feed(&mut adapter, &[simple_form(43)]);
+    let EventKind::QuestionAsked { request_id, .. } = &events(&mut adapter)[0].kind else {
+        panic!("expected QuestionAsked");
+    };
+    let req3 = request_id.clone();
+    feed(
+        &mut adapter,
+        &[json!({
+            "jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 43},
+        })],
+    );
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes,
+        [(
+            None,
+            json!({"jsonrpc": "2.0", "id": 43, "result": {"action": "cancel"}})
+        )]
+    );
+    assert_eq!(
+        drained.events,
+        [Event::new(EventKind::RequestWithdrawn { request_id: req3 })]
+    );
+
+    // Unrecognized forms (URL mode, unsupported field type, unsupported constraint, empty schema)
+    // are declined immediately with a warning Notice.
+    for (id, params) in [
+        (
+            51,
+            json!({
+                "sessionId": "sess-1", "mode": "url", "elicitationId": "e-1",
+                "url": "https://example.com/auth", "message": "Sign in",
+            }),
+        ),
+        (
+            52,
+            json!({
+                "sessionId": "sess-1", "mode": "form", "message": "Nested",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"nested": {"type": "object"}},
+                },
+            }),
+        ),
+        (
+            53,
+            json!({
+                "sessionId": "sess-1", "mode": "form", "message": "Pattern",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string", "pattern": "^[A-Z]+$"}},
+                },
+            }),
+        ),
+        (
+            54,
+            json!({
+                "sessionId": "sess-1", "mode": "form", "message": "Empty",
+                "requestedSchema": {"type": "object", "properties": {}},
+            }),
+        ),
+    ] {
+        feed(
+            &mut adapter,
+            &[json!({
+                "jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": params,
+            })],
+        );
+        let drained = drain(&mut adapter);
+        assert_eq!(
+            drained.writes,
+            [(
+                None,
+                json!({"jsonrpc": "2.0", "id": id, "result": {"action": "decline"}})
+            )],
+            "id {id}"
+        );
+        assert!(
+            matches!(
+                &drained.events[..],
+                [Event {
+                    kind: EventKind::Notice {
+                        level: NoticeLevel::Warning,
+                        ..
+                    },
+                    ..
+                }]
+            ),
+            "id {id}: {:?}",
+            drained.events
+        );
+    }
+    assert!(adapter.open_requests().is_empty());
+}
+
+// --- Plans, commands, titles --------------------------------------------------------------
+
+#[test]
+fn plans_map_legacy_v1_and_id_addressed_updates_and_removals() {
+    let (mut v1, _) = working_v1();
+    feed(
+        &mut v1,
+        &[update(&json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                {"content": "Read code", "priority": "high", "status": "completed"},
+                {"content": "Write tests", "priority": "medium", "status": "in_progress"},
+                {"content": "Ship", "priority": "low", "status": "pending"},
+            ],
+        }))],
+    );
+    assert_eq!(
+        events(&mut v1),
+        [Event::new(EventKind::PlanUpdated {
+            plan: PlanContent::Steps {
+                steps: vec![
+                    TodoItem {
+                        text: "Read code".to_owned(),
+                        status: TodoStatus::Completed,
+                    },
+                    TodoItem {
+                        text: "Write tests".to_owned(),
+                        status: TodoStatus::InProgress,
+                    },
+                    TodoItem {
+                        text: "Ship".to_owned(),
+                        status: TodoStatus::Pending,
+                    },
+                ],
+            },
+        })]
+    );
+
+    let mut v2 = working_v2();
+    feed(
+        &mut v2,
+        &[
+            update(&json!({
+                "sessionUpdate": "plan_update",
+                "plan": {
+                    "type": "items",
+                    "planId": "p-1",
+                    "entries": [
+                        {"content": "Step 1", "priority": "high", "status": "completed"},
+                        {"content": "Cancelled step", "priority": "low", "status": "cancelled"},
+                        {"content": "Step 2", "priority": "medium", "status": "pending"},
+                    ],
+                },
+            })),
+            update(&json!({
+                "sessionUpdate": "plan_update",
+                "plan": {
+                    "type": "markdown",
+                    "planId": "p-2",
+                    "content": "# Plan\n\n- Refactor",
+                },
+            })),
+            // Removing an unknown plan id emits nothing.
+            update(&json!({"sessionUpdate": "plan_removed", "planId": "nope"})),
+            // Removing active p-2 falls back to p-1.
+            update(&json!({"sessionUpdate": "plan_removed", "planId": "p-2"})),
+            // Removing last plan clears with empty checklist.
+            update(&json!({"sessionUpdate": "plan_removed", "planId": "p-1"})),
+        ],
+    );
+    let p1 = PlanContent::Steps {
+        steps: vec![
+            TodoItem {
+                text: "Step 1".to_owned(),
+                status: TodoStatus::Completed,
+            },
+            TodoItem {
+                text: "Step 2".to_owned(),
+                status: TodoStatus::Pending,
+            },
+        ],
+    };
+    assert_eq!(
+        events(&mut v2),
+        [
+            Event::new(EventKind::PlanUpdated { plan: p1.clone() }),
+            Event::new(EventKind::PlanUpdated {
+                plan: PlanContent::Markdown {
+                    text: "# Plan\n\n- Refactor".to_owned(),
+                },
+            }),
+            Event::new(EventKind::PlanUpdated { plan: p1 }),
+            Event::new(EventKind::PlanUpdated {
+                plan: PlanContent::Steps { steps: Vec::new() },
+            }),
+        ]
+    );
+}
+
+#[test]
+fn commands_and_titles_map_and_rename_is_gated_on_advertisement() {
+    let mut agent = v2_agent();
+    agent["capabilities"]["session"]["title"] = json!({});
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &agent)]);
+    let new = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &new,
+            &json!({
+                "sessionId": "sess-1",
+                "availableCommands": [
+                    {"type": "command", "name": "/review", "description": "Review diff", "input": {"type": "text", "hint": "<ref>"}},
+                    {"type": "command", "name": "status", "description": "Show status"},
+                ],
+            }),
+        )],
+    );
+    let evs = events(&mut adapter);
+    assert!(capabilities(&evs).supports(Capability::Rename));
+    assert_eq!(
+        evs[1],
+        Event::new(EventKind::CommandsChanged {
+            commands: vec![
+                HarnessCommand {
+                    name: "review".to_owned(),
+                    kind: HarnessCommandKind::Command,
+                    description: Some("Review diff".to_owned()),
+                    argument_hint: Some("<ref>".to_owned()),
+                },
+                HarnessCommand {
+                    name: "status".to_owned(),
+                    kind: HarnessCommandKind::Command,
+                    description: Some("Show status".to_owned()),
+                    argument_hint: None,
+                },
+            ],
+        })
+    );
+
+    // Duplicate command list is suppressed; new command list emits.
+    feed(
+        &mut adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    {"type": "command", "name": "review", "description": "Review diff", "input": {"type": "text", "hint": "<ref>"}},
+                    {"type": "command", "name": "status", "description": "Show status"},
+                ],
+            })),
+            update(&json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"type": "command", "name": "clear", "description": "Reset"}],
+            })),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::CommandsChanged {
+            commands: vec![HarnessCommand {
+                name: "clear".to_owned(),
+                kind: HarnessCommandKind::Command,
+                description: Some("Reset".to_owned()),
+                argument_hint: None,
+            }],
+        })]
+    );
+
+    // Rename sends session/set_title and deduplicates normalized answer vs notification.
+    let set_title = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-rename"),
+            CommandBody::Rename {
+                title: "Auth refactor".to_owned(),
+            },
+        ),
+    );
+    assert_eq!(set_title["method"], "session/set_title");
+    assert_eq!(
+        set_title["params"],
+        json!({"sessionId": "sess-1", "title": "Auth refactor"})
+    );
+    feed(
+        &mut adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "session_info_update", "title": "Auth refactor",
+            })),
+            result(&set_title, &json!({"title": "Auth refactor"})),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::TitleChanged {
+            title: "Auth refactor".to_owned(),
+        })]
+    );
+
+    // Without title capability, Rename is refused, while agent-sent session_info_update still works.
+    let mut bare = ready(&v2_agent());
+    bare.handle_command(Command::new(
+        CommandId::new("cmd-no-rename"),
+        CommandBody::Rename {
+            title: "Ignored".to_owned(),
+        },
+    ));
+    let drained = drain(&mut bare);
+    assert!(drained.writes.is_empty());
+    assert!(matches!(
+        &drained.events[..],
+        [Event {
+            kind: EventKind::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            },
+            ..
+        }]
+    ));
+    feed(
+        &mut bare,
+        &[update(&json!({
+            "sessionUpdate": "session_info_update", "title": "Auto title",
+        }))],
+    );
+    assert_eq!(
+        events(&mut bare),
+        [Event::new(EventKind::TitleChanged {
+            title: "Auto title".to_owned(),
+        })]
+    );
+}
+
+// --- Modes, config options, models, effort ------------------------------------------------
+
+#[test]
+fn config_options_drive_live_capabilities_plan_mode_model_and_effort() {
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v2_agent())]);
+    let new = written(&mut adapter);
+    let config_options = |mode: &str, model: &str, effort: &str| {
+        json!([
+            {
+                "configId": "mode", "name": "Mode", "category": "mode", "type": "select",
+                "currentValue": mode,
+                "options": [
+                    {"value": "default", "name": "Ask"},
+                    {"value": "acceptEdits", "name": "Accept Edits"},
+                    {"value": "bypassPermissions", "name": "Full Access"},
+                    {"value": "plan", "name": "Plan"},
+                ],
+            },
+            {
+                "configId": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": model,
+                "options": [
+                    {"value": "fast-1", "name": "Fast"},
+                    {"value": "pro-1", "name": "Pro"},
+                ],
+            },
+            {
+                "configId": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                "currentValue": effort,
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "high", "name": "High"},
+                ],
+            },
+        ])
+    };
+    feed(
+        &mut adapter,
+        &[result(
+            &new,
+            &json!({
+                "sessionId": "sess-1",
+                "configOptions": config_options("default", "fast-1", "low"),
+            }),
+        )],
+    );
+    let evs = events(&mut adapter);
+    let live = capabilities(&evs);
+    for present in [
+        Capability::SupervisedAccess,
+        Capability::AutoAcceptEditsAccess,
+        Capability::FullAccess,
+        Capability::PlanMode,
+        Capability::SetModel,
+        Capability::SetEffort,
+    ] {
+        assert!(live.supports(present), "{present:?}");
+    }
+    assert!(!live.supports(Capability::AutoAccess));
+    assert_eq!(
+        evs[1..],
+        [
+            Event::new(EventKind::ModeChanged {
+                access_level: Some(AccessLevel::Supervised),
+                plan_mode: false,
+            }),
+            Event::new(EventKind::ModelChanged {
+                model: "fast-1".to_owned(),
+                effort: Some("low".to_owned()),
+            }),
+        ]
+    );
+
+    // Enter plan mode.
+    let plan = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-plan"),
+            CommandBody::SetPlanMode { enabled: true },
+        ),
+    );
+    assert_eq!(plan["method"], "session/set_config_option");
+    assert_eq!(
+        plan["params"],
+        json!({"sessionId": "sess-1", "configId": "mode", "type": "id", "value": "plan"})
+    );
+    feed(
+        &mut adapter,
+        &[result(
+            &plan,
+            &json!({"configOptions": config_options("plan", "fast-1", "low")}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::ModeChanged {
+            access_level: Some(AccessLevel::Supervised),
+            plan_mode: true,
+        })]
+    );
+
+    // Changing access level while in plan mode is deferred and survives a restart.
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-defer"),
+        CommandBody::SetAccessLevel {
+            level: AccessLevel::AutoAcceptEdits,
+        },
+    ));
+    let drained = drain(&mut adapter);
+    assert!(drained.writes.is_empty());
+    assert_eq!(
+        drained.events,
+        [Event::new(EventKind::ModeChanged {
+            access_level: Some(AccessLevel::AutoAcceptEdits),
+            plan_mode: true,
+        })]
+    );
+
+    let mut adapter = round_trip(&adapter);
+    let leave = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-leave"),
+            CommandBody::SetPlanMode { enabled: false },
+        ),
+    );
+    assert_eq!(
+        leave["params"],
+        json!({"sessionId": "sess-1", "configId": "mode", "type": "id", "value": "acceptEdits"})
+    );
+    feed(
+        &mut adapter,
+        &[result(
+            &leave,
+            &json!({"configOptions": config_options("acceptEdits", "fast-1", "low")}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::ModeChanged {
+            access_level: Some(AccessLevel::AutoAcceptEdits),
+            plan_mode: false,
+        })]
+    );
+
+    // Unadvertised access level is refused with a warning notice.
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-auto"),
+        CommandBody::SetAccessLevel {
+            level: AccessLevel::Auto,
+        },
+    ));
+    assert!(matches!(
+        &events(&mut adapter)[..],
+        [Event {
+            kind: EventKind::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            },
+            ..
+        }]
+    ));
+
+    // SetModel and SetEffort update ModelChanged.
+    let set_model = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-model"),
+            CommandBody::SetModel {
+                model: "pro-1".to_owned(),
+            },
+        ),
+    );
+    assert_eq!(
+        set_model["params"],
+        json!({"sessionId": "sess-1", "configId": "model", "type": "id", "value": "pro-1"})
+    );
+    feed(
+        &mut adapter,
+        &[result(
+            &set_model,
+            &json!({"configOptions": config_options("acceptEdits", "pro-1", "low")}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::ModelChanged {
+            model: "pro-1".to_owned(),
+            effort: Some("low".to_owned()),
+        })]
+    );
+
+    let set_effort = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-effort"),
+            CommandBody::SetEffort {
+                effort: "high".to_owned(),
+            },
+        ),
+    );
+    assert_eq!(
+        set_effort["params"],
+        json!({"sessionId": "sess-1", "configId": "effort", "type": "id", "value": "high"})
+    );
+    feed(
+        &mut adapter,
+        &[result(
+            &set_effort,
+            &json!({"configOptions": config_options("acceptEdits", "pro-1", "high")}),
+        )],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::ModelChanged {
+            model: "pro-1".to_owned(),
+            effort: Some("high".to_owned()),
+        })]
+    );
+}
+
+#[test]
+fn v1_legacy_modes_models_and_session_load_metadata_work() {
+    let mut adapter = adapter(new_session());
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v1_agent())]);
+    let new = written(&mut adapter);
+    feed(
+        &mut adapter,
+        &[result(
+            &new,
+            &json!({
+                "sessionId": "sess-1",
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [
+                        {"id": "default", "name": "Ask"},
+                        {"id": "plan", "name": "Plan"},
+                        {"id": "yolo", "name": "YOLO"},
+                    ],
+                },
+                "models": {
+                    "currentModelId": "small-1",
+                    "availableModels": [
+                        {"modelId": "small-1", "name": "Small"},
+                        {"modelId": "large-1", "name": "Large"},
+                    ],
+                },
+            }),
+        )],
+    );
+    let evs = events(&mut adapter);
+    let live = capabilities(&evs);
+    assert!(live.supports(Capability::SupervisedAccess));
+    assert!(live.supports(Capability::FullAccess));
+    assert!(live.supports(Capability::PlanMode));
+    assert!(live.supports(Capability::SetModel));
+    assert!(!live.supports(Capability::AutoAcceptEditsAccess));
+    assert!(!live.supports(Capability::SetEffort));
+
+    let set_mode = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-mode"),
+            CommandBody::SetAccessLevel {
+                level: AccessLevel::FullAccess,
+            },
+        ),
+    );
+    assert_eq!(set_mode["method"], "session/set_mode");
+    assert_eq!(
+        set_mode["params"],
+        json!({"sessionId": "sess-1", "modeId": "yolo"})
+    );
+    feed(&mut adapter, &[result(&set_mode, &json!({}))]);
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::ModeChanged {
+            access_level: Some(AccessLevel::FullAccess),
+            plan_mode: false,
+        })]
+    );
+
+    feed(
+        &mut adapter,
+        &[update(&json!({
+            "sessionUpdate": "current_mode_update", "currentModeId": "plan",
+        }))],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::ModeChanged {
+            access_level: Some(AccessLevel::FullAccess),
+            plan_mode: true,
+        })]
+    );
+
+    let set_model = send(
+        &mut adapter,
+        Command::new(
+            CommandId::new("cmd-model"),
+            CommandBody::SetModel {
+                model: "large-1".to_owned(),
+            },
+        ),
+    );
+    assert_eq!(set_model["method"], "session/set_model");
+    assert_eq!(
+        set_model["params"],
+        json!({"sessionId": "sess-1", "modelId": "large-1"})
+    );
+    feed(&mut adapter, &[result(&set_model, &json!({}))]);
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::ModelChanged {
+            model: "large-1".to_owned(),
+            effort: None,
+        })]
+    );
+
+    // During v1 session/load, conversation chunks are dropped while metadata survives.
+    let (mut resumed, load) = resume_with(&v1_agent());
+    feed(
+        &mut resumed,
+        &[
+            chunk("user_message_chunk", "old prompt"),
+            chunk("agent_message_chunk", "old reply"),
+            update(&json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "help", "description": "Help"}],
+            })),
+            update(&json!({
+                "sessionUpdate": "session_info_update", "title": "Loaded title",
+            })),
+            update(&json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{
+                    "id": "model", "name": "Model", "category": "model", "type": "select",
+                    "currentValue": "large-1", "options": [{"value": "large-1", "name": "Large"}],
+                }],
+            })),
+            result(&load, &json!({})),
+        ],
+    );
+    let mut evs = events(&mut resumed);
+    // The model is news about what the session supports.
+    let news = evs.pop().unwrap();
+    assert!(capabilities(&[news]).supports(Capability::SetModel));
+    assert_eq!(
+        evs[1..],
+        [
+            Event::new(EventKind::CommandsChanged {
+                commands: vec![HarnessCommand {
+                    name: "help".to_owned(),
+                    kind: HarnessCommandKind::Command,
+                    description: Some("Help".to_owned()),
+                    argument_hint: None,
+                }],
+            }),
+            Event::new(EventKind::TitleChanged {
+                title: "Loaded title".to_owned(),
+            }),
+            Event::new(EventKind::ModelChanged {
+                model: "large-1".to_owned(),
+                effort: None,
+            }),
+        ]
+    );
+}
+
+/// A session whose agent offers `modes` and starts in the first, and is to start at `level`.
+fn started_at(level: AccessLevel, modes: &[&str]) -> AcpAdapter {
+    let adapter = AcpAdapter::new("/work", new_session()).unwrap();
+    let mut adapter = adapter.with_access_level(level);
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, &v2_agent())]);
+    let new = written(&mut adapter);
+    let opened = json!({"sessionId": "sess-1", "configOptions": [mode_option(modes[0], modes)]});
+    feed(&mut adapter, &[result(&new, &opened)]);
+    adapter
+}
+
+fn mode_option(current: &str, modes: &[&str]) -> Value {
+    let options = modes
+        .iter()
+        .map(|mode| json!({"value": mode, "name": mode}));
+    json!({
+        "configId": "mode", "name": "Mode", "category": "mode", "type": "select",
+        "currentValue": current, "options": options.collect::<Vec<_>>(),
+    })
+}
+
+fn mode_changed(access_level: Option<AccessLevel>, plan_mode: bool) -> Event {
+    Event::new(EventKind::ModeChanged {
+        access_level,
+        plan_mode,
+    })
+}
+
+#[test]
+fn a_session_starts_at_its_access_level_if_the_agent_has_a_mode_for_it() {
+    // Even one that was left in plan mode, which a command turns on again if it is wanted.
+    for first in ["default", "plan"] {
+        let modes = [first, "bypassPermissions"];
+        let mut adapter = started_at(AccessLevel::FullAccess, &modes);
+        let drained = drain(&mut adapter);
+        let [(None, request)] = drained.writes.as_slice() else {
+            panic!("{:?}", drained.writes);
+        };
+        assert_eq!(request["params"]["value"], "bypassPermissions");
+        let set = json!({"configOptions": [mode_option("bypassPermissions", &modes)]});
+        feed(&mut adapter, &[result(request, &set)]);
+        assert_eq!(
+            events(&mut adapter),
+            [mode_changed(Some(AccessLevel::FullAccess), false)]
+        );
+    }
+
+    let mut there_already = started_at(AccessLevel::Supervised, &["default", "yolo"]);
+    assert_eq!(notices(&events(&mut there_already)), []);
+    // It asks more than it has to, which the user will see.
+    let mut asks = started_at(AccessLevel::FullAccess, &["default"]);
+    assert_eq!(notices(&events(&mut asks)), []);
+    // `ask` has no edits at all in some agents, so it doesn't count as supervised.
+    let mut unsupervised = started_at(AccessLevel::Supervised, &["code", "ask"]);
+    let evs = events(&mut unsupervised);
+    assert_eq!(notices(&evs)[0].0, NoticeLevel::Warning);
+    assert!(!capabilities(&evs).supports(Capability::SupervisedAccess));
+}
+
+#[test]
+fn an_agent_that_ends_plan_mode_itself_gets_the_access_level_chosen_meanwhile() {
+    let modes = ["plan", "default", "bypassPermissions"];
+    let mut adapter = ready_with_modes("plan", &modes);
+    let id = CommandId::new("access");
+    let level = AccessLevel::Supervised;
+    adapter.handle_command(Command::new(id, CommandBody::SetAccessLevel { level }));
+    assert_eq!(events(&mut adapter), [mode_changed(Some(level), true)]);
+
+    let mut adapter = round_trip(&adapter);
+    let left = json!({
+        "sessionUpdate": "config_option_update",
+        "configOptions": [mode_option("bypassPermissions", &modes)],
+    });
+    feed(&mut adapter, &[update(&left)]);
+    let drained = drain(&mut adapter);
+    let [(None, request)] = drained.writes.as_slice() else {
+        panic!("{:?}", drained.writes);
+    };
+    assert_eq!(request["params"]["value"], "default");
+    let set = json!({"configOptions": [mode_option("default", &modes)]});
+    feed(&mut adapter, &[result(request, &set)]);
+    assert_eq!(events(&mut adapter), [mode_changed(Some(level), false)]);
+}
+
+#[test]
+fn an_access_level_set_right_after_plan_mode_does_not_end_it() {
+    let modes = ["default", "plan", "acceptEdits"];
+    let mut adapter = ready_with_modes("default", &modes);
+    let enabled = true;
+    let plan = Command::new(CommandId::new("plan"), CommandBody::SetPlanMode { enabled });
+    let request = send(&mut adapter, plan);
+    // The agent hasn't answered yet.
+    let level = AccessLevel::AutoAcceptEdits;
+    let access = Command::new(
+        CommandId::new("access"),
+        CommandBody::SetAccessLevel { level },
+    );
+    adapter.handle_command(access);
+    assert_eq!(events(&mut adapter), []);
+    let set = json!({"configOptions": [mode_option("plan", &modes)]});
+    feed(&mut adapter, &[result(&request, &set)]);
+    assert_eq!(events(&mut adapter), [mode_changed(Some(level), true)]);
+}
+
+/// An open session with these modes, whose events were seen.
+fn ready_with_modes(current: &str, modes: &[&str]) -> AcpAdapter {
+    let mut adapter = ready(&v2_agent());
+    let options = json!([mode_option(current, modes)]);
+    feed(
+        &mut adapter,
+        &[update(&json!({
+            "sessionUpdate": "config_option_update", "configOptions": options,
+        }))],
+    );
+    events(&mut adapter);
+    adapter
+}
+
+// --- Fork & Rewind ------------------------------------------------------------------------
+
+#[test]
+fn fork_whole_session_works_for_v1_and_v2_and_fails_when_unadvertised() {
+    let mut v1 = v1_agent();
+    v1["agentCapabilities"]["sessionCapabilities"] = json!({"fork": {}});
+    let mut v2 = v2_agent();
+    v2["capabilities"]["session"]["fork"] = json!({});
+
+    for agent in [v1, v2] {
+        let mut adapter = adapter(HeadlessSession::Fork {
+            parent_session_id: NativeSessionId::new("parent-1"),
+            at: None,
+            session_id: None,
+        });
+        let init = written(&mut adapter);
+        feed(&mut adapter, &[result(&init, &agent)]);
+        let fork = written(&mut adapter);
+        assert_eq!(fork["method"], "session/fork");
+        assert_eq!(fork["params"]["sessionId"], "parent-1");
+        assert_eq!(fork["params"]["cwd"], "/work");
+
+        feed(
+            &mut adapter,
+            &[result(&fork, &json!({"sessionId": "child-fork"}))],
+        );
+        let evs = events(&mut adapter);
+        assert!(capabilities(&evs).supports(Capability::Fork));
+        assert!(adapter.has_saved_session());
+        assert_eq!(
+            evs[1],
+            Event::new(EventKind::SessionSwitched {
+                from: NativeSessionId::new("parent-1"),
+                to: NativeSessionId::new("child-fork"),
+                cause: SwitchCause::Fork,
+            })
+        );
+    }
+
+    // Without fork advertised, the adapter refuses cleanly.
+    let mut bare = adapter(HeadlessSession::Fork {
+        parent_session_id: NativeSessionId::new("parent-1"),
+        at: None,
+        session_id: None,
+    });
+    let init = written(&mut bare);
+    feed(&mut bare, &[result(&init, &v2_agent())]);
+    let drained = drain(&mut bare);
+    assert!(drained.writes.is_empty());
+    assert_eq!(drained.exits.len(), 1);
+    assert!(drained.exits[0].contains("can't fork"));
+}
+
+/// An update that announces a cursor `position` a message of the agent's or the user's.
+fn cursor(id: &str, position: &str, anchor: &str, message: &str, uses: &Value) -> Value {
+    json!({
+        "sessionUpdate": "cursor_update", "cursorId": id, "capabilities": uses,
+        "anchor": {"type": anchor, "messageId": message, "position": position},
+    })
+}
+
+fn whole_message(kind: &str, id: &str) -> Value {
+    json!({"sessionUpdate": kind, "messageId": id, "content": [{"type": "text", "text": id}]})
+}
+
+fn fork_after(message: &str, agent: &Value) -> (AcpAdapter, Drained) {
+    let mut adapter = adapter(HeadlessSession::Fork {
+        parent_session_id: NativeSessionId::new("parent-1"),
+        at: Some(Anchor::acp_message_id(message)),
+        session_id: None,
+    });
+    let init = written(&mut adapter);
+    feed(&mut adapter, &[result(&init, agent)]);
+    let drained = drain(&mut adapter);
+    (adapter, drained)
+}
+
+#[test]
+fn a_fork_after_a_message_takes_the_cursor_at_its_end() {
+    let mut agent = v2_agent();
+    agent["capabilities"]["session"]["fork"] = json!({});
+    for (message, fork) in [
+        // The agent offers to cut before the next user message.
+        ("agent-1", Some("cur-1")),
+        ("agent-2", None),
+        ("unknown", None),
+    ] {
+        let (mut adapter, drained) = fork_after(message, &agent);
+        let resume = &drained.writes[0].1;
+        assert_eq!(resume["method"], "session/resume");
+        assert_eq!(
+            resume["params"],
+            json!({"sessionId": "parent-1", "cwd": "/work", "replayFrom": {"type": "start"}})
+        );
+        let replayed = [
+            whole_message("user_message", "user-1"),
+            whole_message("agent_message", "agent-1"),
+            json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "title": "Look",
+                "status": "completed",
+            }),
+            whole_message("user_message", "user-2"),
+            cursor(
+                "cur-1",
+                "before",
+                "user_message",
+                "user-2",
+                &json!({"fork": {}}),
+            ),
+            whole_message("agent_message", "agent-2"),
+            cursor(
+                "cur-2",
+                "after",
+                "agent_message",
+                "agent-2",
+                &json!({"rewind": {}}),
+            ),
+        ];
+        let replayed = replayed.map(|update| update_in("parent-1", &update));
+        feed(&mut adapter, &replayed);
+        assert_eq!(events(&mut adapter), [], "Steady has the conversation");
+
+        let mut adapter = round_trip(&adapter);
+        feed(&mut adapter, &[result(resume, &json!({}))]);
+        let Some(cursor) = fork else {
+            assert_gave_up(&mut adapter, "after that message");
+            continue;
+        };
+        let fork = written(&mut adapter);
+        assert_eq!(fork["method"], "session/fork");
+        assert_eq!(
+            fork["params"],
+            json!({"sessionId": "parent-1", "cwd": "/work", "cursorId": cursor})
+        );
+        feed(
+            &mut adapter,
+            &[result(&fork, &json!({"sessionId": "fork-1"}))],
+        );
+        assert_eq!(
+            events(&mut adapter)[1],
+            Event::new(EventKind::SessionSwitched {
+                from: NativeSessionId::new("parent-1"),
+                to: NativeSessionId::new("fork-1"),
+                cause: SwitchCause::Fork,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_v1_agent_cannot_fork_after_a_message() {
+    let mut agent = v1_agent();
+    agent["agentCapabilities"]["sessionCapabilities"] = json!({"fork": {}});
+    let (_, drained) = fork_after("agent-1", &agent);
+    assert!(drained.writes.is_empty());
+    assert!(drained.exits[0].contains("as a whole"), "{drained:?}");
+}
+
+fn rewind_to(adapter: &mut AcpAdapter, message: &str) -> Drained {
+    let anchor = Anchor::acp_message_id(message);
+    let id = CommandId::new("rewind");
+    adapter.handle_command(Command::new(id, CommandBody::RewindTo { anchor }));
+    drain(adapter)
+}
+
+fn notices(events: &[Event]) -> Vec<(NoticeLevel, &str)> {
+    let notices = events.iter().filter_map(|event| match &event.kind {
+        EventKind::Notice { level, text } => Some((*level, text.as_str())),
+        _ => None,
+    });
+    notices.collect()
+}
+
+#[test]
+fn a_session_rewinds_to_the_cursors_the_agent_offers() {
+    let mut adapter = ready(&v2_agent());
+    let rewind = json!({"rewind": {}});
+    feed(
+        &mut adapter,
+        &[
+            whole_message("user_message", "user-1"),
+            cursor("cur-1", "before", "user_message", "user-1", &rewind),
+            whole_message("agent_message", "agent-1"),
+            cursor(
+                "cur-2",
+                "after",
+                "agent_message",
+                "agent-1",
+                &json!({"fork": {}}),
+            ),
+        ]
+        .map(|update_| update(&update_)),
+    );
+    // Before the first message there is nothing to name as the last one to keep.
+    let started = |event: &&Event| matches!(event.kind, EventKind::SessionStarted { .. });
+    assert_eq!(events(&mut adapter).iter().filter(started).count(), 0);
+    let refused = rewind_to(&mut adapter, "agent-1");
+    assert!(refused.writes.is_empty());
+    assert_eq!(notices(&refused.events)[0].0, NoticeLevel::Warning);
+
+    feed(
+        &mut adapter,
+        &[
+            whole_message("user_message", "user-2"),
+            cursor("cur-3", "before", "user_message", "user-2", &rewind),
+            whole_message("agent_message", "agent-2"),
+            cursor("cur-4", "after", "agent_message", "agent-2", &rewind),
+        ]
+        .map(|update_| update(&update_)),
+    );
+    // The session says that it can be rewound as soon as it can, and only once.
+    let offered = events(&mut adapter);
+    assert_eq!(offered.iter().filter(started).count(), 1);
+    assert!(capabilities(&offered).supports(Capability::Rewind));
+
+    let mut adapter = round_trip(&adapter);
+    let sent = rewind_to(&mut adapter, "agent-1").writes;
+    let request = &sent[0].1;
+    assert_eq!(request["method"], "session/rewind");
+    assert_eq!(
+        request["params"],
+        json!({"sessionId": "sess-1", "cursorId": "cur-3"})
+    );
+    let mut adapter = round_trip(&adapter);
+    feed(
+        &mut adapter,
+        &[
+            update(&json!({"sessionUpdate": "session_rewound", "cursorId": "cur-3"})),
+            result(request, &json!({})),
+        ],
+    );
+    // What came after it is gone, along with the cursors there.
+    let rewound = events(&mut adapter);
+    assert_eq!(notices(&rewound), []);
+    assert!(!capabilities(&rewound).supports(Capability::Rewind));
+    assert!(rewind_to(&mut adapter, "agent-2").writes.is_empty());
+
+    // An agent can also do it by itself, which the Thread doesn't follow.
+    feed(
+        &mut adapter,
+        &[update(
+            &json!({"sessionUpdate": "session_rewound", "cursorId": "cur-2"}),
+        )],
+    );
+    assert_eq!(notices(&events(&mut adapter))[0].0, NoticeLevel::Warning);
+}
+
+#[test]
+fn a_refused_rewind_says_why() {
+    let mut adapter = ready(&v2_agent());
+    let at_end = cursor(
+        "cur-1",
+        "after",
+        "agent_message",
+        "agent-1",
+        &json!({"rewind": {}}),
+    );
+    feed(
+        &mut adapter,
+        &[whole_message("agent_message", "agent-1"), at_end].map(|update_| update(&update_)),
+    );
+    events(&mut adapter);
+    let sent = rewind_to(&mut adapter, "agent-1").writes;
+    feed(&mut adapter, &[error(&sent[0].1, -32602, "too long ago")]);
+    let refused = events(&mut adapter);
+    let (level, text) = notices(&refused)[0];
+    assert_eq!(level, NoticeLevel::Error);
+    assert!(text.contains("too long ago"), "{text}");
+}
+
+// --- Child sessions / Subagents -----------------------------------------------------------
+
+#[test]
+fn child_sessions_scope_events_gate_stop_subagent_and_survive_restarts() {
+    let mut adapter = working_v2();
+    feed(
+        &mut adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child-1",
+                "title": "Researcher",
+                "description": "Inspect crates",
+                "capabilities": {"cancel": {}},
+                "state": {"state": "running"},
+            })),
+            update(&json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child-2",
+                "title": "Reviewer",
+                "state": {"state": "running"},
+            })),
+        ],
+    );
+    let scope1 = SubagentScope::new("child-1");
+    let scope2 = SubagentScope::new("child-2");
+    let mut evs = events(&mut adapter);
+    // That a Subagent can be stopped is news about the session.
+    let news = evs.remove(1);
+    assert!(capabilities(&[news]).supports(Capability::StopSubagent));
+    assert_eq!(
+        evs,
+        [
+            Event::new(EventKind::SubagentStarted {
+                subagent: scope1.clone(),
+                call_id: None,
+                description: "Researcher".to_owned(),
+                agent_type: None,
+                prompt: None,
+            }),
+            Event::new(EventKind::SubagentStarted {
+                subagent: scope2.clone(),
+                call_id: None,
+                description: "Reviewer".to_owned(),
+                agent_type: None,
+                prompt: None,
+            }),
+        ]
+    );
+
+    // Child text, tool calls, plans, permissions, and nested grandchildren carry child scopes.
+    feed(
+        &mut adapter,
+        &[
+            update_in(
+                "child-1",
+                &json!({
+                    "sessionUpdate": "agent_message_chunk", "messageId": "cm-1",
+                    "content": {"type": "text", "text": "Reading"},
+                }),
+            ),
+            update_in(
+                "child-1",
+                &json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "cc-1",
+                    "title": "Read file", "kind": "read", "status": "in_progress",
+                }),
+            ),
+            update_in(
+                "child-1",
+                &json!({
+                    "sessionUpdate": "plan_update",
+                    "plan": {"type": "markdown", "planId": "cp-1", "content": "Check lib.rs"},
+                }),
+            ),
+            update_in(
+                "child-1",
+                &json!({
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "grand-1",
+                    "description": "Nested helper",
+                    "state": {"state": "running"},
+                }),
+            ),
+            update_in(
+                "grand-1",
+                &json!({
+                    "sessionUpdate": "agent_message_chunk", "messageId": "gm-1",
+                    "content": {"type": "text", "text": "Nested"},
+                }),
+            ),
+            json!({
+                "jsonrpc": "2.0", "id": 61, "method": "session/request_permission",
+                "params": {
+                    "sessionId": "child-1",
+                    "title": "Child read",
+                    "options": [{"optionId": "ok", "name": "Allow", "kind": "allow_once"}],
+                },
+            }),
+        ],
+    );
+    let evs = events(&mut adapter);
+    // 0: started(cm-1), 1: delta(cm-1), 2: finished(cm-1), 3: tool_call_started(cc-1),
+    // 4: plan_updated(cp-1), 5: subagent_started(grand-1) [all scoped to child-1];
+    // 6: started(gm-1), 7: delta(gm-1) [scoped to grand-1];
+    // 8: approval_requested(61) [scoped to child-1].
+    assert_eq!(evs.len(), 9, "{evs:?}");
+    assert!(evs[0..6].iter().all(|e| e.scope.as_ref() == Some(&scope1)));
+    assert!(matches!(
+        &evs[4].kind,
+        EventKind::PlanUpdated { plan: PlanContent::Markdown { text } } if text == "Check lib.rs"
+    ));
+    assert!(matches!(
+        &evs[5].kind,
+        EventKind::SubagentStarted { subagent, .. } if subagent.as_str() == "grand-1"
+    ));
+    assert!(
+        evs[6..8]
+            .iter()
+            .all(|e| e.scope == Some(SubagentScope::new("grand-1")))
+    );
+    assert_eq!(evs[8].scope.as_ref(), Some(&scope1));
+    let EventKind::ApprovalRequested {
+        request_id: child_req,
+        ..
+    } = &evs[8].kind
+    else {
+        panic!("{evs:?}");
+    };
+    let child_req = child_req.clone();
+
+    // Restart preserves child sessions, cancel capabilities, and child open requests.
+    let mut adapter = round_trip(&adapter);
+
+    // child-2 has no capabilities.cancel, so StopSubagent is refused.
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-stop-2"),
+        CommandBody::StopSubagent {
+            subagent: scope2.clone(),
+        },
+    ));
+    let drained = drain(&mut adapter);
+    assert!(drained.writes.is_empty());
+    assert!(matches!(
+        &drained.events[..],
+        [Event {
+            kind: EventKind::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            },
+            ..
+        }]
+    ));
+
+    // child-1 advertises capabilities.cancel, so StopSubagent cancels child-1 and its open request.
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-stop-1"),
+        CommandBody::StopSubagent {
+            subagent: scope1.clone(),
+        },
+    ));
+    let drained = drain(&mut adapter);
+    assert_eq!(
+        drained.writes,
+        [
+            (
+                Some(CommandId::new("cmd-stop-1")),
+                json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "child-1"}})
+            ),
+            (
+                None,
+                json!({"jsonrpc": "2.0", "id": 61, "result": {"outcome": {"outcome": "cancelled"}}})
+            ),
+        ]
+    );
+    assert_eq!(
+        drained.events,
+        [Event::new(EventKind::RequestWithdrawn {
+            request_id: child_req,
+        })
+        .with_scope(scope1.clone())]
+    );
+
+    let not_stoppable = Event::new(EventKind::SessionStarted {
+        session_id: NativeSessionId::new("sess-1"),
+        harness_version: Some("1.2.3".to_owned()),
+        capabilities: live_capabilities(&v2_agent()),
+    });
+    // Child state_update: idle AND mirrored parent subagent_update: idle finish child-1 only once.
+    feed(
+        &mut adapter,
+        &[
+            update_in(
+                "child-1",
+                &json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled", "background": []}),
+            ),
+            update(&json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child-1",
+                "capabilities": null,
+                "state": {"state": "idle", "stopReason": "cancelled"},
+            })),
+        ],
+    );
+    let evs = events(&mut adapter);
+    assert_eq!(
+        evs,
+        [
+            Event::new(EventKind::ToolCallFinished {
+                call_id: ToolCallId::new("cc-1"),
+                status: ToolCallStatus::Failed,
+                result: None,
+            })
+            .with_scope(scope1.clone()),
+            Event::new(EventKind::SubagentFinished {
+                subagent: scope1.clone(),
+                outcome: SubagentOutcome::Stopped,
+                result: None,
+            }),
+            // Nothing can be stopped any more.
+            not_stoppable,
+        ]
+    );
+
+    // Clearing capabilities disables StopSubagent even if child-1 is reused later.
+    feed(
+        &mut adapter,
+        &[update(&json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-1",
+            "state": {"state": "running"},
+        }))],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::SubagentStarted {
+            subagent: scope1.clone(),
+            call_id: None,
+            description: "Researcher".to_owned(),
+            agent_type: None,
+            prompt: None,
+        })]
+    );
+    adapter.handle_command(Command::new(
+        CommandId::new("cmd-stop-cleared"),
+        CommandBody::StopSubagent { subagent: scope1 },
+    ));
+    let drained = drain(&mut adapter);
+    assert!(drained.writes.is_empty());
+    assert!(matches!(
+        &drained.events[..],
+        [Event {
+            kind: EventKind::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            },
+            ..
+        }]
+    ));
+
+    // EOF finishes all still-running subagents (child-1, child-2, grand-1).
+    adapter.finish_output(OutputStream::Stdout);
+    let eof_events = events(&mut adapter);
+    let finished: Vec<&str> = eof_events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::SubagentFinished {
+                subagent,
+                outcome: SubagentOutcome::Failed { .. },
+                ..
+            } => Some(subagent.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, ["grand-1", "child-1", "child-2"]);
+}
+
+fn permission_in(session: &str, id: u64, subject: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+            "sessionId": session, "title": "Go on?", "subject": subject,
+            "options": [{"optionId": "yes", "name": "Yes", "kind": "allow_once"}],
+        },
+    })
+}
+
+/// The agent's ids of the requests that were cancelled.
+fn cancelled(drained: &Drained) -> Vec<&Value> {
+    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+    let answers = drained.writes.iter().map(|(_, message)| message);
+    let answers = answers.filter(|message| message["result"] == cancelled);
+    answers.map(|message| &message["id"]).collect()
+}
+
+#[test]
+fn stopping_a_turn_leaves_the_requests_of_other_work_open() {
+    let mut adapter = working_v2();
+    let server = json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "server", "title": "Dev server",
+        "status": "completed", "content": [{"type": "terminal", "terminalId": "term-1"}],
+    });
+    let child = json!({
+        "sessionUpdate": "subagent_update", "sessionId": "child-1", "title": "Reviewer",
+        "state": {"state": "running"},
+    });
+    let background = json!({
+        "sessionUpdate": "state_update", "state": "running",
+        "background": [{"type": "terminal", "terminalId": "term-1"}],
+    });
+    let in_terminal =
+        json!({"type": "command", "command": "x", "cwd": "/", "terminalId": "term-1"});
+    let of_call = json!({"type": "tool_call", "toolCall": {"toolCallId": "server"}});
+    feed(
+        &mut adapter,
+        &[
+            update(&server),
+            update(&child),
+            update(&background),
+            permission_in("sess-1", 1, &Value::Null),
+            permission_in("sess-1", 2, &in_terminal),
+            permission_in("sess-1", 3, &of_call),
+            permission_in("child-1", 4, &Value::Null),
+        ],
+    );
+    drain(&mut adapter);
+    adapter.handle_command(Command::interrupt(CommandId::new("stop")));
+    let drained = drain(&mut adapter);
+    assert_eq!(drained.writes[0].1["method"], "session/cancel");
+    assert_eq!(cancelled(&drained), [1]);
+    assert_eq!(adapter.open_requests().len(), 3);
+
+    // The Subagent was stopped along with the Turn, which only its own state tells.
+    let stopped = json!({
+        "sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled",
+    });
+    feed(&mut adapter, &[update_in("child-1", &stopped)]);
+    assert_eq!(cancelled(&drain(&mut adapter)), [4]);
+}
+
+#[test]
+fn a_subagent_starts_with_its_work_and_not_with_its_announcement() {
+    let announcement = json!({
+        "sessionUpdate": "subagent_update", "sessionId": "child-1", "title": "Reviewer",
+    });
+    let started = Event::new(EventKind::SubagentStarted {
+        subagent: SubagentScope::new("child-1"),
+        call_id: None,
+        description: "Reviewer".to_owned(),
+        agent_type: None,
+        prompt: None,
+    });
+    let text = json!({
+        "sessionUpdate": "agent_message_chunk", "messageId": "m-1",
+        "content": {"type": "text", "text": "Hi"},
+    });
+    let mut adapter = working_v2();
+    feed(&mut adapter, &[update(&announcement)]);
+    assert_eq!(events(&mut adapter), []);
+    feed(&mut adapter, &[update_in("child-1", &text)]);
+    assert_eq!(events(&mut adapter)[0], started);
+
+    // One from before the session was loaded has done its work.
+    let (mut loaded, load) = resume_with(&v1_agent());
+    let mut earlier = announcement;
+    earlier["state"] = json!({"state": "running"});
+    feed(
+        &mut loaded,
+        &[
+            update(&earlier),
+            update_in("child-1", &text),
+            result(&load, &json!({})),
+        ],
+    );
+    assert_eq!(events(&mut loaded).len(), 1, "only the session started");
+    feed(&mut loaded, &[update_in("child-1", &text)]);
+    assert_eq!(events(&mut loaded)[0], started);
+}
+
+#[test]
+fn requests_of_different_processes_have_different_ids() {
+    let ids = ["first", "second"].map(|command| {
+        let mut adapter = ready(&v2_agent());
+        prompt(&mut adapter, command, "Hi");
+        feed(&mut adapter, &[permission_in("sess-1", 1, &Value::Null)]);
+        let EventKind::ApprovalRequested { request_id, .. } = &adapter.open_requests()[0].kind
+        else {
+            panic!("no approval");
+        };
+        request_id.clone()
+    });
+    assert_ne!(ids[0], ids[1]);
+}
+
+// --- Background work & v1/v2 Turn lifecycle -----------------------------------------------
+
+#[test]
+fn v2_background_work_maps_all_entries_including_unknown_and_omitted_is_not_reported() {
+    let mut adapter = working_v2();
+    feed(
+        &mut adapter,
+        &[
+            update(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "call-term",
+                "title": "Dev server", "kind": "execute", "status": "in_progress",
+                "content": [{"type": "terminal", "terminalId": "term-1"}],
+            })),
+            update(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "call-bg",
+                "title": "Build watcher", "kind": "execute", "status": "in_progress",
+            })),
+            update(&json!({
+                "sessionUpdate": "subagent_update", "sessionId": "sub-1",
+                "title": "Indexer", "state": {"state": "running"},
+            })),
+            update(&json!({
+                "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn",
+                "background": [
+                    {"type": "terminal", "terminalId": "term-1"},
+                    {"type": "tool_call", "toolCallId": "call-bg"},
+                    {"type": "subagent", "sessionId": "sub-1"},
+                    {"type": "_cron", "jobId": "nightly"},
+                    {"type": "_sync"},
+                ],
+            })),
+        ],
+    );
+    let evs = events(&mut adapter);
+    let report = evs
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::BackgroundWorkChanged { report } => Some(report.clone()),
+            _ => None,
+        })
+        .expect("BackgroundWorkChanged emitted");
+    assert_eq!(
+        report,
+        BackgroundWorkReport::Reported {
+            entries: vec![
+                BackgroundWork {
+                    id: BackgroundWorkId::new("term-1"),
+                    kind: BackgroundWorkKind::Command,
+                    description: "Dev server".to_owned(),
+                    started_at: None,
+                },
+                BackgroundWork {
+                    id: BackgroundWorkId::new("call-bg"),
+                    kind: BackgroundWorkKind::Command,
+                    description: "Build watcher".to_owned(),
+                    started_at: None,
+                },
+                BackgroundWork {
+                    id: BackgroundWorkId::new("sub-1"),
+                    kind: BackgroundWorkKind::Subagent,
+                    description: "Indexer".to_owned(),
+                    started_at: None,
+                },
+                BackgroundWork {
+                    id: BackgroundWorkId::new("_cron-1"),
+                    kind: BackgroundWorkKind::Other,
+                    description: "_cron".to_owned(),
+                    started_at: None,
+                },
+                BackgroundWork {
+                    id: BackgroundWorkId::new("_sync-1"),
+                    kind: BackgroundWorkKind::Other,
+                    description: "_sync".to_owned(),
+                    started_at: None,
+                },
+            ],
+        }
+    );
+
+    // Null or omitted background transitions back to NotReported, deduplicated.
+    feed(
+        &mut adapter,
+        &[
+            update(&json!({"sessionUpdate": "state_update", "state": "idle", "background": null})),
+            update(&json!({"sessionUpdate": "state_update", "state": "idle"})),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [Event::new(EventKind::BackgroundWorkChanged {
+            report: BackgroundWorkReport::NotReported,
+        })]
+    );
+
+    // v1 never reports BackgroundWorkChanged.
+    let (mut v1, req) = working_v1();
+    feed(&mut v1, &[result(&req, &json!({"stopReason": "end_turn"}))]);
+    assert!(
+        !events(&mut v1)
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::BackgroundWorkChanged { .. }))
+    );
+}
+
+#[test]
+fn v2_running_without_prompt_starts_turn_and_repeated_idle_is_not_a_new_end() {
+    let mut adapter = ready(&v2_agent());
+    feed(
+        &mut adapter,
+        &[
+            state("running"),
+            chunk_of("a-1", "agent_message_chunk", "Background result"),
+            idle("end_turn"),
+            idle("end_turn"),
+        ],
+    );
+    assert_eq!(
+        events(&mut adapter),
+        [
+            vec![turn_started()],
+            anchored("a-1", message("a-1", &["Background result"])),
+            vec![turn_finished(TurnOutcome::Completed)],
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn v1_output_after_prompt_response_attaches_to_last_turn_and_never_starts_one() {
+    let (mut v1, req) = working_v1();
+    feed(&mut v1, &[result(&req, &json!({"stopReason": "end_turn"}))]);
+    events(&mut v1);
+
+    feed(
+        &mut v1,
+        &[
+            chunk("agent_message_chunk", "Late note"),
+            update(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "late-call",
+                "title": "Late tool", "status": "completed",
+            })),
+        ],
+    );
+    let late = events(&mut v1);
+    assert!(!late.is_empty());
+    assert!(
+        !late.iter().any(|e| matches!(
+            e.kind,
+            EventKind::TurnStarted { .. } | EventKind::TurnFinished { .. }
+        )),
+        "{late:?}"
     );
 }

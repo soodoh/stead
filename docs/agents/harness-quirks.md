@@ -292,6 +292,11 @@ agy speaks ACP v1 only.
 - **Interrupts:** in v2, `session/cancel` covers the prompts sent before it that weren't added yet, and refuses them with `-32800`. A v1 agent should answer `cancelled`, but ACP's docs warn that an aborted call can surface as an error. **[docs]**
 - **Sessions:** in v2, a user message that the agent keeps has the same id after a resume. Other messages only should. **[docs]**
 - **Tools:** the input of a `pending` tool call may still be streaming. **[docs]**
+- **Rewind and Fork:** nothing in `initialize` offers a rewind. An agent offers it on each cursor it announces, so only later, and only in v2. A fork at a cursor needs v2 too, because message ids in v1 can change on every load. **[docs]**
+- **Rewind and Fork:** `claude-agent-acp` and `codex-acp` announce most cursors `before` a user message, not `after` the message to keep. A resume without a replay announces none for the earlier conversation. **[docs]**
+- **Modes:** mode ids aren't standard. `ask` means "ask for permission" in ACP's own example, and a mode without edits in Cursor. **[docs]** for the first, **[inferred]** for Cursor.
+- **Approvals:** in v2, the agent withdraws the requests of the work it stops with `$/cancel_request`. In v1 the client must cancel those of the session it cancels by itself, but not those of its child sessions until each reports `cancelled`. **[docs]**
+- **Subagents:** announcing a child session doesn't say that it works. Its state, or anything else it sends, does. **[docs]**
 
 ### Particular agents
 

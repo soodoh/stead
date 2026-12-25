@@ -70,17 +70,24 @@ pub fn new_session(protocol: Protocol) -> io::Result<HeadlessSession> {
 /// launches.
 pub fn supported(protocol: Protocol) -> (Capabilities, LaunchSettings) {
     let session = HeadlessSession::New { session_id: None };
-    let adapter = HarnessAdapter::new(protocol, Path::new("/"), &session);
+    let adapter = HarnessAdapter::new(
+        protocol,
+        Path::new("/"),
+        &session,
+        stead_harness::AccessLevel::FullAccess,
+    );
     let adapter = adapter.expect("every adapter can start a session in the root directory");
     with!(&adapter, it => (it.static_capabilities(), it.launch_settings()))
 }
 
 impl HarnessAdapter {
-    /// The adapter for a new process, which opens `session` in `cwd`.
+    /// The adapter for a new process, which opens `session` in `cwd`. The access level is the one
+    /// it will be launched with.
     pub fn new(
         protocol: Protocol,
         cwd: &Path,
         session: &HeadlessSession,
+        access_level: stead_harness::AccessLevel,
     ) -> Result<Self, LaunchError> {
         Ok(match protocol {
             Protocol::Claude => {
@@ -89,7 +96,10 @@ impl HarnessAdapter {
                 Self::Claude(Box::new(ClaudeAdapter::new(id)))
             }
             Protocol::Pi => Self::Pi(Box::new(PiAdapter::new(session.clone()))),
-            Protocol::Acp => Self::Acp(Box::new(AcpAdapter::new(cwd, session.clone())?)),
+            Protocol::Acp => {
+                let adapter = AcpAdapter::new(cwd, session.clone())?;
+                Self::Acp(Box::new(adapter.with_access_level(access_level)))
+            }
             protocol => {
                 let problem = format!("no adapter for {protocol:?}");
                 return Err(LaunchError::Unsupported(problem));
@@ -110,6 +120,11 @@ impl HarnessAdapter {
     /// [`Adapter::static_capabilities`].
     pub fn static_capabilities(&self) -> Capabilities {
         with!(self, adapter => adapter.static_capabilities())
+    }
+
+    /// [`Adapter::launch_settings`].
+    pub fn launch_settings(&self) -> LaunchSettings {
+        with!(self, adapter => adapter.launch_settings())
     }
 
     /// [`Adapter::headless_launch_spec`].
