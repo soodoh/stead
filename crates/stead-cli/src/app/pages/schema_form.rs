@@ -285,28 +285,33 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
     }
 
     let union_branches = match (obj.get("anyOf"), obj.get("oneOf")) {
-        (Some(any_of), None) => any_of.as_array(),
-        (None, Some(one_of)) => one_of.as_array(),
         (Some(_), Some(_)) => return (FieldKind::Json, false, description),
-        (None, None) => None,
+        _ => union_branches(obj),
     };
     if let Some(branches) = union_branches {
         if branches.is_empty() || obj.contains_key("properties") {
             return (FieldKind::Json, false, description);
         }
-        let non_null: Vec<&Value> = branches.iter().filter(|b| !is_null_schema(b)).collect();
-        let has_null = non_null.len() < branches.len();
+        let flat = flatten_union_branches(branches);
+        let non_null: Vec<&Value> = flat
+            .iter()
+            .copied()
+            .filter(|b| !is_null_schema(b))
+            .collect();
+        let has_null = flat.iter().copied().any(allows_null);
         if non_null.is_empty() {
             return (FieldKind::Json, has_null, description);
         }
         if has_null && non_null.len() == 1 {
             let (kind, _, inner_desc) = classify_schema(non_null[0], path);
+            let kind = match kind {
+                FieldKind::Choice { options } => choice_or_json(options, true),
+                other => other,
+            };
             return (kind, true, description.or(inner_desc));
         }
-        if let Some(options) = extract_literal_union(&non_null)
-            && !has_choice_collision(&options, has_null)
-        {
-            return (FieldKind::Choice { options }, has_null, description);
+        if let Some(options) = extract_literal_union(&non_null) {
+            return (choice_or_json(options, has_null), has_null, description);
         }
         return (FieldKind::Json, has_null, description);
     }
@@ -317,9 +322,7 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
         }
         if is_primitive_literal(constant) {
             return (
-                FieldKind::Choice {
-                    options: vec![constant.clone()],
-                },
+                choice_or_json(vec![constant.clone()], false),
                 false,
                 description,
             );
@@ -329,20 +332,18 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
 
     if let Some(variants) = obj.get("enum").and_then(Value::as_array) {
         let mut options = Vec::new();
-        let mut has_null = false;
+        let has_null = variants.iter().any(Value::is_null);
         for variant in variants {
             if variant.is_null() {
-                has_null = true;
-            } else if is_primitive_literal(variant) {
+                continue;
+            }
+            if is_primitive_literal(variant) {
                 push_unique(&mut options, variant.clone());
             } else {
-                return (FieldKind::Json, false, description);
+                return (FieldKind::Json, has_null, description);
             }
         }
-        if options.is_empty() || has_choice_collision(&options, has_null) {
-            return (FieldKind::Json, has_null, description);
-        }
-        return (FieldKind::Choice { options }, has_null, description);
+        return (choice_or_json(options, has_null), has_null, description);
     }
 
     let (type_name, nullable) = match obj.get("type") {
@@ -388,16 +389,84 @@ fn classify_schema(schema: &Value, path: &str) -> (FieldKind, bool, Option<Strin
     }
 }
 
+fn union_branches(obj: &Map<String, Value>) -> Option<&[Value]> {
+    match (obj.get("anyOf"), obj.get("oneOf")) {
+        (Some(any_of), None) => any_of.as_array().map(Vec::as_slice),
+        (None, Some(one_of)) => one_of.as_array().map(Vec::as_slice),
+        _ => None,
+    }
+}
+
+fn flatten_union_branches(branches: &[Value]) -> Vec<&Value> {
+    let mut flat = Vec::new();
+    for branch in branches {
+        if let Some(obj) = branch.as_object()
+            && !has_unsupported_keywords(obj)
+            && !obj.contains_key("properties")
+            && !obj.contains_key("type")
+            && !obj.contains_key("const")
+            && !obj.contains_key("enum")
+            && let Some(inner) = union_branches(obj)
+            && !inner.is_empty()
+            && (inner.len() > 1 || !obj.contains_key("description"))
+        {
+            flat.extend(flatten_union_branches(inner));
+        } else {
+            flat.push(branch);
+        }
+    }
+    flat
+}
+
 fn is_null_schema(schema: &Value) -> bool {
     let Some(obj) = schema.as_object() else {
         return false;
     };
-    obj.get("type").and_then(Value::as_str) == Some("null")
+    if has_unsupported_keywords(obj) || obj.contains_key("properties") {
+        return false;
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("null")
+        || obj
+            .get("type")
+            .and_then(Value::as_array)
+            .is_some_and(|types| {
+                !types.is_empty() && types.iter().all(|entry| entry.as_str() == Some("null"))
+            })
         || obj.get("const").is_some_and(Value::is_null)
         || obj
             .get("enum")
             .and_then(Value::as_array)
-            .is_some_and(|items| items.len() == 1 && items[0].is_null())
+            .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_null))
+    {
+        return true;
+    }
+    union_branches(obj)
+        .is_some_and(|branches| !branches.is_empty() && branches.iter().all(is_null_schema))
+}
+
+fn allows_null(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if has_unsupported_keywords(obj) {
+        return false;
+    }
+    if is_null_schema(schema)
+        || obj
+            .get("type")
+            .and_then(Value::as_array)
+            .is_some_and(|types| types.iter().any(|entry| entry.as_str() == Some("null")))
+        || obj
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(Value::is_null))
+    {
+        return true;
+    }
+    if obj.contains_key("properties") {
+        return false;
+    }
+    union_branches(obj).is_some_and(|branches| branches.iter().any(allows_null))
 }
 
 fn is_primitive_literal(value: &Value) -> bool {
@@ -410,9 +479,18 @@ fn push_unique(options: &mut Vec<Value>, value: Value) {
     }
 }
 
-/// Detects string literals whose raw text collides with a non-string literal's JSON text (such as
-/// `"1"` and `1`, or `"null"` on a nullable choice), which cannot be distinguished unambiguously
-/// from plain string form inputs.
+fn choice_or_json(options: Vec<Value>, nullable: bool) -> FieldKind {
+    if options.is_empty() || has_choice_collision(&options, nullable) {
+        FieldKind::Json
+    } else {
+        FieldKind::Choice { options }
+    }
+}
+
+/// Detects string literals that cannot be represented unambiguously in plain string form inputs:
+/// empty strings collide with the empty-field sentinel, and strings equal to a non-string
+/// literal's JSON text (such as `"1"` and `1`, or `"null"` on a nullable choice) collide with
+/// that literal.
 fn has_choice_collision(options: &[Value], nullable: bool) -> bool {
     let non_string_texts: BTreeSet<String> = options
         .iter()
@@ -423,25 +501,35 @@ fn has_choice_collision(options: &[Value], nullable: bool) -> bool {
     options
         .iter()
         .filter_map(Value::as_str)
-        .any(|text| non_string_texts.contains(text))
+        .any(|text| text.is_empty() || non_string_texts.contains(text))
 }
 
 fn extract_literal_union(branches: &[&Value]) -> Option<Vec<Value>> {
     let mut options = Vec::new();
     for branch in branches {
         let obj = branch.as_object()?;
+        if has_unsupported_keywords(obj) || obj.contains_key("anyOf") || obj.contains_key("oneOf") {
+            return None;
+        }
         if let Some(constant) = obj.get("const") {
             if !is_primitive_literal(constant) {
                 return None;
             }
             push_unique(&mut options, constant.clone());
-        } else if let Some(variants) = obj.get("enum").and_then(Value::as_array)
-            && variants.len() == 1
-            && is_primitive_literal(&variants[0])
-        {
-            push_unique(&mut options, variants[0].clone());
         } else {
-            return None;
+            let variants = obj.get("enum").and_then(Value::as_array)?;
+            if variants.is_empty() {
+                return None;
+            }
+            for variant in variants {
+                if variant.is_null() {
+                    continue;
+                }
+                if !is_primitive_literal(variant) {
+                    return None;
+                }
+                push_unique(&mut options, variant.clone());
+            }
         }
     }
     (!options.is_empty()).then_some(options)
@@ -463,16 +551,20 @@ fn matches_string_option(options: &[Value], raw: &str) -> bool {
     !raw.is_empty() && options.iter().any(|opt| opt.as_str() == Some(raw))
 }
 
+fn is_empty_leaf(kind: &FieldKind, raw: &str) -> bool {
+    match kind {
+        FieldKind::String => raw.is_empty(),
+        FieldKind::Choice { options } if matches_string_option(options, raw) => false,
+        _ => raw.trim().is_empty(),
+    }
+}
+
 fn is_empty_value(field: &Field, values: &FormValues) -> bool {
     if let FieldKind::Group { fields } = &field.kind {
         return fields.iter().all(|child| is_empty_value(child, values));
     }
     let raw = values.get(&field.path).map_or("", String::as_str);
-    match &field.kind {
-        FieldKind::String => raw.is_empty(),
-        FieldKind::Choice { options } if matches_string_option(options, raw) => false,
-        _ => raw.trim().is_empty(),
-    }
+    is_empty_leaf(&field.kind, raw)
 }
 
 fn parse_object_fields(fields: &[Field], values: &FormValues, errors: &mut FormErrors) -> Value {
@@ -499,12 +591,7 @@ fn parse_field(field: &Field, values: &FormValues, errors: &mut FormErrors) -> O
     }
 
     let raw = values.get(&field.path).map_or("", String::as_str);
-    let is_empty = match &field.kind {
-        FieldKind::String => raw.is_empty(),
-        FieldKind::Choice { options } if matches_string_option(options, raw) => false,
-        _ => raw.trim().is_empty(),
-    };
-    if is_empty {
+    if is_empty_leaf(&field.kind, raw) {
         if field.optional {
             return None;
         }
@@ -550,6 +637,7 @@ fn parse_choice(options: &[Value], nullable: bool, text: &str) -> Result<Value, 
         return Ok(Value::Null);
     }
     if let Ok(parsed) = serde_json::from_str::<Value>(text)
+        && !parsed.is_string()
         && options.contains(&parsed)
     {
         return Ok(parsed);

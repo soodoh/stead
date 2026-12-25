@@ -154,9 +154,44 @@ fn literal_unions_become_choice_lists() {
             },
             "flag": {
                 "const": true
+            },
+            "nestedChoice": {
+                "anyOf": [
+                    { "anyOf": [{ "const": "a" }, { "const": "b" }] },
+                    { "const": "c" }
+                ]
+            },
+            "nestedNullableChoice": {
+                "anyOf": [
+                    { "const": "a" },
+                    { "anyOf": [{ "const": "b" }, { "type": "null" }] }
+                ]
+            },
+            "enumAndConstChoice": {
+                "anyOf": [{ "enum": ["a", "b"] }, { "const": "c" }]
+            },
+            "nullableEnumAndConstChoice": {
+                "anyOf": [{ "enum": ["a", null] }, { "const": "b" }]
+            },
+            "quotedChoice": {
+                "anyOf": [{ "const": "\"fast\"" }, { "const": "fast" }]
+            },
+            "nullArrayBranch": {
+                "anyOf": [{ "type": "string" }, { "type": ["null"] }]
             }
         },
-        "required": ["mode", "tier", "status", "flag"]
+        "required": [
+            "mode",
+            "tier",
+            "status",
+            "flag",
+            "nestedChoice",
+            "nestedNullableChoice",
+            "enumAndConstChoice",
+            "nullableEnumAndConstChoice",
+            "quotedChoice",
+            "nullArrayBranch"
+        ]
     });
 
     let form = SchemaForm::from_schema(&schema);
@@ -209,6 +244,52 @@ fn literal_unions_become_choice_lists() {
                         options: vec![json!(true)],
                     },
                 ),
+                field(
+                    "nestedChoice",
+                    None,
+                    false,
+                    false,
+                    FieldKind::Choice {
+                        options: vec![json!("a"), json!("b"), json!("c")],
+                    },
+                ),
+                field(
+                    "nestedNullableChoice",
+                    None,
+                    false,
+                    true,
+                    FieldKind::Choice {
+                        options: vec![json!("a"), json!("b")],
+                    },
+                ),
+                field(
+                    "enumAndConstChoice",
+                    None,
+                    false,
+                    false,
+                    FieldKind::Choice {
+                        options: vec![json!("a"), json!("b"), json!("c")],
+                    },
+                ),
+                field(
+                    "nullableEnumAndConstChoice",
+                    None,
+                    false,
+                    true,
+                    FieldKind::Choice {
+                        options: vec![json!("a"), json!("b")],
+                    },
+                ),
+                field(
+                    "quotedChoice",
+                    None,
+                    false,
+                    false,
+                    FieldKind::Choice {
+                        options: vec![json!("\"fast\""), json!("fast")],
+                    },
+                ),
+                field("nullArrayBranch", None, false, true, FieldKind::String),
             ],
         }
     );
@@ -221,6 +302,12 @@ fn literal_unions_become_choice_lists() {
             ("flavor", ""),
             ("status", ""),
             ("flag", "true"),
+            ("nestedChoice", "b"),
+            ("nestedNullableChoice", ""),
+            ("enumAndConstChoice", "c"),
+            ("nullableEnumAndConstChoice", ""),
+            ("quotedChoice", "\"fast\""),
+            ("nullArrayBranch", ""),
         ]))
         .expect("valid choices");
     assert_eq!(
@@ -229,8 +316,37 @@ fn literal_unions_become_choice_lists() {
             "mode": "safe",
             "tier": Value::Null,
             "status": Value::Null,
-            "flag": true
+            "flag": true,
+            "nestedChoice": "b",
+            "nestedNullableChoice": Value::Null,
+            "enumAndConstChoice": "c",
+            "nullableEnumAndConstChoice": Value::Null,
+            "quotedChoice": "\"fast\"",
+            "nullArrayBranch": Value::Null
         })
+    );
+
+    // Quoted strings do not parse back as unquoted string choice options.
+    let errors = form
+        .build_payload(&values(&[
+            ("mode", "\"fast\""),
+            ("tier", "1"),
+            ("status", "open"),
+            ("flag", "true"),
+            ("nestedChoice", "a"),
+            ("nestedNullableChoice", "a"),
+            ("enumAndConstChoice", "a"),
+            ("nullableEnumAndConstChoice", "a"),
+            ("quotedChoice", " \"fast\" "),
+            ("nullArrayBranch", "ok"),
+        ]))
+        .expect_err("quoted string choices must be rejected");
+    assert_eq!(
+        errors,
+        values(&[
+            ("mode", "must be one of: fast, safe"),
+            ("quotedChoice", "must be one of: \"fast\", fast"),
+        ])
     );
 }
 
@@ -565,6 +681,51 @@ fn unsupported_schemas_fall_back_to_json_fields() {
             "collidingNullChoice": {
                 "anyOf": [{ "const": "null" }, { "const": "ok" }, { "type": "null" }]
             },
+            "wrappedNullableNullLiteral": {
+                "anyOf": [{ "const": "null" }, { "type": "null" }]
+            },
+            "wrappedNullableNullUnion": {
+                "anyOf": [
+                    { "anyOf": [{ "const": "null" }, { "const": "ok" }] },
+                    { "type": "null" }
+                ]
+            },
+            "wrappedNullableNullEnum": {
+                "oneOf": [{ "enum": ["null", "ok"] }, { "type": "null" }]
+            },
+            "emptyConst": {
+                "const": ""
+            },
+            "emptyUnionChoice": {
+                "anyOf": [{ "const": "" }, { "const": "," }]
+            },
+            "emptyEnumChoice": {
+                "enum": ["", ","]
+            },
+            "nullableObjectEnum": {
+                "enum": [{ "a": 1 }, null]
+            },
+            "leadingNullObjectEnum": {
+                "enum": [null, { "a": 1 }]
+            },
+            "nestedNullableUnion": {
+                "anyOf": [{ "type": "string" }, { "type": ["number", "null"] }]
+            },
+            "nestedNullableAnyOfUnion": {
+                "anyOf": [
+                    { "type": "string" },
+                    { "anyOf": [{ "type": "number" }, { "type": "null" }] }
+                ]
+            },
+            "nullableEnumInUnion": {
+                "anyOf": [{ "type": "string" }, { "enum": ["a", null] }]
+            },
+            "unionWithUnsupportedLiteral": {
+                "anyOf": [
+                    { "const": "a", "allOf": [{ "type": "string" }] },
+                    { "const": "b" }
+                ]
+            },
             "items": {
                 "type": "array",
                 "items": {
@@ -602,6 +763,18 @@ fn unsupported_schemas_fall_back_to_json_fields() {
             "mixed",
             "collidingChoice",
             "collidingNullChoice",
+            "wrappedNullableNullLiteral",
+            "wrappedNullableNullUnion",
+            "wrappedNullableNullEnum",
+            "emptyConst",
+            "emptyUnionChoice",
+            "emptyEnumChoice",
+            "nullableObjectEnum",
+            "leadingNullObjectEnum",
+            "nestedNullableUnion",
+            "nestedNullableAnyOfUnion",
+            "nullableEnumInUnion",
+            "unionWithUnsupportedLiteral",
             "items",
             "nullableTags",
             "enumItems",
@@ -632,6 +805,48 @@ fn unsupported_schemas_fall_back_to_json_fields() {
                 field("mixed", None, false, false, FieldKind::Json),
                 field("collidingChoice", None, false, false, FieldKind::Json),
                 field("collidingNullChoice", None, false, true, FieldKind::Json),
+                field(
+                    "wrappedNullableNullLiteral",
+                    None,
+                    false,
+                    true,
+                    FieldKind::Json
+                ),
+                field(
+                    "wrappedNullableNullUnion",
+                    None,
+                    false,
+                    true,
+                    FieldKind::Json
+                ),
+                field(
+                    "wrappedNullableNullEnum",
+                    None,
+                    false,
+                    true,
+                    FieldKind::Json
+                ),
+                field("emptyConst", None, false, false, FieldKind::Json),
+                field("emptyUnionChoice", None, false, false, FieldKind::Json),
+                field("emptyEnumChoice", None, false, false, FieldKind::Json),
+                field("nullableObjectEnum", None, false, true, FieldKind::Json),
+                field("leadingNullObjectEnum", None, false, true, FieldKind::Json),
+                field("nestedNullableUnion", None, false, true, FieldKind::Json),
+                field(
+                    "nestedNullableAnyOfUnion",
+                    None,
+                    false,
+                    true,
+                    FieldKind::Json
+                ),
+                field("nullableEnumInUnion", None, false, true, FieldKind::Json),
+                field(
+                    "unionWithUnsupportedLiteral",
+                    None,
+                    false,
+                    false,
+                    FieldKind::Json
+                ),
                 field("items", None, false, false, FieldKind::Json),
                 field("nullableTags", None, false, false, FieldKind::Json),
                 field("enumItems", None, false, false, FieldKind::Json),
@@ -655,6 +870,18 @@ fn unsupported_schemas_fall_back_to_json_fields() {
             ("mixed", "42"),
             ("collidingChoice", "1"),
             ("collidingNullChoice", r#""null""#),
+            ("wrappedNullableNullLiteral", ""),
+            ("wrappedNullableNullUnion", r#""null""#),
+            ("wrappedNullableNullEnum", ""),
+            ("emptyConst", r#""""#),
+            ("emptyUnionChoice", r#""""#),
+            ("emptyEnumChoice", r#"",""#),
+            ("nullableObjectEnum", ""),
+            ("leadingNullObjectEnum", ""),
+            ("nestedNullableUnion", ""),
+            ("nestedNullableAnyOfUnion", ""),
+            ("nullableEnumInUnion", ""),
+            ("unionWithUnsupportedLiteral", r#""a""#),
             ("items", r#"[{"id":"1"}]"#),
             ("nullableTags", r#"["x", null]"#),
             ("enumItems", r#"["a"]"#),
@@ -676,6 +903,18 @@ fn unsupported_schemas_fall_back_to_json_fields() {
             "mixed": 42,
             "collidingChoice": 1,
             "collidingNullChoice": "null",
+            "wrappedNullableNullLiteral": null,
+            "wrappedNullableNullUnion": "null",
+            "wrappedNullableNullEnum": null,
+            "emptyConst": "",
+            "emptyUnionChoice": "",
+            "emptyEnumChoice": ",",
+            "nullableObjectEnum": null,
+            "leadingNullObjectEnum": null,
+            "nestedNullableUnion": null,
+            "nestedNullableAnyOfUnion": null,
+            "nullableEnumInUnion": null,
+            "unionWithUnsupportedLiteral": "a",
             "items": [{ "id": "1" }],
             "nullableTags": ["x", null],
             "enumItems": ["a"],
@@ -697,6 +936,18 @@ fn unsupported_schemas_fall_back_to_json_fields() {
             ("mixed", "1"),
             ("collidingChoice", "1"),
             ("collidingNullChoice", ""),
+            ("wrappedNullableNullLiteral", ""),
+            ("wrappedNullableNullUnion", ""),
+            ("wrappedNullableNullEnum", ""),
+            ("emptyConst", r#""""#),
+            ("emptyUnionChoice", r#""""#),
+            ("emptyEnumChoice", r#""""#),
+            ("nullableObjectEnum", ""),
+            ("leadingNullObjectEnum", ""),
+            ("nestedNullableUnion", ""),
+            ("nestedNullableAnyOfUnion", ""),
+            ("nullableEnumInUnion", ""),
+            ("unionWithUnsupportedLiteral", r#""b""#),
             ("items", "[]"),
             ("nullableTags", "[]"),
             ("enumItems", "[]"),
