@@ -61,6 +61,20 @@
 			"description": "Keep the machine awake while a Turn runs. On by default on macOS, and off elsewhere.",
 			"default": null
 		},
+		"harness": {
+			"description": "Harness and Terminal child processes.",
+			"type": "object",
+			"properties": {
+				"oom_score_adj": {
+					"type": "integer",
+					"format": "uint16",
+					"minimum": 0,
+					"maximum": 1000,
+					"description": "Value to raise `oom_score_adj` to on Harness and Terminal child processes on Linux, from 0\nto 1000 (`0` disables). Steady and holders keep their own score.",
+					"default": 500
+				}
+			}
+		},
 		"terminal": {
 			"description": "Terminals.",
 			"type": "object",

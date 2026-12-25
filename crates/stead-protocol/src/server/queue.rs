@@ -15,12 +15,23 @@ use crate::stream::SubscriptionId;
 /// count for.
 const MIN_COUNTED_LEN: usize = 256;
 
+/// One item waiting in [`OutboundQueue`].
+#[derive(Debug)]
+struct Queued {
+    output: Output,
+    len: usize,
+    /// Part of a Terminal snapshot that alone exceeds the queue's limit. Dropping it on a later
+    /// overflow would loop forever while the Terminal keeps printing, so it finishes going out
+    /// and only the output behind it is dropped.
+    protected_snapshot: bool,
+}
+
 /// What the session has for its client that Steady core hasn't polled yet, in order.
 #[derive(Debug)]
 pub(super) struct OutboundQueue {
     limit: usize,
     /// Each output with the bytes it counts for.
-    outputs: VecDeque<(Output, usize)>,
+    outputs: VecDeque<Queued>,
     /// The bytes of everything in the queue.
     bytes: usize,
     /// The bytes of the answers in the queue.
@@ -50,7 +61,7 @@ impl OutboundQueue {
     /// Queues `frame`, even over the limit.
     pub(super) fn push(&mut self, frame: Frame) {
         let len = counted_len(&frame);
-        self.push_counted(frame, len);
+        self.push_counted(frame, len, false);
     }
 
     /// Queues all of `frames` if that keeps to the limit, and otherwise none of them. When
@@ -58,23 +69,41 @@ impl OutboundQueue {
     /// will never be more room.
     #[must_use]
     pub(super) fn push_if_room(&mut self, frames: Vec<Frame>) -> bool {
+        self.push_group_if_room(frames, false)
+    }
+
+    /// Like [`push_if_room`](Self::push_if_room), for a Terminal snapshot. If the snapshot alone
+    /// exceeds the limit, its frames are protected from being dropped by subsequent live output
+    /// so the client still receives a complete screen before resyncing.
+    #[must_use]
+    pub(super) fn push_snapshot_if_room(&mut self, frames: Vec<Frame>) -> bool {
+        self.push_group_if_room(frames, true)
+    }
+
+    fn push_group_if_room(&mut self, frames: Vec<Frame>, is_terminal_snapshot: bool) -> bool {
         let lens: Vec<usize> = frames.iter().map(counted_len).collect();
-        if self.bytes > self.answer_bytes && self.bytes + lens.iter().sum::<usize>() > self.limit {
+        let total: usize = lens.iter().sum();
+        if self.bytes > self.answer_bytes && self.bytes + total > self.limit {
             return false;
         }
+        let protected = is_terminal_snapshot && total > self.limit;
         for (frame, len) in frames.into_iter().zip(lens) {
-            self.push_counted(frame, len);
+            self.push_counted(frame, len, protected);
         }
         true
     }
 
     /// Queues the end of the connection.
     pub(super) fn close(&mut self) {
-        self.outputs.push_back((Output::Close, 0));
+        self.outputs.push_back(Queued {
+            output: Output::Close,
+            len: 0,
+            protected_snapshot: false,
+        });
     }
 
     pub(super) fn pop(&mut self) -> Option<Output> {
-        let (output, len) = self.outputs.pop_front()?;
+        let Queued { output, len, .. } = self.outputs.pop_front()?;
         self.bytes -= len;
         if is_answer(&output) {
             self.answer_bytes -= len;
@@ -82,11 +111,16 @@ impl OutboundQueue {
         Some(output)
     }
 
-    /// Drops the snapshots and output queued for the Terminal attached as `subscription_id`. The
-    /// answer to its attach stays, because the client can't make sense of a resync before it.
+    /// Drops the unprotected snapshots and output queued for the Terminal attached as
+    /// `subscription_id`. The answer to its attach stays, because the client can't make sense of a
+    /// resync before it, and an in-flight snapshot that alone exceeded the queue limit stays so it
+    /// can finish before the follow-up resync.
     pub(super) fn drop_terminal_output(&mut self, subscription_id: SubscriptionId) {
-        self.outputs.retain(|(output, len)| {
-            let dropped = match output {
+        self.outputs.retain(|queued| {
+            if queued.protected_snapshot {
+                return true;
+            }
+            let dropped = match &queued.output {
                 Output::Send(Frame::Stream { stream_id, .. }) => *stream_id == subscription_id,
                 Output::Send(Frame::Control(ControlFrame::TerminalResync(resync))) => {
                     resync.subscription_id == subscription_id
@@ -94,19 +128,23 @@ impl OutboundQueue {
                 Output::Send(Frame::Control(_)) | Output::Close => false,
             };
             if dropped {
-                self.bytes -= len;
+                self.bytes -= queued.len;
             }
             !dropped
         });
     }
 
-    fn push_counted(&mut self, frame: Frame, len: usize) {
+    fn push_counted(&mut self, frame: Frame, len: usize, protected_snapshot: bool) {
         let output = Output::Send(frame);
         self.bytes += len;
         if is_answer(&output) {
             self.answer_bytes += len;
         }
-        self.outputs.push_back((output, len));
+        self.outputs.push_back(Queued {
+            output,
+            len,
+            protected_snapshot,
+        });
     }
 }
 

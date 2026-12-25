@@ -24,7 +24,7 @@ use super::replacement::RunsWith;
 use super::runner::{Error, Process};
 use super::{Context, ingest};
 use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, SessionStart};
-use crate::database::holders::{self, Holder, HolderKind, HolderState};
+use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use crate::database::{outbox, thread_log, threads, untested_notices};
 use crate::profile::{ContinuationKey, Profiles};
 use crate::settings::atomic;
@@ -87,7 +87,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         let holder = Holder {
             id: holder_id.clone(),
             kind: HolderKind::Pipe,
-            thread_id: thread_id.clone(),
+            owner: HolderOwner::Thread(thread_id.clone()),
             paths: paths.clone(),
             pid: None,
             protocol_version: None,
@@ -367,7 +367,17 @@ fn prepare(
         for file in std::mem::take(&mut launch.state_files) {
             stage(&context.paths.state, &file)?;
         }
-        Ok((adapter, spawn_spec(launch, home_dir.as_deref())?, opening))
+        let oom_score_adj = context
+            .profiles
+            .settings
+            .current()
+            .get::<crate::settings::sections::Harness>()
+            .oom_score_adj;
+        let mut spawn = spawn_spec(launch, home_dir.as_deref())?;
+        if oom_score_adj > 0 {
+            spawn = spawn.oom_score_adj(i32::from(oom_score_adj));
+        }
+        Ok((adapter, spawn, opening))
     };
     Ok(build().map(|(adapter, spawn, opening)| Prepared {
         adapter,

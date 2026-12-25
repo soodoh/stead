@@ -20,7 +20,7 @@ getrandom = { version = "0.4.4", features = ["std"] }
 globset = { version = "0.4.22", default-features = false }
 libc = "0.2.192"
 # Watches `[[projects.roots]]` directories for newly created or vanished git repositories.
-notify = "8.2.2"
+notify = "9.0.1"
 # `bundled` compiles SQLite in, so Steady never depends on the host's. `backup` copies the
 # database before a migration.
 rusqlite = { version = "0.44.0", default-features = false, features = [

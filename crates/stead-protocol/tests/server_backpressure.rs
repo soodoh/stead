@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Steady, attach, drain, open_session, request, send};
+use common::{Steady, attach, drain, open_session, open_session_with_chunks, request, send};
 use stead_protocol::ControlFrame;
 use stead_protocol::codec::{Frame, ProtocolError};
 use stead_protocol::request::{
@@ -270,4 +270,65 @@ fn what_is_not_a_frame_closes_the_connection_with_the_reason() {
     session.handle_broken_frame(&error);
     send(&mut session, ControlFrame::Welcome {});
     assert_eq!(drain(&mut session), []);
+}
+
+/// A Terminal snapshot larger than the outbound queue limit must finish going out even while
+/// live output keeps arriving between polls; otherwise the View would drop it and resync forever.
+#[test]
+fn an_oversized_terminal_snapshot_finishes_despite_output_arriving_between_polls() {
+    let steady = Steady::default();
+    let payload: Vec<u8> = (0..1600).map(|i| b'a' + (i % 26) as u8).collect();
+    *steady.resync.borrow_mut() = Some(TerminalSnapshot {
+        size: TerminalSize::new(80, 24).unwrap(),
+        bytes: payload.clone(),
+    });
+    let mut session = open_session_with_chunks(steady.clone(), 256, LIMIT);
+    attach(&mut session, 1);
+    drain(&mut session);
+    let view = steady.attached.borrow()[0];
+
+    // Push the View behind so `poll_output` asks `resync_terminal_view` for the oversized snapshot.
+    session.terminal_output(view, &[b'x'; LIMIT]);
+    session.terminal_output(view, &[b'y'; LIMIT]);
+
+    // First poll triggers `resync_view` and returns the `TerminalResync` header.
+    let Some(Output::Send(Frame::Control(ControlFrame::TerminalResync(resync)))) =
+        session.poll_output()
+    else {
+        panic!("expected a terminal_resync header");
+    };
+    assert_eq!(resync.snapshot_len, payload.len() as u64);
+    let (_, renewed) = *steady.resynced.borrow().last().unwrap();
+
+    // Live output keeps arriving after every polled chunk while the oversized snapshot drains.
+    let mut received = Vec::new();
+    while received.len() < payload.len() {
+        session.terminal_output(renewed, b"printing");
+        let output = session
+            .poll_output()
+            .expect("remaining snapshot chunks must stay queued");
+        match output {
+            Output::Send(Frame::Stream {
+                stream_id: 1,
+                bytes,
+            }) => {
+                received.extend_from_slice(&bytes);
+            }
+            other => panic!("oversized snapshot was interrupted before completing: {other:?}"),
+        }
+    }
+    assert_eq!(received, payload);
+
+    // Output was dropped while the oversized snapshot drained, so once the queue empties the
+    // session schedules a fresh resync.
+    let next = session.poll_output();
+    assert!(
+        matches!(
+            next,
+            Some(Output::Send(Frame::Control(ControlFrame::TerminalResync(
+                _
+            ))))
+        ),
+        "expected follow-up resync after dropped output, got {next:?}"
+    );
 }

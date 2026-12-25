@@ -10,9 +10,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stead_daemon::settings::sections::{
-    AgyAuth, AnsiColor, Archive, DefaultModel, EnvironmentIdentity, FollowUp, Git, KeepAwake,
-    Listen, Log, LogLevel, NewWorkspace, NotificationKind, Notifications, OptionValue, Profile,
-    ProfileUsage, ProjectClones, ProjectRoots, Refine, SecretReference, SecretValue, Span,
+    AgyAuth, AnsiColor, Archive, DefaultModel, EnvironmentIdentity, FollowUp, Git, Harness,
+    KeepAwake, Listen, Log, LogLevel, NewWorkspace, NotificationKind, Notifications, OptionValue,
+    Profile, ProfileUsage, ProjectClones, ProjectRoots, Refine, SecretReference, SecretValue, Span,
     Terminal, TextGeneration, Threads, Titles, Usage, Web, WebhookFormat, Worktree,
 };
 use stead_daemon::settings::{Registry, Section, Settings, SettingsError, registry};
@@ -50,6 +50,7 @@ fn an_empty_file_gives_every_default() {
     let settings = load("");
     assert_eq!(warnings(&settings), [""; 0]);
     assert_eq!(settings.get::<Log>().level, LogLevel::Info);
+    assert_eq!(settings.get::<Harness>().oom_score_adj, 500);
     assert_eq!(settings.get::<Listen>().listen.address, None);
     assert_eq!(
         settings.get::<Git>().fetch_interval.0,
@@ -161,6 +162,9 @@ fn the_settings_of_the_environment_are_read() {
         [web]
         allowed_origins = ["https://stead.example"]
 
+        [harness]
+        oom_score_adj = 750
+
         [terminal]
         shell = "/bin/fish"
 
@@ -202,6 +206,7 @@ fn the_settings_of_the_environment_are_read() {
     assert_eq!(environment.icon.as_deref(), Some("D"));
     let origins = &settings.get::<Web>().allowed_origins;
     assert_eq!(origins, &["https://stead.example"]);
+    assert_eq!(settings.get::<Harness>().oom_score_adj, 750);
     let shell = settings.get::<Terminal>().shell.as_deref();
     assert_eq!(shell, Some("/bin/fish"));
     let clone_dir = settings.get::<ProjectClones>().clone_dir.as_deref();
@@ -509,6 +514,12 @@ fn a_mistake_anywhere_refuses_the_whole_file_and_says_where_it_is() {
             "projects.\"/a\".log.level = \"loud\"",
             "unknown variant `loud`",
         ),
+        (
+            2,
+            "[harness]\noom_score_adj = 1001",
+            "from 0 to 1000, not 1001",
+        ),
+        (2, "[harness]\noom_score_adj = -1", "from 0 to 1000, not -1"),
         (
             2,
             "archive.after_days = 1\nsettle.after_days = \"x\"",

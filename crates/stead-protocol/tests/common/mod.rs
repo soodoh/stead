@@ -232,6 +232,15 @@ pub fn drain(session: &mut ServerSession<Steady>) -> Vec<Output> {
 
 /// A session past the handshake, whose queue takes `outbound_queue_bytes`.
 pub fn open_session(steady: Steady, outbound_queue_bytes: usize) -> ServerSession<Steady> {
+    open_session_with_chunks(steady, DEFAULT_SNAPSHOT_CHUNK_BYTES, outbound_queue_bytes)
+}
+
+/// A session past the handshake, with explicit chunk and outbound queue budgets.
+pub fn open_session_with_chunks(
+    steady: Steady,
+    snapshot_chunk_bytes: usize,
+    outbound_queue_bytes: usize,
+) -> ServerSession<Steady> {
     let build = Build {
         version: "0.1.0".to_owned(),
         git_sha: "64e27120f2dfc4734c4b01a32f7f2ed8be3ed9be".to_owned(),
@@ -241,7 +250,7 @@ pub fn open_session(steady: Steady, outbound_queue_bytes: usize) -> ServerSessio
         build: build.clone(),
         capabilities: Capabilities::new(),
         listener: Listener::Local,
-        snapshot_chunk_bytes: DEFAULT_SNAPSHOT_CHUNK_BYTES,
+        snapshot_chunk_bytes,
         outbound_queue_bytes,
     };
     let mut session = ServerSession::new(config, Nonce::from_bytes([0; Nonce::LEN]), steady);

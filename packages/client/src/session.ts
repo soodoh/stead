@@ -374,6 +374,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "unsubscribe":
 		case "thread_log_page":
 		case "terminal_resize":
+		case "terminal_palette":
 		case "thread_list":
 		case "settings_schema":
 		case "settings_text":
@@ -406,6 +407,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "project_move":
 		case "project_remove":
 		case "project_delete":
+		case "terminal_restart":
 		case "steady_restart":
 			return true;
 		default: {

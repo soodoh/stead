@@ -26,7 +26,7 @@ use stead_vt::{Emulator, Event};
 
 use crate::pipe::{Shared, set_cloexec, set_nonblocking};
 use crate::process;
-use crate::protocol::{PtySize, TerminalReport};
+use crate::protocol::{Palette, PtySize, TerminalReport};
 use crate::spool::CommandId;
 use crate::state::{HolderState, Input, Step, TerminalWork};
 
@@ -153,6 +153,7 @@ fn erase_whole_characters(slave: &OwnedFd) {
 pub(crate) fn start(
     pty: Pty,
     wakeup_rx: OwnedFd,
+    initial_palette: Option<Box<Palette>>,
     shared: &Arc<Shared>,
 ) -> io::Result<impl FnOnce() + Send + use<>> {
     let (progress, wait) = mpsc::channel();
@@ -165,6 +166,9 @@ pub(crate) fn start(
                 return;
             };
             emulator.set_query_replies(true);
+            if let Some(palette) = initial_palette {
+                let _ = emulator.set_palette(&palette);
+            }
             let _ = progress.send(());
             TerminalThread {
                 shared,

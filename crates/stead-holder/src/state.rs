@@ -216,7 +216,7 @@ impl<C> HolderState<C> {
             ClientMessage::Signal { signal } if self.child_running => Received::Signal(signal),
             ClientMessage::Signal { .. } => Received::Continue,
             ClientMessage::LinkReply { link, bytes } => return self.relay_reply(link, bytes),
-            ClientMessage::Attach
+            ClientMessage::Attach { .. }
             | ClientMessage::Resize { .. }
             | ClientMessage::SetPalette { .. } => self.terminal_message(message),
             // A second Hello, or a link shim's frame.
