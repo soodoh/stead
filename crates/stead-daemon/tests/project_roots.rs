@@ -312,20 +312,22 @@ fn next_project_change(client: &Client) -> IndexChange {
     }
 }
 
-#[test]
-fn watch_overflow_and_errors_trigger_full_rescan_and_rebuild_watches() {
-    let tree = TempTree::new();
-    let root = tree.mkdir("root");
-    let initial = tree.init_repo("root/initial");
-    let plain = tree.mkdir("root/plain");
+/// Harness wrapping a [`Monitor`] backed by [`RecordingWatcher`] for deterministic event injection.
+struct RecordingMonitor {
+    _monitor: Monitor,
+    inject_tx: mpsc::Sender<notify::Result<Event>>,
+    _settings_watcher: SettingsWatcher,
+    database: Arc<Database>,
+    watched: Arc<Mutex<Vec<PathBuf>>>,
+    unwatched: Arc<Mutex<Vec<PathBuf>>>,
+    _home: Home,
+}
 
+fn start_recording_monitor(settings_text: &str) -> RecordingMonitor {
     let home = Home::new();
     let paths = home.paths();
     paths.prepare().unwrap();
-    write_settings(
-        &home,
-        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root),
-    );
+    write_settings(&home, settings_text);
 
     let database = Arc::new(
         Database::open(
@@ -356,7 +358,7 @@ fn watch_overflow_and_errors_trigger_full_rescan_and_rebuild_watches() {
     let unwatched_ref = Arc::clone(&unwatched);
     let (inject_tx, inject_rx) = mpsc::channel::<notify::Result<Event>>();
 
-    let _monitor = Monitor::start_with_watcher(
+    let monitor = Monitor::start_with_watcher(
         Arc::clone(&database),
         clock,
         profiles,
@@ -375,6 +377,33 @@ fn watch_overflow_and_errors_trigger_full_rescan_and_rebuild_watches() {
         },
     )
     .unwrap();
+
+    RecordingMonitor {
+        _monitor: monitor,
+        inject_tx,
+        _settings_watcher: settings_watcher,
+        database,
+        watched,
+        unwatched,
+        _home: home,
+    }
+}
+
+#[test]
+fn watch_overflow_and_errors_trigger_full_rescan_and_rebuild_watches() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("root");
+    let initial = tree.init_repo("root/initial");
+    let plain = tree.mkdir("root/plain");
+
+    let harness = start_recording_monitor(&format!(
+        "[[projects.roots]]\npath = {:?}\ndepth = 2\n",
+        root
+    ));
+    let database = &harness.database;
+    let watched = &harness.watched;
+    let unwatched = &harness.unwatched;
+    let inject_tx = &harness.inject_tx;
 
     // Initial synchronous scan discovered `initial` and watched `root` + `plain`, not `initial`.
     let initial_projects = database.read(db_projects::all).unwrap();
@@ -927,64 +956,17 @@ fn incomplete_git_dir_inside_ancestor_repo_retries_until_git_init_finishes() {
 fn continuous_watch_event_burst_flushes_at_max_debounce_without_starving() {
     let tree = TempTree::new();
     let root = tree.mkdir("root");
-
-    let home = Home::new();
-    let paths = home.paths();
-    paths.prepare().unwrap();
-    write_settings(
-        &home,
-        &format!("[[projects.roots]]\npath = {:?}\ndepth = 1\n", root),
-    );
-
-    let database = Arc::new(
-        Database::open(
-            &paths.database(),
-            &paths.progress_note(),
-            MIGRATIONS,
-            Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
-            |_| (),
-        )
-        .unwrap(),
-    );
-    let settings_files = Arc::new(SettingsFiles::new(
-        paths.settings(),
-        paths.secrets(),
-        settings::registry(),
+    let harness = start_recording_monitor(&format!(
+        "[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+        root
     ));
-    let settings_watcher = SettingsWatcher::start(Arc::clone(&settings_files), |_| ()).unwrap();
-    let profiles = ProfileSource {
-        settings: settings_watcher.settings().clone(),
-        files: Arc::clone(&settings_files),
-        variables: home.variables(),
-    };
-    let clock = home.options().clock;
-
-    let (inject_tx, inject_rx) = mpsc::channel::<notify::Result<Event>>();
-    let _monitor = Monitor::start_with_watcher(
-        Arc::clone(&database),
-        clock,
-        profiles,
-        settings_watcher.reloader(),
-        Arc::default(),
-        move |mut handler| {
-            thread::spawn(move || {
-                while let Ok(event) = inject_rx.recv() {
-                    handler(event);
-                }
-            });
-            Ok(RecordingWatcher {
-                watched: Arc::default(),
-                unwatched: Arc::default(),
-            })
-        },
-    )
-    .unwrap();
 
     // Create a repo silently, then continuously flood non-access watch events faster than the
     // 100 ms trailing debounce; MAX_WATCH_DEBOUNCE (500 ms) must still flush and discover it.
     let created = tree.init_repo("root/during-flood");
     let flooding = Arc::new(AtomicBool::new(true));
     let keep_flooding = Arc::clone(&flooding);
+    let inject_tx = harness.inject_tx.clone();
     let flooder = thread::spawn(move || {
         while keep_flooding.load(Ordering::Relaxed) {
             if inject_tx
@@ -998,7 +980,8 @@ fn continuous_watch_event_burst_flushes_at_max_debounce_without_starving() {
     });
 
     let found = wait_for("repo discovered despite continuous watch burst", || {
-        database
+        harness
+            .database
             .read(|c| db_projects::by_path(c, created.to_str().unwrap()))
             .unwrap()
     });
@@ -1144,6 +1127,187 @@ fn removing_missing_project_under_deleted_symlinked_root_still_excludes_it() {
     let _recreated_b = tree.init_repo("volume/code/app-b");
     let fresh = tree.init_repo("real-parent/code/fresh");
     wait_for("fresh repo under recreated root to be discovered", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.path == fresh.to_str().unwrap())
+    });
+    let final_projects = list_projects(&client);
+    assert_eq!(final_projects.len(), 1);
+    assert_eq!(final_projects[0].path, fresh.to_str().unwrap());
+}
+
+#[test]
+fn removing_project_under_symlink_dotdot_root_excludes_it_while_present_and_missing() {
+    let tree = TempTree::new();
+
+    // Configured root uses `..` after a symlink: `/home/user/sub-link/../code` -> `/real/a/code`.
+    let real_sub = tree.mkdir("real/a/sub");
+    let real_code = tree.mkdir("real/a/code");
+    let repo_present = tree.init_repo("real/a/code/app-present");
+    let repo_missing = tree.init_repo("real/a/code/app-missing");
+    let home_user = tree.mkdir("home/user");
+    let sub_link = home_user.join("sub-link");
+    symlink(&real_sub, &sub_link).unwrap();
+    let configured_root = sub_link.join("../code");
+
+    let home = Home::new();
+    write_settings(
+        &home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            configured_root
+        ),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    let projects = list_projects(&client);
+    assert_eq!(projects.len(), 2);
+    let present = projects
+        .iter()
+        .find(|p| p.path == repo_present.to_str().unwrap())
+        .unwrap()
+        .clone();
+    let missing = projects
+        .iter()
+        .find(|p| p.path == repo_missing.to_str().unwrap())
+        .unwrap()
+        .clone();
+
+    // Removing while the root still exists must expand `sub-link` before `..` and write exclude.
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: present.id,
+                force: false,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    let text = fs::read_to_string(home.paths().settings()).unwrap();
+    assert!(text.contains("exclude = [\"app-present\"]"), "{text}");
+
+    // Removing after `/real/a/code` is deleted must still resolve `<symlink>/..` and append exclude.
+    fs::remove_dir_all(&real_code).unwrap();
+    wait_for("remaining Project to become missing", || {
+        let all = list_projects(&client);
+        (all.len() == 1 && all[0].id == missing.id && all[0].missing).then_some(())
+    });
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: missing.id,
+                force: false,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    let text = fs::read_to_string(home.paths().settings()).unwrap();
+    assert!(
+        text.contains("exclude = [\"app-present\", \"app-missing\"]"),
+        "{text}"
+    );
+
+    // Recreate the root with both excluded repos and a fresh sibling: only `fresh` is discovered.
+    let _recreated_present = tree.init_repo("real/a/code/app-present");
+    let _recreated_missing = tree.init_repo("real/a/code/app-missing");
+    let fresh = tree.init_repo("real/a/code/fresh");
+    wait_for("fresh repo under recreated <symlink>/.. root", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.path == fresh.to_str().unwrap())
+    });
+    let final_projects = list_projects(&client);
+    assert_eq!(final_projects.len(), 1);
+    assert_eq!(final_projects[0].path, fresh.to_str().unwrap());
+}
+
+#[test]
+fn removing_missing_project_under_dangling_relative_and_dotdot_target_symlinks_excludes_it() {
+    let tree = TempTree::new();
+    let home_user = tree.mkdir("home/user");
+
+    // Case A: dangling relative `../code` symlink under a symlinked parent.
+    let volume_links = tree.mkdir("Volumes/Work/links");
+    let volume_code = tree.mkdir("Volumes/Work/code");
+    let repo_rel = tree.init_repo("Volumes/Work/code/app-rel");
+    let links_alias = home_user.join("links");
+    symlink(&volume_links, &links_alias).unwrap();
+    symlink("../code", volume_links.join("code-link")).unwrap();
+    let configured_rel = links_alias.join("code-link");
+
+    // Case B: dangling symlink whose target itself contains `<symlink>/..`.
+    let real_sub = tree.mkdir("real/a/sub");
+    let real_code = tree.mkdir("real/a/code");
+    let repo_target = tree.init_repo("real/a/code/app-target");
+    let sub_link = home_user.join("sub-link");
+    symlink(&real_sub, &sub_link).unwrap();
+    let code_link = home_user.join("code-link");
+    symlink(sub_link.join("../code"), &code_link).unwrap();
+
+    let home = Home::new();
+    write_settings(
+        &home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 1\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            configured_rel, code_link
+        ),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    let projects = list_projects(&client);
+    assert_eq!(projects.len(), 2);
+    let proj_rel = projects
+        .iter()
+        .find(|p| p.path == repo_rel.to_str().unwrap())
+        .unwrap()
+        .clone();
+    let proj_target = projects
+        .iter()
+        .find(|p| p.path == repo_target.to_str().unwrap())
+        .unwrap()
+        .clone();
+
+    // Delete both target roots so both Projects become missing and both root symlinks dangle.
+    fs::remove_dir_all(&volume_code).unwrap();
+    fs::remove_dir_all(&real_code).unwrap();
+    wait_for("both Projects to become missing", || {
+        let all = list_projects(&client);
+        (all.len() == 2 && all.iter().all(|p| p.missing)).then_some(())
+    });
+
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: proj_rel.id,
+                force: false,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: proj_target.id,
+                force: false,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    let text = fs::read_to_string(home.paths().settings()).unwrap();
+    assert!(text.contains("exclude = [\"app-rel\"]"), "{text}");
+    assert!(text.contains("exclude = [\"app-target\"]"), "{text}");
+
+    // Recreate both target roots: excluded repos stay excluded while a new sibling is discovered.
+    let _recreated_rel = tree.init_repo("Volumes/Work/code/app-rel");
+    let _recreated_target = tree.init_repo("real/a/code/app-target");
+    let fresh = tree.init_repo("Volumes/Work/code/fresh");
+    wait_for("fresh repo under remounted relative-symlink root", || {
         list_projects(&client)
             .into_iter()
             .find(|p| p.path == fresh.to_str().unwrap())

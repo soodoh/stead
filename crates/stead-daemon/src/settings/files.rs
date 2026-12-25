@@ -99,7 +99,17 @@ impl SettingsFiles {
     /// Projects.
     pub(super) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
         let projects = self.projects();
-        self.registry.load(text, &projects)
+        self.load_with_projects(text, &projects)
+    }
+
+    /// Loads `text` as this Steady's `steady.toml`, matching overrides against a caller-supplied
+    /// snapshot of Steady's known Projects.
+    pub(super) fn load_with_projects(
+        &self,
+        text: &str,
+        projects: &BTreeSet<String>,
+    ) -> Result<Settings, SettingsError> {
+        self.registry.load(text, projects)
     }
 
     fn read(&self) -> Result<Vec<u8>, RequestError> {

@@ -2,7 +2,7 @@
 //! repositories while applying depth bounds, `.git` directory checks, dot-directory skipping,
 //! nested-repository skipping, and relative path / glob excludes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -208,65 +208,101 @@ fn relative_path_under_dir(
     Some(segments.join("/"))
 }
 
+enum PendingComponent {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_components_front(queue: &mut VecDeque<PendingComponent>, path: &Path) {
+    let mut components: Vec<PendingComponent> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => {
+                Some(PendingComponent::Prefix(prefix.as_os_str().to_os_string()))
+            }
+            Component::RootDir => Some(PendingComponent::RootDir),
+            Component::CurDir => None,
+            Component::ParentDir => Some(PendingComponent::ParentDir),
+            Component::Normal(name) => Some(PendingComponent::Normal(name.to_os_string())),
+        })
+        .collect();
+    while let Some(component) = components.pop() {
+        queue.push_front(component);
+    }
+}
+
 /// Canonicalizes `path` even when its leaf or trailing components no longer exist on disk (for
 /// example, a deleted root under `/tmp` on macOS or a dangling symlink to an unmounted volume).
-/// Walks up to the deepest existing ancestor, follows dangling symlinks up to a bounded hop limit,
-/// canonicalizes the existing prefix, and re-appends the remaining suffix.
+/// Fast-paths existing paths with [`fs::canonicalize`] so they always match [`scan_root`]; for
+/// missing or dangling paths, resolves components left-to-right in POSIX order, expanding symlinks
+/// before applying `..` up to a bounded hop limit and appending nonexistent tails lexically.
 fn resolve_root_path(path: &Path) -> PathBuf {
     const MAX_SYMLINK_HOPS: usize = 16;
 
-    let mut current = normalize_lexical(path);
-    for _ in 0..MAX_SYMLINK_HOPS {
-        if let Ok(canonical) = fs::canonicalize(&current) {
-            return canonical;
-        }
-        let mut cursor = current.as_path();
-        let mut suffix: Vec<OsString> = Vec::new();
-        loop {
-            if let Ok(canonical) = fs::canonicalize(cursor) {
-                let mut resolved = canonical;
-                for part in suffix.into_iter().rev() {
-                    resolved.push(part);
-                }
-                return normalize_lexical(&resolved);
-            }
-            if let Ok(target) = fs::read_link(cursor) {
-                let mut next = if target.is_absolute() {
-                    target
-                } else {
-                    cursor.parent().unwrap_or(Path::new("/")).join(target)
-                };
-                for part in suffix.into_iter().rev() {
-                    next.push(part);
-                }
-                current = normalize_lexical(&next);
-                break;
-            }
-            let Some(name) = cursor.file_name() else {
-                return current;
-            };
-            suffix.push(name.to_os_string());
-            let Some(parent) = cursor.parent() else {
-                return current;
-            };
-            cursor = parent;
-        }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
     }
-    current
-}
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
+    let mut pending = VecDeque::new();
+    push_components_front(&mut pending, path);
+
+    let mut resolved = PathBuf::new();
+    let mut missing_depth = 0usize;
+    let mut hops = 0usize;
+
+    while let Some(component) = pending.pop_front() {
         match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
+            PendingComponent::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix);
+                missing_depth = 0;
             }
-            other => normalized.push(other.as_os_str()),
+            PendingComponent::RootDir => {
+                if let Some(Component::Prefix(prefix)) = resolved.components().next() {
+                    resolved = PathBuf::from(prefix.as_os_str());
+                    resolved.push(Component::RootDir.as_os_str());
+                } else {
+                    resolved = PathBuf::from(Component::RootDir.as_os_str());
+                }
+                missing_depth = 0;
+            }
+            PendingComponent::ParentDir => {
+                resolved.pop();
+                missing_depth = missing_depth.saturating_sub(1);
+            }
+            PendingComponent::Normal(name) => {
+                if missing_depth > 0 {
+                    resolved.push(name);
+                    missing_depth += 1;
+                    continue;
+                }
+                let candidate = resolved.join(&name);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if hops < MAX_SYMLINK_HOPS
+                            && let Ok(target) = fs::read_link(&candidate)
+                        {
+                            hops += 1;
+                            push_components_front(&mut pending, &target);
+                        } else {
+                            resolved = candidate;
+                            missing_depth = 1;
+                        }
+                    }
+                    Ok(_) => {
+                        resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
+                    }
+                    Err(_) => {
+                        resolved = candidate;
+                        missing_depth = 1;
+                    }
+                }
+            }
         }
     }
-    normalized
+
+    resolved
 }
 
 fn walk_dir(
@@ -707,5 +743,119 @@ impl<W: Watcher> WatchState<W> {
             self.settings_reloader.reload();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "sr-unit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(fs::canonicalize(&dir).unwrap())
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+
+        fn mkdir(&self, rel: &str) -> PathBuf {
+            let dir = self.path(rel);
+            fs::create_dir_all(&dir).unwrap();
+            fs::canonicalize(&dir).unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_root_path_expands_symlinks_before_parent_dir_for_existing_and_missing_paths() {
+        let scratch = Scratch::new();
+        let real_sub = scratch.mkdir("real/a/sub");
+        let real_code = scratch.mkdir("real/a/code");
+        let user = scratch.mkdir("home/user");
+        let sub_link = user.join("sub-link");
+        symlink(&real_sub, &sub_link).unwrap();
+
+        let configured = sub_link.join("../code");
+
+        // Case 1: existing `<symlink>/..` root matches `fs::canonicalize` and `CompiledRoots`.
+        assert_eq!(resolve_root_path(&configured), real_code);
+        let root = ProjectRoot {
+            path: configured.to_str().unwrap().to_owned(),
+            depth: 1,
+            exclude: Vec::new(),
+        };
+        let variables: Variables = Arc::new(|_| None);
+        let compiled = CompiledRoots::new(&[root], &variables);
+        let repo_path = real_code.join("app");
+        assert!(compiled.includes(repo_path.to_str().unwrap()));
+
+        // Case 2: deleted leaf after `<symlink>/..` resolves to the same canonical root.
+        fs::remove_dir(&real_code).unwrap();
+        assert_eq!(resolve_root_path(&configured), real_code);
+
+        // Even when the symlink target itself is also gone, `<dangling-symlink>/..` expands first.
+        fs::remove_dir(&real_sub).unwrap();
+        assert_eq!(resolve_root_path(&configured), real_code);
+    }
+
+    #[test]
+    fn resolve_root_path_handles_dangling_relative_parent_and_target_dotdot_symlinks() {
+        let scratch = Scratch::new();
+
+        // Case 3: dangling relative `../code` symlink reached through a symlinked parent.
+        let volume_links = scratch.mkdir("Volumes/Work/links");
+        let volume_code = scratch.mkdir("Volumes/Work/code");
+        let home_user = scratch.mkdir("home/user");
+        let links_alias = home_user.join("links");
+        symlink(&volume_links, &links_alias).unwrap();
+        symlink("../code", volume_links.join("code-link")).unwrap();
+        let configured_rel = links_alias.join("code-link");
+        assert_eq!(resolve_root_path(&configured_rel), volume_code);
+
+        fs::remove_dir(&volume_code).unwrap();
+        assert_eq!(resolve_root_path(&configured_rel), volume_code);
+
+        // Case 4: dangling symlink whose target itself contains `<symlink>/..`.
+        let real_sub = scratch.mkdir("real/a/sub");
+        let real_code = scratch.mkdir("real/a/code");
+        let sub_link = home_user.join("sub-link");
+        symlink(&real_sub, &sub_link).unwrap();
+        let code_link = home_user.join("code-link");
+        symlink(sub_link.join("../code"), &code_link).unwrap();
+        assert_eq!(resolve_root_path(&code_link), real_code);
+
+        fs::remove_dir(&real_code).unwrap();
+        assert_eq!(resolve_root_path(&code_link), real_code);
+    }
+
+    #[test]
+    fn resolve_root_path_terminates_on_symlink_cycles() {
+        let scratch = Scratch::new();
+        let a = scratch.path("a");
+        let b = scratch.path("b");
+        symlink(&b, &a).unwrap();
+        symlink(&a, &b).unwrap();
+
+        let resolved = resolve_root_path(&a.join("code"));
+        assert!(resolved.ends_with("code"), "{}", resolved.display());
     }
 }
