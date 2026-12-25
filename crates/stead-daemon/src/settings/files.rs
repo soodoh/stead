@@ -11,6 +11,7 @@ use stead_protocol::request::{ErrorCode, RequestError};
 use stead_protocol::settings::{MAX_SETTINGS_LEN, SettingsEdit, SettingsRevision};
 
 use super::atomic::{self, Access};
+use super::edit::RootExclusion;
 use super::secrets::{ExtractedSecrets, SecretStore};
 use super::{Registry, Settings, SettingsError};
 
@@ -98,7 +99,17 @@ impl SettingsFiles {
     /// Projects.
     pub(super) fn load(&self, text: &str) -> Result<Settings, SettingsError> {
         let projects = self.projects();
-        self.registry.load(text, &projects)
+        self.load_with_projects(text, &projects)
+    }
+
+    /// Loads `text` as this Steady's `steady.toml`, matching overrides against a caller-supplied
+    /// snapshot of Steady's known Projects.
+    pub(super) fn load_with_projects(
+        &self,
+        text: &str,
+        projects: &BTreeSet<String>,
+    ) -> Result<Settings, SettingsError> {
+        self.registry.load(text, projects)
     }
 
     fn read(&self) -> Result<Vec<u8>, RequestError> {
@@ -116,6 +127,11 @@ pub struct Changing<'a> {
 }
 
 impl Changing<'_> {
+    /// The underlying settings files, for callers already holding this lock.
+    pub(super) fn files(&self) -> &SettingsFiles {
+        self.files
+    }
+
     /// Makes `edits` to `steady.toml`, all or none. It writes only if the file is still at
     /// `base`, and only if the result is good. Returns the revision that the file is at then.
     pub fn edit(
@@ -123,12 +139,8 @@ impl Changing<'_> {
         base: &SettingsRevision,
         edits: &[SettingsEdit],
     ) -> Result<SettingsRevision, RequestError> {
-        let old = self.read_at(base)?;
-        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
-            code: ErrorCode::InvalidSettings,
-            message: error.to_string(),
-        })?;
-        let new = self.files.registry.edit(text, edits)?;
+        let (old, text) = self.read_text_at(base)?;
+        let new = self.files.registry.edit(&text, edits)?;
         self.write(&old, new)
     }
 
@@ -151,12 +163,22 @@ impl Changing<'_> {
         from: &str,
         to: &str,
     ) -> Result<Option<SettingsRevision>, RequestError> {
-        let old = self.read_at(base)?;
-        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
-            code: ErrorCode::InvalidSettings,
-            message: error.to_string(),
-        })?;
-        let Some(new) = self.files.registry.rename_project(text, from, to)? else {
+        let (old, text) = self.read_text_at(base)?;
+        let Some(new) = self.files.registry.rename_project(&text, from, to)? else {
+            return Ok(None);
+        };
+        self.write(&old, new).map(Some)
+    }
+
+    /// Appends each [`RootExclusion`] to the matching `[[projects.roots]]` entry in `steady.toml`
+    /// via compare-and-swap. Returns `Ok(None)` without touching the file when no edit is needed.
+    pub fn exclude_in_roots(
+        &self,
+        base: &SettingsRevision,
+        exclusions: &[RootExclusion],
+    ) -> Result<Option<SettingsRevision>, RequestError> {
+        let (old, text) = self.read_text_at(base)?;
+        let Some(new) = self.files.registry.exclude_in_roots(&text, exclusions)? else {
             return Ok(None);
         };
         self.write(&old, new).map(Some)
@@ -190,6 +212,17 @@ impl Changing<'_> {
             return Err(conflict());
         }
         Ok(old)
+    }
+
+    fn read_text_at(&self, base: &SettingsRevision) -> Result<(Vec<u8>, String), RequestError> {
+        let old = self.read_at(base)?;
+        let text = std::str::from_utf8(&old)
+            .map_err(|error| RequestError {
+                code: ErrorCode::InvalidSettings,
+                message: error.to_string(),
+            })?
+            .to_owned();
+        Ok((old, text))
     }
 
     /// Makes `new` the file in place of `old`, if it is good.
