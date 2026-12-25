@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn every_catalogue_acp_harness_activates_on_path_with_its_own_continuation_key() {
-        let agents = [
+        let harnesses = [
             ("gemini", "gemini", &["--acp"][..], None),
             ("opencode", "opencode", &["acp"][..], None),
             ("copilot", "copilot", &["--acp"][..], None),
@@ -698,13 +698,13 @@ mod tests {
         let scratch = Scratch::new();
         assert!(slugs(&scratch.profiles("")).is_empty());
 
-        for (_, binary, _, _) in agents {
+        for (_, binary, _, _) in harnesses {
             scratch.install(binary);
         }
         let profiles = scratch.profiles("");
         let offered = slugs(&profiles);
         let mut keys = Vec::new();
-        for (id, binary, args, env) in agents {
+        for (id, binary, args, env) in harnesses {
             assert!(offered.contains(&id.to_owned()), "missing {id}");
             let profile = profiles.offered(id).unwrap();
             let launch = profiles.resolve(&profile).unwrap();

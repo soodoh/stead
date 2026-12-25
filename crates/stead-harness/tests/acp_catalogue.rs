@@ -12,8 +12,8 @@ type ExpectedAcp<'a> = (
     Option<HomeDir>,
 );
 
-/// The 15 ACP agents required by the catalogue, with launch args verified against each agent's
-/// docs or the ACP registry.
+/// The 15 ACP Harnesses required by the catalogue, with launch args verified against each
+/// Harness's docs or the ACP registry.
 const EXPECTED_ACP_ENTRIES: &[ExpectedAcp<'_>] = &[
     ("gemini", "gemini", &["--acp"], &[], None),
     (
@@ -81,7 +81,7 @@ const EXPECTED_ACP_ENTRIES: &[ExpectedAcp<'_>] = &[
 ];
 
 #[test]
-fn catalogue_defines_every_expected_acp_agent_with_distinct_id() {
+fn catalogue_defines_every_expected_acp_harness_with_distinct_id() {
     for (id, binary, args, env, home) in EXPECTED_ACP_ENTRIES {
         let entry =
             catalogue::harness(id).unwrap_or_else(|| panic!("missing catalogue entry {id}"));

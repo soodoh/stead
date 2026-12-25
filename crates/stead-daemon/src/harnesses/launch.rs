@@ -91,17 +91,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             for input in &opening.inputs {
                 outbox::record_input(tx, &thread_id, input)?;
             }
-            let mut events = opening.events;
-            if let Some(notice) = untested_notices::take(
-                tx,
-                &profile_slug,
-                harness.id,
-                harness.name,
-                &tested_versions,
-            )? {
-                events.insert(0, notice);
-            }
-            ingest::record_events(tx, &thread_id, &events, opening.saves_session, now)?;
+            ingest::record_events(tx, &thread_id, &opening.events, opening.saves_session, now)?;
             Ok(())
         }
     })?;
@@ -111,7 +101,16 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
     match spawn_detached(&request) {
         Ok(spawned) => {
             tracing::info!(%thread_id, %holder_id, pid = spawned.pid, "started a Harness");
-            database.write(move |tx| holders::started(tx, &holder_id, spawned.pid))?;
+            let thread_id = thread_id.clone();
+            database.write(move |tx| {
+                holders::started(tx, &holder_id, spawned.pid)?;
+                if let Some(notice) =
+                    untested_notices::take(tx, &profile_slug, harness, &tested_versions)?
+                {
+                    ingest::record_events(tx, &thread_id, &[notice], false, now)?;
+                }
+                Ok(())
+            })?;
             Ok(Some(process))
         }
         Err(error) => give_up(context, thread_id, Some(holder_id), &error),

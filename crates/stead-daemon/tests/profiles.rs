@@ -855,6 +855,9 @@ fn acp_agent(loads: bool) -> String {
     .join("\n")
 }
 
+const UNTESTED_GEMINI: &str =
+    "notice: Stead wasn't tested with Gemini CLI. It still runs, but some things may not work.";
+
 #[test]
 fn a_message_that_an_agent_never_got_goes_to_its_next_process() {
     let home = Home::new();
@@ -867,12 +870,10 @@ fn a_message_that_an_agent_never_got_goes_to_its_next_process() {
     });
     // The adapter keeps the message until the session is open, which it never is.
     agent.script(&acp_agent(true));
-    let untested =
-        "notice: Stead wasn't tested with Gemini CLI. It still runs, but some things may not work.";
     let answered = ["user: Hi", "started", "assistant: Hello", "completed"];
     let first_answered = [
         "user: Hi",
-        untested,
+        UNTESTED_GEMINI,
         "started",
         "assistant: Hello",
         "completed",
@@ -1299,14 +1300,12 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
     wait_for_no_process(&home);
     thread.send("Again");
     let items = thread.wait_for_turns(2);
-    let untested =
-        "notice: Stead wasn't tested with Gemini CLI. It still runs, but some things may not work.";
     assert_eq!(
         shape(&items)[5..],
         [
             "profile: gemini to gemini-two (Handoff)",
             "user: Again",
-            untested,
+            UNTESTED_GEMINI,
             "started",
             "assistant: Hello",
             "completed"
@@ -1527,40 +1526,6 @@ fn switching_after_a_failed_launch_compares_with_the_old_profiles_continuation_k
     assert_eq!(claude.launches().len(), 2);
 }
 
-/// Installs a minimal POSIX shell ACP v2 agent at `<home>/bin/<name>` that answers `initialize`,
-/// `session/new`, `session/resume`, and `session/prompt`, and replies `"Hello from ACP"`.
-fn install_fake_acp(home: &Home, name: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
-    let bin = home.paths().runtime.join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let path = bin.join(name);
-    let script = r#"#!/bin/sh
-n=0
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":2,"info":{"name":"fake-acp","title":"Fake ACP","version":"1.0.0"},"capabilities":{"session":{}}}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*|*'"method":"session/resume"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-acp-1"}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      n=$((n + 1))
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-acp-1","update":{"sessionUpdate":"state_update","state":"running"}}}\n'
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"messageId":"msg-%s"}}\n' "$id" "$n"
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-acp-1","update":{"sessionUpdate":"agent_message_chunk","messageId":"reply-%s","content":{"type":"text","text":"Hello from ACP"}}}}\n' "$n"
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-acp-1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}\n'
-      ;;
-  esac
-done
-"#;
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
-
 fn warnings(items: &[Item]) -> Vec<String> {
     items
         .iter()
@@ -1577,9 +1542,9 @@ fn warnings(items: &[Item]) -> Vec<String> {
 #[test]
 fn untested_harness_notice_is_shown_once_per_profile_and_harness_while_running_normally() {
     let home = Home::new();
-    let muse = install_fake_acp(&home, "muse");
-    let custom = install_fake_acp(&home, "my-acp");
-    let gemini = install_fake_acp(&home, "gemini");
+    let muse = Scripted::install(&home, "muse", &acp_agent(true));
+    let custom = Scripted::install(&home, "my-acp", &acp_agent(true));
+    let gemini = Scripted::install(&home, "gemini", &acp_agent(true));
     configure(
         &home,
         &format!(
@@ -1599,18 +1564,17 @@ fn untested_harness_notice_is_shown_once_per_profile_and_harness_while_running_n
             [profiles.gemini]
             binary_path = "{}"
             "#,
-            muse.display(),
-            muse.display(),
-            custom.display(),
-            gemini.display(),
+            muse.path.display(),
+            muse.path.display(),
+            custom.path.display(),
+            gemini.path.display(),
         ),
     );
     let expected_muse =
         "Stead wasn't tested with Muse. It still runs, but some things may not work.";
     let expected_acp =
         "Stead wasn't tested with the ACP Harness. It still runs, but some things may not work.";
-    let expected_gemini =
-        "Stead wasn't tested with Gemini CLI. It still runs, but some things may not work.";
+    let expected_gemini = UNTESTED_GEMINI.strip_prefix("notice: ").unwrap();
 
     {
         let _steady = home.start(options(&home));
@@ -1684,8 +1648,8 @@ fn untested_harness_notice_is_shown_once_per_profile_and_harness_while_running_n
             harness = "gemini"
             binary_path = "{}"
             "#,
-            muse.display(),
-            gemini.display(),
+            muse.path.display(),
+            gemini.path.display(),
         ),
     );
     let _steady = home.start(options(&home));

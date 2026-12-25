@@ -1,31 +1,31 @@
 //! Remembers which Harness profiles have already been shown the untested-harness notice.
 
 use rusqlite::{OptionalExtension, params};
+use stead_harness::catalogue::Harness;
 use stead_harness::{Event, TestedVersionRange, UntestedHarnessNotice};
 
 use super::{WriteTx, json};
 
 const PREFIX: &str = "untested_harness_notice:";
 
-/// Returns the one-time notice for `profile` running `harness_id` (`harness_name`) when `tested`
-/// has no tested version range and this profile hasn't been shown it yet, recording that it has.
+/// Returns the one-time notice for `profile` running `harness` when `tested` has no tested
+/// version range and this profile hasn't been shown it yet, recording that it has.
 pub fn take(
     tx: &mut WriteTx<'_>,
     profile: &str,
-    harness_id: &str,
-    harness_name: &str,
+    harness: &Harness,
     tested: &TestedVersionRange,
 ) -> rusqlite::Result<Option<Event>> {
     if *tested != TestedVersionRange::Untested {
         return Ok(None);
     }
-    let key = key(profile, harness_id);
+    let key = key(profile, harness.id);
     let mut notice: UntestedHarnessNotice = tx
         .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
         .query_row([&key], |row| json::get(row, 0))
         .optional()?
         .unwrap_or_default();
-    let Some(event) = notice.check(harness_name, tested) else {
+    let Some(event) = notice.check(harness.name, tested) else {
         return Ok(None);
     };
     tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?
