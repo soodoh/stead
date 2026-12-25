@@ -236,6 +236,31 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
         }
     }
 
+    fn open_existing_session(
+        &mut self,
+        params: &Value,
+        turns: &mut VecDeque<(usize, &'a TurnSpec)>,
+        replay_if_v1: bool,
+    ) -> Result<(), RunError> {
+        self.capture_mcp_servers(params);
+        if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+            self.session_id = sid.to_owned();
+            self.active_session_id = sid.to_owned();
+        }
+        if !self.using_resume_turns
+            && self.state.next_turn == 0
+            && !self.scenario.resume_turns.is_empty()
+        {
+            let (use_resume, next_turns) = self.state.starting_turns(self.scenario, true);
+            self.using_resume_turns = use_resume;
+            *turns = next_turns;
+        }
+        if replay_if_v1 && self.version == AcpVersion::V1 {
+            self.replay_history()?;
+        }
+        Ok(())
+    }
+
     fn emit_initial_commands(&mut self) -> Result<(), RunError> {
         if !self.scenario.acp.commands.is_empty() {
             self.emit_update(json!({
@@ -314,15 +339,8 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
     }
 
     fn usage_payload(&self, spec: &TurnUsageSpec) -> Value {
-        let total = spec.total_tokens.unwrap_or(
-            spec.input_tokens
-                + spec.cache_read_tokens
-                + spec.cache_write_tokens
-                + spec.output_tokens
-                + spec.thought_tokens,
-        );
         json!({
-            "totalTokens": total,
+            "totalTokens": spec.total(),
             "inputTokens": spec.input_tokens,
             "outputTokens": spec.output_tokens,
             "thoughtTokens": spec.thought_tokens,
@@ -332,13 +350,7 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
     }
 
     fn emit_usage_updates(&mut self, spec: &TurnUsageSpec) -> Result<(), RunError> {
-        let total = spec.total_tokens.unwrap_or(
-            spec.input_tokens
-                + spec.cache_read_tokens
-                + spec.cache_write_tokens
-                + spec.output_tokens
-                + spec.thought_tokens,
-        );
+        let total = spec.total();
         let model = spec.model.as_deref().unwrap_or(&self.current_model);
         if self.version == AcpVersion::V2 {
             self.emit_update(json!({
@@ -935,6 +947,14 @@ impl<'a, W: Write, E: Write> AcpContext<'a, W, E> {
                     "stopReason": stop_reason,
                     "background": [],
                 });
+                if stop_reason == "error" {
+                    let msg = turn
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.error.as_deref())
+                        .unwrap_or("simulated ACP error");
+                    idle["error"] = json!({ "code": -32603, "message": msg });
+                }
                 if let Some(usage) = usage_opt {
                     idle["usage"] = usage;
                 }
@@ -1052,47 +1072,9 @@ where
                             }),
                         )?;
                     }
-                    Some("session/load") => {
-                        ctx.capture_mcp_servers(params);
-                        if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-                            ctx.session_id = sid.to_owned();
-                            ctx.active_session_id = sid.to_owned();
-                        }
-                        if !ctx.using_resume_turns
-                            && ctx.state.next_turn == 0
-                            && !ctx.scenario.resume_turns.is_empty()
-                        {
-                            let (use_resume, next_turns) =
-                                ctx.state.starting_turns(ctx.scenario, true);
-                            ctx.using_resume_turns = use_resume;
-                            turns = next_turns;
-                        }
-                        if ctx.version == AcpVersion::V1 {
-                            ctx.replay_history()?;
-                        }
-                        ctx.respond_result(
-                            &id,
-                            json!({
-                                "sessionId": ctx.session_id,
-                                "configOptions": ctx.config_options(),
-                            }),
-                        )?;
-                    }
-                    Some("session/resume") => {
-                        ctx.capture_mcp_servers(params);
-                        if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-                            ctx.session_id = sid.to_owned();
-                            ctx.active_session_id = sid.to_owned();
-                        }
-                        if !ctx.using_resume_turns
-                            && ctx.state.next_turn == 0
-                            && !ctx.scenario.resume_turns.is_empty()
-                        {
-                            let (use_resume, next_turns) =
-                                ctx.state.starting_turns(ctx.scenario, true);
-                            ctx.using_resume_turns = use_resume;
-                            turns = next_turns;
-                        }
+                    Some("session/load" | "session/resume") => {
+                        let is_load = entry.control_subtype.as_deref() == Some("session/load");
+                        ctx.open_existing_session(params, &mut turns, is_load)?;
                         ctx.respond_result(
                             &id,
                             json!({
@@ -1123,7 +1105,13 @@ where
                         let prompt = extract_acp_prompt_text(&entry.raw);
                         ctx.queued_prompts.push_back((id, prompt));
                     }
-                    Some("session/cancel") => {}
+                    Some("session/cancel") => {
+                        if ctx.version == AcpVersion::V2 {
+                            for (req_id, _) in std::mem::take(&mut ctx.queued_prompts) {
+                                ctx.respond_error(&req_id, -32800, "cancelled")?;
+                            }
+                        }
+                    }
                     Some(other) if !id.is_null() => {
                         ctx.respond_error(&id, -32601, format!("method not found: {other}"))?;
                     }

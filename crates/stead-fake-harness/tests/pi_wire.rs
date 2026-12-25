@@ -2,11 +2,11 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
-use support::{TempDir, bin, read_ndjson_frames};
+use support::{TempDir, bin, read_ndjson_frames, read_until};
 
 fn spawn_pi(
     args: &[&str],
@@ -23,20 +23,6 @@ fn spawn_pi(
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     (child, stdin, stdout)
-}
-
-fn read_until(stdout: &mut BufReader<ChildStdout>, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
-    let mut out = Vec::new();
-    loop {
-        let mut line = String::new();
-        assert!(stdout.read_line(&mut line).unwrap() > 0, "unexpected EOF");
-        let frame: Value = serde_json::from_str(&line).expect("valid JSON");
-        let done = pred(&frame);
-        out.push(frame);
-        if done {
-            return out;
-        }
-    }
 }
 
 fn stead_reports(frames: &[Value]) -> Vec<Value> {
@@ -74,6 +60,7 @@ fn pi_get_state_streaming_tools_and_turn_usage_follow_stead_extension_contract()
                         "input": { "command": "echo hi" }
                     },
                     { "type": "tool_output", "tool_use_id": "call_1", "delta": "hi\n" },
+                    { "type": "tool_output", "tool_use_id": "call_1", "delta": "done\n" },
                     {
                         "type": "tool_result",
                         "tool_use_id": "call_1",
@@ -159,11 +146,12 @@ fn pi_get_state_streaming_tools_and_turn_usage_follow_stead_extension_contract()
             && f["toolCallId"] == "call_1"
             && f["toolName"] == "bash"
     }));
-    assert!(
-        frames
-            .iter()
-            .any(|f| { f["type"] == "tool_execution_update" && f["toolCallId"] == "call_1" })
-    );
+    let tool_updates: Vec<&str> = frames
+        .iter()
+        .filter(|f| f["type"] == "tool_execution_update" && f["toolCallId"] == "call_1")
+        .map(|f| f["partialResult"]["content"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_updates, ["hi\n", "hi\ndone\n"]);
     assert!(frames.iter().any(|f| {
         f["type"] == "tool_execution_end" && f["toolCallId"] == "call_1" && f["isError"] == false
     }));
@@ -667,4 +655,151 @@ fn pi_fork_and_mcp_call_work_over_rpc_wire() {
     }));
     let mcp_lines = read_ndjson_frames(std::fs::File::open(&mcp_log).unwrap());
     assert!(mcp_lines.iter().any(|l| l["method"] == "tools/call"));
+}
+
+#[test]
+fn pi_questions_consume_steers_follow_up_and_steer_command_echo() {
+    let dir = TempDir::new("pi-extra-coverage");
+    let release = dir.path().join("release");
+    let scenario = json!({
+        "wire": "pi",
+        "turns": [
+            {
+                "actions": [
+                    {
+                        "type": "question",
+                        "request_id": "q-1",
+                        "tool_use_id": "call_q1",
+                        "questions": [{ "id": "1", "text": "Color?", "options": [] }]
+                    },
+                    {
+                        "type": "dialog",
+                        "method": "questions",
+                        "id": "q-2",
+                        "call_id": "call_q2",
+                        "questions": [{ "id": "1", "text": "Size?", "options": [] }]
+                    },
+                    {
+                        "type": "text_burst",
+                        "chunk_count": 2,
+                        "chunk_text": "b-",
+                        "indexed": true,
+                        "hold": { "before_chunk": 1, "until_exists": release }
+                    },
+                    { "type": "consume_steers" },
+                    { "type": "text", "chunks": ["after"] }
+                ]
+            }
+        ]
+    });
+
+    let (mut child, mut stdin, mut stdout) = spawn_pi(&[], &scenario.to_string());
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": "p1", "type": "prompt", "message": "go" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    for qid in ["q-1", "q-2"] {
+        let q = read_until(&mut stdout, |f| f["id"] == qid).pop().unwrap();
+        assert_eq!(q["method"], "input");
+        assert_eq!(q["title"], "stead:questions");
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "extension_ui_response", "id": qid, "value": "{\"type\":\"dismissed\"}" })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+
+    read_until(&mut stdout, |f| {
+        f["type"] == "message_update" && f["assistantMessageEvent"]["delta"] == "b-0"
+    });
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": "st1", "type": "steer", "message": "mid-steer" })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "id": "fu1", "type": "follow_up", "message": "after-turn" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let st_ack = read_until(&mut stdout, |f| f["id"] == "st1").pop().unwrap();
+    assert_eq!(st_ack["command"], "steer");
+    let fu_ack = read_until(&mut stdout, |f| f["id"] == "fu1").pop().unwrap();
+    assert_eq!(fu_ack["command"], "follow_up");
+
+    std::fs::write(&release, "").unwrap();
+    let settled = read_until(&mut stdout, |f| f["type"] == "agent_settled");
+    let user_texts: Vec<&str> = settled
+        .iter()
+        .filter(|f| f["type"] == "message_end" && f["message"]["role"] == "user")
+        .map(|f| f["message"]["content"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(user_texts, ["mid-steer", "after-turn"]);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_mcp_call_resolves_server_from_pi_coding_agent_dir_mcp_json() {
+    let dir = TempDir::new("pi-mcp-home");
+    let mcp_log = dir.path().join("mcp.jsonl");
+    let server_bin = support::write_fake_mcp_server(dir.path(), &mcp_log);
+    std::fs::write(
+        dir.path().join("mcp.json"),
+        serde_json::to_vec(&json!({
+            "mcpServers": {
+                "stead": { "command": server_bin, "args": [] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let scenario = json!({
+        "wire": "pi",
+        "turns": [{
+            "actions": [{
+                "type": "mcp_call",
+                "server": "stead",
+                "tool": "submit_output",
+                "call_id": "call_home_mcp",
+                "arguments": {}
+            }]
+        }]
+    });
+
+    let mut child = Command::new(bin())
+        .args(["--mode", "rpc", "--scenario-json", &scenario.to_string()])
+        .env("PI_CODING_AGENT_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "id": "p1", "type": "prompt", "message": "call" })
+        )
+        .unwrap();
+    }
+    let frames = read_ndjson_frames(child.stdout.take().unwrap());
+    assert!(child.wait().unwrap().success());
+    assert!(frames.iter().any(|f| {
+        f["type"] == "tool_execution_end"
+            && f["toolCallId"] == "call_home_mcp"
+            && f["isError"] == false
+    }));
 }

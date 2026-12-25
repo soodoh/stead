@@ -177,17 +177,14 @@ impl CliOptions {
                     ));
                 }
                 new_session_id = Some(val);
-            } else if let Some(val) = take_opt_alias(&args, &mut i, "--resume", "-r")? {
+            } else if let Some(val) = take_opt_alias(&args, &mut i, "--resume", "-r")?.or(take_opt(
+                &args,
+                &mut i,
+                "--session",
+            )?) {
                 if val.is_empty() {
                     return Err(ConfigError::InvalidArgs(
-                        "--resume requires a non-empty value".to_owned(),
-                    ));
-                }
-                resume_session_id = Some(val);
-            } else if let Some(val) = take_opt(&args, &mut i, "--session")? {
-                if val.is_empty() {
-                    return Err(ConfigError::InvalidArgs(
-                        "--session requires a non-empty value".to_owned(),
+                        "--resume/--session requires a non-empty value".to_owned(),
                     ));
                 }
                 resume_session_id = Some(val);
@@ -203,7 +200,7 @@ impl CliOptions {
                         "unsupported --input-format {val:?} (expected \"stream-json\")"
                     )));
                 }
-            } else if is_known_claude_value_flag(arg) {
+            } else if is_known_harness_value_flag(arg) {
                 if !arg.contains('=') {
                     if i + 1 >= args.len() {
                         return Err(ConfigError::InvalidArgs(format!(
@@ -212,8 +209,8 @@ impl CliOptions {
                     }
                     i += 1;
                 }
-            } else if is_known_claude_bool_flag(arg) {
-                // Accepted for drop-in compatibility when invoked as `claude`.
+            } else if is_known_harness_bool_flag(arg) {
+                // Accepted for drop-in compatibility when invoked as `claude` or `pi`.
             } else {
                 return Err(ConfigError::InvalidArgs(format!("unknown flag {arg:?}")));
             }
@@ -342,7 +339,7 @@ fn take_opt_alias(
     take_opt(args, index, short)
 }
 
-fn is_known_claude_bool_flag(arg: &str) -> bool {
+fn is_known_harness_bool_flag(arg: &str) -> bool {
     matches!(
         arg,
         "--verbose"
@@ -368,7 +365,7 @@ fn is_known_claude_bool_flag(arg: &str) -> bool {
     )
 }
 
-fn is_known_claude_value_flag(arg: &str) -> bool {
+fn is_known_harness_value_flag(arg: &str) -> bool {
     let flag = arg.split('=').next().unwrap_or(arg);
     matches!(
         flag,

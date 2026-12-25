@@ -2201,3 +2201,50 @@ fn claude_mcp_call_spawns_injected_stdio_server_and_emits_tool_frames_for_ok_and
             && l["params"]["arguments"]["value"]["outcome"] == "implemented"
     }));
 }
+
+#[test]
+fn claude_commands_action_emits_commands_changed_and_turn_usage_model_applies_to_init() {
+    let scenario_json = serde_json::to_string(&json!({
+        "turns": [{
+            "actions": [
+                {
+                    "type": "commands",
+                    "commands": [{ "name": "review", "description": "Review", "argumentHint": "" }]
+                },
+                { "type": "text", "chunks": ["hi"] },
+                {
+                    "type": "turn_usage",
+                    "model": "claude-opus-4-6",
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "context_window": 200000
+                }
+            ]
+        }]
+    }))
+    .unwrap();
+    let session_id = "15151515-1515-4151-8151-151515151515";
+    let mut child = spawn_claude_m1(session_id, &["--scenario-json", &scenario_json]);
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "user", "message": { "role": "user", "content": "Go" } })
+        )
+        .unwrap();
+    }
+    let frames = read_ndjson_frames(child.stdout.take().unwrap());
+    assert!(child.wait().unwrap().success());
+
+    let init = frames
+        .iter()
+        .find(|f| f["type"] == "system" && f["subtype"] == "init")
+        .unwrap();
+    assert_eq!(init["model"], "claude-opus-4-6");
+    assert!(frames.iter().any(|f| {
+        f["type"] == "system"
+            && f["subtype"] == "commands_changed"
+            && f["commands"][0]["name"] == "review"
+    }));
+}

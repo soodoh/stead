@@ -35,6 +35,15 @@ struct QueuedItem {
     text: String,
 }
 
+#[derive(Default)]
+struct TurnState {
+    assistant_ts: Option<i64>,
+    assistant_content: Vec<Value>,
+    tool_results: Vec<Value>,
+    pending_tool_names: BTreeMap<String, String>,
+    tool_outputs: BTreeMap<String, String>,
+}
+
 struct PiContext<'a, W, E> {
     cli: &'a CliOptions,
     env: &'a BTreeMap<String, String>,
@@ -469,7 +478,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     self.follow_up_queue.push_back(QueuedItem { text });
                 }
                 self.emit_queue_update()?;
-                self.respond_ok(&id, "prompt", Some(json!({ "disposition": "queued" })))?;
+                self.respond_ok(&id, cmd, Some(json!({ "disposition": "queued" })))?;
                 Ok(PiFlow::Continue)
             }
             Some(other) => {
@@ -708,10 +717,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
     fn run_actions(
         &mut self,
         actions: &[Action],
-        assistant_ts: &mut Option<i64>,
-        assistant_content: &mut Vec<Value>,
-        tool_results: &mut Vec<Value>,
-        pending_tool_names: &mut BTreeMap<String, String>,
+        turn: &mut TurnState,
     ) -> Result<PiFlow, RunError> {
         for action in actions {
             match self.wait_or_poll(Duration::ZERO, false)? {
@@ -738,8 +744,8 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     ..
                 } => {
                     match self.stream_text_block(
-                        assistant_ts,
-                        assistant_content,
+                        &mut turn.assistant_ts,
+                        &mut turn.assistant_content,
                         chunks.iter().map(|s| Cow::Borrowed(s.as_str())),
                         *chunk_delay_ms,
                         None,
@@ -750,8 +756,8 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 }
                 Action::TextBurst { burst, .. } => {
                     match self.stream_text_block(
-                        assistant_ts,
-                        assistant_content,
+                        &mut turn.assistant_ts,
+                        &mut turn.assistant_content,
                         burst.chunks(),
                         burst.chunk_delay_ms,
                         burst.hold.as_ref(),
@@ -765,10 +771,10 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     chunk_delay_ms,
                     ..
                 } => {
-                    if assistant_ts.is_none() {
-                        *assistant_ts = Some(self.start_assistant_message()?);
+                    if turn.assistant_ts.is_none() {
+                        turn.assistant_ts = Some(self.start_assistant_message()?);
                     }
-                    let idx = assistant_content.len();
+                    let idx = turn.assistant_content.len();
                     self.write_json(&json!({
                         "type": "message_update",
                         "assistantMessageEvent": { "type": "thinking_start", "contentIndex": idx }
@@ -797,7 +803,8 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                             "content": full,
                         }
                     }))?;
-                    assistant_content.push(json!({ "type": "thinking", "thinking": full }));
+                    turn.assistant_content
+                        .push(json!({ "type": "thinking", "thinking": full }));
                 }
                 Action::ToolUse {
                     tool_use_id,
@@ -805,10 +812,10 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     input,
                     ..
                 } => {
-                    if assistant_ts.is_none() {
-                        *assistant_ts = Some(self.start_assistant_message()?);
+                    if turn.assistant_ts.is_none() {
+                        turn.assistant_ts = Some(self.start_assistant_message()?);
                     }
-                    let idx = assistant_content.len();
+                    let idx = turn.assistant_content.len();
                     self.write_json(&json!({
                         "type": "message_update",
                         "assistantMessageEvent": {
@@ -841,11 +848,13 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                             "toolCall": call,
                         }
                     }))?;
-                    assistant_content.push(call);
-                    let msg_ts = assistant_ts.take().unwrap();
-                    let content = std::mem::take(assistant_content);
+                    turn.assistant_content.push(call);
+                    let msg_ts = turn.assistant_ts.take().unwrap();
+                    let content = std::mem::take(&mut turn.assistant_content);
                     self.end_assistant_message(msg_ts, content, "toolUse", None)?;
-                    pending_tool_names.insert(tool_use_id.clone(), name.clone());
+                    turn.pending_tool_names
+                        .insert(tool_use_id.clone(), name.clone());
+                    turn.tool_outputs.insert(tool_use_id.clone(), String::new());
                     self.write_json(&json!({
                         "type": "tool_execution_start",
                         "toolCallId": tool_use_id,
@@ -854,15 +863,19 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     }))?;
                 }
                 Action::ToolOutput { tool_use_id, delta } => {
-                    let tool_name = pending_tool_names
+                    let tool_name = turn
+                        .pending_tool_names
                         .get(tool_use_id)
                         .map(String::as_str)
                         .unwrap_or("tool");
+                    // pi emits cumulative tool output in `partialResult`, not just the latest delta.
+                    let cumulative = turn.tool_outputs.entry(tool_use_id.clone()).or_default();
+                    cumulative.push_str(delta);
                     self.write_json(&json!({
                         "type": "tool_execution_update",
                         "toolCallId": tool_use_id,
                         "toolName": tool_name,
-                        "partialResult": { "content": [{ "type": "text", "text": delta }] },
+                        "partialResult": { "content": [{ "type": "text", "text": cumulative }] },
                     }))?;
                 }
                 Action::ToolResult {
@@ -871,9 +884,11 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     is_error,
                     ..
                 } => {
-                    let tool_name = pending_tool_names
+                    let tool_name = turn
+                        .pending_tool_names
                         .remove(tool_use_id)
                         .unwrap_or_else(|| "tool".to_owned());
+                    turn.tool_outputs.remove(tool_use_id);
                     let text = if let Some(s) = content.as_str() {
                         s.to_owned()
                     } else {
@@ -904,10 +919,10 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     self.write_json(&json!({ "type": "message_end", "message": msg }))?;
                     self.record_message_entry("toolResult", &msg, ts)?;
                     self.active_messages.push(msg.clone());
-                    tool_results.push(msg);
+                    turn.tool_results.push(msg);
                     // Close the step that executed the tool and open the next one.
                     self.write_json(
-                        &json!({ "type": "turn_end", "toolResults": std::mem::take(tool_results) }),
+                        &json!({ "type": "turn_end", "toolResults": std::mem::take(&mut turn.tool_results) }),
                     )?;
                     self.write_json(&json!({ "type": "turn_start" }))?;
                 }
@@ -921,19 +936,12 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     questions,
                     timeout_ms,
                 } => {
-                    let id = request_id.clone().unwrap_or_else(|| self.next_id("dlg"));
-                    let placeholder = serde_json::to_string(&json!({
-                        "call_id": tool_use_id,
-                        "questions": questions,
-                    }))?;
-                    self.write_json(&json!({
-                        "type": "extension_ui_request",
-                        "id": id,
-                        "method": "input",
-                        "title": "stead:questions",
-                        "placeholder": placeholder,
-                    }))?;
-                    match self.wait_for_dialog_response(&id, *timeout_ms)? {
+                    match self.run_questions_dialog(
+                        request_id.as_deref(),
+                        tool_use_id,
+                        questions,
+                        *timeout_ms,
+                    )? {
                         PiFlow::Continue => {}
                         flow => return Ok(flow),
                     }
@@ -958,7 +966,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     self.consume_steers()?;
                 }
                 Action::McpCall(spec) => {
-                    self.run_mcp_call(spec, assistant_ts, assistant_content, tool_results)?;
+                    self.run_mcp_call(spec, turn)?;
                 }
                 Action::RawJson { value } => self.write_json(value)?,
                 Action::Stderr { text } => {
@@ -988,7 +996,43 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         Ok(PiFlow::Continue)
     }
 
+    fn run_questions_dialog(
+        &mut self,
+        request_id: Option<&str>,
+        call_id: &str,
+        questions: &[Value],
+        timeout_ms: Option<u64>,
+    ) -> Result<PiFlow, RunError> {
+        let id = request_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.next_id("dlg"));
+        let placeholder = serde_json::to_string(&json!({
+            "call_id": call_id,
+            "questions": questions,
+        }))?;
+        let mut frame = json!({
+            "type": "extension_ui_request",
+            "id": id,
+            "method": "input",
+            "title": "stead:questions",
+            "placeholder": placeholder,
+        });
+        if let Some(ms) = timeout_ms {
+            frame["timeout"] = Value::Number(ms.into());
+        }
+        self.write_json(&frame)?;
+        self.wait_for_dialog_response(&id, timeout_ms)
+    }
+
     fn run_dialog(&mut self, spec: &DialogSpec) -> Result<PiFlow, RunError> {
+        if let DialogSpec::Questions {
+            id,
+            call_id,
+            questions,
+        } = spec
+        {
+            return self.run_questions_dialog(id.as_deref(), call_id, questions, None);
+        }
         let (id, mut frame, timeout_ms) = match spec {
             DialogSpec::Select {
                 id,
@@ -1058,28 +1102,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 }
                 (id, f, None)
             }
-            DialogSpec::Questions {
-                id,
-                call_id,
-                questions,
-            } => {
-                let id = id.clone().unwrap_or_else(|| self.next_id("dlg"));
-                let placeholder = serde_json::to_string(&json!({
-                    "call_id": call_id,
-                    "questions": questions,
-                }))?;
-                (
-                    id.clone(),
-                    json!({
-                        "type": "extension_ui_request",
-                        "id": id,
-                        "method": "input",
-                        "title": "stead:questions",
-                        "placeholder": placeholder,
-                    }),
-                    None,
-                )
-            }
+            DialogSpec::Questions { .. } => unreachable!("handled above"),
         };
         if let Some(ms) = timeout_ms {
             frame["timeout"] = Value::Number(ms.into());
@@ -1088,13 +1111,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.wait_for_dialog_response(&id, timeout_ms)
     }
 
-    fn run_mcp_call(
-        &mut self,
-        spec: &McpCallSpec,
-        assistant_ts: &mut Option<i64>,
-        assistant_content: &mut Vec<Value>,
-        tool_results: &mut Vec<Value>,
-    ) -> Result<(), RunError> {
+    fn run_mcp_call(&mut self, spec: &McpCallSpec, turn: &mut TurnState) -> Result<(), RunError> {
         let cfg = mcp::resolve_server(spec, self.cli, self.env, &BTreeMap::new())
             .map_err(RunError::Mcp)?;
         let outcome = mcp::call_tool(&cfg, spec, self.env).map_err(RunError::Mcp)?;
@@ -1105,8 +1122,8 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
             .call_id
             .clone()
             .unwrap_or_else(|| self.next_id("call_mcp"));
-        if assistant_ts.is_none() {
-            *assistant_ts = Some(self.start_assistant_message()?);
+        if turn.assistant_ts.is_none() {
+            turn.assistant_ts = Some(self.start_assistant_message()?);
         }
         let call = json!({
             "type": "toolCall",
@@ -1114,9 +1131,9 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
             "name": spec.tool,
             "arguments": spec.arguments,
         });
-        assistant_content.push(call);
-        let msg_ts = assistant_ts.take().unwrap();
-        let content = std::mem::take(assistant_content);
+        turn.assistant_content.push(call);
+        let msg_ts = turn.assistant_ts.take().unwrap();
+        let content = std::mem::take(&mut turn.assistant_content);
         self.end_assistant_message(msg_ts, content, "toolUse", None)?;
         self.write_json(&json!({
             "type": "tool_execution_start",
@@ -1149,9 +1166,9 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.write_json(&json!({ "type": "message_end", "message": msg }))?;
         self.record_message_entry("toolResult", &msg, ts)?;
         self.active_messages.push(msg.clone());
-        tool_results.push(msg);
+        turn.tool_results.push(msg);
         self.write_json(
-            &json!({ "type": "turn_end", "toolResults": std::mem::take(tool_results) }),
+            &json!({ "type": "turn_end", "toolResults": std::mem::take(&mut turn.tool_results) }),
         )?;
         self.write_json(&json!({ "type": "turn_start" }))
     }
@@ -1203,18 +1220,8 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
         self.write_json(&json!({ "type": "turn_start" }))?;
         self.emit_user_message(prompt)?;
 
-        let mut assistant_ts: Option<i64> = None;
-        let mut assistant_content: Vec<Value> = Vec::new();
-        let mut tool_results: Vec<Value> = Vec::new();
-        let mut pending_tool_names: BTreeMap<String, String> = BTreeMap::new();
-
-        let flow = self.run_actions(
-            &turn.actions,
-            &mut assistant_ts,
-            &mut assistant_content,
-            &mut tool_results,
-            &mut pending_tool_names,
-        )?;
+        let mut turn_state = TurnState::default();
+        let flow = self.run_actions(&turn.actions, &mut turn_state)?;
 
         let aborted = match flow {
             PiFlow::Exited(code) => {
@@ -1228,16 +1235,16 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                     _ => "stop",
                 };
                 let error_msg = turn.result.as_ref().and_then(|r| r.error.as_deref());
-                let ts = match assistant_ts.take() {
+                let ts = match turn_state.assistant_ts.take() {
                     Some(ts) => ts,
                     None => self.start_assistant_message()?,
                 };
-                let content = std::mem::take(&mut assistant_content);
+                let content = std::mem::take(&mut turn_state.assistant_content);
                 let msg = self.end_assistant_message(ts, content, stop_reason, error_msg)?;
                 self.write_json(&json!({
                     "type": "turn_end",
                     "message": msg,
-                    "toolResults": std::mem::take(&mut tool_results),
+                    "toolResults": std::mem::take(&mut turn_state.tool_results),
                 }))?;
                 // Drain queued steers and follow-ups before settling the agent loop.
                 self.drain_queues_after_turn()?;
@@ -1247,11 +1254,11 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 if let Some(id) = abort.request_id {
                     self.pending_aborts.push(id);
                 }
-                let ts = match assistant_ts.take() {
+                let ts = match turn_state.assistant_ts.take() {
                     Some(ts) => ts,
                     None => self.start_assistant_message()?,
                 };
-                let content = std::mem::take(&mut assistant_content);
+                let content = std::mem::take(&mut turn_state.assistant_content);
                 let msg = self.end_assistant_message(
                     ts,
                     content,
@@ -1261,7 +1268,7 @@ impl<'a, W: Write, E: Write> PiContext<'a, W, E> {
                 self.write_json(&json!({
                     "type": "turn_end",
                     "message": msg,
-                    "toolResults": std::mem::take(&mut tool_results),
+                    "toolResults": std::mem::take(&mut turn_state.tool_results),
                 }))?;
                 true
             }

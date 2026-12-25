@@ -57,6 +57,22 @@ pub fn read_ndjson_frames<R: Read>(reader: R) -> Vec<Value> {
         .collect()
 }
 
+/// Reads NDJSON frames from `reader` until `pred` matches a frame, returning all frames read.
+#[allow(dead_code)]
+pub fn read_until<R: BufRead>(reader: &mut R, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "unexpected EOF");
+        let frame: Value = serde_json::from_str(&line).expect("valid JSON");
+        let done = pred(&frame);
+        out.push(frame);
+        if done {
+            return out;
+        }
+    }
+}
+
 /// A fresh directory under the system temp dir, removed on drop.
 pub struct TempDir(PathBuf);
 

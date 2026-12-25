@@ -2,11 +2,11 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use serde_json::{Value, json};
-use support::{TempDir, bin, read_ndjson_frames};
+use serde_json::json;
+use support::{TempDir, bin, read_ndjson_frames, read_until};
 
 fn spawn_acp(scenario_json: &str) -> (Child, ChildStdin, BufReader<ChildStdout>) {
     let mut child = Command::new(bin())
@@ -19,20 +19,6 @@ fn spawn_acp(scenario_json: &str) -> (Child, ChildStdin, BufReader<ChildStdout>)
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     (child, stdin, stdout)
-}
-
-fn read_until(stdout: &mut BufReader<ChildStdout>, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
-    let mut out = Vec::new();
-    loop {
-        let mut line = String::new();
-        assert!(stdout.read_line(&mut line).unwrap() > 0, "unexpected EOF");
-        let frame: Value = serde_json::from_str(&line).expect("valid JSON");
-        let done = pred(&frame);
-        out.push(frame);
-        if done {
-            return out;
-        }
-    }
 }
 
 #[test]
@@ -312,6 +298,35 @@ fn acp_v1_rejects_v2_init_streams_updates_permissions_plans_modes_models_command
     assert!(rest.iter().any(|f| {
         f["method"] == "session/update" && f["params"]["update"]["content"]["text"] == "resumed-v1"
     }));
+
+    // Verify session/rewind succeeds on an existing messageId and errors on an unknown one.
+    let bad_rw = {
+        let (mut child3, mut stdin3, mut stdout3) = spawn_acp(&scenario.to_string());
+        writeln!(
+            stdin3,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } })
+        )
+        .unwrap();
+        stdin3.flush().unwrap();
+        read_until(&mut stdout3, |f| f["id"] == 1);
+        writeln!(
+            stdin3,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/rewind",
+                "params": { "sessionId": forked_id, "messageId": "missing-id" }
+            })
+        )
+        .unwrap();
+        drop(stdin3);
+        let err = read_until(&mut stdout3, |f| f["id"] == 2).pop().unwrap();
+        assert!(child3.wait().unwrap().success());
+        err
+    };
+    assert_eq!(bad_rw["error"]["code"], -32602);
 }
 
 #[test]
@@ -569,4 +584,124 @@ fn acp_v2_session_resume_uses_resume_turns_without_state_file() {
             && f["params"]["update"]["sessionUpdate"] == "agent_message"
             && f["params"]["update"]["content"][0]["text"] == "resumed without state"
     }));
+}
+
+#[test]
+fn acp_v2_approval_commands_failed_turn_error_and_mcp_call() {
+    let dir = TempDir::new("acp-v2-extra");
+    let mcp_log = dir.path().join("mcp.jsonl");
+    #[cfg(unix)]
+    let server_bin = support::write_fake_mcp_server(dir.path(), &mcp_log);
+
+    let mut actions = vec![
+        json!({
+            "type": "commands",
+            "commands": [{ "name": "deploy", "description": "Deploy build" }]
+        }),
+        json!({
+            "type": "approval",
+            "request_id": "perm-v2",
+            "tool_use_id": "call-perm-v2",
+            "tool_name": "shell",
+            "input": { "command": "ls" }
+        }),
+    ];
+    #[cfg(unix)]
+    actions.push(json!({
+        "type": "mcp_call",
+        "server": "stead",
+        "tool": "submit_output",
+        "call_id": "call-mcp-v2",
+        "arguments": { "value": true }
+    }));
+
+    let scenario = json!({
+        "wire": "acp_v2",
+        "session_id": "sess-v2-extra",
+        "turns": [{
+            "actions": actions,
+            "result": { "outcome": "failed", "error": "upstream 503" }
+        }]
+    });
+    let (mut child, mut stdin, mut stdout) = spawn_acp(&scenario.to_string());
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": 2 } })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    read_until(&mut stdout, |f| f["id"] == 0);
+
+    #[cfg(unix)]
+    let mcp_servers = json!([{
+        "name": "stead",
+        "command": server_bin,
+        "args": []
+    }]);
+    #[cfg(not(unix))]
+    let mcp_servers = json!([]);
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": "/work", "mcpServers": mcp_servers }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    read_until(&mut stdout, |f| f["id"] == 1);
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": { "sessionId": "sess-v2-extra", "prompt": [{ "type": "text", "text": "Go" }] }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut frames = read_until(&mut stdout, |f| f["method"] == "session/request_permission");
+    // Simulate client refusing permission with -32601 (as AcpAdapter currently does).
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "perm-v2",
+            "error": { "code": -32601, "message": "Method not found" }
+        })
+    )
+    .unwrap();
+    drop(stdin);
+    frames.extend(read_ndjson_frames(stdout));
+    assert!(child.wait().unwrap().success());
+
+    assert!(frames.iter().any(|f| {
+        f["method"] == "session/update"
+            && f["params"]["update"]["sessionUpdate"] == "available_commands_update"
+    }));
+    #[cfg(unix)]
+    assert!(frames.iter().any(|f| {
+        f["method"] == "session/update"
+            && f["params"]["update"]["toolCallId"] == "call-mcp-v2"
+            && f["params"]["update"]["status"] == "completed"
+    }));
+    let idle = frames
+        .iter()
+        .find(|f| {
+            f["params"]["update"]["sessionUpdate"] == "state_update"
+                && f["params"]["update"]["state"] == "idle"
+        })
+        .expect("idle state_update");
+    assert_eq!(idle["params"]["update"]["stopReason"], "error");
+    assert_eq!(idle["params"]["update"]["error"]["message"], "upstream 503");
 }

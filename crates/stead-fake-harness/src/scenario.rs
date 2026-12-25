@@ -358,6 +358,19 @@ pub struct TurnUsageSpec {
     pub context_used: Option<u64>,
 }
 
+impl TurnUsageSpec {
+    /// Effective total token count (`total_tokens`, or sum of all token components).
+    pub(crate) fn total(&self) -> u64 {
+        self.total_tokens.unwrap_or(
+            self.input_tokens
+                + self.cache_read_tokens
+                + self.cache_write_tokens
+                + self.output_tokens
+                + self.thought_tokens,
+        )
+    }
+}
+
 /// One entry in an ACP `plan` / `plan_update` notification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanEntrySpec {

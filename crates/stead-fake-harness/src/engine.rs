@@ -330,6 +330,7 @@ struct EngineContext<'a, W, E> {
     permission_mode: String,
     active_subagent: Option<SubagentScopeFrame>,
     turn_usage: Option<TurnUsageSpec>,
+    turn_model: Option<String>,
     cumulative_cost_usd: f64,
     state: CrashResumeState,
     using_resume_turns: bool,
@@ -355,6 +356,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
         self.turn_usage
             .as_ref()
             .and_then(|u| u.model.as_deref())
+            .or(self.turn_model.as_deref())
             .or(self.model.as_deref())
             .unwrap_or(&self.scenario.model)
     }
@@ -1698,6 +1700,10 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
 
         self.last_text = None;
         self.turn_usage = None;
+        self.turn_model = turn.actions.iter().find_map(|action| match action {
+            Action::TurnUsage(spec) => spec.model.clone(),
+            _ => None,
+        });
         // Advance and persist before executing actions so a crash mid-Turn resumes on the next Turn.
         self.state.advance_turn(self.using_resume_turns);
         self.persist_state()?;
@@ -1884,6 +1890,7 @@ impl<'a, W: Write, E: Write> EngineContext<'a, W, E> {
             let model = u
                 .model
                 .as_deref()
+                .or(self.turn_model.as_deref())
                 .or(self.model.as_deref())
                 .unwrap_or(&self.scenario.model);
             frame["modelUsage"] = json!({
@@ -1994,6 +2001,7 @@ where
         permission_mode,
         active_subagent: None,
         turn_usage: None,
+        turn_model: None,
         cumulative_cost_usd,
         state,
         using_resume_turns,
