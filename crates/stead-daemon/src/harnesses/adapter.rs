@@ -10,6 +10,7 @@ use stead_harness::{
     LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream, PiAdapter, StateBlob,
     StateError, TestedVersionRange,
 };
+use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
 
 use crate::random;
@@ -70,24 +71,17 @@ pub fn new_session(protocol: Protocol) -> io::Result<HeadlessSession> {
 /// launches.
 pub fn supported(protocol: Protocol) -> (Capabilities, LaunchSettings) {
     let session = HeadlessSession::New { session_id: None };
-    let adapter = HarnessAdapter::new(
-        protocol,
-        Path::new("/"),
-        &session,
-        stead_harness::AccessLevel::FullAccess,
-    );
+    let adapter = HarnessAdapter::new(protocol, Path::new("/"), &session);
     let adapter = adapter.expect("every adapter can start a session in the root directory");
     with!(&adapter, it => (it.static_capabilities(), it.launch_settings()))
 }
 
 impl HarnessAdapter {
-    /// The adapter for a new process, which opens `session` in `cwd`. The access level is the one
-    /// it will be launched with.
+    /// The adapter for a new process, which opens `session` in `cwd`.
     pub fn new(
         protocol: Protocol,
         cwd: &Path,
         session: &HeadlessSession,
-        access_level: stead_harness::AccessLevel,
     ) -> Result<Self, LaunchError> {
         Ok(match protocol {
             Protocol::Claude => {
@@ -96,15 +90,26 @@ impl HarnessAdapter {
                 Self::Claude(Box::new(ClaudeAdapter::new(id)))
             }
             Protocol::Pi => Self::Pi(Box::new(PiAdapter::new(session.clone()))),
-            Protocol::Acp => {
-                let adapter = AcpAdapter::new(cwd, session.clone())?;
-                Self::Acp(Box::new(adapter.with_access_level(access_level)))
-            }
+            Protocol::Acp => Self::Acp(Box::new(AcpAdapter::new(cwd, session.clone())?)),
             protocol => {
                 let problem = format!("no adapter for {protocol:?}");
                 return Err(LaunchError::Unsupported(problem));
             }
         })
+    }
+
+    /// Tells the adapter which process it drives, and the access level that is launched with.
+    /// Only ACP needs either: it has no launch setting for access, and no ids of its own that
+    /// tell the processes of a session apart.
+    #[must_use]
+    pub fn for_process(self, id: &HolderId, access_level: stead_harness::AccessLevel) -> Self {
+        match self {
+            Self::Acp(adapter) => {
+                let adapter = adapter.with_process_id(id.as_str());
+                Self::Acp(Box::new(adapter.with_access_level(access_level)))
+            }
+            other => other,
+        }
     }
 
     /// The adapter that a saved state is of.
@@ -183,5 +188,49 @@ impl HarnessAdapter {
     /// [`Adapter::save_state`].
     pub fn save_state(&self) -> Result<StateBlob, StateError> {
         with!(self, adapter => adapter.save_state())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use stead_harness::EventKind;
+
+    use super::*;
+
+    /// The id of what an agent asks in a resumed session, before Steady sent anything.
+    fn first_request(holder_id: &str) -> String {
+        let session = HeadlessSession::Resume {
+            session_id: NativeSessionId::new("s"),
+        };
+        let adapter = HarnessAdapter::new(Protocol::Acp, Path::new("/"), &session).unwrap();
+        let holder_id = HolderId::new(holder_id).unwrap();
+        let level = stead_harness::AccessLevel::FullAccess;
+        let mut adapter = adapter.for_process(&holder_id, level);
+        let options = json!([{"optionId": "yes", "name": "Yes", "kind": "allow_once"}]);
+        for line in [
+            json!({"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": 2,
+                "info": {"name": "a", "version": "1"}, "capabilities": {"session": {}}}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "session/request_permission",
+                "params": {"sessionId": "s", "title": "Go on?", "options": options}}),
+        ] {
+            adapter.feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
+        }
+        let outputs = std::iter::from_fn(|| adapter.poll_output());
+        let mut ids = outputs.filter_map(|output| match output {
+            AdapterOutput::Event { event } => match event.kind {
+                EventKind::ApprovalRequested { request_id, .. } => Some(request_id.to_string()),
+                _ => None,
+            },
+            _ => None,
+        });
+        ids.next().expect("the agent asked")
+    }
+
+    #[test]
+    fn processes_of_one_session_ask_with_different_ids() {
+        let first = first_request("01JFQ0000000000000000000AB");
+        assert_ne!(first, first_request("01JFQ0000000000000000000AC"));
     }
 }

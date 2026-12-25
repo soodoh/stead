@@ -82,19 +82,13 @@ pub(super) fn open(cwd: &Path, setup: &Setup<'_>) -> Outgoing {
 }
 
 pub(super) fn opened(answer: &Value) -> serde_json::Result<Opened> {
-    /// What the answers to `session/new`, `session/resume` and `session/fork` share.
-    #[derive(Default, Deserialize)]
-    #[serde(rename_all = "camelCase", default)]
-    struct Answer {
-        session_id: Option<acp::SessionId>,
-        config_options: Vec<acp::SessionConfigOption>,
-        available_commands: Vec<acp::AvailableCommand>,
-    }
-    let answer = Option::<Answer>::deserialize(answer)?.unwrap_or_default();
+    // What the answers to `session/new`, `session/resume` and `session/fork` share.
+    let options = wire::known_items::<acp::SessionConfigOption>(&answer["configOptions"]);
+    let commands = wire::known_items::<acp::AvailableCommand>(&answer["availableCommands"]);
     Ok(Opened {
-        session_id: answer.session_id.map(|id| id.to_string()),
-        options: wire::config_options(answer.config_options)?,
-        commands: wire::commands(answer.available_commands)?,
+        session_id: Option::deserialize(&answer["sessionId"])?,
+        options: wire::config_options(options)?,
+        commands: wire::commands(commands)?,
         ..Opened::default()
     })
 }

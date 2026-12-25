@@ -45,7 +45,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         opening: bodies,
         profile_slug,
         harness,
-    } = match prepare(context, thread_id)? {
+    } = match prepare(context, thread_id, &holder_id)? {
         Ok(prepared) => prepared,
         Err(problem) => return give_up(context, thread_id, None, &*problem),
     };
@@ -144,7 +144,11 @@ struct Prepared {
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
-fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, Error>, Error> {
+fn prepare(
+    context: &Context,
+    thread_id: &ThreadId,
+    holder_id: &HolderId,
+) -> Result<Result<Prepared, Error>, Error> {
     let profiles = context.profiles.current();
     let (thread, mut session) = context.database.read(|connection| {
         let thread = threads::get(connection, thread_id)?;
@@ -189,7 +193,8 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
     let build = || -> Result<(HarnessAdapter, SpawnSpec, Vec<CommandBody>), Error> {
         let cwd = PathBuf::from(&thread.cwd);
         let access_level = adapter::access_level(thread.access_level);
-        let adapter = HarnessAdapter::new(protocol, &cwd, &session, access_level)?;
+        let adapter =
+            HarnessAdapter::new(protocol, &cwd, &session)?.for_process(holder_id, access_level);
         let capabilities = adapter.static_capabilities();
         let at_launch = adapter.launch_settings();
         if thread.plan_mode && !capabilities.supports(Capability::PlanMode) {

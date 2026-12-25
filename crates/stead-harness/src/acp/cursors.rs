@@ -45,6 +45,9 @@ pub(super) enum Entity {
     AgentMessage(String),
     AgentThought(String),
     ToolCall(String),
+    /// A user message that started a Turn, by the command that sent it. The agent can do things
+    /// about it before it says what the message is called.
+    Prompt(String),
 }
 
 impl Entity {
@@ -53,7 +56,7 @@ impl Entity {
             Self::UserMessage(id) | Self::AgentMessage(id) | Self::AgentThought(id) => {
                 id == message_id
             }
-            Self::ToolCall(_) => false,
+            Self::ToolCall(_) | Self::Prompt(_) => false,
         }
     }
 }
@@ -83,12 +86,39 @@ impl Cursors {
         }
     }
 
-    /// Takes note of something the agent reported, which comes last if it is new.
-    pub(super) fn saw(&mut self, entity: Entity) {
+    /// Takes note of something the agent reported, which comes last if it is new. Returns whether
+    /// it is.
+    pub(super) fn saw(&mut self, entity: Entity) -> bool {
         // Most updates are about something recent.
-        if !self.timeline.iter().rev().any(|seen| *seen == entity) {
+        let is_new = !self.timeline.iter().rev().any(|seen| *seen == entity);
+        if is_new {
             self.timeline.push_back(entity);
             self.forget_oldest();
+        }
+        is_new
+    }
+
+    /// Takes note of what a prompt's message is called, or that the agent refused it. The message
+    /// belongs where its Turn started, if that is known.
+    pub(super) fn name_prompt(&mut self, command_id: &str, message_id: Option<String>) {
+        let prompt = Entity::Prompt(command_id.to_owned());
+        let place = self.timeline.iter().position(|seen| *seen == prompt);
+        let message = message_id.map(Entity::UserMessage);
+        match (place, message) {
+            (Some(place), Some(message)) => {
+                let echo = self.timeline.iter().position(|seen| *seen == message);
+                self.timeline[place] = message;
+                if let Some(echo) = echo {
+                    self.timeline.remove(echo);
+                }
+            }
+            (Some(place), None) => {
+                self.timeline.remove(place);
+            }
+            (None, Some(message)) => {
+                self.saw(message);
+            }
+            (None, None) => {}
         }
     }
 
@@ -122,7 +152,8 @@ impl Cursors {
 
     /// Whether the session can be rewound to any point that Stead can name.
     pub(super) fn can_rewind(&self) -> bool {
-        self.cursors.iter().any(|cursor| {
+        // The latest are the likeliest.
+        self.cursors.iter().rev().any(|cursor| {
             cursor.uses.rewind && self.kept(cursor).is_some_and(|kept| self.has_message(kept))
         })
     }
@@ -138,12 +169,13 @@ impl Cursors {
     }
 
     /// Tool calls have no anchor of their own, so those between the message and the next one go
-    /// with it. A cursor right after the message still comes first.
+    /// with it. A cursor right after the message still comes first. A thought can share the id of
+    /// the message that follows it, which is then the one to keep.
     fn after(&self, message_id: &str, is_for: impl Fn(Uses) -> bool) -> Option<&str> {
         let index = self
             .timeline
             .iter()
-            .position(|entity| entity.is_message(message_id))?;
+            .rposition(|entity| entity.is_message(message_id))?;
         let right_after = index + 1;
         let calls = self
             .timeline
@@ -159,13 +191,12 @@ impl Cursors {
             .map(|(_, cursor)| cursor.id.as_str())
     }
 
-    /// Takes note that the session was rewound to a cursor.
+    /// Takes note that the session was rewound to a cursor. If its place isn't known, neither is
+    /// what is left, and only what the agent reports from now on counts.
     pub(super) fn rewound_to(&mut self, cursor_id: &str) {
         let cursor = self.cursors.iter().find(|cursor| cursor.id == cursor_id);
         let kept = cursor.and_then(|cursor| self.kept(cursor));
-        if let Some(kept) = kept {
-            self.timeline.truncate(kept);
-        }
+        self.timeline.truncate(kept.unwrap_or(0));
         let timeline = &self.timeline;
         self.cursors.retain(|cursor| {
             let is_kept = |place: &Place| timeline.contains(&place.entity);
@@ -179,12 +210,14 @@ impl Cursors {
         let index = self
             .timeline
             .iter()
-            .position(|entity| *entity == place.entity)?;
+            .rposition(|entity| *entity == place.entity)?;
         Some(index + usize::from(place.is_after))
     }
 
+    /// Whether what is kept ends with a message, apart from the tool calls that go with it.
     fn has_message(&self, kept: usize) -> bool {
-        let mut before = self.timeline.iter().take(kept);
-        before.any(|entity| !matches!(entity, Entity::ToolCall(_)))
+        let mut before = self.timeline.iter().take(kept).rev();
+        let last = before.find(|entity| !matches!(entity, Entity::ToolCall(_)));
+        last.is_some_and(|entity| !matches!(entity, Entity::Prompt(_)))
     }
 }

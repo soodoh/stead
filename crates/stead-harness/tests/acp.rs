@@ -2939,6 +2939,106 @@ fn form_elicitation_dismiss_interrupt_cancel_and_unrecognized_forms() {
     assert!(adapter.open_requests().is_empty());
 }
 
+/// A form with one field, `x`, whose schema also has `more`.
+fn form_of(field: &Value, more: &Value) -> Value {
+    let mut schema = json!({"type": "object", "properties": {"x": field}});
+    let more = more.as_object().unwrap().clone();
+    schema.as_object_mut().unwrap().extend(more);
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "elicitation/create", "params": {
+            "sessionId": "sess-1", "mode": "form", "message": "Fill in", "requestedSchema": schema,
+        },
+    })
+}
+
+#[test]
+fn a_form_is_shown_only_if_every_rule_in_it_is_kept() {
+    let choices = |more: Value| {
+        let mut field = json!({"type": "array", "items": {"type": "string", "enum": ["a", "b"]}});
+        field
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        field
+    };
+    let titled = json!([{"const": "a", "title": "A"}]);
+    let none = json!({});
+    let text = json!({"type": "string"});
+    for (field, more, is_shown) in [
+        (choices(json!({"uniqueItems": true})), &none, true),
+        (choices(json!({"uniqueItems": false})), &none, false),
+        (choices(json!({"uniqueItems": "yes"})), &none, false),
+        (choices(json!({"items": {"anyOf": titled}})), &none, true),
+        (
+            choices(json!({"items": {"type": "string", "enum": ["a"], "anyOf": titled}})),
+            &none,
+            false,
+        ),
+        (text.clone(), &json!({"additionalProperties": false}), true),
+        (text.clone(), &json!({"additionalProperties": true}), true),
+        (
+            text,
+            &json!({"additionalProperties": {"type": "string"}}),
+            false,
+        ),
+        (json!({"type": "string", "format": "email"}), &none, true),
+        (
+            json!({"type": "string", "format": "password"}),
+            &none,
+            false,
+        ),
+        (json!({"type": "string", "format": "_custom"}), &none, false),
+        (
+            json!({"type": "string", "format": "email", "enum": ["a@b.c"]}),
+            &none,
+            false,
+        ),
+    ] {
+        let mut adapter = working_v2();
+        feed(&mut adapter, &[form_of(&field, more)]);
+        let drained = drain(&mut adapter);
+        let is_open = !adapter.open_requests().is_empty();
+        assert_eq!(is_open, is_shown, "{field} {more}");
+        if !is_shown {
+            assert_eq!(drained.writes[0].1["result"], json!({"action": "decline"}));
+            assert_eq!(notices(&drained.events)[0].0, NoticeLevel::Warning);
+        }
+    }
+}
+
+#[test]
+fn a_text_has_to_have_the_format_that_its_field_asks_for() {
+    for (format, right, wrong) in [
+        ("email", "me@example.com", "not-an-email"),
+        ("email", "a@b", "me @example.com"),
+        ("uri", "https://example.com/a?b", "example.com"),
+        ("uri", "mailto:me@example.com", "https://example.com/a b"),
+        ("date", "2024-02-29", "2026-02-29"),
+        ("date-time", "2026-12-31T18:00:00+01:00", "2026-12-31"),
+    ] {
+        let mut adapter = working_v2();
+        let field = json!({"type": "string", "format": format});
+        feed(&mut adapter, &[form_of(&field, &json!({}))]);
+        let asked = events(&mut adapter).remove(0);
+        let EventKind::QuestionAsked { request_id, .. } = asked.kind else {
+            panic!("{asked:?}");
+        };
+        let check = |text: &str| {
+            let answer = QuestionAnswer {
+                question_id: QuestionId::new("x"),
+                selected: Vec::new(),
+                text: Some(text.to_owned()),
+            };
+            adapter.check_answers(&request_id, &[answer])
+        };
+        assert_eq!(check(right), Ok(()), "{format} {right}");
+        assert!(
+            matches!(check(wrong), Err(AnswerError::Refused { .. })),
+            "{format} {wrong}"
+        );
+    }
+}
+
 // --- Plans, commands, titles --------------------------------------------------------------
 
 #[test]
@@ -3679,6 +3779,51 @@ fn an_access_level_set_right_after_plan_mode_does_not_end_it() {
     assert_eq!(events(&mut adapter), [mode_changed(Some(level), true)]);
 }
 
+#[test]
+fn the_latest_access_level_wins_while_the_agent_leaves_and_enters_plan_mode() {
+    let modes = ["plan", "default", "bypassPermissions"];
+    let access = |level| CommandBody::SetAccessLevel { level };
+    let plan = |enabled| CommandBody::SetPlanMode { enabled };
+    let (full, supervised) = (AccessLevel::FullAccess, AccessLevel::Supervised);
+    // Nothing is answered before the last command.
+    for (commands, sent) in [
+        (
+            vec![access(full), plan(false), access(supervised)],
+            vec!["bypassPermissions", "default"],
+        ),
+        (
+            vec![
+                access(full),
+                plan(false),
+                access(supervised),
+                plan(true),
+                plan(false),
+            ],
+            vec!["bypassPermissions", "default", "plan", "default"],
+        ),
+    ] {
+        let mut adapter = ready_with_modes("plan", &modes);
+        for body in commands {
+            adapter.handle_command(Command::new(CommandId::new("cmd"), body));
+        }
+        let requests = drain(&mut adapter).writes;
+        let values = requests
+            .iter()
+            .map(|(_, it)| it["params"]["value"].as_str().unwrap());
+        assert_eq!(values.collect::<Vec<_>>(), sent);
+        for ((_, request), mode) in requests.iter().zip(&sent) {
+            let set = json!({"configOptions": [mode_option(mode, &modes)]});
+            feed(&mut adapter, &[result(request, &set)]);
+        }
+        let drained = drain(&mut adapter);
+        assert_eq!(drained.writes, [], "nothing goes back to full access");
+        assert_eq!(
+            drained.events.last(),
+            Some(&mode_changed(Some(supervised), false))
+        );
+    }
+}
+
 /// An open session with these modes, whose events were seen.
 fn ready_with_modes(current: &str, modes: &[&str]) -> AcpAdapter {
     let mut adapter = ready(&v2_agent());
@@ -3691,6 +3836,42 @@ fn ready_with_modes(current: &str, modes: &[&str]) -> AcpAdapter {
     );
     events(&mut adapter);
     adapter
+}
+
+#[test]
+fn an_item_that_makes_no_sense_does_not_keep_a_session_from_opening() {
+    let switch = json!({
+        "configId": "fast", "name": "Fast", "category": "model", "type": "_slider",
+        "currentValue": "high",
+    });
+    let opened = json!({
+        "sessionId": "sess-1",
+        "configOptions": [{"name": 1}, switch, mode_option("default", &["default"])],
+        "availableCommands": [7, {"type": "command", "name": "help", "description": ""}],
+    });
+    let live = live_capabilities_with(&v2_agent(), &opened);
+    assert!(live.supports(Capability::SupervisedAccess));
+    assert!(
+        !live.supports(Capability::SetModel),
+        "a slider isn't a choice"
+    );
+
+    // A v1 plan is read without the step that is wrong, too.
+    let (mut v1, _) = working_v1();
+    let entries =
+        json!([{"content": 1}, {"content": "Go", "priority": "low", "status": "pending"}]);
+    feed(
+        &mut v1,
+        &[update(
+            &json!({"sessionUpdate": "plan", "entries": entries}),
+        )],
+    );
+    let steps = vec![TodoItem::new("Go", TodoStatus::Pending)];
+    let plan = PlanContent::Steps { steps };
+    assert_eq!(
+        events(&mut v1),
+        [Event::new(EventKind::PlanUpdated { plan })]
+    );
 }
 
 // --- Fork & Rewind ------------------------------------------------------------------------
@@ -3959,6 +4140,125 @@ fn a_session_rewinds_to_the_cursors_the_agent_offers() {
         )],
     );
     assert_eq!(notices(&events(&mut adapter))[0].0, NoticeLevel::Warning);
+}
+
+/// The cursor that a rewind to a message asks for, or `None` if that isn't offered.
+fn rewinds_with(adapter: &mut AcpAdapter, message: &str) -> Option<Value> {
+    let sent = rewind_to(adapter, message).writes;
+    Some(sent.first()?.1["params"]["cursorId"].clone())
+}
+
+#[test]
+fn a_cursor_beside_a_prompt_is_placed_however_late_its_message_comes() {
+    let rewind = json!({"rewind": {}});
+    let after_prompt = cursor("cur-1", "after", "user_message", "user-1", &rewind);
+    let before_next = cursor("cur-2", "before", "user_message", "user-2", &rewind);
+    let answer = |request: &Value, id: &str| result(request, &json!({"messageId": id}));
+
+    // The answer names the message, and the agent never repeats it.
+    let mut adapter = ready(&v2_agent());
+    let first = prompt(&mut adapter, "cmd-1", "One");
+    feed(&mut adapter, &[update(&after_prompt)]);
+    assert_eq!(events(&mut adapter), [], "the message isn't known yet");
+    feed(&mut adapter, &[answer(&first, "user-1")]);
+    assert!(capabilities(&events(&mut adapter)).supports(Capability::Rewind));
+    assert_eq!(rewinds_with(&mut adapter, "user-1"), Some(json!("cur-1")));
+
+    // The same when only an update names it.
+    let mut elsewhere = ready(&v2_agent());
+    feed(
+        &mut elsewhere,
+        &[
+            update(&after_prompt),
+            update(&whole_message("user_message", "user-1")),
+        ],
+    );
+    assert!(capabilities(&events(&mut elsewhere)).supports(Capability::Rewind));
+
+    // The agent works on the next one before it says what that is called.
+    let mut adapter = ready(&v2_agent());
+    let second = prompt(&mut adapter, "cmd-2", "Two");
+    feed(
+        &mut adapter,
+        &[
+            update(&whole_message("agent_message", "agent-1")),
+            state("running"),
+            update(&whole_message("agent_message", "agent-2")),
+            update(&whole_message("user_message", "user-2")),
+            update(&before_next),
+            answer(&second, "user-2"),
+        ],
+    );
+    assert!(capabilities(&events(&mut adapter)).supports(Capability::Rewind));
+    let mut adapter = round_trip(&adapter);
+    assert_eq!(rewinds_with(&mut adapter, "agent-2"), None);
+    assert_eq!(rewinds_with(&mut adapter, "agent-1"), Some(json!("cur-2")));
+}
+
+#[test]
+fn a_rewind_to_an_unknown_cursor_leaves_nothing_to_rewind_to() {
+    let rewind = json!({"rewind": {}});
+    let mut adapter = ready(&v2_agent());
+    let at_end =
+        |id: &str, message: &str| update(&cursor(id, "after", "agent_message", message, &rewind));
+    let message = |id: &str| update(&whole_message("agent_message", id));
+    feed(
+        &mut adapter,
+        &[message("agent-1"), at_end("cur-1", "agent-1")],
+    );
+    events(&mut adapter);
+    let rewound = json!({"sessionUpdate": "session_rewound", "cursorId": "before-the-resume"});
+    feed(&mut adapter, &[update(&rewound)]);
+    assert!(!capabilities(&events(&mut adapter)).supports(Capability::Rewind));
+    assert_eq!(rewinds_with(&mut adapter, "agent-1"), None);
+
+    feed(
+        &mut adapter,
+        &[message("agent-2"), at_end("cur-2", "agent-2")],
+    );
+    assert_eq!(rewinds_with(&mut adapter, "agent-2"), Some(json!("cur-2")));
+}
+
+#[test]
+fn a_message_is_told_from_a_thought_with_its_id() {
+    let rewind = json!({"rewind": {}});
+    let mut adapter = ready(&v2_agent());
+    let updates = [
+        whole_message("agent_thought", "same"),
+        whole_message("agent_message", "same"),
+        cursor("cur-1", "after", "agent_message", "same", &rewind),
+    ];
+    feed(&mut adapter, &updates.map(|it| update(&it)));
+    events(&mut adapter);
+    assert_eq!(rewinds_with(&mut adapter, "same"), Some(json!("cur-1")));
+}
+
+#[test]
+fn a_rewind_is_no_longer_offered_once_its_message_is_forgotten() {
+    let mut adapter = ready(&v2_agent());
+    let at_start = cursor(
+        "cur-1",
+        "after",
+        "agent_message",
+        "agent-0",
+        &json!({"rewind": {}}),
+    );
+    feed(
+        &mut adapter,
+        &[
+            update(&whole_message("agent_message", "agent-0")),
+            update(&at_start),
+        ],
+    );
+    assert!(capabilities(&events(&mut adapter)).supports(Capability::Rewind));
+    for number in 1..=512 {
+        let id = format!("agent-{number}");
+        feed(
+            &mut adapter,
+            &[update(&whole_message("agent_message", &id))],
+        );
+    }
+    assert!(!capabilities(&events(&mut adapter)).supports(Capability::Rewind));
 }
 
 #[test]
@@ -4414,17 +4714,155 @@ fn a_subagent_starts_with_its_work_and_not_with_its_announcement() {
 
 #[test]
 fn requests_of_different_processes_have_different_ids() {
-    let ids = ["first", "second"].map(|command| {
-        let mut adapter = ready(&v2_agent());
-        prompt(&mut adapter, command, "Hi");
-        feed(&mut adapter, &[permission_in("sess-1", 1, &Value::Null)]);
+    let id_in = |process: Option<&str>, command: Option<&str>| {
+        let mut adapter = adapter(resumed("sess-1"));
+        if let Some(process) = process {
+            adapter = adapter.with_process_id(process);
+        }
+        // The next process gets a command that the agent never took again.
+        if let Some(command) = command {
+            adapter.handle_command(Command::prompt_text(CommandId::new(command), "Hi"));
+        }
+        let init = written(&mut adapter);
+        feed(&mut adapter, &[result(&init, &v2_agent())]);
+        let resume = written(&mut adapter);
+        let ask = permission_in("sess-1", 1, &Value::Null);
+        feed(&mut adapter, &[result(&resume, &json!({})), ask]);
         let EventKind::ApprovalRequested { request_id, .. } = &adapter.open_requests()[0].kind
         else {
             panic!("no approval");
         };
         request_id.clone()
+    };
+    for command in [None, Some("cmd-1")] {
+        assert_ne!(id_in(Some("p-1"), command), id_in(Some("p-2"), command));
+    }
+    assert_ne!(id_in(None, Some("cmd-1")), id_in(None, Some("cmd-2")));
+}
+
+/// A Subagent of the session that says it works.
+fn running_child(id: &str) -> Value {
+    json!({
+        "sessionUpdate": "subagent_update", "sessionId": id, "title": "Reviewer",
+        "state": {"state": "running"},
+    })
+}
+
+#[test]
+fn a_v1_turn_starts_with_a_subagent_that_its_prompt_started() {
+    let quiet = json!({
+        "sessionUpdate": "subagent_update", "sessionId": "child-1", "title": "Reviewer",
     });
-    assert_ne!(ids[0], ids[1]);
+    let text = json!({
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hi"},
+    });
+    for updates in [
+        vec![update(&running_child("child-1"))],
+        // The agent doesn't say that it works, but it does.
+        vec![update(&quiet), update_in("child-1", &text)],
+    ] {
+        let mut adapter = ready(&v1_agent());
+        prompt(&mut adapter, "cmd-1", "Delegate");
+        feed(&mut adapter, &updates);
+        let evs = events(&mut adapter);
+        assert_eq!(
+            evs[..2],
+            [turn_started(), user_message(Some("cmd-1"), "Delegate")]
+        );
+        assert!(
+            matches!(evs[2].kind, EventKind::SubagentStarted { .. }),
+            "{evs:?}"
+        );
+    }
+
+    // One that goes on from an earlier Turn says nothing about the next prompt.
+    let mut adapter = ready(&v1_agent());
+    feed(&mut adapter, &[update(&running_child("child-1"))]);
+    events(&mut adapter);
+    prompt(&mut adapter, "cmd-1", "And this?");
+    feed(
+        &mut adapter,
+        &[
+            update(&running_child("child-1")),
+            update_in("child-1", &text),
+        ],
+    );
+    let evs = events(&mut adapter);
+    assert!(!evs.contains(&turn_started()), "{evs:?}");
+}
+
+#[test]
+fn what_another_session_asks_or_starts_is_not_taken_for_this_ones() {
+    let form = |session: &str| {
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "elicitation/create", "params": {
+                "sessionId": session, "mode": "form", "message": "Odd",
+                "requestedSchema": {"type": "object", "properties": {"x": {"type": "object"}}},
+            },
+        })
+    };
+    let refuses = |adapter: &mut AcpAdapter, request: Value| {
+        feed(adapter, &[request]);
+        let drained = drain(adapter);
+        assert_eq!(drained.writes[0].1["error"]["code"], -32602);
+        assert_eq!(drained.events, []);
+    };
+    let mut adapter = ready(&v2_agent());
+    refuses(&mut adapter, form("other"));
+    refuses(&mut adapter, permission_in("other", 8, &Value::Null));
+
+    // The same goes for a session that is still being loaded.
+    let (mut loaded, load) = resume_with(&v1_agent());
+    refuses(&mut loaded, form("other"));
+    let text = json!({
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hi"},
+    });
+    feed(
+        &mut loaded,
+        &[
+            update_in("other", &running_child("child-9")),
+            result(&load, &json!({})),
+        ],
+    );
+    assert_eq!(events(&mut loaded).len(), 1, "only the session started");
+    feed(&mut loaded, &[update_in("child-9", &text)]);
+    assert_eq!(events(&mut loaded), []);
+}
+
+#[test]
+fn a_state_from_before_background_work_had_kinds_is_still_read() {
+    let mut adapter = ready(&v2_agent());
+    let request = prompt(&mut adapter, "cmd-1", "Watch it");
+    let watch = json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "watch", "title": "Watch",
+        "status": "in_progress",
+    });
+    let ends = json!({
+        "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn",
+        "background": [{"type": "tool_call", "toolCallId": "watch"}],
+    });
+    feed(
+        &mut adapter,
+        &[state("running"), update(&watch), update(&ends)],
+    );
+    events(&mut adapter);
+
+    let mut blob = adapter.save_state().unwrap();
+    let ending = &mut blob.payload["ending"]["background"];
+    assert!(
+        !ending.is_null(),
+        "the Turn waits for the answer to its prompt"
+    );
+    *ending = json!({"calls": ["watch"], "terminals": ["term-1"]});
+    let mut restored = AcpAdapter::restore_state(&blob).unwrap();
+    feed(
+        &mut restored,
+        &[result(&request, &json!({"messageId": "user-1"}))],
+    );
+    let evs = events(&mut restored);
+    assert_eq!(evs.last(), Some(&turn_finished(TurnOutcome::Completed)));
+    let failed = |event: &Event| matches!(event.kind, EventKind::ToolCallFinished { .. });
+    assert!(!evs.iter().any(failed), "the call goes on: {evs:?}");
 }
 
 // --- Background work & v1/v2 Turn lifecycle -----------------------------------------------

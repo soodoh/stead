@@ -4,8 +4,8 @@ use std::path::Path;
 
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v1::schema as acp;
-use agent_client_protocol::v2::schema as acp_v2;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::modes::{ConfigChange, Setting};
@@ -92,7 +92,7 @@ pub(super) fn opened(answer: &Value) -> serde_json::Result<Opened> {
     #[serde(rename_all = "camelCase", default)]
     struct Answer {
         session_id: Option<acp::SessionId>,
-        config_options: Option<Vec<acp::SessionConfigOption>>,
+        config_options: Value,
         modes: Option<acp::SessionModeState>,
         models: Option<Models>,
     }
@@ -110,7 +110,9 @@ pub(super) fn opened(answer: &Value) -> serde_json::Result<Opened> {
     });
     Ok(Opened {
         session_id: answer.session_id.map(|id| id.to_string()),
-        options: wire::config_options(answer.config_options.unwrap_or_default())?,
+        options: wire::config_options(wire::known_items::<acp::SessionConfigOption>(
+            &answer.config_options,
+        ))?,
         modes,
         model: answer.models.map(|models| models.current_model_id),
         commands: Vec::new(),
@@ -188,7 +190,6 @@ pub(super) fn prompt_answer(answer: &Value) -> serde_json::Result<PromptAnswer> 
 
 pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate> {
     let notification = acp::SessionNotification::deserialize(params)?;
-    let raw = &params["update"];
     let update = match notification.update {
         acp::SessionUpdate::UserMessageChunk(chunk) => {
             let block = wire::reported_block(serde_json::to_value(chunk.content)?);
@@ -210,14 +211,16 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
             content: Some(Change::Replace(wire::tool_contents(call.content)?)),
         }),
         acp::SessionUpdate::ToolCallUpdate(call) => Update::ToolCall(tool_call(call)?),
-        // These are the same in v2, down to every field.
-        acp::SessionUpdate::Plan(_) => Update::Plan {
+        acp::SessionUpdate::Plan(plan) => Update::Plan {
             id: String::new(),
-            plan: v2::steps(Vec::deserialize(&raw["entries"])?),
+            plan: v2::steps(as_v2(plan.entries)?),
         },
-        acp::SessionUpdate::PlanUpdate(_) => v2::plan(acp_v2::PlanUpdate::deserialize(raw)?),
-        acp::SessionUpdate::SubagentUpdate(_) => {
-            v2::subagent(acp_v2::SubagentUpdate::deserialize(raw)?)
+        acp::SessionUpdate::PlanUpdate(update) => v2::plan(as_v2(update)?),
+        acp::SessionUpdate::SubagentUpdate(mut update) => {
+            // They aren't used, and v2 is stricter about them.
+            update.cwd = MaybeUndefined::Undefined;
+            update.additional_directories = MaybeUndefined::Undefined;
+            v2::subagent(as_v2(update)?)
         }
         acp::SessionUpdate::PlanRemoved(plan) => Update::PlanRemoved {
             id: plan.plan_id.to_string(),
@@ -258,6 +261,11 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
         session_id: NativeSessionId::new(notification.session_id.to_string()),
         update,
     })
+}
+
+/// Turns a v1 type into the v2 type that has the same wire format.
+fn as_v2<T: DeserializeOwned>(value: impl Serialize) -> serde_json::Result<T> {
+    serde_json::from_value(serde_json::to_value(value)?)
 }
 
 fn tool_call(call: acp::ToolCallUpdate) -> serde_json::Result<ToolCallPatch> {

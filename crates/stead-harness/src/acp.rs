@@ -68,7 +68,7 @@ use crate::event::{
 use crate::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
 use crate::request::{AnswerError, OptionId, QuestionAnswer, RequestId};
 
-use cursors::Cursors;
+use cursors::{Cursors, Entity};
 use modes::{Action, ConfigChange, SessionConfig, Setting};
 use plans::Plans;
 use requests::{Pending, PendingKind};
@@ -130,9 +130,9 @@ pub struct AcpAdapter {
     /// How many requests for the user there were, which numbers the next one.
     #[serde(default)]
     requests_opened: u64,
-    /// The first command the process got.
+    /// What tells this process apart from others of the same session.
     #[serde(default)]
-    first_command: Option<CommandId>,
+    process_id: Option<String>,
     #[serde(default)]
     config: SessionConfig,
     #[serde(default)]
@@ -300,7 +300,7 @@ impl AcpAdapter {
             context_size: None,
             requests: Vec::new(),
             requests_opened: 0,
-            first_command: None,
+            process_id: None,
             config: SessionConfig::default(),
             cursors: Cursors::default(),
             plans: Plans::default(),
@@ -320,6 +320,14 @@ impl AcpAdapter {
     #[must_use]
     pub fn with_access_level(mut self, level: AccessLevel) -> Self {
         self.first_access = Some(level);
+        self
+    }
+
+    /// Names the process, with an id that no other process of the session has. It keeps the ids of
+    /// requests for the user apart. Without one, the first command stands in for it.
+    #[must_use]
+    pub fn with_process_id(mut self, process_id: impl Into<String>) -> Self {
+        self.process_id = Some(process_id.into());
         self
     }
 
@@ -419,6 +427,12 @@ impl AcpAdapter {
         self.subagents.contains(&subagent).then_some(Some(subagent))
     }
 
+    /// Whether a session has nothing to do with this one. Until this one has an id, there is no
+    /// telling.
+    fn is_foreign(&self, session_id: &NativeSessionId) -> bool {
+        self.session_id.is_some() && self.scope_of(session_id).is_none()
+    }
+
     fn handle_message(&mut self, message: Incoming<Request>) {
         match message {
             Incoming::Response {
@@ -477,6 +491,9 @@ impl AcpAdapter {
             let method = CLIENT_METHOD_NAMES.session_request_permission;
             return self.unrecognized(Some(method.to_owned()), raw);
         };
+        if self.is_foreign(&permission.session_id) {
+            return self.answer(id, Err(Error::invalid_params()));
+        }
         if self.phase != Phase::Ready {
             self.answer(id, cancelled());
             let text = format!(
@@ -535,6 +552,11 @@ impl AcpAdapter {
     }
 
     fn ask_questions(&mut self, id: RpcId, params: &Value) {
+        // It isn't this Thread's to decline.
+        let session_id = params["sessionId"].as_str().map(NativeSessionId::new);
+        if session_id.as_ref().is_some_and(|id| self.is_foreign(id)) {
+            return self.answer(id, Err(Error::invalid_params()));
+        }
         let form = if self.phase == Phase::Ready {
             requests::form(params).map_err(|problem| format!("a form with {problem}"))
         } else {
@@ -544,8 +566,9 @@ impl AcpAdapter {
             Ok(form) => form,
             Err(form) => {
                 self.answer(id, Ok(requests::form_declined()));
-                let session_id = params["sessionId"].as_str().map(NativeSessionId::new);
-                let scope = session_id.and_then(|id| self.scope_of(&id)).flatten();
+                // One from before the session has an id belongs to this Thread as a whole.
+                let scope = session_id.and_then(|id| self.scope_of(&id));
+                let scope = scope.unwrap_or_default();
                 let text = format!("{} sent {form}, so Stead declined it.", self.name());
                 let level = NoticeLevel::Warning;
                 return self.emit_in(&scope, EventKind::Notice { level, text });
@@ -571,12 +594,10 @@ impl AcpAdapter {
         self.open_request(request_id, id, scope, asked, PendingKind::Form { fields });
     }
 
-    /// The id of a new request for the user. The agent numbers its own again in each process, so
-    /// the first command tells the processes of a session apart.
+    /// The id of a new request for the user. The agent numbers its own again in each process.
     fn next_request_id(&mut self) -> RequestId {
         self.requests_opened += 1;
-        let process = self.first_command.as_ref();
-        let process = process.map_or("acp", CommandId::as_str);
+        let process = self.process_id.as_deref().unwrap_or("acp");
         RequestId::new(format!("{process}-{}", self.requests_opened))
     }
 
@@ -967,12 +988,9 @@ impl AcpAdapter {
             return self.fail("didn't name the session it opened".to_owned());
         };
         self.session_id = Some(session_id.clone());
-        // What came before the answer is older than what is in it.
-        let early = std::mem::take(&mut self.early);
-        self.early = early
-            .into_iter()
-            .filter(|params| !self.is_outdated(params, &opened))
-            .collect();
+        for params in std::mem::take(&mut self.early) {
+            self.take_early(params, &opened);
+        }
         if !opened.options.is_empty() {
             self.config.take_options(opened.options);
         }
@@ -1007,23 +1025,17 @@ impl AcpAdapter {
         }
     }
 
-    /// Whether the answer that opened the session says all that an earlier update does. This takes
-    /// the config options from one, for an answer without any.
-    fn is_outdated(&mut self, params: &Value, opened: &Opened) -> bool {
-        let Ok(update) = self.protocol.session_update(params) else {
-            return false;
-        };
-        if self.session_id.as_ref() != Some(&update.session_id) {
-            return false;
-        }
-        match update.update {
-            Update::Options(options) => {
-                self.config.take_options(options);
-                true
-            }
-            Update::Mode(_) => true,
-            Update::Commands(_) => !opened.commands.is_empty(),
-            _ => false,
+    /// Takes an update from before the answer that opened the session. What the answer says is
+    /// newer, so such an update only counts for what the answer leaves out. Any that isn't about
+    /// how the session is set up is kept for when that is done.
+    fn take_early(&mut self, params: Value, opened: &Opened) {
+        let update = self.protocol.session_update(&params).ok();
+        let own = update.filter(|update| self.session_id.as_ref() == Some(&update.session_id));
+        match own.map(|own| own.update) {
+            Some(Update::Options(options)) => self.config.take_options(options),
+            Some(Update::Mode(_)) => {}
+            Some(Update::Commands(_)) if !opened.commands.is_empty() => {}
+            _ => self.early.push(params),
         }
     }
 
@@ -1230,6 +1242,9 @@ impl AcpAdapter {
         match (answer, self.protocol) {
             (PromptAnswer::Accepted { message_id }, _) => {
                 self.unmatched.retain(|message| message.id != message_id);
+                self.cursors
+                    .name_prompt(command_id.as_str(), Some(message_id.clone()));
+                self.report_capabilities();
                 if let Some(prompt) = unreported {
                     self.report_prompt(prompt, Some(&message_id));
                 }
@@ -1238,12 +1253,15 @@ impl AcpAdapter {
             (PromptAnswer::TurnFinished { outcome, usage }, _) => {
                 self.finish_prompt(unreported, outcome, usage);
             }
-            (PromptAnswer::Refused(outcome), protocol) => match unreported {
-                // The agent did nothing about it, so a running Turn is another prompt's.
-                Some(prompt) => self.settle_untaken(prompt, outcome),
-                None if protocol == Protocol::V1 => self.finish_prompt(None, outcome, None),
-                None => {}
-            },
+            (PromptAnswer::Refused(outcome), protocol) => {
+                self.cursors.name_prompt(command_id.as_str(), None);
+                match unreported {
+                    // The agent did nothing about it, so a running Turn is another prompt's.
+                    Some(prompt) => self.settle_untaken(prompt, outcome),
+                    None if protocol == Protocol::V1 => self.finish_prompt(None, outcome, None),
+                    None => {}
+                }
+            }
         }
         self.report_unmatched();
         if self.unmatched.is_empty()
@@ -1358,8 +1376,9 @@ impl AcpAdapter {
             // The agent may give it work again, and then says again whether it can be stopped.
             Update::Subagent(mut patch) => {
                 patch.can_cancel = None;
-                let parent = self.scope_of(session_id).flatten();
-                self.subagents.update(parent.as_ref(), patch);
+                if let Some(parent) = self.scope_of(session_id) {
+                    self.subagents.update(parent.as_ref(), patch);
+                }
             }
             _ => {}
         }
@@ -1369,8 +1388,10 @@ impl AcpAdapter {
     fn place(&mut self, update: &Update) {
         if self.protocol == Protocol::V2
             && let Some(entity) = update.entity()
+            && self.cursors.saw(entity)
         {
-            self.cursors.saw(entity);
+            // A cursor can be announced before what it is next to, and be forgotten with it.
+            self.report_capabilities();
         }
     }
 
@@ -1378,9 +1399,12 @@ impl AcpAdapter {
     fn begin_work(&mut self, scope: &Scope) {
         match scope {
             None => self.start_prompted_turn(),
-            Some(subagent) => {
-                self.with_subagents(|subagents, events| subagents.infer_start(subagent, events));
+            Some(subagent) if self.subagents.infers_start(subagent) => {
+                // Nothing but the prompt could have made it start.
+                self.start_prompted_turn();
+                self.with_subagents(|subagents, events| subagents.start(subagent, events));
             }
+            Some(_) => {}
         }
     }
 
@@ -1494,6 +1518,9 @@ impl AcpAdapter {
         let activity = patch.activity.take();
         self.subagents.update(parent.as_ref(), patch);
         if let Some(activity) = activity {
+            if activity.outcome.is_none() && !self.subagents.is_running(&subagent) {
+                self.begin_work(parent);
+            }
             self.handle_activity(&subagent, activity);
         }
         self.report_capabilities();
@@ -1502,6 +1529,9 @@ impl AcpAdapter {
     fn handle_activity(&mut self, subagent: &SubagentScope, mut activity: Activity) {
         if self.protocol == Protocol::V1 {
             activity.background = activity.outcome.as_ref().and_then(background_after);
+        }
+        if activity.outcome.is_none() && !self.subagents.is_running(subagent) {
+            self.start_prompted_turn();
         }
         let is_stopped = self.with_subagents(|subagents, events| {
             subagents.take_activity(subagent, activity, events)
@@ -1530,6 +1560,10 @@ impl AcpAdapter {
                 self.report_background(background);
                 if !self.turn_active {
                     self.start_turn();
+                    for prompt in self.in_flight.iter().filter(|prompt| prompt.starts_turn) {
+                        let command_id = prompt.command_id.to_string();
+                        self.cursors.saw(Entity::Prompt(command_id));
+                    }
                 }
             }
             Update::OutOfSight { background } => self.report_background(background),
@@ -1779,7 +1813,8 @@ impl Adapter for AcpAdapter {
 
     /// Takes a command. One that comes before the session is open waits for it.
     fn handle_command(&mut self, command: Command) {
-        self.first_command.get_or_insert_with(|| command.id.clone());
+        self.process_id
+            .get_or_insert_with(|| command.id.to_string());
         let session_id = match (&self.phase, self.session_id.clone()) {
             (Phase::Ready, Some(session_id)) => session_id,
             (Phase::Failed { error }, _) => {

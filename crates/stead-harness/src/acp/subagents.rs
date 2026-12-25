@@ -123,13 +123,11 @@ impl Subagents {
         child.map(|child| &mut child.plans)
     }
 
-    /// Reports that a child works because it did something, unless its agent says when it works.
-    /// What it started earlier can still go on after its work ended.
-    pub(super) fn infer_start(&mut self, subagent: &SubagentScope, events: &mut Vec<Event>) {
+    /// Whether a child starts by doing something. It doesn't if its agent says when it works,
+    /// because what it started earlier can go on after its work ended.
+    pub(super) fn infers_start(&self, subagent: &SubagentScope) -> bool {
         let child = self.children.get(subagent);
-        if child.is_some_and(|child| !child.reports_activity) {
-            self.start(subagent, events);
-        }
+        child.is_some_and(|child| !child.reports_activity && !child.is_running)
     }
 
     /// Takes what the agent says that a child does. It says so more than once, in the updates of
@@ -159,7 +157,8 @@ impl Subagents {
         }
     }
 
-    fn start(&mut self, subagent: &SubagentScope, events: &mut Vec<Event>) {
+    /// Reports that a child works, unless it was working already.
+    pub(super) fn start(&mut self, subagent: &SubagentScope, events: &mut Vec<Event>) {
         let description = self.describe(subagent);
         let Some(child) = self.children.get_mut(subagent) else {
             return;

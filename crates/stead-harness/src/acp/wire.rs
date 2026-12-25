@@ -226,8 +226,34 @@ impl Update {
 
 /// All the work that goes on beside the agent's own.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(from = "SavedBackground")]
 pub(super) struct Background(pub(super) Vec<Work>);
+
+/// What a [`Background`] looks like in a saved state.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedBackground {
+    Work(Vec<Work>),
+    /// From before it held more than calls and terminals. A process that was running when Steady
+    /// was upgraded can still have it.
+    CallsAndTerminals {
+        calls: Vec<ToolCallId>,
+        terminals: Vec<String>,
+    },
+}
+
+impl From<SavedBackground> for Background {
+    fn from(saved: SavedBackground) -> Self {
+        match saved {
+            SavedBackground::Work(work) => Self(work),
+            SavedBackground::CallsAndTerminals { calls, terminals } => {
+                let calls = calls.into_iter().map(|id| Work::Call { id });
+                let terminals = terminals.into_iter().map(|id| Work::Terminal { id });
+                Self(calls.chain(terminals).collect())
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -486,6 +512,13 @@ pub(super) fn prompt_blocks<B: DeserializeOwned>(
     content.iter().map(block).collect()
 }
 
+/// Reads the items of a list that make sense. One that an agent got wrong, or that a later
+/// version of ACP added, is no reason to give up the rest.
+pub(super) fn known_items<T: DeserializeOwned>(list: &Value) -> Vec<T> {
+    let items = list.as_array().into_iter().flatten();
+    items.filter_map(|item| T::deserialize(item).ok()).collect()
+}
+
 /// Reads the config options of either version, as far as Stead has a setting for them.
 pub(super) fn config_options<T: Serialize>(
     options: Vec<T>,
@@ -495,8 +528,9 @@ pub(super) fn config_options<T: Serialize>(
         let option = serde_json::to_value(option)?;
         let text = |field: &str| option[field].as_str().map(str::to_owned);
         let setting = option["category"].as_str().and_then(Setting::of_category);
-        // Only a choice between values has a text for the current one.
-        if let Some(setting) = setting
+        // Other types, such as a switch, take values of another kind.
+        if option["type"] == "select"
+            && let Some(setting) = setting
             && let Some(id) = text("configId").or_else(|| text("id"))
             && let Some(current) = text("currentValue")
         {

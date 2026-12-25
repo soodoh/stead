@@ -74,7 +74,7 @@ pub(super) struct SessionConfig {
     requested_mode: Option<String>,
     /// The latest mode that wasn't plan mode.
     normal_mode: Option<String>,
-    /// The access level chosen during plan mode, for when that ends.
+    /// The access level chosen for when plan mode ends, or `None` for the one before it.
     access_after_plan: Option<AccessLevel>,
     model: Option<Choice>,
     effort: Option<Choice>,
@@ -263,7 +263,11 @@ impl SessionConfig {
     /// session was left in.
     pub(super) fn start_with(&mut self, level: AccessLevel) -> Action {
         match self.mode_with(level).map(str::to_owned) {
-            Some(mode) => self.switch_to(mode),
+            Some(mode) => {
+                // An earlier choice must not come back later.
+                self.access_after_plan = None;
+                self.switch_to(mode)
+            }
             None => Action::Unsupported,
         }
     }
@@ -281,7 +285,13 @@ impl SessionConfig {
             return Action::Unsupported;
         };
         if enabled {
-            return self.switch_to(plan.to_owned());
+            let plan = plan.to_owned();
+            // The agent hasn't said yet that it is at the level it was asked for.
+            let requested = self.requested_mode.as_deref();
+            if let Some(level) = requested.and_then(access_of) {
+                self.access_after_plan = Some(level);
+            }
+            return self.switch_to(plan);
         }
         if !self.coming_mode().is_some_and(is_plan) {
             return Action::Done;

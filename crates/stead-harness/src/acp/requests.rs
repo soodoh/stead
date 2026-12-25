@@ -9,6 +9,7 @@ use crate::request::{
     AnswerError, OptionId, Question, QuestionAnswer, QuestionDefault, QuestionId, QuestionOption,
     RequestId,
 };
+use crate::time;
 
 const YES: &str = "yes";
 const NO: &str = "no";
@@ -73,6 +74,7 @@ enum FieldKind {
     Text {
         min_length: Option<u32>,
         max_length: Option<u32>,
+        format: Option<TextFormat>,
     },
     Number {
         minimum: Option<f64>,
@@ -93,6 +95,62 @@ enum FieldKind {
         /// Whether the form needs a list even when the user selects nothing.
         is_required: bool,
     },
+}
+
+/// What a text has to be.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TextFormat {
+    Email,
+    Uri,
+    Date,
+    DateTime,
+}
+
+impl TextFormat {
+    fn read(format: acp::StringFormat) -> Result<Self, String> {
+        match format {
+            acp::StringFormat::Email => Ok(Self::Email),
+            acp::StringFormat::Uri => Ok(Self::Uri),
+            acp::StringFormat::Date => Ok(Self::Date),
+            acp::StringFormat::DateTime => Ok(Self::DateTime),
+            acp::StringFormat::Other(other) => Err(format!("an unknown format (\"{other}\")")),
+            _ => Err("an unknown format".to_owned()),
+        }
+    }
+
+    /// Checks for what can't be right. The agent checks the rest again.
+    fn check(self, text: &str) -> Result<(), String> {
+        let has_spaces = text.contains(|c: char| c.is_whitespace() || c.is_control());
+        let (is_right, what) = match self {
+            Self::Email => {
+                let parts = text.rsplit_once('@');
+                let is_right = parts.is_some_and(|(name, host)| {
+                    !name.is_empty() && !host.is_empty() && !host.starts_with('.')
+                });
+                (is_right && !has_spaces, "an email address")
+            }
+            Self::Uri => {
+                let scheme = text.split_once(':').map_or("", |(scheme, _)| scheme);
+                let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+                (
+                    is_scheme && !has_spaces,
+                    "a URI, such as https://example.com",
+                )
+            }
+            Self::Date => (time::is_date(text), "a date, such as 2026-12-31"),
+            Self::DateTime => (
+                time::is_date_time(text),
+                "a date and time, such as 2026-12-31T18:00:00Z",
+            ),
+        };
+        is_right
+            .then_some(())
+            .ok_or_else(|| format!("it isn't {what}"))
+    }
 }
 
 /// A form that Stead can show.
@@ -133,6 +191,11 @@ pub(super) fn form(params: &Value) -> Result<Form, String> {
         raw,
         &["properties", "required", "additionalProperties", "$schema"],
     )?;
+    // Stead adds nothing to a form, so it doesn't matter which of the two it is.
+    let additional = &raw["additionalProperties"];
+    if !additional.is_null() && !additional.is_boolean() {
+        return Err("a rule for fields that it doesn't name".to_owned());
+    }
     if schema.properties.is_empty() {
         return Err("no fields".to_owned());
     }
@@ -216,9 +279,11 @@ fn question(
                 (None, Some(options)) => options,
                 (None, None) => {
                     check_keywords(raw, &["default", "minLength", "maxLength", "format"])?;
+                    let format = field.format.map(TextFormat::read).transpose()?;
                     let kind = FieldKind::Text {
                         min_length: field.min_length,
                         max_length: field.max_length,
+                        format,
                     };
                     let default = text_default(field.default);
                     return Ok((
@@ -287,11 +352,22 @@ fn question(
                 raw,
                 &["default", "items", "minItems", "maxItems", "uniqueItems"],
             )?;
-            check_keywords(&raw["items"], &["enum", "anyOf"])?;
-            check_choices(&raw["items"]["anyOf"])?;
+            // No option can be selected twice.
+            let unique = &raw["uniqueItems"];
+            if !unique.is_null() && *unique != true {
+                return Err("an unknown rule (\"uniqueItems\")".to_owned());
+            }
+            let items = &raw["items"];
             let options = match field.items {
-                acp::MultiSelectItems::String(items) => untitled(items.values),
-                acp::MultiSelectItems::Titled(items) => items.options,
+                acp::MultiSelectItems::String(field) => {
+                    check_keywords(items, &["enum"])?;
+                    untitled(field.values)
+                }
+                acp::MultiSelectItems::Titled(field) => {
+                    check_keywords(items, &["anyOf"])?;
+                    check_choices(&items["anyOf"])?;
+                    field.options
+                }
                 _ => return Err("an unknown kind of choice".to_owned()),
             };
             let limit = |limit: Option<u64>| limit.map(|it| u32::try_from(it).unwrap_or(u32::MAX));
@@ -439,6 +515,7 @@ impl FieldKind {
             Self::Text {
                 min_length,
                 max_length,
+                format,
             } => {
                 let Some(text) = text else { return Ok(None) };
                 let length = Some(text.chars().count() as u64);
@@ -448,6 +525,9 @@ impl FieldKind {
                 }
                 if let Some(max) = max_length.filter(|max| length > Some(u64::from(*max))) {
                     return Err(format!("it can have at most {max} characters"));
+                }
+                if let Some(format) = format {
+                    format.check(text)?;
                 }
                 Some(text.into())
             }
