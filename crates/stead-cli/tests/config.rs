@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use stead_cli::config::{
-    ClientFiles, ClientState, ClientStateFile, Color, Config, ConfigError, ConfigFile, Edit,
-    EditError, Filters, LoadedConfig, PendingClick, ProjectKey, Segment, SegmentName, UsageFigure,
-    Value, View, schema,
+    ClientFiles, ClientState, ClientStateFile, Color, Config, ConfigError, ConfigFile, DiffLayout,
+    Edit, EditError, Filters, LoadedConfig, PendingClick, ProjectKey, Segment, SegmentName,
+    UsageFigure, Value, View, schema,
 };
 use stead_cli::keymap::Preset;
 use stead_protocol::thread_log::ThreadId;
@@ -258,6 +258,83 @@ fn a_file_with_anything_wrong_is_refused_whole() {
         })
         .collect();
     insta::assert_snapshot!("refusals", refusals.join("\n"));
+}
+
+#[test]
+fn config_serializes_including_keys() {
+    let loaded = load(
+        r#"
+[keys]
+preset = "emacs"
+[keys.global]
+"prefix N" = "new_thread"
+"C-q" = "none"
+[keys.page]
+"g" = "open_link"
+[keys.page.usage]
+"%" = "fold"
+[[keys.command]]
+key = "prefix g"
+command = "lazygit"
+"#,
+    );
+    let value = serde_json::to_value(&loaded.config).unwrap();
+    assert_eq!(value["confirm_destructive"], true);
+    assert_eq!(value["keys"]["preset"], "emacs");
+    assert_eq!(value["keys"]["global"]["prefix N"], "new_thread");
+    assert_eq!(value["keys"]["global"]["C-q"], "none");
+    assert_eq!(value["keys"]["page"]["g"], "open_link");
+    assert_eq!(value["keys"]["page"]["usage"]["%"], "fold");
+    assert_eq!(value["keys"]["command"][0]["key"], "prefix g");
+    assert_eq!(value["keys"]["command"][0]["command"], "lazygit");
+}
+
+#[test]
+fn replace_swaps_whole_text_with_cas_and_validation() {
+    let directory = Directory::new();
+    let path = directory.join("config.toml");
+    let mut file = ConfigFile::open(&path);
+
+    let (missing, text) = file.read_text().unwrap();
+    assert_eq!(text, "");
+    // Leaving a missing file empty does not create it.
+    file.replace(missing, "").unwrap();
+    assert!(!path.exists());
+
+    file.replace(missing, "[usage]\nshow = \"used\"\n").unwrap();
+    assert_eq!(read(&path), "[usage]\nshow = \"used\"\n");
+    assert_eq!(file.current().config.usage.show, UsageFigure::Used);
+
+    let (base, text) = file.read_text().unwrap();
+    assert_eq!(text, "[usage]\nshow = \"used\"\n");
+
+    // Another writer changes the file before replace.
+    fs::write(&path, "[usage]\nshow = \"left\"\n").unwrap();
+    assert!(matches!(
+        file.replace(base, "[usage]\nshow = \"used\"\n# stale\n"),
+        Err(EditError::Conflict)
+    ));
+    assert_eq!(read(&path), "[usage]\nshow = \"left\"\n");
+
+    // Bad TOML is refused without modifying disk.
+    let (current, _) = file.read_text().unwrap();
+    assert!(matches!(
+        file.replace(current, "[usage\n"),
+        Err(EditError::Refused(_))
+    ));
+    assert_eq!(read(&path), "[usage]\nshow = \"left\"\n");
+
+    // Valid replacement succeeds and clears any prior error.
+    fs::write(&path, "[usage\n").unwrap();
+    let (broken, broken_text) = file.read_text().unwrap();
+    assert_eq!(broken_text, "[usage\n");
+    file.reload();
+    assert!(file.error().is_some());
+    file.replace(broken, "# fixed\n[diff]\nlayout = \"split\"\n")
+        .unwrap();
+    assert_eq!(file.error(), None);
+    assert_eq!(read(&path), "# fixed\n[diff]\nlayout = \"split\"\n");
+    assert_eq!(file.current().config.diff.layout, DiffLayout::Split);
 }
 
 #[test]
