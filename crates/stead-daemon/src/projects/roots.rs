@@ -3,6 +3,7 @@
 //! nested-repository skipping, and relative path / glob excludes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +14,7 @@ use notify::{RecursiveMode, Watcher};
 use stead_protocol::project::{Project, ProjectId};
 use stead_protocol::request::RequestError;
 
-use super::{git, link_threads};
+use super::{Clones, git, link_threads};
 use crate::connections::Clock;
 use crate::database::{Database, projects as db_projects};
 use crate::profile::{ProfileSource, Variables, expand_home};
@@ -27,7 +28,7 @@ pub const MAX_DEPTH: u8 = 3;
 
 /// How many follow-up retries an incomplete `.git` directory gets (for example, while `git init`
 /// is still writing `HEAD`) before it is ignored until another filesystem event arrives.
-const MAX_UNREADY_RETRIES: u8 = 5;
+const MAX_UNREADY_RETRIES: u8 = 15;
 
 /// What scanning one or more Project roots found on disk.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -110,19 +111,43 @@ pub(crate) fn exclusions_for_roots(
     exclusions
 }
 
-/// Whether at least one configured root covers `project_path` within its `depth` without
-/// excluding it.
-pub(crate) fn is_included_by_roots(
-    roots: &[ProjectRoot],
-    project_path: &str,
-    variables: &Variables,
-) -> bool {
-    roots.iter().any(|root| {
-        let Some(rel) = relative_path_under_root(root, project_path, variables) else {
-            return false;
-        };
-        !ExcludeMatcher::new(&root.exclude).is_excluded(&rel)
-    })
+/// Pre-resolved Project roots and compiled exclude matchers, so checking many candidate paths
+/// against the same root snapshot resolves each root and compiles each `GlobSet` once.
+struct CompiledRoots {
+    roots: Vec<CompiledRoot>,
+}
+
+struct CompiledRoot {
+    root_dir: PathBuf,
+    max_depth: usize,
+    excludes: ExcludeMatcher,
+}
+
+impl CompiledRoots {
+    fn new(roots: &[ProjectRoot], variables: &Variables) -> Self {
+        let roots = roots
+            .iter()
+            .filter_map(|root| {
+                let root_dir = resolve_configured_root(&root.path, variables)?;
+                Some(CompiledRoot {
+                    root_dir,
+                    max_depth: usize::from(root.depth.clamp(1, MAX_DEPTH)),
+                    excludes: ExcludeMatcher::new(&root.exclude),
+                })
+            })
+            .collect();
+        Self { roots }
+    }
+
+    fn includes(&self, project_path: &str) -> bool {
+        self.roots.iter().any(|root| {
+            let Some(rel) = relative_path_under_dir(&root.root_dir, root.max_depth, project_path)
+            else {
+                return false;
+            };
+            !root.excludes.is_excluded(&rel)
+        })
+    }
 }
 
 /// Resolves the canonical existing root directories for `roots` that should be watched.
@@ -147,13 +172,25 @@ fn relative_path_under_root(
     project_path: &str,
     variables: &Variables,
 ) -> Option<String> {
-    let expanded = expand_home(&root.path, variables);
+    let root_dir = resolve_configured_root(&root.path, variables)?;
+    let max_depth = usize::from(root.depth.clamp(1, MAX_DEPTH));
+    relative_path_under_dir(&root_dir, max_depth, project_path)
+}
+
+fn resolve_configured_root(raw_path: &str, variables: &Variables) -> Option<PathBuf> {
+    let expanded = expand_home(raw_path, variables);
     if !expanded.is_absolute() {
         return None;
     }
-    let root_dir = fs::canonicalize(&expanded).unwrap_or(expanded);
-    let rel = Path::new(project_path).strip_prefix(&root_dir).ok()?;
-    let max_depth = usize::from(root.depth.clamp(1, MAX_DEPTH));
+    Some(resolve_root_path(&expanded))
+}
+
+fn relative_path_under_dir(
+    root_dir: &Path,
+    max_depth: usize,
+    project_path: &str,
+) -> Option<String> {
+    let rel = Path::new(project_path).strip_prefix(root_dir).ok()?;
     let mut segments = Vec::new();
     for component in rel.components() {
         let Component::Normal(segment) = component else {
@@ -169,6 +206,67 @@ fn relative_path_under_root(
         return None;
     }
     Some(segments.join("/"))
+}
+
+/// Canonicalizes `path` even when its leaf or trailing components no longer exist on disk (for
+/// example, a deleted root under `/tmp` on macOS or a dangling symlink to an unmounted volume).
+/// Walks up to the deepest existing ancestor, follows dangling symlinks up to a bounded hop limit,
+/// canonicalizes the existing prefix, and re-appends the remaining suffix.
+fn resolve_root_path(path: &Path) -> PathBuf {
+    const MAX_SYMLINK_HOPS: usize = 16;
+
+    let mut current = normalize_lexical(path);
+    for _ in 0..MAX_SYMLINK_HOPS {
+        if let Ok(canonical) = fs::canonicalize(&current) {
+            return canonical;
+        }
+        let mut cursor = current.as_path();
+        let mut suffix: Vec<OsString> = Vec::new();
+        loop {
+            if let Ok(canonical) = fs::canonicalize(cursor) {
+                let mut resolved = canonical;
+                for part in suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return normalize_lexical(&resolved);
+            }
+            if let Ok(target) = fs::read_link(cursor) {
+                let mut next = if target.is_absolute() {
+                    target
+                } else {
+                    cursor.parent().unwrap_or(Path::new("/")).join(target)
+                };
+                for part in suffix.into_iter().rev() {
+                    next.push(part);
+                }
+                current = normalize_lexical(&next);
+                break;
+            }
+            let Some(name) = cursor.file_name() else {
+                return current;
+            };
+            suffix.push(name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                return current;
+            };
+            cursor = parent;
+        }
+    }
+    current
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn walk_dir(
@@ -327,6 +425,7 @@ pub(crate) struct WatchState<W> {
     clock: Clock,
     profiles: ProfileSource,
     settings_reloader: SettingsReloader,
+    clones: Arc<Clones>,
 }
 
 impl<W: Watcher> WatchState<W> {
@@ -336,6 +435,7 @@ impl<W: Watcher> WatchState<W> {
         clock: Clock,
         profiles: ProfileSource,
         settings_reloader: SettingsReloader,
+        clones: Arc<Clones>,
     ) -> Self {
         Self {
             watcher,
@@ -345,6 +445,7 @@ impl<W: Watcher> WatchState<W> {
             clock,
             profiles,
             settings_reloader,
+            clones,
         }
     }
 
@@ -389,7 +490,7 @@ impl<W: Watcher> WatchState<W> {
             scan = scan_roots(roots, &self.profiles.variables);
             changed = self.sync_watches(&scan.watch_dirs, false, &empty);
         }
-        self.register_candidates(&scan.repos, true)
+        self.register_candidates(&scan.repos, true, Some(roots))
     }
 
     /// Re-checks candidates whose `.git` directory was not yet a valid git repository on the
@@ -407,7 +508,7 @@ impl<W: Watcher> WatchState<W> {
         if candidates.is_empty() {
             return Ok(());
         }
-        self.register_candidates(&candidates, false)?;
+        self.register_candidates(&candidates, false, None)?;
         self.unready.retain(|_, remaining| *remaining > 0);
         Ok(())
     }
@@ -480,13 +581,12 @@ impl<W: Watcher> WatchState<W> {
             }
         }
 
-        let mut changed = !removed.is_empty() || !added.is_empty();
+        let changed = !removed.is_empty() || !added.is_empty();
         for path in removed {
             self.active_watches.remove(&path);
         }
         for (path, id) in added {
             self.active_watches.insert(path, id);
-            changed = true;
         }
         changed
     }
@@ -495,6 +595,7 @@ impl<W: Watcher> WatchState<W> {
         &mut self,
         candidates: &[PathBuf],
         record_unready: bool,
+        scanned_roots: Option<&[ProjectRoot]>,
     ) -> rusqlite::Result<()> {
         if candidates.is_empty() {
             if record_unready {
@@ -505,8 +606,17 @@ impl<W: Watcher> WatchState<W> {
         let mut known = self.database.read(db_projects::paths)?;
         let mut to_add = Vec::new();
         let mut seen_unready = HashSet::new();
+        let mut mark_unready = |dir: &PathBuf, unready: &mut HashMap<PathBuf, u8>| {
+            if record_unready {
+                seen_unready.insert(dir.clone());
+                unready.entry(dir.clone()).or_insert(MAX_UNREADY_RETRIES);
+            }
+        };
 
         for dir in candidates {
+            if self.clones.is_target(dir) {
+                continue;
+            }
             if dir.to_str().is_some_and(|path| known.contains(path)) {
                 self.unready.remove(dir);
                 continue;
@@ -529,12 +639,7 @@ impl<W: Watcher> WatchState<W> {
                         resolved = %ancestor,
                         "candidate under Project root resolved to an ancestor repository"
                     );
-                    if record_unready {
-                        seen_unready.insert(dir.clone());
-                        self.unready
-                            .entry(dir.clone())
-                            .or_insert(MAX_UNREADY_RETRIES);
-                    }
+                    mark_unready(dir, &mut self.unready);
                 }
                 Err(error) => {
                     tracing::debug!(
@@ -542,12 +647,7 @@ impl<W: Watcher> WatchState<W> {
                         %error,
                         "candidate under Project root is not a ready git repository"
                     );
-                    if record_unready {
-                        seen_unready.insert(dir.clone());
-                        self.unready
-                            .entry(dir.clone())
-                            .or_insert(MAX_UNREADY_RETRIES);
-                    }
+                    mark_unready(dir, &mut self.unready);
                 }
             }
         }
@@ -562,17 +662,29 @@ impl<W: Watcher> WatchState<W> {
         let now = (self.clock)();
         let live_settings = self.profiles.settings.clone();
         let variables = Arc::clone(&self.profiles.variables);
+        let clones = Arc::clone(&self.clones);
+        let scanned_roots = scanned_roots.map(ToOwned::to_owned);
         let added = self.database.write(move |tx| {
             let current = live_settings.current();
             let current_roots = &current.get::<ProjectRoots>().roots;
+            // Re-check live settings inside the write lock so a concurrent `project_remove` or
+            // `project_delete` that excluded a path cannot race with an in-flight scan. Compile
+            // matchers once per batch only when settings changed (or on unready retries).
+            let compiled = match &scanned_roots {
+                Some(scanned) if scanned == current_roots => None,
+                _ => Some(CompiledRoots::new(current_roots, &variables)),
+            };
             let mut added = 0usize;
             for (repo_path, remote_url) in to_add {
+                if clones.is_target(Path::new(&repo_path)) {
+                    continue;
+                }
                 if db_projects::by_path(tx, &repo_path)?.is_some() {
                     continue;
                 }
-                // Re-check live settings inside the write lock so a concurrent `project_remove`
-                // or `project_delete` that excluded this path cannot race with an in-flight scan.
-                if !is_included_by_roots(current_roots, &repo_path, &variables) {
+                if let Some(compiled) = &compiled
+                    && !compiled.includes(&repo_path)
+                {
                     continue;
                 }
                 let project = Project {

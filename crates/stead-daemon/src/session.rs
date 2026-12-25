@@ -391,7 +391,7 @@ impl SteadyCore {
         })?;
         if let Outcome::Result(ResponseBody::SettingsWritten { .. }) = &outcome {
             // The client's next request can already be about a profile that it has just made.
-            self.profiles.settings.catch_up(&self.settings);
+            self.profiles.settings.catch_up_locked(&files);
         }
         Ok(outcome)
     }

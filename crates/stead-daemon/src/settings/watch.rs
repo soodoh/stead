@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::files::SettingsFiles;
+use super::files::{Changing, SettingsFiles};
 use super::{Settings, SettingsError};
 
 /// How often the watcher looks at the file.
@@ -63,7 +63,18 @@ impl LiveSettings {
 
     /// Has what is in `files` now apply at once, after Steady itself changed them. The watcher
     /// looks at that version too, a little later, and reports on it.
+    ///
+    /// Acquires [`SettingsFiles::change`] so concurrent `steady.toml` edits and watcher reloads
+    /// cannot apply an older revision out of order. Callers already holding [`Changing`] must use
+    /// [`catch_up_locked`](Self::catch_up_locked).
     pub fn catch_up(&self, files: &SettingsFiles) {
+        let changing = files.change();
+        self.catch_up_locked(&changing);
+    }
+
+    /// Like [`catch_up`](Self::catch_up), for a caller that already holds [`Changing`].
+    pub fn catch_up_locked(&self, files: &Changing<'_>) {
+        let files = files.files();
         if let Ok((_, text)) = files.text()
             && let Ok(settings) = files.load(&text)
         {
@@ -232,12 +243,26 @@ impl<R: FnMut(Option<&SettingsError>)> File<R> {
         let file = self.files.path().display();
         match loaded {
             Ok(settings) => {
-                tracing::info!(%file, "settings loaded");
-                for warning in settings.warnings() {
-                    tracing::warn!(%file, %warning, "a setting does nothing or is out of date");
+                // Serialize `LiveSettings::replace` against in-flight `Changing` edits and skip
+                // installing a stale version when disk bytes changed in the meantime; the next
+                // poll will pick up the newer file. Drop `_changing` before `report` so no
+                // database write runs under the settings lock.
+                let replaced = {
+                    let _changing = self.files.change();
+                    if Contents::read(self.files.path()) == self.seen {
+                        tracing::info!(%file, "settings loaded");
+                        for warning in settings.warnings() {
+                            tracing::warn!(%file, %warning, "a setting does nothing or is out of date");
+                        }
+                        self.settings.replace(settings);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if replaced {
+                    (self.report)(None);
                 }
-                self.settings.replace(settings);
-                (self.report)(None);
             }
             Err(error) => {
                 tracing::error!(%file, %error, "the settings are refused; the last good ones stay");
@@ -349,6 +374,46 @@ mod tests {
         assert!(file.poll(unsettled).is_none());
         assert_eq!(reports.get(), 1);
         assert_eq!(hears.try_iter().collect::<Vec<_>>(), [7, 2]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stale_file_load_does_not_regress_live_settings_past_newer_disk_edit() {
+        let name = format!("steady-settings-stale-{}.toml", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "archive.after_days = 10\n").unwrap();
+
+        let reports = Cell::new(0);
+        let secrets = path.with_extension("json");
+        let files = Arc::new(SettingsFiles::new(path.clone(), secrets, registry()));
+        let mut file = File {
+            settings: LiveSettings::new(load(&files, &Contents::Missing).unwrap()),
+            files: Arc::clone(&files),
+            report: |_: Option<&SettingsError>| reports.set(reports.get() + 1),
+            seen: Contents::read(&path),
+        };
+        let settings = file.settings.clone();
+        let (heard, hears) = mpsc::channel();
+        settings.subscribe(move |settings| heard.send(after_days(settings)).unwrap());
+
+        // Another writer updates `steady.toml` under `files.change()` and catches up `LiveSettings`
+        // before `file.load()` runs for the older `file.seen`.
+        {
+            let changing = files.change();
+            let (base, _) = files.text().unwrap();
+            changing
+                .replace(&base, "archive.after_days = 25\n".to_owned())
+                .unwrap();
+            settings.catch_up_locked(&changing);
+        }
+        assert_eq!(after_days(&settings.current()), 25);
+
+        // `file.load()` with stale `seen` (10) must NOT overwrite `LiveSettings` (25) or report.
+        file.load();
+        assert_eq!(after_days(&settings.current()), 25);
+        assert_eq!(reports.get(), 0);
+        assert_eq!(hears.try_iter().collect::<Vec<_>>(), [7, 25]);
         fs::remove_file(&path).unwrap();
     }
 }

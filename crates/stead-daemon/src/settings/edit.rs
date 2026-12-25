@@ -775,28 +775,30 @@ fn append_to_array(text: &str, array: &Array, quoted: &str, newline: &str) -> St
         return replaced(text, span, &format!("[{quoted}]"));
     };
     let last_span = last.span().expect("a parsed element has a place");
-    let last_line_start = start_of_line(text, last_span.start);
+    let last_start_line = start_of_line(text, last_span.start);
+    let last_end_line = start_of_line(text, last_span.end);
     let close_line_start = start_of_line(text, span.end - 1);
-    if !text[span.start..span.end].contains('\n') || last_line_start == close_line_start {
+    if !text[span.start..span.end].contains('\n') || last_end_line == close_line_start {
         return replaced(text, last_span.end..last_span.end, &format!(", {quoted}"));
     }
-    let indent_len = leading_spaces(&text[last_line_start..]);
-    let indent = &text[last_line_start..last_line_start + indent_len];
-    let has_trailing_comma =
-        find_comma(text, last_span.end).is_some_and(|comma| comma < span.end - 1);
-    let insert_at = end_of_line(text, last_span.end);
-    if has_trailing_comma {
-        replaced(
+    let indent_len = leading_spaces(&text[last_start_line..]);
+    let indent = &text[last_start_line..last_start_line + indent_len];
+    if let Some(comma) = find_comma(text, last_span.end).filter(|&comma| comma < span.end - 1) {
+        if start_of_line(text, comma) == close_line_start {
+            return replaced(text, comma + 1..comma + 1, &format!(" {quoted}"));
+        }
+        let insert_at = end_of_line(text, comma);
+        return replaced(
             text,
             insert_at..insert_at,
             &format!("{indent}{quoted},{newline}"),
-        )
-    } else {
-        let with_comma = replaced(text, last_span.end..last_span.end, ",");
-        replaced(
-            &with_comma,
-            insert_at + 1..insert_at + 1,
-            &format!("{indent}{quoted}{newline}"),
-        )
+        );
     }
+    let insert_at = end_of_line(text, last_span.end);
+    let with_comma = replaced(text, last_span.end..last_span.end, ",");
+    replaced(
+        &with_comma,
+        insert_at + 1..insert_at + 1,
+        &format!("{indent}{quoted}{newline}"),
+    )
 }

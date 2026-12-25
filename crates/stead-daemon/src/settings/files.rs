@@ -117,6 +117,11 @@ pub struct Changing<'a> {
 }
 
 impl Changing<'_> {
+    /// The underlying settings files, for callers already holding this lock.
+    pub(super) fn files(&self) -> &SettingsFiles {
+        self.files
+    }
+
     /// Makes `edits` to `steady.toml`, all or none. It writes only if the file is still at
     /// `base`, and only if the result is good. Returns the revision that the file is at then.
     pub fn edit(
@@ -124,12 +129,8 @@ impl Changing<'_> {
         base: &SettingsRevision,
         edits: &[SettingsEdit],
     ) -> Result<SettingsRevision, RequestError> {
-        let old = self.read_at(base)?;
-        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
-            code: ErrorCode::InvalidSettings,
-            message: error.to_string(),
-        })?;
-        let new = self.files.registry.edit(text, edits)?;
+        let (old, text) = self.read_text_at(base)?;
+        let new = self.files.registry.edit(&text, edits)?;
         self.write(&old, new)
     }
 
@@ -152,12 +153,8 @@ impl Changing<'_> {
         from: &str,
         to: &str,
     ) -> Result<Option<SettingsRevision>, RequestError> {
-        let old = self.read_at(base)?;
-        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
-            code: ErrorCode::InvalidSettings,
-            message: error.to_string(),
-        })?;
-        let Some(new) = self.files.registry.rename_project(text, from, to)? else {
+        let (old, text) = self.read_text_at(base)?;
+        let Some(new) = self.files.registry.rename_project(&text, from, to)? else {
             return Ok(None);
         };
         self.write(&old, new).map(Some)
@@ -170,12 +167,8 @@ impl Changing<'_> {
         base: &SettingsRevision,
         exclusions: &[RootExclusion],
     ) -> Result<Option<SettingsRevision>, RequestError> {
-        let old = self.read_at(base)?;
-        let text = std::str::from_utf8(&old).map_err(|error| RequestError {
-            code: ErrorCode::InvalidSettings,
-            message: error.to_string(),
-        })?;
-        let Some(new) = self.files.registry.exclude_in_roots(text, exclusions)? else {
+        let (old, text) = self.read_text_at(base)?;
+        let Some(new) = self.files.registry.exclude_in_roots(&text, exclusions)? else {
             return Ok(None);
         };
         self.write(&old, new).map(Some)
@@ -209,6 +202,17 @@ impl Changing<'_> {
             return Err(conflict());
         }
         Ok(old)
+    }
+
+    fn read_text_at(&self, base: &SettingsRevision) -> Result<(Vec<u8>, String), RequestError> {
+        let old = self.read_at(base)?;
+        let text = std::str::from_utf8(&old)
+            .map_err(|error| RequestError {
+                code: ErrorCode::InvalidSettings,
+                message: error.to_string(),
+            })?
+            .to_owned();
+        Ok((old, text))
     }
 
     /// Makes `new` the file in place of `old`, if it is good.

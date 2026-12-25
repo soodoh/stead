@@ -8,7 +8,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -361,6 +361,7 @@ fn watch_overflow_and_errors_trigger_full_rescan_and_rebuild_watches() {
         clock,
         profiles,
         settings_watcher.reloader(),
+        Arc::default(),
         move |mut handler| {
             thread::spawn(move || {
                 while let Ok(event) = inject_rx.recv() {
@@ -889,9 +890,6 @@ fn incomplete_git_dir_inside_ancestor_repo_retries_until_git_init_finishes() {
     // Ancestor git repository (like a dotfiles repo at `~`) enclosing a Project root.
     let _ancestor = tree.init_repo("ancestor");
     let root = tree.mkdir("ancestor/code");
-    let pending = tree.mkdir("ancestor/code/pending");
-    // Empty `.git` directory before `git init` writes HEAD: `git rev-parse` walks up to `ancestor`.
-    fs::create_dir(pending.join(".git")).unwrap();
 
     let home = Home::new();
     write_settings(
@@ -900,6 +898,13 @@ fn incomplete_git_dir_inside_ancestor_repo_retries_until_git_init_finishes() {
     );
     let _steady = home.start(options(&home));
     let (client, _) = home.connect();
+    assert_eq!(list_projects(&client), []);
+
+    // Create `pending/.git` after startup so the unready retry window is not consumed during boot;
+    // `git rev-parse` walks up to `ancestor` until `git init` writes HEAD.
+    let pending = tree.mkdir("ancestor/code/pending");
+    fs::create_dir(pending.join(".git")).unwrap();
+    thread::sleep(Duration::from_millis(200));
 
     // Neither `ancestor` nor incomplete `pending` should be registered yet.
     assert_eq!(list_projects(&client), []);
@@ -916,4 +921,234 @@ fn incomplete_git_dir_inside_ancestor_repo_retries_until_git_init_finishes() {
     );
     assert!(found.found_by_root);
     assert_eq!(list_projects(&client).len(), 1);
+}
+
+#[test]
+fn continuous_watch_event_burst_flushes_at_max_debounce_without_starving() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("root");
+
+    let home = Home::new();
+    let paths = home.paths();
+    paths.prepare().unwrap();
+    write_settings(
+        &home,
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 1\n", root),
+    );
+
+    let database = Arc::new(
+        Database::open(
+            &paths.database(),
+            &paths.progress_note(),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
+            |_| (),
+        )
+        .unwrap(),
+    );
+    let settings_files = Arc::new(SettingsFiles::new(
+        paths.settings(),
+        paths.secrets(),
+        settings::registry(),
+    ));
+    let settings_watcher = SettingsWatcher::start(Arc::clone(&settings_files), |_| ()).unwrap();
+    let profiles = ProfileSource {
+        settings: settings_watcher.settings().clone(),
+        files: Arc::clone(&settings_files),
+        variables: home.variables(),
+    };
+    let clock = home.options().clock;
+
+    let (inject_tx, inject_rx) = mpsc::channel::<notify::Result<Event>>();
+    let _monitor = Monitor::start_with_watcher(
+        Arc::clone(&database),
+        clock,
+        profiles,
+        settings_watcher.reloader(),
+        Arc::default(),
+        move |mut handler| {
+            thread::spawn(move || {
+                while let Ok(event) = inject_rx.recv() {
+                    handler(event);
+                }
+            });
+            Ok(RecordingWatcher {
+                watched: Arc::default(),
+                unwatched: Arc::default(),
+            })
+        },
+    )
+    .unwrap();
+
+    // Create a repo silently, then continuously flood non-access watch events faster than the
+    // 100 ms trailing debounce; MAX_WATCH_DEBOUNCE (500 ms) must still flush and discover it.
+    let created = tree.init_repo("root/during-flood");
+    let flooding = Arc::new(AtomicBool::new(true));
+    let keep_flooding = Arc::clone(&flooding);
+    let flooder = thread::spawn(move || {
+        while keep_flooding.load(Ordering::Relaxed) {
+            if inject_tx
+                .send(Ok(Event::new(EventKind::Create(CreateKind::Folder))))
+                .is_err()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let found = wait_for("repo discovered despite continuous watch burst", || {
+        database
+            .read(|c| db_projects::by_path(c, created.to_str().unwrap()))
+            .unwrap()
+    });
+    flooding.store(false, Ordering::Relaxed);
+    let _ = flooder.join();
+    assert!(found.found_by_root);
+}
+
+#[test]
+fn project_clone_into_watched_root_preserves_title_and_avoids_discovery_race() {
+    let tree = TempTree::new();
+    let origin = tree.init_repo("origin-repo");
+    let root = tree.mkdir("code");
+
+    let home = Home::new();
+    write_settings(
+        &home,
+        &format!(
+            "[project]\nclone_dir = {:?}\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            root, root
+        ),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    // Clone into the watched root via `project.clone_dir` (`destination: None`) and via an
+    // explicit destination, both with custom titles: root discovery must skip active clone targets
+    // so `project_clone` succeeds, preserves `title`, and marks `found_by_root: false`.
+    let ResponseBody::ProjectCloned { project: via_dir } = result(
+        &client,
+        RequestBody::ProjectClone {
+            source: format!("file://{}", origin.display()),
+            destination: None,
+            title: Some("Via Clone Dir".to_owned()),
+        },
+    ) else {
+        panic!("expected ProjectCloned");
+    };
+    assert_eq!(via_dir.path, root.join("origin-repo").to_str().unwrap());
+    assert_eq!(via_dir.title.as_deref(), Some("Via Clone Dir"));
+    assert!(!via_dir.found_by_root);
+
+    let dest = root.join("cloned-app");
+    let ResponseBody::ProjectCloned { project } = result(
+        &client,
+        RequestBody::ProjectClone {
+            source: format!("file://{}", origin.display()),
+            destination: Some(dest.to_str().unwrap().to_owned()),
+            title: Some("My Cloned App".to_owned()),
+        },
+    ) else {
+        panic!("expected ProjectCloned");
+    };
+    assert_eq!(project.path, dest.to_str().unwrap());
+    assert_eq!(project.title.as_deref(), Some("My Cloned App"));
+    assert!(!project.found_by_root);
+
+    // Wait past the watch debounce window and verify discovery did not overwrite or duplicate them.
+    thread::sleep(Duration::from_millis(250));
+    let projects = list_projects(&client);
+    assert_eq!(projects, [via_dir, project]);
+}
+
+#[test]
+fn removing_missing_project_under_deleted_symlinked_root_still_excludes_it() {
+    let tree = TempTree::new();
+
+    // Case 1: root lives under a symlinked parent (like `/tmp` -> `/private/tmp` on macOS).
+    let real_parent = tree.mkdir("real-parent");
+    let link_parent = tree.path("link-parent");
+    symlink(&real_parent, &link_parent).unwrap();
+    let real_root_a = tree.mkdir("real-parent/code");
+    let repo_a = tree.init_repo("real-parent/code/app-a");
+    let configured_root_a = link_parent.join("code");
+
+    // Case 2: root path itself is a symlink whose target directory is later deleted/unmounted.
+    let real_root_b = tree.mkdir("volume/code");
+    let repo_b = tree.init_repo("volume/code/app-b");
+    let link_root_b = tree.path("code-link");
+    symlink(&real_root_b, &link_root_b).unwrap();
+
+    let home = Home::new();
+    write_settings(
+        &home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 1\n\n[[projects.roots]]\npath = {:?}\ndepth = 1\n",
+            configured_root_a, link_root_b
+        ),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    let projects = list_projects(&client);
+    assert_eq!(projects.len(), 2);
+    let proj_a = projects
+        .iter()
+        .find(|p| p.path == repo_a.to_str().unwrap())
+        .unwrap()
+        .clone();
+    let proj_b = projects
+        .iter()
+        .find(|p| p.path == repo_b.to_str().unwrap())
+        .unwrap()
+        .clone();
+
+    // Delete both target root trees so both Projects become `missing: true` and `link_root_b`
+    // becomes a dangling symlink.
+    fs::remove_dir_all(&real_root_a).unwrap();
+    fs::remove_dir_all(&real_root_b).unwrap();
+    wait_for("both Projects to become missing", || {
+        let all = list_projects(&client);
+        (all.len() == 2 && all.iter().all(|p| p.missing)).then_some(())
+    });
+
+    // Removing both missing Projects must still resolve the symlinked roots and append excludes.
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: proj_a.id,
+                force: false,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    assert_eq!(
+        result(
+            &client,
+            RequestBody::ProjectRemove {
+                project_id: proj_b.id,
+                force: false,
+            },
+        ),
+        ResponseBody::ProjectRemoved
+    );
+    let text = fs::read_to_string(home.paths().settings()).unwrap();
+    assert!(text.contains("exclude = [\"app-a\"]"), "{text}");
+    assert!(text.contains("exclude = [\"app-b\"]"), "{text}");
+
+    // Recreate both roots and repos: neither excluded repo should be rediscovered, while a new
+    // sibling under the recreated root IS discovered.
+    let _recreated_a = tree.init_repo("real-parent/code/app-a");
+    let _recreated_b = tree.init_repo("volume/code/app-b");
+    let fresh = tree.init_repo("real-parent/code/fresh");
+    wait_for("fresh repo under recreated root to be discovered", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.path == fresh.to_str().unwrap())
+    });
+    let final_projects = list_projects(&client);
+    assert_eq!(final_projects.len(), 1);
+    assert_eq!(final_projects[0].path, fresh.to_str().unwrap());
 }

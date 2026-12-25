@@ -1,7 +1,7 @@
 //! Projects: git repository lifecycle, cwd resolution via `git rev-parse --git-common-dir`,
 //! remote URL normalization, and missing/restored directory tracking.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,10 @@ const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 /// Maximum wait before flushing a continuous burst of filesystem events.
 const MAX_WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// Maximum number of queued monitor events drained per loop iteration so continuous bursts cannot
+/// starve debounce flushing or reconciliation.
+const MAX_DRAIN_BATCH: usize = 1024;
+
 /// How long to wait before retrying a `.git` directory that was not yet a ready git repository.
 const UNREADY_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -67,10 +71,12 @@ pub struct ProjectContext {
 }
 
 /// The `project_clone` requests under way. A repeat of one, on another connection, waits for it
-/// and gets its outcome.
+/// and gets its outcome, and root discovery skips any active clone's destination until the clone
+/// finishes registering its Project.
 #[derive(Default)]
 pub struct Clones {
     under_way: Mutex<HashSet<DedupeKey>>,
+    targets: Mutex<HashMap<PathBuf, usize>>,
     ended: Condvar,
     stopping: AtomicBool,
 }
@@ -86,6 +92,23 @@ impl Clones {
         self.stopping.load(Ordering::SeqCst)
     }
 
+    /// Whether a `project_clone` is currently writing or registering a repository at `path`.
+    pub(crate) fn is_target(&self, path: &Path) -> bool {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(path)
+    }
+
+    fn reserve_target(&self, target: PathBuf) -> CloneTarget<'_> {
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        *targets.entry(target.clone()).or_insert(0) += 1;
+        CloneTarget {
+            clones: self,
+            target,
+        }
+    }
+
     fn begin(&self, key: DedupeKey) -> Cloning<'_> {
         let under_way = self
             .under_way
@@ -96,6 +119,29 @@ impl Clones {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key);
         Cloning { clones: self, key }
+    }
+}
+
+/// Keeps a canonical destination path hidden from Project-root discovery while `project_clone` is
+/// cloning into it and inserting the Project.
+struct CloneTarget<'a> {
+    clones: &'a Clones,
+    target: PathBuf,
+}
+
+impl Drop for CloneTarget<'_> {
+    fn drop(&mut self) {
+        let mut targets = self
+            .clones
+            .targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = targets.get_mut(&self.target) {
+            *count -= 1;
+            if *count == 0 {
+                targets.remove(&self.target);
+            }
+        }
     }
 }
 
@@ -275,10 +321,16 @@ impl Monitor {
         clock: Clock,
         profiles: ProfileSource,
         settings_reloader: SettingsReloader,
+        clones: Arc<Clones>,
     ) -> io::Result<Self> {
-        Self::start_with_watcher(database, clock, profiles, settings_reloader, |handler| {
-            notify::recommended_watcher(handler)
-        })
+        Self::start_with_watcher(
+            database,
+            clock,
+            profiles,
+            settings_reloader,
+            clones,
+            notify::recommended_watcher,
+        )
     }
 
     /// Starts the background monitor thread with a caller-supplied `notify::Watcher` factory.
@@ -287,6 +339,7 @@ impl Monitor {
         clock: Clock,
         profiles: ProfileSource,
         settings_reloader: SettingsReloader,
+        clones: Arc<Clones>,
         make_watcher: F,
     ) -> io::Result<Self>
     where
@@ -343,6 +396,7 @@ impl Monitor {
             Arc::clone(&clock),
             profiles,
             settings_reloader,
+            clones,
         );
         if let Err(error) = root_state.sync(false, &BTreeSet::new()) {
             tracing::warn!(%error, "cannot scan Project roots at startup");
@@ -458,7 +512,10 @@ fn run_monitor_loop<W: notify::Watcher>(
                 if classify(first) {
                     return;
                 }
-                while let Ok(extra) = rx.try_recv() {
+                for _ in 0..MAX_DRAIN_BATCH {
+                    let Ok(extra) = rx.try_recv() else {
+                        break;
+                    };
                     if classify(extra) {
                         return;
                     }
@@ -470,7 +527,11 @@ fn run_monitor_loop<W: notify::Watcher>(
                     let max_at = *timers
                         .debounce_max
                         .get_or_insert(event_at + MAX_WATCH_DEBOUNCE);
-                    timers.debounce_until = Some((event_at + WATCH_DEBOUNCE).min(max_at));
+                    if event_at >= max_at {
+                        timers.flush_sync(root_state, database, clock, false);
+                    } else {
+                        timers.debounce_until = Some((event_at + WATCH_DEBOUNCE).min(max_at));
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -673,10 +734,14 @@ fn clone_project(
 
     let known = ctx.database.read(db_projects::paths)?;
     let attempt = fresh_id(now)?.to_string();
+    // Held across `git::clone`, `prepare_existing_repo`, and the database write so Project-root
+    // discovery cannot register the newly cloned repository before `clone_project` does.
+    let mut _clone_target = None;
     let cloned = check_optional_title(title.as_deref())
         .and_then(|()| clone_target(&ctx.profiles, &source, destination.as_deref()))
         .and_then(|(url, target)| {
-            check_vacant(&target, &known)?;
+            let canonical_target = check_vacant(&target, &known)?;
+            _clone_target = Some(ctx.clones.reserve_target(canonical_target));
             let home = (ctx.profiles.variables)("HOME");
             let request = key.client_request_id.to_string();
             let is_stopping = || ctx.clones.is_stopping();
@@ -758,8 +823,9 @@ fn clone_target(
 }
 
 /// Refuses to clone into `target` when something is there, or when one of the `known` Projects
-/// has its repository there, even if that is missing now. It makes the directory `target` goes in.
-fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<(), RequestError> {
+/// has its repository there, even if that is missing now. It makes the directory `target` goes in
+/// and returns the canonical path `target` will occupy.
+fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<PathBuf, RequestError> {
     let failed = |message: String| refusal(ErrorCode::CloneFailed, message);
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(failed(
@@ -788,7 +854,7 @@ fn check_vacant(target: &Path, known: &BTreeSet<String>) -> Result<(), RequestEr
             target.display()
         )));
     }
-    Ok(())
+    Ok(path)
 }
 
 fn rename(
@@ -1035,7 +1101,7 @@ fn remove_or_delete(
     if rewrote_settings.is_some() {
         // Apply the new exclude in LiveSettings before deleting from the database so a concurrent
         // root scan cannot race and rediscover the Project.
-        ctx.profiles.settings.catch_up(&ctx.settings);
+        ctx.profiles.settings.catch_up_locked(&files);
     }
 
     let result = ctx
@@ -1096,7 +1162,7 @@ fn rollback_settings_exclude(
                 "cannot put `steady.toml` back after removing a Project failed"
             );
         } else {
-            ctx.profiles.settings.catch_up(&ctx.settings);
+            ctx.profiles.settings.catch_up_locked(files);
         }
     }
 }

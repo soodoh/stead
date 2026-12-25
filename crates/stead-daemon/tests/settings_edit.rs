@@ -964,6 +964,24 @@ after_days = 7\r\n";
             "y",
             "projects.roots = [{ path = \"/a\" }, { path = \"/b\", exclude = [\"x\", \"y\"] }]\n",
         ),
+        (
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\"\"\"\na\"\"\"]\n",
+            0,
+            "b",
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\"\"\"\na\"\"\", \"b\"]\n",
+        ),
+        (
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\n  \"a\" # keep\n  ,\n]\n",
+            0,
+            "b",
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\n  \"a\" # keep\n  ,\n  \"b\",\n]\n",
+        ),
+        (
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\n  \"a\"\n,]\n",
+            0,
+            "b",
+            "[[projects.roots]]\npath = \"/a\"\nexclude = [\n  \"a\"\n, \"b\"]\n",
+        ),
     ] {
         let got = registry()
             .exclude_in_roots(input, &[RootExclusion::new(index, rel)])
