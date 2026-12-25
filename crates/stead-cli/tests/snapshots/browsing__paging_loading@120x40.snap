@@ -39,5 +39,5 @@ source: crates/stead-cli/tests/browsing.rs
 "┃                                                                                                        │ message 059 │"
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 " ›                                                                                                                      "
-" connected · ⠙ working · loading earlier items                                                              ↓ more below"
+" connected · ⠋ working · loading earlier items                                                              ↓ more below"
 " stead  ● local  1/1   1 󰍪                                                                                      F1 keys "

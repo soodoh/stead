@@ -5,10 +5,11 @@ use std::path::Path;
 
 use stead_harness::catalogue::Protocol;
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession};
+use stead_harness::request::{AnswerError, QuestionAnswer, RequestId};
 use stead_harness::{
-    AcpAdapter, Adapter, AdapterOutput, Capabilities, ClaudeAdapter, ClockTick, Command, CommandId,
-    LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream, PiAdapter, StateBlob,
-    StateError, TestedVersionRange,
+    AcpAdapter, Adapter, AdapterOutput, Anchor, Capabilities, ClaudeAdapter, ClockTick, Command,
+    CommandId, Event, LaunchError, LaunchSettings, LaunchSpec, NativeSessionId, OutputStream,
+    PiAdapter, StateBlob, StateError, TestedVersionRange,
 };
 use stead_holder::paths::HolderId;
 use stead_protocol::thread::AccessLevel;
@@ -112,6 +113,23 @@ impl HarnessAdapter {
         }
     }
 
+    /// Arms a pending Claude Rewind cut so the resumed launch passes `--resume-session-at`.
+    #[must_use]
+    pub fn with_pending_rewind(self, anchor: Anchor) -> Self {
+        match self {
+            Self::Claude(adapter) => Self::Claude(Box::new(adapter.with_pending_rewind(anchor))),
+            other => other,
+        }
+    }
+
+    /// The pending Claude Rewind cut held by this adapter, if any.
+    pub fn pending_rewind(&self) -> Option<&Anchor> {
+        match self {
+            Self::Claude(adapter) => adapter.pending_rewind(),
+            _ => None,
+        }
+    }
+
     /// The adapter that a saved state is of.
     pub fn restore(state: &StateBlob) -> Result<Self, StateError> {
         Ok(match state.adapter_id.as_str() {
@@ -188,6 +206,20 @@ impl HarnessAdapter {
     /// [`Adapter::save_state`].
     pub fn save_state(&self) -> Result<StateBlob, StateError> {
         with!(self, adapter => adapter.save_state())
+    }
+
+    /// [`Adapter::open_requests`].
+    pub fn open_requests(&self) -> Vec<Event> {
+        with!(self, adapter => adapter.open_requests())
+    }
+
+    /// [`Adapter::check_answers`].
+    pub fn check_answers(
+        &self,
+        request_id: &RequestId,
+        answers: &[QuestionAnswer],
+    ) -> Result<(), AnswerError> {
+        with!(self, adapter => adapter.check_answers(request_id, answers))
     }
 }
 

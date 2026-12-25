@@ -50,7 +50,7 @@ pub(crate) struct ThreadRecord {
     /// What its Harness session can do now, by the names of `stead-harness`'s capabilities, as
     /// far as Steady says.
     pub(crate) capabilities: Vec<String>,
-    /// When something last happened in it.
+    /// When its owner last acted in it, or a Turn that they started ended.
     pub(crate) updated_at: Option<Timestamp>,
 }
 
@@ -86,8 +86,8 @@ impl ThreadRecord {
     }
 }
 
-/// What a Thread is doing, as its record says. The protocol's `ThreadState` has only the first
-/// two so far.
+/// What a Thread is doing, as its record says: the protocol's `ThreadState`, or `Unknown` for one
+/// that this `stead` doesn't know.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Activity {
@@ -263,6 +263,10 @@ impl Index {
             state: match thread.state {
                 ThreadState::Idle => Activity::Idle,
                 ThreadState::Working => Activity::Working,
+                ThreadState::WaitingOnUser => Activity::WaitingOnUser,
+                ThreadState::WaitingForReset => Activity::WaitingForReset,
+                ThreadState::SetupFailed => Activity::SetupFailed,
+                ThreadState::Interrupted => Activity::Interrupted,
                 _ => Activity::Unknown,
             },
             project_id,
@@ -287,6 +291,13 @@ impl Index {
 
     pub(crate) fn thread(&self, id: &ThreadId) -> Option<&ThreadRecord> {
         self.threads.get(id)
+    }
+
+    /// The times whose age shows somewhere.
+    pub(crate) fn times(&self) -> impl Iterator<Item = Timestamp> {
+        let threads = self.threads.values().filter_map(|it| it.updated_at);
+        let needs_you = self.needs_you.values().filter_map(|it| it.created_at);
+        threads.chain(needs_you)
     }
 
     /// The id of every Thread, in the ids' own order.

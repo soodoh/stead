@@ -46,7 +46,7 @@ impl Transcript {
     pub fn update(&mut self, item: &Item) -> String {
         let mut out = String::new();
         match &item.kind {
-            ItemKind::TurnStarted => {}
+            ItemKind::TurnStarted { .. } | ItemKind::ContextUsage { .. } => {}
             ItemKind::TurnFinished { outcome } => {
                 self.once(&mut out, item, &format!("turn: {}", outcome_name(*outcome)));
             }
@@ -65,10 +65,45 @@ impl Transcript {
                 status,
                 ..
             } => self.tool_call(&mut out, item, title, output, *status),
+            ItemKind::ApprovalRequest { title, .. } => {
+                self.once(&mut out, item, &format!("approval: {}", one_line(title)));
+            }
+            ItemKind::Question { prompts, .. } => {
+                let first = prompts
+                    .first()
+                    .map(|prompt| one_line(&prompt.text))
+                    .unwrap_or_default();
+                self.once(&mut out, item, &format!("question: {first}"));
+            }
+            ItemKind::Plan { .. } => {
+                self.once(&mut out, item, "plan");
+            }
+            ItemKind::TodoList { .. } => {
+                self.once(&mut out, item, "todos");
+            }
+            ItemKind::SubagentStarted {
+                description,
+                status,
+                ..
+            } => {
+                let shown = self.shown.entry(item.id.clone()).or_default();
+                if shown.status.replace(*status) != Some(*status) {
+                    let status = status_name(*status);
+                    let heading = format!("subagent: {} ({status})", one_line(description));
+                    self.line(&mut out, &item.id, &heading);
+                    out.push_str(self.finish());
+                }
+            }
+            ItemKind::Notice { level, text } => {
+                self.once(
+                    &mut out,
+                    item,
+                    &format!("notice ({}): {}", wire_name(level), one_line(text)),
+                );
+            }
             ItemKind::Unknown { name, .. } => {
                 self.once(&mut out, item, &format!("unknown: {}", one_line(name)));
             }
-            // Steady writes none of the other kinds yet.
             kind => self.once(&mut out, item, &format!("item: {}", kind_name(kind))),
         }
         out

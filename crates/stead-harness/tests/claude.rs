@@ -2113,3 +2113,98 @@ fn withdraw_steer_removes_held_prompts_and_steers_without_touching_other_held_co
         [CommandId::new("cmd-rename"), CommandId::new("cmd-model")]
     );
 }
+
+#[test]
+fn api_retry_emits_a_warning_notice_inside_the_turn() {
+    let mut adapter = ready();
+    adapter.handle_command(Command::prompt_text(CommandId::new("cmd-1"), "Hi"));
+    adapter.drain_outputs();
+
+    // When the first request of a Turn is retried, Claude writes `api_retry` after `init` and
+    // before the `user` replay.
+    let mut turn_init = init();
+    turn_init["user_message_uuids"] = json!([PROMPT_1]);
+    let overloaded = json!({
+        "type": "system",
+        "subtype": "api_retry",
+        "attempt": 1,
+        "max_retries": 10,
+        "retry_delay_ms": 2000,
+        "error_status": 529,
+        "error": "overloaded",
+        "session_id": SESSION,
+        "uuid": "00000000-0000-4000-8000-000000000010",
+    });
+    let rate_limited = json!({
+        "type": "system",
+        "subtype": "api_retry",
+        "attempt": 2,
+        "max_retries": 10,
+        "retry_delay_ms": 508,
+        "error_status": 429,
+        "error": "rate_limit",
+        "session_id": SESSION,
+        "uuid": "00000000-0000-4000-8000-000000000011",
+    });
+    let server_error = json!({
+        "type": "system",
+        "subtype": "api_retry",
+        "attempt": 1,
+        "max_retries": 10,
+        "retry_delay_ms": 1144,
+        "error_status": 500,
+        "error": "server_error",
+        "session_id": SESSION,
+        "uuid": "00000000-0000-4000-8000-000000000012",
+    });
+    let connection_error = json!({
+        "type": "system",
+        "subtype": "api_retry",
+        "attempt": 1,
+        "max_retries": 3,
+        "retry_delay_ms": 1000,
+        "error_status": null,
+        "error": "unknown",
+        "session_id": SESSION,
+        "uuid": "00000000-0000-4000-8000-000000000013",
+    });
+    feed(
+        &mut adapter,
+        &[
+            turn_init,
+            overloaded,
+            replay(PROMPT_1, json!([{"type": "text", "text": "Hi"}])),
+            rate_limited,
+            server_error,
+            connection_error,
+            success(),
+        ],
+    );
+
+    let warning = |text: &str| {
+        Event::new(EventKind::Notice {
+            level: NoticeLevel::Warning,
+            text: text.to_owned(),
+        })
+    };
+    let emitted = events(&mut adapter);
+    assert_eq!(
+        emitted[..6],
+        [
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            }),
+            warning("Claude is overloaded · retrying in 2s"),
+            user_message(Some("cmd-1"), PROMPT_1, "Hi"),
+            warning("Claude hit a rate limit · retrying in 1s (attempt 2 of 10)"),
+            warning("Claude's API returned 500 · retrying in 1s"),
+            warning("Claude couldn't reach the API · retrying in 1s"),
+        ]
+    );
+    assert!(matches!(
+        emitted.last().map(|event| &event.kind),
+        Some(EventKind::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        })
+    ));
+}

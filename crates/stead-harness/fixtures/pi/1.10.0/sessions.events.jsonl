@@ -8,6 +8,7 @@
 {"anchor":{"kind":"pi_entry_id","value":"0b7e979a"},"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"pi_entry_id","value":"8c59d3e7"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"RETRY"}]}
+{"type":"notice","level":"warning","text":"The model is overloaded · retrying"}
 {"type":"assistant_message_started","message_id":"1798015131141:0"}
 {"type":"assistant_text_delta","message_id":"1798015131141:0","delta":"ok"}
 {"anchor":{"kind":"pi_entry_id","value":"ddf27763"},"type":"assistant_message_finished","message_id":"1798015131141:0"}

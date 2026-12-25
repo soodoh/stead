@@ -81,6 +81,7 @@ use crate::launch::{
     OutputError, ProbeLaunchRequest,
 };
 use crate::request::{QuestionAnswer, RequestId};
+use crate::retry::Retry;
 use crate::version_notice::SessionVersionNotice;
 
 pub use reader::{PiEntries, PiReader};
@@ -633,6 +634,26 @@ impl PiAdapter {
                     }
                 }
             }
+            WireEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error_message,
+            } => {
+                let error = error_message.unwrap_or_else(|| "The model failed".to_owned());
+                // The message can be the API's whole answer.
+                let reason = if error.to_lowercase().contains("overloaded") {
+                    "The model is overloaded"
+                } else {
+                    error.trim()
+                };
+                let retry = Retry {
+                    delay_ms,
+                    attempt,
+                    most: max_attempts,
+                };
+                self.notice(NoticeLevel::Warning, retry.notice(reason));
+            }
             WireEvent::ExtensionError {
                 extension_path,
                 error,
@@ -649,7 +670,6 @@ impl PiAdapter {
             }
             WireEvent::TurnStart
             | WireEvent::AutoRetryEnd
-            | WireEvent::AutoRetryStart
             | WireEvent::BashExecutionUpdate
             | WireEvent::CompactionStart
             | WireEvent::EntryAppended

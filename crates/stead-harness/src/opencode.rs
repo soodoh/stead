@@ -35,29 +35,35 @@
 //!   compaction, or if it leaves a prompt or report unanswered, as when a run does a stopped
 //!   compaction again. A written summary completes a Turn whose run was still going and got no
 //!   prompt since, and otherwise leaves it interrupted. A summary step that wrote none ends the
-//!   Turn as it ended. After an answer, the Turn ends as the answer did, however the compaction
-//!   ended.
+//!   Turn as it ended. After an answer, a compaction that the user asked for leaves the Turn as
+//!   the answer did, however the compaction ended.
 //! - 2.x's import leaves out the summary step that answers a compaction's request. When opencode
 //!   started the compaction and its summary step ended without writing a summary (after a step
 //!   that overflowed the context, or one that called a tool and had none turned down), the step
-//!   before it takes its end from 1.x's row of it, so the Turn reads the same. When the user
+//!   before it takes its end from 1.x's row of it, so the Turn reads the same. When opencode
+//!   started one after an answer (with no call turned down and no later prompt, waking report, or
+//!   manual compaction ending its run) and its summary step wrote no summary, an imported session
+//!   reads the summary step from 1.x's rows so the Turn reads as in 1.x. When the user
 //!   asked for one while a step that called a tool (and had none turned down) still ran, or
 //!   while a later compaction of its run did, and the summary step ended, an imported session
 //!   reads the summary step from 1.x's rows so the Turn ends there too. Any 1.x `summary: true`
 //!   step that 2.x kept (such as a redone compaction's) is read from 1.x's rows too, so none of its
 //!   text or parts is told and a redone manual compaction ends its Turn as in 1.x. Once 2.x has
-//!   imported the session, an answer's Turn reads as the answer left it, however the compaction
-//!   after it ended. And the next prompt joins the Turn of a tool call if opencode died during the
-//!   compaction after it.
+//!   imported the session, an answer's Turn reads as the answer left it if the compaction after it
+//!   wrote its summary, was asked for by the user, or followed a prompt or waking report sent
+//!   after the answer ended.
 //! - In 1.x, a prompt sent while the model writes its answer stays in that Turn, as the same run
 //!   goes on to it, also once 2.x has imported it. If opencode dies first, the Turn ends after
 //!   that prompt. A 2.x fork's copy of an imported step has no 1.x row, so there the prompt
 //!   starts its own Turn. So it does if 1.x died before it recorded that the step ended, once a
 //!   later step is stored: nothing then tells it from a prompt sent after opencode died.
 //! - A step that opencode died in ends its Turn at the next prompt, unless 1.x wrote the step
-//!   after that prompt, as a shell command that reports its output does: the prompt then came while
-//!   opencode worked, and stays in the Turn. Rows that a fork, `opencode import` or pruning wrote
-//!   again don't show that, and nor do 2.x's, so there the prompt starts its own Turn.
+//!   after that prompt, as a shell command that reports its output does, or a running `task`
+//!   call's Subagent (or one nested under it) wrote messages belonging to that call after it: the
+//!   prompt then came while opencode worked, and stays in the Turn. Rows that a fork, `opencode
+//!   import` or pruning wrote again, a later `task` call continuing the same Subagent, and prompts
+//!   sent directly to the Subagent don't show that, and nor do 2.x's, so there the prompt starts
+//!   its own Turn.
 //! - In 1.x, a command that runs a Subagent, such as `/review`, is stored as a message that
 //!   holds only a `subtask` part. It is told with no user message, and otherwise counts as a
 //!   prompt, so one sent after opencode stopped starts a new Turn.
@@ -189,12 +195,8 @@ fn read(
         if is_taken_back(child, reverted_from) {
             continue;
         }
-        let messages = match database.messages(child) {
-            Ok(messages) => messages,
-            // It is flagged itself, and the session that started it still reads.
-            Err(ReaderError::Flagged(_)) => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        // A flagged child is flagged itself, and the session that started it still reads.
+        let messages = ok_unless_flagged(database.messages(child), Vec::new())?;
         subagents.push(SessionMessages {
             session: child,
             being_written: is_being_written(child, &messages, now),
@@ -202,7 +204,12 @@ fn read(
             copied_through: None,
         });
     }
-    let mut records = events::records(&own, &subagents, prompted);
+    let nested = if root.is_v1 && root.parent_id.is_none() {
+        nested_subagents(database, &children, root, &subagents)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut records = events::records(&own, &subagents, &nested, prompted);
 
     if let Some(anchor) = after {
         let lost = || ReaderError::AnchorNotFound(anchor.clone());
@@ -225,6 +232,51 @@ fn read(
         .into_iter()
         .flat_map(|Record { events, .. }| events)
         .collect())
+}
+
+fn ok_unless_flagged<T>(result: Result<T, ReaderError>, fallback: T) -> Result<T, ReaderError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(ReaderError::Flagged(_)) => Ok(fallback),
+        Err(error) => Err(error),
+    }
+}
+
+/// Loads the 1.x Subagents nested under `direct` (grandchildren and deeper), skipping any taken
+/// back by a staged revert on their parent and any that fail to decode.
+fn nested_subagents<'a>(
+    database: &Database,
+    children: &BTreeMap<&'a str, Vec<&'a Session>>,
+    root: &'a Session,
+    direct: &[SessionMessages<'a>],
+) -> Result<BTreeMap<&'a str, Vec<Message>>, ReaderError> {
+    let mut nested = BTreeMap::new();
+    let mut pending: Vec<&'a Session> = direct
+        .iter()
+        .filter(|child| child.session.is_v1 && !child.messages.is_empty())
+        .map(|child| child.session)
+        .collect();
+    let mut seen: BTreeSet<&'a str> = std::iter::once(root.id.as_str())
+        .chain(direct.iter().map(|child| child.session.id.as_str()))
+        .collect();
+    while let Some(parent) = pending.pop() {
+        // A flagged parent or child is flagged itself, and the session above it still reads.
+        let reverted_from = ok_unless_flagged(reverted_from(database, parent), None)?;
+        for &child in children.get(parent.id.as_str()).into_iter().flatten() {
+            if !child.is_v1
+                || is_taken_back(child, reverted_from)
+                || !seen.insert(child.id.as_str())
+            {
+                continue;
+            }
+            let messages = ok_unless_flagged(database.messages(child), Vec::new())?;
+            if !messages.is_empty() {
+                pending.push(child);
+            }
+            nested.insert(child.id.as_str(), messages);
+        }
+    }
+    Ok(nested)
 }
 
 /// Each session's Subagent sessions.
@@ -336,7 +388,7 @@ fn fork_point(
         being_written: false,
         copied_through: None,
     };
-    let told = events::records(&original, &[], None);
+    let told = events::records(&original, &[], &BTreeMap::new(), None);
     // opencode leaves what is still running out of a fork, even at its boundary. A copy keeps
     // its message's place.
     let copied = database.seqs_through(&session.id, copied_seq)?;

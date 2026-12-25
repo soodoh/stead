@@ -19,6 +19,7 @@ pub use fold::{Items, changed_item, fold};
 
 use crate::Timestamp;
 use crate::string_id::string_id;
+use crate::thread::BackgroundWork;
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -69,6 +70,10 @@ string_id!(
     /// The id of a [`QuestionChoice`], unique within its prompt. Labels can repeat, so this is
     /// what an answer names a choice by.
     ChoiceId
+);
+string_id!(
+    /// The id of an [`ApprovalOption`], unique within its approval request.
+    ApprovalOptionId
 );
 string_id!(
     /// One of the Harness's own ids for a Subagent, such as a Claude tool-use id or task id.
@@ -196,11 +201,71 @@ pub struct Resolution {
 }
 
 /// The answer to an [`ItemKind::ApprovalRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct ApprovalAnswer {
     /// What was decided.
     pub decision: ApprovalDecision,
+    /// The [`ApprovalOption::id`] that was chosen, when the answer picked one of the request's
+    /// options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<ApprovalOptionId>,
+    /// What the user told the Harness along with the answer, such as why it was denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// One way to answer an [`ItemKind::ApprovalRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ApprovalOption {
+    /// The id to answer with, unique within the request.
+    pub id: ApprovalOptionId,
+    /// What choosing it does.
+    pub kind: ApprovalOptionKind,
+    /// Short text to show for it.
+    pub label: String,
+}
+
+/// What choosing an [`ApprovalOption`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOptionKind {
+    /// Allows this one action.
+    AllowOnce,
+    /// Allows this action and later ones like it, as far as the Harness defines that.
+    AllowAlways,
+    /// Denies this one action.
+    DenyOnce,
+    /// Denies this action and later ones like it, as far as the Harness defines that.
+    DenyAlways,
+}
+
+/// Why a Turn started.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnCause {
+    /// Somebody sent a message.
+    #[default]
+    Message,
+    /// Background work ended, or had something to report while it runs, such as a monitor.
+    BackgroundWork {
+        /// The entries known to have ended, with their descriptions. Empty when the work goes on
+        /// or when the Harness doesn't say which entry it was.
+        #[serde(default)]
+        finished: Vec<BackgroundWork>,
+    },
+    /// The Harness started it for another reason, such as a wake-up it had scheduled.
+    Harness,
+}
+
+impl TurnCause {
+    /// Whether this cause is the default [`TurnCause::Message`], which is omitted on the wire.
+    pub fn is_message(&self) -> bool {
+        *self == Self::Message
+    }
 }
 
 /// What became of an approval request.
@@ -254,7 +319,13 @@ pub struct PromptAnswer {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemKind {
     /// A Turn began. The entry's Turn id names it.
-    TurnStarted,
+    TurnStarted {
+        /// Why the Turn started. Omitted on the wire when it is a message, so older entries
+        /// with no cause still decode as [`TurnCause::Message`].
+        #[serde(default, skip_serializing_if = "TurnCause::is_message")]
+        #[cfg_attr(feature = "ts", ts(optional = nullable, as = "Option<TurnCause>"))]
+        cause: TurnCause,
+    },
     /// A Turn ended.
     TurnFinished {
         /// How it ended.
@@ -324,6 +395,16 @@ pub enum ItemKind {
         title: String,
         /// Whether the Harness takes [`ApprovalDecision::AllowAlways`] as an answer.
         can_always_allow: bool,
+        /// Why the Harness asks, if it says so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The possible answers the Harness offered, in the order to show them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(
+            feature = "ts",
+            ts(optional = nullable, as = "Option<Vec<ApprovalOption>>")
+        )]
+        options: Vec<ApprovalOption>,
     },
     /// The agent asks the user something. It waits until [`Patch::Resolve`] records a
     /// [`QuestionAnswer`].
@@ -362,8 +443,9 @@ pub enum ItemKind {
     ContextUsage {
         /// The tokens in the context window.
         used_tokens: u64,
-        /// The most tokens it can hold.
-        window_tokens: u64,
+        /// The most tokens it can hold, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_tokens: Option<u64>,
     },
     /// A Subagent started. The item's own scope is the Subagent that started this one, or none
     /// if the Thread's agent did. [`Patch::SetStatus`] records how it ends.
@@ -692,6 +774,8 @@ pub enum ItemStatus {
     Completed,
     /// Finished with an error.
     Failed,
+    /// Stopped before it finished.
+    Stopped,
 }
 
 /// A change to an existing item's state.
@@ -731,8 +815,9 @@ pub enum Patch {
     SetContextUsage {
         /// The tokens in the context window now.
         used_tokens: u64,
-        /// The most tokens it can hold now.
-        window_tokens: u64,
+        /// The most tokens it can hold now, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_tokens: Option<u64>,
     },
     /// Records the Harness's own id for the item. It says nothing else about the item: which
     /// Turn takes a message is for [`Patch::SetTurn`] to say.

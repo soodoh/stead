@@ -42,12 +42,9 @@ fn assert_set_up(pty: &Pty) {
 
 #[track_caller]
 fn assert_put_back(pty: &Pty) {
-    // The emulator may still be reading the last of what an exited `stead` wrote.
-    let left = wait_for(|| {
-        let screen = pty.screen();
-        (!screen.alternate_screen() && !screen.hide_cursor()).then_some(screen)
-    });
-    let screen = left.expect("the main screen is back, with its cursor");
+    let screen = pty.screen();
+    assert!(!screen.alternate_screen(), "the main screen is back");
+    assert!(!screen.hide_cursor(), "the main screen's cursor is back");
     assert!(pty.is_cooked());
     assert!(!screen.bracketed_paste());
     assert_eq!(screen.mouse_protocol_mode(), MouseProtocolMode::None);
@@ -104,6 +101,8 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
 
     pty.wait_until_shown("Worked for ");
     pty.wait_until_shown("connected · idle");
+    // The end of the reply comes at its own pace.
+    pty.wait_until_shown(&format!("<{}", CHUNKS - 1));
     assert_ne!(e2e.steady_pid(), killed, "stead started Steady again");
     let screen = pty.screen();
     let (_, columns) = screen.size();
@@ -187,7 +186,8 @@ fn a_panic_puts_the_terminal_back_before_it_is_printed() {
     let mut pty = Pty::spawn(command, true);
     assert!(!pty.wait().success());
     // The emulator shows what was printed on the main screen, not on the alternate one.
-    pty.wait_until_shown("the TUI broke");
+    let screen = pty.screen().contents();
+    assert!(screen.contains("the TUI broke"), "{screen}");
     assert!(pty.has_written("\u{1b}[?1049h"));
     assert!(pty.has_written(KEYBOARD[0]));
     assert!(pty.has_written(KEYBOARD[1]));

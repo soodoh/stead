@@ -895,14 +895,21 @@ fn the_mode_is_what_claude_says_it_is() {
 }
 
 #[test]
-fn a_refused_access_level_is_reported_and_changes_nothing() {
+fn a_refused_access_level_is_reported_with_the_one_that_still_holds() {
     let mut adapter = ready();
     adapter.handle_command(set_level(AccessLevel::Auto));
     let (_, request) = written(&mut adapter);
     let error = "Cannot set permission mode to auto: auto mode disabled by settings";
     feed(&mut adapter, &[refused(&request, error)]);
-    let text = notice(&mut adapter);
+    let reported = events(&mut adapter);
+    let EventKind::Notice { text, .. } = &reported[0].kind else {
+        panic!("expected a notice, got {reported:?}");
+    };
     assert!(text.contains(error), "{text}");
+    assert_eq!(
+        reported[1..],
+        [mode_changed(Some(AccessLevel::FullAccess), false)]
+    );
 }
 
 #[test]
@@ -1146,7 +1153,12 @@ fn a_level_that_can_be_turned_off_is_asked_for_after_the_plan() {
     };
     assert_eq!(request["request"]["mode"], "auto");
     feed(&mut adapter, &[refused(request, "auto mode disabled")]);
-    notice(&mut adapter);
+    let reported = events(&mut adapter);
+    assert!(matches!(reported[0].kind, EventKind::Notice { .. }));
+    assert_eq!(
+        reported[1..],
+        [mode_changed(Some(AccessLevel::Supervised), false)]
+    );
     feed(&mut adapter, &[status("default")]);
     assert_eq!(events(&mut adapter), []);
 }

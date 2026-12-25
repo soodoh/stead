@@ -379,6 +379,28 @@ describe("ClientSession (sans-IO core)", () => {
 			{ type: "subagent_stop", thread_id, subagent_id },
 			{ type: "subagent_background", thread_id, subagent_id },
 			{ type: "subagent_steer", thread_id, subagent_id, text: "Hello" },
+			{
+				type: "approval_answer",
+				thread_id,
+				request_id: "req-1",
+				option_id: "allow",
+			},
+			{
+				type: "question_answer",
+				thread_id,
+				request_id: "req-2",
+				answers: [],
+			},
+			{
+				type: "question_dismiss",
+				thread_id,
+				request_id: "req-2",
+			},
+			{
+				type: "background_work_stop",
+				thread_id,
+				work_id: "bg-1",
+			},
 		] satisfies RequestBody[]) {
 			expect(isMutatingRequest(body)).toBe(true);
 		}

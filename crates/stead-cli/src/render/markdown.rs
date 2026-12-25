@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::highlight::{Colors, highlight};
 use super::rows::{LINK, Piece, Row, cut, linked, marked, wrapped, wrapped_as_is};
+use super::streaming;
 use crate::text::{is_typographic_punctuation, is_url, printable, urls};
 
 /// Text gets no narrower than this, however deep it is in lists and quotes.
@@ -20,13 +21,21 @@ const NARROWEST_COLUMN: usize = 10;
 /// What is between two columns of a table.
 const COLUMN_GAP: &str = " │ ";
 
-const OPTIONS: Options = Options::ENABLE_TABLES
+/// What of Markdown there is besides its core.
+pub(super) const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_TASKLISTS)
     .union(Options::ENABLE_STRIKETHROUGH);
 
-/// `text` as rows at most `width` columns wide.
-pub(super) fn render(text: &str, colors: Colors, width: usize) -> Vec<Row> {
-    let text = with_literal_urls(printable(text));
+/// `text` as rows at most `width` columns wide. If it still `grows`, what more of it could give
+/// another look waits, and what is open at its end shows as if it were closed.
+pub(super) fn render(text: &str, grows: bool, colors: Colors, width: usize) -> Vec<Row> {
+    let text = printable(text);
+    let text = if grows {
+        streaming::closed(streaming::settled(&text).to_owned())
+    } else {
+        text
+    };
+    let text = with_literal_urls(text);
     let mut renderer = Renderer::new(colors, width.max(1));
     for event in Parser::new_ext(&text, OPTIONS) {
         renderer.event(event);
@@ -640,7 +649,12 @@ mod tests {
     use crate::render::rows::tests::dump;
 
     fn shown(text: &str, width: usize) -> String {
-        dump(&render(text, Colors::On, width))
+        dump(&render(text, false, Colors::On, width))
+    }
+
+    /// What shows while more of `text` is to come.
+    fn so_far(text: &str) -> String {
+        dump(&render(text, true, Colors::On, 60))
     }
 
     #[test]
@@ -899,14 +913,118 @@ mod tests {
     }
 
     #[test]
-    fn text_that_is_still_streaming_shows_as_it_is_so_far() {
-        let text = "half `open and **bold\n\n```rust\nlet x";
-        insta::assert_snapshot!(shown(text, 40), @r"
-        half `open and **bold
+    fn a_line_that_is_only_a_marker_so_far_does_not_show() {
+        for marker in [
+            "#", "### ", "-", "- ", "* ", "1.", "12) ", "> ", "> - ", "- [", "- [ ", "- [ ] ",
+            "- [x] ", "--", "***", "`", "```", "~~~", "| ", "| a ", "=",
+        ] {
+            assert_eq!(so_far(&format!("Intro\n{marker}")), "Intro", "{marker:?}");
+            assert_eq!(so_far(marker), "", "{marker:?}");
+        }
+        for (text, shown) in [
+            ("Intro\n42 ", "Intro 42"),
+            ("Intro\n\n- a", "Intro\n\n{cyan}• {}a"),
+            ("```\na | b", "{dim}│ {}a | b"),
+            ("```\n| b", "{dim}│ {}| b"),
+            ("a | b", "a | b"),
+        ] {
+            assert_eq!(so_far(text), shown, "{text:?}");
+        }
+    }
 
-        {dim}│ rust
-        {dim}│ {magenta}let{} x
-        ");
+    #[test]
+    fn what_is_not_closed_yet_looks_as_if_it_were() {
+        for (text, shown) in [
+            ("See **bold text", "See {bold}bold text"),
+            ("See **bold ", "See {bold}bold"),
+            ("See **bold\ntext\n", "See {bold}bold text"),
+            ("**`a` and `b", "{yellow bold}a{bold} and {yellow bold}b"),
+            ("# See **it", "{bold underlined}See it"),
+            ("- **a**\n- **b", "{cyan}• {bold}a\n{cyan}• {bold}b"),
+            ("Run `cargo test", "Run {yellow}cargo test"),
+            ("Run `a **b** ", "Run {yellow}a **b**"),
+            ("In `a **b` and **it", "In {yellow}a **b{} and {bold}it"),
+            (
+                "At https://a.dev/_x/y **it",
+                "At {blue underlined}https://a.dev/_x/y<https://a.dev/_x/y>{} {bold}it",
+            ),
+            // An address in it stays as it is.
+            (
+                "Run `curl https://a.dev/foo_bar",
+                "Run {yellow}curl {blue underlined}https://a.dev/foo_bar<https://a.dev/foo_bar>",
+            ),
+            (
+                "See **https://a.dev/_x/y",
+                "See {blue bold underlined}https://a.dev/_x/y<https://a.dev/_x/y>",
+            ),
+            (
+                "At https://a.dev/**x and",
+                "At {blue underlined}https://a.dev/**x<https://a.dev/**x>{} and",
+            ),
+            // Nothing is in it yet.
+            ("See **", "See"),
+            ("See `", "See"),
+        ] {
+            assert_eq!(so_far(text), shown, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_marker_that_opens_nothing_stays_as_it_is() {
+        for text in [
+            "2 ** 3 is",
+            "2 *",
+            "a**b is",
+            "in *.rs files",
+            "a _private one",
+            "in **/*.rs files",
+            r"\**a is",
+            "- 2**3\n- b",
+            "**a\n\nb",
+        ] {
+            assert_eq!(so_far(&format!("{text} ")), shown(text, 60), "{text:?}");
+        }
+        let code = "```\nf(a)[b](**c";
+        assert_eq!(so_far(code), shown(code, 60));
+    }
+
+    #[test]
+    fn a_table_gets_its_rows_once_they_are_complete() {
+        let table = "Intro\n\n| Name | What |\n| --- | --- |\n| one | two |\n| three | four |\n";
+        let mut steps: Vec<String> = Vec::new();
+        for (end, _) in table.char_indices() {
+            steps.push(so_far(&table[..end]));
+        }
+        steps.push(so_far(table));
+        steps.dedup();
+        let whole = "Intro\n\n| Name | What |\n| --- | --- |\n| one | two |\n";
+        let expected = [shown("Intro", 60), shown(whole, 60), shown(table, 60)];
+        assert_eq!(steps[steps.len() - 3..], expected);
+        // Before those, only the letters of the first word.
+        assert_eq!(steps.len(), 3 + "Intro".len());
+        let quoted = "> | a | b |\n> | - | - |\n> | c | d |\n";
+        assert_eq!(so_far(&format!("{quoted}> | e")), shown(quoted, 60));
+    }
+
+    #[test]
+    fn a_row_that_does_not_start_with_a_bar_waits_too() {
+        let head = "Name | What\n--- | ---\n";
+        let table = format!("{head}one | two\nthree | four\n");
+        let mut steps: Vec<String> = Vec::new();
+        for (end, _) in table.char_indices().chain([(table.len(), ' ')]) {
+            steps.push(so_far(&table[..end]));
+        }
+        steps.dedup();
+        let whole = shown(&format!("{head}one | two\n"), 60);
+        let line = "Name | What".to_owned();
+        let expected = [line, whole.clone(), shown(&table, 60)];
+        assert_eq!(steps[steps.len() - 3..], expected);
+        // Nor does one that has no bar at all yet.
+        let piped = "| Name | What |\n| --- | --- |\n| one | two |\n";
+        assert_eq!(so_far(&format!("{piped}three ")), shown(piped, 60));
+        // After an empty line it is a paragraph.
+        let after = format!("{piped}\nthree ");
+        assert_eq!(so_far(&after), shown(&after, 60));
     }
 
     #[test]

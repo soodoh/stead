@@ -101,8 +101,9 @@ pub(super) enum System {
     CompactBoundary {
         compact_metadata: Option<CompactMetadata>,
     },
+    /// Claude will retry a failed API request after a delay.
+    ApiRetry(ApiRetry),
     // Known, with no event yet.
-    ApiRetry,
     ControlRequestProgress,
     ElicitationComplete,
     FilesPersisted,
@@ -181,6 +182,17 @@ pub(super) struct TaskNotification {
 pub(super) struct CompactMetadata {
     /// The tokens in the context once it was compacted.
     pub(super) post_tokens: Option<u64>,
+}
+
+/// A retryable API failure that Claude will retry after a delay.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct ApiRetry {
+    pub(super) attempt: Option<u32>,
+    pub(super) max_retries: Option<u32>,
+    pub(super) retry_delay_ms: Option<u64>,
+    pub(super) error_status: Option<u16>,
+    pub(super) error: Option<String>,
 }
 
 #[derive(Default, Deserialize)]

@@ -31,8 +31,6 @@ source: crates/stead-cli/tests/conversation.rs
    ──────────┼───────
    stead-cli │ fails
 ~~~ next page ~~~
-   1. Fix the type
-   2. Run it again
       • with --locked
 
    Crate     │ State
@@ -45,3 +43,5 @@ source: crates/stead-cli/tests/conversation.rs
                                                   ╭────────╮
                                                   │ Thanks │
                                                   ╰────────╯
+
+ ⠋ Working

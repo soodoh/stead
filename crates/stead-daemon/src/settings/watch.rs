@@ -8,6 +8,7 @@
 //! Credentials that someone typed into the file go into the secret store then, and the file gets
 //! references to them. Steady writes the file for no other reason, unless a client asks for it.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::files::SettingsFiles;
+use super::files::{Changing, SettingsFiles};
 use super::{Settings, SettingsError};
 
 /// How often the watcher looks at the file.
@@ -63,7 +64,18 @@ impl LiveSettings {
 
     /// Has what is in `files` now apply at once, after Steady itself changed them. The watcher
     /// looks at that version too, a little later, and reports on it.
+    ///
+    /// Acquires [`SettingsFiles::change`] so concurrent `steady.toml` edits and watcher reloads
+    /// cannot apply an older revision out of order. Callers already holding [`Changing`] must use
+    /// [`catch_up_locked`](Self::catch_up_locked).
     pub fn catch_up(&self, files: &SettingsFiles) {
+        let changing = files.change();
+        self.catch_up_locked(&changing);
+    }
+
+    /// Like [`catch_up`](Self::catch_up), for a caller that already holds [`Changing`].
+    pub fn catch_up_locked(&self, files: &Changing<'_>) {
+        let files = files.files();
         if let Ok((_, text)) = files.text()
             && let Ok(settings) = files.load(&text)
         {
@@ -225,31 +237,55 @@ impl<R: FnMut(Option<&SettingsError>)> File<R> {
 
     /// Makes the version that was seen last apply, or reports what is wrong with it.
     fn load(&mut self) {
-        let loaded = load(&self.files, &self.seen).map(|settings| {
-            let moved = self.move_secrets();
+        let mut projects = self.files.projects();
+        let loaded = load_with_projects(&self.files, &self.seen, &projects).map(|settings| {
+            let moved = self.move_secrets(&mut projects);
             moved.unwrap_or(settings)
         });
-        let file = self.files.path().display();
         match loaded {
             Ok(settings) => {
-                tracing::info!(%file, "settings loaded");
-                for warning in settings.warnings() {
-                    tracing::warn!(%file, %warning, "a setting does nothing or is out of date");
-                }
-                self.settings.replace(settings);
-                (self.report)(None);
+                self.apply_loaded(settings, &projects);
             }
             Err(error) => {
+                let file = self.files.path().display();
                 tracing::error!(%file, %error, "the settings are refused; the last good ones stay");
                 (self.report)(Some(&error));
             }
         }
     }
 
+    /// Installs `settings` loaded against `projects` when neither `steady.toml` on disk nor the
+    /// known Project set changed in the meantime.
+    fn apply_loaded(&mut self, settings: Settings, projects: &BTreeSet<String>) -> bool {
+        let file = self.files.path().display();
+        // Serialize `LiveSettings::replace` against in-flight `Changing` edits and skip
+        // installing a stale version when disk bytes or known Projects changed in the meantime;
+        // the next poll or queued `WatchCommand::Reload` will load the newer state. Drop
+        // `_changing` before `report` so no database write runs under the settings lock.
+        let replaced = {
+            let _changing = self.files.change();
+            if Contents::read(self.files.path()) == self.seen && self.files.projects() == *projects
+            {
+                tracing::info!(%file, "settings loaded");
+                for warning in settings.warnings() {
+                    tracing::warn!(%file, %warning, "a setting does nothing or is out of date");
+                }
+                self.settings.replace(settings);
+                true
+            } else {
+                false
+            }
+        };
+        if replaced {
+            (self.report)(None);
+        }
+        replaced
+    }
+
     /// Moves the credentials in the good version that was seen last into the secret store.
     /// Returns the settings of the version that refers to them, if that is there now. When it
     /// fails, the credentials work where they are.
-    fn move_secrets(&mut self) -> Option<Settings> {
+    fn move_secrets(&mut self, projects: &mut BTreeSet<String>) -> Option<Settings> {
         let Contents::Bytes(seen) = &self.seen else {
             return None;
         };
@@ -262,7 +298,12 @@ impl<R: FnMut(Option<&SettingsError>)> File<R> {
                 return None;
             }
         };
-        let settings = self.files.load(&new).ok()?;
+        let current_projects = self.files.projects();
+        let settings = self
+            .files
+            .load_with_projects(&new, &current_projects)
+            .ok()?;
+        *projects = current_projects;
         self.seen = Contents::Bytes(new.into_bytes());
         Some(settings)
     }
@@ -288,6 +329,15 @@ impl Contents {
 }
 
 fn load(files: &SettingsFiles, contents: &Contents) -> Result<Settings, SettingsError> {
+    let projects = files.projects();
+    load_with_projects(files, contents, &projects)
+}
+
+fn load_with_projects(
+    files: &SettingsFiles,
+    contents: &Contents,
+    projects: &BTreeSet<String>,
+) -> Result<Settings, SettingsError> {
     let unreadable = |reason: &str| {
         let message = format!("it can't be read: {reason}");
         SettingsError::new(None, &message)
@@ -299,7 +349,7 @@ fn load(files: &SettingsFiles, contents: &Contents) -> Result<Settings, Settings
         }
         Contents::Unreadable(reason) => return Err(unreadable(reason)),
     };
-    files.load(text)
+    files.load_with_projects(text, projects)
 }
 
 #[cfg(test)]
@@ -349,6 +399,86 @@ mod tests {
         assert!(file.poll(unsettled).is_none());
         assert_eq!(reports.get(), 1);
         assert_eq!(hears.try_iter().collect::<Vec<_>>(), [7, 2]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stale_file_load_does_not_regress_live_settings_past_newer_disk_edit() {
+        let name = format!("steady-settings-stale-{}.toml", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "archive.after_days = 10\n").unwrap();
+
+        let reports = Cell::new(0);
+        let secrets = path.with_extension("json");
+        let files = Arc::new(SettingsFiles::new(path.clone(), secrets, registry()));
+        let mut file = File {
+            settings: LiveSettings::new(load(&files, &Contents::Missing).unwrap()),
+            files: Arc::clone(&files),
+            report: |_: Option<&SettingsError>| reports.set(reports.get() + 1),
+            seen: Contents::read(&path),
+        };
+        let settings = file.settings.clone();
+        let (heard, hears) = mpsc::channel();
+        settings.subscribe(move |settings| heard.send(after_days(settings)).unwrap());
+
+        // Another writer updates `steady.toml` under `files.change()` and catches up `LiveSettings`
+        // before `file.load()` runs for the older `file.seen`.
+        {
+            let changing = files.change();
+            let (base, _) = files.text().unwrap();
+            changing
+                .replace(&base, "archive.after_days = 25\n".to_owned())
+                .unwrap();
+            settings.catch_up_locked(&changing);
+        }
+        assert_eq!(after_days(&settings.current()), 25);
+
+        // `file.load()` with stale `seen` (10) must NOT overwrite `LiveSettings` (25) or report.
+        file.load();
+        assert_eq!(after_days(&settings.current()), 25);
+        assert_eq!(reports.get(), 0);
+        assert_eq!(hears.try_iter().collect::<Vec<_>>(), [7, 25]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stale_file_load_skips_install_when_known_projects_changed() {
+        let name = format!("steady-settings-projects-{}.toml", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "[projects.\"/repo\"]\narchive.after_days = 10\n").unwrap();
+
+        let reports = Cell::new(0);
+        let secrets = path.with_extension("json");
+        let files = Arc::new(SettingsFiles::new(path.clone(), secrets, registry()));
+        let mut file = File {
+            settings: LiveSettings::new(load(&files, &Contents::Missing).unwrap()),
+            files: Arc::clone(&files),
+            report: |_: Option<&SettingsError>| reports.set(reports.get() + 1),
+            seen: Contents::read(&path),
+        };
+        let settings = file.settings.clone();
+
+        // Snapshot loaded before `/repo` was registered carries an `UnmatchedProject` warning.
+        let stale_projects = files.projects();
+        let stale = load_with_projects(&files, &file.seen, &stale_projects).unwrap();
+        assert_eq!(stale.warnings().len(), 1);
+
+        // Concurrent Project discovery updates `files.projects()` and catches up `LiveSettings`.
+        files.set_projects(BTreeSet::from(["/repo".to_owned()]));
+        settings.catch_up(&files);
+        assert!(settings.current().warnings().is_empty());
+
+        // Installing the stale snapshot must be skipped so warnings do not regress.
+        assert!(!file.apply_loaded(stale, &stale_projects));
+        assert!(settings.current().warnings().is_empty());
+        assert_eq!(reports.get(), 0);
+
+        // A reload against the current Project set installs cleanly and reports.
+        file.load();
+        assert!(settings.current().warnings().is_empty());
+        assert_eq!(reports.get(), 1);
         fs::remove_file(&path).unwrap();
     }
 }

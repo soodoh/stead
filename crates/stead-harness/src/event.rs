@@ -674,6 +674,8 @@ pub enum EventKind {
         cause: SwitchCause,
     },
     /// The access level or plan mode changed. It carries both as they are now.
+    ///
+    /// It also comes, with nothing changed, when the Harness has refused to change either.
     ModeChanged {
         /// The access level, or `None` when the Harness's mode matches none of the four. In
         /// plan mode it is the level that applies once plan mode ends.

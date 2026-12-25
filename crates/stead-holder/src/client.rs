@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::paths::{HolderId, HolderPaths};
-use crate::pipe::{HoldConfig, HoldStarted};
+use crate::pipe::{self, HoldConfig, HoldStarted};
 use crate::protocol::{
     self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, Palette, ProtocolError, PtySize,
     Role, Signal,
@@ -509,13 +509,8 @@ impl HolderReader {
 
     fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         if self.last_timeout != timeout {
-            match self.stream.set_read_timeout(timeout) {
-                Ok(()) => self.last_timeout = timeout,
-                // macOS refuses socket options once the holder has closed the connection, even
-                // with messages still buffered. Reads can't block then, so no timeout is needed.
-                Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
-                Err(err) => return Err(err),
-            }
+            pipe::set_read_timeout(&self.stream, timeout)?;
+            self.last_timeout = timeout;
         }
         Ok(())
     }

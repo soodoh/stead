@@ -3,11 +3,11 @@
 //
 // The base is $STRESS_BASE when set (for a PR, CI passes the first parent of the merge commit
 // it checks out), otherwise the merge base with origin/main. With no base to compare against,
-// every binary is stress-run.
+// every binary is stress-run, as with $STRESS_ALL set. $STRESS_COUNT is the number of iterations.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path/posix";
 
-const ITERATIONS = 20;
+const DEFAULT_ITERATIONS = 20;
 const TEST_SOURCES = ":(glob)crates/*/tests/**/*.rs";
 
 export interface TestBinary {
@@ -956,6 +956,15 @@ export function stressFilterset(
 	return `(${selected.join(" + ")})${leftOut.join("")}`;
 }
 
+/** The iterations $STRESS_COUNT asks for. A bad value throws, or CI could pass without a stress run. */
+export function stressCount(value: string | undefined): number {
+	if (!value) return DEFAULT_ITERATIONS;
+	if (!/^[1-9]\d*$/.test(value)) {
+		throw new Error(`STRESS_COUNT must be a positive integer, not "${value}"`);
+	}
+	return Number(value);
+}
+
 function capture(...command: string[]): string {
 	const { success, stdout } = Bun.spawnSync(command, { stderr: "inherit" });
 	if (!success) throw new Error(`\`${command.join(" ")}\` failed`);
@@ -979,6 +988,9 @@ function run(...command: string[]): void {
 
 /** The `.rs` files under a crate's `tests/` that differ from the base, untracked ones included. */
 function changedTestSources(): string[] {
+	if (process.env.STRESS_ALL) {
+		return captureLines("git", "ls-files", "--", TEST_SOURCES);
+	}
 	const mergeBase = Bun.spawnSync(["git", "merge-base", "HEAD", "origin/main"]);
 	const base = process.env.STRESS_BASE || mergeBase.stdout.toString().trim();
 	if (!base) return captureLines("git", "ls-files", "--", TEST_SOURCES);
@@ -1126,7 +1138,7 @@ function main(): void {
 		"--locked",
 		"--filterset",
 		filterset,
-		`--stress-count=${ITERATIONS}`,
+		`--stress-count=${stressCount(process.env.STRESS_COUNT)}`,
 		// One failure already proves a race. The cap in .config/nextest.toml starts over in each
 		// iteration, so without this a test that keeps failing runs all of them.
 		"--fail-fast",
