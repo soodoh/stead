@@ -389,46 +389,50 @@ fn a_background_subagent_ends_with_its_notification() {
     );
 }
 
-#[test]
-fn a_turn_says_why_it_started() {
-    let note = "<task-notification>\n<task-id>abc</task-id>\n</task-notification>";
-    // A scheduled wake-up is stored as a record that Claude Code added itself.
-    let wake_up = |uuid, second| {
-        let mut record = meta(uuid, second, "Check the build");
-        record["promptSource"] = json!("system");
-        record
-    };
-    let home = Home::new();
-    home.session(
-        SESSION,
-        &[
-            prompt("u1", 0, "Go"),
-            text("a1", 1, "msg_1", "Started."),
-            notifying(prompt("n1", 10, note)),
-            text("a2", 11, "msg_2", "It is done."),
-            wake_up("w1", 20),
-            text("a3", 21, "msg_3", "Checked."),
-            // Claude takes this one during the Turn of the message.
-            prompt("u2", 30, "Go on"),
-            tool_use("a4", 31, "toolu_1", "Read", json!({})),
-            tool_result("r1", 32, "toolu_1", "12"),
-            queued_notification("n2", 33, note),
-            text("a5", 34, "msg_5", "Both are done."),
-            wake_up("w2", 40),
-            text("a6", 41, "msg_6", "Checked again."),
-            // This one comes after the answer, so it starts a Turn of its own.
-            queued_notification("n3", 50, note),
-            text("a7", 51, "msg_7", "That is done too."),
-        ],
-    );
+/// A scheduled wake-up as Claude Code stores it: an `isMeta` system prompt with no `origin`.
+fn wake_up(uuid: &str, second: u32) -> Value {
+    let mut record = meta(uuid, second, "Check the build");
+    record["promptSource"] = json!("system");
+    record
+}
 
-    let events = home.read(None).into_iter();
-    let causes: Vec<TurnCause> = events
+/// Writes `records`, checks session and growth invariants, and returns the cause of each Turn.
+fn turn_causes(records: &[Value]) -> Vec<TurnCause> {
+    let home = Home::new();
+    home.session(SESSION, records);
+    check_home(&home.reader());
+    check_growth(&home.reader(), &NativeSessionId::new(SESSION));
+    home.read(None)
+        .into_iter()
         .filter_map(|event| match event.event.kind {
             EventKind::TurnStarted { cause } => Some(cause),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn a_turn_says_why_it_started() {
+    let note = "<task-notification>\n<task-id>abc</task-id>\n</task-notification>";
+    let causes = turn_causes(&[
+        prompt("u1", 0, "Go"),
+        text("a1", 1, "msg_1", "Started."),
+        notifying(prompt("n1", 10, note)),
+        text("a2", 11, "msg_2", "It is done."),
+        wake_up("w1", 20),
+        text("a3", 21, "msg_3", "Checked."),
+        // Claude takes this one during the Turn of the message.
+        prompt("u2", 30, "Go on"),
+        tool_use("a4", 31, "toolu_1", "Read", json!({})),
+        tool_result("r1", 32, "toolu_1", "12"),
+        queued_notification("n2", 33, note),
+        text("a5", 34, "msg_5", "Both are done."),
+        wake_up("w2", 40),
+        text("a6", 41, "msg_6", "Checked again."),
+        // This one comes after the answer, so it starts a Turn of its own.
+        queued_notification("n3", 50, note),
+        text("a7", 51, "msg_7", "That is done too."),
+    ]);
 
     let finished = TurnCause::BackgroundWork {
         finished: Vec::new(),
@@ -451,28 +455,10 @@ fn an_unanswered_notification_does_not_claim_a_later_harness_turn() {
     let note = "<task-notification>\n<task-id>abc</task-id>\n</task-notification>";
     let killed = "<task-notification>\n<task-id>abc</task-id>\n<status>killed</status>\n</task-notification>";
     let stopped = "Background agent \"One\" was stopped by the user.";
-    let wake_up = |uuid, second| {
-        let mut record = meta(uuid, second, "Check the build");
-        record["promptSource"] = json!("system");
-        record
-    };
     let placeholder = |uuid, second| {
         let mut record = text(uuid, second, "msg_s", "No response requested.");
         record["message"]["model"] = json!("<synthetic>");
         record
-    };
-    let turn_causes = |records: &[Value]| -> Vec<TurnCause> {
-        let home = Home::new();
-        home.session(SESSION, records);
-        check_home(&home.reader());
-        check_growth(&home.reader(), &NativeSessionId::new(SESSION));
-        home.read(None)
-            .into_iter()
-            .filter_map(|event| match event.event.kind {
-                EventKind::TurnStarted { cause } => Some(cause),
-                _ => None,
-            })
-            .collect()
     };
 
     // 1a: Mid-turn queued notification followed by user interrupt.

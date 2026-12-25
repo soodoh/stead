@@ -176,12 +176,20 @@ fn separated(value: Value) -> Vec<Value> {
 pub(super) fn is_queued_prompt(value: &Value) -> bool {
     let attachment = &value["attachment"];
     attachment["type"] == "queued_command"
-        && !matches!(
-            attachment["commandMode"].as_str(),
-            Some("task-notification" | "bash")
-        )
+        && !is_notification(value)
+        && attachment["commandMode"] != "bash"
         && attachment["isMeta"] != true
-        && matches!(attachment["origin"]["kind"].as_str(), None | Some("human"))
+        && !has_other_origin(attachment)
+}
+
+/// Whether a queued command that is neither a notification nor a user prompt is a non-aside
+/// trigger from Claude or another origin (not a queued `!` bash line).
+pub(super) fn is_queued_harness_trigger(value: &Value) -> bool {
+    let attachment = &value["attachment"];
+    attachment["type"] == "queued_command"
+        && !is_notification(value)
+        && attachment["commandMode"] != "bash"
+        && (attachment["isMeta"] == true || has_other_origin(attachment))
 }
 
 /// Which records a rewind took back.
@@ -504,6 +512,23 @@ pub(super) fn is_added_by_claude(value: &Value) -> bool {
     ]
     .iter()
     .any(|flag| value[*flag] == true)
+}
+
+/// Whether a non-human, non-notification origin (such as `"peer"`, `"channel"`, or
+/// `"coordinator"`) sent the record or attachment.
+pub(super) fn has_other_origin(value: &Value) -> bool {
+    value["origin"]["kind"]
+        .as_str()
+        .is_some_and(|origin| origin != "human" && origin != "task-notification")
+}
+
+/// Whether a record Claude Code added itself starts or resets what follows (a compaction summary,
+/// a non-notification system prompt such as a scheduled wake-up, or a message from another origin),
+/// rather than decorating the preceding record like a `<system-reminder>`.
+pub(super) fn is_own_prompt_or_summary(value: &Value) -> bool {
+    value["isCompactSummary"] == true
+        || (value["promptSource"] == "system" && !is_notification(value))
+        || has_other_origin(value)
 }
 
 /// Whether the record is a prompt that came over the SDK, stored as it was sent. A slash command
