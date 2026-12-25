@@ -22,7 +22,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::holders::decode_id;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, environment_index, json};
+use super::{WriteTx, environment_index, json, open_items};
 
 /// Bounds applied when publishing a [`TerminalRecord`] to the Environment index so an
 /// adversarial program emitting a multi-megabyte OSC title can never overflow [`MAX_RECORD_LEN`].
@@ -127,8 +127,28 @@ macro_rules! select {
     };
 }
 
-/// Inserts a non-ephemeral Terminal and publishes its Environment index record.
+/// Inserts a non-ephemeral Terminal, publishes its Environment index record, and adds it to its
+/// Project's Open items.
 pub fn create(
+    tx: &mut WriteTx<'_>,
+    terminal: &StoredTerminal,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    insert_and_publish(tx, terminal, now)?;
+    if let Err(error) = open_items::add_terminal(tx, &terminal.project_id, &terminal.id, now)? {
+        tracing::error!(
+            terminal_id = %terminal.id,
+            project_id = %terminal.project_id,
+            %error,
+            "cannot add Terminal to Open items"
+        );
+    }
+    Ok(())
+}
+
+/// Inserts a non-ephemeral Terminal row and publishes its `terminal` Environment index record,
+/// leaving Open items updates to the caller (for atomic Terminal creation with layout placement).
+pub(crate) fn insert_and_publish(
     tx: &mut WriteTx<'_>,
     terminal: &StoredTerminal,
     now: Timestamp,
@@ -221,6 +241,7 @@ pub fn delete(
     terminal_id: &TerminalId,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
+    open_items::remove_terminal(tx, terminal_id, now)?;
     let deleted = tx
         .prepare_cached("DELETE FROM terminals WHERE id = ?1")?
         .execute([terminal_id.as_str()])?;

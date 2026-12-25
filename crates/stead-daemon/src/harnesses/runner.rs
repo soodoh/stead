@@ -980,7 +980,7 @@ mod tests {
             let prompt = prompt.clone();
             let paths = HolderPaths::from_dirs(&dir, &dir, &holder_id);
             move |tx| {
-                threads::create(tx, &thread)?;
+                threads::create(tx, &thread, Timestamp::from_unix_millis(0).unwrap())?;
                 harness_sessions::create_first(tx, &thread_id)?;
                 holders::insert(
                     tx,

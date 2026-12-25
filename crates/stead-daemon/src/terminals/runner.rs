@@ -990,8 +990,9 @@ impl PtyRunner {
         self.tell_removed(reason, done);
     }
 
-    /// Publishes why the Terminal ended, and removes all but its holder. Returns whether it
-    /// could.
+    /// Publishes why the Terminal ended, and removes its persisted row, Open items entry,
+    /// Thread layout Pane/Tab (via `db_terminals::delete`), and index record, leaving only its
+    /// holder to be stopped next. Returns whether the database write succeeded.
     fn remove_terminal(&mut self, reason: &TerminalEndReason) -> bool {
         let now = (self.context.clock)();
         self.record.state = TerminalState::Ended {

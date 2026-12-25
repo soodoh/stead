@@ -88,6 +88,7 @@ jobs:
             crates/stead-daemon/tests/git_status.rs
             crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
+            crates/stead-daemon/tests/open_items.rs
             crates/stead-daemon/tests/profiles.rs
             crates/stead-daemon/tests/project_roots.rs
             crates/stead-daemon/tests/projects.rs

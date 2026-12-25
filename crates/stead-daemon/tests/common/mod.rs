@@ -269,7 +269,11 @@ pub fn create_thread(tx: &mut WriteTx<'_>) -> rusqlite::Result<()> {
         plan_mode: false,
         parent: None,
     };
-    threads::create(tx, &thread)
+    threads::create(
+        tx,
+        &thread,
+        Timestamp::from_unix_millis(START_MILLIS).unwrap(),
+    )
 }
 
 /// Answers `test_increment`, instead of the requests Steady answers, by adding the user

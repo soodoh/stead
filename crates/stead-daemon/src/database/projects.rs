@@ -8,7 +8,7 @@ use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
 use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId};
 
-use super::{WriteTx, environment_index, terminals, threads};
+use super::{WriteTx, environment_index, open_items, terminals, threads};
 use crate::profile::Profiles;
 
 /// Selects the columns that [`decode`] reads.
@@ -46,6 +46,7 @@ pub fn create(tx: &mut WriteTx<'_>, project: &Project, now: Timestamp) -> rusqli
         project.remote_url,
     ])?;
     publish_record(tx, project, now)?;
+    open_items::init_project(tx, &project.id, now)?;
     paths_changed(tx)?;
     Ok(())
 }
@@ -173,6 +174,7 @@ pub fn remove(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
+    open_items::delete_project(tx, project_id, now)?;
     let unlinked = threads::unlink_project(tx, project_id)?;
     terminals::delete_by_project(tx, project_id, now)?;
     let deleted = tx
@@ -200,6 +202,7 @@ pub fn delete_with_threads(
     if get(tx, project_id)?.is_none() {
         return Ok(None);
     }
+    open_items::delete_project(tx, project_id, now)?;
     let thread_ids = threads::ids_by_project(tx, project_id)?;
     let mut deleted_threads = 0u64;
     for thread_id in &thread_ids {
