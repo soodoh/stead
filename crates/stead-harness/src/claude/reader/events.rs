@@ -33,13 +33,6 @@ const CONTINUATIONS: &[&str] = &[
     "A session-scoped Stop hook is now active",
 ];
 
-/// How the lines begin that the user typed for something other than the conversation, and what they
-/// printed: a `!` line, and a `#` line for Claude's memory. The adapter never sees any.
-const ASIDES: &[&str] = &["<bash-input>", "<bash-std", "<user-memory-input>"];
-
-/// What Claude Code writes when there is nothing to say.
-const NO_CONTENT: &str = "(no content)";
-
 /// How the result of a call begins whose Subagent the user stopped.
 const INTERRUPTED: &str = "[Request interrupted by user";
 
@@ -390,7 +383,7 @@ impl Mapper {
         // Whatever it looks like, what came over the SDK is what the user sent.
         let over_sdk = transcript::is_sent_over_sdk(value);
         let text = text_of(content);
-        if !over_sdk && (text == NO_CONTENT || ASIDES.iter().any(|start| text.starts_with(start))) {
+        if !over_sdk && transcript::is_user_aside_or_empty(&text) {
             return;
         }
         let interrupted = !over_sdk && text.starts_with("[Request interrupted by user");
@@ -448,7 +441,7 @@ impl Mapper {
         if transcript::is_notification(value) {
             return self.notes(at, prompt);
         }
-        if !transcript::is_queued_prompt(value) {
+        if !transcript::is_queued_item(value) {
             if transcript::is_queued_harness_trigger(value) {
                 self.notified = false;
             }
