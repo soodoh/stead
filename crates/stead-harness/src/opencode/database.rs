@@ -103,13 +103,13 @@ struct CompactionRequest {
 }
 
 impl V1Message {
-    fn new(id: String, created: i64, data: &Value, parts: &[Value]) -> Self {
+    fn new(id: String, created: i64, data: &Value, parts: &[PartRow<Value>]) -> Self {
         let kind = if data["role"] == "user" {
-            let request = parts.iter().find(|part| part["type"] == "compaction");
+            let request = parts.iter().find(|part| part.data["type"] == "compaction");
             V1Kind::User {
                 request: request.map(|part| CompactionRequest {
-                    is_asked: part["auto"] == false,
-                    tail_start: part["tail_start_id"].as_str().map(str::to_owned),
+                    is_asked: part.data["auto"] == false,
+                    tail_start: part.data["tail_start_id"].as_str().map(str::to_owned),
                 }),
             }
         } else {
@@ -216,7 +216,7 @@ struct AskedSummary {
     parent: String,
     asked_at: i64,
     data: Value,
-    parts: Vec<Value>,
+    parts: Vec<PartRow<Value>>,
 }
 
 struct AskedSummaryMeta {
@@ -299,8 +299,14 @@ fn went_on_to_answer(
         .is_some_and(|(index, last)| last.request().is_none() || index < summary_index)
 }
 
-/// The parts of one message: when the last of them changed, and each one's data.
-type Parts = (i64, Vec<String>);
+/// One part row's creation time and payload (raw JSON before decoding, `Value` after).
+struct PartRow<T = String> {
+    created: i64,
+    data: T,
+}
+
+/// The parts of one message: when the last of them changed, and each one's row.
+type Parts = (i64, Vec<PartRow>);
 
 pub(super) struct Message {
     pub(super) id: String,
@@ -329,6 +335,9 @@ pub(super) enum Body {
     /// What 1.x writes to compact a session after a step overflowed the model's context, before
     /// its run goes on. It has no event.
     OverflowCompaction,
+    /// A 1.x compaction request that the user asked for (`auto: false`) with no text or files.
+    /// It has no event and ends an earlier Subagent `task` call's run.
+    ManualCompaction,
     /// The summary step of a 1.x compaction that the user asked for, where a run that had a Turn
     /// going ended: one that took the request while it was still going, or that leaves a prompt or
     /// report unanswered, as one does that redoes the compaction for it. A run can also go on to a
@@ -411,9 +420,11 @@ struct OnlyInV1 {
     reverted_from: Option<MessageRow>,
 }
 
-/// What 1.x's rows supply for an imported session: per-message metadata, dropped
-/// asked-compaction summary steps restored at their original `(created, id)` position, and the
-/// 1.x message index used to read kept asked-compaction summaries.
+/// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
+/// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step, and
+/// unwritten automatic summaries after an answer with no call turned down that no later prompt,
+/// waking report, or asked compaction ended) restored at their original `(created, id)` position,
+/// and the 1.x message index used to read kept asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -571,6 +582,8 @@ pub(super) struct Tool {
     pub(super) name: String,
     pub(super) input: Value,
     pub(super) state: ToolState,
+    /// When it started running (`state.time.start` or `part.time_created` in 1.x).
+    pub(super) started: Option<i64>,
     /// When it got its result.
     pub(super) ended: Option<i64>,
     pub(super) child: Option<Child>,
@@ -764,14 +777,14 @@ impl<'a> Database<'a> {
             (
                 "SELECT id, 0, time_created, time_updated, data, NULL FROM message \
                  WHERE session_id = ?1 ORDER BY time_created, id",
-                "SELECT message_id, time_updated, data FROM part \
+                "SELECT message_id, time_created, time_updated, data FROM part \
                  WHERE session_id = ?1 ORDER BY message_id, id",
             )
         } else {
             (
                 "SELECT id, seq, time_created, time_updated, data, type FROM session_message \
                  WHERE session_id = ?1 ORDER BY seq",
-                "SELECT message_id, time_updated, data FROM session_part \
+                "SELECT message_id, time_created, time_updated, data FROM session_part \
                  WHERE session_id = ?1 ORDER BY message_id, ordinal",
             )
         };
@@ -860,8 +873,13 @@ impl<'a> Database<'a> {
                 *completed = ended.into();
             }
             let parts = parts
-                .iter()
-                .map(|part| json(part))
+                .into_iter()
+                .map(|part| {
+                    Ok(PartRow {
+                        created: part.created,
+                        data: json(&part.data)?,
+                    })
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let (seq, body) = match kind {
                 Some(kind) => {
@@ -905,6 +923,7 @@ impl<'a> Database<'a> {
                             },
                         }
                     } else {
+                        let parts = parts.into_iter().map(|part| part.data).collect();
                         v2_body(kind, data, parts, v1_row.as_ref())
                     };
                     (seq, body)
@@ -932,7 +951,7 @@ impl<'a> Database<'a> {
                     (i64::try_from(index).unwrap_or(i64::MAX), body)
                 }
                 // What the import dropped: subtask commands and their `task` steps from
-                // `only_in_v1`, or asked-compaction summary steps restored by `v1_rows`.
+                // `only_in_v1`, or summary steps restored by `v1_rows`.
                 None => {
                     let body = match v1_row.as_ref().and_then(|row| row.asked_outcome.as_ref()) {
                         Some(AskedSummaryOutcome::CompactionEnd { completes })
@@ -957,15 +976,21 @@ impl<'a> Database<'a> {
                             })
                         }
                         Some(_) => Body::Quiet,
-                        None => {
-                            let mut body = v1_body(data, parts);
-                            if let Body::Assistant(step) = &mut body
-                                && let Some(row) = &v1_row
-                            {
-                                step.stop_as_1x_did(row);
+                        None => match v1_row
+                            .as_ref()
+                            .and_then(|row| Some((row, row.summary.as_ref()?)))
+                        {
+                            Some((row, summary)) => imported_summary_body(row, summary),
+                            None => {
+                                let mut body = v1_body(data, parts);
+                                if let Body::Assistant(step) = &mut body
+                                    && let Some(row) = &v1_row
+                                {
+                                    step.stop_as_1x_did(row);
+                                }
+                                body
                             }
-                            body
-                        }
+                        },
                     };
                     (seq, body)
                 }
@@ -1011,7 +1036,17 @@ impl<'a> Database<'a> {
             is_asked: bool,
             overflow: bool,
             tail_start: Option<String>,
-            awaits_answer: bool,
+            is_prompt_text: bool,
+            is_report_text: bool,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum StepKind {
+            /// `finish: "tool-calls"` and no error.
+            ToolCalls,
+            /// Any other `finish` and no error.
+            Answer,
+            /// Failed, aborted, or missing `finish`.
+            Other,
         }
         struct V1MessageRow {
             id: String,
@@ -1025,7 +1060,7 @@ impl<'a> Database<'a> {
             finish: Option<String>,
             has_error: bool,
             error: Option<Failure>,
-            is_tool_calls: bool,
+            step_kind: StepKind,
         }
         impl V1MessageRow {
             fn as_dropped_row(&self) -> MessageRow {
@@ -1043,15 +1078,25 @@ impl<'a> Database<'a> {
         struct LastStep<'a> {
             id: &'a str,
             ended: Option<i64>,
-            is_tool_calls: bool,
+            kind: StepKind,
+            has_turned_down: bool,
             ended_without_a_reason: bool,
             summarized_overflow: bool,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WaitingKind {
+            Prompt,
+            Report,
         }
         struct V1RunTracker<'a> {
             last_step: Option<LastStep<'a>>,
             run_seen_at: Option<i64>,
             last_waiting_at: Option<i64>,
             waiting_after_step_end: bool,
+            waiting_before_step_end: bool,
+            /// Whether a prompt at/after `last_step.ended`, or a report there with nothing already
+            /// waiting during the step, ended an answer step's run.
+            answer_run_ended: bool,
             /// The compaction request whose dropped summary ended `last_step`, cleared on the next
             /// non-summary step or message awaiting an answer.
             ended_by_dropped_request: Option<&'a str>,
@@ -1063,26 +1108,18 @@ impl<'a> Database<'a> {
                     run_seen_at: None,
                     last_waiting_at: None,
                     waiting_after_step_end: false,
+                    waiting_before_step_end: false,
+                    answer_run_ended: false,
                     ended_by_dropped_request: None,
                 }
             }
-            fn record_step(
-                &mut self,
-                id: &'a str,
-                ended: Option<i64>,
-                is_tool_calls: bool,
-                ended_without_a_reason: bool,
-            ) {
-                self.last_step = Some(LastStep {
-                    id,
-                    ended,
-                    is_tool_calls,
-                    ended_without_a_reason,
-                    summarized_overflow: false,
-                });
-                self.run_seen_at = ended;
+            fn record_step(&mut self, step: LastStep<'a>) {
+                self.run_seen_at = step.ended;
+                self.last_step = Some(step);
                 self.last_waiting_at = None;
                 self.waiting_after_step_end = false;
+                self.waiting_before_step_end = false;
+                self.answer_run_ended = false;
                 self.ended_by_dropped_request = None;
             }
             fn mark_summarized_overflow(&mut self) {
@@ -1092,14 +1129,17 @@ impl<'a> Database<'a> {
                     step.summarized_overflow = true;
                 }
             }
-            fn record_waiting(&mut self, created: i64) {
+            fn record_waiting(&mut self, created: i64, kind: WaitingKind) {
                 self.last_waiting_at = self.last_waiting_at.max(Some(created));
-                if self
-                    .last_step
-                    .and_then(|step| step.ended)
-                    .is_some_and(|end| created >= end)
-                {
-                    self.waiting_after_step_end = true;
+                if let Some(end) = self.last_step.and_then(|step| step.ended) {
+                    if created < end {
+                        self.waiting_before_step_end = true;
+                    } else {
+                        self.waiting_after_step_end = true;
+                        if kind == WaitingKind::Prompt || !self.waiting_before_step_end {
+                            self.answer_run_ended = true;
+                        }
+                    }
                 }
                 self.ended_by_dropped_request = None;
             }
@@ -1116,7 +1156,10 @@ impl<'a> Database<'a> {
             }
         }
         let mut by_the_model = BTreeSet::new();
-        let mut waiting_ids = BTreeSet::new();
+        let mut prompt_ids = BTreeSet::new();
+        let mut report_ids = BTreeSet::new();
+        let mut subtask_ids = BTreeSet::new();
+        let mut turned_down = BTreeSet::new();
         // Each compaction request in 1.x's rows, by message id.
         let mut requests: BTreeMap<String, CompactionRequest> = BTreeMap::new();
         // Whether each compaction that 1.x started itself was for an overflow, by its request.
@@ -1127,23 +1170,26 @@ impl<'a> Database<'a> {
              json_type(data, '$.auto') IS 'false', \
              data ->> '$.overflow' IS 1, \
              data ->> '$.tail_start_id', \
-             CASE WHEN data ->> '$.type' = 'text' THEN \
-                 (json_type(data, '$.synthetic') IS NOT 'true' \
-                  AND json_type(data, '$.ignored') IS NOT 'true' \
-                  AND json_type(data, '$.text') = 'text' \
-                  AND data ->> '$.text' != '') \
-                 OR (json_type(data, '$.synthetic') = 'true' \
-                     AND json_type(data, '$.text') = 'text' \
-                     AND data ->> '$.text' GLOB '<task id=*') \
-             END IS 1 \
+             (data ->> '$.type' = 'text' \
+              AND json_type(data, '$.synthetic') IS NOT 'true' \
+              AND json_type(data, '$.ignored') IS NOT 'true' \
+              AND json_type(data, '$.text') = 'text' \
+              AND data ->> '$.text' != '') IS 1, \
+             (data ->> '$.type' = 'text' \
+              AND json_type(data, '$.synthetic') = 'true' \
+              AND json_type(data, '$.text') = 'text' \
+              AND data ->> '$.text' GLOB '<task id=*') IS 1 \
              FROM part \
              WHERE session_id = ?1 AND json_valid(data) \
              AND (data ->> '$.type' IN ('step-start', 'compaction', 'file', 'subtask') \
+             OR (data ->> '$.type' = 'tool' \
+                 AND data ->> '$.state.status' = 'error' \
+                 AND data ->> '$.state.error' IN (?2, ?3)) \
              OR (data ->> '$.type' = 'text' AND message_id IN ( \
                  SELECT id FROM message WHERE session_id = ?1 \
                  AND json_valid(data) AND data ->> '$.role' = 'user'))) \
              ORDER BY message_id, id",
-            params![session.id],
+            params![session.id, TURNED_DOWN_ERRORS[0], TURNED_DOWN_ERRORS[1]],
             |row| {
                 Ok(V1PartRow {
                     message: row.get(0)?,
@@ -1152,7 +1198,8 @@ impl<'a> Database<'a> {
                     is_asked: row.get(3)?,
                     overflow: row.get(4)?,
                     tail_start: row.get_ref(5)?.as_str().ok().map(str::to_owned),
-                    awaits_answer: row.get(6)?,
+                    is_prompt_text: row.get(6)?,
+                    is_report_text: row.get(7)?,
                 })
             },
         )? {
@@ -1174,11 +1221,21 @@ impl<'a> Database<'a> {
                         }
                     }
                 }
-                "file" | "subtask" => {
-                    waiting_ids.insert(part.message);
+                "file" => {
+                    prompt_ids.insert(part.message);
                 }
-                _ if part.awaits_answer => {
-                    waiting_ids.insert(part.message);
+                "subtask" => {
+                    subtask_ids.insert(part.message);
+                }
+                // The query returns only tool calls whose error is in `TURNED_DOWN_ERRORS`.
+                "tool" => {
+                    turned_down.insert(part.message);
+                }
+                _ if part.is_prompt_text => {
+                    prompt_ids.insert(part.message);
+                }
+                _ if part.is_report_text => {
+                    report_ids.insert(part.message);
                 }
                 _ => {}
             }
@@ -1204,7 +1261,11 @@ impl<'a> Database<'a> {
                     .get::<_, Option<String>>(9)?
                     .filter(|error| error != "null");
                 let has_error = error.is_some();
-                let is_tool_calls = finish.as_deref() == Some("tool-calls") && !has_error;
+                let step_kind = match (has_error, finish.as_deref()) {
+                    (false, Some("tool-calls")) => StepKind::ToolCalls,
+                    (false, Some(_)) => StepKind::Answer,
+                    _ => StepKind::Other,
+                };
                 let error = error
                     .and_then(|error| serde_json::from_str::<V1Error>(&error).ok())
                     .map(Failure::from);
@@ -1220,7 +1281,7 @@ impl<'a> Database<'a> {
                     finish,
                     has_error,
                     error,
-                    is_tool_calls,
+                    step_kind,
                 })
             },
         )?;
@@ -1256,9 +1317,12 @@ impl<'a> Database<'a> {
         // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls, and
         // for asked summaries after a summarized overflow compaction. 2.6.7 drops only the
         // first summary whose `parentID` is a compaction request; when such a dropped
-        // asked-compaction summary ends the run, restore it as a synthetic `MessageRow` at its
-        // original `(created, id)` position. Every other summary stays in `session_message`,
-        // records its `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
+        // asked-compaction summary ends the run, an automatic compaction's summary after a
+        // `tool-calls` step has no `time.completed`, or an automatic compaction's summary after an
+        // answer (with no call turned down and no later prompt, waking report, or asked compaction
+        // ending its run) wrote no summary, restore it as a synthetic `MessageRow` at its original
+        // `(created, id)` position. Every other summary stays in `session_message`, records its
+        // `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
         let mut asked_summaries = BTreeMap::new();
         let mut summaries = BTreeMap::new();
@@ -1269,12 +1333,16 @@ impl<'a> Database<'a> {
                 if !message.is_summary {
                     let ended_without_a_reason =
                         message.ended.is_some() && message.finish.is_none() && !message.has_error;
-                    tracker.record_step(
-                        message.id.as_str(),
-                        message.ended,
-                        message.is_tool_calls,
+                    let has_turned_down =
+                        message.ended.is_some() && turned_down.contains(&message.id);
+                    tracker.record_step(LastStep {
+                        id: message.id.as_str(),
+                        ended: message.ended,
+                        kind: message.step_kind,
+                        has_turned_down,
                         ended_without_a_reason,
-                    );
+                        summarized_overflow: false,
+                    });
                     continue;
                 }
                 let wrote_summary = message.finish.is_some() && !message.has_error;
@@ -1308,12 +1376,35 @@ impl<'a> Database<'a> {
                         }
                         continue;
                     };
-                    if !(last.is_tool_calls || last.summarized_overflow) {
+                    if !(last.kind == StepKind::ToolCalls || last.summarized_overflow) {
+                        // Mirror `read_asked_summary` for an answer with an in-step waiting
+                        // message: if this asked compaction ended or replaced Turn 1, end the run
+                        // so a later run's unwritten automatic compaction is not restored onto
+                        // Turn 1.
+                        if last.kind == StepKind::Answer
+                            && last.ended.is_some()
+                            && !last.has_turned_down
+                            && !tracker.answer_run_ended
+                            && tracker.waiting_before_step_end
+                        {
+                            let ended_turn = if tracker.waiting_after_step_end {
+                                stops_at.is_some_and(|at| {
+                                    !went_on_to_answer(&v1_messages, index, parent, at)
+                                }) || !wrote_summary
+                            } else {
+                                message.ended.is_some_and(|at| {
+                                    !went_on_to_answer(&v1_messages, index, parent, at)
+                                })
+                            };
+                            if ended_turn {
+                                tracker.end_run(None);
+                            }
+                        }
                         continue;
                     }
                     // A dropped summary that ends a summarized overflow's run is left to #646, but
                     // one that goes on still moves `seen` on, as in `open_turn_at_compaction`.
-                    let may_end_run = is_kept || last.is_tool_calls;
+                    let may_end_run = is_kept || last.kind == StepKind::ToolCalls;
                     let Some(seen) = tracker.run_seen_at else {
                         continue;
                     };
@@ -1397,7 +1488,15 @@ impl<'a> Database<'a> {
                         }
                         tracker.advance_seen(message.ended);
                     } else {
-                        if let Some(at) = message.ended {
+                        let restores_answer_summary = last.kind == StepKind::Answer
+                            && last.ended.is_some()
+                            && !last.has_turned_down
+                            && !tracker.answer_run_ended;
+                        if restores_answer_summary {
+                            if !kept.contains(&message.id) {
+                                dropped_summaries.push(message.as_dropped_row());
+                            }
+                        } else if let Some(at) = message.ended {
                             after_step
                                 .entry(last.id.to_owned())
                                 .or_insert(Compaction::Stopped {
@@ -1405,6 +1504,11 @@ impl<'a> Database<'a> {
                                     at,
                                     error: message.error.clone(),
                                 });
+                        } else if !overflow
+                            && last.kind == StepKind::ToolCalls
+                            && !kept.contains(&message.id)
+                        {
+                            dropped_summaries.push(message.as_dropped_row());
                         }
                         tracker.end_run(None);
                     }
@@ -1413,8 +1517,15 @@ impl<'a> Database<'a> {
                 } else {
                     tracker.end_run(None);
                 }
-            } else if message.is_user && waiting_ids.contains(&message.id) {
-                tracker.record_waiting(message.created);
+            } else if message.is_user {
+                // Match `v1_body` precedence: text/file prompt > task report > subtask command.
+                if prompt_ids.contains(&message.id) {
+                    tracker.record_waiting(message.created, WaitingKind::Prompt);
+                } else if report_ids.contains(&message.id) {
+                    tracker.record_waiting(message.created, WaitingKind::Report);
+                } else if subtask_ids.contains(&message.id) {
+                    tracker.record_waiting(message.created, WaitingKind::Prompt);
+                }
             }
         }
 
@@ -1444,16 +1555,17 @@ impl<'a> Database<'a> {
         params: impl rusqlite::Params,
     ) -> Result<BTreeMap<String, Parts>, ReaderError> {
         let mut parts_of: BTreeMap<String, Parts> = BTreeMap::new();
-        for (message, updated, data) in self.rows(sql, params, |row| {
+        for (message, created, updated, data) in self.rows(sql, params, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })? {
             let (latest, parts) = parts_of.entry(message).or_default();
             *latest = (*latest).max(updated);
-            parts.push(data);
+            parts.push(PartRow { created, data });
         }
         Ok(parts_of)
     }
@@ -1492,7 +1604,7 @@ impl<'a> Database<'a> {
 
         let ids = Value::from_iter(commands.iter().cloned()).to_string();
         let mut parts_of = self.parts(
-            "SELECT message_id, time_updated, data FROM part WHERE session_id = ?1 \
+            "SELECT message_id, time_created, time_updated, data FROM part WHERE session_id = ?1 \
              AND message_id IN (SELECT id FROM message WHERE session_id = ?1 AND (\
              id IN (SELECT value FROM json_each(?2)) OR \
              CASE WHEN json_valid(data) THEN data ->> '$.parentID' END \
@@ -1527,7 +1639,7 @@ impl<'a> Database<'a> {
             if is_dropped(&row.id, &data, parts.unwrap_or_default(), &commands) {
                 if reverted_from.is_none() {
                     let (updated, mut parts) = parts_of.remove(&row.id).unwrap_or_default();
-                    parts.retain(|part| serde_json::from_str::<Value>(part).is_ok());
+                    parts.retain(|part| serde_json::from_str::<Value>(&part.data).is_ok());
                     dropped.push((row, (updated, parts)));
                 }
                 continue;
@@ -1638,10 +1750,10 @@ struct Revert {
 /// Whether 2.x's import leaves a 1.x message out for being part of a command that runs a
 /// Subagent. `commands` are the messages that hold a subtask. Such a message keeps its row if it
 /// also holds text that isn't ignored, a file, an agent or a compaction request.
-fn is_dropped(id: &str, data: &Value, parts: &[String], commands: &BTreeSet<String>) -> bool {
+fn is_dropped(id: &str, data: &Value, parts: &[PartRow], commands: &BTreeSet<String>) -> bool {
     let mut parts = parts
         .iter()
-        .filter_map(|part| serde_json::from_str::<Value>(part).ok());
+        .filter_map(|part| serde_json::from_str::<Value>(&part.data).ok());
     match data["role"].as_str() {
         Some("user") => {
             commands.contains(id)
@@ -2008,6 +2120,7 @@ fn v2_part(part: Value) -> Part {
             time,
         }) => Part::Tool(Tool {
             child: child(&name, &state.metadata),
+            started: None,
             ended: time["completed"].as_i64(),
             call_id: id,
             name,
@@ -2053,7 +2166,7 @@ impl From<V1Error> for Failure {
     }
 }
 
-fn v1_body(data: Value, parts: Vec<Value>) -> Body {
+fn v1_body(data: Value, parts: Vec<PartRow<Value>>) -> Body {
     #[derive(Deserialize)]
     struct Step {
         finish: Option<String>,
@@ -2070,7 +2183,9 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
             let mut is_report = false;
             let mut is_subtask = false;
             let mut is_overflow = false;
+            let mut is_manual_compaction = false;
             for part in &parts {
+                let part = &part.data;
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
                 match part["type"].as_str() {
@@ -2078,7 +2193,10 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                     Some("file") => files.push(part.clone()),
                     Some("text") if part["synthetic"] == true => is_report |= is_task_report(part),
                     Some("subtask") => is_subtask = true,
-                    Some("compaction") => is_overflow |= part["overflow"] == true,
+                    Some("compaction") => {
+                        is_overflow |= part["overflow"] == true;
+                        is_manual_compaction |= part["auto"] == false;
+                    }
                     _ => {}
                 }
             }
@@ -2086,6 +2204,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 Body::Quiet if is_report => Body::Report,
                 Body::Quiet if is_subtask => Body::Subtask,
                 Body::Quiet if is_overflow => Body::OverflowCompaction,
+                Body::Quiet if is_manual_compaction => Body::ManualCompaction,
                 body => body,
             }
         }
@@ -2103,7 +2222,7 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
                 // run ended, or that it still goes on. What it wrote isn't told.
                 let parts = if step.summary { Vec::new() } else { parts };
                 // Looked for before the parts are decoded, which drops it.
-                let by_the_model = parts.iter().any(|part| part["type"] == "step-start");
+                let by_the_model = parts.iter().any(|part| part.data["type"] == "step-start");
                 let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
                 let error = step.error.map(Failure::from);
                 let error = error.or_else(|| interrupted_subtask(step.finish.as_deref(), &parts));
@@ -2128,14 +2247,16 @@ fn v1_body(data: Value, parts: Vec<Value>) -> Body {
     }
 }
 
+/// Error messages 1.x stores on a tool call the user rejected or dismissed.
+const TURNED_DOWN_ERRORS: [&str; 2] = [
+    "The user rejected permission to use this specific tool call.",
+    "The user dismissed this question",
+];
+
 /// When the last call of a step ended that failed because the user rejected its permission
 /// request or dismissed its question, in the words of 1.x. A rejection with feedback has another
 /// error, and opencode goes on after it. A step that hasn't ended has none.
 fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
-    const ERRORS: [&str; 2] = [
-        "The user rejected permission to use this specific tool call.",
-        "The user dismissed this question",
-    ];
     let completed = completed_at(data)?;
     // 2.x's import dates the step's end from when its row was last written, which can be long
     // after the call's, and a 2.x fork's copy of the step keeps that date. So the step's end only
@@ -2147,7 +2268,7 @@ fn turned_down_at(data: &Value, parts: &[Part]) -> Option<i64> {
                 state: ToolState::Failed(error),
                 ended,
                 ..
-            }) if ERRORS.contains(&error.as_str()) => Some(ended.unwrap_or(completed)),
+            }) if TURNED_DOWN_ERRORS.contains(&error.as_str()) => Some(ended.unwrap_or(completed)),
             _ => None,
         })
         .max()
@@ -2171,7 +2292,11 @@ fn interrupted_subtask(finish: Option<&str>, parts: &[Part]) -> Option<Failure> 
     })
 }
 
-fn v1_part(part: Value) -> Option<Part> {
+fn v1_part(part: PartRow<Value>) -> Option<Part> {
+    let PartRow {
+        created,
+        data: part,
+    } = part;
     #[derive(Deserialize)]
     struct Call {
         tool: String,
@@ -2206,6 +2331,7 @@ fn v1_part(part: Value) -> Option<Part> {
                 state,
             }) => Part::Tool(Tool {
                 child: child(&tool, &state.metadata),
+                started: state.time["start"].as_i64().or(Some(created)),
                 ended: state.time["end"].as_i64(),
                 name: tool,
                 call_id,

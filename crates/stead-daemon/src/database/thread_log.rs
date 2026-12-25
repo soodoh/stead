@@ -1,6 +1,8 @@
 //! The Thread logs' tables: each Thread's entries, numbered from 1 with no gaps and never
 //! pruned.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use stead_protocol::Timestamp;
 use stead_protocol::thread_log::{Entry, EntryBody, Item, ItemId, Items, ThreadId, TurnId, fold};
@@ -138,6 +140,77 @@ pub fn has_session_activity(
             )?
             .query_row(params![thread_id.as_str(), session_index], |row| row.get(0))
     }
+}
+
+/// All Harness-native anchor values recorded on unscoped items in `session_index` of a Thread's
+/// log, both on item creation and via `set_anchor` patches. Used only when a session reader
+/// reports [`AnchorNotFound`](stead_harness::ReaderError::AnchorNotFound) after truncation.
+pub fn session_anchors(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    session_index: u32,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT anchor FROM (
+             SELECT created.entry ->> '$.body.item.anchor' AS anchor
+             FROM thread_log AS created
+             WHERE created.thread_id = ?1
+               AND created.entry ->> '$.body.type' = 'create'
+               AND created.entry ->> '$.body.item.scope' IS NULL
+               AND created.entry ->> '$.body.item.session_index' = ?2
+               AND created.entry ->> '$.body.item.anchor' IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM thread_log AS moved
+                   WHERE moved.thread_id = created.thread_id
+                     AND moved.seq > created.seq
+                     AND moved.entry ->> '$.body.type' = 'create'
+                     AND moved.entry ->> '$.body.item.id' = created.entry ->> '$.body.item.id'
+               )
+             UNION
+             SELECT tl.entry ->> '$.body.patch.anchor' AS anchor
+             FROM thread_log AS tl
+             WHERE tl.thread_id = ?1
+               AND tl.entry ->> '$.body.type' = 'patch'
+               AND tl.entry ->> '$.body.patch.type' = 'set_anchor'
+               AND EXISTS (
+                   SELECT 1
+                   FROM thread_log AS created
+                   WHERE created.thread_id = tl.thread_id
+                     AND created.entry ->> '$.body.type' = 'create'
+                     AND created.entry ->> '$.body.item.id' = tl.entry ->> '$.body.item_id'
+                     AND created.entry ->> '$.body.item.scope' IS NULL
+                     AND created.entry ->> '$.body.item.session_index' = ?2
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM thread_log AS moved
+                         WHERE moved.thread_id = created.thread_id
+                           AND moved.seq > created.seq
+                           AND moved.entry ->> '$.body.type' = 'create'
+                           AND moved.entry ->> '$.body.item.id' = created.entry ->> '$.body.item.id'
+                     )
+               )
+         )
+         WHERE anchor IS NOT NULL",
+    )?;
+    statement
+        .query_map(params![thread_id.as_str(), session_index], |row| row.get(0))?
+        .collect()
+}
+
+/// Whether a Thread's log already has at least one `user_message` or `turn_started` item.
+/// Used to distinguish empty Draft Threads from started Threads in the Environment index.
+pub fn has_conversation(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM thread_log
+                 WHERE thread_id = ?1
+                   AND entry ->> '$.body.type' = 'create'
+                   AND entry ->> '$.body.item.type' IN ('user_message', 'turn_started')
+             )",
+        )?
+        .query_row([thread_id.as_str()], |row| row.get(0))
 }
 
 /// Up to `limit` entries of a Thread's log after `seq`, in order.
@@ -305,9 +378,119 @@ mod tests {
             assert!(!has_session_activity(tx, &thread_id, 0, false)?);
 
             // A Turn counts regardless of `include_messages`.
-            append(tx, &thread_id, item("turn-1", 0, ItemKind::TurnStarted))?;
+            append(
+                tx,
+                &thread_id,
+                item(
+                    "turn-1",
+                    0,
+                    ItemKind::TurnStarted {
+                        cause: stead_protocol::thread_log::TurnCause::Message,
+                    },
+                ),
+            )?;
             assert!(has_session_activity(tx, &thread_id, 0, false)?);
             assert!(!has_session_activity(tx, &thread_id, 1, true)?);
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_anchors_respects_move_to_session_for_create_and_set_anchor_patches() {
+        use stead_protocol::thread_log::{HarnessAnchor, Patch};
+
+        let dir = std::env::temp_dir().join(format!("stead-anchors-{}", random::uuid().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let thread_id = ThreadId::new("t-anchors");
+        let now = Timestamp::from_unix_millis(1).unwrap();
+        db.write(move |tx| {
+            threads::create(
+                tx,
+                &Thread {
+                    id: thread_id.clone(),
+                    project_id: None,
+                    cwd: "/".to_owned(),
+                    title: None,
+                    state: ThreadState::Idle,
+                    profile: "claude".to_owned(),
+                    model: None,
+                    effort: None,
+                    access_level: AccessLevel::FullAccess,
+                    plan_mode: false,
+                    parent: None,
+                },
+            )?;
+            // Message created on session 0, moved to session 1, then anchored via `set_anchor`.
+            append(
+                tx,
+                &thread_id,
+                item(
+                    "m-moved",
+                    0,
+                    ItemKind::UserMessage {
+                        text: "Moved".to_owned(),
+                        attachments: Vec::new(),
+                    },
+                ),
+            )?;
+            move_to_session(tx, &thread_id, &ItemId::new("m-moved"), 1, now)?;
+            append(
+                tx,
+                &thread_id,
+                NewEntry {
+                    timestamp: now,
+                    turn_id: None,
+                    body: EntryBody::Patch {
+                        item_id: ItemId::new("m-moved"),
+                        patch: Patch::SetAnchor {
+                            anchor: HarnessAnchor::new("u-moved"),
+                        },
+                    },
+                },
+            )?;
+            // Item created with an anchor on session 0 and left on session 0.
+            append(
+                tx,
+                &thread_id,
+                NewEntry {
+                    timestamp: now,
+                    turn_id: None,
+                    body: EntryBody::Create {
+                        item: Item {
+                            id: ItemId::new("a-stay"),
+                            turn_id: None,
+                            scope: None,
+                            session_index: 0,
+                            anchor: Some(HarnessAnchor::new("a-0")),
+                            origin: Origin::Live,
+                            rewound_by: None,
+                            resolution: None,
+                            kind: ItemKind::AssistantMessage {
+                                text: "Kept".to_owned(),
+                            },
+                        },
+                    },
+                },
+            )?;
+
+            assert_eq!(
+                session_anchors(tx, &thread_id, 0)?,
+                BTreeSet::from(["a-0".to_owned()])
+            );
+            assert_eq!(
+                session_anchors(tx, &thread_id, 1)?,
+                BTreeSet::from(["u-moved".to_owned()])
+            );
             Ok(())
         })
         .unwrap();

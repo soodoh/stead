@@ -942,6 +942,802 @@ fn a_1x_step_written_again_after_the_next_one_does_not_say_when_opencode_was_wor
     check_home(&home.reader());
 }
 
+/// Adds a prompt `first` to a 1.x session at `time`, an unfinished step at `time + 1` with a
+/// running `task` call naming `child`, and a prompt `next` at `time + 2`.
+fn prompt_during_a_1x_task_call(
+    home: &Home,
+    session: &NativeSessionId,
+    child: &NativeSessionId,
+    time: i64,
+    input: &Value,
+) {
+    say_in_1x(home, session, "first", time, &json!({"role": "user"}));
+    let step = json!({"role": "assistant", "time": {"created": time + 1}});
+    say_in_1x(home, session, "partial", time + 1, &step);
+    let call = json!({
+        "type": "tool", "tool": "task", "callID": "call_task",
+        "state": {
+            "status": "running", "input": input,
+            "metadata": {"sessionId": child.as_str()},
+        },
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_task', 'msg_partial', '{session}', {}, {}, '{call}')",
+        time + 1,
+        time + 1,
+    ));
+    say_in_1x(home, session, "next", time + 2, &json!({"role": "user"}));
+    home.execute(&format!(
+        "UPDATE session SET time_updated = {time} WHERE id = '{session}'"
+    ));
+}
+
+#[test]
+fn a_1x_prompt_queued_behind_a_running_task_call_stays_in_its_turn_while_the_subagent_works() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+    let child_step = json!({"role": "assistant", "time": {"created": time + 3}});
+    say_in_1x(&home, &child, "child_step", time + 3, &child_step);
+
+    let events = home.read(&main);
+    assert!(!is_listed_as_being_written(&home, &main));
+    assert_eq!(turns_from(&events, "first"), "first next: open");
+    check_home(&home.reader());
+
+    // A main-session prompt sent after the Subagent's last write ends the Turn.
+    say_in_1x(&home, &main, "third", time + 4, &json!({"role": "user"}));
+    let events = home.read(&main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_later_task_call_continuing_the_subagent_does_not_keep_the_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+    let later =
+        json!({"role": "assistant", "finish": "tool-calls", "time": {"completed": time + 12}});
+    say_in_1x(&home, &main, "later", time + 10, &later);
+    let continued = json!({
+        "type": "tool", "tool": "task", "callID": "call_continued",
+        "state": {
+            "status": "completed", "input": {"prompt": "again", "task_id": child.as_str()},
+            "output": "done", "metadata": {"sessionId": child.as_str()},
+            "time": {"start": time + 10, "end": time + 12},
+        },
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_continued', 'msg_later', '{main}', {}, {}, '{continued}')",
+        time + 10,
+        time + 12,
+    ));
+    say_in_1x(&home, &child, "again", time + 11, &json!({"role": "user"}));
+    answer_in_1x(&home, &child, "child_answer", time + 12);
+    answer_in_1x(&home, &main, "answer", time + 13);
+
+    let events = home.read(&main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first: interrupted | next: completed"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_direct_prompt_to_the_subagent_does_not_keep_the_turn_open() {
+    // Without a matching `input.prompt`, a user message in the Subagent doesn't count.
+    for (input, child_prompt, expected) in [
+        (json!({}), "direct", "first: interrupted | next: open"),
+        (
+            json!({"prompt": "work"}),
+            "direct",
+            "first: interrupted | next: open",
+        ),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, child) = home.main_and_child();
+        let time = now() - 2 * 60 * 60 * 1000;
+        prompt_during_a_1x_task_call(&home, &main, &child, time, &input);
+        say_in_1x(
+            &home,
+            &child,
+            child_prompt,
+            time + 3,
+            &json!({"role": "user"}),
+        );
+        let reply = json!({
+            "role": "assistant", "parentID": format!("msg_{child_prompt}"),
+            "time": {"created": time + 4},
+        });
+        say_in_1x(&home, &child, "reply", time + 4, &reply);
+
+        let events = home.read(&main);
+        assert_eq!(turns_from(&events, "first"), expected);
+        check_home(&home.reader());
+    }
+
+    // With the call's own prompt matching `input.prompt`, its step counts, while a later direct
+    // prompt (even with the same text) and its reply do not.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let child_step =
+        json!({"role": "assistant", "parentID": "msg_work", "time": {"created": time + 3}});
+    say_in_1x(&home, &child, "child_step", time + 3, &child_step);
+    let direct_part = json!({"type": "text", "text": "work"});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_direct', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_direct', 'msg_direct', '{child}', {}, {}, '{direct_part}')",
+        time + 4,
+        time + 4,
+        time + 4,
+        time + 4,
+    ));
+    let reply =
+        json!({"role": "assistant", "parentID": "msg_direct", "time": {"created": time + 5}});
+    say_in_1x(&home, &child, "reply", time + 5, &reply);
+
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    say_in_1x(&home, &main, "third", time + 4, &json!({"role": "user"}));
+    let events = home.read(&main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_direct_shell_command_does_not_keep_the_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+    run_a_1x_command(&home, &child, time + 3);
+
+    let events = home.read(&main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
+/// Adds an unfinished step `id` at `created` to a 1.x session with a `bash` tool part whose
+/// `time_updated` is `part_updated`.
+fn add_1x_step_with_bash(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    created: i64,
+    part_updated: i64,
+    state: Value,
+) {
+    let step = json!({"role": "assistant", "time": {"created": created}});
+    say_in_1x(home, session, id, created, &step);
+    let call = json!({
+        "type": "tool", "tool": "bash", "callID": format!("call_{id}"), "state": state,
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_{id}_bash', 'msg_{id}', '{session}', {created}, \
+         {part_updated}, '{call}')"
+    ));
+}
+
+#[test]
+fn a_1x_subagent_rows_rewritten_by_fork_import_or_pruning_do_not_keep_the_turn_open() {
+    let running = json!({"status": "running", "input": {"command": "ls"}});
+    let completed = json!({"status": "completed", "input": {"command": "ls"}, "output": "ok"});
+
+    // Rewritten together with the prompt, as a fork or `opencode import` leaves them.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+    add_1x_step_with_bash(&home, &child, "child_step", time + 1, time + 5, running);
+
+    // While the row's update is from the run, it keeps `next` in the Turn.
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+
+    // Pruning after a later step in the main session does not count either.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+    add_1x_step_with_bash(
+        &home,
+        &child,
+        "child_step",
+        time + 1,
+        time + 5,
+        completed.clone(),
+    );
+    say_in_1x(&home, &main, "third", time + 100, &json!({"role": "user"}));
+    answer_in_1x(&home, &main, "answer", time + 101);
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first next: interrupted | third: completed"
+    );
+
+    home.execute(
+        "UPDATE part SET time_updated = time_updated + 1000 WHERE id = 'prt_child_step_bash'",
+    );
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next third: completed"
+    );
+    check_home(&home.reader());
+
+    // Pruning after a later direct user prompt in the Subagent does not count either.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+    add_1x_step_with_bash(&home, &child, "child_step", time + 1, time + 5, completed);
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    say_in_1x(
+        &home,
+        &child,
+        "direct",
+        time + 100,
+        &json!({"role": "user"}),
+    );
+    home.execute(
+        "UPDATE part SET time_updated = time_updated + 1000 WHERE id = 'prt_child_step_bash'",
+    );
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_nested_subagent_keeps_the_parents_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    home.execute(&format!(
+        "CREATE TEMP TABLE added AS SELECT * FROM session WHERE id = '{child}'; \
+         UPDATE added SET id = 'ses_nested', parent_id = '{child}', \
+         time_created = {time} + 1, time_updated = {time} + 1; \
+         INSERT INTO session SELECT * FROM added"
+    ));
+    let nested = NativeSessionId::new("ses_nested");
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+    let child_step = json!({"role": "assistant", "time": {"created": time + 1}});
+    say_in_1x(&home, &child, "child_step", time + 1, &child_step);
+    let call = json!({
+        "type": "tool", "tool": "task", "callID": "call_nested",
+        "state": {
+            "status": "running", "input": {},
+            "metadata": {"sessionId": nested.as_str()},
+        },
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_nested', 'msg_child_step', '{child}', {}, {}, '{call}')",
+        time + 1,
+        time + 1,
+    ));
+    let grand_step = json!({"role": "assistant", "time": {"created": time + 3}});
+    say_in_1x(&home, &nested, "grand_step", time + 3, &grand_step);
+
+    let events = home.read(&main);
+    assert_eq!(turns_from(&events, "first"), "first next: open");
+    // The grandchild itself is still only told by the Subagent that started it.
+    let nested_scope = SubagentScope::new(nested.as_str());
+    assert!(!events.iter().any(|told| matches!(
+        &told.event.kind,
+        EventKind::SubagentStarted { subagent, .. }
+        | EventKind::SubagentFinished { subagent, .. } if *subagent == nested_scope
+    )));
+
+    say_in_1x(&home, &main, "third", time + 4, &json!({"role": "user"}));
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_background_task_call_does_not_keep_the_parents_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+    home.execute(
+        "UPDATE part SET data = json_set(data, '$.state.metadata.background', json('true')) \
+         WHERE id = 'prt_task'",
+    );
+    let child_step = json!({"role": "assistant", "time": {"created": time + 3}});
+    say_in_1x(&home, &child, "child_step", time + 3, &child_step);
+
+    let events = home.read(&main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_task_call_ignores_subagent_messages_from_before_it_started() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    let completed = json!({"status": "completed", "input": {"command": "ls"}, "output": "ok"});
+    add_1x_step_with_bash(&home, &child, "old_step", time - 10, time + 5, completed);
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
+
+    let events = home.read(&main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_overflow_compaction_replay_keeps_the_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let overflowed = json!({
+        "role": "assistant", "parentID": "msg_work",
+        "time": {"created": time + 2, "completed": time + 2},
+    });
+    say_in_1x(&home, &child, "overflowed", time + 2, &overflowed);
+    let ovf_part = json!({"type": "compaction", "auto": true, "overflow": true});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_ovf', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_ovf', 'msg_ovf', '{child}', {}, {}, '{ovf_part}')",
+        time + 3,
+        time + 3,
+        time + 3,
+        time + 3,
+    ));
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+        "time": {"created": time + 4, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "summary", time + 4, &summary);
+    let replay_part = json!({"type": "text", "text": "work"});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_replay', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_replay', 'msg_replay', '{child}', {}, {}, '{replay_part}')",
+        time + 5,
+        time + 5,
+        time + 5,
+        time + 5,
+    ));
+    let after_ovf =
+        json!({"role": "assistant", "parentID": "msg_replay", "time": {"created": time + 7}});
+    say_in_1x(&home, &child, "after_ovf", time + 7, &after_ovf);
+
+    // Move `next` past the summary step so only the post-replay work keeps it in `first`.
+    home.execute(&format!(
+        "UPDATE message SET time_created = {}, time_updated = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {}, time_updated = {} WHERE id = 'prt_next'",
+        time + 6,
+        time + 6,
+        time + 6,
+        time + 6,
+    ));
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    // Once the post-replay assistant step starts, a later direct prompt with the same text does
+    // not count.
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_direct', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_direct', 'msg_direct', '{child}', {}, {}, '{replay_part}')",
+        time + 8,
+        time + 8,
+        time + 8,
+        time + 8,
+    ));
+    let reply =
+        json!({"role": "assistant", "parentID": "msg_direct", "time": {"created": time + 9}});
+    say_in_1x(&home, &child, "reply", time + 9, &reply);
+    say_in_1x(&home, &main, "third", time + 8, &json!({"role": "user"}));
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_direct_manual_compaction_in_subagent_does_not_keep_the_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let compact_part = json!({"type": "compaction", "auto": false});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_compact', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_compact', 'msg_compact', '{child}', {}, {}, '{compact_part}')",
+        time + 100,
+        time + 100,
+        time + 100,
+        time + 100,
+    ));
+    let failed_summary = json!({
+        "role": "assistant", "parentID": "msg_compact", "summary": true,
+        "error": {"name": "MessageAbortedError", "data": {"message": "Aborted"}},
+        "time": {"created": time + 101, "completed": time + 101},
+    });
+    say_in_1x(&home, &child, "failed_summary", time + 101, &failed_summary);
+
+    let events = home.read(&main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_non_streaming_rows_imported_later_do_not_keep_the_turn_open() {
+    // Parent imported at `time + 1000`, child imported later at `time + 2000`: mutable
+    // `time_updated` on non-streaming child rows must not keep `next` in `first`'s Turn.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    home.execute(&format!(
+        "UPDATE message SET time_updated = {} WHERE session_id = '{main}'; \
+         UPDATE part SET time_updated = {} WHERE session_id = '{main}'; \
+         UPDATE message SET time_updated = {} WHERE session_id = '{child}'; \
+         UPDATE part SET time_updated = {} WHERE session_id = '{child}'",
+        time + 1000,
+        time + 1000,
+        time + 2000,
+        time + 2000,
+    ));
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+
+    home.execute(&format!(
+        "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+        time + 6,
+        time + 6,
+    ));
+    let completed = json!({
+        "role": "assistant", "parentID": "msg_work", "finish": "stop",
+        "time": {"created": time + 2, "completed": time + 2},
+    });
+    say_in_1x(&home, &child, "child_done", time + 2, &completed);
+    let ovf_part = json!({"type": "compaction", "auto": true, "overflow": true});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_ovf', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_ovf', 'msg_ovf', '{child}', {}, {}, '{ovf_part}')",
+        time + 3,
+        time + 2000,
+        time + 3,
+        time + 2000,
+    ));
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+        "time": {"created": time + 4, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "summary", time + 4, &summary);
+    let report = json!({"type": "text", "synthetic": true, "text": "<task id=\"ses_bg\">done"});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_report', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_report', 'msg_report', '{child}', {}, {}, '{report}'); \
+         UPDATE message SET time_updated = {} WHERE session_id = '{child}'; \
+         UPDATE part SET time_updated = {} WHERE session_id = '{child}'",
+        time + 5,
+        time + 2000,
+        time + 5,
+        time + 2000,
+        time + 2000,
+        time + 2000,
+    ));
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_completed_step_after_prompt_survives_rewritten_updated_times() {
+    // Completed assistant step ending at `time + 4` after `next` at `time + 3`.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    home.execute(&format!(
+        "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+        time + 3,
+        time + 3,
+    ));
+    let completed = json!({
+        "role": "assistant", "parentID": "msg_work", "finish": "stop",
+        "time": {"created": time + 2, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "child_done", time + 2, &completed);
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    say_in_1x(&home, &main, "third", time + 5, &json!({"role": "user"}));
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+
+    // Compaction summary step ending at `time + 5` after `next` at `time + 4`.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let ovf_part = json!({"type": "compaction", "auto": true, "overflow": true});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_ovf', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_ovf', 'msg_ovf', '{child}', {}, {}, '{ovf_part}')",
+        time + 2,
+        time + 2,
+        time + 2,
+        time + 2,
+    ));
+    home.execute(&format!(
+        "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+        time + 4,
+        time + 4,
+    ));
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+        "time": {"created": time + 3, "completed": time + 5},
+    });
+    say_in_1x(&home, &child, "summary", time + 3, &summary);
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    say_in_1x(&home, &main, "third", time + 6, &json!({"role": "user"}));
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_step_or_summary_completing_after_a_queued_direct_action_keeps_the_turn_open() {
+    // A running child step completing at `time + 5` after `next` at `time + 3` still counts when
+    // a direct prompt or `/compact` was saved to the Subagent while the step ran (`time + 4`).
+    for queued_part in [
+        json!({"type": "text", "text": "direct"}),
+        json!({"type": "compaction", "auto": false}),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, child) = home.main_and_child();
+        let time = now() - 2 * 60 * 60 * 1000;
+        prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+        home.execute(&format!(
+            "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+             UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+            time + 3,
+            time + 3,
+        ));
+        say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+        let completed = json!({
+            "role": "assistant", "parentID": "msg_work", "finish": "stop",
+            "time": {"created": time + 2, "completed": time + 5},
+        });
+        say_in_1x(&home, &child, "child_done", time + 2, &completed);
+        send_part_in_1x(&home, &child, "queued", time + 4, &queued_part);
+        set_1x_updated(&home, time + 1000);
+        assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+        say_in_1x(&home, &main, "third", time + 6, &json!({"role": "user"}));
+        set_1x_updated(&home, time + 1000);
+        assert_eq!(
+            turns_from(&home.read(&main), "first"),
+            "first next: interrupted | third: open"
+        );
+        check_home(&home.reader());
+    }
+
+    // Same for an overflow compaction's `SummaryInRun` completing at `time + 6` after `next` at
+    // `time + 4`, when a `/compact` or direct prompt was saved while the summary ran (`time + 5`).
+    for queued_part in [
+        json!({"type": "compaction", "auto": false}),
+        json!({"type": "text", "text": "direct"}),
+    ] {
+        let home = Home::recorded(V1);
+        let (main, child) = home.main_and_child();
+        let time = now() - 2 * 60 * 60 * 1000;
+        prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+        home.execute(&format!(
+            "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+             UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+            time + 4,
+            time + 4,
+        ));
+        say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+        send_part_in_1x(
+            &home,
+            &child,
+            "ovf",
+            time + 2,
+            &json!({"type": "compaction", "auto": true, "overflow": true}),
+        );
+        let summary = json!({
+            "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+            "time": {"created": time + 3, "completed": time + 6},
+        });
+        say_in_1x(&home, &child, "summary", time + 3, &summary);
+        send_part_in_1x(&home, &child, "queued", time + 5, &queued_part);
+        set_1x_updated(&home, time + 1000);
+        assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+        say_in_1x(&home, &main, "third", time + 7, &json!({"role": "user"}));
+        set_1x_updated(&home, time + 1000);
+        assert_eq!(
+            turns_from(&home.read(&main), "first"),
+            "first next: interrupted | third: open"
+        );
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_1x_subagent_overflow_without_replay_does_not_accept_a_later_same_text_direct_prompt() {
+    // Brand-new Subagent overflow compaction writes a synthetic continuation (`Body::Quiet`)
+    // instead of replaying the prompt. If opencode dies before the next step, a later direct
+    // prompt with the same text as `state.input.prompt` must not count as a replay.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    home.execute(&format!(
+        "UPDATE message SET time_created = {}, time_updated = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {}, time_updated = {} WHERE id = 'prt_next'",
+        time + 6,
+        time + 6,
+        time + 6,
+        time + 6,
+    ));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let overflowed = json!({
+        "role": "assistant", "parentID": "msg_work",
+        "time": {"created": time + 2, "completed": time + 2},
+    });
+    say_in_1x(&home, &child, "overflowed", time + 2, &overflowed);
+    send_part_in_1x(
+        &home,
+        &child,
+        "ovf",
+        time + 3,
+        &json!({"type": "compaction", "auto": true, "overflow": true}),
+    );
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+        "time": {"created": time + 4, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "summary", time + 4, &summary);
+    add_synthetic_to_1x(
+        &home,
+        &child,
+        "continue",
+        time + 5,
+        "Continue if you have next steps.",
+    );
+    send_part_in_1x(
+        &home,
+        &child,
+        "direct",
+        time + 100,
+        &json!({"type": "text", "text": "work"}),
+    );
+    let reply =
+        json!({"role": "assistant", "parentID": "msg_direct", "time": {"created": time + 101}});
+    say_in_1x(&home, &child, "reply", time + 101, &reply);
+
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+
+    // An aborted/failed overflow compaction summary (`Body::Assistant`) clears the overflow state
+    // so a later non-overflow `SummaryInRun` does not arm prompt replay for a same-text direct
+    // prompt.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    home.execute(&format!(
+        "UPDATE message SET time_created = {}, time_updated = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {}, time_updated = {} WHERE id = 'prt_next'",
+        time + 7,
+        time + 7,
+        time + 7,
+        time + 7,
+    ));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let overflowed = json!({
+        "role": "assistant", "parentID": "msg_work",
+        "time": {"created": time + 2, "completed": time + 2},
+    });
+    say_in_1x(&home, &child, "overflowed", time + 2, &overflowed);
+    send_part_in_1x(
+        &home,
+        &child,
+        "ovf",
+        time + 3,
+        &json!({"type": "compaction", "auto": true, "overflow": true}),
+    );
+    let failed_summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true,
+        "error": {"name": "MessageAbortedError", "data": {"message": "Aborted"}},
+        "time": {"created": time + 4, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "failed_summary", time + 4, &failed_summary);
+    send_part_in_1x(
+        &home,
+        &child,
+        "auto_compact",
+        time + 5,
+        &json!({"type": "compaction", "auto": true}),
+    );
+    let auto_summary = json!({
+        "role": "assistant", "parentID": "msg_auto_compact", "summary": true, "finish": "stop",
+        "time": {"created": time + 6, "completed": time + 6},
+    });
+    say_in_1x(&home, &child, "auto_summary", time + 6, &auto_summary);
+    send_part_in_1x(
+        &home,
+        &child,
+        "direct",
+        time + 100,
+        &json!({"type": "text", "text": "work"}),
+    );
+    let reply =
+        json!({"role": "assistant", "parentID": "msg_direct", "time": {"created": time + 101}});
+    say_in_1x(&home, &child, "reply", time + 101, &reply);
+
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
 /// How the read of `session` says that Subagents ended, with the scope and anchor of each.
 fn finished(home: &Home, session: &NativeSessionId) -> Vec<(Event, SubagentOutcome)> {
     home.read(session)
@@ -2125,48 +2921,6 @@ fn a_compaction_2x_then_ran_leaves_an_imported_stopped_turn_ending_as_it_did() {
     }
 }
 
-/// The same holds after an imported answer: how the marker's run ended says nothing of it.
-#[test]
-fn a_compaction_2x_then_ran_leaves_an_imported_answer_ending_its_turn_as_completed() {
-    let time = 1_798_100_000_000_i64;
-    let failed = json!({"type": "unknown", "message": "Compaction failed"});
-    for marker in [
-        json!({"outcome": "succeeded"}),
-        json!({"outcome": "failed", "error": failed}),
-        json!({"outcome": "interrupted"}),
-    ] {
-        let (home, main) = imported_home();
-        let before = home.read(&main).len();
-        say_in_both(&home, &main, "first", time);
-        answer_in_both(&home, &main, "answer", time + 1);
-        let compaction = json!({"time": {"created": time + 45}});
-        add_to_2x(
-            &home,
-            &main,
-            "compacted",
-            "compaction",
-            time + 45,
-            &compaction,
-        );
-        add_to_2x(&home, &main, "idle", "idle", time + 100, &marker);
-
-        let events = home.read(&main);
-        let answer = Some(Anchor::opencode_message_id("msg_answer"));
-        assert_eq!(
-            turn_ends(&events[before..]),
-            [(answer, TurnOutcome::Completed)],
-            "{marker}"
-        );
-        let ended = events.last().unwrap().timestamp;
-        assert_eq!(
-            ended,
-            Some(Timestamp::from_unix_millis(time + 1)),
-            "{marker}"
-        );
-        check_home(&home.reader());
-    }
-}
-
 #[test]
 fn an_imported_prompt_or_report_answered_after_a_failed_or_aborted_step_starts_its_own_turn() {
     let time = 1_798_100_000_000_i64;
@@ -2394,6 +3148,56 @@ fn a_turn_2x_ran_itself_reads_by_its_marker() {
 }
 
 #[test]
+fn a_2x_prompt_followed_by_just_a_marker_ends_at_the_marker() {
+    let time = 1_798_100_000_000_i64;
+    let error = json!({"type": "provider.error", "message": "Overloaded"});
+    for imported in [false, true] {
+        for (marker, ended) in [
+            (json!({"outcome": "succeeded"}), TurnOutcome::Completed),
+            (json!({"outcome": "interrupted"}), TurnOutcome::Interrupted),
+            (
+                json!({"outcome": "failed", "error": error}),
+                TurnOutcome::Failed {
+                    error: "Overloaded".to_owned(),
+                },
+            ),
+        ] {
+            let (home, main) = if imported {
+                imported_home()
+            } else {
+                let home = Home::recorded(V2);
+                let (main, _) = home.main_and_child();
+                (home, main)
+            };
+            let before = home.read(&main).len();
+            say_in_2x(&home, &main, "first", time);
+            add_to_2x(&home, &main, "idle", "idle", time + 1, &marker);
+
+            let events = home.read(&main);
+            let tail = &events[before..];
+            assert_eq!(
+                prompts_by_turn(tail),
+                [["first"]],
+                "imported={imported}, {marker}"
+            );
+            assert_eq!(
+                turn_ends(tail),
+                [(Some(Anchor::opencode_message_id("msg_idle")), ended)],
+                "imported={imported}, {marker}"
+            );
+            assert_eq!(
+                tail.iter()
+                    .rfind(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
+                    .and_then(|told| told.timestamp),
+                Some(Timestamp::from_unix_millis(time + 1)),
+                "imported={imported}, {marker}"
+            );
+            check_home(&home.reader());
+        }
+    }
+}
+
+#[test]
 fn an_imported_turn_that_the_user_stopped_during_a_retry_wait_ends_at_the_next_prompt() {
     let time = 1_798_100_000_000_i64;
     // Without 1.x's row, nothing says that the step was imported, and it reads as 2.x's own.
@@ -2498,20 +3302,15 @@ enum Filled {
     CalledTool,
 }
 
-/// Adds 1.x's rows of a compaction that opencode started after the context was `filled`: the
-/// request, made at `time`, and its summary step, made a moment later, which ended with `finish`
-/// and an error named `error`. For an import, adds what 2.x keeps of them too: no summary step,
-/// and the request as a `compaction` row unless that step failed.
-fn auto_compaction(
+fn auto_compaction_rows(
     home: &Home,
     session: &NativeSessionId,
-    filled: Filled,
     time: i64,
+    overflow: bool,
     finish: Option<&str>,
     error: Option<&str>,
     layout: Layout,
 ) {
-    let overflow = filled == Filled::Overflowed;
     let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
     send_part_in_1x(home, session, "compact", time, &part);
     summarize_in_1x(
@@ -2526,6 +3325,30 @@ fn auto_compaction(
         let compaction = json!({"time": {"created": time}});
         add_to_2x(home, session, "compact", "compaction", time, &compaction);
     }
+}
+
+/// Adds 1.x's rows of a compaction that opencode started after the context was `filled`: the
+/// request, made at `time`, and its summary step, made a moment later, which ended with `finish`
+/// and an error named `error`. For an import, adds what 2.x keeps of them too: no summary step,
+/// and the request as a `compaction` row unless that step failed.
+fn auto_compaction(
+    home: &Home,
+    session: &NativeSessionId,
+    filled: Filled,
+    time: i64,
+    finish: Option<&str>,
+    error: Option<&str>,
+    layout: Layout,
+) {
+    auto_compaction_rows(
+        home,
+        session,
+        time,
+        filled == Filled::Overflowed,
+        finish,
+        error,
+        layout,
+    );
 }
 
 #[test]
@@ -2594,11 +3417,32 @@ fn say(home: &Home, session: &NativeSessionId, id: &str, time: i64, layout: Layo
     }
 }
 
-/// A history of the prompt `first`, sent at `time`, and its step, which ended as `last` says.
+fn answer(home: &Home, session: &NativeSessionId, id: &str, time: i64, layout: Layout) {
+    match layout {
+        Layout::V1 => answer_in_1x(home, session, id, time),
+        Layout::Imported => answer_in_both(home, session, id, time),
+    }
+}
+
+fn report(home: &Home, session: &NativeSessionId, id: &str, time: i64, layout: Layout) {
+    report_in_1x(home, session, id, time);
+    if layout == Layout::Imported {
+        add_synthetic_to_2x(home, session, id, time, REPORT);
+    }
+}
+
+/// A history of the prompt `first`, or the command for `CommandInterrupted`, sent at `time`, and its
+/// step, which ended as `last` says.
 fn stepped_home(last: LastStep, layout: Layout, time: i64) -> (Home, NativeSessionId) {
     let (home, main) = empty_home(layout);
-    say(&home, &main, "first", time, layout);
-    add_last_step(&home, &main, last, time + 1, layout);
+    // The import drops a command and the step that runs its Subagent.
+    if last == LastStep::CommandInterrupted {
+        command_in_1x(&home, &main, "first", time);
+        run_subtask_of_command_in_1x(&home, &main, "first", "last", time + 1, Some(CANCELLED));
+    } else {
+        say(&home, &main, "first", time, layout);
+        add_last_step(&home, &main, last, time + 1, layout);
+    }
     (home, main)
 }
 
@@ -2726,6 +3570,681 @@ fn compaction_cases() -> impl Iterator<Item = (Filled, bool, Layout)> {
         })
 }
 
+fn unended_compaction_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    (request, summary): (&str, &str),
+    time: i64,
+    is_auto: bool,
+) {
+    let part = if is_auto {
+        json!({"type": "compaction", "auto": true, "overflow": false})
+    } else {
+        json!({"type": "compaction", "auto": false})
+    };
+    send_part_in_1x(home, session, request, time, &part);
+    let row = json!({
+        "role": "assistant", "parentID": format!("msg_{request}"), "summary": true,
+        "time": {"created": time + 1},
+    });
+    say_in_1x(home, session, summary, time + 1, &row);
+}
+
+fn unwritten_auto_compaction(
+    home: &Home,
+    session: &NativeSessionId,
+    time: i64,
+    overflow: bool,
+    error: Option<&str>,
+    layout: Layout,
+) {
+    auto_compaction_rows(home, session, time, overflow, None, error, layout);
+}
+
+fn asked_compaction(
+    home: &Home,
+    session: &NativeSessionId,
+    (request, summary): (&str, &str),
+    time: i64,
+    finish: Option<&str>,
+    error: Option<&str>,
+    layout: Layout,
+) {
+    let part = json!({"type": "compaction", "auto": false});
+    send_part_in_1x(home, session, request, time, &part);
+    summarize_in_1x(home, session, (summary, request), time + 1, finish, error);
+    if layout == Layout::Imported && error.is_none() {
+        let compaction = json!({"time": {"created": time}});
+        add_to_2x(home, session, request, "compaction", time, &compaction);
+    }
+}
+
+/// When an automatic compaction after an answer ended without writing a summary (or opencode died
+/// during it), the imported session reads the summary step from 1.x's rows so Turn 1 keeps the
+/// compaction's outcome and error, matching 1.x.
+#[test]
+fn an_imported_auto_compaction_that_wrote_no_summary_after_an_answer_matches_1x() {
+    let day = 24 * 60 * 60 * 1000;
+    for (error, expected) in unwritten_summaries() {
+        for layout in [Layout::V1, Layout::Imported] {
+            let time = now() - 1000;
+            let (home, main) = stepped_home(LastStep::Answered, layout, time);
+            unwritten_auto_compaction(&home, &main, time + 10, false, error, layout);
+            say(&home, &main, "next", time + 20, layout);
+            answer(&home, &main, "answer", time + 21, layout);
+            if layout == Layout::V1 {
+                set_1x_updated(&home, time);
+            }
+            let events = check_session(&home.reader(), &main);
+            let from = events
+                .iter()
+                .position(|told| {
+                    told.event.anchor == Some(Anchor::opencode_message_id("msg_first"))
+                })
+                .unwrap();
+            let tail = &events[from..];
+            assert_eq!(
+                prompts_by_turn(tail),
+                [vec!["first"], vec!["next"]],
+                "{error:?}, {layout:?}"
+            );
+            assert_eq!(
+                texts_by_turn(tail),
+                [vec!["working"], vec!["answer"]],
+                "{error:?}, {layout:?}"
+            );
+            assert_eq!(
+                outcomes(tail),
+                [expected.clone(), TurnOutcome::Completed],
+                "{error:?}, {layout:?}"
+            );
+        }
+    }
+
+    for layout in [Layout::V1, Layout::Imported] {
+        let time = now() - day;
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, true);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first: interrupted | next: completed", "{layout:?}");
+    }
+}
+
+/// A prompt sent while an answer was still being written stays in its Turn and ends with an
+/// unwritten automatic compaction after the answer, while a prompt or report sent after the answer
+/// ended keeps `first` Completed (leaving the compaction to the later run, #612).
+#[test]
+fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
+    for layout in [Layout::V1, Layout::Imported] {
+        let time = now() - 1000;
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "during, {layout:?}"
+        );
+
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "second", time + STEP_ENDED, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        if layout == Layout::V1 {
+            set_1x_updated(&home, time);
+        }
+        let read = turns_from(&check_session(&home.reader(), &main), "first");
+        let expected = if layout == Layout::V1 {
+            "first: completed | second: failed"
+        } else {
+            // #612 covers restoring the compaction for `second`.
+            "first: completed | second: open"
+        };
+        assert_eq!(read, expected, "after prompt, {layout:?}");
+
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        report(&home, &main, "report", time + STEP_ENDED, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        if layout == Layout::V1 {
+            set_1x_updated(&home, time);
+        }
+        let read = turns_from(&check_session(&home.reader(), &main), "first");
+        let expected = if layout == Layout::V1 {
+            "first: completed | -: failed"
+        } else {
+            // #612 covers restoring the compaction for the later run.
+            "first: completed"
+        };
+        assert_eq!(read, expected, "after report, {layout:?}");
+    }
+}
+
+/// A background report sent at or after an answer ended does not end Turn 1 when an earlier
+/// in-step prompt, subtask command, or report (`created < STEP_ENDED`) kept Turn 1's run open,
+/// whereas a prompt sent at or after `STEP_ENDED` still ends Turn 1 as Completed.
+#[test]
+fn a_post_answer_report_after_an_in_step_message_keeps_the_failed_compaction_turn() {
+    let time = now() - 1000;
+    let failed = TurnOutcome::Failed {
+        error: "Overloaded".to_owned(),
+    };
+    for (first_wait, expected_turns) in [
+        (Next::Prompt, "first meanwhile: failed | next: completed"),
+        (Next::Command, "first: failed | next: completed"),
+        (Next::Report, "first: failed | next: completed"),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = stepped_home(LastStep::Answered, layout, time);
+            match first_wait {
+                Next::Prompt => say(&home, &main, "meanwhile", time + 2, layout),
+                Next::Command => command_in_1x(&home, &main, "meanwhile", time + 2),
+                Next::Report => report(&home, &main, "meanwhile", time + 2, layout),
+            }
+            report(&home, &main, "report", time + STEP_ENDED, layout);
+            unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+            say(&home, &main, "next", time + 20, layout);
+            answer(&home, &main, "answer", time + 21, layout);
+            if layout == Layout::V1 {
+                set_1x_updated(&home, time);
+            }
+            let events = check_session(&home.reader(), &main);
+            let from = events
+                .iter()
+                .position(|told| {
+                    told.event.anchor == Some(Anchor::opencode_message_id("msg_first"))
+                })
+                .unwrap();
+            let tail = &events[from..];
+            assert_eq!(
+                turns_from(tail, "first"),
+                expected_turns,
+                "{first_wait:?}, {layout:?}"
+            );
+            assert_eq!(
+                outcomes(tail),
+                [failed.clone(), TurnOutcome::Completed],
+                "{first_wait:?}, {layout:?}"
+            );
+        }
+    }
+
+    // A prompt at or after `STEP_ENDED` still ends Turn 1 even after an in-step message and report.
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        report(&home, &main, "report", time + STEP_ENDED, layout);
+        say(&home, &main, "second", time + STEP_ENDED + 1, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        if layout == Layout::V1 {
+            set_1x_updated(&home, time);
+        }
+        let read = turns_from(&check_session(&home.reader(), &main), "first");
+        let expected = if layout == Layout::V1 {
+            "first meanwhile: completed | second: failed"
+        } else {
+            "first meanwhile: completed | second: open"
+        };
+        assert_eq!(read, expected, "prompt after report, {layout:?}");
+    }
+}
+
+/// When `/compact` (`auto: false`) ends an answer's run after an in-step waiting message — either
+/// before or after a post-answer report — a later run's unwritten automatic compaction must not be
+/// restored onto Turn 1, while an asked compaction that went on to answer (or never ended before a
+/// post-answer report) still leaves Turn 1's run open.
+#[test]
+fn an_asked_compaction_ending_an_answer_run_keeps_later_auto_compaction_off_turn_1() {
+    let time = now() - 1000;
+    let day = 24 * 60 * 60 * 1000;
+    let add_waiting =
+        |home: &Home, main: &NativeSessionId, wait: Next, at: i64, layout: Layout| match wait {
+            Next::Prompt => say(home, main, "meanwhile", at, layout),
+            Next::Command => command_in_1x(home, main, "meanwhile", at),
+            Next::Report => report(home, main, "meanwhile", at, layout),
+        };
+
+    // Case 1: [Answer(1..E), in-step waiting(< E), /compact + dropped summary (ended, !went_on),
+    // Report(>= E), unwritten auto compaction] -> Turn 1 stays Completed in both layouts.
+    let asked_endings = [
+        ("written", Some("stop"), None),
+        ("failed", None, Some("APIError")),
+        ("aborted", None, Some("MessageAbortedError")),
+        ("too_large", Some("error"), Some("ContextOverflowError")),
+        ("cut_off", None, None),
+    ];
+    for (first_wait, turn1) in [
+        (Next::Prompt, "first meanwhile"),
+        (Next::Command, "first"),
+        (Next::Report, "first"),
+    ] {
+        for (kind, finish, error) in asked_endings {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = stepped_home(LastStep::Answered, layout, time);
+                add_waiting(&home, &main, first_wait, time + 2, layout);
+                asked_compaction(
+                    &home,
+                    &main,
+                    ("asked", "asked_summary"),
+                    time + STEP_ENDED + 1,
+                    finish,
+                    error,
+                    layout,
+                );
+                report(&home, &main, "report", time + 8, layout);
+                unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+                let read = turns_after_compaction(&home, &main, time, true, layout);
+                let expected = if layout == Layout::V1 {
+                    format!("{turn1}: completed | -: failed | next: completed")
+                } else {
+                    // #612 covers restoring the later run's compaction.
+                    format!("{turn1}: completed | next: completed")
+                };
+                assert_eq!(read, expected, "case 1 {first_wait:?}, {kind}, {layout:?}");
+            }
+        }
+    }
+
+    // Case 1 with other unwritten auto-compaction endings (MessageAbortedError, CutOff, Died).
+    for (auto_kind, auto_error) in [("aborted", Some("MessageAbortedError")), ("cut_off", None)] {
+        for (asked_kind, finish, error) in [
+            ("written", Some("stop"), None),
+            ("failed", None, Some("APIError")),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = stepped_home(LastStep::Answered, layout, time);
+                say(&home, &main, "meanwhile", time + 2, layout);
+                asked_compaction(
+                    &home,
+                    &main,
+                    ("asked", "asked_summary"),
+                    time + STEP_ENDED + 1,
+                    finish,
+                    error,
+                    layout,
+                );
+                report(&home, &main, "report", time + 8, layout);
+                unwritten_auto_compaction(&home, &main, time + 10, false, auto_error, layout);
+                let read = turns_after_compaction(&home, &main, time, true, layout);
+                let expected = if layout == Layout::V1 {
+                    "first meanwhile: completed | -: interrupted | next: completed"
+                } else {
+                    "first meanwhile: completed | next: completed"
+                };
+                assert_eq!(
+                    read, expected,
+                    "case 1 {asked_kind} + auto {auto_kind}, {layout:?}"
+                );
+            }
+        }
+    }
+    for layout in [Layout::V1, Layout::Imported] {
+        let old = now() - day;
+        let (home, main) = stepped_home(LastStep::Answered, layout, old);
+        say(&home, &main, "meanwhile", old + 2, layout);
+        asked_compaction(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            old + STEP_ENDED + 1,
+            Some("stop"),
+            None,
+            layout,
+        );
+        report(&home, &main, "report", old + 8, layout);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), old + 10, true);
+        let read = turns_after_compaction(&home, &main, old, true, layout);
+        let expected = if layout == Layout::V1 {
+            "first meanwhile: completed | -: interrupted | next: completed"
+        } else {
+            "first meanwhile: completed | next: completed"
+        };
+        assert_eq!(read, expected, "case 1 written + auto died, {layout:?}");
+    }
+
+    // Case 2: [Answer(1..E), in-step waiting(< E), Report(>= E), /compact + dropped summary,
+    // (Report2), unwritten auto compaction] -> Turn 1 never takes the later auto compaction.
+    for (first_wait, turn1) in [
+        (Next::Prompt, "first meanwhile"),
+        (Next::Command, "first"),
+        (Next::Report, "first"),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            // Written asked summary (`stops_at: Some`, `!went_on_to_answer`): ends Turn 1 as
+            // Completed in both layouts.
+            let (home, main) = stepped_home(LastStep::Answered, layout, time);
+            add_waiting(&home, &main, first_wait, time + 2, layout);
+            report(&home, &main, "report", time + STEP_ENDED, layout);
+            asked_compaction(
+                &home,
+                &main,
+                ("asked", "asked_summary"),
+                time + 5,
+                Some("stop"),
+                None,
+                layout,
+            );
+            unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+            let read = turns_after_compaction(&home, &main, time, true, layout);
+            let expected = if layout == Layout::V1 {
+                format!("{turn1}: completed | -: failed | next: completed")
+            } else {
+                format!("{turn1}: completed | next: completed")
+            };
+            assert_eq!(read, expected, "case 2 written {first_wait:?}, {layout:?}");
+
+            // Unwritten asked summaries (`!wrote_summary`: Aborted, Failed, TooLarge, CutOff)
+            // followed by Report2 and a failed auto compaction: V1 ends Turn 1 at `/compact`,
+            // while Imported drops `/compact` and leaves Turn 1 Completed instead of attaching
+            // the later run's auto compaction.
+            for (kind, finish, error, v1_turn1_outcome) in [
+                ("aborted", None, Some("MessageAbortedError"), "interrupted"),
+                ("failed", None, Some("APIError"), "failed"),
+                (
+                    "too_large",
+                    Some("error"),
+                    Some("ContextOverflowError"),
+                    "failed",
+                ),
+                ("cut_off", None, None, "interrupted"),
+            ] {
+                let (home, main) = stepped_home(LastStep::Answered, layout, time);
+                add_waiting(&home, &main, first_wait, time + 2, layout);
+                report(&home, &main, "report", time + STEP_ENDED, layout);
+                asked_compaction(
+                    &home,
+                    &main,
+                    ("asked", "asked_summary"),
+                    time + 5,
+                    finish,
+                    error,
+                    layout,
+                );
+                report(&home, &main, "report2", time + 8, layout);
+                unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+                let read = turns_after_compaction(&home, &main, time, true, layout);
+                let expected = if layout == Layout::V1 {
+                    format!("{turn1}: {v1_turn1_outcome} | -: failed | next: completed")
+                } else {
+                    format!("{turn1}: completed | next: completed")
+                };
+                assert_eq!(read, expected, "case 2 {kind} {first_wait:?}, {layout:?}");
+            }
+        }
+    }
+
+    // Positive controls: when `/compact` did NOT end Turn 1 (went on to answer a Report arriving
+    // before it completed, died before a post-answer report, or finished with `"tool-calls"` after
+    // a post-answer report), the later unwritten automatic compaction still belongs to Turn 1.
+    for layout in [Layout::V1, Layout::Imported] {
+        // Control A: Case 1 where Report arrives while `asked_summary` still runs (`went_on`).
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        asked_compaction(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            time + STEP_ENDED + 1,
+            Some("stop"),
+            None,
+            layout,
+        );
+        home.execute(&format!(
+            "UPDATE message SET data = json_set(data, '$.time.completed', {}) \
+             WHERE id = 'msg_asked_summary'",
+            time + 9
+        ));
+        report(&home, &main, "report", time + 7, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "control A went_on case 1, {layout:?}"
+        );
+
+        // Control B: Case 1 where `asked_summary` has no `time.completed` (`Body::Quiet`).
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        unended_compaction_in_1x(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            time + STEP_ENDED + 1,
+            false,
+        );
+        report(&home, &main, "report", time + 8, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "control B unended asked case 1, {layout:?}"
+        );
+
+        // Control C: Case 2 where `asked_summary` wrote summary with `finish: "tool-calls"`
+        // (`stops_at: None`, `wrote_summary: true` -> `Body::SummaryInRun`).
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        report(&home, &main, "report", time + STEP_ENDED, layout);
+        asked_compaction(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            time + 5,
+            Some("tool-calls"),
+            None,
+            layout,
+        );
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "control C tool-calls asked case 2, {layout:?}"
+        );
+
+        // Control D: Case 2 where `asked_summary` wrote summary and Report2 arrived before it
+        // completed (`went_on_to_answer` is true -> `Body::SummaryInRun`).
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        report(&home, &main, "report", time + STEP_ENDED, layout);
+        asked_compaction(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            time + 5,
+            Some("stop"),
+            None,
+            layout,
+        );
+        home.execute(&format!(
+            "UPDATE message SET data = json_set(data, '$.time.completed', {}) \
+             WHERE id = 'msg_asked_summary'",
+            time + 9
+        ));
+        report(&home, &main, "report2", time + 8, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "control D went_on case 2, {layout:?}"
+        );
+    }
+}
+
+/// An unwritten automatic compaction leaves a `finish: "stop"` step with a turned-down call, a
+/// cut-off step, and an answer whose compaction was taken back by a staged or committed revert
+/// unchanged, and matches 1.x even if a synthetic `overflow: true` compaction follows an answer.
+#[test]
+fn an_unwritten_auto_compaction_leaves_a_turned_down_answer_or_reverted_turn_alone() {
+    let time = now() - 1000;
+
+    // `finish: "stop"` with a turned-down tool call keeps its own Interrupted outcome.
+    let (home, main) = imported_home();
+    say_in_both(&home, &main, "first", time);
+    let step = json!({
+        "role": "assistant", "finish": "stop",
+        "time": {"created": time + 1, "completed": time + STEP_ENDED},
+    });
+    let v1_tool = json!({
+        "type": "tool", "tool": "bash", "callID": "call_rejected",
+        "state": {
+            "status": "error", "input": {"command": "ls"}, "error": REJECTED,
+            "time": {"start": time + 1, "end": time + 2},
+        },
+    });
+    say_in_1x(&home, &main, "last", time + 1, &step);
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_last_0', 'msg_last', '{main}', {}, {}, '{v1_tool}')",
+        time + 1,
+        time + 2,
+    ));
+    let v2_step = json!({
+        "finish": "stop",
+        "time": {"created": time + 1, "completed": time + 61},
+        "content": [{
+            "type": "tool", "id": "call_rejected", "name": "bash",
+            "state": {
+                "status": "error", "input": {"command": "ls"},
+                "error": {"type": "tool.execution", "message": REJECTED},
+            },
+            "time": {"created": time + 1, "completed": time + 2},
+        }],
+    });
+    add_to_2x(&home, &main, "last", "assistant", time + 1, &v2_step);
+    unwritten_auto_compaction(
+        &home,
+        &main,
+        time + 10,
+        false,
+        Some("APIError"),
+        Layout::Imported,
+    );
+    let read = turns_after_compaction(&home, &main, time, true, Layout::Imported);
+    assert_eq!(
+        read, "first: interrupted | next: completed",
+        "turned-down stop"
+    );
+
+    // Cut-off step keeps Interrupted; synthetic `overflow: true` after an answer matches 1.x.
+    let (home, main) = stepped_home(LastStep::CutOff, Layout::Imported, time);
+    unwritten_auto_compaction(
+        &home,
+        &main,
+        time + 10,
+        false,
+        Some("APIError"),
+        Layout::Imported,
+    );
+    let read = turns_after_compaction(&home, &main, time, true, Layout::Imported);
+    assert_eq!(read, "first: interrupted | next: completed", "cut-off");
+
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        unwritten_auto_compaction(&home, &main, time + 10, true, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first: failed | next: completed",
+            "overflow after answer, {layout:?}"
+        );
+    }
+
+    // Staged and committed reverts starting at `meanwhile` drop the later auto compaction.
+    for revert in [Revert::Staged, Revert::Committed] {
+        let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
+        say_in_both(&home, &main, "meanwhile", time + 2);
+        unwritten_auto_compaction(
+            &home,
+            &main,
+            time + 10,
+            false,
+            Some("APIError"),
+            Layout::Imported,
+        );
+        let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
+        assert_eq!(
+            read,
+            with_the_next_turn("first: completed", revert),
+            "{revert:?}"
+        );
+    }
+}
+
+/// When opencode died compacting after a `tool-calls` step, the import drops both the request and
+/// its uncompleted summary step, yet the Turn still ends as Interrupted before the next prompt,
+/// matching 1.x.
+#[test]
+fn an_imported_auto_compaction_whose_summary_never_ended_ends_its_turn() {
+    let time = now() - 1000;
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, true);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first: interrupted | next: completed", "{layout:?}");
+    }
+}
+
+/// An unended user-requested compaction (`auto: false`) after the `tool-calls` step ended, and an
+/// unended automatic compaction taken back by a staged or committed revert, still end no Turn.
+#[test]
+fn an_unended_asked_or_reverted_compaction_after_a_tool_call_ends_no_turn() {
+    let time = now() - 1000;
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, false);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(read, "first next: completed", "auto: false, {layout:?}");
+    }
+
+    for revert in [Revert::Staged, Revert::Committed] {
+        let (home, main) = stepped_home(LastStep::CalledTool, Layout::Imported, time);
+        say_in_both(&home, &main, "meanwhile", time + 2);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), time + 10, true);
+        let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
+        assert_eq!(
+            read,
+            with_the_next_turn("first: interrupted", revert),
+            "{revert:?}"
+        );
+    }
+}
+
+/// A kept `/move`-parented asked summary after a dropped uncompleted automatic compaction does not
+/// see the preceding `tool-calls` step as still going on and falsely complete Turn 1.
+#[test]
+fn a_kept_asked_summary_after_an_unended_auto_compaction_leaves_the_turn_uncompleted() {
+    let time = now() - 1000;
+    for answered in [false, true] {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
+            end_in_1x(&home, "last", time + 10);
+            unended_compaction_in_1x(&home, &main, ("auto", "auto_summary"), time + 6, true);
+            ask_for_compaction_in_1x(&home, &main, "asked", time + 8);
+            add_synthetic_to_1x(&home, &main, "move", time + 9, "Moved");
+            summarize_until_in_1x(
+                &home,
+                &main,
+                ("asked_summary", "move"),
+                (time + 11, time + 12),
+                (Some("stop"), None),
+            );
+            if layout == Layout::Imported {
+                add_synthetic_to_2x(&home, &main, "move", time + 9, "Moved");
+                add_kept_summary_to_2x(
+                    &home,
+                    &main,
+                    "asked_summary",
+                    (time + 11, time + 40),
+                    (Some("stop"), None),
+                );
+            }
+            let expected = if answered {
+                "first: interrupted | next: completed"
+            } else {
+                "first: open"
+            };
+            let read = turns_after_compaction(&home, &main, time, answered, layout);
+            assert_eq!(read, expected, "answered: {answered}, {layout:?}");
+        }
+    }
+}
+
 /// Without a summary step that ended, nothing says when the compaction did, so the Turn ends where
 /// the step that overflowed did.
 #[test]
@@ -2751,10 +4270,10 @@ fn an_imported_context_overflow_whose_compaction_never_ended_ends_at_its_step() 
     }
 }
 
-/// After a step that called a tool, the run goes on past a compaction that wrote its summary. One
-/// that the user asked for is no part of that run, however it ended.
+/// After a step that called a tool, the run goes on past a compaction that wrote its summary,
+/// and finishes its Turn at the model's continuation answer.
 #[test]
-fn a_compaction_after_a_tool_call_that_was_written_or_asked_for_does_not_end_the_turn() {
+fn a_written_auto_compaction_after_a_tool_call_continues_its_turn() {
     let time = now() - 1000;
     for layout in [Layout::V1, Layout::Imported] {
         // Written, so opencode tells the model to go on, and it answers.
@@ -2779,21 +4298,6 @@ fn a_compaction_after_a_tool_call_that_was_written_or_asked_for_does_not_end_the
         }
         let read = turns_after_compaction(&home, &main, time, true, layout);
         assert_eq!(read, "first: completed | next: completed", "{layout:?}");
-
-        // Asked for after the step ended, so it ends no run, and the next prompt joins the Turn
-        // of the tool call.
-        for (finish, error, _) in summary_endings() {
-            let (home, main) = filled_home(Filled::CalledTool, layout, time);
-            ask_for_compaction_in_1x(&home, &main, "compact", time + 10);
-            let ids = ("summary", "compact");
-            summarize_in_1x(&home, &main, ids, time + 11, finish, error);
-            maybe_add_compaction_to_2x(&home, &main, "compact", time + 10, error, layout);
-            let read = turns_after_compaction(&home, &main, time, true, layout);
-            assert_eq!(
-                read, "first next: completed",
-                "{finish:?}, {error:?}, {layout:?}"
-            );
-        }
     }
 }
 
@@ -2815,10 +4319,10 @@ fn maybe_add_compaction_to_2x(
 
 fn v2_error_json(error: Option<&str>) -> Option<Value> {
     error.map(|name| {
-        let kind = if name == "MessageAbortedError" {
-            "aborted"
-        } else {
-            "provider.error"
+        let kind = match name {
+            "MessageAbortedError" => "aborted",
+            "ContextOverflowError" => "provider.invalid-request",
+            _ => "provider.error",
         };
         json!({"type": kind, "message": "Overloaded"})
     })
@@ -2839,38 +4343,6 @@ fn add_kept_summary_to_2x(
         "content": [{"type": "text", "text": id}],
     });
     add_to_2x(home, session, id, "assistant", created, &step);
-}
-
-/// A `/compact` that the user asked for while a step that called a tool still ran ends that Turn
-/// in both layouts, as its summary step ended, though 2.x's import keeps no summary step.
-#[test]
-fn a_compaction_asked_for_during_a_tool_call_ends_its_turn_in_both_layouts() {
-    let time = now() - 1000;
-    for (finish, error, outcome) in summary_endings() {
-        let outcome = in_turns_notation(&outcome);
-        for answered in [false, true] {
-            for layout in [Layout::V1, Layout::Imported] {
-                let case = format!("{finish:?}, {error:?}, answered: {answered}, {layout:?}");
-                let (home, main) = stepped_home(LastStep::CalledTool, layout, time);
-                ask_for_compaction_in_1x(&home, &main, "compact", time + 2);
-                summarize_in_1x(
-                    &home,
-                    &main,
-                    ("summary", "compact"),
-                    time + 11,
-                    finish,
-                    error,
-                );
-                maybe_add_compaction_to_2x(&home, &main, "compact", time + 2, error, layout);
-                let read = turns_after_compaction(&home, &main, time, answered, layout);
-                let mut expected = format!("first: {outcome}");
-                if answered {
-                    expected.push_str(" | next: completed");
-                }
-                assert_eq!(read, expected, "{case}");
-            }
-        }
-    }
 }
 
 /// A summary step that finished with `"unknown"` and no error doesn't stop the run in 1.x, so an
@@ -5346,106 +6818,57 @@ fn unwritten_summaries() -> [(Option<&'static str>, TurnOutcome); 3] {
 }
 
 #[test]
-fn a_1x_compaction_that_never_wrote_its_summary_ends_its_turn() {
-    // What filled the context: a step that overflowed it, or one that went on to call a tool.
-    // And whether the user had asked for a compaction before this one, which 1.x started itself.
-    for (overflow, asked_before) in [(true, false), (false, false), (false, true)] {
-        for (error, outcome) in unwritten_summaries() {
-            let home = Home::recorded(V1);
-            let (main, _) = home.main_and_child();
-            if asked_before {
-                let part = json!({"type": "compaction", "auto": false});
-                send_part_in_1x(&home, &main, "asked", now() - 10, &part);
-                let finish = Some("stop");
-                summarize_in_1x(&home, &main, ("done", "asked"), now() - 9, finish, None);
-            }
-            let before = home.read(&main).len();
-            let time = now();
-            say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-            if overflow {
-                end_without_finish_in_1x(&home, &main, "filled", time + 1);
-            } else {
-                let step = json!({
-                    "role": "assistant", "finish": "tool-calls",
-                    "time": {"created": time + 1, "completed": time + 5},
-                });
-                say_in_1x(&home, &main, "filled", time + 1, &step);
-            }
-            let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
-            send_part_in_1x(&home, &main, "compact", time + 10, &part);
-            summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, None, error);
-            set_1x_updated(&home, time);
-
-            let events = home.read(&main);
-            assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
-            assert_eq!(shape(&events).last().unwrap(), "turn_finished");
-            assert!(!is_listed_as_being_written(&home, &main));
-            check_home(&home.reader());
-
-            // 1.x runs the compaction again for the next prompt, with no new request.
-            say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
-            summarize_in_1x(
-                &home,
-                &main,
-                ("again", "next"),
-                time + 21,
-                Some("stop"),
-                None,
-            );
-            add_synthetic_to_1x(&home, &main, "continue", time + 23, "Continue");
-            answer_in_1x(&home, &main, "answer", time + 24);
-            let events = home.read(&main);
-            assert_eq!(
-                prompts_by_turn(&events[before..]),
-                [vec!["first"], vec!["next"]]
-            );
-            assert_eq!(
-                texts_by_turn(&events[before..]),
-                [vec!["filled"], vec!["answer"]]
-            );
-            assert_eq!(
-                outcomes(&events[before..]),
-                [outcome, TurnOutcome::Completed]
-            );
-            check_home(&home.reader());
-        }
-    }
-}
-
-#[test]
-fn a_1x_compaction_that_still_runs_or_that_opencode_died_in_leaves_its_turn_open() {
-    let day = 24 * 60 * 60 * 1000;
-    for (age, is_written) in [(0, true), (day, false)] {
+fn a_1x_compaction_that_never_wrote_its_summary_ignores_an_earlier_completed_compaction() {
+    for (error, outcome) in unwritten_summaries() {
         let home = Home::recorded(V1);
         let (main, _) = home.main_and_child();
+        let part = json!({"type": "compaction", "auto": false});
+        send_part_in_1x(&home, &main, "asked", now() - 10, &part);
+        let finish = Some("stop");
+        summarize_in_1x(&home, &main, ("done", "asked"), now() - 9, finish, None);
         let before = home.read(&main).len();
-        let time = now() - age;
+        let time = now();
         say_in_1x(&home, &main, "first", time, &json!({"role": "user"}));
-        // An answer that filled the context, so 1.x goes on to compact it.
-        answer_in_1x(&home, &main, "filled", time + 1);
-        let part = json!({"type": "compaction", "auto": true});
-        send_part_in_1x(&home, &main, "compact", time + 10, &part);
-        let summary = json!({
-            "role": "assistant", "parentID": "msg_compact", "summary": true,
-            "time": {"created": time + 11},
+        let step = json!({
+            "role": "assistant", "finish": "tool-calls",
+            "time": {"created": time + 1, "completed": time + 5},
         });
-        say_in_1x(&home, &main, "summary", time + 11, &summary);
+        say_in_1x(&home, &main, "filled", time + 1, &step);
+        let part = json!({"type": "compaction", "auto": true, "overflow": false});
+        send_part_in_1x(&home, &main, "compact", time + 10, &part);
+        summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, None, error);
         set_1x_updated(&home, time);
 
-        assert_eq!(outcomes(&home.read(&main)[before..]), []);
-        assert_eq!(is_listed_as_being_written(&home, &main), is_written);
+        let events = home.read(&main);
+        assert_eq!(outcomes(&events[before..]), std::slice::from_ref(&outcome));
+        assert_eq!(shape(&events).last().unwrap(), "turn_finished");
+        assert!(!is_listed_as_being_written(&home, &main));
         check_home(&home.reader());
 
+        // 1.x runs the compaction again for the next prompt, with no new request.
         say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
-        answer_in_1x(&home, &main, "answer", time + 21);
+        summarize_in_1x(
+            &home,
+            &main,
+            ("again", "next"),
+            time + 21,
+            Some("stop"),
+            None,
+        );
+        add_synthetic_to_1x(&home, &main, "continue", time + 23, "Continue");
+        answer_in_1x(&home, &main, "answer", time + 24);
         let events = home.read(&main);
         assert_eq!(
             prompts_by_turn(&events[before..]),
             [vec!["first"], vec!["next"]]
         );
         assert_eq!(
+            texts_by_turn(&events[before..]),
+            [vec!["filled"], vec!["answer"]]
+        );
+        assert_eq!(
             outcomes(&events[before..]),
-            [TurnOutcome::Interrupted, TurnOutcome::Completed]
+            [outcome, TurnOutcome::Completed]
         );
         check_home(&home.reader());
     }
@@ -5533,51 +6956,6 @@ fn left_unanswered(compaction: TurnOutcome) -> TurnOutcome {
     match compaction {
         TurnOutcome::Completed => TurnOutcome::Interrupted,
         outcome => outcome,
-    }
-}
-
-#[test]
-fn a_1x_compaction_asked_for_during_a_tool_call_ends_its_turn() {
-    for (finish, error, outcome) in summary_endings() {
-        let case = format!("{finish:?}, {error:?}");
-        let home = Home::recorded(V1);
-        let (main, _) = home.main_and_child();
-        let before = home.read(&main).len();
-        let time = now();
-        ask_for_compaction_during_a_1x_call(&home, &main, time);
-        summarize_in_1x(
-            &home,
-            &main,
-            ("summary", "compact"),
-            time + 11,
-            finish,
-            error,
-        );
-        set_1x_updated(&home, time);
-
-        let events = home.read(&main);
-        assert_eq!(
-            outcomes(&events[before..]),
-            std::slice::from_ref(&outcome),
-            "{case}"
-        );
-        assert_eq!(shape(&events).last().unwrap(), "turn_finished", "{case}");
-        assert!(!is_listed_as_being_written(&home, &main), "{case}");
-
-        say_in_1x(&home, &main, "next", time + 20, &json!({"role": "user"}));
-        answer_in_1x(&home, &main, "answer", time + 21);
-        let events = home.read(&main);
-        assert_eq!(
-            prompts_by_turn(&events[before..]),
-            [vec!["first"], vec!["next"]],
-            "{case}"
-        );
-        assert_eq!(
-            outcomes(&events[before..]),
-            [outcome, TurnOutcome::Completed],
-            "{case}"
-        );
-        check_home(&home.reader());
     }
 }
 
@@ -5727,26 +7105,6 @@ fn a_1x_compaction_redone_for_a_prompt_sent_as_the_run_before_it_ended_is_of_the
             check_home(&home.reader());
         }
     }
-}
-
-#[test]
-fn a_1x_compaction_still_running_after_a_call_leaves_its_turn_open() {
-    let home = Home::recorded(V1);
-    let (main, _) = home.main_and_child();
-    let before = home.read(&main).len();
-    let time = now();
-    ask_for_compaction_during_a_1x_call(&home, &main, time);
-    let summary = json!({
-        "role": "assistant", "parentID": "msg_compact", "summary": true,
-        "time": {"created": time + 11},
-    });
-    say_in_1x(&home, &main, "summary", time + 11, &summary);
-    set_1x_updated(&home, time);
-
-    let events = home.read(&main);
-    assert_eq!(outcomes(&events[before..]), []);
-    assert!(is_listed_as_being_written(&home, &main));
-    check_home(&home.reader());
 }
 
 /// opencode died after the call, and the next prompt's run ends at a compaction that the user asked
@@ -6668,7 +8026,7 @@ fn an_imported_redone_auto_compaction_hides_its_summary_and_keeps_the_turn_whole
     );
     assert_eq!(
         outcomes(&events[before..]),
-        [TurnOutcome::Completed, TurnOutcome::Completed]
+        [TurnOutcome::Interrupted, TurnOutcome::Completed]
     );
     check_home(&home.reader());
 }
@@ -6774,9 +8132,7 @@ fn an_imported_redone_unwritten_summary_hides_its_parts_and_keeps_its_outcome() 
                         .any(|kind| { kind == "reasoning_delta" || kind == "tool_call_started" }),
                     "{case}"
                 );
-                let first = if is_auto && layout == Layout::V1 {
-                    // In 1.x the aborted automatic compaction after `answered` changes Turn 1 to
-                    // Interrupted; 2.x's import drops it (#611).
+                let first = if is_auto {
                     TurnOutcome::Interrupted
                 } else {
                     TurnOutcome::Completed
@@ -7946,32 +9302,12 @@ fn turn_boundary_home(
     then: Then,
     layout: Layout,
 ) -> (Home, NativeSessionId) {
-    let (home, main) = match layout {
-        Layout::V1 => {
-            let home = Home::recorded(V1);
-            let (main, _) = home.main_and_child();
-            (home, main)
-        }
-        Layout::Imported => imported_home(),
-    };
     let day = 24 * 60 * 60 * 1000;
     let time = now() - if last == LastStep::Died { day } else { 0 };
-    let say = |id: &str, time: i64| match layout {
-        Layout::V1 => say_in_1x(&home, &main, id, time, &json!({"role": "user"})),
-        Layout::Imported => say_in_both(&home, &main, id, time),
-    };
-
-    // The import drops a command and the step that runs its Subagent.
-    if last == LastStep::CommandInterrupted {
-        command_in_1x(&home, &main, "first", time);
-        run_subtask_of_command_in_1x(&home, &main, "first", "last", time + 1, Some(CANCELLED));
-    } else {
-        say("first", time);
-        add_last_step(&home, &main, last, time + 1, layout);
-    }
+    let (home, main) = stepped_home(last, layout, time);
 
     match next {
-        Next::Prompt => say("next", time + sent),
+        Next::Prompt => say(&home, &main, "next", time + sent, layout),
         Next::Report => {
             report_in_1x(&home, &main, "next", time + sent);
             if layout == Layout::Imported {
@@ -8143,6 +9479,14 @@ fn turns(events: &[SessionEvent]) -> String {
     turns.join(" | ")
 }
 
+fn listed_as(home: &Home, session: &NativeSessionId) -> Listed {
+    if is_listed_as_being_written(home, session) {
+        Listed::Written
+    } else {
+        Listed::Idle
+    }
+}
+
 #[test]
 fn turns_end_where_opencodes_runs_do() {
     let mut wrong = Vec::new();
@@ -8166,11 +9510,7 @@ fn turns_end_where_opencodes_runs_do() {
                 let events = check_session(&home.reader(), &main);
                 // What the recording holds comes before it.
                 let read = turns_from(&events, "first");
-                let read_listed = if is_listed_as_being_written(&home, &main) {
-                    Listed::Written
-                } else {
-                    Listed::Idle
-                };
+                let read_listed = listed_as(&home, &main);
                 if read != expected || read_listed != listed {
                     wrong.push(format!(
                         "{case}:\n  expected {expected} ({listed:?})\n  read     {read} ({read_listed:?})"
@@ -8217,6 +9557,1006 @@ fn every_turn_boundary_is_in_the_table_or_impossible() {
                     let combination = (last, next, sent, then);
                     let found = listed.iter().filter(|&&found| found == combination).count();
                     assert_eq!(found, 1, "{combination:?} must be listed once");
+                }
+            }
+        }
+    }
+}
+
+/// How the compaction that 2.x ran after the import ended, in its `idle` row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum V2Compaction {
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+/// Why the reader gets a table row wrong. The row's test fails once it reads right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum KnownDefect {
+    /// Open GitHub issue.
+    Issue(u32),
+    /// Reproducible defect found by this table, not yet filed as an issue.
+    Unfiled(&'static str),
+}
+
+/// Records a table failure in `wrong` when a passing row fails or a known-defect row starts to
+/// pass.
+fn record_table_mismatch(
+    wrong: &mut Vec<String>,
+    case: &str,
+    defect: Option<KnownDefect>,
+    is_right: bool,
+    mismatch: impl FnOnce() -> String,
+) {
+    match defect {
+        None if !is_right => wrong.push(format!("{case}:\n  {}", mismatch())),
+        Some(KnownDefect::Issue(issue)) if is_right => wrong.push(format!(
+            "{case}:\n  reads right now, so it is no known defect of #{issue}"
+        )),
+        Some(KnownDefect::Unfiled(reason)) if is_right => wrong.push(format!(
+            "{case}:\n  reads right now, so it is no longer an unfiled defect ({reason})"
+        )),
+        _ => {}
+    }
+}
+
+/// The imported Turn's last step if it got one, how 2.x's compaction ended, the Turns that this
+/// reads as, the message that the last of them ends at, and why the reader gets it wrong if it does.
+type ImportedThen2x = (
+    Option<LastStep>,
+    V2Compaction,
+    &'static str,
+    &'static str,
+    Option<KnownDefect>,
+);
+
+/// How an imported 1.x Turn, which ended with the given step or got none, reads once 2.x runs a
+/// compaction of its own. That adds a `compaction` row and an `idle` row, and no prompt or step.
+/// The `idle` row says how the compaction ended, so the Turn keeps its own outcome, anchor and
+/// time, and never tells the summary.
+#[rustfmt::skip]
+const IMPORTED_THEN_2X_COMPACTION: &[ImportedThen2x] = {
+    use LastStep::*;
+    use V2Compaction as Marker;
+    &[
+        (Some(Answered), Marker::Completed, "first: completed", "msg_last", None),
+        (Some(Answered), Marker::Interrupted, "first: completed", "msg_last", None),
+        (Some(Answered), Marker::Failed, "first: completed", "msg_last", None),
+        (None, Marker::Completed, "first: interrupted", "msg_first", None),
+        (None, Marker::Interrupted, "first: interrupted", "msg_first", None),
+        (None, Marker::Failed, "first: interrupted", "msg_first", None),
+        (Some(CalledTool), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(CalledTool), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(CalledTool), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(Died), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(Died), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(Died), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(Failed), Marker::Completed, "first: failed", "msg_last", None),
+        (Some(Failed), Marker::Interrupted, "first: failed", "msg_last", None),
+        (Some(Failed), Marker::Failed, "first: failed", "msg_last", None),
+        (Some(Aborted), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(Aborted), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(Aborted), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(Rejected), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(Rejected), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(Rejected), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(CutOff), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(CutOff), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(CutOff), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(CommandInterrupted), Marker::Completed, "-: interrupted", "msg_last", None),
+        (Some(CommandInterrupted), Marker::Interrupted, "-: interrupted", "msg_last", None),
+        (Some(CommandInterrupted), Marker::Failed, "-: interrupted", "msg_last", None),
+    ]
+};
+
+#[test]
+fn a_2x_compaction_after_an_import_leaves_the_imported_turn_as_it_ended() {
+    let time = 1_798_100_000_000_i64;
+    let mut wrong = Vec::new();
+    for &(before, compaction, expected_turns, expected_anchor, defect) in
+        IMPORTED_THEN_2X_COMPACTION
+    {
+        let case = format!("{before:?}, {compaction:?}, Imported");
+        println!("{case}");
+        let (home, main) = match before {
+            Some(last) => stepped_home(last, Layout::Imported, time),
+            None => {
+                let (home, main) = imported_home();
+                say_in_both(&home, &main, "first", time);
+                (home, main)
+            }
+        };
+        let overloaded = json!({"type": "unknown", "message": "Overloaded"});
+        let mut compacted = json!({
+            "status": "failed", "reason": "manual", "error": overloaded,
+            "time": {"created": time + 45},
+        });
+        if compaction == V2Compaction::Completed {
+            compacted = json!({
+                "status": "completed", "reason": "manual", "summary": "SUMMARY",
+                "time": {"created": time + 45},
+            });
+        }
+        add_to_2x(
+            &home,
+            &main,
+            "compacted",
+            "compaction",
+            time + 45,
+            &compacted,
+        );
+        let marker = match compaction {
+            V2Compaction::Completed => json!({"outcome": "succeeded"}),
+            V2Compaction::Interrupted => json!({"outcome": "interrupted"}),
+            V2Compaction::Failed => json!({"outcome": "failed", "error": overloaded}),
+        };
+        add_to_2x(&home, &main, "idle", "idle", time + 100, &marker);
+
+        let events = check_session(&home.reader(), &main);
+        let from = events
+            .iter()
+            .position(|told| told.event.anchor == Some(Anchor::opencode_message_id("msg_first")))
+            .unwrap_or(events.len());
+        let tail = &events[from..];
+        let read_turns = turns(tail);
+        let read_anchor = turn_ends(tail)
+            .last()
+            .and_then(|(anchor, _)| anchor.as_ref().map(|anchor| anchor.value.clone()));
+        let expected_time =
+            Timestamp::from_unix_millis(if before.is_none() { time } else { time + 1 });
+        let read_time = tail
+            .iter()
+            .rfind(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
+            .and_then(|told| told.timestamp);
+        let leaked = texts(tail).contains(&"SUMMARY");
+        if leaked {
+            wrong.push(format!(
+                "{case}:\n  compaction summary was told as the model's answer"
+            ));
+            continue;
+        }
+
+        let is_right = read_turns == expected_turns
+            && read_anchor.as_deref() == Some(expected_anchor)
+            && read_time == Some(expected_time);
+        record_table_mismatch(&mut wrong, &case, defect, is_right, || {
+            format!(
+                "expected {expected_turns} (at {expected_anchor}, {expected_time:?})\n  \
+                 read     {read_turns} (at {read_anchor:?}, {read_time:?})"
+            )
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn every_2x_compaction_after_an_import_is_in_the_table() {
+    use LastStep::*;
+    use V2Compaction as Marker;
+    let befores = [
+        None,
+        Some(Answered),
+        Some(CalledTool),
+        Some(RunningTool),
+        Some(Failed),
+        Some(Aborted),
+        Some(Rejected),
+        Some(CutOff),
+        Some(CommandInterrupted),
+        Some(Died),
+    ];
+    for before in befores {
+        let impossible = match before {
+            Some(RunningTool) => Some(NOT_RUNNING),
+            _ => None,
+        };
+        assert!(impossible.is_none_or(|reason| !reason.is_empty() && !reason.contains('\n')));
+        for compaction in [Marker::Completed, Marker::Interrupted, Marker::Failed] {
+            let rows = IMPORTED_THEN_2X_COMPACTION
+                .iter()
+                .filter(|&&(b, c, ..)| b == before && c == compaction)
+                .count();
+            let found = rows + usize::from(impossible.is_some());
+            assert_eq!(found, 1, "({before:?}, {compaction:?}) must be listed once");
+        }
+    }
+}
+
+/// The step before a 1.x compaction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CompactedStep {
+    /// The model finished its answer (`finish: "stop"`).
+    Answered,
+    /// It called a tool and ended (`finish: "tool-calls"`), so its run goes on.
+    CalledTool,
+    /// Its request overflowed the context (neither `finish` nor `error`, followed by an
+    /// automatic `overflow: true` compaction).
+    Overflowed,
+}
+
+/// Who asked for the compaction (`auto: false` vs `auto: true`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AskedBy {
+    User,
+    Opencode,
+}
+
+/// When the compaction was requested relative to the step before it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Requested {
+    /// Before the step ended.
+    During,
+    /// After the step ended. After an `Overflowed` one, the user's request comes while opencode's own
+    /// compaction for that runs, which then writes its summary.
+    After,
+    /// After a new prompt `second` arrived, before its first step. After an `Overflowed` step,
+    /// opencode asks at once, so `second` came while the step ran.
+    BeforeNextStep,
+}
+
+/// How the compaction's first summary step ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SummaryEnd {
+    /// It wrote its summary (`finish: "stop"`, no error).
+    Written,
+    /// The user stopped it (`MessageAbortedError`).
+    Aborted,
+    /// The model's API failed it (`APIError`).
+    Failed,
+    /// It overflowed the context itself (`finish: "error"`, `ContextOverflowError`).
+    TooLarge,
+    /// Stopped during a retry wait (`time.completed`, neither `finish` nor `error`).
+    CutOff,
+    /// It still runs (no `finish`, `error` or `time.completed`, recent).
+    Running,
+    /// opencode died during it (no `finish`, `error` or `time.completed`, old).
+    Died,
+}
+
+/// What follows the compaction's summary step. No other message comes while one is done again:
+/// `a_1x_run_that_redid_a_compaction_goes_on_to_any_user_message_it_got_meanwhile` has those.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AfterCompaction {
+    Nothing,
+    /// A prompt `next` with no step after it.
+    Unanswered,
+    /// A prompt `next` answered directly without redoing the compaction.
+    Answered,
+    /// A prompt `next` whose run only wrote the redone summary step (plus opencode's `Continue`
+    /// or replayed prompt for an automatic compaction).
+    RedoneOnly,
+    /// A prompt `next` whose run wrote the redone summary step and then answered.
+    RedoneAnswered,
+}
+
+/// The Turns of a `COMPACTION_BOUNDARIES` history in 1.x's layout, and whether the reader tells them.
+#[derive(Debug, Clone, Copy)]
+enum CompactionV1 {
+    Right(&'static str, Listed),
+    /// The Turns are these, and the reader tells others.
+    Wrong(&'static str, Listed, KnownDefect),
+}
+
+/// How a `COMPACTION_BOUNDARIES` row reads once 2.x has imported the history, when its session is
+/// never listed as being written.
+#[derive(Debug, Clone, Copy)]
+enum CompactionImport {
+    /// The Turns are those of the 1.x session.
+    Same,
+    /// The Turns are these.
+    Reads(&'static str),
+    /// The Turns are those of the 1.x session, and the reader tells others.
+    Wrong(KnownDefect),
+    /// The Turns are these, and the reader tells others.
+    ReadsWrong(&'static str, KnownDefect),
+    /// There is no such import, for this reason.
+    Impossible(&'static str),
+}
+
+type CompactionCombination = (
+    CompactedStep,
+    AskedBy,
+    Requested,
+    SummaryEnd,
+    AfterCompaction,
+);
+
+const OPENCODE_AFTER_STEP: &str = "opencode starts an automatic compaction only after a step ends";
+const OVERFLOW_DROPS_REQUEST: &str = "opencode requests its own compaction for the overflow later, so it does that one, and drops the user's older request once the summary is written";
+const TOO_LARGE_NOT_REDONE: &str = "a compaction that overflowed has a finish, and 1.x does no request from before the last finish again";
+const WRITTEN_NOT_REDONE: &str =
+    "a written summary finishes the compaction, so the next run doesn't do it again";
+const UNWRITTEN_REDONE: &str =
+    "1.x keeps an unwritten compaction in its task list and does it again before answering";
+const USER_REDO_STOPS: &str = "a run that does the user's compaction again ends there, unless another message comes meanwhile, which no `AfterCompaction` has";
+const ANSWER_COMPACTED: &str = "the run goes on past an answer that filled the context, but the Turn reads as completed before its next step";
+const ASKED_AFTER_TOOL_CALL: &str = "/compact asked at or after a tool-calls step ended leaves the Turn open and merges the next prompt";
+
+/// Where a Turn ends around a 1.x compaction, for each combination of the step before it, who
+/// asked for it, when it was requested, how its summary step ended, and what follows. Expected
+/// values come from `docs/agents/harness-quirks.md` and opencode's source at v1.19.6 and v2.6.7,
+/// not from what the reader returns.
+#[rustfmt::skip]
+const COMPACTION_BOUNDARIES: &[(
+    CompactedStep,
+    AskedBy,
+    Requested,
+    SummaryEnd,
+    AfterCompaction,
+    CompactionV1,
+    CompactionImport,
+)] = {
+    use AfterCompaction as After;
+    use AskedBy::*;
+    use CompactedStep::*;
+    use CompactionImport::{Impossible, Reads, ReadsWrong, Same, Wrong as ImportWrong};
+    use CompactionV1::{Right, Wrong as V1Wrong};
+    use KnownDefect::{Issue, Unfiled};
+    use Listed::Idle;
+    use Requested::*;
+    use SummaryEnd::*;
+    &[
+        // Answered + User + During: the answer already completed Turn 1.
+        (Answered, User, During, Written, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, Written, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, Written, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (Answered, User, During, Aborted, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, Aborted, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, Aborted, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, During, Failed, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, Failed, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, Failed, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, During, TooLarge, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, TooLarge, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, TooLarge, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (Answered, User, During, CutOff, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, CutOff, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, CutOff, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, During, Running, After::Nothing, Right("first: completed", Idle), Impossible(NOT_RUNNING)),
+        (Answered, User, During, Running, After::Unanswered, Right("first: completed | next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, User, During, Died, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, Died, After::Unanswered, Right("first: completed | next: open", Idle), Same),
+        (Answered, User, During, Died, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+
+        // Answered + User + After: idle compaction after an answer opens no Turn.
+        (Answered, User, After, Written, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, Written, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, Written, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (Answered, User, After, Aborted, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, Aborted, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, Aborted, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, After, Failed, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, Failed, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, Failed, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, After, TooLarge, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, TooLarge, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, TooLarge, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (Answered, User, After, CutOff, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, CutOff, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, CutOff, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, After, Running, After::Nothing, Right("first: completed", Idle), Impossible(NOT_RUNNING)),
+        (Answered, User, After, Running, After::Unanswered, Right("first: completed | next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, User, After, Died, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, Died, After::Unanswered, Right("first: completed | next: open", Idle), Same),
+        (Answered, User, After, Died, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+
+        // Answered + User + BeforeNextStep: `/compact` sent after `second` before any step. The import
+        // loses how the compaction ended for the same reason as when opencode asked for it (#612).
+        (Answered, User, BeforeNextStep, Written, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Written, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Written, After::Answered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Aborted, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Aborted, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Aborted, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Failed, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Failed, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Failed, After::RedoneOnly, Right("first: completed | second: failed | next: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, TooLarge, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, TooLarge, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, TooLarge, After::Answered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, CutOff, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, CutOff, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, CutOff, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Running, After::Nothing, Right("first: completed | second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, User, BeforeNextStep, Running, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, User, BeforeNextStep, Died, After::Nothing, Right("first: completed | second: open", Idle), Same),
+        (Answered, User, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
+
+        // Answered + Opencode + After: answer's tokens overflowed, so opencode compacts in Turn 1.
+        // opencode then tells the model to go on, and the same run answers that and `next`. If
+        // opencode dies first, as it has by the time of the import, the answer still ends the Turn
+        // that `next` joined, as in `TURN_BOUNDARIES` for a prompt that joined an answer's run.
+        (Answered, Opencode, After, Written, After::Nothing, V1Wrong("first: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), Reads("first: completed")),
+        (Answered, Opencode, After, Written, After::Unanswered, V1Wrong("first next: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), ReadsWrong("first next: completed", Unfiled(ANSWER_COMPACTED))),
+        (Answered, Opencode, After, Written, After::Answered, V1Wrong("first next: completed", Idle, Unfiled(ANSWER_COMPACTED)), ImportWrong(Unfiled(ANSWER_COMPACTED))),
+        (Answered, Opencode, After, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
+        (Answered, Opencode, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (Answered, Opencode, After, Aborted, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), Same),
+        (Answered, Opencode, After, Aborted, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
+        (Answered, Opencode, After, Failed, After::Nothing, Right("first: failed", Idle), Same),
+        (Answered, Opencode, After, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (Answered, Opencode, After, Failed, After::RedoneOnly, Right("first: failed | next: open", Listed::Written), Same),
+        (Answered, Opencode, After, Failed, After::RedoneAnswered, Right("first: failed | next: completed", Idle), Same),
+        (Answered, Opencode, After, TooLarge, After::Nothing, Right("first: failed", Idle), Same),
+        (Answered, Opencode, After, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (Answered, Opencode, After, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), Same),
+        (Answered, Opencode, After, CutOff, After::Nothing, Right("first: interrupted", Idle), Same),
+        (Answered, Opencode, After, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (Answered, Opencode, After, CutOff, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), Same),
+        (Answered, Opencode, After, CutOff, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
+        (Answered, Opencode, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, Opencode, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, Opencode, After, Died, After::Nothing, Right("first: open", Idle), Same),
+        (Answered, Opencode, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), Same),
+        (Answered, Opencode, After, Died, After::RedoneOnly, Right("first: interrupted | next: open", Idle), Same),
+        (Answered, Opencode, After, Died, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
+
+        // Answered + Opencode + BeforeNextStep: `second` triggers auto-compaction before its first step.
+        (Answered, Opencode, BeforeNextStep, Written, After::Nothing, Right("first: completed | second: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, Written, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, Written, After::Answered, Right("first: completed | second next: completed", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Failed, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Failed, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Answered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Running, After::Nothing, Right("first: completed | second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, Opencode, BeforeNextStep, Running, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, Opencode, BeforeNextStep, Died, After::Nothing, Right("first: completed | second: open", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+
+        // CalledTool + User + During: `/compact` sent while tool call ran cuts short and ends Turn 1.
+        (CalledTool, User, During, Written, After::Nothing, Right("first: completed", Idle), Same),
+        (CalledTool, User, During, Written, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (CalledTool, User, During, Written, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (CalledTool, User, During, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, User, During, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, During, Aborted, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, During, Failed, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, User, During, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, During, Failed, After::RedoneOnly, Right("first: failed | next: interrupted", Idle), Same),
+        (CalledTool, User, During, TooLarge, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, User, During, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, During, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), Same),
+        (CalledTool, User, During, CutOff, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, User, During, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, During, CutOff, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, During, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, During, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, During, Died, After::Nothing, Right("first: open", Idle), Same),
+        (CalledTool, User, During, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(661))),
+        (CalledTool, User, During, Died, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), ImportWrong(Issue(661))),
+
+        // CalledTool + User + After: `/compact` sent at or after the tool call ended while the run
+        // goes on cuts short and ends Turn 1, matching `CalledTool + User + During`.
+        (CalledTool, User, After, Written, After::Nothing, V1Wrong("first: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Written, After::Unanswered, V1Wrong("first: completed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Written, After::Answered, V1Wrong("first: completed | next: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Aborted, After::Nothing, V1Wrong("first: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Aborted, After::Unanswered, V1Wrong("first: interrupted | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Aborted, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Failed, After::Nothing, V1Wrong("first: failed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Failed, After::Unanswered, V1Wrong("first: failed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Failed, After::RedoneOnly, V1Wrong("first: failed | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, TooLarge, After::Nothing, V1Wrong("first: failed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, TooLarge, After::Unanswered, V1Wrong("first: failed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, TooLarge, After::Answered, V1Wrong("first: failed | next: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, CutOff, After::Nothing, V1Wrong("first: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, CutOff, After::Unanswered, V1Wrong("first: interrupted | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, CutOff, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, After, Died, After::Nothing, Right("first: open", Idle), Same),
+        (CalledTool, User, After, Died, After::Unanswered, V1Wrong("first: interrupted | next: open", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Died, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+
+        // CalledTool + User + BeforeNextStep: `second` joined Turn 1, then `/compact` ended Turn 1.
+        (CalledTool, User, BeforeNextStep, Written, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Written, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, Written, After::Answered, Right("first second: interrupted | next: completed", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Aborted, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Aborted, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, Aborted, After::RedoneOnly, Right("first second: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Failed, After::Nothing, Right("first second: failed", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Failed, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, Failed, After::RedoneOnly, Right("first second: failed | next: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, TooLarge, After::Nothing, Right("first second: failed", Idle), Same),
+        (CalledTool, User, BeforeNextStep, TooLarge, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, TooLarge, After::Answered, Right("first second: failed | next: completed", Idle), Same),
+        (CalledTool, User, BeforeNextStep, CutOff, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, CutOff, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, CutOff, After::RedoneOnly, Right("first second: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Running, After::Nothing, Right("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, BeforeNextStep, Running, After::Unanswered, Right("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, BeforeNextStep, Died, After::Nothing, Right("first second: open", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), ImportWrong(Issue(661))),
+        (CalledTool, User, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next: interrupted", Idle), ImportWrong(Issue(661))),
+
+        // CalledTool + Opencode + After: tool call filled context, opencode compacts and continues.
+        (CalledTool, Opencode, After, Written, After::Nothing, Right("first: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Written, After::Unanswered, Right("first next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Written, After::Answered, Right("first next: completed", Idle), Same),
+        (CalledTool, Opencode, After, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, Opencode, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Aborted, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Aborted, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
+        (CalledTool, Opencode, After, Failed, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, Opencode, After, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Failed, After::RedoneOnly, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Failed, After::RedoneAnswered, Right("first: failed | next: completed", Idle), Same),
+        (CalledTool, Opencode, After, TooLarge, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, Opencode, After, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), Same),
+        (CalledTool, Opencode, After, CutOff, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, Opencode, After, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, CutOff, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, CutOff, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
+        (CalledTool, Opencode, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, Opencode, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, Opencode, After, Died, After::Nothing, Right("first: open", Idle), Same),
+        (CalledTool, Opencode, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), Same),
+        (CalledTool, Opencode, After, Died, After::RedoneOnly, Right("first: interrupted | next: open", Idle), Same),
+        (CalledTool, Opencode, After, Died, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
+
+        // CalledTool + Opencode + BeforeNextStep: `second` joined Turn 1, then opencode compacts.
+        (CalledTool, Opencode, BeforeNextStep, Written, After::Nothing, Right("first second: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Written, After::Unanswered, Right("first second next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Written, After::Answered, Right("first second next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Aborted, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Aborted, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Right("first second: interrupted | next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Failed, After::Nothing, Right("first second: failed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Failed, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Right("first second: failed | next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Nothing, Right("first second: failed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Answered, Right("first second: failed | next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, CutOff, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, CutOff, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Right("first second: interrupted | next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Running, After::Nothing, Right("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, Opencode, BeforeNextStep, Running, After::Unanswered, Right("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::Nothing, Right("first second: open", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next: open", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first second: interrupted | next: completed", Idle), Same),
+
+        // Overflowed + Opencode + After: overflow compaction replays `first` once written (since an
+        // earlier Turn exists in the session).
+        (Overflowed, Opencode, After, Written, After::Nothing, Right("first replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Written, After::Unanswered, Right("first replayed next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Written, After::Answered, Right("first replayed next: completed", Idle), Same),
+        (Overflowed, Opencode, After, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
+        (Overflowed, Opencode, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Aborted, After::RedoneOnly, Right("first: interrupted | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Aborted, After::RedoneAnswered, Right("first: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, After, Failed, After::Nothing, Right("first: failed", Idle), Same),
+        (Overflowed, Opencode, After, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Failed, After::RedoneOnly, Right("first: failed | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Failed, After::RedoneAnswered, Right("first: failed | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, After, TooLarge, After::Nothing, Right("first: failed", Idle), Same),
+        (Overflowed, Opencode, After, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), Same),
+        (Overflowed, Opencode, After, CutOff, After::Nothing, Right("first: interrupted", Idle), Same),
+        (Overflowed, Opencode, After, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, CutOff, After::RedoneOnly, Right("first: interrupted | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, CutOff, After::RedoneAnswered, Right("first: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, Opencode, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        // Without a summary step that ended, the import has nothing to explain the overflowed step,
+        // so the Turn ends where that step did.
+        (Overflowed, Opencode, After, Died, After::Nothing, Right("first: open", Idle), Reads("first: interrupted")),
+        (Overflowed, Opencode, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), Same),
+        (Overflowed, Opencode, After, Died, After::RedoneOnly, Right("first: interrupted | next replayed: open", Idle), Same),
+        (Overflowed, Opencode, After, Died, After::RedoneAnswered, Right("first: interrupted | next replayed: completed", Idle), Same),
+
+        // Overflowed + Opencode + BeforeNextStep: `second` joined the step's run, so it is what
+        // opencode sends again.
+        (Overflowed, Opencode, BeforeNextStep, Written, After::Nothing, Right("first second replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Written, After::Unanswered, Right("first second replayed next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Written, After::Answered, Right("first second replayed next: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Aborted, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Aborted, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Right("first second: interrupted | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Right("first second: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Failed, After::Nothing, Right("first second: failed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Failed, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Right("first second: failed | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Right("first second: failed | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, TooLarge, After::Nothing, Right("first second: failed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, TooLarge, After::Answered, Right("first second: failed | next: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, CutOff, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, CutOff, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Right("first second: interrupted | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Right("first second: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Running, After::Nothing, Right("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, Opencode, BeforeNextStep, Running, After::Unanswered, Right("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, Opencode, BeforeNextStep, Died, After::Nothing, Right("first second: open", Idle), Reads("first second: interrupted")),
+        (Overflowed, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next replayed: open", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first second: interrupted | next replayed: completed", Idle), Same),
+
+        // Overflowed + User: `/compact` sent while opencode's own compaction for the overflow ran.
+        // That one wrote its summary and sent `first` again. The run then does the user's, and ends
+        // without answering what it sent again.
+        (Overflowed, User, After, Written, After::Nothing, Right("first replayed: interrupted", Idle), Same),
+        (Overflowed, User, After, Written, After::Unanswered, Right("first replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, After, Written, After::Answered, Right("first replayed: interrupted | next: completed", Idle), Same),
+        (Overflowed, User, After, Aborted, After::Nothing, Right("first replayed: interrupted", Idle), Same),
+        (Overflowed, User, After, Aborted, After::Unanswered, Right("first replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, After, Aborted, After::RedoneOnly, Right("first replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, After, Failed, After::Nothing, Right("first replayed: failed", Idle), Same),
+        (Overflowed, User, After, Failed, After::Unanswered, Right("first replayed: failed | next: open", Listed::Written), Same),
+        (Overflowed, User, After, Failed, After::RedoneOnly, Right("first replayed: failed | next: interrupted", Idle), Same),
+        (Overflowed, User, After, TooLarge, After::Nothing, Right("first replayed: failed", Idle), Same),
+        (Overflowed, User, After, TooLarge, After::Unanswered, Right("first replayed: failed | next: open", Listed::Written), Same),
+        (Overflowed, User, After, TooLarge, After::Answered, Right("first replayed: failed | next: completed", Idle), Same),
+        (Overflowed, User, After, CutOff, After::Nothing, Right("first replayed: interrupted", Idle), Same),
+        (Overflowed, User, After, CutOff, After::Unanswered, Right("first replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, After, CutOff, After::RedoneOnly, Right("first replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, After, Running, After::Nothing, Right("first replayed: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, User, After, Running, After::Unanswered, Right("first replayed next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, User, After, Died, After::Nothing, Right("first replayed: open", Idle), Same),
+        (Overflowed, User, After, Died, After::Unanswered, Right("first replayed: interrupted | next: open", Idle), Same),
+        (Overflowed, User, After, Died, After::RedoneOnly, Right("first replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Written, After::Nothing, Right("first second replayed: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Written, After::Unanswered, Right("first second replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, Written, After::Answered, Right("first second replayed: interrupted | next: completed", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Aborted, After::Nothing, Right("first second replayed: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Aborted, After::Unanswered, Right("first second replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, Aborted, After::RedoneOnly, Right("first second replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Failed, After::Nothing, Right("first second replayed: failed", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Failed, After::Unanswered, Right("first second replayed: failed | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, Failed, After::RedoneOnly, Right("first second replayed: failed | next: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, TooLarge, After::Nothing, Right("first second replayed: failed", Idle), Same),
+        (Overflowed, User, BeforeNextStep, TooLarge, After::Unanswered, Right("first second replayed: failed | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, TooLarge, After::Answered, Right("first second replayed: failed | next: completed", Idle), Same),
+        (Overflowed, User, BeforeNextStep, CutOff, After::Nothing, Right("first second replayed: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, CutOff, After::Unanswered, Right("first second replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, CutOff, After::RedoneOnly, Right("first second replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Running, After::Nothing, Right("first second replayed: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, User, BeforeNextStep, Running, After::Unanswered, Right("first second replayed next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, User, BeforeNextStep, Died, After::Nothing, Right("first second replayed: open", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Died, After::Unanswered, Right("first second replayed: interrupted | next: open", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Died, After::RedoneOnly, Right("first second replayed: interrupted | next: interrupted", Idle), Same),
+    ]
+};
+
+/// Why a compaction combination is impossible in either layout, if it is.
+fn compaction_impossible_reason(combination: CompactionCombination) -> Option<&'static str> {
+    use AfterCompaction as After;
+    use AskedBy::*;
+    use CompactedStep::*;
+    use Requested::*;
+    use SummaryEnd::*;
+    match combination {
+        (_, Opencode, During, _, _) => Some(OPENCODE_AFTER_STEP),
+        (Overflowed, User, During, _, _) => Some(OVERFLOW_DROPS_REQUEST),
+        (_, _, _, Written, After::RedoneOnly | After::RedoneAnswered) => Some(WRITTEN_NOT_REDONE),
+        (_, _, _, TooLarge, After::RedoneOnly | After::RedoneAnswered) => {
+            Some(TOO_LARGE_NOT_REDONE)
+        }
+        (_, _, _, Running, After::Answered | After::RedoneOnly | After::RedoneAnswered) => {
+            Some(ONE_BY_ONE)
+        }
+        (_, _, _, Aborted | Failed | CutOff | Died, After::Answered) => Some(UNWRITTEN_REDONE),
+        (_, User, _, Aborted | Failed | CutOff | Died, After::RedoneAnswered) => {
+            Some(USER_REDO_STOPS)
+        }
+        _ => None,
+    }
+}
+
+/// Adds what 1.x writes after a written automatic compaction: a replay of the overflowed prompt
+/// (when an earlier Turn exists in the session) or synthetic `Continue`.
+fn continue_after_auto_compaction(
+    home: &Home,
+    session: &NativeSessionId,
+    overflow: bool,
+    time: i64,
+    layout: Layout,
+) {
+    if overflow {
+        say(home, session, "replayed", time, layout);
+    } else {
+        add_synthetic_to_1x(home, session, "continue", time, "Continue");
+        if layout == Layout::Imported {
+            add_synthetic_to_2x(home, session, "continue", time, "Continue");
+        }
+    }
+}
+
+/// Builds the history of a `COMPACTION_BOUNDARIES` row in `layout`, with the compaction requested
+/// at `requested_at` ms after the first prompt.
+fn compaction_boundary_home(
+    combination: CompactionCombination,
+    requested_at: i64,
+    layout: Layout,
+) -> (Home, NativeSessionId) {
+    let (before, who, when, summary, follows) = combination;
+    let (home, main) = empty_home(layout);
+    let day = 24 * 60 * 60 * 1000;
+    let time = now() - if summary == SummaryEnd::Died { day } else { 0 };
+    say(&home, &main, "first", time, layout);
+    let last = match before {
+        CompactedStep::Answered => LastStep::Answered,
+        CompactedStep::CalledTool => LastStep::CalledTool,
+        CompactedStep::Overflowed => LastStep::CutOff,
+    };
+    add_last_step(&home, &main, last, time + 1, layout);
+
+    let req_time = time + requested_at;
+    let overflow = before == CompactedStep::Overflowed;
+    // opencode does a compaction that the user asks for after an overflow only once its own for that
+    // has written its summary.
+    let during_own = overflow && who == AskedBy::User;
+    if during_own {
+        let part = json!({"type": "compaction", "auto": true, "overflow": true});
+        let requested = time + STEP_ENDED;
+        send_part_in_1x(&home, &main, "own", requested, &part);
+        add_1x_summary_row(
+            &home,
+            &main,
+            "own_summary",
+            Some("own"),
+            (time + 4, Some(time + 9), time + 9),
+            (Some("stop"), None),
+            &[(
+                "prt_own_summary",
+                json!({"type": "text", "text": "SUMMARY"}),
+            )],
+        );
+        maybe_add_compaction_to_2x(&home, &main, "own", requested, None, layout);
+    }
+    if when == Requested::BeforeNextStep {
+        say(&home, &main, "second", req_time - 2, layout);
+    }
+
+    let part = match who {
+        AskedBy::User => json!({"type": "compaction", "auto": false}),
+        AskedBy::Opencode => json!({"type": "compaction", "auto": true, "overflow": overflow}),
+    };
+    send_part_in_1x(&home, &main, "compact", req_time, &part);
+    if during_own {
+        continue_after_auto_compaction(&home, &main, overflow, time + 10, layout);
+    }
+
+    let (finish, error, completed) = match summary {
+        SummaryEnd::Written => (Some("stop"), None, Some(time + 12)),
+        SummaryEnd::Aborted => (None, Some("MessageAbortedError"), Some(time + 12)),
+        SummaryEnd::Failed => (None, Some("APIError"), Some(time + 12)),
+        SummaryEnd::TooLarge => (Some("error"), Some("ContextOverflowError"), Some(time + 12)),
+        SummaryEnd::CutOff => (None, None, Some(time + 12)),
+        SummaryEnd::Running | SummaryEnd::Died => (None, None, None),
+    };
+    add_1x_summary_row(
+        &home,
+        &main,
+        "summary",
+        // The run takes a compaction on the last user message.
+        Some(if during_own { "replayed" } else { "compact" }),
+        (time + 11, completed, completed.unwrap_or(time + 11)),
+        (finish, error),
+        &[("prt_summary", json!({"type": "text", "text": "SUMMARY"}))],
+    );
+    if layout == Layout::Imported && during_own {
+        // 2.6.7 keeps a summary step whose `parentID` is no compaction request, and drops the
+        // request that so has none.
+        let kept = json!({
+            "agent": "compaction", "finish": finish, "error": v2_error_json(error),
+            "time": {"created": time + 11, "completed": completed},
+            "content": [{"type": "text", "text": "SUMMARY"}],
+        });
+        add_to_2x(&home, &main, "summary", "assistant", time + 11, &kept);
+    } else if layout == Layout::Imported && error.is_none() && completed.is_some() {
+        // It drops one whose `parentID` is the request, and keeps that as a `compaction` row only
+        // if the step has `time.completed` and no `error`.
+        let reason = if who == AskedBy::Opencode {
+            "auto"
+        } else {
+            "manual"
+        };
+        let text = if finish.is_some() { "SUMMARY" } else { "" };
+        let row = json!({
+            "status": "completed", "reason": reason, "summary": text,
+            "time": {"created": req_time},
+        });
+        add_to_2x(&home, &main, "compact", "compaction", req_time, &row);
+    }
+
+    if summary == SummaryEnd::Written && who == AskedBy::Opencode {
+        continue_after_auto_compaction(&home, &main, overflow, time + 13, layout);
+    }
+
+    match follows {
+        AfterCompaction::Nothing => {}
+        AfterCompaction::Unanswered => say(&home, &main, "next", time + 20, layout),
+        AfterCompaction::Answered => {
+            say(&home, &main, "next", time + 20, layout);
+            answer(&home, &main, "answer", time + 21, layout);
+        }
+        AfterCompaction::RedoneOnly | AfterCompaction::RedoneAnswered => {
+            say(&home, &main, "next", time + 20, layout);
+            add_1x_summary_row(
+                &home,
+                &main,
+                "again",
+                Some("next"),
+                (time + 21, Some(time + 22), time + 22),
+                (Some("stop"), None),
+                &[(
+                    "prt_again",
+                    json!({"type": "text", "text": "REDONE_SUMMARY"}),
+                )],
+            );
+            // 2.6.7 keeps a redone summary step because its `parentID` (`msg_next`) has no
+            // compaction part.
+            if layout == Layout::Imported {
+                let kept = json!({
+                    "agent": "compaction", "finish": "stop",
+                    "time": {"created": time + 21, "completed": time + 22},
+                    "content": [{"type": "text", "text": "REDONE_SUMMARY"}],
+                });
+                add_to_2x(&home, &main, "again", "assistant", time + 21, &kept);
+            }
+            if who == AskedBy::Opencode {
+                continue_after_auto_compaction(&home, &main, overflow, time + 23, layout);
+            }
+            if follows == AfterCompaction::RedoneAnswered {
+                answer(&home, &main, "answer", time + 24, layout);
+            }
+        }
+    }
+
+    if layout == Layout::V1 {
+        set_1x_updated(&home, time);
+    }
+    (home, main)
+}
+
+fn check_compactions(step: CompactedStep) {
+    let mut wrong = Vec::new();
+    for &(before, who, when, summary, follows, v1, import) in COMPACTION_BOUNDARIES {
+        if before != step {
+            continue;
+        }
+        let (v1_turns, v1_listed, v1_defect) = match v1 {
+            CompactionV1::Right(turns, listed) => (turns, listed, None),
+            CompactionV1::Wrong(turns, listed, defect) => (turns, listed, Some(defect)),
+        };
+        for layout in [Layout::V1, Layout::Imported] {
+            let (expected, listed, defect) = match (layout, import) {
+                (Layout::V1, _) => (v1_turns, v1_listed, v1_defect),
+                (Layout::Imported, CompactionImport::Same) => (v1_turns, Listed::Idle, None),
+                (Layout::Imported, CompactionImport::Reads(turns)) => (turns, Listed::Idle, None),
+                (Layout::Imported, CompactionImport::Wrong(defect)) => {
+                    (v1_turns, Listed::Idle, Some(defect))
+                }
+                (Layout::Imported, CompactionImport::ReadsWrong(turns, defect)) => {
+                    (turns, Listed::Idle, Some(defect))
+                }
+                (Layout::Imported, CompactionImport::Impossible(_)) => continue,
+            };
+            let times: &[i64] = match (before, who, when) {
+                (_, _, Requested::During) => &[STEP_ENDED - 1],
+                // While opencode's own compaction runs.
+                (CompactedStep::Overflowed, AskedBy::User, Requested::After) => &[5, 7],
+                (CompactedStep::Overflowed, AskedBy::User, Requested::BeforeNextStep) => &[7],
+                // `second` comes 2 ms earlier, while the step ran.
+                (CompactedStep::Overflowed, AskedBy::Opencode, Requested::BeforeNextStep) => {
+                    &[STEP_ENDED + 1]
+                }
+                (_, _, Requested::After) => &[STEP_ENDED, STEP_ENDED + 7],
+                (_, _, Requested::BeforeNextStep) => &[STEP_ENDED + 7],
+            };
+            for &at in times {
+                let case = format!(
+                    "{before:?}, {who:?}, {when:?} (at {at}), {summary:?}, {follows:?}, {layout:?}"
+                );
+                println!("{case}");
+                let combination = (before, who, when, summary, follows);
+                let (home, main) = compaction_boundary_home(combination, at, layout);
+                let events = check_session(&home.reader(), &main);
+                let read = turns_from(&events, "first");
+                let read_listed = listed_as(&home, &main);
+                let leaked: Vec<&str> = texts(&events)
+                    .into_iter()
+                    .filter(|text| matches!(*text, "SUMMARY" | "REDONE_SUMMARY"))
+                    .collect();
+                if !leaked.is_empty() {
+                    wrong.push(format!(
+                        "{case}:\n  compaction summary was told as the model's answer: {leaked:?}"
+                    ));
+                    continue;
+                }
+                let is_right = read == expected && read_listed == listed;
+                record_table_mismatch(&mut wrong, &case, defect, is_right, || {
+                    format!("expected {expected} ({listed:?})\n  read     {read} ({read_listed:?})")
+                });
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn compactions_after_an_answer_end_where_opencodes_runs_do() {
+    check_compactions(CompactedStep::Answered);
+}
+
+#[test]
+fn compactions_after_a_tool_call_end_where_opencodes_runs_do() {
+    check_compactions(CompactedStep::CalledTool);
+}
+
+#[test]
+fn compactions_after_an_overflow_end_where_opencodes_runs_do() {
+    check_compactions(CompactedStep::Overflowed);
+}
+
+#[test]
+fn every_compaction_boundary_is_in_the_table_or_impossible() {
+    use AfterCompaction as After;
+    use AskedBy::*;
+    use CompactedStep::*;
+    use Requested::*;
+    use SummaryEnd::*;
+
+    for row in COMPACTION_BOUNDARIES {
+        if let CompactionImport::Impossible(reason) = row.6 {
+            assert!(!reason.is_empty() && !reason.contains('\n'), "{row:?}");
+        }
+    }
+    let rows: Vec<CompactionCombination> = COMPACTION_BOUNDARIES
+        .iter()
+        .map(|&(before, who, when, summary, follows, ..)| (before, who, when, summary, follows))
+        .collect();
+    for before in [Answered, CalledTool, Overflowed] {
+        for who in [User, Opencode] {
+            for when in [During, After, BeforeNextStep] {
+                for summary in [Written, Aborted, Failed, TooLarge, CutOff, Running, Died] {
+                    for follows in [
+                        After::Nothing,
+                        After::Unanswered,
+                        After::Answered,
+                        After::RedoneOnly,
+                        After::RedoneAnswered,
+                    ] {
+                        let combination = (before, who, when, summary, follows);
+                        let in_table = rows.iter().filter(|&&row| row == combination).count();
+                        let reason = compaction_impossible_reason(combination);
+                        if let Some(reason) = reason {
+                            assert!(
+                                !reason.is_empty() && !reason.contains('\n'),
+                                "{combination:?}"
+                            );
+                        }
+                        let total = in_table + usize::from(reason.is_some());
+                        assert_eq!(
+                            total,
+                            1,
+                            "{combination:?} must be listed once (table: {in_table}, impossible: {})",
+                            reason.is_some()
+                        );
+                    }
                 }
             }
         }

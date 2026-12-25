@@ -48,6 +48,7 @@ pub mod opencode;
 pub mod pi;
 pub mod reader;
 pub mod request;
+mod retry;
 mod sqlite;
 pub mod time;
 mod tool_output;

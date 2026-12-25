@@ -1,0 +1,302 @@
+[
+	{
+		"input": {
+			"event": { "type": "turn_started" }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000002",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		],
+		"updates": { "owner_activity": true }
+	},
+	{
+		"input": {
+			"event": {
+				"type": "plan_updated",
+				"plan": { "type": "markdown", "text": "# Step 1" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000003",
+						"session_index": 0,
+						"origin": "live",
+						"type": "plan",
+						"text": "# Step 1"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "plan_updated",
+				"plan": {
+					"type": "steps",
+					"steps": [
+						{ "text": "Build", "status": "completed" },
+						{ "text": "Test", "status": "in_progress" },
+						{ "text": "Ship", "status": "pending" }
+					]
+				}
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000003",
+					"patch": {
+						"type": "set_plan",
+						"text": "- [x] Build\n- [-] Test\n- [ ] Ship"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "todo_updated",
+				"items": [{ "text": "Write tests", "status": "in_progress" }]
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000004",
+						"session_index": 0,
+						"origin": "live",
+						"type": "todo_list",
+						"todos": [{ "text": "Write tests", "status": "in_progress" }]
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "todo_updated",
+				"items": [
+					{ "text": "Write tests", "status": "completed" },
+					{ "text": "Run check", "status": "pending" }
+				]
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000004",
+					"patch": {
+						"type": "set_todos",
+						"todos": [
+							{ "text": "Write tests", "status": "completed" },
+							{ "text": "Run check", "status": "pending" }
+						]
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "context_usage",
+				"used_tokens": 12000
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000005",
+						"session_index": 0,
+						"origin": "live",
+						"type": "context_usage",
+						"used_tokens": 12000
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "context_usage",
+				"used_tokens": 15000,
+				"window_tokens": 200000
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "patch",
+					"item_id": "00000000000000000000000005",
+					"patch": {
+						"type": "set_context_usage",
+						"used_tokens": 15000,
+						"window_tokens": 200000
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": { "type": "turn_finished", "outcome": { "type": "completed" } }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000001",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000006",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": { "type": "completed" }
+					}
+				}
+			}
+		],
+		"updates": { "owner_activity": true }
+	},
+	{
+		"input": {
+			"event": { "type": "turn_started" }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000007",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000008",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_started"
+					}
+				}
+			}
+		],
+		"updates": { "owner_activity": true }
+	},
+	{
+		"input": {
+			"event": {
+				"type": "plan_updated",
+				"plan": { "type": "markdown", "text": "# Turn 2 plan" }
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000007",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "00000000000000000000000009",
+						"session_index": 0,
+						"origin": "live",
+						"type": "plan",
+						"text": "# Turn 2 plan"
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "todo_updated",
+				"items": [{ "text": "Ship", "status": "pending" }]
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000007",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000A",
+						"session_index": 0,
+						"origin": "live",
+						"type": "todo_list",
+						"todos": [{ "text": "Ship", "status": "pending" }]
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": {
+				"type": "context_usage",
+				"used_tokens": 18000,
+				"window_tokens": 200000
+			}
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000007",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000B",
+						"session_index": 0,
+						"origin": "live",
+						"type": "context_usage",
+						"used_tokens": 18000,
+						"window_tokens": 200000
+					}
+				}
+			}
+		]
+	},
+	{
+		"input": {
+			"event": { "type": "turn_finished", "outcome": { "type": "completed" } }
+		},
+		"entries": [
+			{
+				"turn_id": "00000000000000000000000007",
+				"body": {
+					"type": "create",
+					"item": {
+						"id": "0000000000000000000000000C",
+						"session_index": 0,
+						"origin": "live",
+						"type": "turn_finished",
+						"outcome": { "type": "completed" }
+					}
+				}
+			}
+		],
+		"updates": { "owner_activity": true }
+	}
+]

@@ -171,6 +171,10 @@ impl SessionConfig {
         if change.setting == Setting::Mode {
             self.requested_mode
                 .take_if(|requested| *requested == change.value);
+            if !is_made {
+                // What holds is reported again, since it isn't what was asked for.
+                self.reported_mode = None;
+            }
         }
         // The answer for a config option says itself what is set now.
         if is_made && change.option_id.is_none() {

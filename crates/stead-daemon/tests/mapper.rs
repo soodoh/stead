@@ -1,7 +1,7 @@
 //! Golden tests for the Harness event mapper. Each file in `golden/mapper/` is one Thread's
 //! life as a list of steps: what goes into the mapper, and what that step must produce. A
-//! step that produces nothing leaves `entries` and `session` out. Change a file only when the
-//! mapping changes on purpose.
+//! step that produces nothing leaves `entries`, `session` and `updates` out. Change a file only
+//! when the mapping changes on purpose.
 //!
 //! The events ClaudeAdapter is pinned to emit, beside its recordings in `stead-harness`, run
 //! through the mapper too, and are checked for properties rather than against golden output.
@@ -11,16 +11,22 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use stead_daemon::mapper::{MappingState, map_event, process_ended};
+use stead_daemon::mapper::{
+    MappingState, ModeUpdate, ModelUpdate, StateUpdates, map_event, map_external_events,
+    process_ended,
+};
 use stead_harness::{
-    Command, CommandId, Event, EventKind, MessageId, ReasoningId, ToolCallId, ToolCallStatus,
-    ToolKind, TurnCause, TurnOutcome as HarnessOutcome,
+    AccessLevel, Anchor, Command, CommandBody, CommandId, ContentBlock, Event, EventKind,
+    MessageId, NativeSessionId, ReasoningId, SessionEvent, SubagentOutcome, SubagentScope,
+    SwitchCause, Timestamp as HarnessTimestamp, ToolCallId, ToolCallStatus, ToolKind, TurnCause,
+    TurnOutcome as HarnessOutcome,
 };
 use stead_protocol::codec::MAX_FRAME_LEN;
+use stead_protocol::thread::{self as wire, BackgroundWorkReport, ThreadState};
 use stead_protocol::thread_log::limit::CUT_MARKER;
 use stead_protocol::thread_log::{
     Entry, EntryBody, HarnessAnchor, InterruptReason, Item, ItemId, ItemKind, ItemStatus, Items,
-    Patch, TurnOutcome, fold,
+    Origin, Patch, TurnCause as LogTurnCause, TurnOutcome, fold,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -31,6 +37,8 @@ struct Step {
     entries: Vec<Value>,
     #[serde(default)]
     session: Option<Value>,
+    #[serde(default)]
+    updates: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -92,13 +100,14 @@ fn golden_in_session(session_index: u32, name: &str) -> MappingState {
         assert_eq!(restored, state, "{name}.json step {number}: state changed");
         state = restored;
 
-        let (entries, session) = match step.input {
+        let (entries, session, updates) = match step.input {
             Input::Event(event) => {
                 let mapped = map_event(state, &event, &mut new_id);
                 state = mapped.state;
                 (
                     mapped.entries.iter().map(|entry| json!(entry)).collect(),
                     mapped.session.map(|session| json!(session)),
+                    (!mapped.updates.is_empty()).then(|| json!(mapped.updates)),
                 )
             }
             Input::UserMessageAccepted {
@@ -106,11 +115,11 @@ fn golden_in_session(session_index: u32, name: &str) -> MappingState {
                 item_id,
             } => {
                 state.user_message_accepted(command_id, item_id);
-                (Vec::new(), None)
+                (Vec::new(), None, None)
             }
             Input::UserInterrupted => {
                 state.user_interrupted();
-                (Vec::new(), None)
+                (Vec::new(), None, None)
             }
             Input::ProcessEnded {
                 outcome,
@@ -123,11 +132,13 @@ fn golden_in_session(session_index: u32, name: &str) -> MappingState {
                 (
                     mapped.entries.iter().map(|entry| json!(entry)).collect(),
                     None,
+                    (!mapped.updates.is_empty()).then(|| json!(mapped.updates)),
                 )
             }
         };
         assert_eq!(entries, step.entries, "{name}.json step {number}: entries");
         assert_eq!(session, step.session, "{name}.json step {number}: session");
+        assert_eq!(updates, step.updates, "{name}.json step {number}: updates");
     }
     state
 }
@@ -173,6 +184,366 @@ fn a_process_that_ends_leaves_nothing_open_but_what_the_next_one_will_be_sent() 
 fn a_message_no_turn_took_gets_the_next_one_even_if_steady_has_to_write_it() {
     let state = golden("messages_given_up_on");
     assert!(!state.is_working());
+}
+
+#[test]
+fn approvals_and_questions_open_withdraw_and_cancel_on_process_end() {
+    let state = golden("approvals_and_questions");
+    assert!(!state.has_open_requests());
+    assert_eq!(state.thread_state(), ThreadState::Interrupted);
+}
+
+#[test]
+fn subagents_nest_arbitrarily_preserve_ulid_on_restart_and_synthesize_missing_result() {
+    let state = golden("subagents_and_nesting");
+    assert!(!state.is_working());
+    assert_eq!(state.thread_state(), ThreadState::Idle);
+}
+
+#[test]
+fn plans_todos_and_context_usage_patch_live_within_a_turn_and_start_fresh_next_turn() {
+    let state = golden("plans_todos_and_context");
+    assert_eq!(state.thread_state(), ThreadState::Idle);
+}
+
+#[test]
+fn state_updates_turn_causes_usage_limits_and_background_work_are_tracked_accurately() {
+    let state = golden("state_updates_and_background");
+    assert_eq!(state.thread_state(), ThreadState::WaitingForReset);
+    assert_eq!(
+        *state.background_work(),
+        BackgroundWorkReport::Reported {
+            entries: Vec::new()
+        }
+    );
+}
+
+#[test]
+fn oversized_plan_and_todo_patches_are_cut_within_the_frame_limit() {
+    use stead_harness::{PlanContent, TodoItem, TodoStatus};
+
+    let mut new_id = sequential_ids();
+    let state = MappingState::new(0);
+    let state = map_event(
+        state,
+        &Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
+        &mut new_id,
+    )
+    .state;
+    let state = map_event(
+        state,
+        &Event::new(EventKind::PlanUpdated {
+            plan: PlanContent::Markdown {
+                text: "initial".to_owned(),
+            },
+        }),
+        &mut new_id,
+    )
+    .state;
+    let long = "\u{1b}".repeat(3 * 1024 * 1024);
+    let mapped = map_event(
+        state,
+        &Event::new(EventKind::PlanUpdated {
+            plan: PlanContent::Markdown { text: long },
+        }),
+        &mut new_id,
+    );
+    assert_eq!(mapped.entries.len(), 1);
+    assert!(json!(mapped.entries[0]).to_string().len() < MAX_FRAME_LEN);
+
+    let state = map_event(
+        mapped.state,
+        &Event::new(EventKind::TodoUpdated {
+            items: vec![TodoItem::new("one", TodoStatus::Pending)],
+        }),
+        &mut new_id,
+    )
+    .state;
+    let many_todos = (0..100_000)
+        .map(|i| TodoItem::new(format!("todo item number {i}"), TodoStatus::Pending))
+        .collect();
+    let mapped = map_event(
+        state,
+        &Event::new(EventKind::TodoUpdated { items: many_todos }),
+        &mut new_id,
+    );
+    assert_eq!(mapped.entries.len(), 1);
+    assert!(json!(mapped.entries[0]).to_string().len() < MAX_FRAME_LEN);
+}
+
+/// The state after `kind`, and what it changes about the Thread besides the log.
+fn step(state: MappingState, kind: EventKind) -> (MappingState, StateUpdates) {
+    let mapped = map_event(state, &Event::new(kind), sequential_ids());
+    (mapped.state, mapped.updates)
+}
+
+fn mode(access_level: AccessLevel, plan_mode: bool) -> EventKind {
+    EventKind::ModeChanged {
+        access_level: Some(access_level),
+        plan_mode,
+    }
+}
+
+fn set_level(level: AccessLevel) -> CommandBody {
+    CommandBody::SetAccessLevel { level }
+}
+
+fn mode_update(access_level: Option<wire::AccessLevel>, plan_mode: Option<bool>) -> StateUpdates {
+    StateUpdates {
+        mode: Some(ModeUpdate {
+            access_level,
+            plan_mode,
+        }),
+        ..StateUpdates::default()
+    }
+}
+
+#[test]
+fn how_a_harness_started_does_not_undo_the_changes_it_was_asked_for() {
+    use wire::AccessLevel::{AutoAcceptEdits, Supervised};
+
+    let mut state = MappingState::new(0);
+    state.expect_change(&CommandBody::SetPlanMode { enabled: true });
+    state.expect_change(&set_level(AccessLevel::AutoAcceptEdits));
+
+    let (state, updates) = step(state, mode(AccessLevel::Supervised, false));
+    assert_eq!(updates, StateUpdates::default());
+    // It has carried out the first of the two.
+    let (state, updates) = step(state, mode(AccessLevel::AutoAcceptEdits, false));
+    assert_eq!(updates, mode_update(Some(AutoAcceptEdits), None));
+    let (state, updates) = step(state, mode(AccessLevel::AutoAcceptEdits, true));
+    assert_eq!(updates, mode_update(Some(AutoAcceptEdits), Some(true)));
+    // Nothing is awaited any more, so this is a change of its own.
+    let (_, updates) = step(state, mode(AccessLevel::Supervised, false));
+    assert_eq!(updates, mode_update(Some(Supervised), Some(false)));
+}
+
+#[test]
+fn a_level_the_harness_refused_or_swapped_for_another_gives_way_to_the_one_in_force() {
+    use wire::AccessLevel::{FullAccess, Supervised};
+
+    let (mut state, _) = step(MappingState::new(0), mode(AccessLevel::FullAccess, false));
+    // It says again what holds.
+    state.expect_change(&set_level(AccessLevel::Auto));
+    let (mut state, updates) = step(state, mode(AccessLevel::FullAccess, false));
+    assert_eq!(updates, mode_update(Some(FullAccess), Some(false)));
+
+    state.expect_change(&set_level(AccessLevel::Auto));
+    let (_, updates) = step(state, mode(AccessLevel::Supervised, false));
+    assert_eq!(updates, mode_update(Some(Supervised), Some(false)));
+}
+
+#[test]
+fn only_a_model_the_harness_changed_to_by_itself_is_the_threads() {
+    let model = |model: &str, effort: Option<&str>| EventKind::ModelChanged {
+        model: model.to_owned(),
+        effort: effort.map(str::to_owned),
+    };
+    let quiet = StateUpdates::default();
+
+    // Claude first says which model it runs once the effort is changed, by its full name.
+    let mut state = MappingState::new(0);
+    state.expect_change(&CommandBody::SetEffort {
+        effort: "low".to_owned(),
+    });
+    let (mut state, updates) = step(state, model("claude-opus-5-6", Some("low")));
+    assert_eq!(updates, quiet);
+    state.expect_change(&CommandBody::SetEffort {
+        effort: "high".to_owned(),
+    });
+    let (mut state, updates) = step(state, model("claude-opus-5-6", Some("high")));
+    assert_eq!(updates, quiet);
+    // The Thread keeps the alias that it was given.
+    state.expect_change(&CommandBody::SetModel {
+        model: "haiku".to_owned(),
+    });
+    let (state, updates) = step(state, model("claude-haiku-5-5", Some("high")));
+    assert_eq!(updates, quiet);
+
+    let (_, updates) = step(state, model("claude-sonnet-5-6", None));
+    let changed = ModelUpdate {
+        model: Some("claude-sonnet-5-6".to_owned()),
+        effort: Some(None),
+    };
+    assert_eq!(updates.model, Some(changed));
+}
+
+#[test]
+fn a_subagent_given_more_work_in_a_later_turn_stays_where_it_was() {
+    let mut new_id = sequential_ids();
+    let mut state = MappingState::new(0);
+    let mut items = Items::new();
+    let mut seq = 0;
+    let mut feed = |kind: EventKind, scope: Option<&str>, anchor: Option<&str>| {
+        let mut event = Event::new(kind);
+        event.scope = scope.map(SubagentScope::new);
+        event.anchor = anchor.map(Anchor::claude_uuid);
+        let mapped = map_event(std::mem::take(&mut state), &event, &mut new_id);
+        state = mapped.state;
+        for entry in mapped.entries {
+            seq += 1;
+            let entry = Entry {
+                seq,
+                timestamp: Timestamp::from_unix_millis(0).unwrap(),
+                turn_id: entry.turn_id,
+                body: entry.body,
+            };
+            items = fold(std::mem::take(&mut items), &entry);
+        }
+        let is_subagent = |item: &&Item| matches!(item.kind, ItemKind::SubagentStarted { .. });
+        items.as_slice().iter().find(is_subagent).cloned()
+    };
+    let turn = || EventKind::TurnStarted {
+        cause: TurnCause::Message,
+    };
+    let end = || EventKind::TurnFinished {
+        outcome: HarnessOutcome::Completed,
+    };
+    let start = |call: &str| EventKind::SubagentStarted {
+        subagent: SubagentScope::new("s1"),
+        call_id: Some(ToolCallId::new(call)),
+        description: "count".to_owned(),
+        agent_type: None,
+        prompt: None,
+    };
+    let status = |item: &Item| match item.kind {
+        ItemKind::SubagentStarted { status, .. } => status,
+        _ => unreachable!(),
+    };
+
+    feed(turn(), None, None);
+    let first = feed(start("c1"), None, Some("a-1")).unwrap();
+    let stopped = EventKind::SubagentFinished {
+        subagent: SubagentScope::new("s1"),
+        outcome: SubagentOutcome::Stopped,
+        result: None,
+    };
+    feed(stopped, None, None);
+    feed(end(), None, None);
+    // Learning its model late doesn't change how it ended.
+    let model = EventKind::ModelChanged {
+        model: "claude-haiku-5-5".to_owned(),
+        effort: None,
+    };
+    let ended = feed(model, Some("s1"), None).unwrap();
+    assert_eq!(status(&ended), ItemStatus::Stopped);
+
+    feed(turn(), None, None);
+    let again = feed(start("c2"), None, Some("a-2")).unwrap();
+    assert_eq!(status(&again), ItemStatus::InProgress);
+    assert_eq!(
+        (&again.id, &again.turn_id, &again.anchor),
+        (&first.id, &first.turn_id, &first.anchor)
+    );
+    assert!(first.turn_id.is_some() && first.anchor.is_some());
+}
+
+#[test]
+fn what_another_program_wrote_does_not_end_the_subagents_that_run() {
+    let mut new_id = sequential_ids();
+    let start = EventKind::SubagentStarted {
+        subagent: SubagentScope::new("s1"),
+        call_id: None,
+        description: "count".to_owned(),
+        agent_type: None,
+        prompt: None,
+    };
+    let state = map_event(MappingState::new(0), &Event::new(start), &mut new_id).state;
+    let now = Timestamp::from_unix_millis(0).unwrap();
+    let event = |kind| SessionEvent {
+        event: Event::new(kind),
+        timestamp: None,
+    };
+    let unknown = EventKind::Unrecognized {
+        wire_type: None,
+        raw: Value::Null,
+    };
+    let mapped = map_external_events(state, &[event(unknown)], now, &mut new_id);
+    assert_eq!(mapped.entries, []);
+
+    let hello = EventKind::UserMessage {
+        command_id: None,
+        content: vec![ContentBlock::text("Hello")],
+    };
+    let mapped = map_external_events(mapped.state, &[event(hello)], now, &mut new_id);
+    let is_status = |entry: &stead_daemon::mapper::ExternalEntry| {
+        matches!(
+            entry.body,
+            EntryBody::Patch {
+                patch: Patch::SetStatus { .. },
+                ..
+            }
+        )
+    };
+    assert!(!mapped.entries.is_empty() && !mapped.entries.iter().any(is_status));
+    assert!(mapped.state.is_subagent_running(&SubagentScope::new("s1")));
+}
+
+#[test]
+fn only_a_blocking_question_makes_the_thread_wait_on_the_user() {
+    use stead_harness::request::{Question, QuestionId, RequestId};
+
+    let mut new_id = sequential_ids();
+    let state = map_event(
+        MappingState::new(0),
+        &Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
+        &mut new_id,
+    )
+    .state;
+    let non_blocking = map_event(
+        state,
+        &Event::new(EventKind::QuestionAsked {
+            request_id: RequestId::new("q-async"),
+            call_id: None,
+            questions: vec![Question {
+                id: QuestionId::new("q1"),
+                header: None,
+                text: "Optional?".to_owned(),
+                options: Vec::new(),
+                multi_select: false,
+                free_text: true,
+                required: false,
+                default: None,
+                min_selected: None,
+                max_selected: None,
+            }],
+            blocking: false,
+        }),
+        &mut new_id,
+    )
+    .state;
+    assert!(non_blocking.has_open_requests());
+    assert!(!non_blocking.has_blocking_request());
+    assert_eq!(non_blocking.thread_state(), ThreadState::Working);
+
+    let blocking = map_event(
+        non_blocking,
+        &Event::new(EventKind::QuestionAsked {
+            request_id: RequestId::new("q-block"),
+            call_id: None,
+            questions: vec![Question {
+                id: QuestionId::new("q2"),
+                header: None,
+                text: "Required?".to_owned(),
+                options: Vec::new(),
+                multi_select: false,
+                free_text: true,
+                required: true,
+                default: None,
+                min_selected: None,
+                max_selected: None,
+            }],
+            blocking: true,
+        }),
+        &mut new_id,
+    )
+    .state;
+    assert!(blocking.has_blocking_request());
+    assert_eq!(blocking.thread_state(), ThreadState::WaitingOnUser);
 }
 
 #[test]
@@ -425,7 +796,7 @@ fn check_pinned_events(path: &Path) {
                     item_id,
                     patch:
                         Patch::SetStatus {
-                            status: ItemStatus::Completed | ItemStatus::Failed,
+                            status: ItemStatus::Completed | ItemStatus::Failed | ItemStatus::Stopped,
                         },
                 } => {
                     open.remove(item_id);
@@ -493,4 +864,351 @@ fn the_pinned_claude_events_keep_their_anchors_and_leave_nothing_open() {
     for path in pinned_claude_events() {
         check_pinned_events(&path);
     }
+}
+
+fn session_event(millis: Option<i64>, event: Event) -> SessionEvent {
+    SessionEvent {
+        timestamp: millis.map(HarnessTimestamp::from_unix_millis),
+        event,
+    }
+}
+
+fn fold_external(entries: &[stead_daemon::mapper::ExternalEntry]) -> Items {
+    let mut items = Items::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let folded = Entry {
+            seq: (index + 1) as u64,
+            timestamp: entry.timestamp,
+            turn_id: entry.turn_id.clone(),
+            body: entry.body.clone(),
+        };
+        items = fold(items, &folded);
+    }
+    items
+}
+
+#[test]
+fn external_events_prepend_a_catch_up_divider_and_mark_items_external() {
+    let fallback = Timestamp::from_unix_millis(9_000).unwrap();
+    let events = vec![
+        session_event(
+            Some(1_000),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            })
+            .with_anchor(Anchor::claude_uuid("u-ext")),
+        ),
+        session_event(
+            Some(1_000),
+            Event::new(EventKind::UserMessage {
+                command_id: None,
+                content: vec![ContentBlock::text("Outside Stead")],
+            })
+            .with_anchor(Anchor::claude_uuid("u-ext")),
+        ),
+        session_event(
+            Some(2_000),
+            Event::new(EventKind::AssistantMessageStarted {
+                message_id: MessageId::new("a-ext"),
+            })
+            .with_anchor(Anchor::claude_uuid("a-ext")),
+        ),
+        session_event(
+            Some(2_000),
+            Event::new(EventKind::AssistantTextDelta {
+                message_id: MessageId::new("a-ext"),
+                delta: "From CLI".to_owned(),
+            })
+            .with_anchor(Anchor::claude_uuid("a-ext")),
+        ),
+        session_event(
+            Some(2_000),
+            Event::new(EventKind::AssistantMessageFinished {
+                message_id: MessageId::new("a-ext"),
+            })
+            .with_anchor(Anchor::claude_uuid("a-ext")),
+        ),
+        session_event(
+            None,
+            Event::new(EventKind::TurnFinished {
+                outcome: HarnessOutcome::Completed,
+            })
+            .with_anchor(Anchor::claude_uuid("a-ext")),
+        ),
+    ];
+
+    let mut new_id = sequential_ids();
+    let mapped = map_external_events(MappingState::new(1), &events, fallback, &mut new_id);
+    assert_eq!(mapped.state.session_index(), 1);
+    assert!(!mapped.state.is_working());
+    assert_eq!(mapped.last_anchor, Some(Anchor::claude_uuid("a-ext")));
+    assert_eq!(mapped.entries[0].timestamp, fallback);
+    assert_eq!(
+        mapped.entries[1].timestamp,
+        Timestamp::from_unix_millis(1_000).unwrap()
+    );
+    assert_eq!(mapped.entries.last().unwrap().timestamp, fallback);
+
+    let items = fold_external(&mapped.entries);
+    let list = items.as_slice();
+    assert_eq!(list.len(), 5);
+    assert_eq!(list[0].kind, ItemKind::ExternalCatchUp);
+    assert_eq!(list[0].origin, Origin::Live);
+    assert_eq!(list[0].turn_id, None);
+    assert_eq!(list[0].session_index, 1);
+    for item in &list[1..] {
+        assert_eq!(item.origin, Origin::External);
+        assert_eq!(item.session_index, 1);
+        assert!(item.turn_id.is_some());
+        assert_eq!(item.turn_id, list[1].turn_id);
+    }
+    assert_eq!(
+        list[2].kind,
+        ItemKind::UserMessage {
+            text: "Outside Stead".to_owned(),
+            attachments: Vec::new(),
+        }
+    );
+    assert_eq!(list[2].anchor, Some(HarnessAnchor::new("u-ext")));
+    assert_eq!(
+        list[3].kind,
+        ItemKind::AssistantMessage {
+            text: "From CLI".to_owned(),
+        }
+    );
+    assert_eq!(
+        list[4].kind,
+        ItemKind::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        }
+    );
+}
+
+#[test]
+fn external_catch_up_handles_pi_edge_cases_open_turns_and_preserves_waiting_state() {
+    let fallback = Timestamp::from_unix_millis(5_000).unwrap();
+    let mut state = MappingState::new(0);
+    let waiting_cmd = Command::prompt_text(CommandId::new("cmd-waiting"), "Later");
+    state.user_message_accepted(waiting_cmd.id.clone(), ItemId::new("item-waiting"));
+    state.user_interrupted();
+
+    let events = vec![
+        // Stray call result, usage and TurnFinished with no Turn open (e.g. pi after crash/rewind).
+        session_event(
+            Some(100),
+            Event::new(EventKind::ToolCallFinished {
+                call_id: ToolCallId::new("old-call"),
+                status: ToolCallStatus::Failed,
+                result: None,
+            })
+            .with_anchor(Anchor::pi_entry_id("e-stray-res")),
+        ),
+        session_event(
+            Some(100),
+            Event::new(EventKind::TurnFinished {
+                outcome: HarnessOutcome::Interrupted,
+            }),
+        ),
+        // External session switch must never be followed.
+        session_event(
+            Some(150),
+            Event::new(EventKind::SessionSwitched {
+                from: NativeSessionId::new("s-1"),
+                to: NativeSessionId::new("s-2"),
+                cause: SwitchCause::Harness,
+            }),
+        ),
+        // UserMessage with no TurnStarted (pi steering after crash) opens a Turn automatically.
+        session_event(
+            Some(200),
+            Event::new(EventKind::UserMessage {
+                command_id: None,
+                content: vec![ContentBlock::text("Continue")],
+            })
+            .with_anchor(Anchor::pi_entry_id("e-u1")),
+        ),
+        // Unfinished tool call and open Turn at the end of the read.
+        session_event(
+            Some(300),
+            Event::new(EventKind::ToolCallStarted {
+                call_id: ToolCallId::new("c-open"),
+                tool_name: "Bash".to_owned(),
+                tool_kind: ToolKind::Command,
+                input: json!({ "command": "ls" }),
+                title: "ls".to_owned(),
+            })
+            .with_anchor(Anchor::pi_entry_id("e-a1")),
+        ),
+        // Scoped Subagent anchor must not overwrite the main session's last_anchor.
+        session_event(
+            Some(350),
+            Event::new(EventKind::Notice {
+                level: stead_harness::NoticeLevel::Info,
+                text: "subagent note".to_owned(),
+            })
+            .with_scope(SubagentScope::new("sub-1"))
+            .with_anchor(Anchor::pi_entry_id("e-sub")),
+        ),
+    ];
+
+    let mut new_id = sequential_ids();
+    let mapped = map_external_events(state, &events, fallback, &mut new_id);
+    assert_eq!(mapped.state.session_index(), 0);
+    assert_eq!(mapped.last_anchor, Some(Anchor::pi_entry_id("e-a1")));
+    // Pending accepted message and interrupt_requested are untouched.
+    assert!(
+        mapped
+            .state
+            .is_between_turns(std::slice::from_ref(&waiting_cmd))
+    );
+    assert!(mapped.state.is_working());
+
+    let items = fold_external(&mapped.entries);
+    let list = items.as_slice();
+    assert_eq!(list[0].kind, ItemKind::ExternalCatchUp);
+    assert_eq!(
+        list[1].kind,
+        ItemKind::TurnStarted {
+            cause: LogTurnCause::Message,
+        }
+    );
+    assert_eq!(
+        list[2].kind,
+        ItemKind::UserMessage {
+            text: "Continue".to_owned(),
+            attachments: Vec::new(),
+        }
+    );
+    assert!(matches!(
+        list[3].kind,
+        ItemKind::ToolCall {
+            status: ItemStatus::Failed,
+            ..
+        }
+    ));
+    assert_eq!(
+        list.last().unwrap().kind,
+        ItemKind::TurnFinished {
+            outcome: TurnOutcome::Failed,
+        }
+    );
+    // Verify interrupt_requested was preserved for Stead's next Turn.
+    let started = map_event(
+        mapped.state,
+        &Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
+        &mut new_id,
+    )
+    .state;
+    let finished = map_event(
+        started,
+        &Event::new(EventKind::TurnFinished {
+            outcome: HarnessOutcome::Interrupted,
+        }),
+        &mut new_id,
+    );
+    let EntryBody::Create { item } = &finished.entries[0].body else {
+        panic!("expected TurnFinished");
+    };
+    assert_eq!(
+        item.kind,
+        ItemKind::TurnFinished {
+            outcome: TurnOutcome::Interrupted {
+                reason: InterruptReason::User,
+            },
+        }
+    );
+}
+
+#[test]
+fn external_events_that_produce_no_items_emit_no_catch_up_divider_but_advance_last_anchor() {
+    let fallback = Timestamp::from_unix_millis(5_000).unwrap();
+    let events = vec![
+        session_event(
+            Some(100),
+            Event::new(EventKind::Unrecognized {
+                wire_type: Some("custom".to_owned()),
+                raw: json!({ "type": "custom" }),
+            })
+            .with_anchor(Anchor::pi_entry_id("e-unrec")),
+        ),
+        session_event(
+            Some(200),
+            Event::new(EventKind::TurnFinished {
+                outcome: HarnessOutcome::Completed,
+            })
+            .with_anchor(Anchor::pi_entry_id("e-done")),
+        ),
+    ];
+
+    let mut new_id = sequential_ids();
+    let mapped = map_external_events(MappingState::new(0), &events, fallback, &mut new_id);
+    assert!(mapped.entries.is_empty());
+    assert_eq!(mapped.state.unrecognized_count(), 1);
+    assert_eq!(mapped.last_anchor, Some(Anchor::pi_entry_id("e-done")));
+}
+
+#[test]
+fn overlapping_external_turn_started_closes_previous_turn_without_stamping_new_anchor() {
+    let fallback = Timestamp::from_unix_millis(5_000).unwrap();
+    let events = vec![
+        session_event(
+            Some(100),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            })
+            .with_anchor(Anchor::claude_uuid("u-1")),
+        ),
+        session_event(
+            Some(200),
+            Event::new(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            })
+            .with_anchor(Anchor::claude_uuid("u-2")),
+        ),
+        session_event(
+            Some(300),
+            Event::new(EventKind::TurnFinished {
+                outcome: HarnessOutcome::Completed,
+            })
+            .with_anchor(Anchor::claude_uuid("a-2")),
+        ),
+    ];
+
+    let mut new_id = sequential_ids();
+    let mapped = map_external_events(MappingState::new(0), &events, fallback, &mut new_id);
+    let items = fold_external(&mapped.entries);
+    let list = items.as_slice();
+    assert_eq!(list[0].kind, ItemKind::ExternalCatchUp);
+    assert_eq!(
+        list[1].kind,
+        ItemKind::TurnStarted {
+            cause: LogTurnCause::Message,
+        }
+    );
+    assert_eq!(list[1].anchor, Some(HarnessAnchor::new("u-1")));
+    assert_eq!(
+        list[2].kind,
+        ItemKind::TurnFinished {
+            outcome: TurnOutcome::Failed,
+        }
+    );
+    assert_eq!(
+        list[2].anchor, None,
+        "synthetic close of the previous Turn must not take the next Turn's anchor"
+    );
+    assert_eq!(
+        list[3].kind,
+        ItemKind::TurnStarted {
+            cause: LogTurnCause::Message,
+        }
+    );
+    assert_eq!(list[3].anchor, Some(HarnessAnchor::new("u-2")));
+    assert_eq!(
+        list[4].kind,
+        ItemKind::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        }
+    );
 }

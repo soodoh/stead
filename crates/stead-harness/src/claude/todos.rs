@@ -189,6 +189,10 @@ impl ClaudeAdapter {
         self.tasks.apply(call, output, result);
         let items = self.tasks.items();
         if self.tasks.complete && (!was_complete || items != before) {
+            // Task tools update the session's shared list even when a Subagent called them, so
+            // the event is unscoped. Drop a Subagent's anchor so it isn't recorded as a main
+            // transcript anchor.
+            let anchor = anchor.filter(|_| scope.is_none());
             self.emit(None, anchor, EventKind::TodoUpdated { items });
         }
     }

@@ -1,10 +1,11 @@
 //! opencode's messages as Harness events.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::Value;
 
 use super::database::{Assistant, Body, Message, Part, Session, Shell, Tool, ToolState, V1End};
+use crate::command::ContentBlock;
 use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
     ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
@@ -273,15 +274,236 @@ fn outcome_of(step: Option<&Assistant>) -> TurnOutcome {
     }
 }
 
+/// When the next step (or compaction summary step) after the current message was created.
+fn next_step_after(messages: &[Message]) -> Option<i64> {
+    messages
+        .iter()
+        .find(|message| {
+            matches!(
+                message.body,
+                Body::Assistant(_) | Body::CompactionEnd { .. }
+            )
+        })
+        .map(|message| message.created)
+}
+
+/// Evidence of when 1.x was still working during an abandoned step.
+#[derive(Clone, Copy, Default)]
+struct LastActivity {
+    /// Latest immutable timestamp (`time_created`, `step.completed_at`, or `SummaryInRun.ended_at`)
+    /// of a message belonging to a running `task` call's Subagent tree, which fork, import and
+    /// pruning never rewrite.
+    immutable: Option<i64>,
+    /// Latest mutable `time_updated` of the abandoned step itself or of an unfinished Subagent
+    /// step, when not rewritten after its bounding message.
+    updated: Option<i64>,
+}
+
+impl LastActivity {
+    fn record_max(slot: &mut Option<i64>, at: i64) {
+        *slot = Some(slot.map_or(at, |cur| cur.max(at)));
+    }
+
+    fn record_immutable(&mut self, at: i64) {
+        Self::record_max(&mut self.immutable, at);
+    }
+
+    fn record_updated(&mut self, at: i64) {
+        Self::record_max(&mut self.updated, at);
+    }
+
+    fn merge(&mut self, other: Self) {
+        if let Some(at) = other.immutable {
+            self.record_immutable(at);
+        }
+        if let Some(at) = other.updated {
+            self.record_updated(at);
+        }
+    }
+
+    /// Whether any recorded activity shows opencode was still working after `next`.
+    fn after(self, next: &Message) -> bool {
+        self.immutable.is_some_and(|at| next.created < at)
+            || self
+                .updated
+                .is_some_and(|at| next.created.max(next.updated) < at)
+    }
+}
+
+/// What `SubagentWalk::call_activity` has seen so far in one `task` call's run.
+#[derive(Clone, Copy)]
+enum RunPhase {
+    /// Before the call's prompt or any step of its run.
+    BeforePrompt,
+    /// Inside the call's run.
+    Running,
+    /// After `Body::OverflowCompaction`, waiting for its `Body::SummaryInRun`.
+    AfterOverflow,
+    /// Immediately after an overflow compaction's `Body::SummaryInRun`, where 1.x may replay the
+    /// call's prompt once instead of writing a synthetic continuation (`Body::Quiet`).
+    ExpectReplay,
+}
+
+/// Traversal state for walking running, waited-for `task` calls in 1.x Subagent sessions.
+struct SubagentWalk<'a> {
+    messages: &'a BTreeMap<&'a str, &'a [Message]>,
+    seen: BTreeSet<&'a str>,
+}
+
+impl<'a> SubagentWalk<'a> {
+    fn new(root: &'a str, messages: &'a BTreeMap<&'a str, &'a [Message]>) -> Self {
+        Self {
+            messages,
+            seen: BTreeSet::from([root]),
+        }
+    }
+
+    /// Subagent work started by running, waited-for `task` calls in `parts`, bounded by
+    /// `upper_bound`.
+    fn parts_activity(&mut self, parts: &[Part], upper_bound: Option<i64>) -> LastActivity {
+        let mut activity = LastActivity::default();
+        for part in parts {
+            let Part::Tool(tool) = part else {
+                continue;
+            };
+            let Some(child) = tool.child.as_ref().filter(|child| child.waited_for) else {
+                continue;
+            };
+            if !matches!(tool.state, ToolState::Open) {
+                continue;
+            }
+            let Some(call_start) = tool.started else {
+                continue;
+            };
+            let Some((&id, &messages)) = self.messages.get_key_value(child.id.as_str()) else {
+                continue;
+            };
+            if !self.seen.insert(id) {
+                continue;
+            }
+            let expected_prompt = tool.input["prompt"].as_str();
+            activity.merge(self.call_activity(messages, call_start, expected_prompt, upper_bound));
+            self.seen.remove(id);
+        }
+        activity
+    }
+
+    /// Work in one Subagent session that belongs to a single `task` call started at `call_start`,
+    /// bounded by `upper_bound` (and any message in this session that starts another run).
+    fn call_activity(
+        &mut self,
+        messages: &'a [Message],
+        call_start: i64,
+        expected_prompt: Option<&str>,
+        upper_bound: Option<i64>,
+    ) -> LastActivity {
+        let start = messages.partition_point(|message| message.created < call_start);
+        let mut end = messages.len();
+        let mut bound = upper_bound;
+        let mut phase = RunPhase::BeforePrompt;
+        for (offset, message) in messages[start..].iter().enumerate() {
+            if upper_bound.is_some_and(|at| message.created >= at) {
+                end = start + offset;
+                break;
+            }
+            match &message.body {
+                Body::User(blocks)
+                    if matches!(phase, RunPhase::BeforePrompt | RunPhase::ExpectReplay)
+                        && expected_prompt.is_some_and(|prompt| {
+                            blocks.iter().find_map(|block| match block {
+                                ContentBlock::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            }) == Some(prompt)
+                        }) =>
+                {
+                    phase = RunPhase::Running;
+                }
+                Body::User(_)
+                | Body::Subtask
+                | Body::Shell(_)
+                | Body::ManualCompaction
+                | Body::CompactionEnd { .. } => {
+                    end = start + offset;
+                    bound = Some(bound.map_or(message.created, |cur| cur.min(message.created)));
+                    break;
+                }
+                Body::Assistant(_) => {
+                    phase = RunPhase::Running;
+                }
+                Body::OverflowCompaction => {
+                    phase = RunPhase::AfterOverflow;
+                }
+                Body::SummaryInRun { .. } => {
+                    phase = match phase {
+                        RunPhase::AfterOverflow => RunPhase::ExpectReplay,
+                        RunPhase::BeforePrompt => RunPhase::BeforePrompt,
+                        RunPhase::Running | RunPhase::ExpectReplay => RunPhase::Running,
+                    };
+                }
+                Body::Quiet => {
+                    if matches!(phase, RunPhase::AfterOverflow | RunPhase::ExpectReplay) {
+                        phase = RunPhase::Running;
+                    }
+                }
+                Body::Report
+                | Body::ModelSwitched { .. }
+                | Body::Idle(_)
+                | Body::Unknown { .. } => {}
+            }
+        }
+        let run = &messages[start..end];
+        let mut activity = LastActivity::default();
+        for (index, message) in run.iter().enumerate() {
+            let counts = matches!(
+                message.body,
+                Body::User(_)
+                    | Body::Assistant(_)
+                    | Body::OverflowCompaction
+                    | Body::SummaryInRun { .. }
+                    | Body::Report
+            );
+            if !counts {
+                continue;
+            }
+            activity.record_immutable(message.created);
+            match &message.body {
+                Body::SummaryInRun { ended_at } => {
+                    activity.record_immutable(*ended_at);
+                }
+                Body::Assistant(step) => match step.completed_at {
+                    Some(ended_at) => {
+                        activity.record_immutable(ended_at);
+                    }
+                    None => {
+                        let next_step = next_step_after(&run[index + 1..]);
+                        let step_bound = match (bound, next_step) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        if step_bound.is_none_or(|at| message.updated <= at) {
+                            activity.record_updated(message.updated);
+                        }
+                        activity.merge(self.parts_activity(&step.parts, step_bound));
+                    }
+                },
+                _ => {}
+            }
+        }
+        activity
+    }
+}
+
 /// The Subagents that tool calls named, each with when the last such call showed it to be over.
 type Called = BTreeMap<String, Option<i64>>;
 
 /// The records a read of a session holds, in the order their messages were made: its own, and
-/// its Subagents', which only tell that one started or finished. `prompted` is when the last
+/// its Subagents', which only tell that one started or finished. `nested` holds deeper 1.x
+/// Subagents used to tell whether a running `task` call kept working. `prompted` is when the last
 /// prompt in the session or one above it was sent.
-pub(super) fn records(
-    own: &SessionMessages<'_>,
-    subagents: &[SessionMessages<'_>],
+pub(super) fn records<'a>(
+    own: &'a SessionMessages<'a>,
+    subagents: &'a [SessionMessages<'a>],
+    nested: &'a BTreeMap<&'a str, Vec<Message>>,
     prompted: Option<i64>,
 ) -> Vec<Record> {
     let session = own.session;
@@ -289,12 +511,28 @@ pub(super) fn records(
         .parent_id
         .is_some()
         .then(|| SubagentScope::new(&session.id));
+    let subagent_messages: BTreeMap<&str, &[Message]> = if session.is_v1 && scope.is_none() {
+        subagents
+            .iter()
+            .filter(|child| child.session.is_v1)
+            .map(|child| (child.session.id.as_str(), child.messages.as_slice()))
+            .chain(
+                nested
+                    .iter()
+                    .map(|(&id, messages)| (id, messages.as_slice())),
+            )
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let empty_subagents = BTreeMap::new();
     let mut called = Called::new();
     let teller = Teller {
         source: own,
         telling: Telling::Read,
         scope: scope.clone(),
         children: subagents.iter().map(|child| child.session).collect(),
+        subagent_messages: &subagent_messages,
         unstarted: false,
         may_go_on: own.being_written,
     };
@@ -310,6 +548,7 @@ pub(super) fn records(
             },
             scope: Some(subagent.clone()),
             children: Vec::new(),
+            subagent_messages: &empty_subagents,
             unstarted: !called.contains_key(&source.session.id),
             may_go_on: source.being_written,
         };
@@ -359,6 +598,9 @@ struct Teller<'a> {
     /// The scope of its events: its own session id, if it is a Subagent's.
     scope: Option<SubagentScope>,
     children: Vec<&'a Session>,
+    /// Messages of 1.x Subagents (direct and nested) for checking whether a killed `task` call
+    /// kept working.
+    subagent_messages: &'a BTreeMap<&'a str, &'a [Message]>,
     /// Whether it is a Subagent whose start no tool call told.
     unstarted: bool,
     /// Whether opencode can still go on with the messages being told: it is adding to the session,
@@ -410,9 +652,10 @@ impl Teller<'_> {
         records: &mut VecDeque<Record>,
     ) {
         let mut open = false;
-        // The running Turn's last step, when 1.x last wrote it, and the last text it wrote.
+        // The running Turn's last step, when 1.x was last seen working in it (or a running
+        // `task` call's Subagent tree), and the last text it wrote.
         let mut last_step = None;
-        let mut last_step_written = None;
+        let mut last_step_activity = LastActivity::default();
         let mut last_text = None;
         for (index, message) in messages.iter().enumerate() {
             let mut told = Told {
@@ -437,7 +680,7 @@ impl Teller<'_> {
             if is_in_turn(&message.body) && !open {
                 open = true;
                 last_step = None;
-                last_step_written = None;
+                last_step_activity = LastActivity::default();
                 last_text = None;
                 // A Subagent has no Turns.
                 if self.scope.is_none() {
@@ -446,16 +689,8 @@ impl Teller<'_> {
                     });
                 }
             }
-            let next_step = messages[index + 1..]
-                .iter()
-                // A compaction's summary step is one that opencode made too.
-                .find(|message| {
-                    matches!(
-                        message.body,
-                        Body::Assistant(_) | Body::CompactionEnd { .. }
-                    )
-                })
-                .map(|message| message.created);
+            // A compaction's summary step is one that opencode made too.
+            let next_step = next_step_after(&messages[index + 1..]);
             let abandoned = matches!(&message.body, Body::Assistant(step)
                 if self.is_abandoned(step, next_step));
             let mut ended = None;
@@ -466,7 +701,15 @@ impl Teller<'_> {
                 }),
                 Body::Assistant(step) => {
                     last_step = Some(step);
-                    last_step_written = self.last_written(message, next_step);
+                    last_step_activity = LastActivity::default();
+                    if let Some(updated) = self.last_written(message, next_step) {
+                        last_step_activity.record_updated(updated);
+                    }
+                    if self.source.session.is_v1 && self.is_abandoned(step, next_step) {
+                        let mut walk =
+                            SubagentWalk::new(&self.source.session.id, self.subagent_messages);
+                        last_step_activity.merge(walk.parts_activity(&step.parts, next_step));
+                    }
                     for (number, part) in step.parts.iter().enumerate() {
                         match part {
                             Part::Text(text) if !text.is_empty() => {
@@ -526,6 +769,7 @@ impl Teller<'_> {
                 Body::Report
                 | Body::Subtask
                 | Body::OverflowCompaction
+                | Body::ManualCompaction
                 | Body::SummaryInRun { .. }
                 | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
@@ -543,7 +787,8 @@ impl Teller<'_> {
             }
             // A Turn without a marker ends where the model answered, or opencode died, and the user
             // spoke next. A 1.x step that opencode died in shows that it still worked when it was
-            // last written, so a prompt from before then waits in its Turn. A Subagent's report that woke opencode after the model answered starts a
+            // last written, or when a running `task` call's Subagent tree wrote messages for that
+            // call, so a prompt from before then waits in its Turn. A Subagent's report that woke opencode after the model answered starts a
             // Turn of its own, while one that came during a step says nothing about where the Turn
             // ends, unless the step failed or was aborted, which ends its run, and the next one
             // answers the report. A prompt that 1.x got while it wrote an answer joins that run,
@@ -577,11 +822,11 @@ impl Teller<'_> {
                 let next_in_turn = later.find(|message| !matches!(message.body, Body::Report));
                 // Whether opencode died during the last step, with no sign that it still worked when
                 // the next message came. A fork and `opencode import` write every row again in
-                // message order, so the next message's row is then no older than the step's.
+                // message order, so the next message's row is then no older than the step's (while
+                // a Subagent message's `time_created` is unchanged).
                 let died_before_next = next_in_turn.is_some_and(|next| {
                     last_step.is_some_and(|step| self.is_abandoned(step, next_step))
-                        && last_step_written
-                            .is_none_or(|written| next.created.max(next.updated) >= written)
+                        && !last_step_activity.after(next)
                 });
                 // When the last step ended, if it stopped a 1.x run that prompts can join. For
                 // an imported step without 1.x's row, that is when its call was turned down.
@@ -623,17 +868,16 @@ impl Teller<'_> {
                                 }
                             }
                         }
-                        // The import writes no marker, so one after an imported answer or a step
-                        // that stopped opencode, or after a prompt that joined such a run, is from
-                        // a later run of 2.x's that added no prompt or step, such as a manual
-                        // compaction.
+                        // The import writes no marker, so one after an imported message or a step
+                        // that stopped opencode, or after a prompt that went unanswered in such a
+                        // run, is from a later run of 2.x's that added no prompt or step, such as
+                        // a manual compaction.
                         Some(next) if matches!(next.body, Body::Idle(_)) => {
                             let imported_stop = matches!(&message.body,
                                 Body::Assistant(step) if step.imported_stop_at().is_some());
-                            // 1.x's row tells an imported answer from 2.x's own, which its marker
+                            // 1.x's row tells an imported message from 2.x's own, which its marker
                             // ends.
-                            let imported_answer = answer.is_some_and(|step| step.v1_end.is_some());
-                            joined.is_some() || unanswered || imported_stop || imported_answer
+                            message.by_v1 || unanswered || imported_stop
                         }
                         Some(_) => false,
                         None => {

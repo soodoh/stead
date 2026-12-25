@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/motion.rs
+---
+" ≡ stead / Fix the build                         i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"   Wait for exit                                            "
+"     Race left: none                                        "
+"     Extra time: up to 5s                                   "
+"     Where I tried it: here and in CI                       "
+"     Notes: Needs the exit event, which we already have     "
+"                                                            "
+"   Sweep afterwards                                         "
+"     Race left: short                                       "
+"     Extra time: none                                       "
+"     Where I tried it: no                                   "
+"     Notes: Leaves the directory visible until the next     "
+"     sweep                                                  "
+"                                                            "
+" ⠼ Working · 4s                                             "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+" connected · ⠼ working                     C-c C-c interrupt"
+" stead  ● local  1/1   1 󰍪                          F1 keys "

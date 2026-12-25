@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use stead_harness::catalogue::Harness;
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, StateFile};
 use stead_harness::{
-    Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec, NativeSessionId,
+    Anchor, Capability, Command, CommandBody, CommandId, LaunchError, LaunchSpec, NativeSessionId,
 };
 use stead_holder::client::{HolderSpawnRequest, SpawnSpec, spawn_detached};
 use stead_holder::paths::{HolderId, HolderPaths};
@@ -23,6 +23,17 @@ use crate::database::{outbox, thread_log, threads, untested_notices};
 use crate::profile::{ContinuationKey, Profiles};
 use crate::{handoff, random};
 
+/// How many times `launch` immediately re-prepares when concurrent catch-up or a Handoff changes
+/// the current session between `prepare` and claiming the process slot.
+const MAX_PREPARE_RETRIES: usize = 4;
+
+/// Whether the launch transaction claimed the process slot for the prepared session.
+enum Claim {
+    Claimed,
+    Aborted,
+    Retry,
+}
+
 /// Starts a process for a Thread's current Harness session: a new session until the Harness
 /// has started a Turn in it, and from then on a resumed one. A session that this process can't
 /// resume goes on in another one, with a Handoff.
@@ -33,73 +44,126 @@ use crate::{handoff, random};
 pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>, Error> {
     // To the next Steady, a holder that is registered but not started yet would be lost.
     let _launching = context.upgrader.hold_off();
-    let now = (context.clock)();
-    let holder_id = HolderId::new(random::ulid(now)?.to_string())?;
-    let paths = HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
-    let Prepared {
-        adapter,
-        spawn,
-        native_id,
-        continuation_key,
-        runs_with,
-        opening: bodies,
-        profile_slug,
-        harness,
-    } = match prepare(context, thread_id, &holder_id)? {
-        Ok(prepared) => prepared,
-        Err(problem) => return give_up(context, thread_id, None, &*problem),
-    };
-    let tested_versions = adapter.tested_versions();
-    let mut process = Process::new(holder_id.clone(), paths.socket.clone(), adapter, 0);
-
-    // What the adapter opens with is in the outbox before the holder exists, so whichever
-    // Steady connects to the holder sends it.
-    let mut opening = Vec::new();
-    for body in bodies {
-        let id = CommandId::new(random::ulid(now)?.to_string());
-        opening.push(Command::new(id, body));
-    }
-    let opening = process.digest(Vec::new(), opening, now)?;
-    let holder = Holder {
-        id: holder_id.clone(),
-        kind: HolderKind::Pipe,
-        thread_id: thread_id.clone(),
-        paths: paths.clone(),
-        pid: None,
-        protocol_version: None,
-        state: HolderState::Spawning,
-        cursor: 0,
-    };
     let database = &context.database;
-    let launched = database.write({
-        let thread_id = thread_id.clone();
-        let session_process = SessionProcess {
-            holder_id: holder_id.clone(),
-            adapter_state: opening.adapter_state,
-            runs_with: Some(runs_with),
+    let mut attempt = 0;
+    let (now, holder_id, paths, spawn, tested_versions, profile_slug, harness, process) = loop {
+        let now = (context.clock)();
+        let holder_id = HolderId::new(random::ulid(now)?.to_string())?;
+        let paths =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
+        let Prepared {
+            adapter,
+            spawn,
+            native_id,
+            continuation_key,
+            runs_with,
+            opening: bodies,
+            profile_slug,
+            harness,
+            expected_session,
+        } = match prepare(context, thread_id, &holder_id)? {
+            Ok(prepared) => prepared,
+            Err(problem) => return give_up(context, thread_id, None, &*problem),
         };
-        move |tx| {
-            if threads::get(tx, &thread_id)?.is_none() {
-                return Ok(false);
-            }
-            holders::insert(tx, &holder)?;
-            harness_sessions::start_process(
-                tx,
-                &thread_id,
-                native_id.as_ref(),
-                &continuation_key,
-                &session_process,
-            )?;
-            for input in &opening.inputs {
-                outbox::record_input(tx, &thread_id, input)?;
-            }
-            ingest::record_events(tx, &thread_id, &opening.events, opening.saves_session, now)?;
-            Ok(true)
+        let tested_versions = adapter.tested_versions();
+        let mut process = Process::new(holder_id.clone(), paths.socket.clone(), adapter, 0);
+
+        // What the adapter opens with is in the outbox before the holder exists, so whichever
+        // Steady connects to the holder sends it.
+        let changes = bodies.clone();
+        let mut opening = Vec::new();
+        for body in bodies {
+            let id = CommandId::new(random::ulid(now)?.to_string());
+            opening.push(Command::new(id, body));
         }
-    })?;
-    if !launched {
-        return Ok(None);
-    }
+        let opening = process.digest(Vec::new(), opening, now)?;
+        let holder = Holder {
+            id: holder_id.clone(),
+            kind: HolderKind::Pipe,
+            thread_id: thread_id.clone(),
+            paths: paths.clone(),
+            pid: None,
+            protocol_version: None,
+            state: HolderState::Spawning,
+            cursor: 0,
+        };
+        let current_profiles = context.profiles.current();
+        let claimed = database.write({
+            let thread_id = thread_id.clone();
+            let session_process = SessionProcess {
+                holder_id: holder_id.clone(),
+                adapter_state: opening.adapter_state,
+                runs_with: Some(runs_with),
+                stale: false,
+            };
+            move |tx| {
+                if threads::get(tx, &thread_id)?.is_none() {
+                    return Ok(Claim::Aborted);
+                }
+                let current = harness_sessions::current(tx, &thread_id)?;
+                if current.process.is_some() {
+                    return Ok(Claim::Aborted);
+                }
+                if current.index != expected_session.index
+                    || current.native_id != expected_session.native_id
+                    || current.last_anchor != expected_session.last_anchor
+                    || current.pending_rewind != expected_session.pending_rewind
+                {
+                    return Ok(Claim::Retry);
+                }
+                holders::insert(tx, &holder)?;
+                harness_sessions::start_process(
+                    tx,
+                    &thread_id,
+                    native_id.as_ref(),
+                    &continuation_key,
+                    &session_process,
+                )?;
+                harness_sessions::update_mapping(tx, &thread_id, |mapping| {
+                    changes
+                        .iter()
+                        .for_each(|change| mapping.expect_change(change));
+                })?;
+                for input in &opening.inputs {
+                    outbox::record_input(tx, &thread_id, input)?;
+                }
+                ingest::record_events(
+                    tx,
+                    &thread_id,
+                    &opening.events,
+                    opening.saves_session,
+                    &current_profiles,
+                    now,
+                )?;
+                crate::threads::index::publish(tx, &thread_id, &current_profiles, now)?;
+                Ok(Claim::Claimed)
+            }
+        })?;
+        match claimed {
+            Claim::Claimed => {
+                break (
+                    now,
+                    holder_id,
+                    paths,
+                    spawn,
+                    tested_versions,
+                    profile_slug,
+                    harness,
+                    process,
+                );
+            }
+            Claim::Aborted => return Ok(None),
+            Claim::Retry => {
+                attempt += 1;
+                if attempt >= MAX_PREPARE_RETRIES {
+                    return Err(io::Error::other(
+                        "Harness session changed repeatedly while preparing launch",
+                    )
+                    .into());
+                }
+            }
+        }
+    };
 
     let steady = &context.steady_binary;
     let request = HolderSpawnRequest::new(steady, holder_id.clone(), paths, spawn);
@@ -107,12 +171,20 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         Ok(spawned) => {
             tracing::info!(%thread_id, %holder_id, pid = spawned.pid, "started a Harness");
             let thread_id = thread_id.clone();
+            let current_profiles = context.profiles.current();
             database.write(move |tx| {
                 holders::started(tx, &holder_id, spawned.pid)?;
                 if let Some(notice) =
                     untested_notices::take(tx, &profile_slug, harness, &tested_versions)?
                 {
-                    ingest::record_events(tx, &thread_id, &[notice], false, now)?;
+                    ingest::record_events(
+                        tx,
+                        &thread_id,
+                        &[notice],
+                        false,
+                        &current_profiles,
+                        now,
+                    )?;
                 }
                 Ok(())
             })?;
@@ -135,6 +207,15 @@ fn give_up(
     Ok(None)
 }
 
+/// The session state `prepare` built this launch against, re-verified inside `launch`'s write
+/// transaction before claiming the process slot.
+struct ExpectedSession {
+    index: u32,
+    native_id: Option<NativeSessionId>,
+    last_anchor: Option<Anchor>,
+    pending_rewind: Option<Anchor>,
+}
+
 /// What a launch needs.
 struct Prepared {
     adapter: HarnessAdapter,
@@ -147,6 +228,7 @@ struct Prepared {
     opening: Vec<CommandBody>,
     profile_slug: String,
     harness: &'static Harness,
+    expected_session: ExpectedSession,
 }
 
 /// Works out how to launch a Thread's Harness. The inner error is why it can't be, for the user.
@@ -188,6 +270,16 @@ fn prepare(
         })?;
     }
     let protocol = profile.harness.protocol;
+    let expected_session = ExpectedSession {
+        index: session.index,
+        native_id: session.native_id.clone(),
+        last_anchor: session.last_anchor.clone(),
+        pending_rewind: session.pending_rewind.clone(),
+    };
+    let pending_rewind = match (&session.native_id, session.resumable) {
+        (Some(_), true) => session.pending_rewind.clone(),
+        _ => None,
+    };
     let session = match session.native_id {
         Some(session_id) if session.resumable => HeadlessSession::Resume { session_id },
         // The Harness may have kept the id of a session it never started a Turn in, and
@@ -199,8 +291,11 @@ fn prepare(
     let build = || -> Result<(HarnessAdapter, SpawnSpec, Vec<CommandBody>), Error> {
         let cwd = PathBuf::from(&thread.cwd);
         let access_level = adapter::access_level(thread.access_level);
-        let adapter =
+        let mut adapter =
             HarnessAdapter::new(protocol, &cwd, &session)?.for_process(holder_id, access_level);
+        if let Some(anchor) = pending_rewind {
+            adapter = adapter.with_pending_rewind(anchor);
+        }
         let capabilities = adapter.static_capabilities();
         let at_launch = adapter.launch_settings();
         if thread.plan_mode && !capabilities.supports(Capability::PlanMode) {
@@ -245,6 +340,7 @@ fn prepare(
         opening,
         profile_slug: profile.slug,
         harness: profile.harness,
+        expected_session,
     }))
 }
 

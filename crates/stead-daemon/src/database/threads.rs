@@ -4,12 +4,23 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
 use stead_protocol::project::ProjectId;
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::{THREAD_RECORD_KIND, Thread, ThreadState};
 use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, environment_index, json};
+use super::{WriteTx, environment_index, get_timestamp, json};
+
+/// A Thread together with the Steady-side metadata carried in its Environment index record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadMetadata {
+    /// The Thread itself.
+    pub thread: Thread,
+    /// When the owner last acted in it, as [`touch_activity`] recorded.
+    pub owner_activity_at: Option<Timestamp>,
+    /// When a usage limit resets, while the Thread is `waiting_for_reset`.
+    pub resets_at: Option<Timestamp>,
+}
 
 /// Selects the columns that [`decode`] reads.
 macro_rules! select {
@@ -23,12 +34,14 @@ macro_rules! select {
     };
 }
 
-/// Adds a Thread with an empty log. It fails when there is already one with its id.
+/// Adds a Thread with an empty log. It fails when there is already one with its id. A title it
+/// has already is one that the user chose.
 pub fn create(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO threads
-         (id, project_id, cwd, title, state, profile, model, effort, access_level, plan_mode, parent)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         (id, project_id, cwd, title, state, profile, model, effort, access_level, plan_mode,
+          parent, title_user_set)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?
     .execute(params![
         thread.id.as_str(),
@@ -42,6 +55,7 @@ pub fn create(tx: &mut WriteTx<'_>, thread: &Thread) -> rusqlite::Result<()> {
         json::encode(&thread.access_level)?,
         thread.plan_mode,
         json::encode_optional(thread.parent.as_deref())?,
+        thread.title.is_some(),
     ])?;
     Ok(())
 }
@@ -60,6 +74,88 @@ pub fn get(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<Op
         .prepare_cached(select!("WHERE id = ?1"))?
         .query_row([thread_id.as_str()], decode)
         .optional()
+}
+
+/// The Thread together with its Steady-side metadata, if there is one.
+pub fn metadata(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<ThreadMetadata>> {
+    connection
+        .prepare_cached(
+            "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
+                 plan_mode, parent, owner_activity_at, resets_at
+             FROM threads WHERE id = ?1",
+        )?
+        .query_row([thread_id.as_str()], |row| {
+            Ok(ThreadMetadata {
+                thread: decode(row)?,
+                owner_activity_at: get_optional_timestamp(row, 11)?,
+                resets_at: get_optional_timestamp(row, 12)?,
+            })
+        })
+        .optional()
+}
+
+/// The ids of every Thread, oldest first.
+pub fn all_ids(connection: &Connection) -> rusqlite::Result<Vec<ThreadId>> {
+    connection
+        .prepare_cached("SELECT id FROM threads ORDER BY position")?
+        .query_map([], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
+        .collect()
+}
+
+/// The ids of every Thread under `profile`, oldest first.
+pub fn ids_by_profile(connection: &Connection, profile: &str) -> rusqlite::Result<Vec<ThreadId>> {
+    connection
+        .prepare_cached("SELECT id FROM threads WHERE profile = ?1 ORDER BY position")?
+        .query_map([profile], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?
+        .collect()
+}
+
+/// Sets a Thread's title from a Harness `title_changed` event, unless the user already set it.
+/// Returns whether the title changed.
+pub fn set_title_from_harness(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    title: &str,
+) -> rusqlite::Result<bool> {
+    let updated = tx
+        .prepare_cached(
+            "UPDATE threads SET title = ?2
+             WHERE id = ?1 AND title_user_set = 0 AND (title IS NULL OR title <> ?2)",
+        )?
+        .execute([thread_id.as_str(), title])?;
+    Ok(updated > 0)
+}
+
+/// Records or clears when a usage limit resets for a Thread.
+pub fn set_resets_at(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    resets_at: Option<Timestamp>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET resets_at = ?2 WHERE id = ?1")?
+        .execute(params![
+            thread_id.as_str(),
+            resets_at.map(Timestamp::unix_millis)
+        ])?;
+    Ok(())
+}
+
+/// Records that the owner acted in a Thread, or that a Turn that they started ended. A Turn that
+/// the Harness starts by itself never counts.
+pub fn touch_activity(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE threads SET owner_activity_at = max(ifnull(owner_activity_at, ?2), ?2)
+         WHERE id = ?1",
+    )?
+    .execute(params![thread_id.as_str(), now.unix_millis()])?;
+    Ok(())
 }
 
 /// What a Thread is doing, or `None` when there is no such Thread.
@@ -184,35 +280,45 @@ pub fn unlinked(connection: &Connection) -> rusqlite::Result<Vec<(ThreadId, Stri
 }
 
 /// Links a Thread that is in no Project to the one whose repository is at `path`, if there is one.
+/// Returns whether the Thread was linked.
 pub fn link_to_project_at(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     path: &str,
-) -> rusqlite::Result<()> {
-    tx.prepare_cached(
-        "UPDATE threads SET project_id = (SELECT id FROM projects WHERE path = ?2)
-         WHERE id = ?1 AND project_id IS NULL",
-    )?
-    .execute([thread_id.as_str(), path])?;
-    Ok(())
+) -> rusqlite::Result<bool> {
+    let updated = tx
+        .prepare_cached(
+            "UPDATE threads SET project_id = (SELECT id FROM projects WHERE path = ?2)
+             WHERE id = ?1 AND project_id IS NULL
+               AND EXISTS (SELECT 1 FROM projects WHERE path = ?2)",
+        )?
+        .execute([thread_id.as_str(), path])?;
+    Ok(updated > 0)
 }
 
-/// Unlinks every Thread from `project_id` while keeping the Threads themselves intact.
-pub fn unlink_project(tx: &mut WriteTx<'_>, project_id: &ProjectId) -> rusqlite::Result<()> {
-    tx.prepare_cached("UPDATE threads SET project_id = NULL WHERE project_id = ?1")?
-        .execute([project_id.as_str()])?;
-    Ok(())
+/// Unlinks every Thread from `project_id` while keeping the Threads themselves intact, returning
+/// the ids of the Threads whose `project_id` was cleared.
+pub fn unlink_project(
+    tx: &mut WriteTx<'_>,
+    project_id: &ProjectId,
+) -> rusqlite::Result<Vec<ThreadId>> {
+    let affected = ids_by_project(tx, project_id)?;
+    if !affected.is_empty() {
+        tx.prepare_cached("UPDATE threads SET project_id = NULL WHERE project_id = ?1")?
+            .execute([project_id.as_str()])?;
+    }
+    Ok(affected)
 }
 
-/// Permanently deletes a Thread together with its log, outbox, Harness sessions and any `thread`
-/// record in the Environment index. Its holders stay in the registry until the Harness supervisor,
-/// which this tells, has ended them. Returns whether a Thread was deleted.
+/// Permanently deletes a Thread together with its log, open requests, outbox, Harness sessions
+/// and any `thread` record in the Environment index. Its holders stay in the registry until the
+/// Harness supervisor, which this tells, has ended them. Returns whether a Thread was deleted.
 pub fn delete(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
-    for table in ["outbox", "harness_sessions", "thread_log"] {
+    for table in ["open_requests", "outbox", "harness_sessions", "thread_log"] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE thread_id = ?1"))?
             .execute([thread_id.as_str()])?;
     }
@@ -220,10 +326,17 @@ pub fn delete(
         .prepare_cached("DELETE FROM threads WHERE id = ?1")?
         .execute([thread_id.as_str()])?;
     if deleted > 0 {
-        environment_index::delete(tx, "thread", thread_id.as_str(), now)?;
+        environment_index::delete(tx, THREAD_RECORD_KIND, thread_id.as_str(), now)?;
         tx.thread_deleted(thread_id);
     }
     Ok(deleted > 0)
+}
+
+fn get_optional_timestamp(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<Timestamp>> {
+    if row.get_ref(column)?.data_type() == rusqlite::types::Type::Null {
+        return Ok(None);
+    }
+    get_timestamp(row, column).map(Some)
 }
 
 fn decode(row: &Row<'_>) -> rusqlite::Result<Thread> {

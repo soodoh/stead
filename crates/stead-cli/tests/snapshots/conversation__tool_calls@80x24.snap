@@ -2,7 +2,7 @@
 source: crates/stead-cli/tests/conversation.rs
 ---
  ✓ $ cargo test   --workspace
- ● $ ls -la
+ ⠋ $ ls -la
    │ total 0 see https://a.dev
  ✗ $ cargo clippy
  ✓ Edit /work/stead/src/a.rs +2 −1
@@ -13,5 +13,7 @@ source: crates/stead-cli/tests/conversation.rs
  ✓ Read https://b.dev/x
  ✓ Search fn main
  ✓ github · create_issue
- ● docs · search  Search the docs
+ ⠋ docs · search  Search the docs
  ○ Skill  tdd
+
+ ⠋ Working

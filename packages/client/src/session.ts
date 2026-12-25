@@ -392,6 +392,10 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "subagent_stop":
 		case "subagent_background":
 		case "subagent_steer":
+		case "approval_answer":
+		case "question_answer":
+		case "question_dismiss":
+		case "background_work_stop":
 		case "settings_edit":
 		case "settings_replace":
 		case "secret_set":

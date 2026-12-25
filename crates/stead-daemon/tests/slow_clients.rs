@@ -4,7 +4,7 @@
 mod common;
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +29,20 @@ use stead_protocol::{ControlFrame, Timestamp};
 /// For the clients that are only slow, which a busy machine must not turn into dead ones.
 const NEVER: Duration = Duration::from_secs(3600);
 
+/// Sets `stream`'s read timeout, ignoring macOS's `EINVAL` once the peer has closed the
+/// socket (even with unread bytes still buffered). Zero-duration timeouts and other I/O
+/// errors still fail.
+fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while propagating zero-duration and other errors"
+    )]
+    match stream.set_read_timeout(timeout) {
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
 /// A connection past the handshake, on which the client does only what the test says.
 struct ByHand {
     stream: UnixStream,
@@ -38,7 +52,7 @@ struct ByHand {
 impl ByHand {
     fn connect(home: &Home) -> Self {
         let stream = UnixStream::connect(home.paths().socket()).unwrap();
-        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        set_read_timeout(&stream, Some(PATIENCE)).unwrap();
         let mut client = Self {
             stream,
             decoder: length_prefixed::Decoder::new(),
@@ -331,4 +345,20 @@ fn a_client_that_closes_its_sending_side_still_gets_its_answers() {
         );
     }
     assert_eq!(client.receive(), None);
+}
+
+#[test]
+fn set_read_timeout_rejects_zero_and_drains_a_closed_socket() {
+    let (mut stream, mut peer) = UnixStream::pair().unwrap();
+    let err = set_read_timeout(&stream, Some(Duration::ZERO)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.raw_os_error(), None);
+
+    peer.write_all(b"buffered").unwrap();
+    drop(peer);
+
+    set_read_timeout(&stream, Some(PATIENCE)).unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"buffered");
 }

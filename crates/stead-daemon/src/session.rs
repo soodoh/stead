@@ -23,7 +23,9 @@ use stead_protocol::stream::Cursor;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
 use stead_protocol::thread_log::{Entry, Items, ThreadId};
 
+use crate::connections::Clock;
 use crate::database::{Database, WriteTx, dedupe, environment_index, thread_log};
+use crate::harnesses::catch_up;
 use crate::profile::{ProfileSource, Profiles};
 use crate::projects::{self, ProjectContext};
 use crate::settings::files::SettingsFiles;
@@ -83,7 +85,7 @@ impl Requests for SteadyRequests {
     fn apply(
         &self,
         tx: &mut WriteTx<'_>,
-        _: Principal,
+        principal: Principal,
         body: RequestBody,
         profiles: &Profiles,
         repo: Option<&str>,
@@ -107,12 +109,49 @@ impl Requests for SteadyRequests {
                 threads::set_options(tx, &thread_id, options, profiles, now)
             }
             RequestBody::ThreadFreshSession { thread_id } => {
-                threads::start_fresh_session(tx, &thread_id, now)
+                threads::start_fresh_session(tx, &thread_id, profiles, now)
             }
-            RequestBody::ThreadSend { thread_id, text } => threads::send(tx, &thread_id, text, now),
+            RequestBody::ThreadSend { thread_id, text } => {
+                threads::send(tx, &thread_id, text, profiles, now)
+            }
             RequestBody::ThreadInterrupt { thread_id } => threads::interrupt(tx, &thread_id, now),
             RequestBody::ThreadMarkRead { thread_id, seq } => {
                 threads::mark_read(tx, &thread_id, seq)
+            }
+            RequestBody::ApprovalAnswer {
+                thread_id,
+                request_id,
+                option_id,
+                message,
+            } => threads::answer_approval(
+                tx, principal, &thread_id, request_id, option_id, message, profiles, now,
+            ),
+            RequestBody::QuestionAnswer {
+                thread_id,
+                request_id,
+                answers,
+            } => threads::answer_question(
+                tx, principal, &thread_id, request_id, answers, profiles, now,
+            ),
+            RequestBody::QuestionDismiss {
+                thread_id,
+                request_id,
+            } => threads::dismiss_question(tx, principal, &thread_id, request_id, profiles, now),
+            RequestBody::SubagentStop {
+                thread_id,
+                subagent_id,
+            } => threads::stop_subagent(tx, &thread_id, &subagent_id, now),
+            RequestBody::SubagentBackground {
+                thread_id,
+                subagent_id,
+            } => threads::background_subagent(tx, &thread_id, &subagent_id, now),
+            RequestBody::SubagentSteer {
+                thread_id,
+                subagent_id,
+                text,
+            } => threads::steer_subagent(tx, &thread_id, &subagent_id, text, profiles, now),
+            RequestBody::BackgroundWorkStop { thread_id, work_id } => {
+                threads::stop_background_work(tx, &thread_id, &work_id, now)
             }
             _ => Ok(unknown_request()),
         }
@@ -237,6 +276,8 @@ impl BegunRequests {
 pub struct SteadyCore {
     /// The database.
     pub database: Arc<Database>,
+    /// Tells the time.
+    pub clock: Clock,
     /// The requests Steady answers.
     pub requests: Arc<dyn Requests>,
     /// `steady.toml` and the secret store.
@@ -345,6 +386,22 @@ impl RequestHandler for SteadyCore {
             let outcome = self.upgrader.restart(&self.database, target, key, now);
             return self.failure.check(outcome).unwrap_or_else(unsent_outcome);
         }
+        // Check for external writes before accepting a Turn so imported external Turns precede the
+        // new user message in the Thread log and any stale headless process is replaced first.
+        if refusal.is_none()
+            && let RequestBody::ThreadSend { thread_id, .. } = &body
+            && self
+                .failure
+                .check(catch_up::check_thread(
+                    &self.database,
+                    &self.profiles,
+                    &self.clock,
+                    thread_id,
+                ))
+                .is_none()
+        {
+            return unsent_outcome();
+        }
         let outcome = self.database.write(move |tx| {
             dedupe::once(tx, &key, now, |tx| match refusal {
                 Some(error) => Ok(Outcome::Error(error)),
@@ -380,19 +437,21 @@ impl SteadyCore {
         }
         let renamed = renamed_profiles(&body);
         let outcome = settings_requests::change(&files, body);
+        if let Outcome::Result(ResponseBody::SettingsWritten { .. }) = &outcome {
+            // The client's next request can already be about a profile that it has just made,
+            // and republishing renamed Threads below needs the new profile's Harness.
+            self.profiles.settings.catch_up_locked(&files);
+        }
+        let current_profiles = self.profiles.current();
         let recorded = outcome.clone();
         self.database.write(move |tx| {
             if let Outcome::Result(_) = &recorded {
                 for (from, to) in &renamed {
-                    threads::rename_profile(tx, from, to)?;
+                    threads::rename_profile(tx, from, to, &current_profiles, now)?;
                 }
             }
             dedupe::record(tx, &key, now, &recorded)
         })?;
-        if let Outcome::Result(ResponseBody::SettingsWritten { .. }) = &outcome {
-            // The client's next request can already be about a profile that it has just made.
-            self.profiles.settings.catch_up_locked(&files);
-        }
         Ok(outcome)
     }
 
@@ -454,6 +513,12 @@ impl TerminalSource for SteadyCore {
 
 impl ThreadLogSource for SteadyCore {
     fn thread_log_head(&mut self, thread_id: &ThreadId) -> Option<ThreadLogHead> {
+        self.failure.check(catch_up::check_thread(
+            &self.database,
+            &self.profiles,
+            &self.clock,
+            thread_id,
+        ))?;
         let last_seq = self.read(|connection| thread_log::last_seq(connection, thread_id))?;
         Some(ThreadLogHead {
             cursor: self.cursor(last_seq),

@@ -364,7 +364,12 @@ impl Recovery for Steady {
     fn resume(&mut self) -> io::Result<()> {
         let database = self.database.as_ref().expect("the database is open");
         let harnesses = self.harnesses.as_ref().expect("the holders are recovered");
-        harnesses.resume(database).map_err(io::Error::other)
+        harnesses.resume(database).map_err(io::Error::other)?;
+        let profiles = self.profiles().current();
+        let now = (self.options.clock)();
+        database
+            .write(move |tx| crate::threads::index::publish_all(tx, &profiles, now))
+            .map_err(io::Error::other)
     }
 
     fn accept(&mut self) -> io::Result<()> {

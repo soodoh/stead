@@ -8,6 +8,7 @@ use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId};
 
 use super::{WriteTx, environment_index, threads};
+use crate::profile::Profiles;
 
 /// Selects the columns that [`decode`] reads.
 macro_rules! select {
@@ -159,19 +160,24 @@ pub fn update_presence(
 }
 
 /// Removes a Project from the database and the Environment index, unlinking any Threads that
-/// belonged to it. Returns whether a Project was removed.
+/// belonged to it and republishing their `thread` Environment index records. Returns whether a
+/// Project was removed.
 pub fn remove(
     tx: &mut WriteTx<'_>,
     project_id: &ProjectId,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
-    threads::unlink_project(tx, project_id)?;
+    let unlinked = threads::unlink_project(tx, project_id)?;
     let deleted = tx
         .prepare_cached("DELETE FROM projects WHERE id = ?1")?
         .execute([project_id.as_str()])?;
     if deleted > 0 {
         environment_index::delete(tx, PROJECT_RECORD_KIND, project_id.as_str(), now)?;
         paths_changed(tx)?;
+    }
+    for thread_id in &unlinked {
+        crate::threads::index::publish(tx, thread_id, profiles, now)?;
     }
     Ok(deleted > 0)
 }

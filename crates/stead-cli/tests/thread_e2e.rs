@@ -118,6 +118,7 @@ fn new_send_wait_and_show_run_a_whole_turn_on_an_auto_started_steady() {
             "turn_started",
             "reasoning",
             "assistant_message",
+            "context_usage",
             "turn_finished"
         ]
     );
