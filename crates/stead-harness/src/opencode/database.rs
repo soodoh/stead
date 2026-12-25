@@ -103,13 +103,13 @@ struct CompactionRequest {
 }
 
 impl V1Message {
-    fn new(id: String, created: i64, data: &Value, parts: &[(i64, Value)]) -> Self {
+    fn new(id: String, created: i64, data: &Value, parts: &[PartRow<Value>]) -> Self {
         let kind = if data["role"] == "user" {
-            let request = parts.iter().find(|(_, part)| part["type"] == "compaction");
+            let request = parts.iter().find(|part| part.data["type"] == "compaction");
             V1Kind::User {
-                request: request.map(|(_, part)| CompactionRequest {
-                    is_asked: part["auto"] == false,
-                    tail_start: part["tail_start_id"].as_str().map(str::to_owned),
+                request: request.map(|part| CompactionRequest {
+                    is_asked: part.data["auto"] == false,
+                    tail_start: part.data["tail_start_id"].as_str().map(str::to_owned),
                 }),
             }
         } else {
@@ -216,7 +216,7 @@ struct AskedSummary {
     parent: String,
     asked_at: i64,
     data: Value,
-    parts: Vec<(i64, Value)>,
+    parts: Vec<PartRow<Value>>,
 }
 
 struct AskedSummaryMeta {
@@ -299,10 +299,10 @@ fn went_on_to_answer(
         .is_some_and(|(index, last)| last.request().is_none() || index < summary_index)
 }
 
-/// One part row's creation time and raw JSON.
-struct PartRow {
+/// One part row's creation time and payload (raw JSON before decoding, `Value` after).
+struct PartRow<T = String> {
     created: i64,
-    data: String,
+    data: T,
 }
 
 /// The parts of one message: when the last of them changed, and each one's row.
@@ -335,6 +335,9 @@ pub(super) enum Body {
     /// What 1.x writes to compact a session after a step overflowed the model's context, before
     /// its run goes on. It has no event.
     OverflowCompaction,
+    /// A 1.x compaction request that the user asked for (`auto: false`) with no text or files.
+    /// It has no event and ends an earlier Subagent `task` call's run.
+    ManualCompaction,
     /// The summary step of a 1.x compaction that the user asked for, where a run that had a Turn
     /// going ended: one that took the request while it was still going, or that leaves a prompt or
     /// report unanswered, as one does that redoes the compaction for it. A run can also go on to a
@@ -869,7 +872,12 @@ impl<'a> Database<'a> {
             }
             let parts = parts
                 .into_iter()
-                .map(|part| Ok((part.created, json(&part.data)?)))
+                .map(|part| {
+                    Ok(PartRow {
+                        created: part.created,
+                        data: json(&part.data)?,
+                    })
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let (seq, body) = match kind {
                 Some(kind) => {
@@ -913,7 +921,7 @@ impl<'a> Database<'a> {
                             },
                         }
                     } else {
-                        let parts = parts.into_iter().map(|(_, data)| data).collect();
+                        let parts = parts.into_iter().map(|part| part.data).collect();
                         v2_body(kind, data, parts, v1_row.as_ref())
                     };
                     (seq, body)
@@ -2064,7 +2072,7 @@ impl From<V1Error> for Failure {
     }
 }
 
-fn v1_body(data: Value, parts: Vec<(i64, Value)>) -> Body {
+fn v1_body(data: Value, parts: Vec<PartRow<Value>>) -> Body {
     #[derive(Deserialize)]
     struct Step {
         finish: Option<String>,
@@ -2081,7 +2089,9 @@ fn v1_body(data: Value, parts: Vec<(i64, Value)>) -> Body {
             let mut is_report = false;
             let mut is_subtask = false;
             let mut is_overflow = false;
-            for (_, part) in &parts {
+            let mut is_manual_compaction = false;
+            for part in &parts {
+                let part = &part.data;
                 // opencode adds text of its own to a prompt, such as the files it names.
                 let added = part["synthetic"] == true || part["ignored"] == true;
                 match part["type"].as_str() {
@@ -2089,7 +2099,10 @@ fn v1_body(data: Value, parts: Vec<(i64, Value)>) -> Body {
                     Some("file") => files.push(part.clone()),
                     Some("text") if part["synthetic"] == true => is_report |= is_task_report(part),
                     Some("subtask") => is_subtask = true,
-                    Some("compaction") => is_overflow |= part["overflow"] == true,
+                    Some("compaction") => {
+                        is_overflow |= part["overflow"] == true;
+                        is_manual_compaction |= part["auto"] == false;
+                    }
                     _ => {}
                 }
             }
@@ -2097,6 +2110,7 @@ fn v1_body(data: Value, parts: Vec<(i64, Value)>) -> Body {
                 Body::Quiet if is_report => Body::Report,
                 Body::Quiet if is_subtask => Body::Subtask,
                 Body::Quiet if is_overflow => Body::OverflowCompaction,
+                Body::Quiet if is_manual_compaction => Body::ManualCompaction,
                 body => body,
             }
         }
@@ -2114,11 +2128,8 @@ fn v1_body(data: Value, parts: Vec<(i64, Value)>) -> Body {
                 // run ended, or that it still goes on. What it wrote isn't told.
                 let parts = if step.summary { Vec::new() } else { parts };
                 // Looked for before the parts are decoded, which drops it.
-                let by_the_model = parts.iter().any(|(_, part)| part["type"] == "step-start");
-                let parts: Vec<Part> = parts
-                    .into_iter()
-                    .filter_map(|(created, part)| v1_part(created, part))
-                    .collect();
+                let by_the_model = parts.iter().any(|part| part.data["type"] == "step-start");
+                let parts: Vec<Part> = parts.into_iter().filter_map(v1_part).collect();
                 let error = step.error.map(Failure::from);
                 let error = error.or_else(|| interrupted_subtask(step.finish.as_deref(), &parts));
                 let step = Assistant {
@@ -2185,7 +2196,11 @@ fn interrupted_subtask(finish: Option<&str>, parts: &[Part]) -> Option<Failure> 
     })
 }
 
-fn v1_part(created: i64, part: Value) -> Option<Part> {
+fn v1_part(part: PartRow<Value>) -> Option<Part> {
+    let PartRow {
+        created,
+        data: part,
+    } = part;
     #[derive(Deserialize)]
     struct Call {
         tool: String,

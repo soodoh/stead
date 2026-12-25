@@ -1296,6 +1296,245 @@ fn a_1x_task_call_ignores_subagent_messages_from_before_it_started() {
     check_home(&home.reader());
 }
 
+#[test]
+fn a_1x_subagent_overflow_compaction_replay_keeps_the_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let overflowed = json!({
+        "role": "assistant", "parentID": "msg_work",
+        "time": {"created": time + 2, "completed": time + 2},
+    });
+    say_in_1x(&home, &child, "overflowed", time + 2, &overflowed);
+    let ovf_part = json!({"type": "compaction", "auto": true, "overflow": true});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_ovf', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_ovf', 'msg_ovf', '{child}', {}, {}, '{ovf_part}')",
+        time + 3,
+        time + 3,
+        time + 3,
+        time + 3,
+    ));
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+        "time": {"created": time + 4, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "summary", time + 4, &summary);
+    let replay_part = json!({"type": "text", "text": "work"});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_replay', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_replay', 'msg_replay', '{child}', {}, {}, '{replay_part}')",
+        time + 5,
+        time + 5,
+        time + 5,
+        time + 5,
+    ));
+    let after_ovf =
+        json!({"role": "assistant", "parentID": "msg_replay", "time": {"created": time + 7}});
+    say_in_1x(&home, &child, "after_ovf", time + 7, &after_ovf);
+
+    // Move `next` past the summary step so only the post-replay work keeps it in `first`.
+    home.execute(&format!(
+        "UPDATE message SET time_created = {}, time_updated = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {}, time_updated = {} WHERE id = 'prt_next'",
+        time + 6,
+        time + 6,
+        time + 6,
+        time + 6,
+    ));
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    // Once the post-replay assistant step starts, a later direct prompt with the same text does
+    // not count.
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_direct', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_direct', 'msg_direct', '{child}', {}, {}, '{replay_part}')",
+        time + 8,
+        time + 8,
+        time + 8,
+        time + 8,
+    ));
+    let reply =
+        json!({"role": "assistant", "parentID": "msg_direct", "time": {"created": time + 9}});
+    say_in_1x(&home, &child, "reply", time + 9, &reply);
+    say_in_1x(&home, &main, "third", time + 8, &json!({"role": "user"}));
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_direct_manual_compaction_in_subagent_does_not_keep_the_turn_open() {
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let compact_part = json!({"type": "compaction", "auto": false});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_compact', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_compact', 'msg_compact', '{child}', {}, {}, '{compact_part}')",
+        time + 100,
+        time + 100,
+        time + 100,
+        time + 100,
+    ));
+    let failed_summary = json!({
+        "role": "assistant", "parentID": "msg_compact", "summary": true,
+        "error": {"name": "MessageAbortedError", "data": {"message": "Aborted"}},
+        "time": {"created": time + 101, "completed": time + 101},
+    });
+    say_in_1x(&home, &child, "failed_summary", time + 101, &failed_summary);
+
+    let events = home.read(&main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_non_streaming_rows_imported_later_do_not_keep_the_turn_open() {
+    // Parent imported at `time + 1000`, child imported later at `time + 2000`: mutable
+    // `time_updated` on non-streaming child rows must not keep `next` in `first`'s Turn.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    home.execute(&format!(
+        "UPDATE message SET time_updated = {} WHERE session_id = '{main}'; \
+         UPDATE part SET time_updated = {} WHERE session_id = '{main}'; \
+         UPDATE message SET time_updated = {} WHERE session_id = '{child}'; \
+         UPDATE part SET time_updated = {} WHERE session_id = '{child}'",
+        time + 1000,
+        time + 1000,
+        time + 2000,
+        time + 2000,
+    ));
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+
+    home.execute(&format!(
+        "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+        time + 6,
+        time + 6,
+    ));
+    let completed = json!({
+        "role": "assistant", "parentID": "msg_work", "finish": "stop",
+        "time": {"created": time + 2, "completed": time + 2},
+    });
+    say_in_1x(&home, &child, "child_done", time + 2, &completed);
+    let ovf_part = json!({"type": "compaction", "auto": true, "overflow": true});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_ovf', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_ovf', 'msg_ovf', '{child}', {}, {}, '{ovf_part}')",
+        time + 3,
+        time + 2000,
+        time + 3,
+        time + 2000,
+    ));
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+        "time": {"created": time + 4, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "summary", time + 4, &summary);
+    let report = json!({"type": "text", "synthetic": true, "text": "<task id=\"ses_bg\">done"});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_report', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_report', 'msg_report', '{child}', {}, {}, '{report}'); \
+         UPDATE message SET time_updated = {} WHERE session_id = '{child}'; \
+         UPDATE part SET time_updated = {} WHERE session_id = '{child}'",
+        time + 5,
+        time + 2000,
+        time + 5,
+        time + 2000,
+        time + 2000,
+        time + 2000,
+    ));
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first: interrupted | next: open"
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn a_1x_subagent_completed_step_after_prompt_survives_rewritten_updated_times() {
+    // Completed assistant step ending at `time + 4` after `next` at `time + 3`.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    home.execute(&format!(
+        "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+        time + 3,
+        time + 3,
+    ));
+    let completed = json!({
+        "role": "assistant", "parentID": "msg_work", "finish": "stop",
+        "time": {"created": time + 2, "completed": time + 4},
+    });
+    say_in_1x(&home, &child, "child_done", time + 2, &completed);
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    say_in_1x(&home, &main, "third", time + 5, &json!({"role": "user"}));
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+
+    // Compaction summary step ending at `time + 5` after `next` at `time + 4`.
+    let home = Home::recorded(V1);
+    let (main, child) = home.main_and_child();
+    let time = now() - 2 * 60 * 60 * 1000;
+    prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({"prompt": "work"}));
+    say_in_1x(&home, &child, "work", time + 1, &json!({"role": "user"}));
+    let ovf_part = json!({"type": "compaction", "auto": true, "overflow": true});
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_ovf', '{child}', {}, {}, '{{\"role\":\"user\"}}'); \
+         INSERT INTO part VALUES ('prt_ovf', 'msg_ovf', '{child}', {}, {}, '{ovf_part}')",
+        time + 2,
+        time + 2,
+        time + 2,
+        time + 2,
+    ));
+    home.execute(&format!(
+        "UPDATE message SET time_created = {} WHERE id = 'msg_next'; \
+         UPDATE part SET time_created = {} WHERE id = 'prt_next'",
+        time + 4,
+        time + 4,
+    ));
+    let summary = json!({
+        "role": "assistant", "parentID": "msg_ovf", "summary": true, "finish": "stop",
+        "time": {"created": time + 3, "completed": time + 5},
+    });
+    say_in_1x(&home, &child, "summary", time + 3, &summary);
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
+
+    say_in_1x(&home, &main, "third", time + 6, &json!({"role": "user"}));
+    set_1x_updated(&home, time + 1000);
+    assert_eq!(
+        turns_from(&home.read(&main), "first"),
+        "first next: interrupted | third: open"
+    );
+    check_home(&home.reader());
+}
+
 /// How the read of `session` says that Subagents ended, with the scope and anchor of each.
 fn finished(home: &Home, session: &NativeSessionId) -> Vec<(Event, SubagentOutcome)> {
     home.read(session)

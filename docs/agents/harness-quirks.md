@@ -282,7 +282,7 @@ agy speaks ACP v1 only.
 - **Background work:** in 1.x, a prompt sent during a run joins that run. If a step stops opencode first, nothing answers the prompt, and a later report starts a new run. **[docs]** 1.19.6
 - **Background work:** 2.x words its own background reports as `synthetic` rows that begin `<background-result`, not `<task id=`. **[docs]** 2.6.7
 - **Subagents:** in 1.x, a rejected call in a foreground Subagent fails the parent's `task` call, and the parent goes on. A `task` call that opencode was killed in stays `running` for good. **[tested]** 1.19.6
-- **Subagents:** a 1.x `task` call writes the parent's `part` row when it starts the Subagent, not while the Subagent works, so a call left `running` can be older than the Subagent's own messages (`msg_0002` in `killed.jsonl` is 5 ms after the call's `time_updated`). In the recorded 1.19.6 fixtures (`session`, `killed`, `background`, `rejected-subagent`, `command-disposed`, `command-aborted`), `state.time.start` precedes the child's user message, whose text matches `state.input.prompt`. **[tested]** 1.19.6
+- **Subagents:** a 1.x `task` call writes the parent's `part` row when it starts the Subagent, not while the Subagent works (`packages/opencode/src/tool/task.ts`, `ctx.metadata`). **[docs]** 1.19.6. In the recorded 1.19.6 fixtures (`session`, `killed`, `background`, `rejected-subagent`, `command-disposed`, `command-aborted`), `state.time.start` precedes the child's user message, whose text matches `state.input.prompt`, and `msg_0002` in `killed.jsonl` is 5 ms after the call's `time_updated`. **[tested]** 1.19.6
 
 ## Generic ACP
 

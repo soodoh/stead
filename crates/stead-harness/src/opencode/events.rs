@@ -274,14 +274,28 @@ fn outcome_of(step: Option<&Assistant>) -> TurnOutcome {
     }
 }
 
+/// When the next step (or compaction summary step) after the current message was created.
+fn next_step_after(messages: &[Message]) -> Option<i64> {
+    messages
+        .iter()
+        .find(|message| {
+            matches!(
+                message.body,
+                Body::Assistant(_) | Body::CompactionEnd { .. }
+            )
+        })
+        .map(|message| message.created)
+}
+
 /// Evidence of when 1.x was still working during an abandoned step.
 #[derive(Clone, Copy, Default)]
 struct LastActivity {
-    /// Latest `time_created` of a message belonging to a running `task` call's Subagent tree,
-    /// which fork, import and pruning never rewrite.
+    /// Latest immutable timestamp (`time_created`, `step.completed_at`, or `SummaryInRun.ended_at`)
+    /// of a message belonging to a running `task` call's Subagent tree, which fork, import and
+    /// pruning never rewrite.
     created: Option<i64>,
-    /// Latest `time_updated` of the step itself or of such a Subagent message, when not rewritten
-    /// after its bounding message.
+    /// Latest mutable `time_updated` of the abandoned step itself or of an unfinished Subagent
+    /// step, when not rewritten after its bounding message.
     updated: Option<i64>,
 }
 
@@ -374,6 +388,8 @@ impl<'a> SubagentWalk<'a> {
         let mut bound = upper_bound;
         let mut seen_call_prompt = false;
         let mut seen_step = false;
+        let mut saw_overflow = false;
+        let mut expect_replay = false;
         for (offset, message) in messages[start..].iter().enumerate() {
             if upper_bound.is_some_and(|at| message.created >= at) {
                 end = start + offset;
@@ -381,8 +397,7 @@ impl<'a> SubagentWalk<'a> {
             }
             match &message.body {
                 Body::User(blocks)
-                    if !seen_call_prompt
-                        && !seen_step
+                    if ((!seen_call_prompt && !seen_step) || expect_replay)
                         && expected_prompt.is_some_and(|prompt| {
                             blocks.iter().find_map(|block| match block {
                                 ContentBlock::Text { text } => Some(text.as_str()),
@@ -390,19 +405,34 @@ impl<'a> SubagentWalk<'a> {
                             }) == Some(prompt)
                         }) =>
                 {
-                    seen_call_prompt = true;
+                    if !seen_call_prompt && !seen_step {
+                        seen_call_prompt = true;
+                    }
+                    expect_replay = false;
                 }
-                Body::User(_) | Body::Subtask | Body::Shell(_) | Body::CompactionEnd { .. } => {
+                Body::User(_)
+                | Body::Subtask
+                | Body::Shell(_)
+                | Body::ManualCompaction
+                | Body::CompactionEnd { .. } => {
                     end = start + offset;
                     bound = Some(bound.map_or(message.created, |cur| cur.min(message.created)));
                     break;
                 }
                 Body::Assistant(_) => {
                     seen_step = true;
+                    expect_replay = false;
                 }
-                Body::OverflowCompaction
-                | Body::SummaryInRun { .. }
-                | Body::Report
+                Body::OverflowCompaction => {
+                    saw_overflow = true;
+                }
+                Body::SummaryInRun { .. } => {
+                    if saw_overflow {
+                        saw_overflow = false;
+                        expect_replay = true;
+                    }
+                }
+                Body::Report
                 | Body::Quiet
                 | Body::ModelSwitched { .. }
                 | Body::Idle(_)
@@ -423,22 +453,32 @@ impl<'a> SubagentWalk<'a> {
             if !counts {
                 continue;
             }
-            let next_step = run[index + 1..]
-                .iter()
-                .find(|later| matches!(later.body, Body::Assistant(_) | Body::CompactionEnd { .. }))
-                .map(|later| later.created);
+            let next_step = next_step_after(&run[index + 1..]);
             let step_bound = match (bound, next_step) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
             activity.record_created(message.created);
-            if step_bound.is_none_or(|at| message.updated <= at) {
-                activity.record_updated(message.updated);
-            }
-            if let Body::Assistant(step) = &message.body
-                && step.completed_at.is_none()
-            {
-                activity.merge(self.parts_activity(&step.parts, step_bound));
+            match &message.body {
+                Body::SummaryInRun { ended_at } => {
+                    if step_bound.is_none_or(|at| *ended_at <= at) {
+                        activity.record_created(*ended_at);
+                    }
+                }
+                Body::Assistant(step) => match step.completed_at {
+                    Some(ended_at) => {
+                        if step_bound.is_none_or(|at| ended_at <= at) {
+                            activity.record_created(ended_at);
+                        }
+                    }
+                    None => {
+                        if step_bound.is_none_or(|at| message.updated <= at) {
+                            activity.record_updated(message.updated);
+                        }
+                        activity.merge(self.parts_activity(&step.parts, step_bound));
+                    }
+                },
+                _ => {}
             }
         }
         activity
@@ -641,16 +681,8 @@ impl Teller<'_> {
                     });
                 }
             }
-            let next_step = messages[index + 1..]
-                .iter()
-                // A compaction's summary step is one that opencode made too.
-                .find(|message| {
-                    matches!(
-                        message.body,
-                        Body::Assistant(_) | Body::CompactionEnd { .. }
-                    )
-                })
-                .map(|message| message.created);
+            // A compaction's summary step is one that opencode made too.
+            let next_step = next_step_after(&messages[index + 1..]);
             let abandoned = matches!(&message.body, Body::Assistant(step)
                 if self.is_abandoned(step, next_step));
             let mut ended = None;
@@ -729,6 +761,7 @@ impl Teller<'_> {
                 Body::Report
                 | Body::Subtask
                 | Body::OverflowCompaction
+                | Body::ManualCompaction
                 | Body::SummaryInRun { .. }
                 | Body::Quiet => {}
                 Body::Unknown { wire_type, raw } => told.push(EventKind::Unrecognized {
