@@ -242,9 +242,9 @@ pub struct EnvironmentIndexChange {
     pub change: IndexChange,
 }
 
-/// The View starts over from a fresh snapshot, whose bytes follow in binary frames. Either the
-/// Terminal's size changed, or the client fell behind and the server dropped output, in which
-/// case the size can be the same as before.
+/// The View starts over from a fresh snapshot, whose bytes follow in binary frames. The
+/// Terminal's size changed, it was restarted, or output was lost on the way, for example because
+/// the client fell behind. The size can be the same as before.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct TerminalResync {

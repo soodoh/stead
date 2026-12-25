@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::project::{Project, ProjectId};
 use crate::settings::{SecretText, SettingsEdit, SettingsRevision};
 use crate::stream::{Stream, SubscriptionId};
-use crate::terminal::TerminalSize;
+use crate::terminal::{TerminalId, TerminalPalette, TerminalSize};
 use crate::thread::{BackgroundWorkId, Thread, ThreadOptions};
 use crate::thread_log::{
     ApprovalOptionId, HarnessRequestId, Item, ItemId, PromptAnswer, SubagentId, ThreadId,
@@ -103,6 +103,23 @@ pub enum RequestBody {
         subscription_id: SubscriptionId,
         /// The View's new size.
         size: TerminalSize,
+    },
+    /// Tells Steady the colours of this client's outer terminal so PTY holders answer colour and
+    /// colour-scheme queries with the palette of the client that had the most recent input.
+    /// Steady answers [`ResponseBody::TerminalPaletteSet`].
+    ///
+    /// It holds for this connection only. The client sends it anew on the next one, so it doesn't
+    /// count as mutating.
+    TerminalPalette {
+        /// The outer terminal's palette.
+        palette: TerminalPalette,
+    },
+    /// Restarts an ended Terminal by re-running its command in its launch working directory in a
+    /// fresh PTY holder, keeping the same Terminal id and resyncing any attached Views. Steady
+    /// answers [`ResponseBody::TerminalRestarted`].
+    TerminalRestart {
+        /// The Terminal to restart.
+        terminal_id: TerminalId,
     },
     /// Creates a Thread with an empty Thread log. Steady answers
     /// [`ResponseBody::ThreadCreated`], and starts no Harness until the Thread is sent a
@@ -345,7 +362,8 @@ pub enum RequestBody {
         /// The repository's new absolute path on the Environment.
         path: String,
     },
-    /// Removes a Project from Steady without touching its repository on disk. Refused with
+    /// Removes a Project from Steady without touching its repository on disk, and closes its
+    /// Terminals. Refused with
     /// [`ErrorCode::ProjectHasThreads`] while Threads belong to it unless `force` is set.
     /// Steady answers [`ResponseBody::ProjectRemoved`].
     ProjectRemove {
@@ -355,8 +373,8 @@ pub enum RequestBody {
         #[serde(default)]
         force: bool,
     },
-    /// Removes a Project and permanently deletes all of its Threads without touching the
-    /// repository on disk. Refused with [`ErrorCode::ConfirmationRequired`] unless `confirm`
+    /// Removes a Project, closes its Terminals and permanently deletes all of its Threads, without
+    /// touching the repository on disk. Refused with [`ErrorCode::ConfirmationRequired`] unless `confirm`
     /// is `true`. Steady answers [`ResponseBody::ProjectDeleted`].
     ProjectDelete {
         /// The Project.
@@ -408,6 +426,7 @@ impl RequestBody {
             | Self::Unsubscribe { .. }
             | Self::ThreadLogPage { .. }
             | Self::TerminalResize { .. }
+            | Self::TerminalPalette { .. }
             | Self::ThreadList
             | Self::SettingsSchema
             | Self::SettingsText
@@ -439,6 +458,7 @@ impl RequestBody {
             | Self::ProjectMove { .. }
             | Self::ProjectRemove { .. }
             | Self::ProjectDelete { .. }
+            | Self::TerminalRestart { .. }
             | Self::SteadyRestart { .. } => true,
             #[cfg(feature = "test-support")]
             Self::TestIncrement => true,
@@ -568,6 +588,10 @@ pub enum ResponseBody {
     },
     /// The answer to [`RequestBody::TerminalResize`].
     TerminalResized,
+    /// The answer to [`RequestBody::TerminalPalette`].
+    TerminalPaletteSet,
+    /// The answer to [`RequestBody::TerminalRestart`].
+    TerminalRestarted,
     /// The answer to [`RequestBody::ThreadCreate`].
     ThreadCreated {
         /// The new Thread.
@@ -816,4 +840,13 @@ pub enum ErrorCode {
     UnknownSubagent,
     /// A `background_work_stop` names a Background work entry that isn't running on the Thread.
     UnknownBackgroundWork,
+    /// Steady can't speak to a Terminal's holder, as during M2 to one of an incompatible version,
+    /// so the Terminal can't be attached to or restarted.
+    TerminalNotAttachable,
+    /// A `terminal_restart` names a Terminal that is still running.
+    TerminalRunning,
+    /// Steady could not start a PTY holder or child process for a Terminal.
+    TerminalSpawnFailed,
+    /// A `terminal_palette` carries more than 256 ANSI colour entries.
+    InvalidPalette,
 }

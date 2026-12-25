@@ -49,6 +49,7 @@ pub fn registry() -> &'static Registry {
             .section::<sections::Web>()
             .section::<sections::Log>()
             .section::<sections::KeepAwake>()
+            .section::<sections::Harness>()
             .section::<sections::Terminal>()
             .section::<sections::ProjectClones>()
             .section::<sections::ProjectRoots>()

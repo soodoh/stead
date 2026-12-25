@@ -173,6 +173,39 @@ impl Section for KeepAwake {
     const TABLE: Option<&'static str> = None;
 }
 
+/// Harness and Terminal child processes.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Harness {
+    /// Value to raise `oom_score_adj` to on Harness and Terminal child processes on Linux, from 0
+    /// to 1000 (`0` disables). Steady and holders keep their own score.
+    #[serde(deserialize_with = "oom_score_adj")]
+    #[schemars(range(min = 0, max = 1000))]
+    pub oom_score_adj: u16,
+}
+
+impl Section for Harness {
+    const TABLE: Option<&'static str> = Some("harness");
+}
+
+impl Default for Harness {
+    fn default() -> Self {
+        Self { oom_score_adj: 500 }
+    }
+}
+
+fn oom_score_adj<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let score = i64::deserialize(deserializer)?;
+    u16::try_from(score)
+        .ok()
+        .filter(|score| *score <= 1000)
+        .ok_or_else(|| {
+            serde::de::Error::custom(format_args!(
+                "`harness.oom_score_adj` must be from 0 to 1000, not {score}"
+            ))
+        })
+}
+
 /// Terminals.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(default)]

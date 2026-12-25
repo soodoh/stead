@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior};
 use stead_protocol::stream::Epoch;
+use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::{Timestamp, Ulid};
 
@@ -38,6 +39,7 @@ mod migrations;
 pub mod open_requests;
 pub mod outbox;
 pub mod projects;
+pub mod terminals;
 pub mod thread_log;
 pub mod threads;
 pub mod untested_notices;
@@ -114,6 +116,8 @@ pub struct Changes {
     pub outboxes: BTreeSet<ThreadId>,
     /// The Threads that were permanently deleted, whose holders are still to be ended.
     pub deleted_threads: BTreeSet<ThreadId>,
+    /// The persisted Terminals that were deleted, whose PTY holders are still to be ended.
+    pub deleted_terminals: BTreeSet<TerminalId>,
     /// The complete set of known Project repository paths after a commit that added, moved, or
     /// removed a Project. Applied in strict commit order inside `on_commit` so concurrent
     /// Project mutations never lose an update.
@@ -152,6 +156,11 @@ impl WriteTx<'_> {
     /// Tells the Harness supervisor that a Thread was permanently deleted, once this commits.
     pub fn thread_deleted(&mut self, thread_id: &ThreadId) {
         self.changes.deleted_threads.insert(thread_id.clone());
+    }
+
+    /// Tells the Terminals supervisor that a persisted Terminal was deleted, once this commits.
+    pub fn terminal_deleted(&mut self, terminal_id: &TerminalId) {
+        self.changes.deleted_terminals.insert(terminal_id.clone());
     }
 
     /// Records the updated set of known Project repository paths to publish to `SettingsFiles`
