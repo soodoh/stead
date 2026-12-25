@@ -19,7 +19,7 @@ concurrency:
 jobs:
   # GitHub's macOS runners are scarce, and a PR can't merge while its job waits for one. macOS runs
   # only for PRs that touch code whose behaviour depends on the operating system, and on dispatch.
-  # When no runner takes the job, the CI gate passes without it; macos.yml tests main every night.
+  # When no runner takes a PR's job, the CI gate passes without it; macos.yml tests main every night.
   # Run this workflow by hand before a release that ships a macOS build.
   scope:
     name: Test scope
@@ -235,7 +235,7 @@ jobs:
     steps:
       # Every needed job must succeed. A failed, cancelled, or skipped job fails
       # the gate, which is the only CI check of this workflow the ruleset requires.
-      # The one exception is a macOS job that never got a runner.
+      # The one exception is a PR's macOS job that never got a runner.
       - name: Verify required jobs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -248,7 +248,8 @@ jobs:
           SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
         run: |
           # Whether macOS is the only Test job that didn't succeed, and no runner ever took it. GitHub
-          # cancels such a job after 15 minutes. A job cancelled sooner was cancelled by something else.
+          # cancels such a job after 15 minutes, and needs.test.result is then `abandoned`. A job
+          # cancelled sooner was cancelled by something else.
           only_macos_lacked_a_runner() {
             gh api "$JOBS_API" | jq -e '
               [.jobs[] | select((.name | startswith("Test (")) and .name != "Test (x86_64 musl)" and .conclusion != "success")]
@@ -261,7 +262,8 @@ jobs:
                 )' > /dev/null
           }
 
-          if [[ $TEST == cancelled ]] && only_macos_lacked_a_runner; then
+          # Only a PR: a run by hand, as before a release, must test macOS to pass.
+          if [[ $GITHUB_EVENT_NAME == pull_request && $TEST == abandoned ]] && only_macos_lacked_a_runner; then
             echo "::warning::No macOS runner was available, so this PR wasn't tested on macOS. The nightly macOS run tests main."
             TEST=success
           fi
