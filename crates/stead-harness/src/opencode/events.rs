@@ -869,9 +869,9 @@ impl Teller<'_> {
                             }
                         }
                         // The import writes no marker, so one after an imported message or a step
-                        // that stopped opencode, or after a prompt that joined or went unanswered
-                        // in such a run, is from a later run of 2.x's that added no prompt or
-                        // step, such as a manual compaction.
+                        // that stopped opencode, or after a prompt that went unanswered in such a
+                        // run, is from a later run of 2.x's that added no prompt or step, such as
+                        // a manual compaction.
                         Some(next) if matches!(next.body, Body::Idle(_)) => {
                             let imported_stop = matches!(&message.body,
                                 Body::Assistant(step) if step.imported_stop_at().is_some());
