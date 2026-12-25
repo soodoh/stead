@@ -12,6 +12,7 @@
 //! them, rewrite it with `UPDATE_HARNESS_EVENTS=<version>/<scenario>` and review the diff.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -126,11 +127,35 @@ impl Fixtures {
         transcripts
     }
 
+    /// Every recorded transcript for one `scenario`, across all versions.
+    #[allow(dead_code)] // Used by replay binaries with per-scenario tests.
+    pub fn scenario_transcripts<L: DeserializeOwned>(&self, scenario: &str) -> Vec<Transcript<L>> {
+        let mut transcripts = Vec::new();
+        for version in self.versions() {
+            let path = self.transcript_path(&version, scenario);
+            if !path.exists() {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            transcripts.push(Transcript::new(&version, scenario, path, &text));
+        }
+        transcripts
+    }
+
+    /// Asserts that every recorded version has exactly the listed `scenarios`: none missing and no
+    /// unlisted `.jsonl` scenario file on disk.
     pub fn assert_every_version_has(&self, scenarios: &[&str]) {
         for version in self.versions() {
             for scenario in scenarios {
                 let path = self.transcript_path(&version, scenario);
                 assert!(path.exists(), "missing {}", path.display());
+            }
+            for scenario in self.scenarios(&version) {
+                assert!(
+                    scenarios.contains(&scenario.as_str()),
+                    "unlisted scenario {version}/{scenario} ({})",
+                    self.transcript_path(&version, &scenario).display()
+                );
             }
         }
     }
@@ -162,26 +187,61 @@ pub enum Writes {
     MayBeSilent,
 }
 
-/// Replays a transcript, asserting that the adapter writes exactly the recorded stdin lines,
-/// each at its place, and returns everything it put out.
-fn replay_with<A: Adapter, L>(
-    transcript: &Transcript<L>,
-    launch: impl Fn(&L) -> A,
+struct StepContext<'a> {
+    transcript: &'a str,
     cut: Option<Cut>,
-    expected_writes: Writes,
-) -> Vec<AdapterOutput> {
-    let context = format!("{} cut {cut:?}", transcript.name);
-    let mut adapter: Option<A> = None;
-    let mut outputs = Vec::new();
+    record: Option<usize>,
+}
+
+impl fmt::Display for StepContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} cut {:?}", self.transcript, self.cut)?;
+        if let Some(number) = self.record {
+            write!(f, ", record {}", number + 1)?;
+        }
+        Ok(())
+    }
+}
+
+/// Mutable replay state after processing a prefix of a transcript, cloneable so each cut only
+/// replays the suffix after it.
+#[derive(Clone)]
+struct ReplayCursor<A> {
+    adapter: Option<A>,
     // Lines the transcript hasn't shown yet, with the command that caused each write.
-    let mut unwritten: VecDeque<(Option<CommandId>, Vec<u8>)> = VecDeque::new();
-    let mut commands: Vec<CommandId> = Vec::new();
-    let mut withdrawals: Vec<CommandId> = Vec::new();
-    let mut last_command: Option<CommandId> = None;
-    for (number, record) in transcript.records.iter().enumerate() {
-        let context = format!("{context}, record {}", number + 1);
+    unwritten: VecDeque<(Option<CommandId>, Vec<u8>)>,
+    commands: Vec<CommandId>,
+    withdrawals: Vec<CommandId>,
+    last_command: Option<CommandId>,
+    written: Vec<CommandId>,
+    outputs_len: usize,
+}
+
+impl<A: Adapter> ReplayCursor<A> {
+    fn new() -> Self {
+        Self {
+            adapter: None,
+            unwritten: VecDeque::new(),
+            commands: Vec::new(),
+            withdrawals: Vec::new(),
+            last_command: None,
+            written: Vec::new(),
+            outputs_len: 0,
+        }
+    }
+
+    fn step<L>(
+        &mut self,
+        record: &Record<L>,
+        launch: &impl Fn(&L) -> A,
+        cut_inside: bool,
+        expected_writes: Writes,
+        context: &StepContext<'_>,
+        outputs: &mut Vec<AdapterOutput>,
+    ) {
         if let Record::Stdin(recorded) = record {
-            let (writer, line) = unwritten
+            let (writer, line) = self
+                .unwritten
                 .pop_front()
                 .unwrap_or_else(|| panic!("{context}: the adapter wrote nothing"));
             assert_eq!(
@@ -194,76 +254,120 @@ fn replay_with<A: Adapter, L>(
             {
                 assert_eq!(
                     Some(&writer),
-                    last_command.as_ref(),
+                    self.last_command.as_ref(),
                     "{context}: write named another command"
                 );
             }
-        } else {
-            assert!(unwritten.is_empty(), "{context}: unrecorded {unwritten:?}");
-            match record {
-                Record::Launch(launched) => adapter = Some(launch(launched)),
-                Record::Command(command) => {
-                    commands.push(command.id.clone());
-                    if matches!(command.body, CommandBody::WithdrawSteer { .. }) {
-                        withdrawals.push(command.id.clone());
-                    }
-                    last_command = Some(command.id.clone());
-                    adapter.as_mut().unwrap().handle_command(command.clone());
+            return;
+        }
+
+        assert!(
+            self.unwritten.is_empty(),
+            "{context}: unrecorded {:?}",
+            self.unwritten
+        );
+        match record {
+            Record::Launch(launched) => self.adapter = Some(launch(launched)),
+            Record::Command(command) => {
+                self.commands.push(command.id.clone());
+                if matches!(command.body, CommandBody::WithdrawSteer { .. }) {
+                    self.withdrawals.push(command.id.clone());
                 }
-                Record::Stdout(line) => {
-                    let adapter = adapter.as_mut().unwrap();
-                    let half = match cut {
-                        Some(Cut::Inside(at)) if at == number => line.len() / 2,
-                        _ => 0,
-                    };
-                    if half > 0 {
-                        adapter.feed_output(OutputStream::Stdout, &line[..half]);
-                        save_and_restore(adapter);
-                    }
-                    adapter.feed_output(OutputStream::Stdout, &line[half..]);
-                }
-                Record::Eof => adapter
+                self.last_command = Some(command.id.clone());
+                self.adapter
                     .as_mut()
                     .unwrap()
-                    .finish_output(OutputStream::Stdout),
-                Record::Stdin(_) => unreachable!("handled above"),
+                    .handle_command(command.clone());
             }
-            let drained = adapter.as_mut().unwrap().drain_outputs();
-            for output in &drained {
-                if let AdapterOutput::WriteBytes(write) = output {
-                    let lines = write.bytes.split_inclusive(|&byte| byte == b'\n');
-                    unwritten.extend(lines.map(|line| (write.command_id.clone(), line.to_vec())));
+            Record::Stdout(line) => {
+                let adapter = self.adapter.as_mut().unwrap();
+                let half = if cut_inside { line.len() / 2 } else { 0 };
+                if half > 0 {
+                    adapter.feed_output(OutputStream::Stdout, &line[..half]);
+                    save_and_restore(adapter);
                 }
+                adapter.feed_output(OutputStream::Stdout, &line[half..]);
             }
-            outputs.extend(drained);
+            Record::Eof => self
+                .adapter
+                .as_mut()
+                .unwrap()
+                .finish_output(OutputStream::Stdout),
+            Record::Stdin(_) => unreachable!("handled above"),
         }
-        if matches!(cut, Some(Cut::After(at)) if at == number) {
-            save_and_restore(adapter.as_mut().unwrap());
+        let drained = self.adapter.as_mut().unwrap().drain_outputs();
+        for output in &drained {
+            if let AdapterOutput::WriteBytes(write) = output {
+                if let Some(id) = &write.command_id {
+                    self.written.push(id.clone());
+                }
+                let lines = write.bytes.split_inclusive(|&byte| byte == b'\n');
+                self.unwritten
+                    .extend(lines.map(|line| (write.command_id.clone(), line.to_vec())));
+            }
         }
+        self.outputs_len += drained.len();
+        outputs.extend(drained);
     }
-    assert!(unwritten.is_empty(), "{context}: unrecorded {unwritten:?}");
-    let written: Vec<CommandId> = outputs
-        .iter()
-        .filter_map(|output| match output {
-            AdapterOutput::WriteBytes(write) => write.command_id.clone(),
-            _ => None,
-        })
-        .collect();
-    match expected_writes {
-        Writes::Every => {
-            commands.retain(|id| written.contains(id) || !withdrawals.contains(id));
-            assert_eq!(written, commands, "{context}: the commands of the writes");
-        }
-        Writes::MayBeSilent => {
-            let mut remaining = commands.iter();
-            for id in &written {
-                assert!(
-                    remaining.any(|command| command == id),
-                    "{context}: unexpected or repeated write for {id:?}"
+
+    fn finish(mut self, context: &StepContext<'_>, expected_writes: Writes) {
+        assert!(
+            self.unwritten.is_empty(),
+            "{context}: unrecorded {:?}",
+            self.unwritten
+        );
+        match expected_writes {
+            Writes::Every => {
+                self.commands
+                    .retain(|id| self.written.contains(id) || !self.withdrawals.contains(id));
+                assert_eq!(
+                    self.written, self.commands,
+                    "{context}: the commands of the writes"
                 );
             }
+            Writes::MayBeSilent => {
+                let mut remaining = self.commands.iter();
+                for id in &self.written {
+                    assert!(
+                        remaining.any(|command| command == id),
+                        "{context}: unexpected or repeated write for {id:?}"
+                    );
+                }
+            }
         }
     }
+}
+
+/// Replays a transcript without a cut, asserting that the adapter writes exactly the recorded
+/// stdin lines, each at its place, and returns everything it put out.
+fn replay<A: Adapter, L>(
+    transcript: &Transcript<L>,
+    launch: impl Fn(&L) -> A,
+    expected_writes: Writes,
+) -> Vec<AdapterOutput> {
+    let mut cursor = ReplayCursor::new();
+    let mut outputs = Vec::new();
+    for (number, record) in transcript.records.iter().enumerate() {
+        let context = StepContext {
+            transcript: &transcript.name,
+            cut: None,
+            record: Some(number),
+        };
+        cursor.step(
+            record,
+            &launch,
+            false,
+            expected_writes,
+            &context,
+            &mut outputs,
+        );
+    }
+    let context = StepContext {
+        transcript: &transcript.name,
+        cut: None,
+        record: None,
+    };
+    cursor.finish(&context, expected_writes);
     outputs
 }
 
@@ -273,7 +377,7 @@ pub fn replayed_events<A: Adapter, L>(
     launch: impl Fn(&L) -> A,
     writes: Writes,
 ) -> Vec<Event> {
-    replay_with(transcript, launch, None, writes)
+    replay(transcript, launch, writes)
         .into_iter()
         .filter_map(|output| match output {
             AdapterOutput::Event { event } => Some(event),
@@ -314,27 +418,72 @@ pub fn assert_pinned_events<A: Adapter, L>(
 
 /// Asserts the resume property: saving and restoring the adapter at any record boundary, or in
 /// the middle of a line, changes nothing it puts out.
-pub fn assert_every_cut_resumes<A: Adapter, L>(
+///
+/// Steps a single base cursor once through the transcript and clones it for each cut so only the
+/// suffix after the cut is replayed.
+pub fn assert_every_cut_resumes<A: Adapter + Clone, L>(
     transcripts: &[Transcript<L>],
     launch: impl Fn(&L) -> A,
     writes: Writes,
 ) {
     for transcript in transcripts {
-        let uninterrupted = replay_with(transcript, &launch, None, writes);
-        for (number, record) in transcript.records.iter().enumerate() {
-            let mut cuts = vec![Cut::After(number)];
-            if matches!(record, Record::Stdout(_)) {
-                cuts.push(Cut::Inside(number));
-            }
-            for cut in cuts {
-                assert_eq!(
-                    replay_with(transcript, &launch, Some(cut), writes),
-                    uninterrupted,
-                    "{} cut {cut:?}",
-                    transcript.name
+        let uninterrupted = replay(transcript, &launch, writes);
+        let check_cut = |mut forked: ReplayCursor<A>, cut: Cut| {
+            let prefix_outputs_len = forked.outputs_len;
+            let expected_suffix = &uninterrupted[prefix_outputs_len..];
+            let mut suffix = Vec::with_capacity(expected_suffix.len());
+            let (start, cut_inside) = match cut {
+                Cut::After(number) => {
+                    save_and_restore(forked.adapter.as_mut().unwrap());
+                    (number + 1, false)
+                }
+                Cut::Inside(number) => (number, true),
+            };
+            for (offset, record) in transcript.records[start..].iter().enumerate() {
+                let context = StepContext {
+                    transcript: &transcript.name,
+                    cut: Some(cut),
+                    record: Some(start + offset),
+                };
+                forked.step(
+                    record,
+                    &launch,
+                    cut_inside && offset == 0,
+                    writes,
+                    &context,
+                    &mut suffix,
                 );
             }
+            let context = StepContext {
+                transcript: &transcript.name,
+                cut: Some(cut),
+                record: None,
+            };
+            forked.finish(&context, writes);
+            assert_eq!(suffix, expected_suffix, "{context}");
+        };
+
+        let mut cursor = ReplayCursor::new();
+        let mut base_outputs = Vec::with_capacity(uninterrupted.len());
+        for (number, record) in transcript.records.iter().enumerate() {
+            if matches!(record, Record::Stdout(_)) {
+                check_cut(cursor.clone(), Cut::Inside(number));
+            }
+            let context = StepContext {
+                transcript: &transcript.name,
+                cut: None,
+                record: Some(number),
+            };
+            cursor.step(record, &launch, false, writes, &context, &mut base_outputs);
+            check_cut(cursor.clone(), Cut::After(number));
         }
+        let context = StepContext {
+            transcript: &transcript.name,
+            cut: None,
+            record: None,
+        };
+        cursor.finish(&context, writes);
+        assert_eq!(base_outputs, uninterrupted, "{context}");
     }
 }
 
