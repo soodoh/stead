@@ -33,6 +33,7 @@ use crate::session::{BegunRequests, RequestThreads, Requests, SteadyCore, Storag
 use crate::settings::files::SettingsFiles;
 use crate::terminals::Terminals;
 use crate::upgrade::Upgrader;
+use crate::view_activity::ViewActivityTracker;
 
 /// About how many bytes the session hands the writer at a time.
 const BATCH_LEN: usize = 64 * 1024;
@@ -41,9 +42,16 @@ const BATCH_LEN: usize = 64 * 1024;
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 /// Steady's identifier for one live client connection, used to scope per-connection
-/// [`TerminalViewId`]s and outer terminal palettes.
+/// [`TerminalViewId`]s, outer terminal palettes, and open Views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionId(u64);
+
+#[cfg(test)]
+impl ConnectionId {
+    pub(crate) const fn for_test(id: u64) -> Self {
+        Self(id)
+    }
+}
 
 /// Non-blocking handle used by [`Terminals`] to deliver live PTY output and size resyncs to one
 /// client connection's session thread.
@@ -183,6 +191,8 @@ pub struct Context {
     pub projects: ProjectContext,
     /// Steady's Terminals manager.
     pub terminals: Arc<Terminals>,
+    /// Tracks open Views across connected clients.
+    pub view_activity: Arc<ViewActivityTracker>,
     /// The Harness profiles.
     pub profiles: ProfileSource,
     /// The open connections, which hear of the database's commits.
@@ -230,6 +240,7 @@ impl Sessions {
         let settings = Arc::clone(&context.settings);
         let projects = context.projects.clone();
         let terminals = Arc::clone(&context.terminals);
+        let view_activity = Arc::clone(&context.view_activity);
         let begun = self.begun.clone();
         let profiles = context.profiles.clone();
         let build = context.build.clone();
@@ -280,6 +291,7 @@ impl Sessions {
                     settings,
                     projects,
                     terminals,
+                    view_activity,
                     connection_id,
                     view_sink,
                     begun: BegunRequests::new(begun, move |id, outcome| {

@@ -122,6 +122,9 @@ pub struct Changes {
     /// removed a Project. Applied in strict commit order inside `on_commit` so concurrent
     /// Project mutations never lose an update.
     pub project_paths: Option<BTreeSet<String>>,
+    /// Whether a Project or Thread directory target was added, moved, or changed presence, so the
+    /// git status monitor should refresh promptly.
+    pub git_targets_changed: bool,
 }
 
 impl Changes {
@@ -167,6 +170,12 @@ impl WriteTx<'_> {
     /// once this transaction commits.
     pub fn projects_changed(&mut self, paths: BTreeSet<String>) {
         self.changes.project_paths = Some(paths);
+    }
+
+    /// Tells the git status monitor that a Project or Thread directory target changed, once this
+    /// transaction commits.
+    pub fn git_targets_changed(&mut self) {
+        self.changes.git_targets_changed = true;
     }
 }
 
