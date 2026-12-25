@@ -1,7 +1,7 @@
 //! The client's keepalive over a real socket, whose far end the test plays by hand: the client
 //! pings when it has nothing else to send, and drops a connection that brings nothing.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -33,6 +33,22 @@ fn environment_id() -> Ulid {
 /// sooner than this.
 const DEAD_AFTER: Duration = Duration::from_secs(2);
 
+/// Sets `stream`'s read timeout, ignoring macOS's `EINVAL` once the peer has closed the
+/// socket (even with unread bytes still buffered). Zero-duration timeouts and other I/O
+/// errors still fail.
+fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while propagating zero-duration and other errors"
+    )]
+    match stream.set_read_timeout(timeout) {
+        // `stead-client` has no `libc` dependency; stdlib's zero-duration `InvalidInput` has no
+        // raw OS error, whereas macOS's closed-socket `EINVAL` carries one.
+        Err(err) if err.kind() == ErrorKind::InvalidInput && err.raw_os_error().is_some() => Ok(()),
+        result => result,
+    }
+}
+
 /// The server's end of a connection.
 struct ServerEnd {
     stream: UnixStream,
@@ -47,7 +63,7 @@ impl ServerEnd {
 
     /// The client's next frame, or `None` if none comes within `wait`.
     fn receive_within(&mut self, wait: Duration) -> Option<ControlFrame> {
-        self.stream.set_read_timeout(Some(wait)).unwrap();
+        set_read_timeout(&self.stream, Some(wait)).unwrap();
         let mut buf = [0; 4096];
         loop {
             match self.decoder.next_frame().unwrap() {
@@ -244,4 +260,20 @@ fn a_dead_connection_is_dropped_even_while_a_write_to_it_blocks() {
     });
     assert_connected(&client);
     assert_eq!(next_event(&client), ClientEvent::Disconnected);
+}
+
+#[test]
+fn set_read_timeout_rejects_zero_and_drains_a_closed_socket() {
+    let (mut stream, mut peer) = UnixStream::pair().unwrap();
+    let err = set_read_timeout(&stream, Some(Duration::ZERO)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.raw_os_error(), None);
+
+    peer.write_all(b"buffered").unwrap();
+    drop(peer);
+
+    set_read_timeout(&stream, Some(PATIENCE)).unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"buffered");
 }
