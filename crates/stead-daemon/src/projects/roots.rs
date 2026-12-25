@@ -490,15 +490,26 @@ fn is_stale_path(path: &Path, stale_paths: &BTreeSet<PathBuf>) -> bool {
         .any(|stale| path == stale || path.starts_with(stale))
 }
 
+/// State retained after `apply_watch_updates` hits `ErrorKind::MaxFilesWatch`.
+struct WatchLimitSaturation {
+    /// Canonical existing configured root paths left unwatched so `has_unwatched_existing_root()`
+    /// does not loop 1s rescans.
+    unwatched_roots: BTreeSet<PathBuf>,
+    /// Unwatched desired paths (paired with the `DirIdentity` seen when saturation was recorded)
+    /// already considered while saturated, so a shallow path failing for a non-limit error (for
+    /// example, permission denied) cannot re-trigger a rebuild and WARN on every event.
+    attempted_unwatched: BTreeMap<PathBuf, DirIdentity>,
+}
+
 /// Live Project-root scanning, watch-set synchronization, and database registration owned by
 /// [`super::Monitor`].
 pub(crate) struct WatchState<W> {
     watcher: W,
     active_watches: BTreeMap<PathBuf, DirIdentity>,
-    /// When `apply_watch_updates` hits `ErrorKind::MaxFilesWatch`, holds the canonical existing
-    /// configured root paths left unwatched so `has_unwatched_existing_root()` does not loop 1s
-    /// rescans while still noticing a newly appearing root.
-    saturated_unwatched_roots: Option<BTreeSet<PathBuf>>,
+    /// Populated when `apply_watch_updates` hits `ErrorKind::MaxFilesWatch`; cleared on
+    /// `SettingsChanged`, `RescanRequired`, a newly appearing configured root, or a watch sync
+    /// that finishes without hitting the limit.
+    watch_limit_saturation: Option<WatchLimitSaturation>,
     unready: HashMap<PathBuf, u8>,
     database: Arc<Database>,
     clock: Clock,
@@ -519,7 +530,7 @@ impl<W: Watcher> WatchState<W> {
         Self {
             watcher,
             active_watches: BTreeMap::new(),
-            saturated_unwatched_roots: None,
+            watch_limit_saturation: None,
             unready: HashMap::new(),
             database,
             clock,
@@ -534,7 +545,7 @@ impl<W: Watcher> WatchState<W> {
     }
 
     pub(crate) fn clear_watch_limit_saturation(&mut self) {
-        self.saturated_unwatched_roots = None;
+        self.watch_limit_saturation = None;
     }
 
     /// Whether any configured root directory now exists on disk without a matching active watch
@@ -548,9 +559,9 @@ impl<W: Watcher> WatchState<W> {
             .into_iter()
             .any(|dir| {
                 if self
-                    .saturated_unwatched_roots
+                    .watch_limit_saturation
                     .as_ref()
-                    .is_some_and(|saturated| saturated.contains(&dir))
+                    .is_some_and(|sat| sat.unwatched_roots.contains(&dir))
                 {
                     return false;
                 }
@@ -571,7 +582,8 @@ impl<W: Watcher> WatchState<W> {
         let roots = &settings.get::<ProjectRoots>().roots;
 
         let mut found = scan_roots_with_depths(roots, &self.profiles.variables);
-        let mut changed = self.sync_watches(&found, rebuild_watches, stale_paths);
+        let mut desired_ids = collect_desired_ids(&found.scan.watch_dirs);
+        let mut changed = self.sync_watches(&found, &desired_ids, rebuild_watches, stale_paths);
         // Re-scan after any committed watch update (bounded by `MAX_DEPTH`) so directories
         // created before their watch was installed — or during a macOS FSEvents stream restart —
         // are not missed.
@@ -581,12 +593,16 @@ impl<W: Watcher> WatchState<W> {
                 break;
             }
             found = scan_roots_with_depths(roots, &self.profiles.variables);
+            desired_ids = collect_desired_ids(&found.scan.watch_dirs);
             // Still collect repos created during the committed pass above, without issuing a
-            // second doomed `update_paths` call or duplicate WARN while saturated.
-            if self.saturated_unwatched_roots.is_some() {
+            // second doomed `update_paths` call or duplicate WARN while saturated unless an
+            // untried shallower directory appeared.
+            if self.watch_limit_saturation.is_some()
+                && !self.has_untried_shallower_watch(&desired_ids, &found.watch_depths)
+            {
                 break;
             }
-            changed = self.sync_watches(&found, false, &empty);
+            changed = self.sync_watches(&found, &desired_ids, false, &empty);
         }
         self.register_candidates(&found.scan.repos, true, Some(roots))
     }
@@ -611,18 +627,60 @@ impl<W: Watcher> WatchState<W> {
         Ok(())
     }
 
+    fn has_untried_shallower_watch(
+        &self,
+        desired_ids: &BTreeMap<PathBuf, DirIdentity>,
+        watch_depths: &BTreeMap<PathBuf, u8>,
+    ) -> bool {
+        let attempted = self
+            .watch_limit_saturation
+            .as_ref()
+            .map(|sat| &sat.attempted_unwatched);
+        let shallowest_untried = desired_ids
+            .iter()
+            .filter(|(path, id)| self.active_watches.get(*path) != Some(*id))
+            .filter(|(path, id)| attempted.is_none_or(|map| map.get(*path) != Some(*id)))
+            .filter_map(|(path, _)| watch_depths.get(path).copied())
+            .min();
+        shallowest_untried.is_some_and(|needed| {
+            self.active_watches
+                .keys()
+                .filter_map(|path| watch_depths.get(path).copied())
+                .any(|active_depth| active_depth > needed)
+        })
+    }
+
+    fn record_saturation(
+        &mut self,
+        desired_ids: &BTreeMap<PathBuf, DirIdentity>,
+        watch_depths: &BTreeMap<PathBuf, u8>,
+    ) {
+        let unwatched_roots = desired_ids
+            .iter()
+            .filter(|(path, id)| {
+                watch_depths.get(*path) == Some(&ROOT_DEPTH)
+                    && self.active_watches.get(*path) != Some(*id)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let attempted_unwatched = desired_ids
+            .iter()
+            .filter(|(path, id)| self.active_watches.get(*path) != Some(*id))
+            .map(|(path, id)| (path.clone(), *id))
+            .collect();
+        self.watch_limit_saturation = Some(WatchLimitSaturation {
+            unwatched_roots,
+            attempted_unwatched,
+        });
+    }
+
     fn sync_watches(
         &mut self,
         found: &ScanWithDepths,
+        desired_ids: &BTreeMap<PathBuf, DirIdentity>,
         mut rebuild: bool,
         stale_paths: &BTreeSet<PathBuf>,
     ) -> bool {
-        let desired_ids: BTreeMap<PathBuf, DirIdentity> = found
-            .scan
-            .watch_dirs
-            .iter()
-            .filter_map(|path| Some((path.clone(), dir_identity(path)?)))
-            .collect();
         let mut changed = false;
 
         loop {
@@ -655,12 +713,16 @@ impl<W: Watcher> WatchState<W> {
                 depth_a.cmp(&depth_b).then_with(|| a.cmp(b))
             });
 
-            if self.saturated_unwatched_roots.is_some() && !rebuild && to_remove.is_empty() {
+            if self.watch_limit_saturation.is_some() && !rebuild && to_remove.is_empty() {
+                if self.has_untried_shallower_watch(desired_ids, &found.watch_depths) {
+                    rebuild = true;
+                    continue;
+                }
                 return changed;
             }
             if to_remove.is_empty() && to_add.is_empty() {
                 if rebuild {
-                    self.saturated_unwatched_roots = None;
+                    self.watch_limit_saturation = None;
                 }
                 return changed;
             }
@@ -675,30 +737,22 @@ impl<W: Watcher> WatchState<W> {
             }
 
             if !update.hit_watch_limit {
-                self.saturated_unwatched_roots = None;
+                self.watch_limit_saturation = None;
                 return changed;
             }
 
-            // If a shallower desired path failed to fit while deeper paths still hold watch slots
-            // (including after a full non-saturated sync), rebuild once in priority order so roots
-            // are not starved by subdirectories.
+            // If an untried shallower desired path failed to fit while deeper paths still hold
+            // watch slots (including after a full non-saturated sync), rebuild once in priority
+            // order so roots and shallower directories are not starved by deeper ones.
             if !rebuild
                 && !update.origin_unknown
-                && has_deeper_active_watch(&self.active_watches, &desired_ids, &found.watch_depths)
+                && self.has_untried_shallower_watch(desired_ids, &found.watch_depths)
             {
                 rebuild = true;
                 continue;
             }
 
-            let unwatched_roots = desired_ids
-                .iter()
-                .filter(|(path, id)| {
-                    found.watch_depths.get(*path) == Some(&ROOT_DEPTH)
-                        && self.active_watches.get(*path) != Some(*id)
-                })
-                .map(|(path, _)| path.clone())
-                .collect();
-            self.saturated_unwatched_roots = Some(unwatched_roots);
+            self.record_saturation(desired_ids, &found.watch_depths);
             return changed;
         }
     }
@@ -838,22 +892,11 @@ fn record_applied_ops(
     }
 }
 
-fn has_deeper_active_watch(
-    active_watches: &BTreeMap<PathBuf, DirIdentity>,
-    desired_ids: &BTreeMap<PathBuf, DirIdentity>,
-    watch_depths: &BTreeMap<PathBuf, u8>,
-) -> bool {
-    let shallowest_unwatched = desired_ids
+fn collect_desired_ids(watch_dirs: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, DirIdentity> {
+    watch_dirs
         .iter()
-        .filter(|(path, id)| active_watches.get(*path) != Some(*id))
-        .filter_map(|(path, _)| watch_depths.get(path).copied())
-        .min();
-    shallowest_unwatched.is_some_and(|needed| {
-        active_watches
-            .keys()
-            .filter_map(|path| watch_depths.get(path).copied())
-            .any(|active_depth| active_depth > needed)
-    })
+        .filter_map(|path| Some((path.clone(), dir_identity(path)?)))
+        .collect()
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1364,13 +1407,235 @@ mod tests {
         state.active_watches.insert(root.clone(), stale_id);
         let mut found = ScanWithDepths::default();
         found.record_watch_dir(root, ROOT_DEPTH);
-        state.sync_watches(&found, false, &BTreeSet::new());
+        let desired_ids = collect_desired_ids(&found.scan.watch_dirs);
+        state.sync_watches(&found, &desired_ids, false, &BTreeSet::new());
 
-        assert!(state.saturated_unwatched_roots.is_some());
+        assert!(state.watch_limit_saturation.is_some());
         assert!(
             !state.has_unwatched_existing_root(),
             "replaced root with mismatched identity must be suppressed after MaxFilesWatch"
         );
+    }
+
+    #[test]
+    fn saturated_shallow_path_failing_non_limit_error_is_not_retried_on_every_sync() {
+        let scratch = Scratch::new();
+        let root = scratch.mkdir("aaa");
+        let s00 = scratch.mkdir("aaa/s00");
+        let s00_x = scratch.mkdir("aaa/s00/x");
+        let s01 = scratch.mkdir("aaa/s01");
+        let s01_y = scratch.mkdir("aaa/s01/y");
+        let temp_home = scratch.mkdir("home");
+        let settings_files = Arc::new(crate::settings::files::SettingsFiles::new(
+            temp_home.join("steady.toml"),
+            temp_home.join("secrets.toml"),
+            crate::settings::registry(),
+        ));
+        fs::write(
+            temp_home.join("steady.toml"),
+            format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root),
+        )
+        .unwrap();
+        let settings_watcher =
+            crate::settings::watch::Watcher::start(Arc::clone(&settings_files), |_| ()).unwrap();
+        let profiles = ProfileSource {
+            settings: settings_watcher.settings().clone(),
+            files: Arc::clone(&settings_files),
+            variables: Arc::new(|_| None),
+        };
+        let database = Arc::new(
+            Database::open(
+                &temp_home.join("db.sqlite"),
+                &temp_home.join("progress"),
+                crate::database::MIGRATIONS,
+                stead_protocol::Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
+                |_| (),
+            )
+            .unwrap(),
+        );
+        let clock: Clock =
+            Arc::new(|| stead_protocol::Timestamp::from_unix_millis(1_700_000_000_000).unwrap());
+
+        // Startup installs `aaa`, `s00`, `s01`, `s00/x`, and hits MaxFilesWatch on `s01/y`.
+        let err_startup = notify::UpdatePathsError::new(
+            notify::Error::new(ErrorKind::MaxFilesWatch),
+            Some(PathOp::watch_non_recursive(&s01_y)),
+            Vec::new(),
+        );
+        let watcher = ScriptedWatcher::new([err_startup]);
+        let mut state = WatchState::new(
+            watcher,
+            database,
+            clock,
+            profiles,
+            settings_watcher.reloader(),
+            Arc::default(),
+        );
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert_eq!(state.watcher.batches.len(), 1);
+        assert!(state.active_watches.contains_key(&s00_x));
+
+        // Now create a depth-1 dir `aaa/denied` that fails with a non-limit error (e.g.
+        // permission denied) while `s01/y` still hits MaxFilesWatch.
+        let denied = scratch.mkdir("aaa/denied");
+        state
+            .watcher
+            .errors
+            .push_back(notify::UpdatePathsError::new(
+                notify::Error::generic("permission denied"),
+                Some(PathOp::watch_non_recursive(&denied)),
+                vec![
+                    PathOp::watch_non_recursive(&s00),
+                    PathOp::watch_non_recursive(&s01),
+                    PathOp::watch_non_recursive(&s00_x),
+                    PathOp::watch_non_recursive(&s01_y),
+                ],
+            ));
+        state
+            .watcher
+            .errors
+            .push_back(notify::UpdatePathsError::new(
+                notify::Error::new(ErrorKind::MaxFilesWatch),
+                Some(PathOp::watch_non_recursive(&s01_y)),
+                Vec::new(),
+            ));
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert!(
+            !state.active_watches.contains_key(&denied),
+            "denied dir must remain unwatched"
+        );
+        let batches_after_attempt = state.watcher.batches.len();
+        assert!(
+            batches_after_attempt > 1,
+            "new shallow dir must trigger a retry while saturated"
+        );
+
+        // Subsequent sync with no changes must NOT rebuild or retry `aaa/denied` again.
+        state.sync(false, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            state.watcher.batches.len(),
+            batches_after_attempt,
+            "already-tried shallow path failing a non-limit error must not loop rebuilds"
+        );
+    }
+
+    #[test]
+    fn rescan_after_saturated_commit_rebuilds_for_newly_created_shallow_dir() {
+        let scratch = Scratch::new();
+        let root = scratch.mkdir("aaa");
+        let s00 = scratch.mkdir("aaa/s00");
+        let s00_x = scratch.mkdir("aaa/s00/x");
+        let s01 = scratch.mkdir("aaa/s01");
+        let s01_y = scratch.mkdir("aaa/s01/y");
+        let new_shallow = root.join("new");
+        let temp_home = scratch.mkdir("home");
+        let settings_files = Arc::new(crate::settings::files::SettingsFiles::new(
+            temp_home.join("steady.toml"),
+            temp_home.join("secrets.toml"),
+            crate::settings::registry(),
+        ));
+        fs::write(
+            temp_home.join("steady.toml"),
+            format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root),
+        )
+        .unwrap();
+        let settings_watcher =
+            crate::settings::watch::Watcher::start(Arc::clone(&settings_files), |_| ()).unwrap();
+        let profiles = ProfileSource {
+            settings: settings_watcher.settings().clone(),
+            files: Arc::clone(&settings_files),
+            variables: Arc::new(|_| None),
+        };
+        let database = Arc::new(
+            Database::open(
+                &temp_home.join("db.sqlite"),
+                &temp_home.join("progress"),
+                crate::database::MIGRATIONS,
+                stead_protocol::Timestamp::from_unix_millis(1_700_000_000_000).unwrap(),
+                |_| (),
+            )
+            .unwrap(),
+        );
+        let clock: Clock =
+            Arc::new(|| stead_protocol::Timestamp::from_unix_millis(1_700_000_000_000).unwrap());
+
+        struct RaceWatcher {
+            create_on_first_call: Option<PathBuf>,
+            limit: usize,
+            active: BTreeSet<PathBuf>,
+            calls: usize,
+        }
+
+        impl Watcher for RaceWatcher {
+            fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+                unreachable!()
+            }
+            fn watch(&mut self, _: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+                unreachable!()
+            }
+            fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+                unreachable!()
+            }
+            fn update_paths(
+                &mut self,
+                ops: Vec<PathOp>,
+            ) -> std::result::Result<(), notify::UpdatePathsError> {
+                self.calls += 1;
+                if let Some(dir) = self.create_on_first_call.take() {
+                    fs::create_dir_all(&dir).unwrap();
+                }
+                let mut iter = ops.into_iter();
+                while let Some(op) = iter.next() {
+                    match &op {
+                        PathOp::Unwatch(path) => {
+                            self.active.remove(path);
+                        }
+                        PathOp::Watch(path, _) => {
+                            if !self.active.contains(path) && self.active.len() >= self.limit {
+                                let remaining = iter.collect();
+                                return Err(notify::UpdatePathsError::new(
+                                    notify::Error::new(ErrorKind::MaxFilesWatch),
+                                    Some(op),
+                                    remaining,
+                                ));
+                            }
+                            self.active.insert(path.clone());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            }
+            fn kind() -> notify::WatcherKind {
+                notify::WatcherKind::NullWatcher
+            }
+        }
+
+        let watcher = RaceWatcher {
+            create_on_first_call: Some(new_shallow.clone()),
+            limit: 4,
+            active: BTreeSet::new(),
+            calls: 0,
+        };
+        let mut state = WatchState::new(
+            watcher,
+            database,
+            clock,
+            profiles,
+            settings_watcher.reloader(),
+            Arc::default(),
+        );
+        state.sync(false, &BTreeSet::new()).unwrap();
+
+        let new_shallow = fs::canonicalize(&new_shallow).unwrap();
+        assert_eq!(
+            state.watcher.active,
+            BTreeSet::from([root, new_shallow, s00, s01]),
+            "re-scan after saturated commit must displace depth-2 s00/x with new depth-1 dir"
+        );
+        assert!(!state.watcher.active.contains(&s00_x));
+        assert!(!state.watcher.active.contains(&s01_y));
+        assert_eq!(state.watcher.calls, 2);
     }
 
     #[test]

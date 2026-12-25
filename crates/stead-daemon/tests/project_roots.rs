@@ -1677,3 +1677,111 @@ fn new_root_added_after_full_non_saturated_sync_displaces_subdir() {
         BTreeSet::from([root_a, root_z, sub0])
     );
 }
+
+#[test]
+fn saturated_new_shallow_dir_displaces_deeper_watch_and_bounds_retries() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let sub0 = tree.mkdir("aaa/s00");
+    let deep0 = tree.mkdir("aaa/s00/x");
+    let sub1 = tree.mkdir("aaa/s01");
+    let _deep1 = tree.mkdir("aaa/s01/y");
+
+    // Budget 4: startup watches `aaa`, `s00`, `s01`, `s00/x`, defers `s01/y`, and saturates.
+    let harness = start_budget_monitor(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root_a),
+        4,
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), sub0.clone(), sub1.clone(), deep0.clone()])
+    );
+    assert_eq!(harness.update_count.load(Ordering::SeqCst), 1);
+
+    // Creating a depth-1 directory while saturated must displace depth-2 `s00/x`.
+    let new_shallow = tree.mkdir("aaa/new");
+    harness
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Create(CreateKind::Folder))))
+        .unwrap();
+    wait_for(
+        "new depth-1 dir to displace depth-2 watch while saturated",
+        || {
+            let active = harness.active.lock().unwrap();
+            active.contains(&new_shallow).then_some(())
+        },
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([
+            root_a.clone(),
+            new_shallow.clone(),
+            sub0.clone(),
+            sub1.clone(),
+        ])
+    );
+    assert!(
+        harness
+            .watch_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, mode)| *mode == RecursiveMode::NonRecursive)
+    );
+
+    // Another Create event with no new shallower dir (and a new depth-2 dir) must not call
+    // `update_paths` again.
+    let updates_after_displace = harness.update_count.load(Ordering::SeqCst);
+    let _new_deep = tree.mkdir("aaa/s00/z");
+    harness
+        .inject_tx
+        .send(Ok(Event::new(EventKind::Create(CreateKind::Folder))))
+        .unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        harness.update_count.load(Ordering::SeqCst),
+        updates_after_displace,
+        "doomed Create event while saturated must not call update_paths"
+    );
+}
+
+#[test]
+fn settings_change_without_new_root_clears_watch_limit_saturation() {
+    let tree = TempTree::new();
+    let root_a = tree.mkdir("aaa");
+    let sub0 = tree.mkdir("aaa/s00");
+    let sub1 = tree.mkdir("aaa/s01");
+    let sub2 = tree.mkdir("aaa/s02");
+
+    // Start saturated with 3 slots: `aaa`, `s00`, `s01` active; `s02` deferred.
+    let harness = start_budget_monitor(
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root_a),
+        3,
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a.clone(), sub0.clone(), sub1.clone()])
+    );
+
+    // Raise budget externally and edit only `exclude` (no new root, no watch removal):
+    // SettingsChanged alone must clear saturation and watch deferred `s02`.
+    harness.limit.store(10, Ordering::SeqCst);
+    write_settings(
+        &harness.home,
+        &format!(
+            "[[projects.roots]]\npath = {:?}\ndepth = 2\nexclude = [\"nonexistent\"]\n",
+            root_a
+        ),
+    );
+    wait_for(
+        "exclude-only settings change to clear saturation and watch deferred subdir",
+        || {
+            let active = harness.active.lock().unwrap();
+            active.contains(&sub2).then_some(())
+        },
+    );
+    assert_eq!(
+        *harness.active.lock().unwrap(),
+        BTreeSet::from([root_a, sub0, sub1, sub2])
+    );
+}
