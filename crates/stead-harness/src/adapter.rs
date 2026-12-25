@@ -101,6 +101,16 @@ pub struct WriteBytes {
     pub bytes: Vec<u8>,
 }
 
+/// Which settings an [`Adapter`] can give its Harness at launch. It may be able to change them
+/// later too, which its capabilities say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchSettings {
+    /// [`HeadlessLaunchRequest::model`].
+    pub model: bool,
+    /// [`HeadlessLaunchRequest::effort`].
+    pub effort: bool,
+}
+
 /// A request from an [`Adapter`] to end the running Harness process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitRequest {
@@ -336,6 +346,14 @@ pub trait Adapter: Sized {
     /// Capabilities statically implemented by this adapter.
     fn static_capabilities(&self) -> Capabilities;
 
+    /// The settings that a [headless launch](Self::headless_launch_spec) can have. The adapter
+    /// refuses to launch with any other. One that it has no capability to change during a session,
+    /// such as [`Capability::SetModel`](crate::capabilities::Capability::SetModel), takes a new
+    /// process to change.
+    fn launch_settings(&self) -> LaunchSettings {
+        LaunchSettings::default()
+    }
+
     /// Range of upstream Harness versions this adapter has been tested against.
     fn tested_versions(&self) -> TestedVersionRange;
 
@@ -471,6 +489,22 @@ pub trait Adapter: Sized {
     /// For a command it doesn't support, the adapter writes nothing and emits a
     /// [`Notice`](crate::event::EventKind::Notice).
     fn handle_command(&mut self, command: Command);
+
+    /// The commands the adapter keeps for later: it has written nothing for them yet, and may
+    /// still. They are part of the [saved state](Self::save_state).
+    ///
+    /// When the process ends first, the Harness never got them. So Steady can give them to the
+    /// next one.
+    fn held_commands(&self) -> Vec<CommandId> {
+        Vec::new()
+    }
+
+    /// Whether the Harness has started a Turn of its own in the current session, so there is a
+    /// session to resume. An adapter that makes up a Turn for a message the Harness never took
+    /// (such as a refused prompt or a handled command) leaves this `false`.
+    fn has_saved_session(&self) -> bool {
+        true
+    }
 
     /// Advances the adapter's logical clock to `now`.
     fn tick(&mut self, now: ClockTick);

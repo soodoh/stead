@@ -43,20 +43,25 @@ jobs:
           # Processes, sockets, file locks, terminals and native code, with the tests that drive them.
           os_paths=(
             .github/workflows/ci.yml
+            crates/stead-cli/src/cli/secret.rs
             crates/stead-cli/src/config/files.rs
             crates/stead-cli/src/connect
             crates/stead-cli/src/connect.rs
+            crates/stead-cli/src/editor.rs
             crates/stead-cli/src/opener.rs
             crates/stead-cli/src/terminal_io.rs
             crates/stead-cli/tests/common/e2e.rs
             crates/stead-cli/tests/common/pty.rs
             crates/stead-cli/tests/config.rs
+            crates/stead-cli/tests/config_cli.rs
+            crates/stead-cli/tests/config_e2e.rs
             crates/stead-cli/tests/connect.rs
             crates/stead-cli/tests/opener.rs
             crates/stead-client/src/lib.rs
             crates/stead-client/tests/keepalive.rs
             crates/stead-daemon/src/connections.rs
             crates/stead-daemon/src/database/identity.rs
+            crates/stead-daemon/src/harnesses/runner.rs
             crates/stead-daemon/src/hold.rs
             crates/stead-daemon/src/listener.rs
             crates/stead-daemon/src/lock.rs
@@ -70,7 +75,9 @@ jobs:
             crates/stead-daemon/src/upgrade.rs
             crates/stead-daemon/tests/common/process.rs
             crates/stead-daemon/tests/durability.rs
+            crates/stead-daemon/tests/harnesses.rs
             crates/stead-daemon/tests/hold.rs
+            crates/stead-daemon/tests/profiles.rs
             crates/stead-daemon/tests/pty_hold.rs
             crates/stead-daemon/tests/serve.rs
             crates/stead-daemon/tests/settings_edit.rs
@@ -148,7 +155,10 @@ jobs:
         # x86_64 Linux, and arm64 macOS when the scope job asks for it.
         os: ${{ fromJSON(needs.scope.outputs.test-os) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # A change to tests/common/ stress-runs every integration test binary in that crate (20
+    # iterations). On macOS, building, testing and stress-running them runs past 30 minutes (~10m to
+    # build and test, ~25m to stress-run at ~76s per iteration).
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 30 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

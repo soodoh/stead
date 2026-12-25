@@ -16,6 +16,7 @@
 //! - [`adapter`]: The sans-IO [`Adapter`] state-machine contract and
 //!   versioned [`StateBlob`] serialization.
 //! - [`acp`]: The generic [`AcpAdapter`] for every Harness that speaks the Agent Client Protocol.
+//! - [`catalogue`]: The Harnesses Stead knows, and how each is launched by default.
 //! - [`claude`]: The native Claude Code [`ClaudeAdapter`] over stream-json and the control
 //!   protocol, and the [`ClaudeReader`] of its Harness sessions.
 //! - [`copilot`]: The [`CopilotReader`] of Copilot CLI's session files, for Migration.
@@ -33,6 +34,7 @@ pub mod adapter;
 pub mod agy;
 mod blocks;
 pub mod capabilities;
+pub mod catalogue;
 pub mod claude;
 pub mod codex;
 pub mod command;
@@ -53,14 +55,15 @@ pub mod version_notice;
 
 pub use acp::AcpAdapter;
 pub use adapter::{
-    Adapter, AdapterOutput, ClockTick, ExitRequest, OutputStream, STATE_BLOB_ENVELOPE_VERSION,
-    StateBlob, StateError, WriteBytes,
+    Adapter, AdapterOutput, ClockTick, ExitRequest, LaunchSettings, OutputStream,
+    STATE_BLOB_ENVELOPE_VERSION, StateBlob, StateError, WriteBytes,
 };
 pub use agy::AgyReader;
 pub use capabilities::{
     AccessLevel, Capabilities, Capability, HarnessVersion, InvalidVersionRangeError,
     NativeSessionSynthesis, ParseVersionError, TestedVersionRange, VersionCheck,
 };
+pub use catalogue::{Harness, Protocol};
 pub use claude::{ClaudeAdapter, ClaudeReader};
 pub use codex::CodexReader;
 pub use command::{Attachment, Command, CommandBody, CommandId, ContentBlock};

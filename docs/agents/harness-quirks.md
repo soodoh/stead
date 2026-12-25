@@ -84,6 +84,7 @@ All of these are **[docs]**.
 
 ### Permission modes, model and commands
 
+- Launch flags `--model <model>` and `--effort <level>` set the session's model and effort level. **[tested]** 2.1.353 (`claude --help` and launch without login)
 - `set_permission_mode` refuses `auto` where settings turn it off, but a `setMode` to `auto` that comes with a plan's approval is accepted unchecked. **[tested]** 2.1.348
 - `set_permission_mode` refuses `bypassPermissions` unless the launch passed `--allow-dangerously-skip-permissions`. With that flag, plan mode still asks. **[tested]** 2.1.348
 - In plan mode, the suggestions of a `can_use_tool` request can still include a broader mode. Taking it ends plan mode without an approved plan. **[tested]** 2.1.348
@@ -164,6 +165,8 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 
 ## pi
 
+- **Sessions:** pi creates its session file only once the session has a user or assistant message (`_hasConversation` and `_persist` in `dist/core/session-manager.js`), so launching `--session <id>` after a refused prompt or a handled command exits 1 with "No session found matching …" (`dist/main.js`). **[docs]** 1.10.0
+- **Sessions:** launch flags `--model <pattern>` and `--thinking <level>` set the model and effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). **[tested]** 1.10.0 (`pi --help`)
 - **Instructions:** add a section through `systemPromptOptions.sections` in `before_agent_start`. Returning `systemPrompt` replaces the whole prompt. A section survives compaction. **[docs]**
 - **Tools:** the first prompt waits up to 10 s for MCP servers, but only for `direct` ones. **[docs]**
 - **Tools:** a server named `stead` in the user's `mcp.json` wins over the extension's, and `--no-mcp` removes both. **[docs]**

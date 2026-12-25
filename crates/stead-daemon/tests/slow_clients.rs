@@ -14,6 +14,7 @@ use common::{Home, PATIENCE, build, create_thread, next_event, say, thread_id};
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Connection, Keepalive};
 use stead_daemon::database::WriteTx;
 use stead_daemon::database::thread_log::{self, NewEntry};
+use stead_daemon::profile::Profiles;
 use stead_daemon::serve::Options;
 use stead_daemon::session::Requests;
 use stead_protocol::codec::{Frame, length_prefixed};
@@ -103,6 +104,7 @@ impl Requests for SayAtLength {
         tx: &mut WriteTx<'_>,
         _: Principal,
         _: RequestBody,
+        _: &Profiles,
         timestamp: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         let last_seq = thread_log::last_seq(tx, &thread_id())?;

@@ -94,6 +94,44 @@ fn initialize_handshake_honors_scenario_file_and_session_id_flag() {
 }
 
 #[test]
+fn a_changed_setting_is_the_one_in_force() {
+    let dir = TempDir::new("settings");
+    let scenario_path = dir.path().join("scenario.json");
+    Scenario::claude().write_to_file(&scenario_path).unwrap();
+    let mut child = Command::new(bin())
+        .args(["-p", "--scenario"])
+        .arg(&scenario_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn stead-fake-harness");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut answer = |request: Value| {
+        let request = json!({"type": "control_request", "request_id": "r", "request": request});
+        writeln!(stdin, "{request}").unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let mut frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["response"]["subtype"], "success");
+        frame["response"]["response"].take()
+    };
+    let applied =
+        |model: &str, effort: Value| json!({"applied": {"model": model, "effort": effort}});
+    let get = || json!({"subtype": "get_settings"});
+    assert_eq!(answer(get()), applied("claude-sonnet-4-6", Value::Null));
+    for settings in [json!({"model": "opus"}), json!({"effortLevel": "high"})] {
+        answer(json!({"subtype": "apply_flag_settings", "settings": settings}));
+    }
+    assert_eq!(answer(get()), applied("opus", json!("high")));
+    let plan = json!({"subtype": "set_permission_mode", "mode": "plan"});
+    assert_eq!(answer(plan), json!({"mode": "plan"}));
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn initialize_handshake_honors_resume_flag_and_env_scenario_config() {
     let dir = TempDir::new("init-resume");
     let scenario_path = dir.path().join("scenario.json");

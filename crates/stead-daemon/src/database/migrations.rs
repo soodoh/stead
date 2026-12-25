@@ -246,6 +246,32 @@ pub const MIGRATIONS: &[&str] = &[
     -- log that the user has read, or 0.
     ALTER TABLE threads ADD COLUMN read_seq INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- What each Thread runs on, beside its profile. The model and the effort are the Harness's
+    -- names, and the access level is its JSON on the wire. Every Thread had full access before.
+    ALTER TABLE threads ADD COLUMN model TEXT;
+    ALTER TABLE threads ADD COLUMN effort TEXT;
+    ALTER TABLE threads ADD COLUMN access_level TEXT NOT NULL DEFAULT '\"full_access\"';
+    ALTER TABLE threads ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0;
+    -- What it was started from, as its JSON on the wire, if anything.
+    ALTER TABLE threads ADD COLUMN parent TEXT;
+    -- How the Thread's next Harness session starts, as JSON, while the process of the current one
+    -- still has to end first.
+    ALTER TABLE threads ADD COLUMN next_session TEXT;
+
+    -- How a Harness session started, as JSON, or NULL for a Thread's first.
+    ALTER TABLE harness_sessions ADD COLUMN start TEXT;
+    -- The Harness and the home directory it was last launched with, as JSON. It is NULL until
+    -- then, and for sessions from before this, which are all Claude's in its own home.
+    ALTER TABLE harness_sessions ADD COLUMN continuation_key TEXT;
+    -- What its process runs with, as JSON, for as long as one runs. One from before this has
+    -- none, and is replaced.
+    ALTER TABLE harness_sessions ADD COLUMN runs_with TEXT;
+
+    -- Whether the adapter has been given the command. Until it turns the command into bytes, it
+    -- keeps it for later.
+    ALTER TABLE outbox ADD COLUMN given INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

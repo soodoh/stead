@@ -33,7 +33,7 @@ use stead_protocol::server::{
 };
 use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::terminal::{TerminalId, TerminalSize};
-use stead_protocol::thread::{Thread, ThreadState};
+use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
 use stead_protocol::thread_log::{Entry, Items, ThreadId, fold};
 use stead_protocol::{ControlFrame, Nonce, Timestamp};
 
@@ -567,6 +567,11 @@ pub fn a_thread(id: &str, cwd: &str, title: Option<&str>, state: ThreadState) ->
         title: title.map(str::to_owned),
         state,
         profile: "claude".to_owned(),
+        model: None,
+        effort: None,
+        access_level: AccessLevel::FullAccess,
+        plan_mode: false,
+        parent: None,
     }
 }
 

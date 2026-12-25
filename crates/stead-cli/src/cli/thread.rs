@@ -16,7 +16,7 @@ use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread::Thread;
 use stead_protocol::thread_log::{ItemId, Items, ThreadId, TurnOutcome, changed_item, fold};
 
-use super::link::{Failure, Link};
+use super::link::{Failure, Link, report_outcome, unexpected_response, write_line};
 use super::output::{Transcript, thread_line};
 use super::turn::TurnWatch;
 use super::{Cli, ExitStatus};
@@ -125,6 +125,7 @@ impl<W: Write> Invocation<'_, '_, W> {
         let body = RequestBody::ThreadCreate {
             cwd: absolute(cwd.unwrap_or("."))?,
             title,
+            options: None,
         };
         let ResponseBody::ThreadCreated { thread } = self.link.call(body, |_| {})? else {
             return Err(unexpected_response());
@@ -338,17 +339,11 @@ impl<W: Write> Invocation<'_, '_, W> {
     /// Prints what a command did: `json` with `--json`, nothing with `--quiet`, else
     /// `plain`.
     fn report(&mut self, json: &serde_json::Value, plain: &str) -> Result<(), Failure> {
-        if self.cli.json {
-            self.print_line(&json.to_string())
-        } else if self.cli.quiet {
-            Ok(())
-        } else {
-            self.print_line(plain)
-        }
+        report_outcome(self.cli, self.stdout, json, plain)
     }
 
     fn print_line(&mut self, line: &str) -> Result<(), Failure> {
-        self.print(&format!("{line}\n"))
+        write_line(self.stdout, line)
     }
 
     fn print(&mut self, text: &str) -> Result<(), Failure> {
@@ -381,8 +376,4 @@ pub(super) fn absolute(path: &str) -> Result<String, Failure> {
 fn to_json(value: &impl serde::Serialize) -> Result<String, Failure> {
     serde_json::to_string(value)
         .map_err(|error| Failure::request(format!("can't encode the output: {error}")))
-}
-
-fn unexpected_response() -> Failure {
-    Failure::request("Steady answered with something this stead doesn't expect")
 }

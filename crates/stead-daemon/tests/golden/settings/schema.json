@@ -456,7 +456,8 @@
 						"additionalProperties": {
 							"$ref": "#/$defs/SecretValue"
 						},
-						"description": "Environment variables to set."
+						"description": "Environment variables to set.",
+						"default": {}
 					},
 					"home": {
 						"type": ["string", "null"],
@@ -527,6 +528,7 @@
 							}
 						],
 						"description": "Antigravity's API key.",
+						"default": null,
 						"x-sensitive": true
 					},
 					"auth_method_id": {
@@ -737,6 +739,7 @@
 						"$ref": "#/$defs/SecretValue"
 					},
 					"description": "Headers to send.",
+					"default": {},
 					"x-sensitive": true
 				},
 				"interval": {
@@ -806,6 +809,7 @@
 						"$ref": "#/$defs/SecretValue"
 					},
 					"description": "Headers to send.",
+					"default": {},
 					"x-sensitive": true
 				},
 				"kinds": {

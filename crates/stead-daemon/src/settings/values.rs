@@ -90,7 +90,7 @@ pub(super) fn interval<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Spa
 
 // Neither its `Debug` form nor an error about it gives the value away.
 /// A credential, or anything else that may be one: the value itself, or where to find it.
-#[derive(Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     untagged,
     expecting = "expected a string, `{ env = \"VARIABLE\" }` or `{ secret = \"name\" }`"
@@ -103,7 +103,7 @@ pub enum SecretValue {
 }
 
 /// Where to find a credential.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretReference {
     /// `{ env = "VARIABLE" }`: in this variable of Steady's own environment.
