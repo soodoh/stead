@@ -19,6 +19,7 @@ concurrency:
 jobs:
   # GitHub's macOS runners are scarce, and a PR can't merge while its job waits for one. macOS runs
   # only for PRs that touch code whose behaviour depends on the operating system, and on dispatch.
+  # When no runner takes a PR's job, the CI gate passes without it; macos.yml tests main every night.
   # Run this workflow by hand before a release that ships a macOS build.
   scope:
     name: Test scope
@@ -42,14 +43,18 @@ jobs:
           # Processes, sockets, file locks, terminals and native code, with the tests that drive them.
           os_paths=(
             .github/workflows/ci.yml
+            crates/stead-cli/src/cli/secret.rs
             crates/stead-cli/src/config/files.rs
             crates/stead-cli/src/connect
             crates/stead-cli/src/connect.rs
+            crates/stead-cli/src/editor.rs
             crates/stead-cli/src/opener.rs
             crates/stead-cli/src/terminal_io.rs
             crates/stead-cli/tests/common/e2e.rs
             crates/stead-cli/tests/common/pty.rs
             crates/stead-cli/tests/config.rs
+            crates/stead-cli/tests/config_cli.rs
+            crates/stead-cli/tests/config_e2e.rs
             crates/stead-cli/tests/connect.rs
             crates/stead-cli/tests/opener.rs
             crates/stead-client/src/lib.rs
@@ -76,6 +81,8 @@ jobs:
             crates/stead-daemon/tests/settings_reload.rs
             crates/stead-daemon/tests/slow_clients.rs
             crates/stead-daemon/tests/upgrade.rs
+            crates/stead-harness/src/claude/reader/store.rs
+            crates/stead-harness/tests/claude_reader/discover.rs
             crates/stead-harness/src/codex/store.rs
             crates/stead-harness/src/copilot.rs
             crates/stead-harness/tests/codex_reader.rs
@@ -229,11 +236,16 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
     steps:
       # Every needed job must succeed. A failed, cancelled, or skipped job fails
-      # the gate, which is the only CI check the ruleset requires.
+      # the gate, which is the only CI check of this workflow the ruleset requires.
+      # The one exception is a PR's macOS job that never got a runner.
       - name: Verify required jobs
         env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS_API: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
           SCOPE: ${{ needs.scope.result }}
           SKILLS: ${{ needs.skills.result }}
           LINT: ${{ needs.lint.result }}
@@ -241,6 +253,27 @@ jobs:
           TEST_MUSL: ${{ needs.test-musl.result }}
           SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
         run: |
+          # Whether macOS is the only Test job that didn't succeed, and no runner ever took it. GitHub
+          # cancels such a job after 15 minutes, and needs.test.result is then `abandoned`. A job
+          # cancelled sooner was cancelled by something else.
+          only_macos_lacked_a_runner() {
+            gh api "$JOBS_API" | jq -e '
+              [.jobs[] | select((.name | startswith("Test (")) and .name != "Test (x86_64 musl)" and .conclusion != "success")]
+              | length > 0 and all(
+                  .name == "Test (macos-latest)"
+                  and .conclusion == "cancelled"
+                  and (.runner_name // "") == ""
+                  and (.steps | length) == 0
+                  and (.completed_at | fromdate) - (.created_at | fromdate) >= 14 * 60
+                )' > /dev/null
+          }
+
+          # Only a PR: a run by hand, as before a release, must test macOS to pass.
+          if [[ $GITHUB_EVENT_NAME == pull_request && $TEST == abandoned ]] && only_macos_lacked_a_runner; then
+            echo "::warning::No macOS runner was available, so this PR wasn't tested on macOS. The nightly macOS run tests main."
+            TEST=success
+          fi
+
           status=0
           for job in "Test scope=$SCOPE" "Vendored Skills=$SKILLS" "Lint=$LINT" "Test=$TEST" "Test (x86_64 musl)=$TEST_MUSL" "Supply chain=$SUPPLY_CHAIN"; do
             name=${job%%=*}

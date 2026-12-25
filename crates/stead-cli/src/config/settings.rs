@@ -10,7 +10,7 @@ use super::look::{self, Chips, HarnessLook, ModeIndicator, Statusline};
 use crate::keymap::KeysConfig;
 
 /// Stead's settings on this Device.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 #[schemars(title = "Stead's config.toml")]
 pub struct Config {

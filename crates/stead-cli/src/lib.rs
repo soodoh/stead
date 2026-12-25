@@ -7,6 +7,7 @@
 //! - [`app`]: the TUI as a state machine: the shell, its Views and the composer;
 //! - [`keymap`]: which key does what: contexts, presets, remaps and the help listing;
 //! - [`config`]: `config.toml`, loaded, watched and edited, and the client state file;
+//! - [`editor`]: reusable local `$EDITOR` compare-and-swap edit flow;
 //! - [`render`]: draws the TUI;
 //! - [`tui`]: runs the TUI in a terminal;
 //! - [`opener`]: opens web addresses in the user's browser;
@@ -21,6 +22,7 @@ pub mod cli;
 mod composer;
 pub mod config;
 pub mod connect;
+pub mod editor;
 pub mod keymap;
 pub mod opener;
 pub mod render;
