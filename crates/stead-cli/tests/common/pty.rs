@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::{ptr, thread};
+use std::{panic, ptr, thread};
 
 use super::wait_for;
 
@@ -29,14 +29,22 @@ struct Output {
     emulator: vt100::Parser,
 }
 
+enum Terminal {
+    /// Still open while the child runs, so its settings can be read live.
+    Open(OwnedFd),
+    /// Closed once the child has exited so the emulator sees EOF/`EIO`, with the final mode cached.
+    Closed { cooked: bool },
+}
+
 /// A command that runs in a terminal of 80×24. It is killed when this is dropped.
 pub struct Pty {
     child: Child,
     /// The terminal emulator's end.
     controller: File,
-    /// The command's end, which outlives the command here so that its settings can be read.
-    terminal: OwnedFd,
+    terminal: Terminal,
     output: Arc<Mutex<Output>>,
+    /// Kept so `wait` can wait for the emulator to drain remaining output.
+    emulator: Option<thread::JoinHandle<()>>,
 }
 
 impl Pty {
@@ -70,14 +78,17 @@ impl Pty {
             answered: 0,
             emulator: vt100::Parser::new(rows, columns, 0),
         }));
-        let pty = Self {
+        let controller_for_pty = controller.try_clone().unwrap();
+        let output_for_emulator = Arc::clone(&output);
+        let emulator =
+            thread::spawn(move || emulate(controller, &output_for_emulator, enhances_keyboard));
+        Self {
             child,
-            controller: controller.try_clone().unwrap(),
-            terminal,
-            output: Arc::clone(&output),
-        };
-        thread::spawn(move || emulate(controller, &output, enhances_keyboard));
-        pty
+            controller: controller_for_pty,
+            terminal: Terminal::Open(terminal),
+            output,
+            emulator: Some(emulator),
+        }
     }
 
     fn output(&self) -> MutexGuard<'_, Output> {
@@ -117,19 +128,10 @@ impl Pty {
 
     /// Whether the terminal takes whole lines and echoes them, as a shell leaves it.
     pub fn is_cooked(&self) -> bool {
-        // SAFETY: termios is plain data, for which zeroes are valid, and tcgetattr only
-        // writes to it.
-        let settings = unsafe {
-            let mut settings: libc::termios = std::mem::zeroed();
-            assert_eq!(
-                libc::tcgetattr(self.terminal.as_raw_fd(), &mut settings),
-                0,
-                "{}",
-                io::Error::last_os_error()
-            );
-            settings
-        };
-        settings.c_lflag & (libc::ICANON | libc::ECHO) == libc::ICANON | libc::ECHO
+        match &self.terminal {
+            Terminal::Open(terminal) => is_cooked(terminal),
+            Terminal::Closed { cooked } => *cooked,
+        }
     }
 
     /// Sends `signal` to the command.
@@ -145,12 +147,52 @@ impl Pty {
         self.signal(libc::SIGINT);
     }
 
-    /// Waits for the command to exit.
+    /// Waits for the command to exit and for the emulator to process all of its output.
     #[track_caller]
     pub fn wait(&mut self) -> ExitStatus {
-        let status = wait_for(|| self.child.try_wait().unwrap());
-        status.unwrap_or_else(|| panic!("it still runs:\n{}", self.screen().contents()))
+        let status = wait_for(|| self.child.try_wait().unwrap())
+            .unwrap_or_else(|| panic!("it still runs:\n{}", self.screen().contents()));
+        self.drain_output();
+        status
     }
+
+    #[track_caller]
+    fn drain_output(&mut self) {
+        if let Terminal::Open(terminal) = &self.terminal {
+            let cooked = is_cooked(terminal);
+            self.terminal = Terminal::Closed { cooked };
+        }
+        let Some(emulator) = self.emulator.as_ref() else {
+            return;
+        };
+        if wait_for(|| emulator.is_finished().then_some(())).is_none() {
+            panic!(
+                "the terminal emulator did not finish:\n{}",
+                self.screen().contents()
+            );
+        }
+        if let Some(emulator) = self.emulator.take()
+            && let Err(payload) = emulator.join()
+        {
+            panic::resume_unwind(payload);
+        }
+    }
+}
+
+fn is_cooked(terminal: &OwnedFd) -> bool {
+    // SAFETY: termios is plain data, for which zeroes are valid, and tcgetattr only
+    // writes to it.
+    let settings = unsafe {
+        let mut settings: libc::termios = std::mem::zeroed();
+        assert_eq!(
+            libc::tcgetattr(terminal.as_raw_fd(), &mut settings),
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        settings
+    };
+    settings.c_lflag & (libc::ICANON | libc::ECHO) == libc::ICANON | libc::ECHO
 }
 
 impl Drop for Pty {
@@ -205,9 +247,22 @@ fn emulate(mut controller: File, output: &Mutex<Output>, enhances_keyboard: bool
             let asks_keyboard = find(&new[..at], KEYBOARD_QUERY).is_some();
             output.answered += at + DEVICE_QUERY.len();
             if asks_keyboard && enhances_keyboard {
-                controller.write_all(KEYBOARD_REPLY).unwrap();
+                write_reply(&mut controller, KEYBOARD_REPLY);
             }
-            controller.write_all(DEVICE_REPLY).unwrap();
+            write_reply(&mut controller, DEVICE_REPLY);
+        }
+    }
+}
+
+fn write_reply(controller: &mut File, reply: &[u8]) {
+    if let Err(error) = controller.write_all(reply) {
+        // The child may have exited and closed the terminal end before this query was read.
+        let closed = matches!(
+            error.raw_os_error(),
+            Some(libc::EIO | libc::EPIPE | libc::ENXIO)
+        );
+        if !closed {
+            panic!("failed to reply to terminal query: {error}");
         }
     }
 }
