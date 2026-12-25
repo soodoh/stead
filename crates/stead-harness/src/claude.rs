@@ -58,6 +58,7 @@ use crate::launch::{
     HeadlessLaunchRequest, LaunchError, LaunchSpec, OneShotLaunchRequest, OutputError,
 };
 use crate::request::{OptionId, RequestId};
+use crate::retry::Retry;
 use crate::tool_output::output_text;
 use crate::version_notice::SessionVersionNotice;
 
@@ -342,16 +343,12 @@ impl ClaudeAdapter {
             (Some("server_error"), None) => "Claude's API returned a server error".to_owned(),
             (_, None) => "Claude couldn't reach the API".to_owned(),
         };
-        let retrying = match retry.retry_delay_ms {
-            Some(millis) => format!("retrying in {}", retry_delay(millis)),
-            None => "retrying".to_owned(),
-        };
-        let attempt = match (retry.attempt, retry.max_retries) {
-            (Some(attempt), Some(max)) if attempt > 1 => format!(" (attempt {attempt} of {max})"),
-            (Some(attempt), None) if attempt > 1 => format!(" (attempt {attempt})"),
-            _ => String::new(),
-        };
-        let text = format!("{reason} · {retrying}{attempt}");
+        let text = Retry {
+            delay_ms: retry.retry_delay_ms,
+            attempt: retry.attempt,
+            most: retry.max_retries,
+        }
+        .notice(&reason);
         self.emit_notice(NoticeLevel::Warning, text);
     }
 
@@ -1331,15 +1328,6 @@ impl ClaudeAdapter {
         if let Some(plan) = plan {
             self.emit(scope, anchor, EventKind::PlanUpdated { plan });
         }
-    }
-}
-
-fn retry_delay(millis: u64) -> String {
-    let seconds = millis.saturating_add(500).div_euclid(1000).max(1);
-    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
-        (0, 0, seconds) => format!("{seconds}s"),
-        (0, minutes, seconds) => format!("{minutes}m {seconds:02}s"),
-        (hours, minutes, _) => format!("{hours}h {minutes:02}m"),
     }
 }
 

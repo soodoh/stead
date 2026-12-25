@@ -2128,6 +2128,32 @@ fn a_withdrawal_does_not_wait_for_a_retry() {
     assert_eq!(records(&mut adapter), [clear("w")]);
 }
 
+#[test]
+fn a_retry_is_a_notice_in_the_turn() {
+    let retry = |attempt: u32, delay: u64, error: &str| {
+        json!({
+            "type": "auto_retry_start", "attempt": attempt, "maxAttempts": 3, "delayMs": delay,
+            "errorMessage": error,
+        })
+    };
+    let mut adapter = with_three_steers();
+    let lines = [
+        step("turn_end"),
+        step("agent_end"),
+        retry(1, 2000, "529: {\"message\":\"Overloaded\"}"),
+        retry(2, 90_000, "fetch failed"),
+        step("auto_retry_start"),
+    ];
+    feed(&mut adapter, &lines);
+    let notices = [
+        "The model is overloaded · retrying in 2s",
+        "fetch failed · retrying in 1m 30s (attempt 2 of 3)",
+        "The model failed · retrying",
+    ];
+    let notices = notices.map(|text| notice(NoticeLevel::Warning, text));
+    assert_eq!(events(&mut adapter), notices);
+}
+
 /// The request reaches pi when it has taken the first message, but hasn't said so.
 #[test]
 fn messages_given_back_between_two_steps_are_sent_again_once_it_is_known_which_was_read() {

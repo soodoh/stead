@@ -192,6 +192,7 @@ These are about the sessions it stores under `$CODEX_HOME`. Codex as an ACP agen
 - **Questions:** a dialog's request has its own id and nothing that names the prompt or Turn it is for. **[docs]** 1.10.0
 - **Questions:** a dialog that gets the tool's `signal` closes when the agent is aborted. Nothing on the wire says so until the tool call ends. **[docs]** 1.10.0
 - **Turns:** wait for `agent_settled`. Retries, compaction and queued messages can follow `agent_end`. **[docs]**
+- **Turns:** a retry follows the `agent_end` of the failed response, with `auto_retry_start` (`attempt`, `maxAttempts`, `delayMs`, `errorMessage`) before the wait. `errorMessage` can be the API's whole answer, such as `503: {"message":"overloaded"}`. **[tested]** 1.10.0
 - **Turns:** an extension can start one on an idle session, so an `agent_start` may have no prompt. **[docs]**
 - **Steering:** pi handles RPC lines concurrently, so `clear_queue` or `abort` overtakes a prompt it hasn't acknowledged. **[tested]** 1.10.0
 - **Steering:** an `abort` while a tool runs adds the next queued steer to the session, and pi stops without answering it. A prompt sent before `agent_settled` ends up the same way. **[tested]** 1.10.0

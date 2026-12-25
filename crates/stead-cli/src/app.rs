@@ -36,7 +36,7 @@ use stead_protocol::handshake::RejectReason;
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::stream::SubscriptionId;
 use stead_protocol::thread_log::{
-    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, Patch, ThreadId,
+    ApprovalAnswer, ApprovalDecision, EntryBody, ItemId, ItemKind, Items, ThreadId,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -45,13 +45,14 @@ use crate::config::{ClientState, Edit, Filters, LoadedConfig, Motion, ProjectKey
 use crate::connect::{EnvironmentEvent, EnvironmentName};
 use crate::keymap::{Action, ComposerMode, Context, OptionHint, Pending, Preset, Resolution};
 use crate::render;
+use crate::render::conversation::Moving;
 use crate::render::folding::{Folds, has_ended};
 use crate::render::motion::Pulse;
 use crate::text::one_line;
 pub(crate) use find::Find;
 pub(crate) use index::{Activity, Index, PullRequestState, ThreadRecord};
-use open_thread::OpenThread;
 pub(crate) use open_thread::TAIL;
+use open_thread::{OpenThread, is_text};
 use outline::{Group, Move};
 use pace::Pace;
 use pages::PageState;
@@ -637,13 +638,11 @@ impl App {
 
     /// How long after a tick the next one is due.
     pub fn tick_after(&self) -> Duration {
-        let is_text = self.thread.as_ref().is_some_and(|it| it.pace.is_behind());
-        match self.motion() {
-            _ if !self.moves() => IDLE_TICK,
-            Motion::Full if is_text => TEXT_TICK,
-            Motion::Full => SHIMMER_TICK,
-            Motion::Reduced if is_text => SHIMMER_TICK,
-            Motion::Reduced | Motion::Off => SLOW_TICK,
+        match (self.moving(), self.motion()) {
+            (None, _) => IDLE_TICK,
+            (Some(Moving::Text), Motion::Full) => TEXT_TICK,
+            (_, Motion::Full) | (Some(Moving::Text), Motion::Reduced) => SHIMMER_TICK,
+            (_, Motion::Reduced | Motion::Off) => SLOW_TICK,
         }
     }
 
@@ -651,27 +650,25 @@ impl App {
         self.loaded.config.conversation.motion
     }
 
-    /// Whether what shows of the open Thread changes with time alone.
-    fn moves(&self) -> bool {
-        let Some(thread) = &self.thread else {
-            return false;
-        };
-        let runs = match self.view().open_subagent() {
+    /// What changes on the screen of the open Thread with time alone, if anything does.
+    fn moving(&self) -> Option<Moving> {
+        let thread = self.thread.as_ref()?;
+        let view = self.view();
+        let runs = match view.open_subagent() {
             Some(subagent) => !has_ended(subagent.status),
             None => matches!(
-                self.status(),
+                view.status,
                 ThreadStatus::Working | ThreadStatus::Interrupting
             ),
         };
-        runs || thread.lingers() || thread.pace.moves() || self.shows_running_subagent()
-    }
-
-    /// Whether a Subagent shows that is running, which can go on after the Turn that started it.
-    fn shows_running_subagent(&self) -> bool {
-        let thread = self.thread.as_ref();
-        // Most of the time there is none, and then nothing has to be laid out.
-        thread.is_some_and(OpenThread::has_running_subagent)
-            && render::conversation::shows_running_subagent(&self.view())
+        // Most of the time the rest can't move, and then nothing has to be laid out.
+        let may_move = thread.pace.any_behind()
+            || !runs
+                && (thread.pace.any_moves() || thread.lingers() || thread.has_running_subagent());
+        let shown = may_move
+            .then(|| render::conversation::moving(&view, self.conversation_size()))
+            .flatten();
+        shown.or(runs.then_some(Moving::Work))
     }
 
     /// Handles one input, and returns what to do about it, in order.
@@ -698,7 +695,14 @@ impl App {
                 // was asked for.
                 self.pending = Pending::default();
                 self.withdraw_quit_question();
-                self.in_place(|app| app.loaded = *loaded);
+                self.in_place(|app| {
+                    app.loaded = *loaded;
+                    if !app.view().pulse().is_smooth()
+                        && let Some(thread) = &mut app.thread
+                    {
+                        thread.pace.catch_up();
+                    }
+                });
                 self.config_error = error;
                 Vec::new()
             }
@@ -722,26 +726,21 @@ impl App {
                         Some(RequestBody::ViewActivity { .. } | RequestBody::ThreadMarkRead { .. })
                     )
                 }
-                // Text shows with the next tick, at its own pace.
+                // What it does to the screen is known once it is there.
                 ClientEvent::ThreadLogEntry { entry, .. } => {
-                    let is_text = matches!(
-                        entry.body,
-                        EntryBody::Patch {
-                            patch: Patch::AppendText { .. },
-                            ..
-                        }
-                    );
-                    !is_text || self.motion() == Motion::Off || self.now.is_none()
+                    let is_text =
+                        matches!(&entry.body, EntryBody::Patch { patch, .. } if is_text(patch));
+                    !is_text || self.now.is_none()
                 }
                 _ => true,
             },
-            AppInput::Tick(now) => self.moves() || self.ages(*now),
+            AppInput::Tick(now) => self.moving().is_some() || self.ages_change(*now),
             AppInput::Tty(_) | AppInput::Config { .. } => true,
         }
     }
 
     /// Whether how long ago something was shows differently from `now` on.
-    fn ages(&self, now: Timestamp) -> bool {
+    fn ages_change(&self, now: Timestamp) -> bool {
         let is_same =
             |then| render::age(Some(then), self.now) == render::age(Some(then), Some(now));
         !self.index.times().all(is_same)
@@ -762,11 +761,10 @@ impl App {
             }
         }
         let thread = self.thread.as_ref();
-        if thread.is_some_and(|it| it.pace.moves() || it.lingers()) {
-            let smooth = self.view().pulse().is_smooth();
+        if thread.is_some_and(|it| it.pace.any_moves() || it.lingers()) {
             self.in_place(|app| {
                 if let Some(thread) = &mut app.thread {
-                    thread.pace.pass(passed, smooth);
+                    thread.pace.pass(passed);
                     thread.drop_lingering(now);
                 }
             });
@@ -918,12 +916,15 @@ impl App {
                     // text streams in too fast to look on every entry.
                     let is_scoped =
                         matches!(&entry.body, EntryBody::Create { item } if item.scope.is_some());
+                    let smooth = self.view().pulse().is_smooth();
                     self.in_place(|app| {
                         if let Some(thread) = &mut app.thread {
                             thread.head = cursor.seq;
-                            thread.fold(&entry, app.now);
+                            thread.fold(&entry, app.now, smooth);
                         }
                     });
+                    // Smooth text shows with the next tick, at its own pace.
+                    self.changed |= !smooth && self.moving().is_some();
                     if is_scoped {
                         return self.load_missing_starts().into_iter().collect();
                     }

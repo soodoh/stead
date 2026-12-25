@@ -345,14 +345,65 @@ pub(crate) fn unfinished(view: &ViewState<'_>) -> (HashSet<ItemId>, HashSet<Turn
     (items, turns)
 }
 
-/// Whether any block is a Subagent that is running.
-pub(crate) fn shows_running_subagent(view: &ViewState<'_>) -> bool {
-    let conversation = Conversation::new(view, Size::default());
-    let mut blocks = conversation.layout.blocks.iter();
-    blocks.any(|block| {
-        let is_subagent = matches!(block.kind, BlockKind::Subagent { .. });
-        is_subagent && !is_done(&conversation.items[block.at])
-    })
+/// Something that changes on the screen with time alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Moving {
+    /// Text that shows bit by bit.
+    Text,
+    /// Work that goes on, or whose output is about to go.
+    Work,
+}
+
+/// What moves in the conversation in an area of this size. Text comes first, since it is faster.
+pub(crate) fn moving(view: &ViewState<'_>, size: Size) -> Option<Moving> {
+    let conversation = Conversation::new(view, size);
+    let end = view.scroll.saturating_add(size.height.into());
+    let mut below = conversation.footer().len();
+    let mut works = false;
+    for (at, block) in conversation.layout.blocks.iter().enumerate().rev() {
+        if below >= end {
+            break;
+        }
+        let (blank, rows) = conversation.block(at, Colors::Off);
+        // Where nothing of a text shows yet, its first row is still to come.
+        let is_on_screen = rows.is_empty() || below + rows.len() > view.scroll;
+        below += blank.len() + rows.len();
+        if !is_on_screen || block.level != Level::Item {
+            continue;
+        }
+        let item = &conversation.items[block.at];
+        let (is_behind, moves) = match block.kind {
+            // Only its label shows.
+            BlockKind::Thought {
+                live: false,
+                open: false,
+            } => (false, false),
+            BlockKind::Plain | BlockKind::Thought { .. } => {
+                (view.pace.is_behind(&item.id), view.pace.moves(&item.id))
+            }
+            BlockKind::Subagent { .. } => (false, !is_done(item)),
+            BlockKind::Call { live, .. } => {
+                let lingers = view.folds.lingering.contains_key(&item.id);
+                (false, live && lingers && !view.folds.is_held(&item.id))
+            }
+            BlockKind::Calls { .. } | BlockKind::Worked { .. } => (false, false),
+        };
+        if is_behind {
+            return Some(Moving::Text);
+        }
+        works |= moves;
+    }
+    works.then_some(Moving::Work)
+}
+
+/// How a thought shows.
+#[derive(Clone, Copy)]
+struct ThoughtView {
+    /// Whether the agent has it, or it is held as if it did.
+    live: bool,
+    open: bool,
+    /// Whether all of its text shows, with none of it still to come.
+    all: bool,
 }
 
 /// What the blocks are drawn from.
@@ -418,8 +469,7 @@ impl<'a> Conversation<'a> {
         if all {
             return (text, false);
         }
-        let smooth = self.view.pulse().is_smooth();
-        self.view.pace.so_far(&item.id, text, smooth)
+        self.view.pace.so_far(&item.id, text)
     }
 
     /// Where the block with this id is.
@@ -512,12 +562,15 @@ impl<'a> Conversation<'a> {
             None => self.width,
         };
         let text_width = width.saturating_sub(GUTTER.into());
+        const WHOLE: ThoughtView = ThoughtView {
+            live: false,
+            open: true,
+            all: true,
+        };
         match &item.kind {
             ItemKind::Reasoning { .. } => {
                 let at = self.items.iter().rposition(|it| it.id == item.id);
-                at.map_or_else(Vec::new, |at| {
-                    self.thought(at, false, true, true, text_width)
-                })
+                at.map_or_else(Vec::new, |at| self.thought(at, WHOLE, text_width))
             }
             ItemKind::ToolCall { output, status, .. } => {
                 let call = Call::of(item);
@@ -604,14 +657,14 @@ impl<'a> Conversation<'a> {
         let text_width = width.saturating_sub(GUTTER.into());
         let in_gutter = |rows| marked(gutter(""), rows);
         let pulse = self.view.pulse();
+        // Find went to it, or the user reads back.
+        let found = self.view.folds.found.contains(&item.id);
+        let all = found || self.view.folds.is_held(&item.id);
         match &block.kind {
-            BlockKind::Plain => {
-                let found = self.view.folds.found.contains(&item.id);
-                let all = found || self.view.folds.is_held(&item.id);
-                self.item(item, colors, width, all)
-            }
+            BlockKind::Plain => self.item(item, colors, width, all),
             BlockKind::Thought { live, open } => {
-                in_gutter(self.thought(block.at, *live, *open, false, text_width))
+                let (live, open) = (*live, *open);
+                in_gutter(self.thought(block.at, ThoughtView { live, open, all }, text_width))
             }
             BlockKind::Calls { counted, open, .. } => {
                 let failed = counted.iter().filter(|at| has_failed(&self.items[**at]));
@@ -629,7 +682,7 @@ impl<'a> Conversation<'a> {
                 };
                 let lines = usize::from(settings.output_lines);
                 let shows_output = settings.output == CommandOutput::Inline;
-                let detail = if *open && self.view.folds.found.contains(&item.id) {
+                let detail = if *open && found {
                     Detail::Open(usize::MAX)
                 } else if *open {
                     Detail::Open(lines)
@@ -676,9 +729,9 @@ impl<'a> Conversation<'a> {
         }
     }
 
-    /// A thought: how long it took, and its text or, while it is `live`, the last lines of it. With
-    /// `all`, none of the text is still to come.
-    fn thought(&self, at: usize, live: bool, open: bool, all: bool, width: usize) -> Vec<Row> {
+    /// A thought: how long it took, and its text or, while it is live, the last lines of it.
+    fn thought(&self, at: usize, view: ThoughtView, width: usize) -> Vec<Row> {
+        let ThoughtView { live, open, all } = view;
         let item = &self.items[at];
         let ItemKind::Reasoning { text } = &item.kind else {
             return Vec::new();

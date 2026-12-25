@@ -31,10 +31,11 @@ pub(super) const OPTIONS: Options = Options::ENABLE_TABLES
 pub(super) fn render(text: &str, grows: bool, colors: Colors, width: usize) -> Vec<Row> {
     let text = printable(text);
     let text = if grows {
-        streaming::closed(with_literal_urls(streaming::settled(&text).to_owned()))
+        streaming::closed(streaming::settled(&text).to_owned())
     } else {
-        with_literal_urls(text)
+        text
     };
+    let text = with_literal_urls(text);
     let mut renderer = Renderer::new(colors, width.max(1));
     for event in Parser::new_ext(&text, OPTIONS) {
         renderer.event(event);
@@ -947,6 +948,19 @@ mod tests {
                 "At https://a.dev/_x/y **it",
                 "At {blue underlined}https://a.dev/_x/y<https://a.dev/_x/y>{} {bold}it",
             ),
+            // An address in it stays as it is.
+            (
+                "Run `curl https://a.dev/foo_bar",
+                "Run {yellow}curl {blue underlined}https://a.dev/foo_bar<https://a.dev/foo_bar>",
+            ),
+            (
+                "See **https://a.dev/_x/y",
+                "See {blue bold underlined}https://a.dev/_x/y<https://a.dev/_x/y>",
+            ),
+            (
+                "At https://a.dev/**x and",
+                "At {blue underlined}https://a.dev/**x<https://a.dev/**x>{} and",
+            ),
             // Nothing is in it yet.
             ("See **", "See"),
             ("See `", "See"),
@@ -990,6 +1004,27 @@ mod tests {
         assert_eq!(steps.len(), 3 + "Intro".len());
         let quoted = "> | a | b |\n> | - | - |\n> | c | d |\n";
         assert_eq!(so_far(&format!("{quoted}> | e")), shown(quoted, 60));
+    }
+
+    #[test]
+    fn a_row_that_does_not_start_with_a_bar_waits_too() {
+        let head = "Name | What\n--- | ---\n";
+        let table = format!("{head}one | two\nthree | four\n");
+        let mut steps: Vec<String> = Vec::new();
+        for (end, _) in table.char_indices().chain([(table.len(), ' ')]) {
+            steps.push(so_far(&table[..end]));
+        }
+        steps.dedup();
+        let whole = shown(&format!("{head}one | two\n"), 60);
+        let line = "Name | What".to_owned();
+        let expected = [line, whole.clone(), shown(&table, 60)];
+        assert_eq!(steps[steps.len() - 3..], expected);
+        // Nor does one that has no bar at all yet.
+        let piped = "| Name | What |\n| --- | --- |\n| one | two |\n";
+        assert_eq!(so_far(&format!("{piped}three ")), shown(piped, 60));
+        // After an empty line it is a paragraph.
+        let after = format!("{piped}\nthree ");
+        assert_eq!(so_far(&after), shown(&after, 60));
     }
 
     #[test]

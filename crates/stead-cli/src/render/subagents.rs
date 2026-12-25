@@ -148,7 +148,9 @@ impl Subagent {
             if self.status == ItemStatus::InProgress
                 && let Some(dash) = top.line.spans.get_mut(1)
             {
-                *dash = format!("{} ", pulse.spinner()).fg(Color::Yellow);
+                // Without a name, it is the whole line that starts there.
+                let rest = dash.content.strip_prefix('─').unwrap_or_default();
+                *dash = format!("{}{rest}", pulse.spinner()).fg(Color::Yellow);
             }
             *top = std::mem::take(top).saying(2);
         }
@@ -327,5 +329,25 @@ mod tests {
              │ The change is right. │\n\
              ╰──────────────────────╯"
         );
+    }
+
+    #[test]
+    fn the_border_of_a_running_card_is_as_wide_as_the_card() {
+        for name in ["Review the change", "", "日本語のテスト"] {
+            let subagent = Subagent {
+                name: name.to_owned(),
+                status: ItemStatus::InProgress,
+                ..reviewer("Reading")
+            };
+            for width in 5..=80 {
+                let rows = subagent.card(STILL_PULSE, width);
+                let widths = rows.iter().map(|row| row.line.width());
+                assert_eq!(widths.collect::<Vec<_>>(), [width; 3], "{name:?}");
+                assert!(
+                    rows[0].line.to_string().starts_with("╭●"),
+                    "{name:?} {width}"
+                );
+            }
+        }
     }
 }

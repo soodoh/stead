@@ -187,10 +187,13 @@ pub(crate) fn run(
     loop {
         terminal.draw(|frame| render::draw(frame, &app.view()))?;
         app.drawn();
+        let mut due = app.tick_after();
 
         while !app.needs_draw() {
+            let mut is_fed = false;
             while event::poll(wait)? {
                 wait = Duration::ZERO;
+                is_fed = true;
                 if let Some(exit) = feed(&mut app, AppInput::Tty(event::read()?), outside) {
                     return Ok(exit);
                 }
@@ -204,6 +207,7 @@ pub(crate) fn run(
                         return Err(io::Error::other("the connection to Steady has ended"));
                     }
                 };
+                is_fed = true;
                 if let Some(exit) = feed(&mut app, AppInput::Environment(event), outside) {
                     return Ok(exit);
                 }
@@ -212,9 +216,13 @@ pub(crate) fn run(
                     wait = Duration::ZERO;
                 }
             }
-            if last_tick.elapsed() >= app.tick_after() {
+            if is_fed {
+                due = app.tick_after();
+            }
+            if last_tick.elapsed() >= due {
                 last_tick = Instant::now();
                 feed(&mut app, tick(), outside);
+                due = app.tick_after();
                 if config.borrow_mut().poll(Instant::now()) {
                     let input = config_input(&config.borrow());
                     feed(&mut app, input, outside);

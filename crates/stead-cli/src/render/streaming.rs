@@ -6,6 +6,7 @@ use std::ops::Range;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use super::markdown::OPTIONS;
+use crate::text::urls;
 
 /// `text` without the lines at its end that don't show yet: one that is only a marker so far, and
 /// a row of a table that isn't complete. A table shows from its first row on.
@@ -15,15 +16,16 @@ pub(super) fn settled(mut text: &str) -> &str {
         let lines = text.strip_suffix('\n').unwrap_or(text);
         let start = lines.rfind('\n').map_or(0, |at| at + 1);
         let line = lines[start..].trim_start_matches([' ', '\t', '>']);
-        let is_held = if line.contains('|') {
-            match last_block(text) {
-                Last::Code => false,
-                Last::Table { rows } => !is_complete || rows == 0,
-                // Until the line below its head is there, a table isn't one.
-                Last::Other => line.starts_with('|'),
-            }
-        } else {
-            !is_complete && !lines[start..].trim().is_empty() && is_marker(line)
+        let is_only_marker =
+            || !is_complete && !lines[start..].trim().is_empty() && is_marker(line);
+        // A table has no empty lines in it.
+        let block = text.rfind("\n\n").map_or(text, |at| &text[at..]);
+        let is_held = match last_block(text, block.contains('|')) {
+            // A row needn't start with a `|`, or have one yet.
+            Last::Table { rows } => !is_complete || rows == 0,
+            Last::Code => is_only_marker(),
+            // Until the line below its head is there, a table isn't one.
+            Last::Other => line.starts_with('|') || is_only_marker(),
         };
         if !is_held {
             return text;
@@ -42,8 +44,12 @@ enum Last {
     Other,
 }
 
-fn last_block(text: &str) -> Last {
+/// Without a `|` in it, which `may_be_table` says, the block is looked at no further.
+fn last_block(text: &str, may_be_table: bool) -> Last {
     let mut last = Last::Other;
+    if !may_be_table {
+        return last;
+    }
     for event in Parser::new_ext(text, OPTIONS) {
         match (event, &mut last) {
             (Event::Start(Tag::CodeBlock(_)), _) => last = Last::Code,
@@ -69,7 +75,7 @@ fn is_marker(line: &str) -> bool {
     };
     let text = item.unwrap_or(line).trim_start();
     matches!(text, "[" | "[x" | "[X" | "[ ]" | "[x]" | "[X]")
-        || text.chars().all(|c| "#-*+_=`~:".contains(c))
+        || text.chars().all(|c| "#-*+_=`~:| ".contains(c))
 }
 
 /// `text` with what is open in its last paragraph closed: bold text and code. A single `*` or `_`
@@ -95,9 +101,9 @@ pub(super) fn closed(mut text: String) -> String {
             break;
         }
         // As in `2 ** 3`, `a**b` and `**/*.rs`.
-        let is_apart = text[at.end..].starts_with(|c: char| c.is_whitespace() || c == '/')
+        let opens_nothing = text[at.end..].starts_with(|c: char| c.is_whitespace() || c == '/')
             || text[..at.start].ends_with(|c: char| c.is_ascii_alphanumeric());
-        if is_code || !is_apart {
+        if is_code || !opens_nothing {
             closing.insert_str(0, marker);
         }
         if is_code {
@@ -109,8 +115,9 @@ pub(super) fn closed(mut text: String) -> String {
 }
 
 /// The runs of markers in the last paragraph of `text` that the parser takes for text, since
-/// nothing closes them.
+/// nothing closes them. The stars in a web address are a part of it.
 fn left_as_text(text: &str) -> Vec<Range<usize>> {
+    let urls = urls(text);
     let mut markers: Vec<Range<usize>> = Vec::new();
     let mut is_code = false;
     for (event, at) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
@@ -128,7 +135,7 @@ fn left_as_text(text: &str) -> Vec<Range<usize>> {
             Event::Text(_) if !is_code => {
                 for (offset, c) in text[at.clone()].char_indices() {
                     let start = at.start + offset;
-                    if !"*`".contains(c) {
+                    if !"*`".contains(c) || urls.iter().any(|url| url.contains(&start)) {
                         continue;
                     }
                     match markers.last_mut() {

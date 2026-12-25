@@ -77,13 +77,19 @@ pub(super) enum WireEvent {
     ExtensionUiRequest {
         id: String,
     },
+    /// pi asks the model again after a delay.
+    AutoRetryStart {
+        attempt: Option<u32>,
+        max_attempts: Option<u32>,
+        delay_ms: Option<u64>,
+        error_message: Option<String>,
+    },
     // The end of the agent's loop or a model response inside a Turn. More can follow either.
     AgentEnd,
     TurnStart,
     TurnEnd,
     // Known, with no Harness event.
     AutoRetryEnd,
-    AutoRetryStart,
     BashExecutionUpdate,
     CompactionStart,
     EntryAppended,

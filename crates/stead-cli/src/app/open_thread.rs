@@ -196,8 +196,8 @@ impl OpenThread {
     }
 
     /// Takes an entry of the log that has just come, `now`. Until the time is known, nothing can
-    /// wait for it to pass, so text shows at once.
-    pub(super) fn fold(&mut self, entry: &Entry, now: Option<Timestamp>) {
+    /// wait for it to pass, so text shows at once. It is evened out only if it is to be `smooth`.
+    pub(super) fn fold(&mut self, entry: &Entry, now: Option<Timestamp>, smooth: bool) {
         let changed = changed_item(entry);
         for reading in self.readings() {
             if let Some(find) = &mut reading.find {
@@ -222,11 +222,17 @@ impl OpenThread {
                 self.pace.finish(is_before);
             }
             EntryBody::Patch { patch, .. } => match patch {
-                Patch::AppendText { .. } | Patch::SetPlan { .. } if now.is_some() => {
-                    self.pace.arrive(&changed, before, after);
+                patch if is_text(patch) && now.is_some() => {
+                    self.pace.arrive(&changed, before, after, smooth);
                 }
                 Patch::SetStatus { status } if has_ended(*status) => {
-                    self.pace.finish(|id| *id == changed);
+                    let items = &self.items;
+                    let ended = items.get(&changed).and_then(started_subagent);
+                    let is_over = |id: &ItemId| {
+                        let scope = items.get(id).and_then(|it| it.scope.as_ref());
+                        *id == changed || ended.is_some() && scope == ended
+                    };
+                    self.pace.finish(is_over);
                     self.saw_end(&changed, entry.timestamp, now);
                 }
                 _ => {}
@@ -254,9 +260,11 @@ impl OpenThread {
         }
     }
 
-    /// Whether the output of a command still shows though it has ended.
+    /// Whether the output of a command may still show, in any View, though it has ended.
     pub(super) fn lingers(&self) -> bool {
-        !self.reading().folds.lingering.is_empty()
+        let subagents = self.subagents.iter().map(|it| &it.reading);
+        let mut readings = std::iter::once(&self.main).chain(subagents);
+        readings.any(|reading| !reading.folds.lingering.is_empty())
     }
 
     /// Lets the output go of the commands that ended long enough ago.
@@ -290,6 +298,19 @@ fn streamed_text(item: &Item) -> Option<&str> {
         ItemKind::AssistantMessage { text }
         | ItemKind::Reasoning { text }
         | ItemKind::Plan { text } => Some(text),
+        _ => None,
+    }
+}
+
+/// Whether a change is to the text of an item that can stream in.
+pub(super) fn is_text(patch: &Patch) -> bool {
+    matches!(patch, Patch::AppendText { .. } | Patch::SetPlan { .. })
+}
+
+/// The Subagent that an item started, if it did start one.
+fn started_subagent(item: &Item) -> Option<&SubagentId> {
+    match &item.kind {
+        ItemKind::SubagentStarted { subagent_id, .. } => Some(subagent_id),
         _ => None,
     }
 }

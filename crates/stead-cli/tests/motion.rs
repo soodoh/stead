@@ -60,6 +60,22 @@ fn is_redrawn(driver: &mut AppDriver<SteadTui>) -> bool {
     drawn
 }
 
+/// Lets time pass until `to`, and asserts that it is drawn whenever the screen is another, and only
+/// then. What shows at the start has been drawn.
+#[track_caller]
+fn assert_draws_only_changes(driver: &mut AppDriver<SteadTui>, from: i64, to: i64) {
+    is_redrawn(driver);
+    let mut drawn = driver.screen();
+    let mut at = from;
+    while at < to {
+        at = to.min(at + tick_after(driver));
+        driver.tick_at(at);
+        let screen = driver.screen();
+        assert_eq!(is_redrawn(driver), screen != drawn, "{at}\n{screen}");
+        drawn = screen;
+    }
+}
+
 /// The colours and weights of `text` on the screen.
 fn looks(driver: &AppDriver<SteadTui>, text: &str) -> Vec<(Color, Modifier)> {
     let at = find(driver, text);
@@ -145,6 +161,81 @@ fn without_motion_only_the_timer_moves() {
     assert_shows(&driver, "● Working · 5s");
     let after = driver.screen().replace("Working · 5s", "Working · 0s");
     assert_eq!(after, before);
+}
+
+#[test]
+fn without_motion_a_reply_is_whole_as_soon_as_it_is_complete() {
+    for reply in ["Done.", "It is done."] {
+        let steady = FakeSteady::new();
+        let mut log = Log::new(&steady);
+        let mut driver = open_turn(&steady, &mut log);
+        driver.save_config("conversation.motion = 'off'");
+        let bodies = [
+            text("a1", "assistant_message", ""),
+            append_text("a1", reply),
+            set_status("a1", "completed"),
+            completed("f1"),
+        ];
+        log.stream(&mut driver, bodies);
+        assert_shows(&driver, reply);
+        assert_draws_only_changes(&mut driver, 0, 2000);
+    }
+}
+
+#[test]
+fn turning_motion_off_shows_what_was_still_to_come() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_turn(&steady, &mut log);
+    let bodies = [
+        text("a1", "assistant_message", ""),
+        append_text("a1", "It is done."),
+        set_status("a1", "completed"),
+        completed("f1"),
+    ];
+    log.stream(&mut driver, bodies);
+    assert_hides(&driver, "done.");
+    driver.save_config("conversation.motion = 'off'");
+    assert_shows(&driver, "It is done.");
+}
+
+#[test]
+fn find_goes_to_what_is_still_to_come_of_a_thought() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_turn(&steady, &mut log);
+    let thought = format!("{}The needle is here.", "Some hay. ".repeat(60));
+    let bodies = [text("r1", "reasoning", ""), append_text("r1", &thought)];
+    log.stream(&mut driver, bodies);
+    driver.tick_at(33);
+    assert_hides(&driver, "needle");
+    driver.key(KeyCode::Esc);
+    type_text(&mut driver, "/needle");
+    driver.key(KeyCode::Enter);
+    assert_shows(&driver, "1 of 1");
+    let look = (Color::Yellow, Modifier::REVERSED);
+    let (color, modifier) = looks(&driver, "needle is")[0];
+    assert_eq!((color, modifier & Modifier::REVERSED), look);
+}
+
+#[test]
+fn what_is_still_to_come_of_a_thought_does_not_move_what_the_user_reads_back() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_turn(&steady, &mut log);
+    driver.save_config("conversation.thinking = 'show'");
+    let numbers: Vec<String> = (1..=60).map(|line| format!("line {line}.")).collect();
+    let bodies = [
+        text("a1", "assistant_message", &numbers.join("  \n")),
+        text("r1", "reasoning", ""),
+        append_text("r1", &"Some hay. ".repeat(60)),
+    ];
+    log.stream(&mut driver, bodies);
+    driver.tick_at(33);
+    let row = |driver: &AppDriver<SteadTui>| find(driver, "line 50.").y;
+    let before = row(&driver);
+    driver.mouse(wheel(MouseEventKind::ScrollUp));
+    assert_eq!(row(&driver), before + 3);
 }
 
 #[test]
@@ -505,6 +596,119 @@ fn an_idle_conversation_draws_nothing() {
         driver.key(KeyCode::Esc);
         assert!(is_redrawn(&mut driver));
     }
+}
+
+#[test]
+fn a_command_that_ends_with_the_turn_leaves_nothing_moving() {
+    for settings in [
+        "",
+        "conversation.output = 'panel'",
+        "conversation.output = 'hide'",
+        "conversation.tools = 'hide'",
+        "conversation.finished = 'open'",
+    ] {
+        let steady = FakeSteady::new();
+        let mut log = Log::new(&steady);
+        let mut driver = open_turn(&steady, &mut log);
+        driver.save_config(&format!("{settings}\n"));
+        let bodies = [
+            tool("t1", "cargo test", "in_progress"),
+            append_output("t1", &lines(3)),
+            set_status("t1", "completed"),
+            completed("f1"),
+        ];
+        log.stream(&mut driver, bodies);
+        assert_draws_only_changes(&mut driver, 0, 2000);
+    }
+}
+
+/// An entry that is something the Subagent `s1` did.
+fn in_subagent(mut body: Value) -> Value {
+    body["item"]["scope"] = "s1".into();
+    body
+}
+
+fn subagent(id: &str) -> Value {
+    let kind = json!({
+        "type": "subagent_started", "subagent_id": "s1", "description": "Look around",
+        "harness_ids": [], "status": "in_progress",
+    });
+    create(id, kind)
+}
+
+#[test]
+fn what_a_folded_subagent_writes_does_not_move() {
+    for motion in ["full", "reduced", "off"] {
+        let steady = FakeSteady::new();
+        let mut log = Log::new(&steady);
+        let mut driver = open_turn(&steady, &mut log);
+        driver.save_config(&format!("conversation.motion = '{motion}'"));
+        let bodies = [
+            subagent("s"),
+            text("a1", "assistant_message", "It is looking."),
+            completed("f1"),
+            in_subagent(text("a2", "assistant_message", "")),
+            in_subagent(text("p1", "plan", "Look")),
+        ];
+        log.stream(&mut driver, bodies);
+        assert_hides(&driver, "Look around");
+        is_redrawn(&mut driver);
+        let plan =
+            json!({ "type": "set_plan", "text": "Look at all of it, and then again. ".repeat(9) });
+        let bodies = [
+            append_text("a2", &"I have looked at a part of it. ".repeat(9)),
+            patch("p1", plan),
+        ];
+        log.stream(&mut driver, bodies);
+        assert!(!is_redrawn(&mut driver));
+        assert_draws_only_changes(&mut driver, 0, 3000);
+
+        // Once the Subagent has ended, so has what it wrote.
+        log.stream(&mut driver, [set_status("s", "completed")]);
+        click_on(&mut driver, "Worked");
+        click_on(&mut driver, "Look around");
+        assert_shows(&driver, "a part of it.");
+        assert_draws_only_changes(&mut driver, 3000, 5000);
+    }
+}
+
+#[test]
+fn a_running_subagent_that_is_scrolled_away_does_not_move() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_turn(&steady, &mut log);
+    driver.save_config("conversation.finished = 'open'");
+    let numbers: Vec<String> = (1..=60).map(|line| format!("line {line}.")).collect();
+    let bodies = [
+        subagent("s"),
+        text("a1", "assistant_message", &numbers.join("  \n")),
+        completed("f1"),
+    ];
+    log.stream(&mut driver, bodies);
+    assert_hides(&driver, "Look around");
+    assert_draws_only_changes(&mut driver, 0, 1000);
+}
+
+#[test]
+fn output_that_was_to_go_is_gone_when_the_user_leaves_a_subagent() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_turn(&steady, &mut log);
+    let bodies = [
+        subagent("s"),
+        in_subagent(text("a2", "assistant_message", "I looked.")),
+        set_status("s", "completed"),
+        tool("t1", "cargo test", "in_progress"),
+        append_output("t1", &lines(3)),
+    ];
+    log.stream(&mut driver, bodies);
+    log.stream(&mut driver, [set_status("t1", "completed")]);
+    assert_eq!(output_rows(&driver).len(), 3);
+    click_on(&mut driver, "Look around");
+    pass(&mut driver, 0, 1000);
+    type_text(&mut driver, "h");
+    assert_shows(&driver, "Ran 1 command");
+    assert_eq!(output_rows(&driver).len(), 0);
 }
 
 #[test]

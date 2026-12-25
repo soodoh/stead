@@ -391,15 +391,21 @@ impl App {
             change(self);
             return self.keep_open();
         }
+        let rows = self.rows_on_screen();
+        change(self);
+        self.keep_open();
+        self.keep(&rows);
+        self.hold();
+    }
+
+    /// The blocks on the screen and the row of each, from the one to go by to stay in place.
+    fn rows_on_screen(&self) -> Vec<(BlockId, isize)> {
         let screen = self.screen();
         let shown = screen.blocks.iter().rev().filter(|it| screen.shows(it));
         let rows = shown.map(|block| (block.id.clone(), screen.row_of(block)));
         // What starts above the screen may change there.
         let (starts_here, starts_above): (Vec<_>, Vec<_>) = rows.partition(|(_, row)| *row >= 0);
-        change(self);
-        self.keep_open();
-        self.keep(&[starts_here, starts_above].concat());
-        self.hold();
+        [starts_here, starts_above].concat()
     }
 
     /// Notes which blocks are open, so that they stay open when what is in them changes.
@@ -429,7 +435,13 @@ impl App {
     /// Holds what is on the screen in its form while the user reads back, with what they have opened
     /// or scrolled to since, and lets go of it once they are at the end again.
     pub(super) fn hold_or_let_go(&mut self) {
-        if self.view().scroll > 0 {
+        let view = self.view();
+        if view.scroll > 0 && view.folds.held.is_none() {
+            // All of a held thought shows, also what was still to come.
+            let rows = self.rows_on_screen();
+            self.hold();
+            self.keep(&rows);
+        } else if view.scroll > 0 {
             self.hold();
         } else if let Some(thread) = &mut self.thread {
             thread.reading_mut().folds.held = None;
