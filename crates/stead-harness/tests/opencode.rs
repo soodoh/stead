@@ -4620,23 +4620,15 @@ fn a_recorded_import_reads_as_the_1x_sessions_it_was_made_from() {
     // opencode does the stopped compaction again in the next prompt's run, and then sends the
     // prompt that had overflowed the context once more.
     let title = "Stopped in a compaction's retry wait";
-    let summary = "The user asked for a colour and a tree, and got blue.";
-    let events = before.read(&before.titled(title));
-    assert_eq!(
-        turns(&events),
-        "Name a colour.: completed | Name a tree.: interrupted | \
-         Name a metal. Name a tree.: completed"
-    );
-    assert_eq!(texts(&events), ["Blue.", "Oak."]);
-    // Wrong until #588 is fixed: once imported, the new summary reads as the model's answer, which
-    // also ends the Turn there.
-    let events = imported.read(&imported.titled(title));
-    assert_eq!(
-        turns(&events),
-        "Name a colour.: completed | Name a tree.: interrupted | \
-         Name a metal.: completed | Name a tree.: completed"
-    );
-    assert_eq!(texts(&events), ["Blue.", summary, "Oak."]);
+    for home in [&before, &imported] {
+        let events = home.read(&home.titled(title));
+        assert_eq!(
+            turns(&events),
+            "Name a colour.: completed | Name a tree.: interrupted | \
+             Name a metal. Name a tree.: completed"
+        );
+        assert_eq!(texts(&events), ["Blue.", "Oak."]);
+    }
 }
 
 /// How opencode 1.19.6 words the report of a background Subagent.
@@ -6556,7 +6548,8 @@ fn a_1x_redone_compaction_shows_that_opencode_died_in_an_earlier_step() {
     check_home(&home.reader());
 }
 
-/// 2.x's import keeps a redone summary step as any other, so it answers its prompt there.
+/// Once 2.x has imported a redone manual compaction, its summary step reads as in 1.x: none of its
+/// text is told, and it ends the prompt's Turn as interrupted.
 #[test]
 fn an_imported_redone_compaction_leaves_the_next_prompt_a_turn_of_its_own() {
     let (home, main) = imported_home();
@@ -6579,10 +6572,431 @@ fn an_imported_redone_compaction_leaves_the_next_prompt_a_turn_of_its_own() {
         [vec!["first"], vec!["next"], vec!["third"]]
     );
     assert_eq!(
+        texts_by_turn(&events[before..]),
+        [vec!["answered"], vec![], vec!["answer"]]
+    );
+    assert_eq!(
         outcomes(&events[before..]),
-        [const { TurnOutcome::Completed }; 3]
+        [
+            TurnOutcome::Completed,
+            TurnOutcome::Interrupted,
+            TurnOutcome::Completed,
+        ]
     );
     check_home(&home.reader());
+}
+
+#[test]
+fn an_imported_redone_auto_compaction_hides_its_summary_and_keeps_the_turn_whole() {
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    let time = 1_798_100_000_000_i64;
+    say_in_both(&home, &main, "first", time);
+    answer_in_both(&home, &main, "answered", time + 1);
+    let part = json!({"type": "compaction", "auto": true});
+    send_part_in_1x(&home, &main, "compact", time + 10, &part);
+    summarize_in_1x(
+        &home,
+        &main,
+        ("summary", "compact"),
+        time + 11,
+        None,
+        Some("MessageAbortedError"),
+    );
+    say_in_both(&home, &main, "next", time + 20);
+    let v1_step = json!({
+        "role": "assistant", "parentID": "msg_next", "summary": true,
+        "finish": "stop", "time": {"created": time + 21, "completed": time + 22},
+    });
+    home.execute(&format!(
+        "INSERT INTO message VALUES ('msg_again', '{main}', {}, {}, '{v1_step}'); \
+         INSERT INTO part VALUES ('prt_again', 'msg_again', '{main}', {}, {}, \
+         '{{\"type\":\"text\",\"text\":\"SUMMARY\"}}')",
+        time + 21,
+        time + 22,
+        time + 21,
+        time + 22,
+    ));
+    let v2_step = json!({
+        "agent": "compaction", "finish": "stop",
+        "time": {"created": time + 21, "completed": time + 22},
+        "content": [{"type": "text", "text": "SUMMARY"}],
+    });
+    add_to_2x(&home, &main, "again", "assistant", time + 21, &v2_step);
+    answer_in_both(&home, &main, "answer", time + 23);
+
+    let events = home.read(&main);
+    assert_eq!(
+        prompts_by_turn(&events[before..]),
+        [vec!["first"], vec!["next"]]
+    );
+    assert_eq!(
+        texts_by_turn(&events[before..]),
+        [vec!["answered"], vec!["answer"]]
+    );
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+}
+
+#[test]
+fn an_imported_redone_unwritten_summary_hides_its_parts_and_keeps_its_outcome() {
+    let time = 1_798_100_000_000_i64;
+    let failed = TurnOutcome::Failed {
+        error: "Overloaded".to_owned(),
+    };
+    let endings = unwritten_summaries()
+        .map(|(error, outcome)| (None, error, outcome))
+        .into_iter()
+        .chain([(Some("stop"), Some("APIError"), failed)]);
+    for is_auto in [true, false] {
+        for (finish, error, outcome) in endings.clone() {
+            for layout in [Layout::V1, Layout::Imported] {
+                let case = format!("auto: {is_auto}, {finish:?}, {error:?}, {layout:?}");
+                let (home, main) = empty_home(layout);
+                let before = home.read(&main).len();
+                say(&home, &main, "first", time, layout);
+                match layout {
+                    Layout::V1 => answer_in_1x(&home, &main, "answered", time + 1),
+                    Layout::Imported => answer_in_both(&home, &main, "answered", time + 1),
+                }
+                let part = json!({"type": "compaction", "auto": is_auto});
+                send_part_in_1x(&home, &main, "compact", time + 10, &part);
+                summarize_in_1x(
+                    &home,
+                    &main,
+                    ("summary", "compact"),
+                    time + 11,
+                    None,
+                    Some("MessageAbortedError"),
+                );
+                say(&home, &main, "next", time + 20, layout);
+                let v1_error =
+                    error.map(|name| json!({"name": name, "data": {"message": "Overloaded"}}));
+                let v1_step = json!({
+                    "role": "assistant", "parentID": "msg_next", "summary": true,
+                    "finish": finish, "error": v1_error,
+                    "time": {"created": time + 21, "completed": time + 22},
+                });
+                let v1_parts = [
+                    ("prt_again_t", json!({"type": "text", "text": "SUMMARY"})),
+                    (
+                        "prt_again_r",
+                        json!({"type": "reasoning", "text": "THINKING"}),
+                    ),
+                    (
+                        "prt_again_c",
+                        json!({
+                            "type": "tool", "tool": "bash", "callID": "call_summary",
+                            "state": {
+                                "status": "completed", "input": {"command": "ls"},
+                                "output": "notes.txt",
+                            },
+                        }),
+                    ),
+                ];
+                home.execute(&format!(
+                    "INSERT INTO message VALUES ('msg_again', '{main}', {}, {}, '{v1_step}')",
+                    time + 21,
+                    time + 22,
+                ));
+                for (part_id, part) in v1_parts {
+                    home.execute(&format!(
+                        "INSERT INTO part VALUES ('{part_id}', 'msg_again', '{main}', {}, {}, \
+                         '{part}')",
+                        time + 21,
+                        time + 22,
+                    ));
+                }
+                if layout == Layout::Imported {
+                    let v2_error = error.map(|name| {
+                        let kind = if name == "MessageAbortedError" {
+                            "aborted"
+                        } else {
+                            "provider.error"
+                        };
+                        json!({"type": kind, "message": "Overloaded"})
+                    });
+                    let v2_step = json!({
+                        "agent": "compaction", "finish": finish, "error": v2_error,
+                        "time": {"created": time + 21, "completed": time + 90},
+                        "content": [
+                            {"type": "text", "text": "SUMMARY"},
+                            {"type": "reasoning", "text": "THINKING"},
+                            {
+                                "type": "tool", "id": "call_summary", "name": "bash",
+                                "state": {
+                                    "status": "completed", "input": {"command": "ls"},
+                                    "content": [{"type": "text", "text": "notes.txt"}],
+                                },
+                            },
+                        ],
+                    });
+                    add_to_2x(&home, &main, "again", "assistant", time + 21, &v2_step);
+                    let session_part = json!({"type": "text", "text": "PART_SUMMARY"});
+                    home.execute(&format!(
+                        "INSERT INTO session_part VALUES \
+                         ('msg_again', '{main}', 0, 'text', NULL, {}, {}, '{session_part}')",
+                        time + 21,
+                        time + 90,
+                    ));
+                }
+
+                let events = home.read(&main);
+                assert_eq!(
+                    prompts_by_turn(&events[before..]),
+                    [vec!["first"], vec!["next"]],
+                    "{case}"
+                );
+                assert_eq!(
+                    texts_by_turn(&events[before..]),
+                    [vec!["answered"], vec![]],
+                    "{case}"
+                );
+                assert!(
+                    !shape(&events[before..])
+                        .iter()
+                        .any(|kind| { kind == "reasoning_delta" || kind == "tool_call_started" }),
+                    "{case}"
+                );
+                let first = if is_auto && layout == Layout::V1 {
+                    // In 1.x the aborted automatic compaction after `answered` changes Turn 1 to
+                    // Interrupted; 2.x's import drops it (#611).
+                    TurnOutcome::Interrupted
+                } else {
+                    TurnOutcome::Completed
+                };
+                assert_eq!(
+                    outcomes(&events[before..]),
+                    [first, outcome.clone()],
+                    "{case}"
+                );
+                check_home(&home.reader());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_imported_redone_summary_without_1x_completed_matches_1x() {
+    let time = 1_798_100_000_000_i64;
+    // Written with no 1.x `time.completed` (quiet), and unwritten with no 1.x `time.completed`
+    // (leaves the Turn open until another prompt follows).
+    for finish in [Some("stop"), None] {
+        let (home, main) = imported_home();
+        let before = home.read(&main).len();
+        say_in_both(&home, &main, "first", time);
+        answer_in_both(&home, &main, "answered", time + 1);
+        let part = json!({"type": "compaction", "auto": true});
+        send_part_in_1x(&home, &main, "compact", time + 10, &part);
+        say_in_both(&home, &main, "next", time + 20);
+        let v1_step = json!({
+            "role": "assistant", "parentID": "msg_next", "summary": true,
+            "finish": finish, "time": {"created": time + 21},
+        });
+        home.execute(&format!(
+            "INSERT INTO message VALUES ('msg_again', '{main}', {}, {}, '{v1_step}'); \
+             INSERT INTO part VALUES ('prt_again', 'msg_again', '{main}', {}, {}, \
+             '{{\"type\":\"text\",\"text\":\"SUMMARY\"}}')",
+            time + 21,
+            time + 90,
+            time + 21,
+            time + 90,
+        ));
+        let v2_step = json!({
+            "agent": "compaction", "finish": finish,
+            "time": {"created": time + 21, "completed": time + 90},
+            "content": [{"type": "text", "text": "SUMMARY"}],
+        });
+        add_to_2x(&home, &main, "again", "assistant", time + 21, &v2_step);
+
+        let events = home.read(&main);
+        assert_eq!(texts(&events[before..]), ["answered"], "{finish:?}");
+        assert_eq!(
+            outcomes(&events[before..]),
+            [TurnOutcome::Completed],
+            "{finish:?}"
+        );
+        assert_eq!(shape(&events[before..]).last().unwrap(), "user_message");
+
+        say_in_both(&home, &main, "third", time + 30);
+        answer_in_both(&home, &main, "answer", time + 31);
+        let events = home.read(&main);
+        let expected_prompts = if finish.is_some() {
+            vec![vec!["first"], vec!["next", "third"]]
+        } else {
+            vec![vec!["first"], vec!["next"], vec!["third"]]
+        };
+        let expected_outcomes = if finish.is_some() {
+            vec![TurnOutcome::Completed, TurnOutcome::Completed]
+        } else {
+            vec![
+                TurnOutcome::Completed,
+                TurnOutcome::Interrupted,
+                TurnOutcome::Completed,
+            ]
+        };
+        assert_eq!(
+            prompts_by_turn(&events[before..]),
+            expected_prompts,
+            "{finish:?}"
+        );
+        assert_eq!(
+            texts_by_turn(&events[before..]),
+            if finish.is_some() {
+                vec![vec!["answered"], vec!["answer"]]
+            } else {
+                vec![vec!["answered"], vec![], vec!["answer"]]
+            },
+            "{finish:?}"
+        );
+        assert_eq!(outcomes(&events[before..]), expected_outcomes, "{finish:?}");
+        check_home(&home.reader());
+    }
+}
+
+#[test]
+fn a_kept_imported_summary_when_idle_or_without_parent_or_continuing_matches_1x() {
+    let time = 1_798_100_000_000_i64;
+    let failed = TurnOutcome::Failed {
+        error: "Overloaded".to_owned(),
+    };
+    // Without `parentID`: written is quiet, unwritten keeps its error outcome with no text.
+    for (finish, error, expected) in [
+        (Some("stop"), None, TurnOutcome::Completed),
+        (None, Some("APIError"), failed.clone()),
+    ] {
+        let (home, main) = imported_home();
+        let before = home.read(&main).len();
+        say_in_both(&home, &main, "first", time);
+        let v1_error = error.map(|name| json!({"name": name, "data": {"message": "Overloaded"}}));
+        let v1_step = json!({
+            "role": "assistant", "summary": true, "finish": finish, "error": v1_error,
+            "time": {"created": time + 1, "completed": time + 2},
+        });
+        home.execute(&format!(
+            "INSERT INTO message VALUES ('msg_again', '{main}', {}, {}, '{v1_step}')",
+            time + 1,
+            time + 2,
+        ));
+        add_kept_summary_to_2x(&home, &main, "again", (time + 1, time + 2), (finish, error));
+        if finish.is_some() {
+            answer_in_both(&home, &main, "answer", time + 3);
+        }
+        let events = home.read(&main);
+        assert_eq!(
+            texts(&events[before..]),
+            if finish.is_some() {
+                vec!["answer"]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(outcomes(&events[before..]), [expected]);
+        check_home(&home.reader());
+    }
+
+    // Idle asked compaction (`auto: false`) with an errored kept summary leaves the prior Turn
+    // Completed and tells no summary text.
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    say_in_both(&home, &main, "first", time);
+    answer_in_both(&home, &main, "answered", time + 1);
+    ask_for_compaction_in_1x(&home, &main, "compact", time + 10);
+    summarize_in_1x(
+        &home,
+        &main,
+        ("again", "compact"),
+        time + 11,
+        None,
+        Some("APIError"),
+    );
+    add_kept_summary_to_2x(
+        &home,
+        &main,
+        "again",
+        (time + 11, time + 12),
+        (None, Some("APIError")),
+    );
+    let events = home.read(&main);
+    assert_eq!(texts(&events[before..]), ["answered"]);
+    assert_eq!(outcomes(&events[before..]), [TurnOutcome::Completed]);
+    check_home(&home.reader());
+
+    // Redone asked compaction where another prompt arrived before the summary finished keeps both
+    // prompts in one Turn ending as Completed, with no summary text.
+    let (home, main) = imported_home();
+    let before = home.read(&main).len();
+    say_in_both(&home, &main, "first", time);
+    answer_in_both(&home, &main, "answered", time + 1);
+    ask_for_compaction_in_1x(&home, &main, "compact", time + 10);
+    say_in_both(&home, &main, "next", time + 20);
+    summarize_until_in_1x(
+        &home,
+        &main,
+        ("again", "next"),
+        (time + 21, time + 25),
+        (Some("stop"), None),
+    );
+    add_kept_summary_to_2x(
+        &home,
+        &main,
+        "again",
+        (time + 21, time + 40),
+        (Some("stop"), None),
+    );
+    say_in_both(&home, &main, "third", time + 22);
+    answer_in_both(&home, &main, "answer", time + 26);
+    let events = home.read(&main);
+    assert_eq!(
+        prompts_by_turn(&events[before..]),
+        [vec!["first"], vec!["next", "third"]]
+    );
+    assert_eq!(
+        texts_by_turn(&events[before..]),
+        [vec!["answered"], vec!["answer"]]
+    );
+    assert_eq!(
+        outcomes(&events[before..]),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    check_home(&home.reader());
+
+    // Asked compaction after a rejected `tool-calls` step whose kept summary took a prompt sent
+    // during that step keeps that prompt in the Turn and ends it as Interrupted with no summary
+    // text, matching 1.x.
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::Rejected, layout, time);
+        end_in_1x(&home, "last", time + 10);
+        say(&home, &main, "meanwhile", time + 3, layout);
+        ask_for_compaction_in_1x(&home, &main, "compact", time + 5);
+        summarize_until_in_1x(
+            &home,
+            &main,
+            ("again", "meanwhile"),
+            (time + 11, time + 14),
+            (Some("stop"), None),
+        );
+        if layout == Layout::Imported {
+            add_kept_summary_to_2x(
+                &home,
+                &main,
+                "again",
+                (time + 11, time + 40),
+                (Some("stop"), None),
+            );
+        }
+        let events = home.read(&main);
+        assert_eq!(
+            turns_from(&events, "first"),
+            "first meanwhile: interrupted",
+            "{layout:?}"
+        );
+        assert!(!texts(&events).contains(&"again"), "{layout:?}");
+        check_home(&home.reader());
+    }
 }
 
 #[test]
