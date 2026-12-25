@@ -101,6 +101,8 @@ fn a_turn_streams_to_its_end_though_steady_is_killed_in_the_middle() {
 
     pty.wait_until_shown("Worked for ");
     pty.wait_until_shown("connected · idle");
+    // The end of the reply comes at its own pace.
+    pty.wait_until_shown(&format!("<{}", CHUNKS - 1));
     assert_ne!(e2e.steady_pid(), killed, "stead started Steady again");
     let screen = pty.screen();
     let (_, columns) = screen.size();

@@ -21,8 +21,6 @@ source: crates/stead-cli/tests/folding.rs
 
 ~~~ next page ~~~
 
-   The directory goes while the holder still writes to it.
-
    Thought for 3s ›
    Edited 1 file, ran 1 command ›
 
@@ -32,9 +30,11 @@ source: crates/stead-cli/tests/folding.rs
                                │ Also have the change reviewed, and commit it. │
                                ╰───────────────────────────────────────────────╯
 
- ╭─ Review the change ───────────────────────────── claude-haiku-5-5 · 8m 21s ─╮
+ ╭⠋ Review the change ───────────────────────────── claude-haiku-5-5 · 8m 21s ─╮
  │ Waiting for Check the tests                                                 │
  ╰─────────────────────────────────────────────────────────────────────────────╯
 
-   ● Check the tests  $ cargo test archive             claude-haiku-5-5 · 8m 19s
- ● $ cargo clippy
+   ⠋ Check the tests  $ cargo test archive             claude-haiku-5-5 · 8m 19s
+ ⠋ $ cargo clippy
+
+ ⠋ Working · 9m 00s

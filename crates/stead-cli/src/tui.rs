@@ -1,6 +1,7 @@
 //! Runs the [`App`] in a terminal: feeds it what happens, carries out its effects, and
 //! draws it.
 
+use std::cell::RefCell;
 use std::io;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,7 +15,7 @@ use stead_client::{Client, ClientEvent};
 use stead_protocol::{Timestamp, Ulid};
 
 use crate::app::{App, AppInput, Effect, Exit, TAIL, Topic};
-use crate::config::{ClientFiles, ClientStateFile, ConfigError, ConfigFile};
+use crate::config::{ClientFiles, ClientStateFile, ConfigError, ConfigFile, Edit, EditError};
 use crate::connect::{Connections, EnvironmentEvent, EnvironmentName};
 use crate::opener::Opener;
 use crate::render;
@@ -23,9 +24,6 @@ use crate::terminal_io::TerminalIo;
 /// How long to wait for terminal input before looking for client state events. The two come
 /// from different places, and nothing waits for both at once.
 const POLL: Duration = Duration::from_millis(16);
-
-/// The time between ticks.
-const TICK: Duration = Duration::from_millis(100);
 
 /// How many client state events are taken in before the screen is drawn again.
 const BATCH: usize = 1000;
@@ -37,6 +35,8 @@ pub struct Outside<'a> {
     pub client: &'a Client,
     /// What this Device remembers.
     pub client_state: &'a ClientStateFile,
+    /// The user's settings.
+    pub config: &'a RefCell<ConfigFile>,
     /// Opens a web address in the user's browser.
     pub open_url: &'a dyn Fn(&str) -> io::Result<()>,
     /// Puts text on the user's clipboard.
@@ -54,6 +54,7 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
     let Outside {
         client,
         client_state,
+        config,
         open_url,
         copy,
     } = outside;
@@ -79,6 +80,17 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
                     app.not_remembered(&error.to_string());
                 }
             }
+            Effect::Configure(edit) => {
+                let result = configure(&mut config.borrow_mut(), &edit);
+                // What the file says now, with whatever else has changed in it.
+                let input = config_input(&config.borrow());
+                if let Some(exit) = feed(app, input, outside) {
+                    return Some(exit);
+                }
+                if let Err(error) = result {
+                    app.not_configured(&error.to_string());
+                }
+            }
             Effect::Copy(text) => {
                 if let Err(error) = copy(&text) {
                     app.not_copied(&error.to_string());
@@ -93,6 +105,18 @@ pub fn carry_out(app: &mut App, effects: Vec<Effect>, outside: Outside<'_>) -> O
         }
     }
     None
+}
+
+/// Makes the edit to `config`, on top of whatever else has changed in the file meanwhile.
+fn configure(config: &mut ConfigFile, edit: &Edit) -> Result<(), EditError> {
+    let edits = std::slice::from_ref(edit);
+    match config.edit(config.revision(), edits) {
+        Err(EditError::Conflict) => {
+            config.reload();
+            config.edit(config.revision(), edits)
+        }
+        done => done,
+    }
 }
 
 /// The input that tells the app what `config` says now.
@@ -124,7 +148,7 @@ pub(crate) fn run(
         .local()
         .ok_or_else(|| io::Error::other("there is no local Environment"))?;
     let files = ClientFiles::from_env()?;
-    let mut config = ConfigFile::open(files.config);
+    let config = RefCell::new(ConfigFile::open(files.config));
     let client_state = ClientStateFile::new(files.client_state);
     // What can't be read is as good as forgotten. If it can't be written either, the app says so.
     let mut app = App::new(cwd, client_state.load().unwrap_or_default());
@@ -133,6 +157,7 @@ pub(crate) fn run(
     let outside = Outside {
         client,
         client_state: &client_state,
+        config: &config,
         open_url: &|url| opener.open(url),
         // With OSC 52, which reaches the clipboard of the terminal's machine, also over SSH.
         copy: &|text| execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text)),
@@ -147,7 +172,7 @@ pub(crate) fn run(
     });
     for input in [
         tick(),
-        config_input(&config),
+        config_input(&config.borrow()),
         AppInput::Tty(Event::Resize(size.width, size.height)),
         connected,
     ] {
@@ -157,16 +182,18 @@ pub(crate) fn run(
     }
 
     let events = connections.events();
-    let mut next_tick = Instant::now() + TICK;
+    let mut last_tick = Instant::now();
     let mut wait = Duration::ZERO;
     loop {
         terminal.draw(|frame| render::draw(frame, &app.view()))?;
+        app.drawn();
+        let mut due = app.tick_after();
 
-        let mut changed = false;
-        while !changed {
+        while !app.needs_draw() {
+            let mut is_fed = false;
             while event::poll(wait)? {
-                changed = true;
                 wait = Duration::ZERO;
+                is_fed = true;
                 if let Some(exit) = feed(&mut app, AppInput::Tty(event::read()?), outside) {
                     return Ok(exit);
                 }
@@ -180,7 +207,7 @@ pub(crate) fn run(
                         return Err(io::Error::other("the connection to Steady has ended"));
                     }
                 };
-                changed = true;
+                is_fed = true;
                 if let Some(exit) = feed(&mut app, AppInput::Environment(event), outside) {
                     return Ok(exit);
                 }
@@ -189,12 +216,16 @@ pub(crate) fn run(
                     wait = Duration::ZERO;
                 }
             }
-            if Instant::now() >= next_tick {
-                next_tick = Instant::now() + TICK;
-                changed = true;
+            if is_fed {
+                due = app.tick_after();
+            }
+            if last_tick.elapsed() >= due {
+                last_tick = Instant::now();
                 feed(&mut app, tick(), outside);
-                if config.poll(Instant::now()) {
-                    feed(&mut app, config_input(&config), outside);
+                due = app.tick_after();
+                if config.borrow_mut().poll(Instant::now()) {
+                    let input = config_input(&config.borrow());
+                    feed(&mut app, input, outside);
                 }
                 if let Some(failure) = opener.failure() {
                     app.not_opened(&failure);

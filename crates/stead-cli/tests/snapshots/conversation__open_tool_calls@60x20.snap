@@ -16,7 +16,7 @@ source: crates/stead-cli/tests/conversation.rs
 █  │ line 11
 █  │ line 12
 ~~~ next page ~~~
-┃● $ ls -la
+┃⠋ $ ls -la
 ┃  │ total 0 see https://a.dev
 ┃✗ $ cargo clippy
 ┃  │ No output
@@ -58,5 +58,20 @@ source: crates/stead-cli/tests/conversation.rs
 ┃  │ No output
 ┃✓ github · create_issue
 ┃  │ No output
-┃● docs · search  Search the docs
+┃⠋ docs · search  Search the docs
 █○ Skill  tdd
+~~~ next page ~~~
+┃✗ Edit src/b.rs
+┃  │ No such file
+┃✓ Read /work/stead/src/lib.rs
+┃  │ what it read
+┃✓ Read https://b.dev/x
+┃  │ No output
+┃✓ Search fn main
+┃  │ No output
+┃✓ github · create_issue
+┃  │ No output
+┃⠋ docs · search  Search the docs
+█○ Skill  tdd
+┃
+┃⠋ Working

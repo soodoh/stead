@@ -186,13 +186,19 @@ fn in_list(mark: Span<'static>, pieces: &[Piece], width: usize) -> Vec<Row> {
 }
 
 /// A plan the agent proposes. `implement` names the key that has the agent carry it out, if it
-/// can be.
-pub(super) fn plan(text: &str, colors: Colors, implement: Option<&str>, width: usize) -> Vec<Row> {
+/// can be. With `grows`, more of `text` is still to come.
+pub(super) fn plan(
+    text: &str,
+    grows: bool,
+    colors: Colors,
+    implement: Option<&str>,
+    width: usize,
+) -> Vec<Row> {
     let button = implement.map(|key| {
         let label = format!(" {} ", format!("{key} Implement").trim());
         (label.cyan().reversed(), Some(Hit::ImplementPlan))
     });
-    let rows = markdown::render(text, colors, width.saturating_sub(BORDERS));
+    let rows = markdown::render(text, grows, colors, width.saturating_sub(BORDERS));
     boxed(
         "Plan".cyan().bold(),
         button,

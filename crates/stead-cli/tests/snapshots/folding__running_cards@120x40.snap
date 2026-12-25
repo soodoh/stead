@@ -28,9 +28,45 @@ source: crates/stead-cli/tests/folding.rs
                                                                        │ Also have the change reviewed, and commit it. │
                                                                        ╰───────────────────────────────────────────────╯
 
- ╭─ Review the change ───────────────────────────────────────────────────────────────────── claude-haiku-5-5 · 8m 21s ─╮
+ ╭⠋ Review the change ───────────────────────────────────────────────────────────────────── claude-haiku-5-5 · 8m 21s ─╮
  │ Waiting for Check the tests                                                                                         │
  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
-   ● Check the tests  $ cargo test archive                                                     claude-haiku-5-5 · 8m 19s
- ● $ cargo clippy
+   ⠋ Check the tests  $ cargo test archive                                                     claude-haiku-5-5 · 8m 19s
+ ⠋ $ cargo clippy
+
+~~~ next page ~~~
+                                                                                   │ Where does the archive code live? │
+                                                                                   ╰───────────────────────────────────╯
+
+   Worked for 12s ›
+
+   It lives in archive.rs.
+
+                                                                        ╭──────────────────────────────────────────────╮
+                                                                        │ The archive test fails now and then. Fix it. │
+                                                                        ╰──────────────────────────────────────────────╯
+
+   Thought for 7s ›
+   Read 2 files, searched once, ran 1 command · 1 failed ›
+ ✗ $ cargo test archive
+
+   The directory goes while the holder still writes to it.
+
+   Thought for 3s ›
+   Edited 1 file, ran 1 command ›
+
+   The test passes now.
+
+                                                                       ╭───────────────────────────────────────────────╮
+                                                                       │ Also have the change reviewed, and commit it. │
+                                                                       ╰───────────────────────────────────────────────╯
+
+ ╭⠋ Review the change ───────────────────────────────────────────────────────────────────── claude-haiku-5-5 · 8m 21s ─╮
+ │ Waiting for Check the tests                                                                                         │
+ ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+   ⠋ Check the tests  $ cargo test archive                                                     claude-haiku-5-5 · 8m 19s
+ ⠋ $ cargo clippy
+
+ ⠋ Working · 9m 00s
