@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use notify::{RecursiveMode, Watcher};
+use notify::{ErrorKind, PathOp, Watcher};
 use stead_protocol::project::{Project, ProjectId};
 use stead_protocol::request::RequestError;
 
@@ -585,37 +585,7 @@ impl<W: Watcher> WatchState<W> {
             return false;
         }
 
-        let mut removed = Vec::new();
-        let mut added = Vec::new();
-        {
-            let mut batch = self.watcher.paths_mut();
-            for path in to_remove {
-                if let Err(error) = batch.remove(&path) {
-                    tracing::debug!(
-                        path = %path.display(),
-                        %error,
-                        "cannot remove watch under Project root"
-                    );
-                }
-                removed.push(path);
-            }
-            for (path, id) in to_add {
-                match batch.add(&path, RecursiveMode::NonRecursive) {
-                    Ok(()) => added.push((path, id)),
-                    Err(error) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            %error,
-                            "cannot watch directory under Project root"
-                        );
-                    }
-                }
-            }
-            if let Err(error) = batch.commit() {
-                tracing::warn!(%error, "cannot apply Project root watch updates");
-                added.clear();
-            }
-        }
+        let (removed, added) = apply_watch_updates(&mut self.watcher, &to_remove, &to_add);
 
         let changed = !removed.is_empty() || !added.is_empty();
         for path in removed {
@@ -746,6 +716,112 @@ impl<W: Watcher> WatchState<W> {
     }
 }
 
+fn record_applied_ops(
+    range: std::ops::Range<usize>,
+    to_remove: &[PathBuf],
+    to_add: &[(PathBuf, DirIdentity)],
+    removed: &mut Vec<PathBuf>,
+    added: &mut Vec<(PathBuf, DirIdentity)>,
+) {
+    for idx in range {
+        if let Some(path) = to_remove.get(idx) {
+            removed.push(path.clone());
+        } else if let Some((path, id)) = to_add.get(idx - to_remove.len()) {
+            added.push((path.clone(), *id));
+        }
+    }
+}
+
+/// Applies `to_remove` (unwatches) followed by `to_add` (non-recursive watches) through
+/// [`Watcher::update_paths`]. Because `notify` 9 stops a batch at the first error, this retries
+/// `error.remaining` so a failure on one path (for example `WatchNotFound` for a deleted
+/// directory) does not skip the rest of the batch.
+fn apply_watch_updates<W: Watcher>(
+    watcher: &mut W,
+    to_remove: &[PathBuf],
+    to_add: &[(PathBuf, DirIdentity)],
+) -> (Vec<PathBuf>, Vec<(PathBuf, DirIdentity)>) {
+    let mut pending: Vec<PathOp> = to_remove
+        .iter()
+        .map(PathOp::unwatch)
+        .chain(
+            to_add
+                .iter()
+                .map(|(path, _)| PathOp::watch_non_recursive(path)),
+        )
+        .collect();
+    let mut cursor = 0usize;
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+
+    while !pending.is_empty() {
+        let submitted = pending.len();
+        match watcher.update_paths(pending) {
+            Ok(()) => {
+                record_applied_ops(
+                    cursor..cursor + submitted,
+                    to_remove,
+                    to_add,
+                    &mut removed,
+                    &mut added,
+                );
+                break;
+            }
+            Err(error) => {
+                let Some(origin) = error.origin else {
+                    tracing::warn!(error = %error.source, "cannot apply Project root watch updates");
+                    if error.remaining.is_empty() {
+                        // e.g. FSEvents failed to restart after processing the batch: treat this
+                        // call's unwatches as removed and clear added watches so the next sync
+                        // retries them.
+                        removed.extend(to_remove.iter().skip(cursor).cloned());
+                    }
+                    added.clear();
+                    break;
+                };
+                let Some(offset) = submitted.checked_sub(error.remaining.len().saturating_add(1))
+                else {
+                    tracing::warn!(
+                        error = %error.source,
+                        "Project root watch batch returned inconsistent remaining operations"
+                    );
+                    added.clear();
+                    break;
+                };
+                record_applied_ops(
+                    cursor..cursor + offset,
+                    to_remove,
+                    to_add,
+                    &mut removed,
+                    &mut added,
+                );
+                let failed_idx = cursor + offset;
+                if let Some(path) = to_remove.get(failed_idx) {
+                    tracing::debug!(
+                        path = %origin.as_path().display(),
+                        error = %error.source,
+                        "cannot remove watch under Project root"
+                    );
+                    removed.push(path.clone());
+                } else {
+                    tracing::warn!(
+                        path = %origin.as_path().display(),
+                        error = %error.source,
+                        "cannot watch directory under Project root"
+                    );
+                    if matches!(error.source.kind, ErrorKind::MaxFilesWatch) {
+                        break;
+                    }
+                }
+                cursor = failed_idx + 1;
+                pending = error.remaining;
+            }
+        }
+    }
+
+    (removed, added)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -857,5 +933,240 @@ mod tests {
 
         let resolved = resolve_root_path(&a.join("code"));
         assert!(resolved.ends_with("code"), "{}", resolved.display());
+    }
+
+    struct ScriptedWatcher {
+        batches: Vec<Vec<(bool, PathBuf)>>,
+        errors: VecDeque<notify::UpdatePathsError>,
+    }
+
+    impl ScriptedWatcher {
+        fn new(errors: impl IntoIterator<Item = notify::UpdatePathsError>) -> Self {
+            Self {
+                batches: Vec::new(),
+                errors: errors.into_iter().collect(),
+            }
+        }
+    }
+
+    impl Watcher for ScriptedWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unreachable!()
+        }
+
+        fn watch(&mut self, _: &Path, _: notify::RecursiveMode) -> notify::Result<()> {
+            unreachable!()
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            unreachable!()
+        }
+
+        fn update_paths(
+            &mut self,
+            ops: Vec<PathOp>,
+        ) -> std::result::Result<(), notify::UpdatePathsError> {
+            self.batches.push(
+                ops.iter()
+                    .map(|op| {
+                        (
+                            matches!(op, PathOp::Watch(_, _)),
+                            op.as_path().to_path_buf(),
+                        )
+                    })
+                    .collect(),
+            );
+            match self.errors.pop_front() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    fn id(ino: u64) -> DirIdentity {
+        DirIdentity { dev: 1, ino }
+    }
+
+    #[test]
+    fn apply_watch_updates_batches_happy_path_in_one_call() {
+        let mut watcher = ScriptedWatcher::new([]);
+        let to_remove = vec![PathBuf::from("/r1")];
+        let to_add = vec![(PathBuf::from("/a1"), id(1)), (PathBuf::from("/a2"), id(2))];
+
+        let (removed, added) = apply_watch_updates(&mut watcher, &to_remove, &to_add);
+
+        assert_eq!(removed, to_remove);
+        assert_eq!(added, to_add);
+        assert_eq!(
+            watcher.batches,
+            vec![vec![
+                (false, PathBuf::from("/r1")),
+                (true, PathBuf::from("/a1")),
+                (true, PathBuf::from("/a2")),
+            ]]
+        );
+    }
+
+    #[test]
+    fn apply_watch_updates_retries_remaining_after_unwatch_and_watch_errors() {
+        let gone = PathBuf::from("/gone");
+        let ok_rm = PathBuf::from("/ok-rm");
+        let shared = PathBuf::from("/shared");
+        let vanished = PathBuf::from("/vanished");
+        let ok_add = PathBuf::from("/ok-add");
+
+        let err1 = notify::UpdatePathsError::new(
+            notify::Error::watch_not_found(),
+            Some(PathOp::unwatch(&gone)),
+            vec![
+                PathOp::unwatch(&ok_rm),
+                PathOp::unwatch(&shared),
+                PathOp::watch_non_recursive(&shared),
+                PathOp::watch_non_recursive(&vanished),
+                PathOp::watch_non_recursive(&ok_add),
+            ],
+        );
+        let err2 = notify::UpdatePathsError::new(
+            notify::Error::path_not_found(),
+            Some(PathOp::watch_non_recursive(&vanished)),
+            vec![PathOp::watch_non_recursive(&ok_add)],
+        );
+        let mut watcher = ScriptedWatcher::new([err1, err2]);
+        let to_remove = vec![gone.clone(), ok_rm.clone(), shared.clone()];
+        let to_add = vec![
+            (shared.clone(), id(10)),
+            (vanished.clone(), id(20)),
+            (ok_add.clone(), id(30)),
+        ];
+
+        let (removed, added) = apply_watch_updates(&mut watcher, &to_remove, &to_add);
+
+        assert_eq!(removed, vec![gone, ok_rm, shared.clone()]);
+        assert_eq!(added, vec![(shared, id(10)), (ok_add, id(30))]);
+        assert_eq!(watcher.batches.len(), 3);
+    }
+
+    #[test]
+    fn apply_watch_updates_stops_on_max_files_watch_keeping_prior_ops() {
+        let r1 = PathBuf::from("/r1");
+        let a1 = PathBuf::from("/a1");
+        let a2 = PathBuf::from("/a2");
+        let a3 = PathBuf::from("/a3");
+
+        let err = notify::UpdatePathsError::new(
+            notify::Error::new(ErrorKind::MaxFilesWatch),
+            Some(PathOp::watch_non_recursive(&a2)),
+            vec![PathOp::watch_non_recursive(&a3)],
+        );
+        let mut watcher = ScriptedWatcher::new([err]);
+
+        let (removed, added) = apply_watch_updates(
+            &mut watcher,
+            std::slice::from_ref(&r1),
+            &[(a1.clone(), id(1)), (a2, id(2)), (a3, id(3))],
+        );
+
+        assert_eq!(removed, vec![r1]);
+        assert_eq!(added, vec![(a1, id(1))]);
+        assert_eq!(watcher.batches.len(), 1);
+    }
+
+    #[test]
+    fn apply_watch_updates_clears_added_on_unknown_origin_and_respects_remaining() {
+        let r1 = PathBuf::from("/r1");
+        let r2 = PathBuf::from("/r2");
+        let a1 = PathBuf::from("/a1");
+        let a2 = PathBuf::from("/a2");
+
+        // Earlier retry succeeded for `r1` and `a1`; second call fails with `origin: None` and
+        // empty `remaining` (e.g. FSEvents restart failure): `r2` is removed and `added` is cleared.
+        let mut watcher = ScriptedWatcher::new([
+            notify::UpdatePathsError::new(
+                notify::Error::watch_not_found(),
+                Some(PathOp::unwatch(&r1)),
+                vec![
+                    PathOp::unwatch(&r2),
+                    PathOp::watch_non_recursive(&a1),
+                    PathOp::watch_non_recursive(&a2),
+                ],
+            ),
+            notify::UpdatePathsError::new(
+                notify::Error::new(ErrorKind::WatchStartFailed),
+                None,
+                Vec::new(),
+            ),
+        ]);
+        let (removed, added) = apply_watch_updates(
+            &mut watcher,
+            &[r1.clone(), r2.clone()],
+            &[(a1.clone(), id(1)), (a2.clone(), id(2))],
+        );
+        assert_eq!(removed, vec![r1.clone(), r2.clone()]);
+        assert!(added.is_empty());
+
+        // `a1` succeeded in call 1 before `a2` failed; call 2 fails with `origin: None` and
+        // empty `remaining`, so `a1` is cleared too.
+        let mut watcher = ScriptedWatcher::new([
+            notify::UpdatePathsError::new(
+                notify::Error::path_not_found(),
+                Some(PathOp::watch_non_recursive(&a2)),
+                vec![PathOp::watch_non_recursive(PathBuf::from("/a3"))],
+            ),
+            notify::UpdatePathsError::new(
+                notify::Error::new(ErrorKind::WatchStartFailed),
+                None,
+                Vec::new(),
+            ),
+        ]);
+        let (removed, added) = apply_watch_updates(
+            &mut watcher,
+            &[],
+            &[
+                (a1.clone(), id(1)),
+                (a2.clone(), id(2)),
+                (PathBuf::from("/a3"), id(3)),
+            ],
+        );
+        assert!(removed.is_empty());
+        assert!(added.is_empty());
+
+        // Channel closed before applying (`origin: None`, non-empty `remaining`): nothing marked
+        // removed or added.
+        let mut watcher = ScriptedWatcher::new([notify::UpdatePathsError::new(
+            notify::Error::generic("channel closed"),
+            None,
+            vec![
+                PathOp::unwatch(&r1),
+                PathOp::unwatch(&r2),
+                PathOp::watch_non_recursive(&a1),
+                PathOp::watch_non_recursive(&a2),
+            ],
+        )]);
+        let (removed, added) =
+            apply_watch_updates(&mut watcher, &[r1, r2], &[(a1, id(1)), (a2, id(2))]);
+        assert!(removed.is_empty());
+        assert!(added.is_empty());
+    }
+
+    #[test]
+    fn apply_watch_updates_handles_inconsistent_remaining_without_panicking() {
+        let r1 = PathBuf::from("/r1");
+        let a1 = PathBuf::from("/a1");
+        let mut watcher = ScriptedWatcher::new([notify::UpdatePathsError::new(
+            notify::Error::generic("bad error"),
+            Some(PathOp::unwatch(&r1)),
+            vec![PathOp::unwatch(&r1), PathOp::watch_non_recursive(&a1)],
+        )]);
+
+        let (removed, added) =
+            apply_watch_updates(&mut watcher, std::slice::from_ref(&r1), &[(a1, id(1))]);
+
+        assert!(removed.is_empty());
+        assert!(added.is_empty());
+        assert_eq!(watcher.batches.len(), 1);
     }
 }
