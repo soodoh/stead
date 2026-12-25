@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	loadTestSources,
 	selectTestBinaries,
+	stressCount,
 	stressFilterset,
 	type TestBinary,
 } from "./check-stress.ts";
@@ -606,4 +607,12 @@ test("the filterset excludes pure binaries and returns null when none remain", (
 			[{ package: "stead-protocol", name: "codec", test: "roundtrip" }],
 		),
 	).toBe("(binary_id(daemon::hold))");
+});
+
+test("the iteration count defaults to 20 and never falls back from a bad value", () => {
+	expect(stressCount(undefined)).toBe(20);
+	expect(stressCount("5")).toBe(5);
+	for (const bad of ["0", "-1", "5x", "1.5"]) {
+		expect(() => stressCount(bad)).toThrow("STRESS_COUNT");
+	}
 });
