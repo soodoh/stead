@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Repository tasks: cargo xtask check-deps, gen-ts and record-harness."
+description = "Repository tasks: cargo xtask check-deps, gen-ts, record-harness and update-prices."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,7 +15,9 @@ serde = "1.0.230"
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 # `cargo xtask record-harness` drives each real Harness, through its adapter where it has one.
 stead-harness = { path = "../crates/stead-harness" }
-# The wire types, with their `ts_rs::TS` derives for `cargo xtask gen-ts`.
+# `cargo xtask gen-ts` generates the TypeScript types from the wire types.
 stead-protocol = { path = "../crates/stead-protocol", features = ["ts"] }
 ts-rs = { version = "12.0.1", default-features = false }
+# `cargo xtask update-prices` fetches LiteLLM's model price list over HTTPS.
+ureq = "3.6.0"
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v4"] }
