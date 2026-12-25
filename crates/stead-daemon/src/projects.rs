@@ -249,8 +249,9 @@ fn refresh_remotes(database: &Database, now: Timestamp) -> rusqlite::Result<()> 
 enum MonitorEvent {
     /// `steady.toml` reloaded (roots, depths, or excludes may have changed).
     SettingsChanged,
-    /// A non-access filesystem event arrived from `notify`.
-    WatchEvent,
+    /// A non-access filesystem event arrived from `notify`, carrying any removed or renamed
+    /// paths whose watches may have been invalidated by the OS.
+    WatchEvent { stale_paths: Vec<PathBuf> },
     /// `notify` signaled a rescan (`Flag::Rescan`) or emitted an error.
     RescanRequired,
     /// Stop the monitor thread.
@@ -304,7 +305,14 @@ impl Monitor {
                 }
                 Ok(event) => {
                     if !matches!(event.kind, notify::EventKind::Access(_)) {
-                        let _ = watch_tx.send(MonitorEvent::WatchEvent);
+                        let stale_paths = match event.kind {
+                            notify::EventKind::Remove(_)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
+                                event.paths
+                            }
+                            _ => Vec::new(),
+                        };
+                        let _ = watch_tx.send(MonitorEvent::WatchEvent { stale_paths });
                     }
                 }
                 Err(error) => {
@@ -336,7 +344,7 @@ impl Monitor {
             profiles,
             settings_reloader,
         );
-        if let Err(error) = root_state.sync(false) {
+        if let Err(error) = root_state.sync(false, &BTreeSet::new()) {
             tracing::warn!(%error, "cannot scan Project roots at startup");
         }
 
@@ -358,38 +366,75 @@ impl Monitor {
     }
 }
 
+/// Timers and pending watch invalidations managed by [`run_monitor_loop`].
+struct LoopTimers {
+    next_reconcile: Instant,
+    debounce_until: Option<Instant>,
+    debounce_max: Option<Instant>,
+    next_unready_retry: Option<Instant>,
+    stale_paths: BTreeSet<PathBuf>,
+}
+
+impl LoopTimers {
+    fn new(has_unready: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            next_reconcile: now + MONITOR_INTERVAL,
+            debounce_until: None,
+            debounce_max: None,
+            next_unready_retry: has_unready.then_some(now + UNREADY_RETRY_INTERVAL),
+            stale_paths: BTreeSet::new(),
+        }
+    }
+
+    fn next_wait(&self) -> Duration {
+        let now = Instant::now();
+        let deadline = [
+            Some(self.next_reconcile),
+            self.debounce_until,
+            self.next_unready_retry,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(now + MONITOR_INTERVAL);
+        deadline.saturating_duration_since(now)
+    }
+
+    fn flush_sync<W: notify::Watcher>(
+        &mut self,
+        root_state: &mut roots::WatchState<W>,
+        database: &Database,
+        clock: &Clock,
+        rebuild: bool,
+    ) {
+        self.debounce_until = None;
+        self.debounce_max = None;
+        let stale = std::mem::take(&mut self.stale_paths);
+        if let Err(error) = root_state.sync(rebuild, &stale) {
+            tracing::warn!(%error, "cannot scan Project roots");
+        }
+        if let Err(error) = reconcile(database, clock()) {
+            tracing::warn!(%error, "cannot reconcile Project directories");
+        }
+        let after = Instant::now();
+        self.next_reconcile = after + MONITOR_INTERVAL;
+        self.next_unready_retry = root_state
+            .has_unready()
+            .then_some(after + UNREADY_RETRY_INTERVAL);
+    }
+}
+
 fn run_monitor_loop<W: notify::Watcher>(
     rx: mpsc::Receiver<MonitorEvent>,
     database: &Database,
     clock: &Clock,
     root_state: &mut roots::WatchState<W>,
 ) {
-    let mut next_reconcile = Instant::now() + MONITOR_INTERVAL;
-    let mut debounce_until: Option<Instant> = None;
-    let mut debounce_max: Option<Instant> = None;
-    let mut next_unready_retry: Option<Instant> = root_state
-        .has_unready()
-        .then(|| Instant::now() + UNREADY_RETRY_INTERVAL);
-
-    let sync_and_reconcile = |root_state: &mut roots::WatchState<W>, rebuild: bool| {
-        if let Err(error) = root_state.sync(rebuild) {
-            tracing::warn!(%error, "cannot scan Project roots");
-        }
-        if let Err(error) = reconcile(database, clock()) {
-            tracing::warn!(%error, "cannot reconcile Project directories");
-        }
-    };
+    let mut timers = LoopTimers::new(root_state.has_unready());
 
     loop {
-        let now = Instant::now();
-        let next_deadline = [Some(next_reconcile), debounce_until, next_unready_retry]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(now + MONITOR_INTERVAL);
-        let wait = next_deadline.saturating_duration_since(now);
-
-        match rx.recv_timeout(wait) {
+        match rx.recv_timeout(timers.next_wait()) {
             Ok(MonitorEvent::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(first) => {
                 let mut immediate_sync = false;
@@ -403,7 +448,10 @@ fn run_monitor_loop<W: notify::Watcher>(
                             immediate_sync = true;
                             rebuild_watches = true;
                         }
-                        MonitorEvent::WatchEvent => saw_watch_event = true,
+                        MonitorEvent::WatchEvent { stale_paths } => {
+                            saw_watch_event = true;
+                            timers.stale_paths.extend(stale_paths);
+                        }
                     }
                     false
                 };
@@ -416,50 +464,35 @@ fn run_monitor_loop<W: notify::Watcher>(
                     }
                 }
                 if immediate_sync {
-                    debounce_until = None;
-                    debounce_max = None;
-                    sync_and_reconcile(root_state, rebuild_watches);
-                    let after = Instant::now();
-                    next_reconcile = after + MONITOR_INTERVAL;
-                    next_unready_retry = root_state
-                        .has_unready()
-                        .then_some(after + UNREADY_RETRY_INTERVAL);
+                    timers.flush_sync(root_state, database, clock, rebuild_watches);
                 } else if saw_watch_event {
                     let event_at = Instant::now();
-                    let max_at = *debounce_max.get_or_insert(event_at + MAX_WATCH_DEBOUNCE);
-                    debounce_until = Some((event_at + WATCH_DEBOUNCE).min(max_at));
+                    let max_at = *timers
+                        .debounce_max
+                        .get_or_insert(event_at + MAX_WATCH_DEBOUNCE);
+                    timers.debounce_until = Some((event_at + WATCH_DEBOUNCE).min(max_at));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
-                if debounce_until.is_some_and(|at| now >= at) {
-                    debounce_until = None;
-                    debounce_max = None;
-                    sync_and_reconcile(root_state, false);
-                    let after = Instant::now();
-                    next_reconcile = after + MONITOR_INTERVAL;
-                    next_unready_retry = root_state
-                        .has_unready()
-                        .then_some(after + UNREADY_RETRY_INTERVAL);
-                } else if next_unready_retry.is_some_and(|at| now >= at) {
+                if timers.debounce_until.is_some_and(|at| now >= at) {
+                    timers.flush_sync(root_state, database, clock, false);
+                } else if timers.next_unready_retry.is_some_and(|at| now >= at) {
                     if let Err(error) = root_state.retry_unready() {
                         tracing::warn!(%error, "cannot retry Project root candidates");
                     }
-                    let after = Instant::now();
-                    next_unready_retry = root_state
+                    timers.next_unready_retry = root_state
                         .has_unready()
-                        .then_some(after + UNREADY_RETRY_INTERVAL);
-                } else if now >= next_reconcile {
+                        .then_some(Instant::now() + UNREADY_RETRY_INTERVAL);
+                } else if now >= timers.next_reconcile {
                     if root_state.has_unwatched_existing_root() {
-                        sync_and_reconcile(root_state, false);
-                        let after = Instant::now();
-                        next_unready_retry = root_state
-                            .has_unready()
-                            .then_some(after + UNREADY_RETRY_INTERVAL);
-                    } else if let Err(error) = reconcile(database, clock()) {
-                        tracing::warn!(%error, "cannot reconcile Project directories");
+                        timers.flush_sync(root_state, database, clock, false);
+                    } else {
+                        if let Err(error) = reconcile(database, clock()) {
+                            tracing::warn!(%error, "cannot reconcile Project directories");
+                        }
+                        timers.next_reconcile = Instant::now() + MONITOR_INTERVAL;
                     }
-                    next_reconcile = Instant::now() + MONITOR_INTERVAL;
                 }
             }
         }
@@ -892,50 +925,22 @@ fn remove(
     force: bool,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let _removing = ctx.upgrader.hold_off();
-    let files = ctx.settings.change();
-    if let Some(recorded) = ctx
-        .database
-        .write(move |tx| dedupe::current(tx, &key, now))?
-    {
-        return Ok(recorded);
-    }
-
-    let existing = ctx.database.read(|connection| {
-        let Some(project) = db_projects::get(connection, &project_id)? else {
-            return Ok(None);
-        };
-        let thread_count = db_threads::count_by_project(connection, &project_id)?;
-        Ok(Some((project, thread_count)))
-    })?;
-    let Some((project, thread_count)) = existing else {
-        return record_outcome(&ctx.database, key, now, unknown_project());
-    };
-    if thread_count > 0 && !force {
-        return record_outcome(&ctx.database, key, now, project_has_threads(thread_count));
-    }
-
-    let rewrote_settings = if project.found_by_root {
-        match exclude_project_from_roots(ctx, &files, &project.path) {
-            Ok(rewrote) => rewrote,
-            Err(error) if error.code == ErrorCode::SettingsConflict => {
-                // Do not permanently poison dedupe on a transient external settings write conflict.
-                return Ok(Outcome::Error(error));
+    remove_or_delete(
+        ctx,
+        key,
+        project_id,
+        now,
+        |connection, project_id| {
+            let Some(project) = db_projects::get(connection, project_id)? else {
+                return Ok(Err(unknown_project()));
+            };
+            let thread_count = db_threads::count_by_project(connection, project_id)?;
+            if thread_count > 0 && !force {
+                return Ok(Err(project_has_threads(thread_count)));
             }
-            Err(error) => return record_outcome(&ctx.database, key, now, Outcome::Error(error)),
-        }
-    } else {
-        None
-    };
-
-    if rewrote_settings.is_some() {
-        // Apply the new exclude in LiveSettings before deleting from the database so a concurrent
-        // root scan cannot race and rediscover the Project.
-        ctx.profiles.settings.catch_up(&ctx.settings);
-    }
-
-    let removed = ctx.database.write(move |tx| {
-        dedupe::once(tx, &key, now, |tx| {
+            Ok(Ok(project))
+        },
+        move |tx, project_id| {
             if db_projects::get(tx, &project_id)?.is_none() {
                 return Ok(unknown_project());
             }
@@ -945,19 +950,8 @@ fn remove(
             }
             db_projects::remove(tx, &project_id, now)?;
             Ok(Outcome::Result(ResponseBody::ProjectRemoved))
-        })
-    });
-
-    if !matches!(removed, Ok(Outcome::Result(ResponseBody::ProjectRemoved))) {
-        rollback_settings_exclude(ctx, &files, rewrote_settings);
-    }
-    drop(files);
-    let outcome = removed?;
-
-    if matches!(outcome, Outcome::Result(ResponseBody::ProjectRemoved)) {
-        refresh_live_settings(ctx);
-    }
-    Ok(outcome)
+        },
+    )
 }
 
 fn delete(
@@ -967,7 +961,48 @@ fn delete(
     confirm: bool,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
-    let _deleting = ctx.upgrader.hold_off();
+    remove_or_delete(
+        ctx,
+        key,
+        project_id,
+        now,
+        |connection, project_id| {
+            if !confirm {
+                return Ok(Err(Outcome::Error(RequestError {
+                    code: ErrorCode::ConfirmationRequired,
+                    message:
+                        "deleting a Project permanently deletes its Threads; set `confirm` to true"
+                            .to_owned(),
+                })));
+            }
+            match db_projects::get(connection, project_id)? {
+                Some(project) => Ok(Ok(project)),
+                None => Ok(Err(unknown_project())),
+            }
+        },
+        move |tx, project_id| match db_projects::delete_with_threads(tx, &project_id, now)? {
+            Some(deleted_threads) => Ok(Outcome::Result(ResponseBody::ProjectDeleted {
+                deleted_threads,
+            })),
+            None => Ok(unknown_project()),
+        },
+    )
+}
+
+/// Shared CAS root-exclusion, database mutation, rollback, and live-settings refresh flow for
+/// `project_remove` and `project_delete`.
+fn remove_or_delete(
+    ctx: &ProjectContext,
+    key: DedupeKey,
+    project_id: ProjectId,
+    now: Timestamp,
+    preflight: impl FnOnce(
+        &rusqlite::Connection,
+        &ProjectId,
+    ) -> rusqlite::Result<Result<Project, Outcome>>,
+    apply: impl FnOnce(&mut WriteTx<'_>, ProjectId) -> rusqlite::Result<Outcome> + Send + 'static,
+) -> rusqlite::Result<Outcome> {
+    let _holding_off = ctx.upgrader.hold_off();
     let files = ctx.settings.change();
     if let Some(recorded) = ctx
         .database
@@ -976,20 +1011,12 @@ fn delete(
         return Ok(recorded);
     }
 
-    if !confirm {
-        let refusal = Outcome::Error(RequestError {
-            code: ErrorCode::ConfirmationRequired,
-            message: "deleting a Project permanently deletes its Threads; set `confirm` to true"
-                .to_owned(),
-        });
-        return record_outcome(&ctx.database, key, now, refusal);
-    }
-
-    let existing = ctx
+    let project = match ctx
         .database
-        .read(|connection| db_projects::get(connection, &project_id))?;
-    let Some(project) = existing else {
-        return record_outcome(&ctx.database, key, now, unknown_project());
+        .read(|connection| preflight(connection, &project_id))?
+    {
+        Ok(project) => project,
+        Err(refusal) => return record_outcome(&ctx.database, key, now, refusal),
     };
 
     let rewrote_settings = if project.found_by_root {
@@ -1011,32 +1038,17 @@ fn delete(
         ctx.profiles.settings.catch_up(&ctx.settings);
     }
 
-    let deleted = ctx.database.write(move |tx| {
-        dedupe::once(tx, &key, now, |tx| match db_projects::delete_with_threads(
-            tx,
-            &project_id,
-            now,
-        )? {
-            Some(deleted_threads) => Ok(Outcome::Result(ResponseBody::ProjectDeleted {
-                deleted_threads,
-            })),
-            None => Ok(unknown_project()),
-        })
-    });
+    let result = ctx
+        .database
+        .write(move |tx| dedupe::once(tx, &key, now, move |tx| apply(tx, project_id)));
 
-    if !matches!(
-        deleted,
-        Ok(Outcome::Result(ResponseBody::ProjectDeleted { .. }))
-    ) {
+    if !matches!(result, Ok(Outcome::Result(_))) {
         rollback_settings_exclude(ctx, &files, rewrote_settings);
     }
     drop(files);
-    let outcome = deleted?;
+    let outcome = result?;
 
-    if matches!(
-        outcome,
-        Outcome::Result(ResponseBody::ProjectDeleted { .. })
-    ) {
+    if matches!(outcome, Outcome::Result(_)) {
         refresh_live_settings(ctx);
     }
     Ok(outcome)
@@ -1060,11 +1072,7 @@ fn exclude_project_from_roots(
         if exclusions.is_empty() {
             return Ok(None);
         }
-        let refs: Vec<(usize, &str)> = exclusions
-            .iter()
-            .map(|(index, rel)| (*index, rel.as_str()))
-            .collect();
-        match files.exclude_in_roots(&base, &refs) {
+        match files.exclude_in_roots(&base, &exclusions) {
             Ok(Some(revision)) => return Ok(Some((revision, text))),
             Ok(None) => return Ok(None),
             Err(error) if error.code == ErrorCode::SettingsConflict => {

@@ -852,3 +852,68 @@ fn removing_project_under_overlapping_roots_excludes_it_in_every_matching_root()
     let (client, _) = home.connect();
     assert_eq!(list_projects(&client), []);
 }
+
+#[test]
+fn replacing_a_watched_directory_within_debounce_keeps_live_detection_working() {
+    let tree = TempTree::new();
+    let root = tree.mkdir("watched");
+    let group = tree.mkdir("watched/group");
+
+    let home = Home::new();
+    write_settings(
+        &home,
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 2\n", root),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    // Remove and immediately recreate `watched/group` within the debounce window, so inotify
+    // invalidates the old watch while the path name remains identical.
+    fs::remove_dir_all(&group).unwrap();
+    fs::create_dir(&group).unwrap();
+    // Wait for debounce to re-sync watches on the replacement inode.
+    thread::sleep(Duration::from_millis(250));
+
+    let after_replace = tree.init_repo("watched/group/after-replace");
+    let found = wait_for("repo inside replaced watched dir to be discovered", || {
+        list_projects(&client)
+            .into_iter()
+            .find(|p| p.path == after_replace.to_str().unwrap())
+    });
+    assert!(found.found_by_root);
+}
+
+#[test]
+fn incomplete_git_dir_inside_ancestor_repo_retries_until_git_init_finishes() {
+    let tree = TempTree::new();
+    // Ancestor git repository (like a dotfiles repo at `~`) enclosing a Project root.
+    let _ancestor = tree.init_repo("ancestor");
+    let root = tree.mkdir("ancestor/code");
+    let pending = tree.mkdir("ancestor/code/pending");
+    // Empty `.git` directory before `git init` writes HEAD: `git rev-parse` walks up to `ancestor`.
+    fs::create_dir(pending.join(".git")).unwrap();
+
+    let home = Home::new();
+    write_settings(
+        &home,
+        &format!("[[projects.roots]]\npath = {:?}\ndepth = 1\n", root),
+    );
+    let _steady = home.start(options(&home));
+    let (client, _) = home.connect();
+
+    // Neither `ancestor` nor incomplete `pending` should be registered yet.
+    assert_eq!(list_projects(&client), []);
+
+    // Now finish `git init` inside `pending`: the unready retry discovers `pending` itself.
+    run_git(&pending, &["init"]);
+    let found = wait_for(
+        "pending repo to be discovered once git init finishes",
+        || {
+            list_projects(&client)
+                .into_iter()
+                .find(|p| p.path == pending.to_str().unwrap())
+        },
+    );
+    assert!(found.found_by_root);
+    assert_eq!(list_projects(&client).len(), 1);
+}

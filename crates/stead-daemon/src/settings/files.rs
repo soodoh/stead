@@ -11,6 +11,7 @@ use stead_protocol::request::{ErrorCode, RequestError};
 use stead_protocol::settings::{MAX_SETTINGS_LEN, SettingsEdit, SettingsRevision};
 
 use super::atomic::{self, Access};
+use super::edit::RootExclusion;
 use super::secrets::{ExtractedSecrets, SecretStore};
 use super::{Registry, Settings, SettingsError};
 
@@ -162,13 +163,12 @@ impl Changing<'_> {
         self.write(&old, new).map(Some)
     }
 
-    /// Appends `(root_index, relative_path)` exclusions to the matching `[[projects.roots]]`
-    /// entries in `steady.toml` via compare-and-swap. Returns `Ok(None)` without touching the
-    /// file when no edit is needed.
+    /// Appends each [`RootExclusion`] to the matching `[[projects.roots]]` entry in `steady.toml`
+    /// via compare-and-swap. Returns `Ok(None)` without touching the file when no edit is needed.
     pub fn exclude_in_roots(
         &self,
         base: &SettingsRevision,
-        exclusions: &[(usize, &str)],
+        exclusions: &[RootExclusion],
     ) -> Result<Option<SettingsRevision>, RequestError> {
         let old = self.read_at(base)?;
         let text = std::str::from_utf8(&old).map_err(|error| RequestError {

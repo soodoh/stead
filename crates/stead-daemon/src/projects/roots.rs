@@ -2,8 +2,9 @@
 //! repositories while applying depth bounds, `.git` directory checks, dot-directory skipping,
 //! nested-repository skipping, and relative path / glob excludes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,9 +17,9 @@ use super::{git, link_threads};
 use crate::connections::Clock;
 use crate::database::{Database, projects as db_projects};
 use crate::profile::{ProfileSource, Variables, expand_home};
-use crate::settings;
 use crate::settings::sections::{ProjectRoot, ProjectRoots};
 use crate::settings::watch::SettingsReloader;
+use crate::settings::{self, RootExclusion};
 use crate::threads::fresh_id;
 
 /// Maximum directory depth scanned under a Project root.
@@ -77,33 +78,33 @@ pub fn scan_roots(roots: &[ProjectRoot], variables: &Variables) -> ScanResult {
     merged
 }
 
-/// Returns `(root_index, relative_path)` pairs for every `[[projects.roots]]` entry in `text`
-/// that covers `project_path` within its `depth` and does not already list that exact relative
-/// path in `exclude`.
+/// Returns a [`RootExclusion`] for every `[[projects.roots]]` entry in `text` that covers
+/// `project_path` within its `depth` and does not already list that exact relative path in
+/// `exclude`.
 pub(crate) fn exclusions_for_text(
     text: &str,
     project_path: &str,
     variables: &Variables,
-) -> Result<Vec<(usize, String)>, RequestError> {
+) -> Result<Vec<RootExclusion>, RequestError> {
     let settings = settings::registry().load(text, &BTreeSet::new())?;
     let roots = &settings.get::<ProjectRoots>().roots;
     Ok(exclusions_for_roots(roots, project_path, variables))
 }
 
-/// Returns `(root_index, relative_path)` pairs for every configured root covering `project_path`
-/// within its `depth` that does not already list that exact relative path in `exclude`.
+/// Returns a [`RootExclusion`] for every configured root covering `project_path` within its
+/// `depth` that does not already list that exact relative path in `exclude`.
 pub(crate) fn exclusions_for_roots(
     roots: &[ProjectRoot],
     project_path: &str,
     variables: &Variables,
-) -> Vec<(usize, String)> {
+) -> Vec<RootExclusion> {
     let mut exclusions = Vec::new();
     for (index, root) in roots.iter().enumerate() {
         let Some(rel) = relative_path_under_root(root, project_path, variables) else {
             continue;
         };
         if !root.exclude.iter().any(|entry| entry == &rel) {
-            exclusions.push((index, rel));
+            exclusions.push(RootExclusion::new(index, rel));
         }
     }
     exclusions
@@ -294,11 +295,33 @@ fn normalize_pattern(raw: &str) -> Option<&str> {
     (!pattern.is_empty()).then_some(pattern)
 }
 
+/// Identifies a specific directory inode on disk so replacing a directory at the same path
+/// within the debounce window is detected and re-watched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    let meta = fs::metadata(path).ok()?;
+    meta.is_dir().then_some(DirIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn is_stale_path(path: &Path, stale_paths: &BTreeSet<PathBuf>) -> bool {
+    stale_paths
+        .iter()
+        .any(|stale| path == stale || path.starts_with(stale))
+}
+
 /// Live Project-root scanning, watch-set synchronization, and database registration owned by
 /// [`super::Monitor`].
 pub(crate) struct WatchState<W> {
     watcher: W,
-    active_watches: BTreeSet<PathBuf>,
+    active_watches: BTreeMap<PathBuf, DirIdentity>,
     unready: HashMap<PathBuf, u8>,
     database: Arc<Database>,
     clock: Clock,
@@ -316,7 +339,7 @@ impl<W: Watcher> WatchState<W> {
     ) -> Self {
         Self {
             watcher,
-            active_watches: BTreeSet::new(),
+            active_watches: BTreeMap::new(),
             unready: HashMap::new(),
             database,
             clock,
@@ -329,31 +352,42 @@ impl<W: Watcher> WatchState<W> {
         !self.unready.is_empty()
     }
 
-    /// Whether any configured root directory now exists on disk without an active watch (for
-    /// example, a removable drive that was mounted after startup).
+    /// Whether any configured root directory now exists on disk without a matching active watch
+    /// (for example, a removable drive mounted after startup or a replaced root directory).
     pub(crate) fn has_unwatched_existing_root(&self) -> bool {
         let settings = self.profiles.settings.current();
         let roots = &settings.get::<ProjectRoots>().roots;
         existing_root_dirs(roots, &self.profiles.variables)
             .into_iter()
-            .any(|dir| !self.active_watches.contains(&dir))
+            .any(|dir| {
+                dir_identity(&dir).is_some_and(|id| self.active_watches.get(&dir) != Some(&id))
+            })
     }
 
     /// Scans all configured roots, synchronizes `notify` watches, and registers newly discovered
     /// repositories in the database. When `rebuild_watches` is true (after an overflow or watch
-    /// error), all tracked watches are re-applied.
-    pub(crate) fn sync(&mut self, rebuild_watches: bool) -> rusqlite::Result<()> {
+    /// error), all tracked watches are re-applied; any path in `stale_paths` (removed or renamed
+    /// since the last sync) is also re-watched if still present.
+    pub(crate) fn sync(
+        &mut self,
+        rebuild_watches: bool,
+        stale_paths: &BTreeSet<PathBuf>,
+    ) -> rusqlite::Result<()> {
         let settings = self.profiles.settings.current();
         let roots = &settings.get::<ProjectRoots>().roots;
 
         let mut scan = scan_roots(roots, &self.profiles.variables);
-        let added_watches = self.sync_watches(&scan.watch_dirs, rebuild_watches);
-        // Close the TOCTOU window where a repo or subdirectory appeared inside a newly watched
-        // directory right before its watch was installed.
-        if added_watches {
-            let follow_up = scan_roots(roots, &self.profiles.variables);
-            self.sync_watches(&follow_up.watch_dirs, false);
-            scan = follow_up;
+        let mut changed = self.sync_watches(&scan.watch_dirs, rebuild_watches, stale_paths);
+        // Re-scan after any committed watch update (bounded by `MAX_DEPTH`) so directories
+        // created before their watch was installed — or during a macOS FSEvents stream restart —
+        // are not missed.
+        let empty = BTreeSet::new();
+        for _ in 0..MAX_DEPTH {
+            if !changed {
+                break;
+            }
+            scan = scan_roots(roots, &self.profiles.variables);
+            changed = self.sync_watches(&scan.watch_dirs, false, &empty);
         }
         self.register_candidates(&scan.repos, true)
     }
@@ -378,16 +412,38 @@ impl<W: Watcher> WatchState<W> {
         Ok(())
     }
 
-    fn sync_watches(&mut self, desired: &BTreeSet<PathBuf>, rebuild: bool) -> bool {
-        let to_remove: Vec<PathBuf> = if rebuild {
-            self.active_watches.iter().cloned().collect()
-        } else {
-            self.active_watches.difference(desired).cloned().collect()
-        };
-        if rebuild {
-            self.active_watches.clear();
-        }
-        let to_add: Vec<PathBuf> = desired.difference(&self.active_watches).cloned().collect();
+    fn sync_watches(
+        &mut self,
+        desired: &BTreeSet<PathBuf>,
+        rebuild: bool,
+        stale_paths: &BTreeSet<PathBuf>,
+    ) -> bool {
+        let desired_ids: BTreeMap<PathBuf, DirIdentity> = desired
+            .iter()
+            .filter_map(|path| Some((path.clone(), dir_identity(path)?)))
+            .collect();
+
+        let to_remove: Vec<PathBuf> = self
+            .active_watches
+            .iter()
+            .filter(|(path, active_id)| {
+                rebuild
+                    || desired_ids.get(*path) != Some(*active_id)
+                    || is_stale_path(path, stale_paths)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+
+        let to_add: Vec<(PathBuf, DirIdentity)> = desired_ids
+            .iter()
+            .filter(|(path, desired_id)| {
+                rebuild
+                    || self.active_watches.get(*path) != Some(*desired_id)
+                    || is_stale_path(path, stale_paths)
+            })
+            .map(|(path, id)| (path.clone(), *id))
+            .collect();
+
         if to_remove.is_empty() && to_add.is_empty() {
             return false;
         }
@@ -406,9 +462,9 @@ impl<W: Watcher> WatchState<W> {
                 }
                 removed.push(path);
             }
-            for path in to_add {
+            for (path, id) in to_add {
                 match batch.add(&path, RecursiveMode::NonRecursive) {
-                    Ok(()) => added.push(path),
+                    Ok(()) => added.push((path, id)),
                     Err(error) => {
                         tracing::warn!(
                             path = %path.display(),
@@ -424,16 +480,15 @@ impl<W: Watcher> WatchState<W> {
             }
         }
 
+        let mut changed = !removed.is_empty() || !added.is_empty();
         for path in removed {
             self.active_watches.remove(&path);
         }
-        let mut added_any = false;
-        for path in added {
-            if self.active_watches.insert(path) {
-                added_any = true;
-            }
+        for (path, id) in added {
+            self.active_watches.insert(path, id);
+            changed = true;
         }
-        added_any
+        changed
     }
 
     fn register_candidates(
@@ -457,7 +512,7 @@ impl<W: Watcher> WatchState<W> {
                 continue;
             }
             match git::resolve_repo(dir) {
-                Ok(repo_path) => {
+                Ok(repo_path) if Path::new(&repo_path) == dir => {
                     self.unready.remove(dir);
                     if known.contains(&repo_path) {
                         continue;
@@ -465,6 +520,21 @@ impl<W: Watcher> WatchState<W> {
                     let remote_url = git::remote_url(Path::new(&repo_path));
                     known.insert(repo_path.clone());
                     to_add.push((repo_path, remote_url));
+                }
+                Ok(ancestor) => {
+                    // `dir/.git` is not a valid git repository yet (e.g. mid-`git init`) and git
+                    // walked up to an enclosing ancestor repository instead. Retry until ready.
+                    tracing::debug!(
+                        path = %dir.display(),
+                        resolved = %ancestor,
+                        "candidate under Project root resolved to an ancestor repository"
+                    );
+                    if record_unready {
+                        seen_unready.insert(dir.clone());
+                        self.unready
+                            .entry(dir.clone())
+                            .or_insert(MAX_UNREADY_RETRIES);
+                    }
                 }
                 Err(error) => {
                     tracing::debug!(

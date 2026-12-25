@@ -20,6 +20,26 @@ const PROFILE_REFERENCES: [&[&str]; 2] = [
     &["text_generation", "profile"],
 ];
 
+/// A relative repository path to append to one `[[projects.roots]]` entry's `exclude` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootExclusion {
+    /// Zero-based index of the `[[projects.roots]]` entry in `steady.toml`.
+    pub root_index: usize,
+    /// Repository path relative to that root, joined with `/`.
+    pub relative_path: String,
+}
+
+impl RootExclusion {
+    /// Creates an exclusion for `relative_path` under the `root_index`-th `[[projects.roots]]`
+    /// entry.
+    pub fn new(root_index: usize, relative_path: impl Into<String>) -> Self {
+        Self {
+            root_index,
+            relative_path: relative_path.into(),
+        }
+    }
+}
+
 impl Registry {
     /// `text`, a `steady.toml`, with `edits` made to it in order. The error is what the client
     /// that asked for them gets.
@@ -70,13 +90,13 @@ impl Registry {
         Ok(Some(format!("{mark}{new}")))
     }
 
-    /// Appends `(root_index, relative_path)` exclusions to the corresponding `[[projects.roots]]`
-    /// entries in `text`, keeping comments, key order and formatting. Returns `Ok(None)` when
-    /// `exclusions` is empty or every named root already lists its path.
+    /// Appends each [`RootExclusion`] to the corresponding `[[projects.roots]]` entry in `text`,
+    /// keeping comments, key order and formatting. Returns `Ok(None)` when `exclusions` is empty
+    /// or every named root already lists its path.
     pub fn exclude_in_roots(
         &self,
         text: &str,
-        exclusions: &[(usize, &str)],
+        exclusions: &[RootExclusion],
     ) -> Result<Option<String>, RequestError> {
         let (mark, text) = split_mark(text);
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -86,13 +106,16 @@ impl Registry {
         }
         let mut new = text.to_owned();
         let mut changed = false;
-        for &(root_index, relative_path) in exclusions {
+        for exclusion in exclusions {
+            let relative_path = exclusion.relative_path.as_str();
             if relative_path.is_empty() || relative_path.starts_with('/') {
                 return Err(cannot(
                     "an excluded path must be relative to its Project root",
                 ));
             }
-            if let Some(updated) = append_root_exclude(&new, root_index, relative_path, newline)? {
+            if let Some(updated) =
+                append_root_exclude(&new, exclusion.root_index, relative_path, newline)?
+            {
                 new = updated;
                 changed = true;
             }
@@ -668,16 +691,13 @@ fn append_root_exclude(
         Some(Item::ArrayOfTables(tables)) => {
             let table = tables.get(root_index).ok_or_else(missing)?;
             if let Some(exclude) = table.get("exclude") {
-                let array = exclude
-                    .as_array()
-                    .ok_or_else(|| cannot("`projects.roots.exclude` has to be an array"))?;
-                if array
-                    .iter()
-                    .any(|item| item.as_str() == Some(relative_path))
-                {
-                    return Ok(None);
-                }
-                return Ok(Some(append_to_array(text, array, &quoted, newline)));
+                return append_existing_exclude(
+                    text,
+                    exclude.as_array(),
+                    relative_path,
+                    &quoted,
+                    newline,
+                );
             }
             let line = format!("exclude = [{quoted}]");
             let last = values_in(table).last().map(|span| span.end);
@@ -703,16 +723,13 @@ fn append_root_exclude(
                 .as_inline_table()
                 .ok_or_else(|| cannot("each entry in `projects.roots` has to be a table"))?;
             if let Some(exclude) = inline.get("exclude") {
-                let array = exclude
-                    .as_array()
-                    .ok_or_else(|| cannot("`projects.roots.exclude` has to be an array"))?;
-                if array
-                    .iter()
-                    .any(|item| item.as_str() == Some(relative_path))
-                {
-                    return Ok(None);
-                }
-                return Ok(Some(append_to_array(text, array, &quoted, newline)));
+                return append_existing_exclude(
+                    text,
+                    exclude.as_array(),
+                    relative_path,
+                    &quoted,
+                    newline,
+                );
             }
             let braces = inline.span().ok_or_else(missing)?;
             let last = values_in(inline).last().map(|span| span.end);
@@ -721,6 +738,23 @@ fn append_root_exclude(
         }
         _ => Err(missing()),
     }
+}
+
+fn append_existing_exclude(
+    text: &str,
+    array: Option<&Array>,
+    relative_path: &str,
+    quoted: &str,
+    newline: &str,
+) -> Result<Option<String>, RequestError> {
+    let array = array.ok_or_else(|| cannot("`projects.roots.exclude` has to be an array"))?;
+    if array
+        .iter()
+        .any(|item| item.as_str() == Some(relative_path))
+    {
+        return Ok(None);
+    }
+    Ok(Some(append_to_array(text, array, quoted, newline)))
 }
 
 /// Inserts `quoted` as a new element at the end of `array` inside `text`, keeping single-line or

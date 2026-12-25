@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use common::{Home, outcome, wait_for};
 use serde_json::{Value, json};
 use stead_client::Client;
-use stead_daemon::settings::registry;
 use stead_daemon::settings::secrets::{SecretStore, UnresolvedSecret};
+use stead_daemon::settings::{RootExclusion, registry};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 use stead_protocol::settings::{SecretText, SettingsEdit, SettingsRevision, SettingsScope};
 
@@ -911,7 +911,14 @@ exclude = [\r\n\
 after_days = 7\r\n";
 
     let updated = registry()
-        .exclude_in_roots(text, &[(0, "org/app"), (1, "scratch"), (2, "gamma")])
+        .exclude_in_roots(
+            text,
+            &[
+                RootExclusion::new(0, "org/app"),
+                RootExclusion::new(1, "scratch"),
+                RootExclusion::new(2, "gamma"),
+            ],
+        )
         .unwrap()
         .unwrap();
     assert_eq!(updated, expected);
@@ -920,7 +927,13 @@ after_days = 7\r\n";
     // Already excluded paths are a no-op (returns `None`).
     assert_eq!(
         registry()
-            .exclude_in_roots(&updated, &[(0, "org/app"), (1, "old")])
+            .exclude_in_roots(
+                &updated,
+                &[
+                    RootExclusion::new(0, "org/app"),
+                    RootExclusion::new(1, "old"),
+                ],
+            )
             .unwrap(),
         None
     );
@@ -953,7 +966,7 @@ after_days = 7\r\n";
         ),
     ] {
         let got = registry()
-            .exclude_in_roots(input, &[(index, rel)])
+            .exclude_in_roots(input, &[RootExclusion::new(index, rel)])
             .unwrap()
             .unwrap();
         assert_eq!(got, output, "{input}");
@@ -963,14 +976,20 @@ after_days = 7\r\n";
     // Out-of-bounds root index and absolute paths are refused.
     assert_eq!(
         registry()
-            .exclude_in_roots("[[projects.roots]]\npath = \"/a\"\n", &[(1, "repo")])
+            .exclude_in_roots(
+                "[[projects.roots]]\npath = \"/a\"\n",
+                &[RootExclusion::new(1, "repo")],
+            )
             .unwrap_err()
             .code,
         ErrorCode::InvalidSettingsEdit
     );
     assert_eq!(
         registry()
-            .exclude_in_roots("[[projects.roots]]\npath = \"/a\"\n", &[(0, "/abs")])
+            .exclude_in_roots(
+                "[[projects.roots]]\npath = \"/a\"\n",
+                &[RootExclusion::new(0, "/abs")],
+            )
             .unwrap_err()
             .code,
         ErrorCode::InvalidSettingsEdit
