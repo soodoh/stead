@@ -35,7 +35,7 @@ pub(super) struct Background {
     wake_ups: BTreeSet<String>,
     /// Why the Turn starts that the latest `init` began.
     next_cause: Option<TurnCause>,
-    /// The entries that ran when Claude answered an interrupt, which kills Subagents.
+    /// The Subagents that ran when Claude answered an interrupt, which kills them.
     interrupted: BTreeSet<BackgroundWorkId>,
 }
 
@@ -122,8 +122,18 @@ impl Background {
     /// Notes that Claude answered an interrupt. It may say only afterwards that a Subagent it
     /// killed has stopped.
     pub(super) fn note_interrupt(&mut self) {
-        let running = self.entries.iter().flatten();
-        self.interrupted.extend(running.map(|work| work.id.clone()));
+        let subagents = self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|work| work.kind == BackgroundWorkKind::Subagent);
+        self.interrupted
+            .extend(subagents.map(|work| work.id.clone()));
+    }
+
+    /// Notes that the user explicitly stopped `id`, so its stop isn't from an earlier interrupt.
+    pub(super) fn forget_interrupted(&mut self, id: &BackgroundWorkId) {
+        self.interrupted.remove(id);
     }
 
     /// Notes that Claude told the model about the end of the task run `run_id` during a Turn, so
@@ -193,6 +203,9 @@ impl ClaudeAdapter {
         self.background
             .monitors
             .retain(|id| entries.iter().any(|work| work.id == *id));
+        self.background
+            .interrupted
+            .retain(|id| entries.iter().any(|work| work.id == *id));
         self.report_background(entries);
     }
 
@@ -231,6 +244,7 @@ impl ClaudeAdapter {
         if !entries.any(|work| work.id == *id) {
             return Err("That Background work isn't running".to_owned());
         }
+        self.background.forget_interrupted(id);
         Ok(self.control_request(ControlRequest::StopTask, json!({"task_id": id})))
     }
 }

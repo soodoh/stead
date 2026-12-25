@@ -362,6 +362,7 @@ impl Mapper {
 
     fn cut_off(&mut self, at: &At, outcome: TurnOutcome) {
         self.reply = None;
+        self.notified = false;
         if self.turn.is_some() {
             self.fail_open_calls(at);
             self.finish_turn(at, outcome);
@@ -377,6 +378,13 @@ impl Mapper {
             let text = text_of(content);
             if CONTINUATIONS.iter().any(|start| text.starts_with(start)) {
                 self.reply = None;
+            } else if value["isCompactSummary"] == true
+                || (value["promptSource"] == "system" && !transcript::is_notification(value))
+                || value["origin"]["kind"]
+                    .as_str()
+                    .is_some_and(|origin| origin != "human" && origin != "task-notification")
+            {
+                self.notified = false;
             }
             return;
         }
@@ -401,6 +409,7 @@ impl Mapper {
         // Messages from other agents are not the user's.
         let origin = value["origin"]["kind"].as_str();
         if origin.is_some_and(|origin| origin != "human") {
+            self.notified = false;
             return;
         }
         if interrupted {
@@ -446,6 +455,14 @@ impl Mapper {
             return self.notes(at, prompt);
         }
         if !transcript::is_queued_prompt(value) {
+            let attachment = &value["attachment"];
+            let other_origin = attachment["origin"]["kind"]
+                .as_str()
+                .is_some_and(|origin| origin != "human");
+            if attachment["commandMode"] != "bash" && (attachment["isMeta"] == true || other_origin)
+            {
+                self.notified = false;
+            }
             return;
         }
         if self.has_turns() {
@@ -479,6 +496,7 @@ impl Mapper {
 
     fn assistant(&mut self, at: &At, value: &Value) {
         if transcript::is_placeholder_reply(value) {
+            self.notified = false;
             return;
         }
         let message = &value["message"];
