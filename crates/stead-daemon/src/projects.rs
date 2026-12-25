@@ -498,7 +498,10 @@ fn run_monitor_loop<W: notify::Watcher>(
                 let mut classify = |event: MonitorEvent| {
                     match event {
                         MonitorEvent::Stop => return true,
-                        MonitorEvent::SettingsChanged => immediate_sync = true,
+                        MonitorEvent::SettingsChanged => {
+                            immediate_sync = true;
+                            rebuild_watches |= root_state.is_watch_limit_saturated();
+                        }
                         MonitorEvent::RescanRequired => {
                             immediate_sync = true;
                             rebuild_watches = true;
@@ -548,7 +551,8 @@ fn run_monitor_loop<W: notify::Watcher>(
                         .then_some(Instant::now() + UNREADY_RETRY_INTERVAL);
                 } else if now >= timers.next_reconcile {
                     if root_state.has_unwatched_existing_root() {
-                        timers.flush_sync(root_state, database, clock, false);
+                        let rebuild = root_state.is_watch_limit_saturated();
+                        timers.flush_sync(root_state, database, clock, rebuild);
                     } else {
                         if let Err(error) = reconcile(database, clock()) {
                             tracing::warn!(%error, "cannot reconcile Project directories");

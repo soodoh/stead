@@ -44,6 +44,16 @@ pub struct ScanResult {
 /// dot-directories, symlinks, `.git` files (linked worktrees and submodules), excluded paths and
 /// globs, and the insides of already-found repositories.
 pub fn scan_root(root: &Path, depth: u8, exclude: &[String]) -> ScanResult {
+    let mut watch_depths = BTreeMap::new();
+    scan_root_with_depths(root, depth, exclude, &mut watch_depths)
+}
+
+fn scan_root_with_depths(
+    root: &Path,
+    depth: u8,
+    exclude: &[String],
+    watch_depths: &mut BTreeMap<PathBuf, u8>,
+) -> ScanResult {
     let mut result = ScanResult::default();
     let Ok(canonical_root) = fs::canonicalize(root) else {
         return result;
@@ -53,22 +63,53 @@ pub fn scan_root(root: &Path, depth: u8, exclude: &[String]) -> ScanResult {
     }
     let max_depth = depth.clamp(1, MAX_DEPTH);
     let excludes = ExcludeMatcher::new(exclude);
-    result.watch_dirs.insert(canonical_root.clone());
-    walk_dir(&canonical_root, "", 1, max_depth, &excludes, &mut result);
+    record_watch_dir(&mut result, watch_depths, canonical_root.clone(), 0);
+    walk_dir(
+        &canonical_root,
+        "",
+        1,
+        max_depth,
+        &excludes,
+        &mut result,
+        watch_depths,
+    );
     result
+}
+
+/// Records `path` as a watch directory keeping its shallowest depth across overlapping roots so
+/// a configured root (depth 0) is never demoted by an enclosing root that reaches it deeper.
+fn record_watch_dir(
+    result: &mut ScanResult,
+    watch_depths: &mut BTreeMap<PathBuf, u8>,
+    path: PathBuf,
+    depth: u8,
+) {
+    result.watch_dirs.insert(path.clone());
+    watch_depths
+        .entry(path)
+        .and_modify(|existing| *existing = (*existing).min(depth))
+        .or_insert(depth);
 }
 
 /// Scans all configured `[[projects.roots]]` entries, expanding `~` via `variables` and merging
 /// discovered repositories (deduplicated in discovery order) and watch directories.
 pub fn scan_roots(roots: &[ProjectRoot], variables: &Variables) -> ScanResult {
+    scan_roots_with_depths(roots, variables).0
+}
+
+fn scan_roots_with_depths(
+    roots: &[ProjectRoot],
+    variables: &Variables,
+) -> (ScanResult, BTreeMap<PathBuf, u8>) {
     let mut merged = ScanResult::default();
+    let mut watch_depths = BTreeMap::new();
     let mut seen = HashSet::new();
     for root in roots {
         let expanded = expand_home(&root.path, variables);
         if !expanded.is_absolute() {
             continue;
         }
-        let found = scan_root(&expanded, root.depth, &root.exclude);
+        let found = scan_root_with_depths(&expanded, root.depth, &root.exclude, &mut watch_depths);
         for repo in found.repos {
             if seen.insert(repo.clone()) {
                 merged.repos.push(repo);
@@ -76,7 +117,7 @@ pub fn scan_roots(roots: &[ProjectRoot], variables: &Variables) -> ScanResult {
         }
         merged.watch_dirs.extend(found.watch_dirs);
     }
-    merged
+    (merged, watch_depths)
 }
 
 /// Returns a [`RootExclusion`] for every `[[projects.roots]]` entry in `text` that covers
@@ -312,6 +353,7 @@ fn walk_dir(
     max_depth: u8,
     excludes: &ExcludeMatcher,
     result: &mut ScanResult,
+    watch_depths: &mut BTreeMap<PathBuf, u8>,
 ) {
     let read_dir = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -354,7 +396,7 @@ fn walk_dir(
             }
             Err(_) => {
                 // Plain directory within `1..=max_depth`: watch it so `git init` here is detected.
-                result.watch_dirs.insert(entry_path.clone());
+                record_watch_dir(result, watch_depths, entry_path.clone(), level);
                 if level < max_depth {
                     walk_dir(
                         &entry_path,
@@ -363,6 +405,7 @@ fn walk_dir(
                         max_depth,
                         excludes,
                         result,
+                        watch_depths,
                     );
                 }
             }
@@ -456,6 +499,10 @@ fn is_stale_path(path: &Path, stale_paths: &BTreeSet<PathBuf>) -> bool {
 pub(crate) struct WatchState<W> {
     watcher: W,
     active_watches: BTreeMap<PathBuf, DirIdentity>,
+    /// When `apply_watch_updates` hits `ErrorKind::MaxFilesWatch`, holds the canonical existing
+    /// configured root paths left unwatched so `has_unwatched_existing_root()` does not loop 1s
+    /// rescans while still noticing a newly appearing root.
+    saturated_unwatched_roots: Option<BTreeSet<PathBuf>>,
     unready: HashMap<PathBuf, u8>,
     database: Arc<Database>,
     clock: Clock,
@@ -476,6 +523,7 @@ impl<W: Watcher> WatchState<W> {
         Self {
             watcher,
             active_watches: BTreeMap::new(),
+            saturated_unwatched_roots: None,
             unready: HashMap::new(),
             database,
             clock,
@@ -489,14 +537,27 @@ impl<W: Watcher> WatchState<W> {
         !self.unready.is_empty()
     }
 
+    pub(crate) fn is_watch_limit_saturated(&self) -> bool {
+        self.saturated_unwatched_roots.is_some()
+    }
+
     /// Whether any configured root directory now exists on disk without a matching active watch
     /// (for example, a removable drive mounted after startup or a replaced root directory).
+    /// Roots already known to be unwatched due to watch-limit saturation are ignored until
+    /// settings change, a rescan is requested, or watches are removed.
     pub(crate) fn has_unwatched_existing_root(&self) -> bool {
         let settings = self.profiles.settings.current();
         let roots = &settings.get::<ProjectRoots>().roots;
         existing_root_dirs(roots, &self.profiles.variables)
             .into_iter()
             .any(|dir| {
+                if self
+                    .saturated_unwatched_roots
+                    .as_ref()
+                    .is_some_and(|saturated| saturated.contains(&dir))
+                {
+                    return false;
+                }
                 dir_identity(&dir).is_some_and(|id| self.active_watches.get(&dir) != Some(&id))
             })
     }
@@ -513,8 +574,13 @@ impl<W: Watcher> WatchState<W> {
         let settings = self.profiles.settings.current();
         let roots = &settings.get::<ProjectRoots>().roots;
 
-        let mut scan = scan_roots(roots, &self.profiles.variables);
-        let mut changed = self.sync_watches(&scan.watch_dirs, rebuild_watches, stale_paths);
+        let (mut scan, mut watch_depths) = scan_roots_with_depths(roots, &self.profiles.variables);
+        let mut changed = self.sync_watches(
+            &scan.watch_dirs,
+            &watch_depths,
+            rebuild_watches,
+            stale_paths,
+        );
         // Re-scan after any committed watch update (bounded by `MAX_DEPTH`) so directories
         // created before their watch was installed — or during a macOS FSEvents stream restart —
         // are not missed.
@@ -523,8 +589,11 @@ impl<W: Watcher> WatchState<W> {
             if !changed {
                 break;
             }
-            scan = scan_roots(roots, &self.profiles.variables);
-            changed = self.sync_watches(&scan.watch_dirs, false, &empty);
+            (scan, watch_depths) = scan_roots_with_depths(roots, &self.profiles.variables);
+            if self.saturated_unwatched_roots.is_some() {
+                break;
+            }
+            changed = self.sync_watches(&scan.watch_dirs, &watch_depths, false, &empty);
         }
         self.register_candidates(&scan.repos, true, Some(roots))
     }
@@ -552,6 +621,7 @@ impl<W: Watcher> WatchState<W> {
     fn sync_watches(
         &mut self,
         desired: &BTreeSet<PathBuf>,
+        watch_depths: &BTreeMap<PathBuf, u8>,
         rebuild: bool,
         stale_paths: &BTreeSet<PathBuf>,
     ) -> bool {
@@ -571,7 +641,7 @@ impl<W: Watcher> WatchState<W> {
             .map(|(path, _)| path.clone())
             .collect();
 
-        let to_add: Vec<(PathBuf, DirIdentity)> = desired_ids
+        let mut to_add: Vec<(PathBuf, DirIdentity)> = desired_ids
             .iter()
             .filter(|(path, desired_id)| {
                 rebuild
@@ -580,19 +650,42 @@ impl<W: Watcher> WatchState<W> {
             })
             .map(|(path, id)| (path.clone(), *id))
             .collect();
+        // Watch configured roots (depth 0) before subdirectories, and shallower directories before
+        // deeper ones, so a wide root cannot starve another root under tight watch budgets.
+        to_add.sort_by(|(a, _), (b, _)| {
+            let depth_a = watch_depths.get(a).copied().unwrap_or(u8::MAX);
+            let depth_b = watch_depths.get(b).copied().unwrap_or(u8::MAX);
+            depth_a.cmp(&depth_b).then_with(|| a.cmp(b))
+        });
 
+        if self.saturated_unwatched_roots.is_some() && !rebuild && to_remove.is_empty() {
+            return false;
+        }
         if to_remove.is_empty() && to_add.is_empty() {
+            if rebuild {
+                self.saturated_unwatched_roots = None;
+            }
             return false;
         }
 
-        let (removed, added) = apply_watch_updates(&mut self.watcher, &to_remove, &to_add);
+        let update = apply_watch_updates(&mut self.watcher, &to_remove, &to_add);
 
-        let changed = !removed.is_empty() || !added.is_empty();
-        for path in removed {
+        let changed = !update.removed.is_empty() || !update.added.is_empty();
+        for path in update.removed {
             self.active_watches.remove(&path);
         }
-        for (path, id) in added {
+        for (path, id) in update.added {
             self.active_watches.insert(path, id);
+        }
+        if update.hit_watch_limit {
+            let unwatched_roots = watch_depths
+                .iter()
+                .filter(|(path, depth)| **depth == 0 && !self.active_watches.contains_key(*path))
+                .map(|(path, _)| path.clone())
+                .collect();
+            self.saturated_unwatched_roots = Some(unwatched_roots);
+        } else {
+            self.saturated_unwatched_roots = None;
         }
         changed
     }
@@ -732,6 +825,13 @@ fn record_applied_ops(
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WatchUpdateResult {
+    removed: Vec<PathBuf>,
+    added: Vec<(PathBuf, DirIdentity)>,
+    hit_watch_limit: bool,
+}
+
 /// Applies `to_remove` (unwatches) followed by `to_add` (non-recursive watches) through
 /// [`Watcher::update_paths`]. Because `notify` 9 stops a batch at the first error, this retries
 /// `error.remaining` so a failure on one path (for example `WatchNotFound` for a deleted
@@ -740,7 +840,7 @@ fn apply_watch_updates<W: Watcher>(
     watcher: &mut W,
     to_remove: &[PathBuf],
     to_add: &[(PathBuf, DirIdentity)],
-) -> (Vec<PathBuf>, Vec<(PathBuf, DirIdentity)>) {
+) -> WatchUpdateResult {
     let mut pending: Vec<PathOp> = to_remove
         .iter()
         .map(PathOp::unwatch)
@@ -753,6 +853,7 @@ fn apply_watch_updates<W: Watcher>(
     let mut cursor = 0usize;
     let mut removed = Vec::new();
     let mut added = Vec::new();
+    let mut hit_watch_limit = false;
 
     while !pending.is_empty() {
         let submitted = pending.len();
@@ -777,6 +878,7 @@ fn apply_watch_updates<W: Watcher>(
                         removed.extend(to_remove.iter().skip(cursor).cloned());
                     }
                     added.clear();
+                    hit_watch_limit = matches!(error.source.kind, ErrorKind::MaxFilesWatch);
                     break;
                 };
                 let Some(offset) = submitted.checked_sub(error.remaining.len().saturating_add(1))
@@ -810,6 +912,7 @@ fn apply_watch_updates<W: Watcher>(
                         "cannot watch directory under Project root"
                     );
                     if matches!(error.source.kind, ErrorKind::MaxFilesWatch) {
+                        hit_watch_limit = true;
                         break;
                     }
                 }
@@ -819,7 +922,11 @@ fn apply_watch_updates<W: Watcher>(
         }
     }
 
-    (removed, added)
+    WatchUpdateResult {
+        removed,
+        added,
+        hit_watch_limit,
+    }
 }
 
 #[cfg(test)]
@@ -997,10 +1104,11 @@ mod tests {
         let to_remove = vec![PathBuf::from("/r1")];
         let to_add = vec![(PathBuf::from("/a1"), id(1)), (PathBuf::from("/a2"), id(2))];
 
-        let (removed, added) = apply_watch_updates(&mut watcher, &to_remove, &to_add);
+        let update = apply_watch_updates(&mut watcher, &to_remove, &to_add);
 
-        assert_eq!(removed, to_remove);
-        assert_eq!(added, to_add);
+        assert_eq!(update.removed, to_remove);
+        assert_eq!(update.added, to_add);
+        assert!(!update.hit_watch_limit);
         assert_eq!(
             watcher.batches,
             vec![vec![
@@ -1043,10 +1151,11 @@ mod tests {
             (ok_add.clone(), id(30)),
         ];
 
-        let (removed, added) = apply_watch_updates(&mut watcher, &to_remove, &to_add);
+        let update = apply_watch_updates(&mut watcher, &to_remove, &to_add);
 
-        assert_eq!(removed, vec![gone, ok_rm, shared.clone()]);
-        assert_eq!(added, vec![(shared, id(10)), (ok_add, id(30))]);
+        assert_eq!(update.removed, vec![gone, ok_rm, shared.clone()]);
+        assert_eq!(update.added, vec![(shared, id(10)), (ok_add, id(30))]);
+        assert!(!update.hit_watch_limit);
         assert_eq!(watcher.batches.len(), 3);
     }
 
@@ -1064,14 +1173,15 @@ mod tests {
         );
         let mut watcher = ScriptedWatcher::new([err]);
 
-        let (removed, added) = apply_watch_updates(
+        let update = apply_watch_updates(
             &mut watcher,
             std::slice::from_ref(&r1),
             &[(a1.clone(), id(1)), (a2, id(2)), (a3, id(3))],
         );
 
-        assert_eq!(removed, vec![r1]);
-        assert_eq!(added, vec![(a1, id(1))]);
+        assert_eq!(update.removed, vec![r1]);
+        assert_eq!(update.added, vec![(a1, id(1))]);
+        assert!(update.hit_watch_limit);
         assert_eq!(watcher.batches.len(), 1);
     }
 
@@ -1100,13 +1210,14 @@ mod tests {
                 Vec::new(),
             ),
         ]);
-        let (removed, added) = apply_watch_updates(
+        let update = apply_watch_updates(
             &mut watcher,
             &[r1.clone(), r2.clone()],
             &[(a1.clone(), id(1)), (a2.clone(), id(2))],
         );
-        assert_eq!(removed, vec![r1.clone(), r2.clone()]);
-        assert!(added.is_empty());
+        assert_eq!(update.removed, vec![r1.clone(), r2.clone()]);
+        assert!(update.added.is_empty());
+        assert!(!update.hit_watch_limit);
 
         // `a1` succeeded in call 1 before `a2` failed; call 2 fails with `origin: None` and
         // empty `remaining`, so `a1` is cleared too.
@@ -1122,7 +1233,7 @@ mod tests {
                 Vec::new(),
             ),
         ]);
-        let (removed, added) = apply_watch_updates(
+        let update = apply_watch_updates(
             &mut watcher,
             &[],
             &[
@@ -1131,8 +1242,9 @@ mod tests {
                 (PathBuf::from("/a3"), id(3)),
             ],
         );
-        assert!(removed.is_empty());
-        assert!(added.is_empty());
+        assert!(update.removed.is_empty());
+        assert!(update.added.is_empty());
+        assert!(!update.hit_watch_limit);
 
         // Channel closed before applying (`origin: None`, non-empty `remaining`): nothing marked
         // removed or added.
@@ -1146,10 +1258,21 @@ mod tests {
                 PathOp::watch_non_recursive(&a2),
             ],
         )]);
-        let (removed, added) =
-            apply_watch_updates(&mut watcher, &[r1, r2], &[(a1, id(1)), (a2, id(2))]);
-        assert!(removed.is_empty());
-        assert!(added.is_empty());
+        let update = apply_watch_updates(&mut watcher, &[r1, r2], &[(a1, id(1)), (a2, id(2))]);
+        assert!(update.removed.is_empty());
+        assert!(update.added.is_empty());
+        assert!(!update.hit_watch_limit);
+
+        // `origin: None` carrying `MaxFilesWatch` still reports saturation.
+        let mut watcher = ScriptedWatcher::new([notify::UpdatePathsError::new(
+            notify::Error::new(ErrorKind::MaxFilesWatch),
+            None,
+            Vec::new(),
+        )]);
+        let update = apply_watch_updates(&mut watcher, &[], &[(PathBuf::from("/a1"), id(1))]);
+        assert!(update.removed.is_empty());
+        assert!(update.added.is_empty());
+        assert!(update.hit_watch_limit);
     }
 
     #[test]
@@ -1162,11 +1285,11 @@ mod tests {
             vec![PathOp::unwatch(&r1), PathOp::watch_non_recursive(&a1)],
         )]);
 
-        let (removed, added) =
-            apply_watch_updates(&mut watcher, std::slice::from_ref(&r1), &[(a1, id(1))]);
+        let update = apply_watch_updates(&mut watcher, std::slice::from_ref(&r1), &[(a1, id(1))]);
 
-        assert!(removed.is_empty());
-        assert!(added.is_empty());
+        assert!(update.removed.is_empty());
+        assert!(update.added.is_empty());
+        assert!(!update.hit_watch_limit);
         assert_eq!(watcher.batches.len(), 1);
     }
 }
