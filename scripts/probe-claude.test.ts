@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
 	chmodSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -211,6 +214,40 @@ describe("formatSseResponse", () => {
 		});
 	});
 
+	test("scopes synthesized tool_use ids to messageId across turns", () => {
+		const turn1 = parseSse(
+			formatSseResponse(
+				{ content: [{ type: "tool_use", name: "Read", input: {} }] },
+				{ messageId: "msg_1" },
+			),
+		);
+		const turn2 = parseSse(
+			formatSseResponse(
+				{ content: [{ type: "tool_use", name: "Bash", input: {} }] },
+				{ messageId: "msg_2" },
+			),
+		);
+		const blockId = (events: Array<{ event: string; data: unknown }>) =>
+			(
+				events.find((e) => e.event === "content_block_start")?.data as
+					| { content_block: { id: string } }
+					| undefined
+			)?.content_block.id;
+		const id1 = blockId(turn1);
+		const id2 = blockId(turn2);
+		expect(id1).toBe("toolu_msg_1_1");
+		expect(id2).toBe("toolu_msg_2_1");
+		expect(id1).not.toBe(id2);
+	});
+
+	test("rejects unsupported content block types", () => {
+		expect(() =>
+			formatSseResponse({
+				content: [{ type: "thinking", thinking: "nope" } as never],
+			}),
+		).toThrow();
+	});
+
 	test("serializes an SSE error event", () => {
 		const raw = formatSseResponse({
 			error: { type: "overloaded_error", message: "Overloaded" },
@@ -233,6 +270,27 @@ describe("classifyRequest", () => {
 			classifyRequest({
 				system: "Generate a concise title for the following conversation.",
 				messages: [{ role: "user", content: "say hi" }],
+			}),
+		).toBe("session-naming");
+	});
+
+	test("classifies Claude generate_session_title and rename_generate_name prompts as session-naming", () => {
+		expect(
+			classifyRequest({
+				tools: [],
+				system:
+					'You are naming a coding session. Return JSON with a single "title" field.',
+				messages: [{ role: "user", content: "<session>fix login</session>" }],
+			}),
+		).toBe("session-naming");
+		expect(
+			classifyRequest({
+				tools: [],
+				system:
+					'Generate a short kebab-case name (2-4 words) that captures the main topic of this conversation. Return JSON with a "name" field.',
+				messages: [
+					{ role: "user", content: "<conversation>fix login</conversation>" },
+				],
 			}),
 		).toBe("session-naming");
 	});
@@ -320,25 +378,65 @@ describe("parseReplies", () => {
 	test("rejects httpStatus without error", () => {
 		expect(() => parseReplies('[{"httpStatus":500}]')).toThrow();
 	});
+
+	test("rejects out-of-range and non-integer httpStatus values", () => {
+		for (const status of [0, 200, 399, 400.5, 600, 999]) {
+			expect(() =>
+				parseReplies(
+					JSON.stringify([
+						{
+							error: { type: "api_error", message: "boom" },
+							httpStatus: status,
+						},
+					]),
+				),
+			).toThrow();
+		}
+	});
+
+	test("rejects malformed or unsupported content blocks and invalid metadata", () => {
+		const invalid = [
+			'[{"content":[{"type":"thinking","thinking":"..."}]}]',
+			'[{"content":[{"type":"tool_use"}]}]',
+			'[{"content":[{"type":"tool_use","name":""}]}]',
+			'[{"content":[{"type":"tool_use","name":"Read","id":""}]}]',
+			'[{"content":[{"type":"text"}]}]',
+			'[{"content":[null]}]',
+			'[{"stop_reason":123}]',
+			'[{"model":42}]',
+			'[{"usage":{"output_tokens":-1}}]',
+		];
+		for (const raw of invalid) {
+			expect(() => parseReplies(raw)).toThrow();
+		}
+	});
 });
 
 describe("createProbeHome", () => {
-	test("creates isolated HOME and CLAUDE_CONFIG_DIR with onboarding config and cleans up", () => {
+	test("creates isolated HOME and CLAUDE_CONFIG_DIR with onboarding config in both locations and cleans up", () => {
 		const home = createProbeHome();
-		const claudeJsonPath = join(home.homeDir, ".claude.json");
+		const homeClaudeJsonPath = join(home.homeDir, ".claude.json");
+		const configClaudeJsonPath = join(home.configDir, ".claude.json");
 		const settingsJsonPath = join(home.configDir, "settings.json");
+		const expectedOnboarding = {
+			hasCompletedOnboarding: true,
+			hasSeenAutoDefaultNudge: true,
+			projects: {
+				[home.cwd]: { hasTrustDialogAccepted: true },
+			},
+		};
 
 		try {
+			expect(home.homeDir).toBe(realpathSync(home.homeDir));
 			expect(home.configDir).toBe(join(home.homeDir, ".claude"));
 			expect(home.cwd).toBe(join(home.homeDir, "work"));
 			expect(existsSync(home.cwd)).toBe(true);
-			expect(JSON.parse(readFileSync(claudeJsonPath, "utf8"))).toEqual({
-				hasCompletedOnboarding: true,
-				hasSeenAutoDefaultNudge: true,
-				projects: {
-					[home.cwd]: { hasTrustDialogAccepted: true },
-				},
-			});
+			expect(JSON.parse(readFileSync(configClaudeJsonPath, "utf8"))).toEqual(
+				expectedOnboarding,
+			);
+			expect(JSON.parse(readFileSync(homeClaudeJsonPath, "utf8"))).toEqual(
+				expectedOnboarding,
+			);
 			expect(JSON.parse(readFileSync(settingsJsonPath, "utf8"))).toEqual({
 				permissions: { allow: ["Agent"], defaultMode: "default" },
 			});
@@ -349,17 +447,47 @@ describe("createProbeHome", () => {
 		expect(existsSync(home.homeDir)).toBe(false);
 	});
 
+	test("canonicalizes a symlinked explicit cwd before writing project trust", async () => {
+		await withTempDir("probe-claude-symlink-", async (fixtureDir) => {
+			const realTarget = join(fixtureDir, "real-dir");
+			const linkPath = join(fixtureDir, "link-dir");
+			mkdirSync(realTarget, { recursive: true });
+			symlinkSync(realTarget, linkPath);
+			const canonicalTarget = realpathSync(realTarget);
+
+			const probeHome = createProbeHome({ cwd: linkPath });
+			try {
+				expect(probeHome.cwd).toBe(canonicalTarget);
+				for (const path of [
+					join(probeHome.configDir, ".claude.json"),
+					join(probeHome.homeDir, ".claude.json"),
+				]) {
+					const claudeJson = JSON.parse(readFileSync(path, "utf8"));
+					expect(claudeJson.projects).toEqual({
+						[canonicalTarget]: { hasTrustDialogAccepted: true },
+					});
+				}
+			} finally {
+				probeHome.cleanup();
+			}
+		});
+	});
+
 	test("trusts the resolved explicit cwd in .claude.json", () => {
 		const customCwd = "./scripts";
 		const home = createProbeHome({ cwd: customCwd });
 		try {
-			expect(home.cwd).toBe(resolve(customCwd));
-			const claudeJson = JSON.parse(
-				readFileSync(join(home.homeDir, ".claude.json"), "utf8"),
-			);
-			expect(claudeJson.projects).toEqual({
-				[resolve(customCwd)]: { hasTrustDialogAccepted: true },
-			});
+			const canonical = realpathSync(resolve(customCwd));
+			expect(home.cwd).toBe(canonical);
+			for (const path of [
+				join(home.configDir, ".claude.json"),
+				join(home.homeDir, ".claude.json"),
+			]) {
+				const claudeJson = JSON.parse(readFileSync(path, "utf8"));
+				expect(claudeJson.projects).toEqual({
+					[canonical]: { hasTrustDialogAccepted: true },
+				});
+			}
 		} finally {
 			home.cleanup();
 		}
@@ -413,12 +541,24 @@ const send = async (body: unknown) => {
 		},
 		body: JSON.stringify(body),
 	});
-	return { status: res.status, text: await res.text() };
+	return {
+		status: res.status,
+		contentType: res.headers.get("content-type"),
+		text: await res.text(),
+	};
 };
 
-const naming = await send({
-	system: "Generate a concise title for this session.",
-	messages: [{ role: "user", content: "hi" }],
+const namingTitle = await send({
+	tools: [],
+	stream: false,
+	system: 'You are naming a coding session. Return JSON with a single "title" field.',
+	messages: [{ role: "user", content: "<session>hi</session>" }],
+});
+const namingRename = await send({
+	tools: [],
+	stream: false,
+	system: 'Generate a short kebab-case name (2-4 words) that captures the main topic of this conversation. Return JSON with a "name" field.',
+	messages: [{ role: "user", content: "<conversation>hi</conversation>" }],
 });
 const systemOnly = await send({
 	tools: [{ name: "Read" }],
@@ -426,6 +566,7 @@ const systemOnly = await send({
 });
 const main1 = await send({
 	tools: [{ name: "Read" }],
+	stream: true,
 	messages: [{ role: "user", content: "first" }],
 });
 const main2 = await send({
@@ -447,7 +588,8 @@ console.log(JSON.stringify({
 	hasApiKey: process.env.ANTHROPIC_API_KEY !== undefined,
 	hasLeak: process.env.CLAUDE_CODE_EXTRA_LEAK !== undefined,
 	authToken: process.env.ANTHROPIC_AUTH_TOKEN,
-	naming,
+	namingTitle,
+	namingRename,
 	systemOnly,
 	main1,
 	main2,
@@ -472,15 +614,24 @@ console.log(JSON.stringify({
 				expect(existsSync(result.homeDir)).toBe(false);
 
 				const report = JSON.parse(result.wire.trim());
-				expect(report.argv).toEqual(["-p", "first"]);
+				expect(report.argv).toEqual(["-p", "--", "first"]);
 				expect(report.configDir).toBe(join(report.home, ".claude"));
 				expect(report.hasApiKey).toBe(false);
 				expect(report.hasLeak).toBe(false);
 				expect(report.authToken).toBe("probe-dummy-token");
-				expect(report.naming.status).toBe(200);
-				expect(report.naming.text).toContain("Probe session");
+				expect(report.namingTitle.status).toBe(200);
+				expect(report.namingTitle.contentType).toContain("application/json");
+				expect(JSON.parse(report.namingTitle.text).content[0].text).toBe(
+					'{"title":"Probe session"}',
+				);
+				expect(report.namingRename.status).toBe(200);
+				expect(report.namingRename.contentType).toContain("application/json");
+				expect(JSON.parse(report.namingRename.text).content[0].text).toBe(
+					'{"name":"probe-session"}',
+				);
 				expect(report.systemOnly.status).toBe(200);
 				expect(report.main1.status).toBe(200);
+				expect(report.main1.contentType).toContain("text/event-stream");
 				expect(report.main1.text).toContain("scripted-one");
 				expect(report.main2.status).toBe(500);
 				expect(JSON.parse(report.main2.text)).toEqual({
@@ -491,6 +642,7 @@ console.log(JSON.stringify({
 				expect(
 					result.requests.map((r) => [r.kind, r.replyIndex, r.responseStatus]),
 				).toEqual([
+					["session-naming", null, 200],
 					["session-naming", null, 200],
 					["system-only", null, 200],
 					["main", 0, 200],
@@ -534,24 +686,104 @@ console.log(JSON.stringify({
 		});
 	});
 
-	test("does not duplicate -p when extraArgs already includes --print", async () => {
+	test("separates print prompt with -- and handles leading dashes and variadic flags", async () => {
 		await withTempDir("probe-claude-print-", async (fixtureDir) => {
 			const fakeBin = writeFakeClaude(
 				fixtureDir,
 				`console.log(JSON.stringify(process.argv.slice(2)));`,
 			);
-			const result = await runProbe({
+			const leadingDash = await runProbe({
+				claudeBin: fakeBin,
+				prompt: "--help",
+			});
+			expect(leadingDash.exitCode).toBe(0);
+			expect(JSON.parse(leadingDash.wire.trim())).toEqual([
+				"-p",
+				"--",
+				"--help",
+			]);
+
+			const variadicFlag = await runProbe({
 				claudeBin: fakeBin,
 				prompt: "hi",
-				extraArgs: ["--print", "--max-turns", "1"],
+				extraArgs: ["--print", "--allowedTools", "Read"],
 			});
-			expect(result.exitCode).toBe(0);
-			expect(JSON.parse(result.wire.trim())).toEqual([
+			expect(variadicFlag.exitCode).toBe(0);
+			expect(JSON.parse(variadicFlag.wire.trim())).toEqual([
 				"--print",
-				"--max-turns",
-				"1",
+				"--allowedTools",
+				"Read",
+				"--",
 				"hi",
 			]);
+
+			const alreadySeparated = await runProbe({
+				claudeBin: fakeBin,
+				prompt: "hi",
+				extraArgs: ["--print", "--"],
+			});
+			expect(alreadySeparated.exitCode).toBe(0);
+			expect(JSON.parse(alreadySeparated.wire.trim())).toEqual([
+				"--print",
+				"--",
+				"hi",
+			]);
+		});
+	});
+
+	test("aborts via AbortSignal, waits for child shutdown flush, and cleans up without exiting process", async () => {
+		await withTempDir("probe-claude-abort-", async (fixtureDir) => {
+			const readyFile = join(fixtureDir, "ready.txt");
+			const flushedFile = join(fixtureDir, "flushed.txt");
+			const fakeBin = writeFakeClaude(
+				fixtureDir,
+				`
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const dir = join(process.env.CLAUDE_CONFIG_DIR ?? "", "projects", "flush");
+mkdirSync(dir, { recursive: true });
+process.on("SIGTERM", () => {
+	setTimeout(() => {
+		writeFileSync(join(dir, "s.jsonl"), '{"type":"flushed"}\\n');
+		writeFileSync(${JSON.stringify(flushedFile)}, "ok");
+		process.exit(0);
+	}, 80);
+});
+writeFileSync(${JSON.stringify(`${readyFile}.tmp`)}, process.env.HOME ?? "");
+renameSync(${JSON.stringify(`${readyFile}.tmp`)}, ${JSON.stringify(readyFile)});
+await new Promise((resolve) => setTimeout(resolve, 30_000));
+`,
+			);
+
+			const controller = new AbortController();
+			const probePromise = runProbe({
+				claudeBin: fakeBin,
+				signal: controller.signal,
+			});
+
+			try {
+				const deadline = Date.now() + 5_000;
+				while (!existsSync(readyFile) && Date.now() < deadline) {
+					await Bun.sleep(10);
+				}
+				expect(existsSync(readyFile)).toBe(true);
+				controller.abort("SIGTERM");
+
+				const result = await probePromise;
+				expect(result.exitCode).toBe(143);
+				expect(existsSync(flushedFile)).toBe(true);
+				expect(result.transcripts).toEqual([
+					{
+						path: "projects/flush/s.jsonl",
+						content: '{"type":"flushed"}\n',
+					},
+				]);
+				expect(existsSync(result.homeDir)).toBe(false);
+			} finally {
+				controller.abort("SIGTERM");
+				await probePromise;
+			}
 		});
 	});
 
@@ -677,14 +909,52 @@ console.log(JSON.stringify({ ok: sse.includes("cli-reply"), extra: process.argv.
 		});
 	});
 
-	test("cleans up temporary HOME on SIGTERM", async () => {
-		await withTempDir("probe-claude-sigterm-", async (fixtureDir) => {
-			const readyFile = join(fixtureDir, "home.txt");
+	test("forwards stdin in --stream-json mode when --prompt is omitted", async () => {
+		await withTempDir("probe-claude-stdin-", async (fixtureDir) => {
 			const fakeBin = writeFakeClaude(
 				fixtureDir,
 				`
-import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(readyFile)}, process.env.HOME ?? "");
+const stdinText = await new Response(Bun.stdin.stream()).text();
+console.log(JSON.stringify({ stdinText }));
+`,
+			);
+			const message = `${JSON.stringify({
+				type: "user",
+				message: { role: "user", content: "piped message" },
+			})}\n`;
+			const proc = Bun.spawn(
+				[
+					process.execPath,
+					scriptPath,
+					"--claude-bin",
+					fakeBin,
+					"--stream-json",
+				],
+				{
+					stdin: new Response(message),
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
+			const [stdout, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				proc.exited,
+			]);
+			expect(exitCode).toBe(0);
+			expect(stdout).toContain("piped message");
+		});
+	});
+
+	test("cleans up temporary HOME on SIGTERM", async () => {
+		await withTempDir("probe-claude-sigterm-", async (fixtureDir) => {
+			const readyFile = join(fixtureDir, "home.txt");
+			const readyTmp = `${readyFile}.tmp`;
+			const fakeBin = writeFakeClaude(
+				fixtureDir,
+				`
+import { renameSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(readyTmp)}, process.env.HOME ?? "");
+renameSync(${JSON.stringify(readyTmp)}, ${JSON.stringify(readyFile)});
 await new Promise((resolve) => setTimeout(resolve, 30_000));
 `,
 			);
@@ -693,18 +963,23 @@ await new Promise((resolve) => setTimeout(resolve, 30_000));
 				[process.execPath, scriptPath, "--claude-bin", fakeBin],
 				{ stdout: "pipe", stderr: "pipe" },
 			);
-			const deadline = Date.now() + 5_000;
-			while (!existsSync(readyFile) && Date.now() < deadline) {
-				await Bun.sleep(10);
-			}
-			expect(existsSync(readyFile)).toBe(true);
-			const probeHome = readFileSync(readyFile, "utf8");
-			expect(existsSync(probeHome)).toBe(true);
+			try {
+				const deadline = Date.now() + 5_000;
+				while (!existsSync(readyFile) && Date.now() < deadline) {
+					await Bun.sleep(10);
+				}
+				expect(existsSync(readyFile)).toBe(true);
+				const probeHome = readFileSync(readyFile, "utf8");
+				expect(probeHome.length).toBeGreaterThan(0);
+				expect(existsSync(probeHome)).toBe(true);
 
-			proc.kill("SIGTERM");
-			const exitCode = await proc.exited;
-			expect(exitCode).toBe(143);
-			expect(existsSync(probeHome)).toBe(false);
+				proc.kill("SIGTERM");
+				const exitCode = await proc.exited;
+				expect(exitCode).toBe(143);
+				expect(existsSync(probeHome)).toBe(false);
+			} finally {
+				proc.kill("SIGKILL");
+			}
 		});
 	});
 });

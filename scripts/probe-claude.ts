@@ -5,6 +5,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -61,6 +62,10 @@ export interface MessagesRequest {
 export type RequestKind = "session-naming" | "system-only" | "main";
 
 const DEFAULT_MODEL = "claude-sonnet-4-6";
+const SESSION_TITLE_PATTERN =
+	/you are naming a coding session|return json with a single\s+"title"\s+field/i;
+const SESSION_RENAME_PATTERN =
+	/generate a short kebab-case name|main topic of this conversation|return json with a\s+"name"\s+field/i;
 const SESSION_NAMING_PATTERN =
 	/\b(?:(?:concise|short|brief|\d+-\d+\s+word)\s+title|title for (?:this|the)(?: following)? (?:conversation|session|chat)|session (?:title|name)|name (?:this|the) (?:session|conversation|chat))\b/i;
 
@@ -88,6 +93,36 @@ const sseBlock = (
 	}),
 ];
 
+function resolveReplyFields(reply: ProbeReply, options: SseOptions) {
+	const id = options.messageId ?? "msg_probe_1";
+	const model = reply.model ?? options.model ?? DEFAULT_MODEL;
+	const blocks: ProbeContentBlock[] = reply.content ?? [
+		{ type: "text", text: reply.text ?? "" },
+	];
+	const inputTokens = reply.usage?.input_tokens ?? 1;
+	const outputTokens = reply.usage?.output_tokens ?? 1;
+	const hasToolUse = blocks.some((block) => block.type === "tool_use");
+	const stopReason =
+		reply.stop_reason ?? (hasToolUse ? "tool_use" : "end_turn");
+	return { id, model, blocks, inputTokens, outputTokens, stopReason };
+}
+
+function assertValidToolUseBlock(block: ToolUseBlock, index: number): void {
+	if (typeof block.name !== "string" || block.name === "") {
+		throw new Error(
+			`Content block #${index + 1}: "tool_use" requires a non-empty string "name"`,
+		);
+	}
+	if (
+		block.id !== undefined &&
+		(typeof block.id !== "string" || block.id === "")
+	) {
+		throw new Error(
+			`Content block #${index + 1}: "tool_use" id must be a non-empty string`,
+		);
+	}
+}
+
 /** Serializes a scripted reply into Anthropic Messages API SSE frames. */
 export function formatSseResponse(
 	reply: ProbeReply,
@@ -100,16 +135,8 @@ export function formatSseResponse(
 		});
 	}
 
-	const id = options.messageId ?? "msg_probe_1";
-	const model = reply.model ?? options.model ?? DEFAULT_MODEL;
-	const blocks: ProbeContentBlock[] = reply.content ?? [
-		{ type: "text", text: reply.text ?? "" },
-	];
-	const inputTokens = reply.usage?.input_tokens ?? 1;
-	const outputTokens = reply.usage?.output_tokens ?? 1;
-	const hasToolUse = blocks.some((block) => block.type === "tool_use");
-	const stopReason =
-		reply.stop_reason ?? (hasToolUse ? "tool_use" : "end_turn");
+	const { id, model, blocks, inputTokens, outputTokens, stopReason } =
+		resolveReplyFields(reply, options);
 
 	const parts: string[] = [
 		sseEvent("message_start", {
@@ -129,6 +156,11 @@ export function formatSseResponse(
 
 	blocks.forEach((block, index) => {
 		if (block.type === "text") {
+			if (typeof block.text !== "string") {
+				throw new Error(
+					`Content block #${index + 1}: "text" block requires string "text"`,
+				);
+			}
 			parts.push(
 				...sseBlock(
 					index,
@@ -138,21 +170,29 @@ export function formatSseResponse(
 			);
 			return;
 		}
-		const toolId = block.id ?? `toolu_probe_${index + 1}`;
-		parts.push(
-			...sseBlock(
-				index,
-				{
-					type: "tool_use",
-					id: toolId,
-					name: block.name,
-					input: {},
-				},
-				{
-					type: "input_json_delta",
-					partial_json: JSON.stringify(block.input ?? {}),
-				},
-			),
+		if (block.type === "tool_use") {
+			assertValidToolUseBlock(block, index);
+			const toolId = block.id ?? `toolu_${id}_${index + 1}`;
+			parts.push(
+				...sseBlock(
+					index,
+					{
+						type: "tool_use",
+						id: toolId,
+						name: block.name,
+						input: {},
+					},
+					{
+						type: "input_json_delta",
+						partial_json: JSON.stringify(block.input ?? {}),
+					},
+				),
+			);
+			return;
+		}
+		const unsupported = block as { type?: unknown };
+		throw new Error(
+			`Content block #${index + 1}: unsupported block type ${JSON.stringify(unsupported?.type)}`,
 		);
 	});
 
@@ -165,6 +205,47 @@ export function formatSseResponse(
 		sseEvent("message_stop", { type: "message_stop" }),
 	);
 	return parts.join("");
+}
+
+function formatMessageJson(
+	reply: ProbeReply,
+	options: SseOptions = {},
+): Record<string, unknown> {
+	const { id, model, blocks, inputTokens, outputTokens, stopReason } =
+		resolveReplyFields(reply, options);
+	const content = blocks.map((block, index) => {
+		if (block.type === "text") {
+			if (typeof block.text !== "string") {
+				throw new Error(
+					`Content block #${index + 1}: "text" block requires string "text"`,
+				);
+			}
+			return { type: "text", text: block.text };
+		}
+		if (block.type === "tool_use") {
+			assertValidToolUseBlock(block, index);
+			return {
+				type: "tool_use",
+				id: block.id ?? `toolu_${id}_${index + 1}`,
+				name: block.name,
+				input: block.input ?? {},
+			};
+		}
+		const unsupported = block as { type?: unknown };
+		throw new Error(
+			`Content block #${index + 1}: unsupported block type ${JSON.stringify(unsupported?.type)}`,
+		);
+	});
+	return {
+		id,
+		type: "message",
+		role: "assistant",
+		content,
+		model,
+		stop_reason: stopReason,
+		stop_sequence: null,
+		usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+	};
 }
 
 function extractText(value: unknown): string {
@@ -186,6 +267,27 @@ function extractText(value: unknown): string {
 		.join("\n");
 }
 
+function namingPromptText(body: MessagesRequest): string {
+	const messages = Array.isArray(body.messages) ? body.messages : [];
+	return [
+		extractText(body.system),
+		...messages
+			.filter((message) => message.role === "user")
+			.map((message) => extractText(message.content)),
+	].join("\n");
+}
+
+function sessionNamingReply(body: MessagesRequest): ProbeReply {
+	const promptText = namingPromptText(body);
+	if (SESSION_TITLE_PATTERN.test(promptText)) {
+		return { text: JSON.stringify({ title: "Probe session" }) };
+	}
+	if (SESSION_RENAME_PATTERN.test(promptText)) {
+		return { text: JSON.stringify({ name: "probe-session" }) };
+	}
+	return { text: "Probe session" };
+}
+
 /**
  * Classifies an Anthropic `/v1/messages` request so background calls
  * (session naming and `system`-only requests) can receive benign replies
@@ -201,13 +303,12 @@ export function classifyRequest(body: MessagesRequest): RequestKind {
 	}
 	const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
 	if (!hasTools) {
-		const promptText = [
-			extractText(body.system),
-			...messages
-				.filter((message) => message.role === "user")
-				.map((message) => extractText(message.content)),
-		].join("\n");
-		if (SESSION_NAMING_PATTERN.test(promptText)) {
+		const promptText = namingPromptText(body);
+		if (
+			SESSION_TITLE_PATTERN.test(promptText) ||
+			SESSION_RENAME_PATTERN.test(promptText) ||
+			SESSION_NAMING_PATTERN.test(promptText)
+		) {
 			return "session-naming";
 		}
 	}
@@ -217,6 +318,42 @@ export function classifyRequest(body: MessagesRequest): RequestKind {
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 	value !== null && typeof value === "object" && !Array.isArray(value);
 
+function validateContentBlock(
+	block: unknown,
+	replyIndex: number,
+	blockIndex: number,
+): void {
+	const prefix = `Reply #${replyIndex + 1}, block #${blockIndex + 1}`;
+	if (!isPlainObject(block)) {
+		throw new Error(`${prefix} must be a JSON object`);
+	}
+	if (block.type === "text") {
+		if (typeof block.text !== "string") {
+			throw new Error(`${prefix}: "text" block must have string "text"`);
+		}
+		return;
+	}
+	if (block.type === "tool_use") {
+		if (typeof block.name !== "string" || block.name === "") {
+			throw new Error(
+				`${prefix}: "tool_use" block must have non-empty string "name"`,
+			);
+		}
+		if (
+			block.id !== undefined &&
+			(typeof block.id !== "string" || block.id === "")
+		) {
+			throw new Error(
+				`${prefix}: "tool_use" block "id" must be a non-empty string`,
+			);
+		}
+		return;
+	}
+	throw new Error(
+		`${prefix}: unsupported content block type ${JSON.stringify(block.type)}`,
+	);
+}
+
 function validateReply(value: unknown, index: number): ProbeReply {
 	if (!isPlainObject(value)) {
 		throw new Error(`Reply #${index + 1} must be a JSON object`);
@@ -225,12 +362,49 @@ function validateReply(value: unknown, index: number): ProbeReply {
 	if (record.text !== undefined && typeof record.text !== "string") {
 		throw new Error(`Reply #${index + 1}: "text" must be a string`);
 	}
-	if (record.content !== undefined && !Array.isArray(record.content)) {
-		throw new Error(`Reply #${index + 1}: "content" must be an array`);
+	if (
+		record.stop_reason !== undefined &&
+		typeof record.stop_reason !== "string"
+	) {
+		throw new Error(`Reply #${index + 1}: "stop_reason" must be a string`);
+	}
+	if (record.model !== undefined && typeof record.model !== "string") {
+		throw new Error(`Reply #${index + 1}: "model" must be a string`);
+	}
+	if (record.usage !== undefined) {
+		if (!isPlainObject(record.usage)) {
+			throw new Error(`Reply #${index + 1}: "usage" must be an object`);
+		}
+		for (const field of ["input_tokens", "output_tokens"] as const) {
+			const count = record.usage[field];
+			if (
+				count !== undefined &&
+				(typeof count !== "number" || !Number.isFinite(count) || count < 0)
+			) {
+				throw new Error(
+					`Reply #${index + 1}: "usage.${field}" must be a non-negative finite number`,
+				);
+			}
+		}
+	}
+	if (record.content !== undefined) {
+		if (!Array.isArray(record.content)) {
+			throw new Error(`Reply #${index + 1}: "content" must be an array`);
+		}
+		record.content.forEach((block, blockIndex) => {
+			validateContentBlock(block, index, blockIndex);
+		});
 	}
 	if (record.httpStatus !== undefined) {
-		if (typeof record.httpStatus !== "number") {
-			throw new Error(`Reply #${index + 1}: "httpStatus" must be a number`);
+		if (
+			typeof record.httpStatus !== "number" ||
+			!Number.isInteger(record.httpStatus) ||
+			record.httpStatus < 400 ||
+			record.httpStatus > 599
+		) {
+			throw new Error(
+				`Reply #${index + 1}: "httpStatus" must be an integer between 400 and 599`,
+			);
 		}
 		if (record.error === undefined) {
 			throw new Error(`Reply #${index + 1}: "httpStatus" requires "error"`);
@@ -286,26 +460,29 @@ export interface ProbeHome {
  * onboarding config documented in `docs/agents/harness-sources.md`.
  */
 export function createProbeHome(options: ProbeHomeOptions = {}): ProbeHome {
-	const homeDir = mkdtempSync(join(tmpdir(), "probe-claude-"));
+	const homeDir = realpathSync(mkdtempSync(join(tmpdir(), "probe-claude-")));
 	const configDir = join(homeDir, ".claude");
 	mkdirSync(configDir, { recursive: true });
 
-	const cwd =
-		options.cwd !== undefined ? resolve(options.cwd) : join(homeDir, "work");
-	if (options.cwd === undefined) {
+	let cwd: string;
+	if (options.cwd !== undefined) {
+		const resolved = resolve(options.cwd);
+		cwd = existsSync(resolved) ? realpathSync(resolved) : resolved;
+	} else {
+		cwd = join(homeDir, "work");
 		mkdirSync(cwd, { recursive: true });
 	}
 
-	writeFileSync(
-		join(homeDir, ".claude.json"),
-		JSON.stringify({
-			hasCompletedOnboarding: true,
-			hasSeenAutoDefaultNudge: true,
-			projects: {
-				[cwd]: { hasTrustDialogAccepted: true },
-			},
-		}),
-	);
+	const onboardingJson = JSON.stringify({
+		hasCompletedOnboarding: true,
+		hasSeenAutoDefaultNudge: true,
+		projects: {
+			[cwd]: { hasTrustDialogAccepted: true },
+		},
+	});
+	// Claude Code reads .claude.json from CLAUDE_CONFIG_DIR when set, and from HOME otherwise.
+	writeFileSync(join(configDir, ".claude.json"), onboardingJson);
+	writeFileSync(join(homeDir, ".claude.json"), onboardingJson);
 	writeFileSync(
 		join(configDir, "settings.json"),
 		JSON.stringify({
@@ -390,7 +567,7 @@ export function startFakeAnthropicServer(
 			let reply: ProbeReply;
 
 			if (kind === "session-naming") {
-				reply = { text: "Probe session" };
+				reply = sessionNamingReply(body);
 			} else if (kind === "system-only") {
 				reply = { text: "ok" };
 			} else if (cursor < replies.length) {
@@ -402,8 +579,10 @@ export function startFakeAnthropicServer(
 				reply = { text: "done" };
 			}
 
+			const isNonStream = body.stream === false;
 			const isHttpError =
-				reply.error !== undefined && reply.httpStatus !== undefined;
+				reply.error !== undefined &&
+				(reply.httpStatus !== undefined || isNonStream);
 			const responseStatus = isHttpError ? (reply.httpStatus ?? 500) : 200;
 
 			requests.push({
@@ -424,10 +603,15 @@ export function startFakeAnthropicServer(
 				);
 			}
 
-			const sse = formatSseResponse(reply, {
+			const responseOptions: SseOptions = {
 				messageId: `msg_probe_${seq}`,
 				model: typeof body.model === "string" ? body.model : undefined,
-			});
+			};
+			if (isNonStream) {
+				return Response.json(formatMessageJson(reply, responseOptions));
+			}
+
+			const sse = formatSseResponse(reply, responseOptions);
 			return new Response(sse, {
 				status: 200,
 				headers: {
@@ -505,6 +689,7 @@ export interface ProbeOptions {
 	keepHome?: boolean;
 	outDir?: string;
 	forwardStdin?: boolean;
+	signal?: AbortSignal;
 }
 
 export interface ProbeResult {
@@ -538,13 +723,20 @@ function buildClaudeArgs(options: ProbeOptions): string[] {
 		return [...defaults, ...extraArgs];
 	}
 	if (options.prompt !== undefined) {
-		if (hasFlag(extraArgs, "-p", "--print")) {
-			return [...extraArgs, options.prompt];
-		}
-		return ["-p", options.prompt, ...extraArgs];
+		const prefix = hasFlag(extraArgs, "-p", "--print") ? [] : ["-p"];
+		const separator = extraArgs.includes("--") ? [] : ["--"];
+		return [...prefix, ...extraArgs, ...separator, options.prompt];
 	}
 	return [...extraArgs];
 }
+
+const signalExitCode = (signal: NodeJS.Signals): number =>
+	signal === "SIGINT" ? 130 : 143;
+
+const abortSignalKind = (signal: AbortSignal): NodeJS.Signals =>
+	signal.reason === "SIGINT" ? "SIGINT" : "SIGTERM";
+
+const SHUTDOWN_GRACE_MS = 2_000;
 
 /**
  * Runs `claude` (or `--claude-bin`) against a local fake Anthropic SSE server
@@ -554,29 +746,40 @@ function buildClaudeArgs(options: ProbeOptions): string[] {
  */
 export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 	const home = createProbeHome({ cwd: options.cwd });
-	const server = startFakeAnthropicServer(options.replies ?? [{ text: "ok" }]);
+	let server: FakeAnthropicServer | undefined;
 	let child: ReturnType<typeof Bun.spawn> | undefined;
-	let cleanedUp = false;
+	let graceTimer: ReturnType<typeof setTimeout> | undefined;
+	let abortedSignal: NodeJS.Signals | undefined;
 
-	const cleanup = (): void => {
-		if (cleanedUp) return;
-		cleanedUp = true;
-		server.stop();
-		if (!options.keepHome) {
-			home.cleanup();
+	const stopChild = (): void => {
+		if (!options.signal) return;
+		abortedSignal ??= abortSignalKind(options.signal);
+		if (child && graceTimer === undefined) {
+			child.kill(abortedSignal);
+			graceTimer = setTimeout(() => {
+				child?.kill("SIGKILL");
+			}, SHUTDOWN_GRACE_MS);
+			graceTimer.unref?.();
 		}
 	};
 
-	const onSignal = (signal: NodeJS.Signals): void => {
-		child?.kill(signal);
-		cleanup();
-		process.exit(signal === "SIGINT" ? 130 : 143);
-	};
-
-	process.once("SIGINT", onSignal);
-	process.once("SIGTERM", onSignal);
+	options.signal?.addEventListener("abort", stopChild, { once: true });
 
 	try {
+		server = startFakeAnthropicServer(options.replies ?? [{ text: "ok" }]);
+		if (options.signal?.aborted) {
+			abortedSignal = abortSignalKind(options.signal);
+			return {
+				exitCode: signalExitCode(abortedSignal),
+				homeDir: home.homeDir,
+				cwd: home.cwd,
+				wire: "",
+				stderr: "",
+				requests: server.requests,
+				transcripts: [],
+			};
+		}
+
 		const env = buildIsolatedEnv(home, server.url);
 		const args = buildClaudeArgs(options);
 		const stdin =
@@ -599,6 +802,9 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 			stderr: "pipe",
 		});
 		child = proc;
+		if (options.signal?.aborted) {
+			stopChild();
+		}
 
 		const [wire, stderr, exitCode] = await Promise.all([
 			new Response(proc.stdout).text(),
@@ -628,7 +834,8 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 		}
 
 		return {
-			exitCode,
+			exitCode:
+				abortedSignal !== undefined ? signalExitCode(abortedSignal) : exitCode,
 			homeDir: home.homeDir,
 			cwd: home.cwd,
 			wire,
@@ -637,9 +844,14 @@ export async function runProbe(options: ProbeOptions): Promise<ProbeResult> {
 			transcripts,
 		};
 	} finally {
-		process.off("SIGINT", onSignal);
-		process.off("SIGTERM", onSignal);
-		cleanup();
+		if (graceTimer !== undefined) {
+			clearTimeout(graceTimer);
+		}
+		options.signal?.removeEventListener("abort", stopChild);
+		server?.stop();
+		if (!options.keepHome) {
+			home.cleanup();
+		}
 	}
 }
 
@@ -737,7 +949,20 @@ async function main(): Promise<void> {
 		return;
 	}
 
-	const result = await runProbe(parsed);
+	const controller = new AbortController();
+	const onSignal = (signal: NodeJS.Signals): void => {
+		controller.abort(signal);
+	};
+	process.once("SIGINT", onSignal);
+	process.once("SIGTERM", onSignal);
+
+	let result: ProbeResult;
+	try {
+		result = await runProbe({ ...parsed, signal: controller.signal });
+	} finally {
+		process.off("SIGINT", onSignal);
+		process.off("SIGTERM", onSignal);
+	}
 	if (parsed.outDir !== undefined) {
 		console.log(
 			JSON.stringify(
