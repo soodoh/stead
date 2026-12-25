@@ -34,6 +34,8 @@ yaml-rust2 = { version = "0.13.2", default-features = false }
 libc = "0.2.192"
 
 [dev-dependencies]
+# Drives `stead-fake-harness` in-process against the real adapters.
+stead-fake-harness = { path = "../stead-fake-harness" }
 # `tests/impl_scan` finds the reader and adapter impls in `src`.
 syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3.27.0"

@@ -2865,6 +2865,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "stead-fake-harness",
  "syn 3.0.10",
  "tempfile",
  "time",
