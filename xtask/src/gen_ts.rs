@@ -15,6 +15,7 @@ use std::path::Path;
 use stead_protocol::ControlFrame;
 use stead_protocol::layout::ThreadLayout;
 use stead_protocol::settings::SettingsStatus;
+use stead_protocol::terminal::TerminalRecord;
 use stead_protocol::thread::{BackgroundWorkReport, HarnessCommand};
 use stead_protocol::thread_log::{ApprovalAnswer, QuestionAnswer};
 use ts_rs::{Config, TS, TypeVisitor};
@@ -41,6 +42,7 @@ pub fn render() -> String {
     declarations.visit::<BackgroundWorkReport>();
     declarations.visit::<HarnessCommand>();
     declarations.visit::<SettingsStatus>();
+    declarations.visit::<TerminalRecord>();
     declarations.visit::<ThreadLayout>();
     let mut module = HEADER.to_owned();
     for declaration in declarations.by_name.values() {

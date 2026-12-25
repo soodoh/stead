@@ -9,7 +9,7 @@ use stead_protocol::thread_log::ThreadId;
 
 use super::harness_sessions::SessionStart;
 use super::thread_log::{from_sql, to_sql};
-use super::{WriteTx, environment_index, get_timestamp, json};
+use super::{WriteTx, environment_index, get_timestamp, json, terminals};
 
 /// A Thread together with the Steady-side metadata carried in its Environment index record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,6 +318,7 @@ pub fn delete(
     thread_id: &ThreadId,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
+    terminals::delete_by_thread(tx, thread_id, now)?;
     for table in ["open_requests", "outbox", "harness_sessions", "thread_log"] {
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE thread_id = ?1"))?
             .execute([thread_id.as_str()])?;

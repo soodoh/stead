@@ -18,7 +18,7 @@ use common::process::Scratch;
 use common::{Home, next_event, outcome, wait_for};
 use serde_json::json;
 use stead_client::{Client, ClientEvent};
-use stead_daemon::database::holders::{self, Holder, HolderKind, HolderState};
+use stead_daemon::database::holders::{self, Holder, HolderKind, HolderOwner, HolderState};
 use stead_daemon::database::{Database, MIGRATIONS, projects as db_projects};
 use stead_daemon::projects::git::{
     CloneSpec, ResolveError, clone as git_clone, normalize_remote_url, parse_clone_source,
@@ -1429,7 +1429,7 @@ fn a_deleted_threads_holder_that_was_still_starting_is_waited_for() {
     let holder = Holder {
         id: id.clone(),
         kind: HolderKind::Pipe,
-        thread_id: deleted.clone(),
+        owner: HolderOwner::Thread(deleted.clone()),
         paths: HolderPaths::from_dirs(&paths.runtime, &paths.state, &id),
         pid: None,
         protocol_version: None,

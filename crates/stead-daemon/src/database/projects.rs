@@ -7,7 +7,7 @@ use stead_protocol::Timestamp;
 use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId};
 
-use super::{WriteTx, environment_index, threads};
+use super::{WriteTx, environment_index, terminals, threads};
 use crate::profile::Profiles;
 
 /// Selects the columns that [`decode`] reads.
@@ -169,6 +169,7 @@ pub fn remove(
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
     let unlinked = threads::unlink_project(tx, project_id)?;
+    terminals::delete_by_project(tx, project_id, now)?;
     let deleted = tx
         .prepare_cached("DELETE FROM projects WHERE id = ?1")?
         .execute([project_id.as_str()])?;
@@ -200,6 +201,7 @@ pub fn delete_with_threads(
             deleted_threads += 1;
         }
     }
+    terminals::delete_by_project(tx, project_id, now)?;
     tx.prepare_cached("DELETE FROM projects WHERE id = ?1")?
         .execute([project_id.as_str()])?;
     environment_index::delete(tx, PROJECT_RECORD_KIND, project_id.as_str(), now)?;

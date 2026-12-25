@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths::{HolderId, HolderPaths, SOCKET_ENV, effective_uid};
 use crate::protocol::{
-    self, ClientMessage, Decoder, HolderMessage, PROTOCOL_VERSION, PtySize, Role, Signal,
+    self, ClientMessage, ColourScheme, Decoder, HolderMessage, PROTOCOL_VERSION, Palette, PtySize,
+    Rgb, Role, Signal,
 };
 use crate::pty::{self, Pty};
 use crate::spool::{ExitStatus, LinkId, OutputStream, Spool, SpoolError};
@@ -47,6 +48,9 @@ pub struct SpawnSpec {
     /// Command-line arguments passed to `binary`.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Environment variables to remove from the inherited environment before applying [`env`](Self::env).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
     /// Environment variables to set on the child process, layered on top of the inherited
     /// environment. The holder sets [`SOCKET_ENV`] over them.
     #[serde(default)]
@@ -57,6 +61,14 @@ pub struct SpawnSpec {
     /// runs it on stdio pipes, in a pipe holder.
     #[serde(default)]
     pub pty: Option<PtySize>,
+    /// Initial outer terminal palette applied to the PTY emulator before reading the child's
+    /// first bytes, so startup colour queries receive the active client's palette immediately.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "palette_serde"
+    )]
+    pub palette: Option<Box<Palette>>,
     /// The `oom_score_adj` to raise the child's to on Linux, from 0 to 1000, so that the
     /// kernel ends it before others when memory runs out. It is never lowered, and the
     /// holder's own stays as it is.
@@ -70,9 +82,11 @@ impl SpawnSpec {
         Self {
             binary: binary.into(),
             args: Vec::new(),
+            env_remove: Vec::new(),
             env: BTreeMap::new(),
             cwd: cwd.into(),
             pty: None,
+            palette: None,
             oom_score_adj: None,
         }
     }
@@ -81,6 +95,13 @@ impl SpawnSpec {
     #[must_use]
     pub fn pty(mut self, size: PtySize) -> Self {
         self.pty = Some(size);
+        self
+    }
+
+    /// Sets the initial palette applied to a PTY holder's emulator before reading child output.
+    #[must_use]
+    pub fn palette(mut self, palette: Palette) -> Self {
+        self.palette = Some(Box::new(palette));
         self
     }
 
@@ -109,6 +130,14 @@ impl SpawnSpec {
         self
     }
 
+    /// Removes one inherited environment variable from the child process before applying
+    /// [`env`](Self::env).
+    #[must_use]
+    pub fn env_remove(mut self, key: impl Into<String>) -> Self {
+        self.env_remove.push(key.into());
+        self
+    }
+
     /// Sets one environment variable override on the child process.
     #[must_use]
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -123,6 +152,68 @@ impl SpawnSpec {
             copy.cwd = base.join(&copy.cwd);
         }
         copy
+    }
+}
+
+mod palette_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{ColourScheme, Palette, Rgb};
+
+    #[derive(Serialize, Deserialize)]
+    struct WirePalette {
+        foreground: [u8; 3],
+        background: [u8; 3],
+        cursor: Option<[u8; 3]>,
+        colours: Vec<[u8; 3]>,
+        light: bool,
+    }
+
+    pub fn serialize<S>(value: &Option<Box<Palette>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let wire = value.as_deref().map(|palette| WirePalette {
+            foreground: [
+                palette.foreground.r,
+                palette.foreground.g,
+                palette.foreground.b,
+            ],
+            background: [
+                palette.background.r,
+                palette.background.g,
+                palette.background.b,
+            ],
+            cursor: palette.cursor.map(|c| [c.r, c.g, c.b]),
+            colours: palette.colours.iter().map(|c| [c.r, c.g, c.b]).collect(),
+            light: palette.scheme == ColourScheme::Light,
+        });
+        wire.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Box<Palette>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let Some(wire) = Option::<WirePalette>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        let rgb = |[r, g, b]: [u8; 3]| Rgb { r, g, b };
+        let mut palette = Palette {
+            foreground: rgb(wire.foreground),
+            background: rgb(wire.background),
+            cursor: wire.cursor.map(rgb),
+            scheme: if wire.light {
+                ColourScheme::Light
+            } else {
+                ColourScheme::Dark
+            },
+            ..Palette::default()
+        };
+        for (slot, colour) in palette.colours.iter_mut().zip(wire.colours) {
+            *slot = rgb(colour);
+        }
+        Ok(Some(Box::new(palette)))
     }
 }
 
@@ -300,7 +391,14 @@ fn run_grandchild(config: &HoldConfig, ready_tx: OwnedFd) -> i32 {
     // Dropping `ready` closes the write end so the parent unblocks immediately.
     drop(ready);
 
-    match serve_holder(listener, spool, child, pty, &config.paths) {
+    match serve_holder(
+        listener,
+        spool,
+        child,
+        pty,
+        config.spawn.palette.clone(),
+        &config.paths,
+    ) {
         Ok(()) => 0,
         Err(_) => 1,
     }
@@ -355,8 +453,11 @@ fn bind_holder_socket(path: &Path) -> io::Result<UnixListener> {
 /// Spawns the child, in a PTY when its spec asks for one.
 fn spawn_child(spec: &SpawnSpec, socket: &Path) -> io::Result<(Child, Option<Pty>)> {
     let mut cmd = Command::new(&spec.binary);
-    cmd.args(&spec.args)
-        .envs(&spec.env)
+    cmd.args(&spec.args);
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
+    cmd.envs(&spec.env)
         .env(SOCKET_ENV, socket)
         .current_dir(&spec.cwd);
     let pty = match spec.pty {
@@ -494,6 +595,7 @@ fn serve_holder(
     spool: Spool,
     mut child: Child,
     pty: Option<Pty>,
+    initial_palette: Option<Box<Palette>>,
     paths: &HolderPaths,
 ) -> Result<(), HoldError> {
     listener.set_nonblocking(true)?;
@@ -514,7 +616,12 @@ fn serve_holder(
     });
 
     let finish_io: Box<dyn FnOnce() + Send> = match pty {
-        Some(pty) => Box::new(pty::start(pty, terminal_wakeup_rx, &shared)?),
+        Some(pty) => Box::new(pty::start(
+            pty,
+            terminal_wakeup_rx,
+            initial_palette,
+            &shared,
+        )?),
         None => Box::new(start_pipe_threads(&mut child, &shared)?),
     };
 

@@ -133,18 +133,21 @@ impl Harnesses {
             .database
             .read(|connection| {
                 Ok((
-                    holders::open(connection)?,
+                    holders::open_for_threads(connection)?,
                     holders::deleted_threads(connection)?,
                 ))
             })
             .map_err(io::Error::other)?;
         let (recovering, recovered) = mpsc::channel();
         for holder in open {
-            if deleted.contains(&holder.thread_id) {
+            let Some(thread_id) = holder.thread_id().cloned() else {
+                continue;
+            };
+            if deleted.contains(&thread_id) {
                 continue;
             }
             tracing::info!(holder_id = %holder.id, state = ?holder.state, "recovering a holder");
-            supervisor.start_runner(holder.thread_id, Some(recovering.clone()));
+            supervisor.start_runner(thread_id, Some(recovering.clone()));
         }
         drop(recovering);
         for thread_id in deleted {
@@ -232,13 +235,16 @@ impl Supervisor {
     fn end_exited(&self) -> rusqlite::Result<()> {
         let (exited, deleted) = self.context.database.read(|connection| {
             Ok((
-                holders::exited(connection)?,
+                holders::exited_for_threads(connection)?,
                 holders::deleted_threads(connection)?,
             ))
         })?;
         for holder in exited {
             // `end_deleted` ends these.
-            if deleted.contains(&holder.thread_id) {
+            if holder
+                .thread_id()
+                .is_none_or(|thread_id| deleted.contains(thread_id))
+            {
                 continue;
             }
             // A holder takes its socket along once its exit is acknowledged.
