@@ -27,8 +27,8 @@ use stead_protocol::thread::{
 };
 use stead_protocol::thread_log::{
     ApprovalAnswer, ApprovalDecision, ApprovalOptionId, ChoiceId, HarnessRequestId,
-    InterruptReason, Item, ItemKind, PromptAnswer, PromptId, QuestionAnswer, SubagentId, ThreadId,
-    TurnCause, TurnOutcome,
+    InterruptReason, Item, ItemKind, ItemStatus, PromptAnswer, PromptId, QuestionAnswer,
+    SubagentId, ThreadId, TurnCause, TurnOutcome,
 };
 use stead_protocol::{Timestamp, Ulid};
 
@@ -956,7 +956,9 @@ fn nested_subagents_and_subagent_controls_follow_live_capabilities() {
             json!({ "description": "Explore crate" }),
         ))
         .with_action(Action::Subagent(outer))
-        .with_action(Action::tool_result("toolu_outer", json!("done"), false));
+        .with_action(Action::tool_result("toolu_outer", json!("done"), false))
+        // Stopping the inner Subagent lets the outer one end, but not the Turn.
+        .with_action(Action::wait_for_interrupt());
     let claude = FakeClaude::install(&home, &Scenario::claude().with_turn(turn));
     let _steady = home.start(options(&home));
     let thread = Follower::of_a_new_thread(&home);
@@ -1050,7 +1052,17 @@ fn nested_subagents_and_subagent_controls_follow_live_capabilities() {
         (claude.was_sent("background_tasks") && claude.was_sent("stop_task")).then_some(())
     });
 
-    // Interrupt so the Turn finishes, then verify stopped/finished Subagent returns UnknownSubagent.
+    // The inner one is stopped, and the outer one ends by itself.
+    let ended = [ItemStatus::Completed, ItemStatus::Stopped];
+    thread.wait_until("the end of both Subagents", |items| {
+        let statuses = items.iter().filter_map(|item| match item.kind {
+            ItemKind::SubagentStarted { status, .. } => Some(status),
+            _ => None,
+        });
+        statuses.eq(ended)
+    });
+
+    // Interrupt so the Turn finishes, then verify a finished Subagent returns UnknownSubagent.
     thread.interrupt();
     let items = thread.wait_for_turns(1);
     let read_call = items
