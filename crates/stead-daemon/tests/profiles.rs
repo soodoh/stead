@@ -1066,11 +1066,11 @@ fn a_session_from_before_profiles_is_resumed_and_belongs_to_claude() {
     let claude = FakeClaude::install(&home, &turns(&["Hello"]));
     let paths = home.paths();
     paths.prepare().unwrap();
-    let before = MIGRATIONS.len() - 1;
+    // Migration 7 (the profiles migration) adds Thread options and session/outbox columns beside profile.
     let old = Database::open(
         &paths.database(),
         &paths.progress_note(),
-        &MIGRATIONS[..before],
+        &MIGRATIONS[..6],
         Timestamp::from_unix_millis(0).unwrap(),
         |_| (),
     )
@@ -1090,7 +1090,14 @@ fn a_session_from_before_profiles_is_resumed_and_belongs_to_claude() {
         "[profiles.work]\nharness = \"claude\"\nhome = \"~/.claude-work\"",
     );
 
-    let _steady = home.start(options(&home));
+    // Keep exercising migration 7 even when later migrations exist.
+    let mut options = options(&home);
+    options.migrations.push("SELECT 1;");
+    let _steady = home.start(options);
+    assert!(
+        paths.data.join("steady.db.bak-6").exists(),
+        "Steady should migrate from version 6 and run migration 7"
+    );
     let thread = Follower::follow(home.connect().0, ThreadId::new("stays"));
     let listed = thread.thread();
     assert_eq!(listed.access_level, AccessLevel::FullAccess);
