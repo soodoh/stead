@@ -3302,20 +3302,15 @@ enum Filled {
     CalledTool,
 }
 
-/// Adds 1.x's rows of a compaction that opencode started after the context was `filled`: the
-/// request, made at `time`, and its summary step, made a moment later, which ended with `finish`
-/// and an error named `error`. For an import, adds what 2.x keeps of them too: no summary step,
-/// and the request as a `compaction` row unless that step failed.
-fn auto_compaction(
+fn auto_compaction_rows(
     home: &Home,
     session: &NativeSessionId,
-    filled: Filled,
     time: i64,
+    overflow: bool,
     finish: Option<&str>,
     error: Option<&str>,
     layout: Layout,
 ) {
-    let overflow = filled == Filled::Overflowed;
     let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
     send_part_in_1x(home, session, "compact", time, &part);
     summarize_in_1x(
@@ -3330,6 +3325,30 @@ fn auto_compaction(
         let compaction = json!({"time": {"created": time}});
         add_to_2x(home, session, "compact", "compaction", time, &compaction);
     }
+}
+
+/// Adds 1.x's rows of a compaction that opencode started after the context was `filled`: the
+/// request, made at `time`, and its summary step, made a moment later, which ended with `finish`
+/// and an error named `error`. For an import, adds what 2.x keeps of them too: no summary step,
+/// and the request as a `compaction` row unless that step failed.
+fn auto_compaction(
+    home: &Home,
+    session: &NativeSessionId,
+    filled: Filled,
+    time: i64,
+    finish: Option<&str>,
+    error: Option<&str>,
+    layout: Layout,
+) {
+    auto_compaction_rows(
+        home,
+        session,
+        time,
+        filled == Filled::Overflowed,
+        finish,
+        error,
+        layout,
+    );
 }
 
 #[test]
@@ -3402,6 +3421,13 @@ fn answer(home: &Home, session: &NativeSessionId, id: &str, time: i64, layout: L
     match layout {
         Layout::V1 => answer_in_1x(home, session, id, time),
         Layout::Imported => answer_in_both(home, session, id, time),
+    }
+}
+
+fn report(home: &Home, session: &NativeSessionId, id: &str, time: i64, layout: Layout) {
+    report_in_1x(home, session, id, time);
+    if layout == Layout::Imported {
+        add_synthetic_to_2x(home, session, id, time, REPORT);
     }
 }
 
@@ -3564,16 +3590,33 @@ fn unended_compaction_in_1x(
     say_in_1x(home, session, summary, time + 1, &row);
 }
 
-fn auto_compaction_in_1x(
+fn unwritten_auto_compaction(
     home: &Home,
     session: &NativeSessionId,
     time: i64,
     overflow: bool,
     error: Option<&str>,
+    layout: Layout,
 ) {
-    let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
-    send_part_in_1x(home, session, "compact", time, &part);
-    summarize_in_1x(home, session, ("summary", "compact"), time + 1, None, error);
+    auto_compaction_rows(home, session, time, overflow, None, error, layout);
+}
+
+fn asked_compaction(
+    home: &Home,
+    session: &NativeSessionId,
+    (request, summary): (&str, &str),
+    time: i64,
+    finish: Option<&str>,
+    error: Option<&str>,
+    layout: Layout,
+) {
+    let part = json!({"type": "compaction", "auto": false});
+    send_part_in_1x(home, session, request, time, &part);
+    summarize_in_1x(home, session, (summary, request), time + 1, finish, error);
+    if layout == Layout::Imported && error.is_none() {
+        let compaction = json!({"time": {"created": time}});
+        add_to_2x(home, session, request, "compaction", time, &compaction);
+    }
 }
 
 /// When an automatic compaction after an answer ended without writing a summary (or opencode died
@@ -3586,7 +3629,7 @@ fn an_imported_auto_compaction_that_wrote_no_summary_after_an_answer_matches_1x(
         for layout in [Layout::V1, Layout::Imported] {
             let time = now() - 1000;
             let (home, main) = stepped_home(LastStep::Answered, layout, time);
-            auto_compaction_in_1x(&home, &main, time + 10, false, error);
+            unwritten_auto_compaction(&home, &main, time + 10, false, error, layout);
             say(&home, &main, "next", time + 20, layout);
             answer(&home, &main, "answer", time + 21, layout);
             if layout == Layout::V1 {
@@ -3636,7 +3679,7 @@ fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
         let time = now() - 1000;
         let (home, main) = stepped_home(LastStep::Answered, layout, time);
         say(&home, &main, "meanwhile", time + 2, layout);
-        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
         let read = turns_after_compaction(&home, &main, time, true, layout);
         assert_eq!(
             read, "first meanwhile: failed | next: completed",
@@ -3645,7 +3688,7 @@ fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
 
         let (home, main) = stepped_home(LastStep::Answered, layout, time);
         say(&home, &main, "second", time + STEP_ENDED, layout);
-        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
         if layout == Layout::V1 {
             set_1x_updated(&home, time);
         }
@@ -3659,11 +3702,8 @@ fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
         assert_eq!(read, expected, "after prompt, {layout:?}");
 
         let (home, main) = stepped_home(LastStep::Answered, layout, time);
-        report_in_1x(&home, &main, "report", time + STEP_ENDED);
-        if layout == Layout::Imported {
-            add_synthetic_to_2x(&home, &main, "report", time + STEP_ENDED, REPORT);
-        }
-        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+        report(&home, &main, "report", time + STEP_ENDED, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
         if layout == Layout::V1 {
             set_1x_updated(&home, time);
         }
@@ -3688,28 +3728,19 @@ fn a_post_answer_report_after_an_in_step_message_keeps_the_failed_compaction_tur
         error: "Overloaded".to_owned(),
     };
     for (first_wait, expected_turns) in [
-        ("user", "first meanwhile: failed | next: completed"),
-        ("subtask", "first: failed | next: completed"),
-        ("report", "first: failed | next: completed"),
+        (Next::Prompt, "first meanwhile: failed | next: completed"),
+        (Next::Command, "first: failed | next: completed"),
+        (Next::Report, "first: failed | next: completed"),
     ] {
         for layout in [Layout::V1, Layout::Imported] {
             let (home, main) = stepped_home(LastStep::Answered, layout, time);
             match first_wait {
-                "user" => say(&home, &main, "meanwhile", time + 2, layout),
-                "subtask" => command_in_1x(&home, &main, "meanwhile", time + 2),
-                "report" => {
-                    report_in_1x(&home, &main, "meanwhile", time + 2);
-                    if layout == Layout::Imported {
-                        add_synthetic_to_2x(&home, &main, "meanwhile", time + 2, REPORT);
-                    }
-                }
-                _ => unreachable!(),
+                Next::Prompt => say(&home, &main, "meanwhile", time + 2, layout),
+                Next::Command => command_in_1x(&home, &main, "meanwhile", time + 2),
+                Next::Report => report(&home, &main, "meanwhile", time + 2, layout),
             }
-            report_in_1x(&home, &main, "report", time + STEP_ENDED);
-            if layout == Layout::Imported {
-                add_synthetic_to_2x(&home, &main, "report", time + STEP_ENDED, REPORT);
-            }
-            auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+            report(&home, &main, "report", time + STEP_ENDED, layout);
+            unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
             say(&home, &main, "next", time + 20, layout);
             answer(&home, &main, "answer", time + 21, layout);
             if layout == Layout::V1 {
@@ -3726,12 +3757,12 @@ fn a_post_answer_report_after_an_in_step_message_keeps_the_failed_compaction_tur
             assert_eq!(
                 turns_from(tail, "first"),
                 expected_turns,
-                "{first_wait}, {layout:?}"
+                "{first_wait:?}, {layout:?}"
             );
             assert_eq!(
                 outcomes(tail),
                 [failed.clone(), TurnOutcome::Completed],
-                "{first_wait}, {layout:?}"
+                "{first_wait:?}, {layout:?}"
             );
         }
     }
@@ -3740,12 +3771,9 @@ fn a_post_answer_report_after_an_in_step_message_keeps_the_failed_compaction_tur
     for layout in [Layout::V1, Layout::Imported] {
         let (home, main) = stepped_home(LastStep::Answered, layout, time);
         say(&home, &main, "meanwhile", time + 2, layout);
-        report_in_1x(&home, &main, "report", time + STEP_ENDED);
-        if layout == Layout::Imported {
-            add_synthetic_to_2x(&home, &main, "report", time + STEP_ENDED, REPORT);
-        }
+        report(&home, &main, "report", time + STEP_ENDED, layout);
         say(&home, &main, "second", time + STEP_ENDED + 1, layout);
-        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
         if layout == Layout::V1 {
             set_1x_updated(&home, time);
         }
@@ -3756,6 +3784,287 @@ fn a_post_answer_report_after_an_in_step_message_keeps_the_failed_compaction_tur
             "first meanwhile: completed | second: open"
         };
         assert_eq!(read, expected, "prompt after report, {layout:?}");
+    }
+}
+
+/// When `/compact` (`auto: false`) ends an answer's run after an in-step waiting message — either
+/// before or after a post-answer report — a later run's unwritten automatic compaction must not be
+/// restored onto Turn 1, while an asked compaction that went on to answer (or never ended before a
+/// post-answer report) still leaves Turn 1's run open.
+#[test]
+fn an_asked_compaction_ending_an_answer_run_keeps_later_auto_compaction_off_turn_1() {
+    let time = now() - 1000;
+    let day = 24 * 60 * 60 * 1000;
+    let add_waiting =
+        |home: &Home, main: &NativeSessionId, wait: Next, at: i64, layout: Layout| match wait {
+            Next::Prompt => say(home, main, "meanwhile", at, layout),
+            Next::Command => command_in_1x(home, main, "meanwhile", at),
+            Next::Report => report(home, main, "meanwhile", at, layout),
+        };
+
+    // Case 1: [Answer(1..E), in-step waiting(< E), /compact + dropped summary (ended, !went_on),
+    // Report(>= E), unwritten auto compaction] -> Turn 1 stays Completed in both layouts.
+    let asked_endings = [
+        ("written", Some("stop"), None),
+        ("failed", None, Some("APIError")),
+        ("aborted", None, Some("MessageAbortedError")),
+        ("too_large", Some("error"), Some("ContextOverflowError")),
+        ("cut_off", None, None),
+    ];
+    for (first_wait, turn1) in [
+        (Next::Prompt, "first meanwhile"),
+        (Next::Command, "first"),
+        (Next::Report, "first"),
+    ] {
+        for (kind, finish, error) in asked_endings {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = stepped_home(LastStep::Answered, layout, time);
+                add_waiting(&home, &main, first_wait, time + 2, layout);
+                asked_compaction(
+                    &home,
+                    &main,
+                    ("asked", "asked_summary"),
+                    time + STEP_ENDED + 1,
+                    finish,
+                    error,
+                    layout,
+                );
+                report(&home, &main, "report", time + 8, layout);
+                unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+                let read = turns_after_compaction(&home, &main, time, true, layout);
+                let expected = if layout == Layout::V1 {
+                    format!("{turn1}: completed | -: failed | next: completed")
+                } else {
+                    // #612 covers restoring the later run's compaction.
+                    format!("{turn1}: completed | next: completed")
+                };
+                assert_eq!(read, expected, "case 1 {first_wait:?}, {kind}, {layout:?}");
+            }
+        }
+    }
+
+    // Case 1 with other unwritten auto-compaction endings (MessageAbortedError, CutOff, Died).
+    for (auto_kind, auto_error) in [("aborted", Some("MessageAbortedError")), ("cut_off", None)] {
+        for (asked_kind, finish, error) in [
+            ("written", Some("stop"), None),
+            ("failed", None, Some("APIError")),
+        ] {
+            for layout in [Layout::V1, Layout::Imported] {
+                let (home, main) = stepped_home(LastStep::Answered, layout, time);
+                say(&home, &main, "meanwhile", time + 2, layout);
+                asked_compaction(
+                    &home,
+                    &main,
+                    ("asked", "asked_summary"),
+                    time + STEP_ENDED + 1,
+                    finish,
+                    error,
+                    layout,
+                );
+                report(&home, &main, "report", time + 8, layout);
+                unwritten_auto_compaction(&home, &main, time + 10, false, auto_error, layout);
+                let read = turns_after_compaction(&home, &main, time, true, layout);
+                let expected = if layout == Layout::V1 {
+                    "first meanwhile: completed | -: interrupted | next: completed"
+                } else {
+                    "first meanwhile: completed | next: completed"
+                };
+                assert_eq!(
+                    read, expected,
+                    "case 1 {asked_kind} + auto {auto_kind}, {layout:?}"
+                );
+            }
+        }
+    }
+    for layout in [Layout::V1, Layout::Imported] {
+        let old = now() - day;
+        let (home, main) = stepped_home(LastStep::Answered, layout, old);
+        say(&home, &main, "meanwhile", old + 2, layout);
+        asked_compaction(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            old + STEP_ENDED + 1,
+            Some("stop"),
+            None,
+            layout,
+        );
+        report(&home, &main, "report", old + 8, layout);
+        unended_compaction_in_1x(&home, &main, ("compact", "summary"), old + 10, true);
+        let read = turns_after_compaction(&home, &main, old, true, layout);
+        let expected = if layout == Layout::V1 {
+            "first meanwhile: completed | -: interrupted | next: completed"
+        } else {
+            "first meanwhile: completed | next: completed"
+        };
+        assert_eq!(read, expected, "case 1 written + auto died, {layout:?}");
+    }
+
+    // Case 2: [Answer(1..E), in-step waiting(< E), Report(>= E), /compact + dropped summary,
+    // (Report2), unwritten auto compaction] -> Turn 1 never takes the later auto compaction.
+    for (first_wait, turn1) in [
+        (Next::Prompt, "first meanwhile"),
+        (Next::Command, "first"),
+        (Next::Report, "first"),
+    ] {
+        for layout in [Layout::V1, Layout::Imported] {
+            // Written asked summary (`stops_at: Some`, `!went_on_to_answer`): ends Turn 1 as
+            // Completed in both layouts.
+            let (home, main) = stepped_home(LastStep::Answered, layout, time);
+            add_waiting(&home, &main, first_wait, time + 2, layout);
+            report(&home, &main, "report", time + STEP_ENDED, layout);
+            asked_compaction(
+                &home,
+                &main,
+                ("asked", "asked_summary"),
+                time + 5,
+                Some("stop"),
+                None,
+                layout,
+            );
+            unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+            let read = turns_after_compaction(&home, &main, time, true, layout);
+            let expected = if layout == Layout::V1 {
+                format!("{turn1}: completed | -: failed | next: completed")
+            } else {
+                format!("{turn1}: completed | next: completed")
+            };
+            assert_eq!(read, expected, "case 2 written {first_wait:?}, {layout:?}");
+
+            // Unwritten asked summaries (`!wrote_summary`: Aborted, Failed, TooLarge, CutOff)
+            // followed by Report2 and a failed auto compaction: V1 ends Turn 1 at `/compact`,
+            // while Imported drops `/compact` and leaves Turn 1 Completed instead of attaching
+            // the later run's auto compaction.
+            for (kind, finish, error, v1_turn1_outcome) in [
+                ("aborted", None, Some("MessageAbortedError"), "interrupted"),
+                ("failed", None, Some("APIError"), "failed"),
+                (
+                    "too_large",
+                    Some("error"),
+                    Some("ContextOverflowError"),
+                    "failed",
+                ),
+                ("cut_off", None, None, "interrupted"),
+            ] {
+                let (home, main) = stepped_home(LastStep::Answered, layout, time);
+                add_waiting(&home, &main, first_wait, time + 2, layout);
+                report(&home, &main, "report", time + STEP_ENDED, layout);
+                asked_compaction(
+                    &home,
+                    &main,
+                    ("asked", "asked_summary"),
+                    time + 5,
+                    finish,
+                    error,
+                    layout,
+                );
+                report(&home, &main, "report2", time + 8, layout);
+                unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+                let read = turns_after_compaction(&home, &main, time, true, layout);
+                let expected = if layout == Layout::V1 {
+                    format!("{turn1}: {v1_turn1_outcome} | -: failed | next: completed")
+                } else {
+                    format!("{turn1}: completed | next: completed")
+                };
+                assert_eq!(read, expected, "case 2 {kind} {first_wait:?}, {layout:?}");
+            }
+        }
+    }
+
+    // Positive controls: when `/compact` did NOT end Turn 1 (went on to answer a Report arriving
+    // before it completed, died before a post-answer report, or finished with `"tool-calls"` after
+    // a post-answer report), the later unwritten automatic compaction still belongs to Turn 1.
+    for layout in [Layout::V1, Layout::Imported] {
+        // Control A: Case 1 where Report arrives while `asked_summary` still runs (`went_on`).
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        asked_compaction(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            time + STEP_ENDED + 1,
+            Some("stop"),
+            None,
+            layout,
+        );
+        home.execute(&format!(
+            "UPDATE message SET data = json_set(data, '$.time.completed', {}) \
+             WHERE id = 'msg_asked_summary'",
+            time + 9
+        ));
+        report(&home, &main, "report", time + 7, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "control A went_on case 1, {layout:?}"
+        );
+
+        // Control B: Case 1 where `asked_summary` has no `time.completed` (`Body::Quiet`).
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        unended_compaction_in_1x(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            time + STEP_ENDED + 1,
+            false,
+        );
+        report(&home, &main, "report", time + 8, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "control B unended asked case 1, {layout:?}"
+        );
+
+        // Control C: Case 2 where `asked_summary` wrote summary with `finish: "tool-calls"`
+        // (`stops_at: None`, `wrote_summary: true` -> `Body::SummaryInRun`).
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        report(&home, &main, "report", time + STEP_ENDED, layout);
+        asked_compaction(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            time + 5,
+            Some("tool-calls"),
+            None,
+            layout,
+        );
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "control C tool-calls asked case 2, {layout:?}"
+        );
+
+        // Control D: Case 2 where `asked_summary` wrote summary and Report2 arrived before it
+        // completed (`went_on_to_answer` is true -> `Body::SummaryInRun`).
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        say(&home, &main, "meanwhile", time + 2, layout);
+        report(&home, &main, "report", time + STEP_ENDED, layout);
+        asked_compaction(
+            &home,
+            &main,
+            ("asked", "asked_summary"),
+            time + 5,
+            Some("stop"),
+            None,
+            layout,
+        );
+        home.execute(&format!(
+            "UPDATE message SET data = json_set(data, '$.time.completed', {}) \
+             WHERE id = 'msg_asked_summary'",
+            time + 9
+        ));
+        report(&home, &main, "report2", time + 8, layout);
+        unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first meanwhile: failed | next: completed",
+            "control D went_on case 2, {layout:?}"
+        );
     }
 }
 
@@ -3799,7 +4108,14 @@ fn an_unwritten_auto_compaction_leaves_a_turned_down_answer_or_reverted_turn_alo
         }],
     });
     add_to_2x(&home, &main, "last", "assistant", time + 1, &v2_step);
-    auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+    unwritten_auto_compaction(
+        &home,
+        &main,
+        time + 10,
+        false,
+        Some("APIError"),
+        Layout::Imported,
+    );
     let read = turns_after_compaction(&home, &main, time, true, Layout::Imported);
     assert_eq!(
         read, "first: interrupted | next: completed",
@@ -3808,13 +4124,20 @@ fn an_unwritten_auto_compaction_leaves_a_turned_down_answer_or_reverted_turn_alo
 
     // Cut-off step keeps Interrupted; synthetic `overflow: true` after an answer matches 1.x.
     let (home, main) = stepped_home(LastStep::CutOff, Layout::Imported, time);
-    auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+    unwritten_auto_compaction(
+        &home,
+        &main,
+        time + 10,
+        false,
+        Some("APIError"),
+        Layout::Imported,
+    );
     let read = turns_after_compaction(&home, &main, time, true, Layout::Imported);
     assert_eq!(read, "first: interrupted | next: completed", "cut-off");
 
     for layout in [Layout::V1, Layout::Imported] {
         let (home, main) = stepped_home(LastStep::Answered, layout, time);
-        auto_compaction_in_1x(&home, &main, time + 10, true, Some("APIError"));
+        unwritten_auto_compaction(&home, &main, time + 10, true, Some("APIError"), layout);
         let read = turns_after_compaction(&home, &main, time, true, layout);
         assert_eq!(
             read, "first: failed | next: completed",
@@ -3826,7 +4149,14 @@ fn an_unwritten_auto_compaction_leaves_a_turned_down_answer_or_reverted_turn_alo
     for revert in [Revert::Staged, Revert::Committed] {
         let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
         say_in_both(&home, &main, "meanwhile", time + 2);
-        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+        unwritten_auto_compaction(
+            &home,
+            &main,
+            time + 10,
+            false,
+            Some("APIError"),
+            Layout::Imported,
+        );
         let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
         assert_eq!(
             read,

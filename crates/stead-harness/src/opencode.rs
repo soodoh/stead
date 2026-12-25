@@ -41,9 +41,9 @@
 //!   started the compaction and its summary step ended without writing a summary (after a step
 //!   that overflowed the context, or one that called a tool and had none turned down), the step
 //!   before it takes its end from 1.x's row of it, so the Turn reads the same. When opencode
-//!   started one after an answer (with no call turned down and no later prompt or waking report
-//!   ending its run) and its summary step wrote no summary, an imported session reads the summary
-//!   step from 1.x's rows so the Turn reads as in 1.x. When the user
+//!   started one after an answer (with no call turned down and no later prompt, waking report, or
+//!   manual compaction ending its run) and its summary step wrote no summary, an imported session
+//!   reads the summary step from 1.x's rows so the Turn reads as in 1.x. When the user
 //!   asked for one while a step that called a tool (and had none turned down) still ran, or
 //!   while a later compaction of its run did, and the summary step ended, an imported session
 //!   reads the summary step from 1.x's rows so the Turn ends there too. Any 1.x `summary: true`

@@ -422,9 +422,9 @@ struct OnlyInV1 {
 
 /// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
 /// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step, and
-/// unwritten automatic summaries after an answer with no call turned down that no later prompt or
-/// waking report ended) restored at their original `(created, id)` position, and the 1.x message
-/// index used to read kept asked-compaction summaries.
+/// unwritten automatic summaries after an answer with no call turned down that no later prompt,
+/// waking report, or asked compaction ended) restored at their original `(created, id)` position,
+/// and the 1.x message index used to read kept asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -1083,6 +1083,11 @@ impl<'a> Database<'a> {
             ended_without_a_reason: bool,
             summarized_overflow: bool,
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WaitingKind {
+            Prompt,
+            Report,
+        }
         struct V1RunTracker<'a> {
             last_step: Option<LastStep<'a>>,
             run_seen_at: Option<i64>,
@@ -1124,14 +1129,14 @@ impl<'a> Database<'a> {
                     step.summarized_overflow = true;
                 }
             }
-            fn record_waiting(&mut self, created: i64, is_prompt: bool) {
+            fn record_waiting(&mut self, created: i64, kind: WaitingKind) {
                 self.last_waiting_at = self.last_waiting_at.max(Some(created));
                 if let Some(end) = self.last_step.and_then(|step| step.ended) {
                     if created < end {
                         self.waiting_before_step_end = true;
                     } else {
                         self.waiting_after_step_end = true;
-                        if is_prompt || !self.waiting_before_step_end {
+                        if kind == WaitingKind::Prompt || !self.waiting_before_step_end {
                             self.answer_run_ended = true;
                         }
                     }
@@ -1153,6 +1158,7 @@ impl<'a> Database<'a> {
         let mut by_the_model = BTreeSet::new();
         let mut prompt_ids = BTreeSet::new();
         let mut report_ids = BTreeSet::new();
+        let mut subtask_ids = BTreeSet::new();
         let mut turned_down = BTreeSet::new();
         // Each compaction request in 1.x's rows, by message id.
         let mut requests: BTreeMap<String, CompactionRequest> = BTreeMap::new();
@@ -1215,8 +1221,11 @@ impl<'a> Database<'a> {
                         }
                     }
                 }
-                "file" | "subtask" => {
+                "file" => {
                     prompt_ids.insert(part.message);
+                }
+                "subtask" => {
+                    subtask_ids.insert(part.message);
                 }
                 // The query returns only tool calls whose error is in `TURNED_DOWN_ERRORS`.
                 "tool" => {
@@ -1310,10 +1319,10 @@ impl<'a> Database<'a> {
         // first summary whose `parentID` is a compaction request; when such a dropped
         // asked-compaction summary ends the run, an automatic compaction's summary after a
         // `tool-calls` step has no `time.completed`, or an automatic compaction's summary after an
-        // answer (with no call turned down and no later prompt or waking report ending its run)
-        // wrote no summary, restore it as a synthetic `MessageRow` at its original `(created, id)`
-        // position. Every other summary stays in `session_message`, records its `V1Summary`
-        // metadata, and carries an `AskedSummaryOutcome` when applicable.
+        // answer (with no call turned down and no later prompt, waking report, or asked compaction
+        // ending its run) wrote no summary, restore it as a synthetic `MessageRow` at its original
+        // `(created, id)` position. Every other summary stays in `session_message`, records its
+        // `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
         let mut asked_summaries = BTreeMap::new();
         let mut summaries = BTreeMap::new();
@@ -1368,6 +1377,29 @@ impl<'a> Database<'a> {
                         continue;
                     };
                     if !(last.kind == StepKind::ToolCalls || last.summarized_overflow) {
+                        // Mirror `read_asked_summary` for an answer with an in-step waiting
+                        // message: if this asked compaction ended or replaced Turn 1, end the run
+                        // so a later run's unwritten automatic compaction is not restored onto
+                        // Turn 1.
+                        if last.kind == StepKind::Answer
+                            && last.ended.is_some()
+                            && !last.has_turned_down
+                            && !tracker.answer_run_ended
+                            && tracker.waiting_before_step_end
+                        {
+                            let ended_turn = if tracker.waiting_after_step_end {
+                                stops_at.is_some_and(|at| {
+                                    !went_on_to_answer(&v1_messages, index, parent, at)
+                                }) || !wrote_summary
+                            } else {
+                                message.ended.is_some_and(|at| {
+                                    !went_on_to_answer(&v1_messages, index, parent, at)
+                                })
+                            };
+                            if ended_turn {
+                                tracker.end_run(None);
+                            }
+                        }
                         continue;
                     }
                     // A dropped summary that ends a summarized overflow's run is left to #646, but
@@ -1486,10 +1518,13 @@ impl<'a> Database<'a> {
                     tracker.end_run(None);
                 }
             } else if message.is_user {
+                // Match `v1_body` precedence: text/file prompt > task report > subtask command.
                 if prompt_ids.contains(&message.id) {
-                    tracker.record_waiting(message.created, true);
+                    tracker.record_waiting(message.created, WaitingKind::Prompt);
                 } else if report_ids.contains(&message.id) {
-                    tracker.record_waiting(message.created, false);
+                    tracker.record_waiting(message.created, WaitingKind::Report);
+                } else if subtask_ids.contains(&message.id) {
+                    tracker.record_waiting(message.created, WaitingKind::Prompt);
                 }
             }
         }
