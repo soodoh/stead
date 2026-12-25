@@ -1331,3 +1331,184 @@ fn switching_profiles_of_an_agent_that_cannot_resume_records_a_handoff() {
     );
     assert_eq!(agent.sent("session/new").len(), 1);
 }
+
+#[test]
+fn switching_from_pi_to_claude_after_an_unsaved_turn_records_a_handoff() {
+    let pi_script = r#"
+        *'"get_state"'*)
+            say '{"type":"extension_ui_request","id":"r","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-1\",\"version\":\"1.10.0\"}"}'
+            say '{"id":'"$id"',"type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1","sessionFile":"/s.jsonl"}}';;
+        *'"prompt"'*)
+            case "$line" in
+                *'/cmd'*)
+                    say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}';;
+                *'/new-ext'*)
+                    say '{"type":"extension_ui_request","id":"r2","method":"setStatus","statusKey":"stead","statusText":"{\"type\":\"session\",\"id\":\"p-2\",\"version\":\"1.10.0\"}"}'
+                    say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}';;
+                *'"go"'*)
+                    say '{"id":'"$id"',"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+                    say '{"type":"agent_start"}'
+                    say '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"go"}],"timestamp":1}}'
+                    say '{"type":"message_start","message":{"role":"assistant","content":[],"provider":"p","model":"m","timestamp":2}}'
+                    say '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done"}],"provider":"p","model":"m","stopReason":"stop","timestamp":3}}'
+                    say '{"type":"agent_settled","aborted":false}';;
+                *)
+                    say '{"id":'"$id"',"type":"response","command":"prompt","success":false,"error":"No API key"}';;
+            esac;;
+    "#;
+
+    // Refused first prompt and extension-handled command both leave pi unsaved, yet a switch to
+    // Claude crosses Continuation keys and must record a Handoff on session index 1.
+    for (first, expected) in [
+        ("Fix X", TurnOutcome::Failed),
+        ("/cmd", TurnOutcome::Completed),
+    ] {
+        let home = Home::new();
+        let claude = FakeClaude::install(&home, &turns(&["On Claude"]));
+        Scripted::install(&home, "pi", pi_script);
+        let _steady = home.start(options(&home));
+        let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+        thread.send(first);
+        assert_eq!(outcomes(&thread.wait_for_turns(1)), [expected], "{first}");
+
+        thread.set(on_profile("claude"));
+        wait_for_no_process(&home);
+        thread.send("Fix X");
+        let items = thread.wait_for_turns(2);
+        let said = shape(&items);
+        let switch_at = said
+            .iter()
+            .position(|line| line.starts_with("profile: "))
+            .expect("profile_changed item");
+        assert_eq!(
+            said[switch_at], "profile: pi to claude (Handoff)",
+            "{first}: {said:?}"
+        );
+        assert_eq!(sessions(&items)[switch_at..], [1; 5], "{first}: {items:?}");
+        assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
+    }
+
+    // An extension command that moves to a new session (SessionStart::Harness) and is answered
+    // `handled` leaves the new session unsaved too, and must still Handoff to session index 2.
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["On Claude"]));
+    Scripted::install(&home, "pi", pi_script);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+    thread.send("go");
+    assert_eq!(
+        outcomes(&thread.wait_for_turns(1)),
+        [TurnOutcome::Completed]
+    );
+    thread.send("/new-ext");
+    assert_eq!(
+        outcomes(&thread.wait_for_turns(2)),
+        [TurnOutcome::Completed, TurnOutcome::Completed]
+    );
+    thread.set(on_profile("claude"));
+    wait_for_no_process(&home);
+    thread.send("Next");
+    let items = thread.wait_for_turns(3);
+    let said = shape(&items);
+    let switch_at = said
+        .iter()
+        .position(|line| line.starts_with("profile: "))
+        .expect("profile_changed item");
+    assert_eq!(
+        said[switch_at], "profile: pi to claude (Handoff)",
+        "{said:?}"
+    );
+    assert_eq!(sessions(&items)[switch_at..], [2; 5], "{items:?}");
+    assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
+
+    // Moving the profile's home after an unsaved refused prompt starts a Recovery Handoff too.
+    let home = Home::new();
+    let pi = Scripted::install(&home, "pi", pi_script);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("pi")));
+    thread.send("Fix X");
+    assert_eq!(outcomes(&thread.wait_for_turns(1)), [TurnOutcome::Failed]);
+    reconfigure(&home, "[profiles.pi]\nhome = \"~/pi-other\"");
+    wait_for_no_process(&home);
+    thread.send("go");
+    let items = thread.wait_for_turns(2);
+    assert_eq!(items.last().unwrap().session_index, 1);
+    assert_eq!(pi.launches(), 2);
+}
+
+#[test]
+fn switching_from_acp_to_claude_after_refused_session_new_records_a_handoff() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["On Claude"]));
+    let refuses_new = [
+        r#"*'"initialize"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}}';;"#,
+        r#"*'"session/new"'*) say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32000,"message":"sign in first"}}';;"#,
+    ]
+    .join("\n");
+    Scripted::install(&home, "gemini", &refuses_new);
+    let _steady = home.start(options(&home));
+    let thread = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("gemini")));
+    thread.send("Fix X");
+    let items = thread.wait_for_turns(1);
+    assert_eq!(outcomes(&items), [TurnOutcome::Failed]);
+    wait_for_no_process(&home);
+
+    thread.set(on_profile("claude"));
+    thread.send("Fix X");
+    let items = thread.wait_for_turns(2);
+    let said = shape(&items);
+    let switch_at = said
+        .iter()
+        .position(|line| line.starts_with("profile: "))
+        .expect("profile_changed item");
+    assert_eq!(
+        said[switch_at], "profile: gemini to claude (Handoff)",
+        "{said:?}"
+    );
+    assert_eq!(sessions(&items)[switch_at..], [1; 5], "{items:?}");
+    assert!(session_after(&claude.launches()[0].1, "--session-id").is_some());
+}
+
+#[test]
+fn switching_after_a_failed_launch_compares_with_the_old_profiles_continuation_key() {
+    let home = Home::new();
+    let claude = FakeClaude::install(&home, &turns(&["Hello", "Hello"]));
+    configure(
+        &home,
+        r#"
+        [profiles.work]
+        harness = "claude"
+        home = "~/.claude-work"
+        env.TOKEN = { secret = "token" }
+
+        [profiles.same]
+        harness = "claude"
+        env.TOKEN = { secret = "token" }
+        "#,
+    );
+    let _steady = home.start(options(&home));
+
+    // `work` fails in `prepare` before a Continuation key is stored; switching to `claude`
+    // compares against `work`'s key (not `first_continuation_key`) and starts a Handoff.
+    let work = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("work")));
+    work.send("Fix X");
+    assert_eq!(outcomes(&work.wait_for_turns(1)), [TurnOutcome::Failed]);
+    work.set(on_profile("claude"));
+    work.send("Fix X");
+    let items = work.wait_for_turns(2);
+    let said = shape(&items);
+    assert_eq!(said[4], "profile: work to claude (Handoff)", "{said:?}");
+    assert_eq!(sessions(&items)[4..], [1; 5], "{items:?}");
+
+    // `same` shares `claude`'s Continuation key, so switching after a failed launch stays Native.
+    let same = Follower::of_a_new_thread_with(home.connect().0, Some(on_profile("same")));
+    same.send("Fix X");
+    assert_eq!(outcomes(&same.wait_for_turns(1)), [TurnOutcome::Failed]);
+    same.set(on_profile("claude"));
+    same.send("Fix X");
+    let items = same.wait_for_turns(2);
+    let said = shape(&items);
+    assert_eq!(said[4], "profile: same to claude (Native)", "{said:?}");
+    assert!(sessions(&items).iter().all(|&index| index == 0));
+    assert_eq!(claude.launches().len(), 2);
+}

@@ -89,6 +89,57 @@ pub fn last_seq(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Resu
         .optional()
 }
 
+/// Whether a Thread's log already has a Turn in `session_index`, or (when `include_messages` is
+/// set) a user message that still belongs to it.
+pub fn has_session_activity(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    session_index: u32,
+    include_messages: bool,
+) -> rusqlite::Result<bool> {
+    if include_messages {
+        connection
+            .prepare_cached(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM thread_log AS created
+                     WHERE created.thread_id = ?1
+                       AND created.entry ->> '$.body.type' = 'create'
+                       AND created.entry ->> '$.body.item.session_index' = ?2
+                       AND (
+                           created.entry ->> '$.body.item.type' IN ('turn_started', 'turn_finished')
+                           OR (
+                               created.entry ->> '$.body.item.type' = 'user_message'
+                               AND NOT EXISTS (
+                                   SELECT 1
+                                   FROM thread_log AS moved
+                                   WHERE moved.thread_id = created.thread_id
+                                     AND moved.seq > created.seq
+                                     AND moved.entry ->> '$.body.type' = 'create'
+                                     AND moved.entry ->> '$.body.item.id' =
+                                         created.entry ->> '$.body.item.id'
+                               )
+                           )
+                       )
+                 )",
+            )?
+            .query_row(params![thread_id.as_str(), session_index], |row| row.get(0))
+    } else {
+        connection
+            .prepare_cached(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM thread_log
+                     WHERE thread_id = ?1
+                       AND entry ->> '$.body.type' = 'create'
+                       AND entry ->> '$.body.item.session_index' = ?2
+                       AND entry ->> '$.body.item.type' IN ('turn_started', 'turn_finished')
+                 )",
+            )?
+            .query_row(params![thread_id.as_str(), session_index], |row| row.get(0))
+    }
+}
+
 /// Up to `limit` entries of a Thread's log after `seq`, in order.
 pub fn entries_after(
     connection: &Connection,
@@ -147,4 +198,118 @@ pub(super) fn to_sql(seq: u64) -> i64 {
 
 pub(super) fn from_sql(seq: i64) -> u64 {
     u64::try_from(seq).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use stead_protocol::thread::{AccessLevel, Thread, ThreadState};
+    use stead_protocol::thread_log::{ItemKind, Origin, ProfileSlug, ProfileSwitch};
+
+    use super::*;
+    use crate::database::{Database, MIGRATIONS, threads};
+    use crate::random;
+
+    fn item(id: &str, session_index: u32, kind: ItemKind) -> NewEntry {
+        NewEntry {
+            timestamp: Timestamp::from_unix_millis(0).unwrap(),
+            turn_id: None,
+            body: EntryBody::Create {
+                item: Item {
+                    id: ItemId::new(id),
+                    turn_id: None,
+                    scope: None,
+                    session_index,
+                    anchor: None,
+                    origin: Origin::Live,
+                    rewound_by: None,
+                    resolution: None,
+                    kind,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn has_session_activity_tracks_turns_and_unmoved_messages() {
+        let dir = std::env::temp_dir().join(format!("stead-log-{}", random::uuid().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let thread_id = ThreadId::new("t-1");
+        let now = Timestamp::from_unix_millis(1).unwrap();
+        db.write(move |tx| {
+            threads::create(
+                tx,
+                &Thread {
+                    id: thread_id.clone(),
+                    cwd: "/".to_owned(),
+                    title: None,
+                    state: ThreadState::Idle,
+                    profile: "claude".to_owned(),
+                    model: None,
+                    effort: None,
+                    access_level: AccessLevel::FullAccess,
+                    plan_mode: false,
+                    parent: None,
+                },
+            )?;
+            assert!(!has_session_activity(tx, &thread_id, 0, true)?);
+            assert!(!has_session_activity(tx, &thread_id, 0, false)?);
+
+            // Session markers alone don't count as activity.
+            append(
+                tx,
+                &thread_id,
+                item(
+                    "p-1",
+                    0,
+                    ItemKind::ProfileChanged {
+                        from_profile: ProfileSlug::new("pi"),
+                        to_profile: ProfileSlug::new("claude"),
+                        switch: ProfileSwitch::Native,
+                    },
+                ),
+            )?;
+            append(tx, &thread_id, item("f-1", 1, ItemKind::FreshSession))?;
+            assert!(!has_session_activity(tx, &thread_id, 0, true)?);
+            assert!(!has_session_activity(tx, &thread_id, 1, true)?);
+
+            // A message created for session 1 and then moved back to session 0 no longer counts
+            // as activity in session 1.
+            append(
+                tx,
+                &thread_id,
+                item(
+                    "m-1",
+                    1,
+                    ItemKind::UserMessage {
+                        text: "Hi".to_owned(),
+                        attachments: Vec::new(),
+                    },
+                ),
+            )?;
+            assert!(has_session_activity(tx, &thread_id, 1, true)?);
+            assert!(!has_session_activity(tx, &thread_id, 1, false)?);
+            move_to_session(tx, &thread_id, &ItemId::new("m-1"), 0, now)?;
+            assert!(!has_session_activity(tx, &thread_id, 1, true)?);
+            assert!(has_session_activity(tx, &thread_id, 0, true)?);
+            assert!(!has_session_activity(tx, &thread_id, 0, false)?);
+
+            // A Turn counts regardless of `include_messages`.
+            append(tx, &thread_id, item("turn-1", 0, ItemKind::TurnStarted))?;
+            assert!(has_session_activity(tx, &thread_id, 0, false)?);
+            assert!(!has_session_activity(tx, &thread_id, 1, true)?);
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

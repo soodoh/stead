@@ -16,9 +16,9 @@ use super::adapter::{self, HarnessAdapter};
 use super::replacement::RunsWith;
 use super::runner::{Error, Process};
 use super::{Context, ingest};
-use crate::database::harness_sessions::{self, HarnessSession, SessionProcess};
+use crate::database::harness_sessions::{self, HarnessSession, SessionProcess, SessionStart};
 use crate::database::holders::{self, Holder, HolderKind, HolderState};
-use crate::database::{outbox, threads};
+use crate::database::{outbox, thread_log, threads};
 use crate::profile::{ContinuationKey, Profiles};
 use crate::{handoff, random};
 
@@ -143,7 +143,19 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
         Err(problem) => return Ok(Err(problem.into())),
     };
     let continuation_key = profiles.continuation_key(&profile);
-    if session.resumable && !can_resume(&session, &continuation_key, &profiles) {
+    let must_recover = if session.resumable {
+        !can_resume(&session, &continuation_key, &profiles)
+    } else if session.continuation_key.is_some()
+        && !can_resume(&session, &continuation_key, &profiles)
+    {
+        session.start == Some(SessionStart::Harness)
+            || context.database.read(|connection| {
+                thread_log::has_session_activity(connection, thread_id, session.index, false)
+            })?
+    } else {
+        false
+    };
+    if must_recover {
         let (thread_id, now) = (thread_id.clone(), (context.clock)());
         session = context.database.write(move |tx| {
             handoff::start_session(tx, &thread_id, HandoffReason::Recovery, now)?;
@@ -192,6 +204,12 @@ fn prepare(context: &Context, thread_id: &ThreadId) -> Result<Result<Prepared, E
 
 /// Whether a process launched with this Continuation key can go on with the session. It can't
 /// when the profile's home has changed, or when the agent said that it can't resume any.
+///
+/// While a process is still starting up and hasn't reported its live capabilities yet
+/// (`capabilities` is `None`), this assumes the session can be resumed. If a switch within the
+/// same Continuation key happens in that window and the agent later reports it can't resume, the
+/// switch stays recorded as `Native` and the next launch starts another session with a `Recovery`
+/// Handoff.
 pub fn can_resume(session: &HarnessSession, key: &ContinuationKey, profiles: &Profiles) -> bool {
     let capabilities = session.capabilities.as_ref();
     capabilities.is_none_or(|it| it.supports(Capability::Resume))

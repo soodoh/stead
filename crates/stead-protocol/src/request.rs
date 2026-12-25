@@ -137,6 +137,8 @@ pub enum RequestBody {
     ///
     /// A change applies at once where the running Harness can make it, and otherwise from the
     /// next Turn on: Steady then replaces the Harness's process once the running Turn has ended.
+    /// While a switch to another profile waits for the Turn to end, the running Turn gets only a
+    /// narrower access level or plan mode, and the rest applies from the next process on.
     ///
     /// Another Harness profile always takes a new process, and the Thread log gets a
     /// [`ProfileChanged`](crate::thread_log::ItemKind::ProfileChanged) item at once. The Harness

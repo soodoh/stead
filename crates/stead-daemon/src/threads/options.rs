@@ -1,8 +1,11 @@
 //! What a Thread runs on: its Harness profile, model, effort, access level and plan mode.
 //!
 //! A change is stored on the Thread first. The process that runs is then told of it where its
-//! Harness can change it, and what it [runs with](RunsWith) says so. Where it can't, that stays
-//! as it was, and [`replacement`](crate::harnesses::replacement) sees the difference.
+//! Harness can change it, and what it [runs with](RunsWith) says so. While a switch to another
+//! profile (or a reload that changes the profile's Harness) waits for the Turn to end, the
+//! running Turn gets only a narrower access level or plan mode, and the rest applies from the
+//! next process on. Where it can't change a setting now, that stays as it was, and
+//! [`replacement`](crate::harnesses::replacement) sees the difference.
 
 use stead_harness::{Capabilities, Capability, Command, CommandBody};
 use stead_protocol::Timestamp;
@@ -12,7 +15,7 @@ use stead_protocol::thread_log::{HandoffReason, ItemKind, ProfileSlug, ProfileSw
 
 use super::{add_item, fresh_command_id, leave_session, next_message_session, unknown_thread};
 use crate::database::harness_sessions::{HarnessSession, SessionStart};
-use crate::database::{WriteTx, harness_sessions, outbox, threads};
+use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads};
 use crate::harnesses::adapter::{self, HarnessAdapter};
 use crate::harnesses::can_resume;
 use crate::harnesses::replacement::RunsWith;
@@ -178,18 +181,7 @@ fn changed(
     };
     // Only trust live capabilities when the running process belongs to this profile and Harness
     // and isn't already leaving for another session.
-    let same_session = !is_switch
-        && !is_leaving
-        && session
-            .process
-            .as_ref()
-            .and_then(|process| process.runs_with.as_ref())
-            .is_some_and(|runs_with| runs_with.profile == after.profile)
-        && session
-            .continuation_key
-            .as_ref()
-            .is_some_and(|key| key.harness == profile.harness.id);
-    let running = same_session.then_some(session);
+    let running = (!is_switch && !is_leaving && runs_as(session, &profile)).then_some(session);
     Supported::by(&profile, running).check(&to_check)?;
     after.model = name_or(options.model, || after.model.take());
     after.effort = name_or(options.effort, || after.effort.take());
@@ -213,7 +205,14 @@ fn switch_profile(
         _ => ProfileSwitch::Native,
     };
     let key = profiles.continuation_key(profile);
-    let can_keep = can_resume(session, &key, profiles);
+    let can_keep = if session.continuation_key.is_some() || session.resumable {
+        can_resume(session, &key, profiles)
+    } else {
+        profiles
+            .find(&before.profile)
+            .ok()
+            .is_some_and(|old| profiles.continuation_key(&old) == key)
+    };
     let switch = if let Some(next) = threads::next_session(tx, &before.id)? {
         let left_by_switch = SessionStart::Handoff {
             reason: HandoffReason::ProfileSwitch,
@@ -226,11 +225,10 @@ fn switch_profile(
             // The session it is about to leave for can be the new profile's as well.
             starting_with(Some(next))
         }
-    } else if !session.resumable
-        && (before.state != ThreadState::Working || session.continuation_key.is_none())
-    {
-        // Nothing has happened in the session yet, so it has no context to bring along, but it
-        // can still have to start with a Handoff.
+    } else if !session_has_activity(tx, before, session)? {
+        // Nothing has happened in the current session yet (no Turn or settled message in the
+        // Thread log, and no running process working in it), so it has no context to bring
+        // along, though it may still have to start with a Handoff.
         starting_with(session.start)
     } else if can_keep {
         ProfileSwitch::Native
@@ -247,6 +245,41 @@ fn switch_profile(
     };
     add_item(tx, &before.id, session_index, item, now)?;
     Ok(())
+}
+
+/// Whether anything has happened in `session` that a switch across Continuation keys has to hand
+/// off: a saved session, a session the Harness moved to itself, a running process working in it,
+/// or a Turn or settled message in the Thread log for it.
+fn session_has_activity(
+    tx: &WriteTx<'_>,
+    before: &Thread,
+    session: &HarnessSession,
+) -> rusqlite::Result<bool> {
+    if session.resumable
+        || session.start == Some(SessionStart::Harness)
+        || (before.state == ThreadState::Working && session.process.is_some())
+    {
+        return Ok(true);
+    }
+    thread_log::has_session_activity(
+        tx,
+        &before.id,
+        session.index,
+        before.state != ThreadState::Working,
+    )
+}
+
+/// Whether `session`'s running process belongs to `profile` and its current Harness.
+fn runs_as(session: &HarnessSession, profile: &HarnessProfile) -> bool {
+    session
+        .process
+        .as_ref()
+        .and_then(|process| process.runs_with.as_ref())
+        .is_some_and(|runs_with| runs_with.profile == profile.slug)
+        && session
+            .continuation_key
+            .as_ref()
+            .is_some_and(|key| key.harness == profile.harness.id)
 }
 
 /// Tells the process that runs, if one does, what it can change by itself of what `thread` runs
@@ -266,11 +299,7 @@ fn tell_process(
     let Some(mut runs_with) = process.runs_with.clone() else {
         return Ok(());
     };
-    let same_harness = runs_with.profile == thread.profile
-        && session
-            .continuation_key
-            .as_ref()
-            .is_some_and(|key| key.harness == profile.harness.id);
+    let runs_as_profile = runs_as(session, profile);
     let capabilities = session.capabilities.clone().or_else(|| {
         let adapter = HarnessAdapter::restore(&process.adapter_state).ok()?;
         Some(adapter.static_capabilities())
@@ -278,7 +307,7 @@ fn tell_process(
     let commands = own_changes(
         &mut runs_with,
         thread,
-        same_harness,
+        runs_as_profile,
         &capabilities.unwrap_or_default(),
     );
     for command in commands {
@@ -293,14 +322,14 @@ fn tell_process(
 fn own_changes(
     runs_with: &mut RunsWith,
     thread: &Thread,
-    same_harness: bool,
+    runs_as_profile: bool,
     capabilities: &Capabilities,
 ) -> Vec<CommandBody> {
     let mut commands = Vec::new();
-    // After a switch (or a reload that changes the profile's Harness), the process goes on under
-    // the old one until its Turn ends: model/effort names belong to the new Harness, and widening
-    // access or leaving plan mode waits for the next process.
-    if same_harness {
+    // While a switch to another profile (or a reload that changes the profile's Harness) waits
+    // for the Turn to end, the running process goes on under its old profile: model and effort
+    // wait for the next process, and so do widening access or leaving plan mode.
+    if runs_as_profile {
         if runs_with.model != thread.model
             && let Some(model) = &thread.model
             && capabilities.supports(Capability::SetModel)
@@ -320,7 +349,7 @@ fn own_changes(
     }
     let level = adapter::access_level(thread.access_level);
     let may_change_access =
-        same_harness || access_rank(thread.access_level) <= access_rank(runs_with.access_level);
+        runs_as_profile || access_rank(thread.access_level) <= access_rank(runs_with.access_level);
     if runs_with.access_level != thread.access_level
         && may_change_access
         && capabilities.supports(level.capability())
@@ -328,7 +357,7 @@ fn own_changes(
         runs_with.access_level = thread.access_level;
         commands.push(CommandBody::SetAccessLevel { level });
     }
-    let may_change_plan = same_harness || thread.plan_mode;
+    let may_change_plan = runs_as_profile || thread.plan_mode;
     if runs_with.plan_mode != thread.plan_mode
         && may_change_plan
         && capabilities.supports(Capability::PlanMode)
