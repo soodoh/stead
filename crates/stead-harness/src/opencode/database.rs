@@ -422,9 +422,9 @@ struct OnlyInV1 {
 
 /// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
 /// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step, and
-/// unwritten non-overflow automatic summaries after an answer with no call turned down and no
-/// prompt or report since it ended) restored at their original `(created, id)` position, and the
-/// 1.x message index used to read kept asked-compaction summaries.
+/// unwritten automatic summaries after an answer with no call turned down and no prompt or report
+/// since it ended) restored at their original `(created, id)` position, and the 1.x message index
+/// used to read kept asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -1037,7 +1037,15 @@ impl<'a> Database<'a> {
             overflow: bool,
             tail_start: Option<String>,
             awaits_answer: bool,
-            turned_down: bool,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum StepKind {
+            /// `finish: "tool-calls"` and no error.
+            ToolCalls,
+            /// Any other `finish` and no error.
+            Answer,
+            /// Failed, aborted, or missing `finish`.
+            Other,
         }
         struct V1MessageRow {
             id: String,
@@ -1051,8 +1059,7 @@ impl<'a> Database<'a> {
             finish: Option<String>,
             has_error: bool,
             error: Option<Failure>,
-            is_tool_calls: bool,
-            is_answer: bool,
+            step_kind: StepKind,
         }
         impl V1MessageRow {
             fn as_dropped_row(&self) -> MessageRow {
@@ -1070,8 +1077,7 @@ impl<'a> Database<'a> {
         struct LastStep<'a> {
             id: &'a str,
             ended: Option<i64>,
-            is_tool_calls: bool,
-            is_answer: bool,
+            kind: StepKind,
             has_turned_down: bool,
             ended_without_a_reason: bool,
             summarized_overflow: bool,
@@ -1153,10 +1159,7 @@ impl<'a> Database<'a> {
                  OR (json_type(data, '$.synthetic') = 'true' \
                      AND json_type(data, '$.text') = 'text' \
                      AND data ->> '$.text' GLOB '<task id=*') \
-             END IS 1, \
-             (data ->> '$.type' = 'tool' \
-              AND data ->> '$.state.status' = 'error' \
-              AND data ->> '$.state.error' IN (?2, ?3)) IS 1 \
+             END IS 1 \
              FROM part \
              WHERE session_id = ?1 AND json_valid(data) \
              AND (data ->> '$.type' IN ('step-start', 'compaction', 'file', 'subtask') \
@@ -1177,7 +1180,6 @@ impl<'a> Database<'a> {
                     overflow: row.get(4)?,
                     tail_start: row.get_ref(5)?.as_str().ok().map(str::to_owned),
                     awaits_answer: row.get(6)?,
-                    turned_down: row.get(7)?,
                 })
             },
         )? {
@@ -1202,7 +1204,8 @@ impl<'a> Database<'a> {
                 "file" | "subtask" => {
                     waiting_ids.insert(part.message);
                 }
-                "tool" if part.turned_down => {
+                // The query returns only tool calls whose error is in `TURNED_DOWN_ERRORS`.
+                "tool" => {
                     turned_down.insert(part.message);
                 }
                 _ if part.awaits_answer => {
@@ -1232,11 +1235,11 @@ impl<'a> Database<'a> {
                     .get::<_, Option<String>>(9)?
                     .filter(|error| error != "null");
                 let has_error = error.is_some();
-                let is_tool_calls = finish.as_deref() == Some("tool-calls") && !has_error;
-                let is_answer = finish
-                    .as_deref()
-                    .is_some_and(|finish| finish != "tool-calls")
-                    && !has_error;
+                let step_kind = match (has_error, finish.as_deref()) {
+                    (false, Some("tool-calls")) => StepKind::ToolCalls,
+                    (false, Some(_)) => StepKind::Answer,
+                    _ => StepKind::Other,
+                };
                 let error = error
                     .and_then(|error| serde_json::from_str::<V1Error>(&error).ok())
                     .map(Failure::from);
@@ -1252,8 +1255,7 @@ impl<'a> Database<'a> {
                     finish,
                     has_error,
                     error,
-                    is_tool_calls,
-                    is_answer,
+                    step_kind,
                 })
             },
         )?;
@@ -1290,11 +1292,11 @@ impl<'a> Database<'a> {
         // for asked summaries after a summarized overflow compaction. 2.6.7 drops only the
         // first summary whose `parentID` is a compaction request; when such a dropped
         // asked-compaction summary ends the run, an automatic compaction's summary after a
-        // `tool-calls` step has no `time.completed`, or a non-overflow automatic compaction's
-        // summary after an answer (with no call turned down and no prompt or report since it
-        // ended) wrote no summary, restore it as a synthetic `MessageRow` at its original
-        // `(created, id)` position. Every other summary stays in `session_message`, records its
-        // `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
+        // `tool-calls` step has no `time.completed`, or an automatic compaction's summary after an
+        // answer (with no call turned down and no prompt or report since it ended) wrote no
+        // summary, restore it as a synthetic `MessageRow` at its original `(created, id)`
+        // position. Every other summary stays in `session_message`, records its `V1Summary`
+        // metadata, and carries an `AskedSummaryOutcome` when applicable.
         let mut after_step = BTreeMap::new();
         let mut asked_summaries = BTreeMap::new();
         let mut summaries = BTreeMap::new();
@@ -1310,8 +1312,7 @@ impl<'a> Database<'a> {
                     tracker.record_step(LastStep {
                         id: message.id.as_str(),
                         ended: message.ended,
-                        is_tool_calls: message.is_tool_calls,
-                        is_answer: message.is_answer,
+                        kind: message.step_kind,
                         has_turned_down,
                         ended_without_a_reason,
                         summarized_overflow: false,
@@ -1349,12 +1350,12 @@ impl<'a> Database<'a> {
                         }
                         continue;
                     };
-                    if !(last.is_tool_calls || last.summarized_overflow) {
+                    if !(last.kind == StepKind::ToolCalls || last.summarized_overflow) {
                         continue;
                     }
                     // A dropped summary that ends a summarized overflow's run is left to #646, but
                     // one that goes on still moves `seen` on, as in `open_turn_at_compaction`.
-                    let may_end_run = is_kept || last.is_tool_calls;
+                    let may_end_run = is_kept || last.kind == StepKind::ToolCalls;
                     let Some(seen) = tracker.run_seen_at else {
                         continue;
                     };
@@ -1438,11 +1439,11 @@ impl<'a> Database<'a> {
                         }
                         tracker.advance_seen(message.ended);
                     } else {
-                        let is_unturned_answer = last.is_answer
+                        let restores_answer_summary = last.kind == StepKind::Answer
                             && last.ended.is_some()
                             && !last.has_turned_down
                             && !tracker.waiting_after_step_end;
-                        if !overflow && is_unturned_answer {
+                        if restores_answer_summary {
                             if !kept.contains(&message.id) {
                                 dropped_summaries.push(message.as_dropped_row());
                             }
@@ -1454,7 +1455,10 @@ impl<'a> Database<'a> {
                                     at,
                                     error: message.error.clone(),
                                 });
-                        } else if !overflow && last.is_tool_calls && !kept.contains(&message.id) {
+                        } else if !overflow
+                            && last.kind == StepKind::ToolCalls
+                            && !kept.contains(&message.id)
+                        {
                             dropped_summaries.push(message.as_dropped_row());
                         }
                         tracker.end_run(None);

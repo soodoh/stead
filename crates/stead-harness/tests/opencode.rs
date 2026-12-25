@@ -3564,6 +3564,18 @@ fn unended_compaction_in_1x(
     say_in_1x(home, session, summary, time + 1, &row);
 }
 
+fn auto_compaction_in_1x(
+    home: &Home,
+    session: &NativeSessionId,
+    time: i64,
+    overflow: bool,
+    error: Option<&str>,
+) {
+    let part = json!({"type": "compaction", "auto": true, "overflow": overflow});
+    send_part_in_1x(home, session, "compact", time, &part);
+    summarize_in_1x(home, session, ("summary", "compact"), time + 1, None, error);
+}
+
 /// When an automatic compaction after an answer ended without writing a summary (or opencode died
 /// during it), the imported session reads the summary step from 1.x's rows so Turn 1 keeps the
 /// compaction's outcome and error, matching 1.x.
@@ -3574,9 +3586,7 @@ fn an_imported_auto_compaction_that_wrote_no_summary_after_an_answer_matches_1x(
         for layout in [Layout::V1, Layout::Imported] {
             let time = now() - 1000;
             let (home, main) = stepped_home(LastStep::Answered, layout, time);
-            let part = json!({"type": "compaction", "auto": true, "overflow": false});
-            send_part_in_1x(&home, &main, "compact", time + 10, &part);
-            summarize_in_1x(&home, &main, ("summary", "compact"), time + 11, None, error);
+            auto_compaction_in_1x(&home, &main, time + 10, false, error);
             say(&home, &main, "next", time + 20, layout);
             answer(&home, &main, "answer", time + 21, layout);
             if layout == Layout::V1 {
@@ -3618,24 +3628,15 @@ fn an_imported_auto_compaction_that_wrote_no_summary_after_an_answer_matches_1x(
 }
 
 /// A prompt sent while an answer was still being written stays in its Turn and ends with an
-/// unwritten automatic compaction after the answer, while one sent after the answer ended keeps
-/// `first` Completed (leaving the compaction to the later run, #612).
+/// unwritten automatic compaction after the answer, while a prompt or report sent after the answer
+/// ended keeps `first` Completed (leaving the compaction to the later run, #612).
 #[test]
 fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
     for layout in [Layout::V1, Layout::Imported] {
         let time = now() - 1000;
         let (home, main) = stepped_home(LastStep::Answered, layout, time);
         say(&home, &main, "meanwhile", time + 2, layout);
-        let part = json!({"type": "compaction", "auto": true, "overflow": false});
-        send_part_in_1x(&home, &main, "compact", time + 10, &part);
-        summarize_in_1x(
-            &home,
-            &main,
-            ("summary", "compact"),
-            time + 11,
-            None,
-            Some("APIError"),
-        );
+        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
         let read = turns_after_compaction(&home, &main, time, true, layout);
         assert_eq!(
             read, "first meanwhile: failed | next: completed",
@@ -3644,15 +3645,7 @@ fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
 
         let (home, main) = stepped_home(LastStep::Answered, layout, time);
         say(&home, &main, "second", time + STEP_ENDED, layout);
-        send_part_in_1x(&home, &main, "compact", time + 10, &part);
-        summarize_in_1x(
-            &home,
-            &main,
-            ("summary", "compact"),
-            time + 11,
-            None,
-            Some("APIError"),
-        );
+        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
         if layout == Layout::V1 {
             set_1x_updated(&home, time);
         }
@@ -3663,18 +3656,34 @@ fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
             // #612 covers restoring the compaction for `second`.
             "first: completed | second: open"
         };
-        assert_eq!(read, expected, "after, {layout:?}");
+        assert_eq!(read, expected, "after prompt, {layout:?}");
+
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        report_in_1x(&home, &main, "report", time + STEP_ENDED);
+        if layout == Layout::Imported {
+            add_synthetic_to_2x(&home, &main, "report", time + STEP_ENDED, REPORT);
+        }
+        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+        if layout == Layout::V1 {
+            set_1x_updated(&home, time);
+        }
+        let read = turns_from(&check_session(&home.reader(), &main), "first");
+        let expected = if layout == Layout::V1 {
+            "first: completed | -: failed"
+        } else {
+            // #612 covers restoring the compaction for the later run.
+            "first: completed"
+        };
+        assert_eq!(read, expected, "after report, {layout:?}");
     }
 }
 
 /// An unwritten automatic compaction leaves a `finish: "stop"` step with a turned-down call, a
-/// cut-off step, an `overflow: true` compaction after an answer, and an answer whose compaction
-/// was taken back by a staged or committed revert unchanged.
+/// cut-off step, and an answer whose compaction was taken back by a staged or committed revert
+/// unchanged, and matches 1.x even if a synthetic `overflow: true` compaction follows an answer.
 #[test]
 fn an_unwritten_auto_compaction_leaves_a_turned_down_answer_or_reverted_turn_alone() {
     let time = now() - 1000;
-    let auto = json!({"type": "compaction", "auto": true, "overflow": false});
-    let overflow = json!({"type": "compaction", "auto": true, "overflow": true});
 
     // `finish: "stop"` with a turned-down tool call keeps its own Interrupted outcome.
     let (home, main) = imported_home();
@@ -3709,63 +3718,34 @@ fn an_unwritten_auto_compaction_leaves_a_turned_down_answer_or_reverted_turn_alo
         }],
     });
     add_to_2x(&home, &main, "last", "assistant", time + 1, &v2_step);
-    send_part_in_1x(&home, &main, "compact", time + 10, &auto);
-    summarize_in_1x(
-        &home,
-        &main,
-        ("summary", "compact"),
-        time + 11,
-        None,
-        Some("APIError"),
-    );
+    auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
     let read = turns_after_compaction(&home, &main, time, true, Layout::Imported);
     assert_eq!(
         read, "first: interrupted | next: completed",
         "turned-down stop"
     );
 
-    // Cut-off step keeps Interrupted; `overflow: true` after an answer leaves Completed.
-    for (last, part, expected, label) in [
-        (
-            LastStep::CutOff,
-            &auto,
-            "first: interrupted | next: completed",
-            "cut-off",
-        ),
-        (
-            LastStep::Answered,
-            &overflow,
-            "first: completed | next: completed",
-            "overflow after answer",
-        ),
-    ] {
-        let (home, main) = stepped_home(last, Layout::Imported, time);
-        send_part_in_1x(&home, &main, "compact", time + 10, part);
-        summarize_in_1x(
-            &home,
-            &main,
-            ("summary", "compact"),
-            time + 11,
-            None,
-            Some("APIError"),
+    // Cut-off step keeps Interrupted; synthetic `overflow: true` after an answer matches 1.x.
+    let (home, main) = stepped_home(LastStep::CutOff, Layout::Imported, time);
+    auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
+    let read = turns_after_compaction(&home, &main, time, true, Layout::Imported);
+    assert_eq!(read, "first: interrupted | next: completed", "cut-off");
+
+    for layout in [Layout::V1, Layout::Imported] {
+        let (home, main) = stepped_home(LastStep::Answered, layout, time);
+        auto_compaction_in_1x(&home, &main, time + 10, true, Some("APIError"));
+        let read = turns_after_compaction(&home, &main, time, true, layout);
+        assert_eq!(
+            read, "first: failed | next: completed",
+            "overflow after answer, {layout:?}"
         );
-        let read = turns_after_compaction(&home, &main, time, true, Layout::Imported);
-        assert_eq!(read, expected, "{label}");
     }
 
     // Staged and committed reverts starting at `meanwhile` drop the later auto compaction.
     for revert in [Revert::Staged, Revert::Committed] {
         let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
         say_in_both(&home, &main, "meanwhile", time + 2);
-        send_part_in_1x(&home, &main, "compact", time + 10, &auto);
-        summarize_in_1x(
-            &home,
-            &main,
-            ("summary", "compact"),
-            time + 11,
-            None,
-            Some("APIError"),
-        );
+        auto_compaction_in_1x(&home, &main, time + 10, false, Some("APIError"));
         let read = turns_after_revert(&home, &main, "first", "meanwhile", revert, time + 100);
         assert_eq!(
             read,
