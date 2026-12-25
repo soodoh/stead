@@ -421,10 +421,12 @@ struct OnlyInV1 {
 }
 
 /// What 1.x's rows supply for an imported session: per-message metadata, dropped summary steps
-/// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step, and
+/// (asked-compaction summaries, uncompleted automatic summaries after a `tool-calls` step,
 /// unwritten automatic summaries after an answer with no call turned down that no later prompt,
-/// waking report, or asked compaction ended) restored at their original `(created, id)` position,
-/// and the 1.x message index used to read kept asked-compaction summaries.
+/// waking report, or asked compaction ended, and dropped summaries of a later run before its first
+/// step — asked summaries and unwritten automatic summaries) restored at their original
+/// `(created, id)` position, and the 1.x message index used to read kept and restored
+/// asked-compaction summaries.
 #[derive(Default)]
 struct V1History {
     rows: BTreeMap<String, V1Row>,
@@ -980,7 +982,16 @@ impl<'a> Database<'a> {
                             .as_ref()
                             .and_then(|row| Some((row, row.summary.as_ref()?)))
                         {
-                            Some((row, summary)) => imported_summary_body(row, summary),
+                            Some((row, summary)) => match &summary.asked {
+                                Some(asked) => read_asked_summary(
+                                    &messages,
+                                    &imported_v1_messages,
+                                    asked,
+                                    row.ended,
+                                    || imported_summary_body(row, summary),
+                                ),
+                                None => imported_summary_body(row, summary),
+                            },
                             None => {
                                 let mut body = v1_body(data, parts);
                                 if let Body::Assistant(step) = &mut body
@@ -1097,6 +1108,9 @@ impl<'a> Database<'a> {
             /// Whether a prompt at/after `last_step.ended`, or a report there with nothing already
             /// waiting during the step, ended an answer step's run.
             answer_run_ended: bool,
+            /// Whether a prompt or report arrived while `last_step` was `None` (before the first
+            /// step, or after a compaction ended the previous run).
+            waiting_after_run_end: bool,
             /// The compaction request whose dropped summary ended `last_step`, cleared on the next
             /// non-summary step or message awaiting an answer.
             ended_by_dropped_request: Option<&'a str>,
@@ -1110,6 +1124,7 @@ impl<'a> Database<'a> {
                     waiting_after_step_end: false,
                     waiting_before_step_end: false,
                     answer_run_ended: false,
+                    waiting_after_run_end: false,
                     ended_by_dropped_request: None,
                 }
             }
@@ -1120,6 +1135,7 @@ impl<'a> Database<'a> {
                 self.waiting_after_step_end = false;
                 self.waiting_before_step_end = false;
                 self.answer_run_ended = false;
+                self.waiting_after_run_end = false;
                 self.ended_by_dropped_request = None;
             }
             fn mark_summarized_overflow(&mut self) {
@@ -1140,8 +1156,28 @@ impl<'a> Database<'a> {
                             self.answer_run_ended = true;
                         }
                     }
+                } else if self.last_step.is_none() {
+                    self.waiting_after_run_end = true;
                 }
                 self.ended_by_dropped_request = None;
+            }
+            /// Whether a compaction summary belongs to a run started by a message awaiting an
+            /// answer after `last_step` ended (or with no prior step yet), rather than continuing
+            /// `last_step`'s run.
+            fn in_later_run(&self) -> bool {
+                match self.last_step {
+                    None => self.waiting_after_run_end,
+                    Some(last) => {
+                        !(last.kind == StepKind::ToolCalls || last.summarized_overflow)
+                            && match last.kind {
+                                StepKind::Answer if !last.has_turned_down => {
+                                    last.ended.is_some() && self.answer_run_ended
+                                }
+                                StepKind::Answer | StepKind::Other => self.waiting_after_step_end,
+                                StepKind::ToolCalls => false,
+                            }
+                    }
+                }
             }
             fn advance_seen(&mut self, ended: Option<i64>) {
                 if let Some(at) = ended
@@ -1152,6 +1188,7 @@ impl<'a> Database<'a> {
             }
             fn end_run(&mut self, dropped_request: Option<&'a str>) {
                 self.last_step = None;
+                self.waiting_after_run_end = false;
                 self.ended_by_dropped_request = dropped_request;
             }
         }
@@ -1316,13 +1353,15 @@ impl<'a> Database<'a> {
 
         // Mirror `open_turn_at_compaction` for steps whose run goes on after their tool calls, and
         // for asked summaries after a summarized overflow compaction. 2.6.7 drops only the
-        // first summary whose `parentID` is a compaction request; when such a dropped
-        // asked-compaction summary ends the run, an automatic compaction's summary after a
-        // `tool-calls` step has no `time.completed`, or an automatic compaction's summary after an
+        // first summary whose `parentID` is a compaction request; restore it as a synthetic
+        // `MessageRow` at its original `(created, id)` position when such a dropped
+        // asked-compaction summary ends the run, when an automatic compaction's summary after a
+        // `tool-calls` step has no `time.completed`, when an automatic compaction's summary after an
         // answer (with no call turned down and no later prompt, waking report, or asked compaction
-        // ending its run) wrote no summary, restore it as a synthetic `MessageRow` at its original
-        // `(created, id)` position. Every other summary stays in `session_message`, records its
-        // `V1Summary` metadata, and carries an `AskedSummaryOutcome` when applicable.
+        // ending its run) wrote no summary, or when a later run runs an asked compaction or an
+        // unwritten automatic compaction before its first step. Every other summary stays in
+        // `session_message`, records its `V1Summary` metadata, and carries an `AskedSummaryOutcome`
+        // when applicable.
         let mut after_step = BTreeMap::new();
         let mut asked_summaries = BTreeMap::new();
         let mut summaries = BTreeMap::new();
@@ -1369,6 +1408,19 @@ impl<'a> Database<'a> {
                 );
                 if let Some((parent, asked)) = message.summary_parent.as_deref().zip(asked) {
                     let is_kept = kept.contains(&message.id);
+                    if tracker.in_later_run() {
+                        if !is_kept {
+                            dropped_summaries.push(message.as_dropped_row());
+                        }
+                        let ended_turn = stops_at
+                            .is_some_and(|at| !went_on_to_answer(&v1_messages, index, parent, at))
+                            || !wrote_summary;
+                        if ended_turn {
+                            tracker
+                                .end_run((!is_kept && message.ended.is_some()).then_some(parent));
+                        }
+                        continue;
+                    }
                     let Some(last) = tracker.last_step else {
                         if is_kept && tracker.ended_by_dropped_request == Some(parent) {
                             asked_summaries
@@ -1397,7 +1449,12 @@ impl<'a> Database<'a> {
                                 })
                             };
                             if ended_turn {
-                                tracker.end_run(None);
+                                if !is_kept {
+                                    dropped_summaries.push(message.as_dropped_row());
+                                }
+                                tracker.end_run(
+                                    (!is_kept && message.ended.is_some()).then_some(parent),
+                                );
                             }
                         }
                         continue;
@@ -1476,6 +1533,21 @@ impl<'a> Database<'a> {
                     .as_deref()
                     .and_then(|parent| auto_requests.get(parent))
                 {
+                    if tracker.in_later_run() {
+                        let is_overflow_for_last = overflow
+                            && tracker
+                                .last_step
+                                .is_some_and(|last| last.ended_without_a_reason);
+                        if !is_overflow_for_last {
+                            if !wrote_summary {
+                                if !kept.contains(&message.id) {
+                                    dropped_summaries.push(message.as_dropped_row());
+                                }
+                                tracker.end_run(None);
+                            }
+                            continue;
+                        }
+                    }
                     let Some(last) = tracker.last_step else {
                         continue;
                     };

@@ -3670,9 +3670,116 @@ fn an_imported_auto_compaction_that_wrote_no_summary_after_an_answer_matches_1x(
     }
 }
 
+/// An imported prompt whose run stopped in an automatic compaction before its first step keeps
+/// that compaction's outcome and error instead of merging with the next prompt's Turn, matching 1.x,
+/// unless a staged or committed revert took the prompt or compaction back.
+#[test]
+fn an_imported_prompt_whose_run_stopped_in_its_own_compaction_matches_1x() {
+    let time = now() - 1000;
+    let cases = [
+        ("MessageAbortedError", TurnOutcome::Interrupted),
+        (
+            "APIError",
+            TurnOutcome::Failed {
+                error: "Overloaded".to_owned(),
+            },
+        ),
+    ];
+    for (error, expected_outcome) in cases {
+        for layout in [Layout::V1, Layout::Imported] {
+            let (home, main) = stepped_home(LastStep::Answered, layout, time);
+            say(&home, &main, "second", time + 70, layout);
+            send_part_in_1x(
+                &home,
+                &main,
+                "compact",
+                time + 80,
+                &json!({"type": "compaction", "auto": true}),
+            );
+            summarize_in_1x(
+                &home,
+                &main,
+                ("summary", "compact"),
+                time + 81,
+                None,
+                Some(error),
+            );
+            say(&home, &main, "third", time + 200, layout);
+            answer(&home, &main, "answer", time + 201, layout);
+            if layout == Layout::V1 {
+                set_1x_updated(&home, time);
+            }
+            let events = check_session(&home.reader(), &main);
+            let from = events
+                .iter()
+                .position(|told| {
+                    told.event.anchor == Some(Anchor::opencode_message_id("msg_first"))
+                })
+                .unwrap();
+            let tail = &events[from..];
+            assert_eq!(
+                prompts_by_turn(tail),
+                [vec!["first"], vec!["second"], vec!["third"]],
+                "{error}, {layout:?}"
+            );
+            assert_eq!(
+                outcomes(tail),
+                [
+                    TurnOutcome::Completed,
+                    expected_outcome.clone(),
+                    TurnOutcome::Completed,
+                ],
+                "{error}, {layout:?}"
+            );
+        }
+    }
+
+    // Staged and committed reverts starting at `second` drop `second` and its auto compaction.
+    for revert in [Revert::Staged, Revert::Committed] {
+        let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
+        say_in_both(&home, &main, "second", time + 70);
+        unwritten_auto_compaction(
+            &home,
+            &main,
+            time + 80,
+            false,
+            Some("APIError"),
+            Layout::Imported,
+        );
+        let read = turns_after_revert(&home, &main, "first", "second", revert, time + 200);
+        assert_eq!(
+            read,
+            with_the_next_turn("first: completed", revert),
+            "{revert:?}"
+        );
+    }
+
+    // A staged revert starting at the compaction request drops the compaction while keeping
+    // `second`.
+    let (home, main) = stepped_home(LastStep::Answered, Layout::Imported, time);
+    say_in_both(&home, &main, "second", time + 70);
+    unwritten_auto_compaction(
+        &home,
+        &main,
+        time + 80,
+        false,
+        Some("APIError"),
+        Layout::Imported,
+    );
+    home.execute(&format!(
+        "UPDATE session_v2 SET revert = '{{\"messageID\":\"msg_compact\"}}' WHERE id = '{main}'"
+    ));
+    let events = check_session(&home.reader(), &main);
+    assert_eq!(
+        turns_from(&events, "first"),
+        "first: completed | second: open",
+        "staged revert at compact"
+    );
+}
+
 /// A prompt sent while an answer was still being written stays in its Turn and ends with an
 /// unwritten automatic compaction after the answer, while a prompt or report sent after the answer
-/// ended keeps `first` Completed (leaving the compaction to the later run, #612).
+/// ended starts its own Turn and ends with that compaction, matching 1.x.
 #[test]
 fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
     for layout in [Layout::V1, Layout::Imported] {
@@ -3693,13 +3800,10 @@ fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
             set_1x_updated(&home, time);
         }
         let read = turns_from(&check_session(&home.reader(), &main), "first");
-        let expected = if layout == Layout::V1 {
-            "first: completed | second: failed"
-        } else {
-            // #612 covers restoring the compaction for `second`.
-            "first: completed | second: open"
-        };
-        assert_eq!(read, expected, "after prompt, {layout:?}");
+        assert_eq!(
+            read, "first: completed | second: failed",
+            "after prompt, {layout:?}"
+        );
 
         let (home, main) = stepped_home(LastStep::Answered, layout, time);
         report(&home, &main, "report", time + STEP_ENDED, layout);
@@ -3708,13 +3812,10 @@ fn a_prompt_sent_during_an_answer_shares_its_failed_compaction_turn() {
             set_1x_updated(&home, time);
         }
         let read = turns_from(&check_session(&home.reader(), &main), "first");
-        let expected = if layout == Layout::V1 {
-            "first: completed | -: failed"
-        } else {
-            // #612 covers restoring the compaction for the later run.
-            "first: completed"
-        };
-        assert_eq!(read, expected, "after report, {layout:?}");
+        assert_eq!(
+            read, "first: completed | -: failed",
+            "after report, {layout:?}"
+        );
     }
 }
 
@@ -3778,12 +3879,10 @@ fn a_post_answer_report_after_an_in_step_message_keeps_the_failed_compaction_tur
             set_1x_updated(&home, time);
         }
         let read = turns_from(&check_session(&home.reader(), &main), "first");
-        let expected = if layout == Layout::V1 {
-            "first meanwhile: completed | second: failed"
-        } else {
-            "first meanwhile: completed | second: open"
-        };
-        assert_eq!(read, expected, "prompt after report, {layout:?}");
+        assert_eq!(
+            read, "first meanwhile: completed | second: failed",
+            "prompt after report, {layout:?}"
+        );
     }
 }
 
@@ -3832,12 +3931,7 @@ fn an_asked_compaction_ending_an_answer_run_keeps_later_auto_compaction_off_turn
                 report(&home, &main, "report", time + 8, layout);
                 unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
                 let read = turns_after_compaction(&home, &main, time, true, layout);
-                let expected = if layout == Layout::V1 {
-                    format!("{turn1}: completed | -: failed | next: completed")
-                } else {
-                    // #612 covers restoring the later run's compaction.
-                    format!("{turn1}: completed | next: completed")
-                };
+                let expected = format!("{turn1}: completed | -: failed | next: completed");
                 assert_eq!(read, expected, "case 1 {first_wait:?}, {kind}, {layout:?}");
             }
         }
@@ -3864,13 +3958,8 @@ fn an_asked_compaction_ending_an_answer_run_keeps_later_auto_compaction_off_turn
                 report(&home, &main, "report", time + 8, layout);
                 unwritten_auto_compaction(&home, &main, time + 10, false, auto_error, layout);
                 let read = turns_after_compaction(&home, &main, time, true, layout);
-                let expected = if layout == Layout::V1 {
-                    "first meanwhile: completed | -: interrupted | next: completed"
-                } else {
-                    "first meanwhile: completed | next: completed"
-                };
                 assert_eq!(
-                    read, expected,
+                    read, "first meanwhile: completed | -: interrupted | next: completed",
                     "case 1 {asked_kind} + auto {auto_kind}, {layout:?}"
                 );
             }
@@ -3892,12 +3981,10 @@ fn an_asked_compaction_ending_an_answer_run_keeps_later_auto_compaction_off_turn
         report(&home, &main, "report", old + 8, layout);
         unended_compaction_in_1x(&home, &main, ("compact", "summary"), old + 10, true);
         let read = turns_after_compaction(&home, &main, old, true, layout);
-        let expected = if layout == Layout::V1 {
-            "first meanwhile: completed | -: interrupted | next: completed"
-        } else {
-            "first meanwhile: completed | next: completed"
-        };
-        assert_eq!(read, expected, "case 1 written + auto died, {layout:?}");
+        assert_eq!(
+            read, "first meanwhile: completed | -: interrupted | next: completed",
+            "case 1 written + auto died, {layout:?}"
+        );
     }
 
     // Case 2: [Answer(1..E), in-step waiting(< E), Report(>= E), /compact + dropped summary,
@@ -3961,11 +4048,7 @@ fn an_asked_compaction_ending_an_answer_run_keeps_later_auto_compaction_off_turn
                 report(&home, &main, "report2", time + 8, layout);
                 unwritten_auto_compaction(&home, &main, time + 10, false, Some("APIError"), layout);
                 let read = turns_after_compaction(&home, &main, time, true, layout);
-                let expected = if layout == Layout::V1 {
-                    format!("{turn1}: {v1_turn1_outcome} | -: failed | next: completed")
-                } else {
-                    format!("{turn1}: completed | next: completed")
-                };
+                let expected = format!("{turn1}: {v1_turn1_outcome} | -: failed | next: completed");
                 assert_eq!(read, expected, "case 2 {kind} {first_wait:?}, {layout:?}");
             }
         }
@@ -9941,28 +10024,27 @@ const COMPACTION_BOUNDARIES: &[(
         (Answered, User, After, Died, After::Unanswered, Right("first: completed | next: open", Idle), Same),
         (Answered, User, After, Died, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
 
-        // Answered + User + BeforeNextStep: `/compact` sent after `second` before any step. The import
-        // loses how the compaction ended for the same reason as when opencode asked for it (#612).
-        (Answered, User, BeforeNextStep, Written, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Written, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Written, After::Answered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Aborted, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Aborted, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Aborted, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Failed, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Failed, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Failed, After::RedoneOnly, Right("first: completed | second: failed | next: interrupted", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, TooLarge, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, TooLarge, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, TooLarge, After::Answered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, CutOff, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, CutOff, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, CutOff, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
+        // Answered + User + BeforeNextStep: `/compact` sent after `second` before any step.
+        (Answered, User, BeforeNextStep, Written, After::Nothing, Right("first: completed | second: interrupted", Idle), Same),
+        (Answered, User, BeforeNextStep, Written, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), Same),
+        (Answered, User, BeforeNextStep, Written, After::Answered, Right("first: completed | second: interrupted | next: completed", Idle), Same),
+        (Answered, User, BeforeNextStep, Aborted, After::Nothing, Right("first: completed | second: interrupted", Idle), Same),
+        (Answered, User, BeforeNextStep, Aborted, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), Same),
+        (Answered, User, BeforeNextStep, Aborted, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), Same),
+        (Answered, User, BeforeNextStep, Failed, After::Nothing, Right("first: completed | second: failed", Idle), Same),
+        (Answered, User, BeforeNextStep, Failed, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), Same),
+        (Answered, User, BeforeNextStep, Failed, After::RedoneOnly, Right("first: completed | second: failed | next: interrupted", Idle), Same),
+        (Answered, User, BeforeNextStep, TooLarge, After::Nothing, Right("first: completed | second: failed", Idle), Same),
+        (Answered, User, BeforeNextStep, TooLarge, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), Same),
+        (Answered, User, BeforeNextStep, TooLarge, After::Answered, Right("first: completed | second: failed | next: completed", Idle), Same),
+        (Answered, User, BeforeNextStep, CutOff, After::Nothing, Right("first: completed | second: interrupted", Idle), Same),
+        (Answered, User, BeforeNextStep, CutOff, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), Same),
+        (Answered, User, BeforeNextStep, CutOff, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), Same),
         (Answered, User, BeforeNextStep, Running, After::Nothing, Right("first: completed | second: open", Listed::Written), Impossible(NOT_RUNNING)),
         (Answered, User, BeforeNextStep, Running, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Impossible(NOT_RUNNING)),
         (Answered, User, BeforeNextStep, Died, After::Nothing, Right("first: completed | second: open", Idle), Same),
-        (Answered, User, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
-        (Answered, User, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), Same),
+        (Answered, User, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), Same),
 
         // Answered + Opencode + After: answer's tokens overflowed, so opencode compacts in Turn 1.
         // opencode then tells the model to go on, and the same run answers that and `next`. If
@@ -9997,27 +10079,27 @@ const COMPACTION_BOUNDARIES: &[(
         (Answered, Opencode, BeforeNextStep, Written, After::Nothing, Right("first: completed | second: open", Listed::Written), Same),
         (Answered, Opencode, BeforeNextStep, Written, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Same),
         (Answered, Opencode, BeforeNextStep, Written, After::Answered, Right("first: completed | second next: completed", Idle), Same),
-        (Answered, Opencode, BeforeNextStep, Aborted, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Aborted, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Failed, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Failed, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, TooLarge, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, TooLarge, After::Answered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, CutOff, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, CutOff, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::Nothing, Right("first: completed | second: interrupted", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Failed, After::Nothing, Right("first: completed | second: failed", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Failed, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Right("first: completed | second: failed | next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Right("first: completed | second: failed | next: completed", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Nothing, Right("first: completed | second: failed", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Answered, Right("first: completed | second: failed | next: completed", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::Nothing, Right("first: completed | second: interrupted", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), Same),
         (Answered, Opencode, BeforeNextStep, Running, After::Nothing, Right("first: completed | second: open", Listed::Written), Impossible(NOT_RUNNING)),
         (Answered, Opencode, BeforeNextStep, Running, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Impossible(NOT_RUNNING)),
         (Answered, Opencode, BeforeNextStep, Died, After::Nothing, Right("first: completed | second: open", Idle), Same),
-        (Answered, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), Same),
 
         // CalledTool + User + During: `/compact` sent while tool call ran cuts short and ends Turn 1.
         (CalledTool, User, During, Written, After::Nothing, Right("first: completed", Idle), Same),
