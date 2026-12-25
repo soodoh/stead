@@ -192,12 +192,8 @@ fn read(
         if is_taken_back(child, reverted_from) {
             continue;
         }
-        let messages = match database.messages(child) {
-            Ok(messages) => messages,
-            // It is flagged itself, and the session that started it still reads.
-            Err(ReaderError::Flagged(_)) => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        // A flagged child is flagged itself, and the session that started it still reads.
+        let messages = ok_unless_flagged(database.messages(child), Vec::new())?;
         subagents.push(SessionMessages {
             session: child,
             being_written: is_being_written(child, &messages, now),
@@ -235,6 +231,14 @@ fn read(
         .collect())
 }
 
+fn ok_unless_flagged<T>(result: Result<T, ReaderError>, fallback: T) -> Result<T, ReaderError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(ReaderError::Flagged(_)) => Ok(fallback),
+        Err(error) => Err(error),
+    }
+}
+
 /// Loads the 1.x Subagents nested under `direct` (grandchildren and deeper), skipping any taken
 /// back by a staged revert on their parent and any that fail to decode.
 fn nested_subagents<'a>(
@@ -253,12 +257,8 @@ fn nested_subagents<'a>(
         .chain(direct.iter().map(|child| child.session.id.as_str()))
         .collect();
     while let Some(parent) = pending.pop() {
-        let reverted_from = match reverted_from(database, parent) {
-            Ok(from) => from,
-            // It is flagged itself, and the session above it still reads.
-            Err(ReaderError::Flagged(_)) => None,
-            Err(error) => return Err(error),
-        };
+        // A flagged parent or child is flagged itself, and the session above it still reads.
+        let reverted_from = ok_unless_flagged(reverted_from(database, parent), None)?;
         for &child in children.get(parent.id.as_str()).into_iter().flatten() {
             if !child.is_v1
                 || is_taken_back(child, reverted_from)
@@ -266,12 +266,7 @@ fn nested_subagents<'a>(
             {
                 continue;
             }
-            let messages = match database.messages(child) {
-                Ok(messages) => messages,
-                // It is flagged itself, and the session above it still reads.
-                Err(ReaderError::Flagged(_)) => Vec::new(),
-                Err(error) => return Err(error),
-            };
+            let messages = ok_unless_flagged(database.messages(child), Vec::new())?;
             if !messages.is_empty() {
                 pending.push(child);
             }

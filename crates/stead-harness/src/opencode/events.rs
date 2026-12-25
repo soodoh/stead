@@ -286,12 +286,16 @@ struct LastActivity {
 }
 
 impl LastActivity {
+    fn record_max(slot: &mut Option<i64>, at: i64) {
+        *slot = Some(slot.map_or(at, |cur| cur.max(at)));
+    }
+
     fn record_created(&mut self, at: i64) {
-        self.created = Some(self.created.map_or(at, |cur| cur.max(at)));
+        Self::record_max(&mut self.created, at);
     }
 
     fn record_updated(&mut self, at: i64) {
-        self.updated = Some(self.updated.map_or(at, |cur| cur.max(at)));
+        Self::record_max(&mut self.updated, at);
     }
 
     fn merge(&mut self, other: Self) {
@@ -312,140 +316,133 @@ impl LastActivity {
     }
 }
 
-/// Subagent work started by running, waited-for `task` calls in `parts`, bounded by `upper_bound`.
-fn parts_subagent_activity<'a>(
-    parts: &[Part],
-    upper_bound: Option<i64>,
-    subagent_messages: &BTreeMap<&'a str, &'a [Message]>,
-    seen: &mut BTreeSet<&'a str>,
-) -> LastActivity {
-    let mut activity = LastActivity::default();
-    for part in parts {
-        let Part::Tool(tool) = part else {
-            continue;
-        };
-        let Some(child) = tool.child.as_ref().filter(|child| child.waited_for) else {
-            continue;
-        };
-        if !matches!(tool.state, ToolState::Open) {
-            continue;
-        }
-        let Some(call_start) = tool.started else {
-            continue;
-        };
-        let Some((&id, &messages)) = subagent_messages.get_key_value(child.id.as_str()) else {
-            continue;
-        };
-        if !seen.insert(id) {
-            continue;
-        }
-        let expected_prompt = tool.input["prompt"].as_str();
-        activity.merge(call_activity(
-            messages,
-            call_start,
-            expected_prompt,
-            upper_bound,
-            subagent_messages,
-            seen,
-        ));
-        seen.remove(id);
-    }
-    activity
+/// Traversal state for walking running, waited-for `task` calls in 1.x Subagent sessions.
+struct SubagentWalk<'a> {
+    messages: &'a BTreeMap<&'a str, &'a [Message]>,
+    seen: BTreeSet<&'a str>,
 }
 
-/// Work in one Subagent session that belongs to a single `task` call started at `call_start`,
-/// bounded by `upper_bound` (and any message in this session that starts another run).
-fn call_activity<'a>(
-    messages: &'a [Message],
-    call_start: i64,
-    expected_prompt: Option<&str>,
-    upper_bound: Option<i64>,
-    subagent_messages: &BTreeMap<&'a str, &'a [Message]>,
-    seen: &mut BTreeSet<&'a str>,
-) -> LastActivity {
-    let start = messages.partition_point(|message| message.created < call_start);
-    let mut end = messages.len();
-    let mut bound = upper_bound;
-    let mut seen_call_prompt = false;
-    let mut seen_step = false;
-    for (offset, message) in messages[start..].iter().enumerate() {
-        if upper_bound.is_some_and(|at| message.created >= at) {
-            end = start + offset;
-            break;
+impl<'a> SubagentWalk<'a> {
+    fn new(root: &'a str, messages: &'a BTreeMap<&'a str, &'a [Message]>) -> Self {
+        Self {
+            messages,
+            seen: BTreeSet::from([root]),
         }
-        match &message.body {
-            Body::User(blocks) => {
-                let matches_prompt = !seen_call_prompt
-                    && !seen_step
-                    && expected_prompt.is_some_and(|prompt| {
-                        blocks.iter().find_map(|block| match block {
-                            ContentBlock::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        }) == Some(prompt)
-                    });
-                if matches_prompt {
+    }
+
+    /// Subagent work started by running, waited-for `task` calls in `parts`, bounded by
+    /// `upper_bound`.
+    fn parts_activity(&mut self, parts: &[Part], upper_bound: Option<i64>) -> LastActivity {
+        let mut activity = LastActivity::default();
+        for part in parts {
+            let Part::Tool(tool) = part else {
+                continue;
+            };
+            let Some(child) = tool.child.as_ref().filter(|child| child.waited_for) else {
+                continue;
+            };
+            if !matches!(tool.state, ToolState::Open) {
+                continue;
+            }
+            let Some(call_start) = tool.started else {
+                continue;
+            };
+            let Some((&id, &messages)) = self.messages.get_key_value(child.id.as_str()) else {
+                continue;
+            };
+            if !self.seen.insert(id) {
+                continue;
+            }
+            let expected_prompt = tool.input["prompt"].as_str();
+            activity.merge(self.call_activity(messages, call_start, expected_prompt, upper_bound));
+            self.seen.remove(id);
+        }
+        activity
+    }
+
+    /// Work in one Subagent session that belongs to a single `task` call started at `call_start`,
+    /// bounded by `upper_bound` (and any message in this session that starts another run).
+    fn call_activity(
+        &mut self,
+        messages: &'a [Message],
+        call_start: i64,
+        expected_prompt: Option<&str>,
+        upper_bound: Option<i64>,
+    ) -> LastActivity {
+        let start = messages.partition_point(|message| message.created < call_start);
+        let mut end = messages.len();
+        let mut bound = upper_bound;
+        let mut seen_call_prompt = false;
+        let mut seen_step = false;
+        for (offset, message) in messages[start..].iter().enumerate() {
+            if upper_bound.is_some_and(|at| message.created >= at) {
+                end = start + offset;
+                break;
+            }
+            match &message.body {
+                Body::User(blocks)
+                    if !seen_call_prompt
+                        && !seen_step
+                        && expected_prompt.is_some_and(|prompt| {
+                            blocks.iter().find_map(|block| match block {
+                                ContentBlock::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            }) == Some(prompt)
+                        }) =>
+                {
                     seen_call_prompt = true;
-                } else {
+                }
+                Body::User(_) | Body::Subtask | Body::Shell(_) | Body::CompactionEnd { .. } => {
                     end = start + offset;
                     bound = Some(bound.map_or(message.created, |cur| cur.min(message.created)));
                     break;
                 }
-            }
-            Body::Subtask | Body::Shell(_) | Body::CompactionEnd { .. } => {
-                end = start + offset;
-                bound = Some(bound.map_or(message.created, |cur| cur.min(message.created)));
-                break;
-            }
-            Body::Assistant(_) => {
-                seen_step = true;
-            }
-            Body::OverflowCompaction
-            | Body::SummaryInRun { .. }
-            | Body::Report
-            | Body::Quiet
-            | Body::ModelSwitched { .. }
-            | Body::Idle(_)
-            | Body::Unknown { .. } => {}
-        }
-    }
-    let run = &messages[start..end];
-    let mut activity = LastActivity::default();
-    for (index, message) in run.iter().enumerate() {
-        let counts = matches!(
-            message.body,
-            Body::User(_)
-                | Body::Assistant(_)
-                | Body::OverflowCompaction
+                Body::Assistant(_) => {
+                    seen_step = true;
+                }
+                Body::OverflowCompaction
                 | Body::SummaryInRun { .. }
                 | Body::Report
-        );
-        if !counts {
-            continue;
+                | Body::Quiet
+                | Body::ModelSwitched { .. }
+                | Body::Idle(_)
+                | Body::Unknown { .. } => {}
+            }
         }
-        let next_step = run[index + 1..]
-            .iter()
-            .find(|later| matches!(later.body, Body::Assistant(_) | Body::CompactionEnd { .. }))
-            .map(|later| later.created);
-        let step_bound = match (bound, next_step) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        activity.record_created(message.created);
-        if step_bound.is_none_or(|at| message.updated <= at) {
-            activity.record_updated(message.updated);
+        let run = &messages[start..end];
+        let mut activity = LastActivity::default();
+        for (index, message) in run.iter().enumerate() {
+            let counts = matches!(
+                message.body,
+                Body::User(_)
+                    | Body::Assistant(_)
+                    | Body::OverflowCompaction
+                    | Body::SummaryInRun { .. }
+                    | Body::Report
+            );
+            if !counts {
+                continue;
+            }
+            let next_step = run[index + 1..]
+                .iter()
+                .find(|later| matches!(later.body, Body::Assistant(_) | Body::CompactionEnd { .. }))
+                .map(|later| later.created);
+            let step_bound = match (bound, next_step) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            activity.record_created(message.created);
+            if step_bound.is_none_or(|at| message.updated <= at) {
+                activity.record_updated(message.updated);
+            }
+            if let Body::Assistant(step) = &message.body
+                && step.completed_at.is_none()
+            {
+                activity.merge(self.parts_activity(&step.parts, step_bound));
+            }
         }
-        if let Body::Assistant(step) = &message.body
-            && step.completed_at.is_none()
-        {
-            activity.merge(parts_subagent_activity(
-                &step.parts,
-                step_bound,
-                subagent_messages,
-                seen,
-            ));
-        }
+        activity
     }
-    activity
 }
 
 /// The Subagents that tool calls named, each with when the last such call showed it to be over.
@@ -669,13 +666,9 @@ impl Teller<'_> {
                         last_step_activity.record_updated(updated);
                     }
                     if self.source.session.is_v1 && self.is_abandoned(step, next_step) {
-                        let mut seen = BTreeSet::from([self.source.session.id.as_str()]);
-                        last_step_activity.merge(parts_subagent_activity(
-                            &step.parts,
-                            next_step,
-                            self.subagent_messages,
-                            &mut seen,
-                        ));
+                        let mut walk =
+                            SubagentWalk::new(&self.source.session.id, self.subagent_messages);
+                        last_step_activity.merge(walk.parts_activity(&step.parts, next_step));
                     }
                     for (number, part) in step.parts.iter().enumerate() {
                         match part {

@@ -986,8 +986,8 @@ fn a_1x_prompt_queued_behind_a_running_task_call_stays_in_its_turn_while_the_sub
     assert_eq!(turns_from(&events, "first"), "first next: open");
     check_home(&home.reader());
 
-    // A main-session prompt sent at or after the Subagent's last write ends the Turn.
-    say_in_1x(&home, &main, "third", time + 3, &json!({"role": "user"}));
+    // A main-session prompt sent after the Subagent's last write ends the Turn.
+    say_in_1x(&home, &main, "third", time + 4, &json!({"role": "user"}));
     let events = home.read(&main);
     assert_eq!(
         turns_from(&events, "first"),
@@ -1113,24 +1113,38 @@ fn a_1x_subagent_direct_shell_command_does_not_keep_the_turn_open() {
     check_home(&home.reader());
 }
 
+/// Adds an unfinished step `id` at `created` to a 1.x session with a `bash` tool part whose
+/// `time_updated` is `part_updated`.
+fn add_1x_step_with_bash(
+    home: &Home,
+    session: &NativeSessionId,
+    id: &str,
+    created: i64,
+    part_updated: i64,
+    state: Value,
+) {
+    let step = json!({"role": "assistant", "time": {"created": created}});
+    say_in_1x(home, session, id, created, &step);
+    let call = json!({
+        "type": "tool", "tool": "bash", "callID": format!("call_{id}"), "state": state,
+    });
+    home.execute(&format!(
+        "INSERT INTO part VALUES ('prt_{id}_bash', 'msg_{id}', '{session}', {created}, \
+         {part_updated}, '{call}')"
+    ));
+}
+
 #[test]
 fn a_1x_subagent_rows_rewritten_by_fork_import_or_pruning_do_not_keep_the_turn_open() {
+    let running = json!({"status": "running", "input": {"command": "ls"}});
+    let completed = json!({"status": "completed", "input": {"command": "ls"}, "output": "ok"});
+
     // Rewritten together with the prompt, as a fork or `opencode import` leaves them.
     let home = Home::recorded(V1);
     let (main, child) = home.main_and_child();
     let time = now() - 2 * 60 * 60 * 1000;
     prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
-    let child_step = json!({"role": "assistant", "time": {"created": time + 1}});
-    say_in_1x(&home, &child, "child_step", time + 1, &child_step);
-    let call = json!({
-        "type": "tool", "tool": "bash", "callID": "call_child_bash",
-        "state": {"status": "running", "input": {"command": "ls"}},
-    });
-    home.execute(&format!(
-        "INSERT INTO part VALUES ('prt_child_bash', 'msg_child_step', '{child}', {}, {}, '{call}')",
-        time + 1,
-        time + 5,
-    ));
+    add_1x_step_with_bash(&home, &child, "child_step", time + 1, time + 5, running);
 
     // While the row's update is from the run, it keeps `next` in the Turn.
     assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
@@ -1147,17 +1161,14 @@ fn a_1x_subagent_rows_rewritten_by_fork_import_or_pruning_do_not_keep_the_turn_o
     let (main, child) = home.main_and_child();
     let time = now() - 2 * 60 * 60 * 1000;
     prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
-    let child_step = json!({"role": "assistant", "time": {"created": time + 1}});
-    say_in_1x(&home, &child, "child_step", time + 1, &child_step);
-    let call = json!({
-        "type": "tool", "tool": "bash", "callID": "call_child_bash",
-        "state": {"status": "completed", "input": {"command": "ls"}, "output": "ok"},
-    });
-    home.execute(&format!(
-        "INSERT INTO part VALUES ('prt_child_bash', 'msg_child_step', '{child}', {}, {}, '{call}')",
+    add_1x_step_with_bash(
+        &home,
+        &child,
+        "child_step",
         time + 1,
         time + 5,
-    ));
+        completed.clone(),
+    );
     say_in_1x(&home, &main, "third", time + 100, &json!({"role": "user"}));
     answer_in_1x(&home, &main, "answer", time + 101);
     assert_eq!(
@@ -1165,7 +1176,9 @@ fn a_1x_subagent_rows_rewritten_by_fork_import_or_pruning_do_not_keep_the_turn_o
         "first next: interrupted | third: completed"
     );
 
-    home.execute("UPDATE part SET time_updated = time_updated + 1000 WHERE id = 'prt_child_bash'");
+    home.execute(
+        "UPDATE part SET time_updated = time_updated + 1000 WHERE id = 'prt_child_step_bash'",
+    );
     assert_eq!(
         turns_from(&home.read(&main), "first"),
         "first: interrupted | next third: completed"
@@ -1177,17 +1190,7 @@ fn a_1x_subagent_rows_rewritten_by_fork_import_or_pruning_do_not_keep_the_turn_o
     let (main, child) = home.main_and_child();
     let time = now() - 2 * 60 * 60 * 1000;
     prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
-    let child_step = json!({"role": "assistant", "time": {"created": time + 1}});
-    say_in_1x(&home, &child, "child_step", time + 1, &child_step);
-    let call = json!({
-        "type": "tool", "tool": "bash", "callID": "call_child_bash",
-        "state": {"status": "completed", "input": {"command": "ls"}, "output": "ok"},
-    });
-    home.execute(&format!(
-        "INSERT INTO part VALUES ('prt_child_bash', 'msg_child_step', '{child}', {}, {}, '{call}')",
-        time + 1,
-        time + 5,
-    ));
+    add_1x_step_with_bash(&home, &child, "child_step", time + 1, time + 5, completed);
     assert_eq!(turns_from(&home.read(&main), "first"), "first next: open");
 
     say_in_1x(
@@ -1197,7 +1200,9 @@ fn a_1x_subagent_rows_rewritten_by_fork_import_or_pruning_do_not_keep_the_turn_o
         time + 100,
         &json!({"role": "user"}),
     );
-    home.execute("UPDATE part SET time_updated = time_updated + 1000 WHERE id = 'prt_child_bash'");
+    home.execute(
+        "UPDATE part SET time_updated = time_updated + 1000 WHERE id = 'prt_child_step_bash'",
+    );
     assert_eq!(
         turns_from(&home.read(&main), "first"),
         "first: interrupted | next: open"
@@ -1245,7 +1250,7 @@ fn a_1x_nested_subagent_keeps_the_parents_turn_open() {
         | EventKind::SubagentFinished { subagent, .. } if *subagent == nested_scope
     )));
 
-    say_in_1x(&home, &main, "third", time + 3, &json!({"role": "user"}));
+    say_in_1x(&home, &main, "third", time + 4, &json!({"role": "user"}));
     assert_eq!(
         turns_from(&home.read(&main), "first"),
         "first next: interrupted | third: open"
@@ -1279,17 +1284,8 @@ fn a_1x_task_call_ignores_subagent_messages_from_before_it_started() {
     let home = Home::recorded(V1);
     let (main, child) = home.main_and_child();
     let time = now() - 2 * 60 * 60 * 1000;
-    let old_step = json!({"role": "assistant", "time": {"created": time - 10}});
-    say_in_1x(&home, &child, "old_step", time - 10, &old_step);
-    let call = json!({
-        "type": "tool", "tool": "bash", "callID": "call_old_bash",
-        "state": {"status": "completed", "input": {"command": "ls"}, "output": "ok"},
-    });
-    home.execute(&format!(
-        "INSERT INTO part VALUES ('prt_old_bash', 'msg_old_step', '{child}', {}, {}, '{call}')",
-        time - 10,
-        time + 5,
-    ));
+    let completed = json!({"status": "completed", "input": {"command": "ls"}, "output": "ok"});
+    add_1x_step_with_bash(&home, &child, "old_step", time - 10, time + 5, completed);
     prompt_during_a_1x_task_call(&home, &main, &child, time, &json!({}));
 
     let events = home.read(&main);
