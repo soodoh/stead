@@ -1174,7 +1174,9 @@ fn ended_terminal_keeps_last_screen_and_restarts_cleanly() {
     let (client, _) = home.connect();
     let index_sub = client.subscribe_environment_index();
 
-    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    // The View is on a client of its own, because `outcome` drops the events before the answer.
+    let (viewer, _) = home.connect();
+    let mut view = ViewMirror::attach(&viewer, &terminal.id, size(80, 24));
     assert!(
         view.text().contains("hello-run-1"),
         "expected last screen after Steady restart, got:\n{}",
@@ -1195,7 +1197,7 @@ fn ended_terminal_keeps_last_screen_and_restarts_cleanly() {
     );
 
     // Attached View receives a TerminalResync for the fresh process and sees run 2.
-    view.until(&client, "resynced run-2 output", |v| {
+    view.until(&viewer, "resynced run-2 output", |v| {
         !v.resyncs.is_empty() && v.text().contains("hello-run-2")
     });
     assert!(
@@ -1223,8 +1225,8 @@ fn ended_terminal_keeps_last_screen_and_restarts_cleanly() {
     );
     assert_eq!(fs::read_to_string(&run_file).unwrap().trim(), "2");
 
-    client.terminal_input(view.sub, b"alive\n");
-    view.until(&client, "run 2 interactive", |v| {
+    viewer.terminal_input(view.sub, b"alive\n");
+    view.until(&viewer, "run 2 interactive", |v| {
         v.text().contains("r2:alive")
     });
 
@@ -1954,7 +1956,9 @@ fn a_terminal_whose_holder_died_restarts_at_the_size_of_its_view() {
         .terminals()
         .spawn(command(&project_id, &repo, "stty size; sleep 60"))
         .unwrap();
-    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    // The View is on a client of its own, because `outcome` drops the events before the answer.
+    let (viewer, _) = home.connect();
+    let mut view = ViewMirror::attach(&viewer, &terminal.id, size(80, 24));
 
     let holder = registered(&home, &terminal.id).pop().unwrap();
     let killed = Command::new("kill")
@@ -1970,7 +1974,10 @@ fn a_terminal_whose_holder_died_restarts_at_the_size_of_its_view() {
     });
 
     // Its View is still attached, and is resized meanwhile.
-    client.resize_terminal(view.sub, size(101, 31));
+    viewer.resize_terminal(view.sub, size(101, 31));
+    // Once this is answered, Steady has the resize too.
+    let ping = viewer.request(RequestBody::Ping);
+    assert_eq!(outcome(&viewer, ping), Outcome::Result(ResponseBody::Pong));
     let restart = client.request(RequestBody::TerminalRestart {
         terminal_id: terminal.id.clone(),
     });
@@ -1978,7 +1985,7 @@ fn a_terminal_whose_holder_died_restarts_at_the_size_of_its_view() {
         outcome(&client, restart),
         Outcome::Result(ResponseBody::TerminalRestarted)
     );
-    view.until(&client, "the new program", |v| {
+    view.until(&viewer, "the new program", |v| {
         v.size == size(101, 31) && v.text().contains("31 101")
     });
     assert_eq!(registered(&home, &terminal.id).len(), 1);
@@ -2027,12 +2034,14 @@ fn a_restart_that_cannot_start_the_program_leaves_the_terminal_ended() {
     }
     let record = terminal_record_from_index(&client, index, &terminal.id).unwrap();
     assert_eq!(record.state, ended);
-    let mut view = ViewMirror::attach(&client, &terminal.id, size(80, 24));
+    // The View is on a client of its own, because `outcome` drops the events before the answer.
+    let (viewer, _) = home.connect();
+    let mut view = ViewMirror::attach(&viewer, &terminal.id, size(80, 24));
 
     // Once the program is back, so is the Terminal.
     write_script(&program, "echo ran again; sleep 60");
     assert_eq!(restart(), Outcome::Result(ResponseBody::TerminalRestarted));
-    view.until(&client, "the new program", |v| {
+    view.until(&viewer, "the new program", |v| {
         v.text().contains("ran again")
     });
     steady.terminals().close(&terminal.id).unwrap();
@@ -2126,8 +2135,8 @@ fn a_terminal_whose_project_is_deleted_while_it_starts_leaves_nothing_behind() {
     wait_for("every holder to end", || {
         (home.holder_sockets().is_empty() && home.spools().is_empty()).then_some(())
     });
-    let left: Vec<Holder> = open_database(&home)
-        .read(holders::abandoned_by_terminals)
-        .unwrap();
-    assert_eq!(left, []);
+    wait_for("their rows to go", || {
+        let left = open_database(&home).read(holders::abandoned_by_terminals);
+        left.unwrap().is_empty().then_some(())
+    });
 }
