@@ -23,7 +23,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## Claude
 
 - **Types:** npm `@anthropic-ai/claude-agent-sdk`, `sdk.d.ts` for the wire protocol and `sdk-tools.d.ts` for tool inputs and outputs. `claudeCodeVersion` in its `package.json` names the Claude Code version (0.3.348 is 2.1.348).
-- **Implementation:** minified JS, and the newest release found readable is 2.1.337. Up to 2.1.112, the last with a `cli.js`, it is in `@anthropic-ai/claude-code`. From 2.1.113 the release is a native binary, `package/claude` in `@anthropic-ai/claude-code-linux-x64@<version>`, with the JS inside as text. This prints the bytes around a string in embedded-JS binaries (`package/claude`) and single-line minified JS (`cli.js`, `sdk.mjs`, Gemini's `bundle/`), avoiding slow `grep -o` backtracking:
+- **Implementation:** minified JS, and the newest release found readable is 2.1.337. Up to 2.1.112, the last with a `cli.js`, it is in `@anthropic-ai/claude-code`. From 2.1.113 the release is a native binary, `package/claude` in `@anthropic-ai/claude-code-linux-x64@<version>`, with the JS inside as text. This prints the bytes around a string in embedded-JS binaries (`package/claude`) and single-line minified JS (`cli.js`, `sdk.mjs`, files in Gemini's `bundle/`), avoiding slow `grep -o` backtracking:
 
   ```sh
   python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); q=sys.argv[2].encode(); i=0
