@@ -235,7 +235,7 @@ fn check_turns(session: &NativeSessionId, events: &[SessionEvent]) -> Result<(),
     let mut is_open = false;
     for event in events {
         let starts = match event.event.kind {
-            EventKind::TurnStarted => true,
+            EventKind::TurnStarted { .. } => true,
             EventKind::TurnFinished { .. } => false,
             _ => continue,
         };

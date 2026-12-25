@@ -10,7 +10,7 @@ use super::transcript::{Record, RecordKind, ToolCall};
 use crate::command::ContentBlock;
 use crate::event::{
     Anchor, Event, EventKind, MessageId, NativeSessionId, NoticeLevel, ReasoningId,
-    SubagentOutcome, SubagentScope, ToolCallId, ToolCallStatus, TurnOutcome,
+    SubagentOutcome, SubagentScope, ToolCallId, ToolCallStatus, TurnCause, TurnOutcome,
 };
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
@@ -378,7 +378,9 @@ impl<'a> Mapper<'a> {
     fn ensure_turn(&mut self) {
         if self.scope.is_none() && !self.turn_active {
             self.turn_active = true;
-            self.emit(EventKind::TurnStarted);
+            self.emit(EventKind::TurnStarted {
+                cause: TurnCause::Message,
+            });
         }
     }
 

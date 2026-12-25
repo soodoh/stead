@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use stead_harness::reader::SessionEvent;
 use stead_harness::{
     EventKind, NativeSessionId, NoticeLevel, SubagentOutcome, SubagentScope, ToolCallStatus,
-    TurnOutcome,
+    TurnCause, TurnOutcome,
 };
 
 use crate::home::Home;
@@ -84,7 +84,7 @@ fn start_subagent() -> [Value; 2] {
 /// Which Turns start and end, and how.
 fn turns(events: &[EventKind]) -> Vec<Option<TurnOutcome>> {
     let boundary = |event: &EventKind| match event {
-        EventKind::TurnStarted => Some(None),
+        EventKind::TurnStarted { .. } => Some(None),
         EventKind::TurnFinished { outcome } => Some(Some(outcome.clone())),
         _ => None,
     };
@@ -216,7 +216,12 @@ fn a_prompt_after_agy_was_killed_starts_its_own_turn() {
             );
             let second_turn = events
                 .iter()
-                .rposition(|event| *event == EventKind::TurnStarted)
+                .rposition(|event| {
+                    *event
+                        == EventKind::TurnStarted {
+                            cause: TurnCause::Message,
+                        }
+                })
                 .unwrap();
             assert!(matches!(
                 events[second_turn + 1],

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use stead_daemon::mapper::{MappingState, map_event, process_ended};
 use stead_harness::{
     Command, CommandId, Event, EventKind, MessageId, ReasoningId, ToolCallId, ToolCallStatus,
-    ToolKind, TurnOutcome as HarnessOutcome,
+    ToolKind, TurnCause, TurnOutcome as HarnessOutcome,
 };
 use stead_protocol::codec::MAX_FRAME_LEN;
 use stead_protocol::thread_log::limit::CUT_MARKER;
@@ -214,7 +214,14 @@ fn the_messages_that_wait_go_along_to_the_next_session() {
     assert_eq!(state.session_index(), 2);
     assert!(state.is_working());
     let mut new_id = sequential_ids();
-    let started = map_event(state, &Event::new(EventKind::TurnStarted), &mut new_id).state;
+    let started = map_event(
+        state,
+        &Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
+        &mut new_id,
+    )
+    .state;
     assert!(!started.is_between_turns(std::slice::from_ref(&message)));
     let interrupted = Event::new(EventKind::TurnFinished {
         outcome: HarnessOutcome::Interrupted,
@@ -441,7 +448,7 @@ fn check_pinned_events(path: &Path) {
             EventKind::SubagentFinished { subagent, .. } => {
                 running.remove(subagent);
             }
-            EventKind::TurnStarted => in_turn = true,
+            EventKind::TurnStarted { .. } => in_turn = true,
             EventKind::TurnFinished { .. } => {
                 in_turn = false;
                 let left_behind = open.iter().all(|item_id| {

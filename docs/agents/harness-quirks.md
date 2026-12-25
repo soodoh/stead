@@ -55,7 +55,7 @@ All of these are **[docs]**.
 - Questions arrive as `can_use_tool` requests for `AskUserQuestion`: 1 to 4 questions, each with 2 to 4 options. Subagents can't ask them. **[docs]**
 - `AskUserQuestion` always takes a `preview` on an option, but only tells the model when to give one, and in which format, if `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT` is `markdown` or `html`. Without it a model may still send one unprompted. With it, the tool tells the model that a multi-select question can't have previews. **[tested]** 2.1.348. The Agent SDK sets it from `toolConfig.askUserQuestion.previewFormat`. **[docs]** SDK 0.3.348
 - An unanswered question is `skipped`, `replied_in_chat` or `dismissed`, but only when the session lists `ask_user_question_unanswered_v1`. **[docs]**
-- A background Subagent can ask for approval after its parent has replied, when no Turn is running. **[T3]**
+- A background Subagent can ask for approval after its parent has replied, when no Turn is running. Neither the request nor its answer starts one. **[tested]** 2.1.348
 - The message of a denied `can_use_tool` reads as an error from the tool, which Claude ignores as the user's wish, unless it is worded like Claude Code's own rejection ("The user doesn't want to proceed with this tool use…"). **[tested]** 2.1.348
 
 ### Usage, limits and sessions
@@ -99,11 +99,19 @@ All of these are **[docs]**.
 - After an interrupt, a message that was already read gets `cancelled` too. **[tested]** 2.1.348
 - `cancel_async_message` withdraws one unread message, with a `cancelled` frame before the answer. `cancelled: false` doesn't always mean that the message was read: one withdrawn right after it was sent is still dropped, with the `cancelled` frame after the answer. **[tested]** 2.1.348
 - Unread messages that start a Turn together are joined: each is echoed under its own uuid, but the last echo holds the text of them all. **[tested]** 2.1.348
-- `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353
-- An interrupt leaves background commands running. `/clear` leaves them running inside the new session. **[tested]** 2.1.353
-- When a background task ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353
-- Several tasks that finish together give several results, some empty with `num_turns: 0`. **[docs]**
-- A scheduled wake-up is in no list of running work, only in its own tool result. **[T3]**
+- `background_tasks_changed` carries the full list of running work. **[tested]** 2.1.353 and 2.1.348. It holds a Subagent's own work too (with a `parent_task_id`). Each entry has a `start_time` in milliseconds, which the SDK's types don't name. **[tested]** 2.1.348. Nothing is sent when a process starts. **[docs]** SDK 0.3.348
+- The list names a monitor's task `local_bash`, like a command. The `task_started` that follows names the call, and so the tool. **[tested]** 2.1.348. The `monitor_mcp` and `monitor_ws` types appear only as strings in that release's binary. **[docs]** 2.1.348
+- An interrupt leaves background commands running. **[tested]** 2.1.353 and 2.1.348. It kills background Subagents, during a Turn or between Turns, and starts no Turn for them (delivering their notification with the next message). With `perTaskStopAffordance: true` in `initialize`, it leaves Subagents running too. **[tested]** 2.1.348
+- An interrupt writes the `task_notification` of each Subagent it kills, and the list without them, before its `control_response`: between Turns, during a Turn and before a Turn's first answer. **[tested]** 2.1.348, against a fake API
+- `/clear` leaves background commands running inside the new session, and repeats the list. **[tested]** 2.1.353 and 2.1.348
+- When Background work ends, Claude starts a Turn by itself, whose `result` has `origin.kind: "task-notification"`. **[tested]** 2.1.353 and 2.1.348. It has the `run_id` of the task as `origin.runId`. An event of a monitor that goes on starts one too, without a `runId`. **[tested]** 2.1.348
+- Before a Turn's `result`, only what comes first tells why it started. The `init` of one that takes messages has `user_message_uuids`. A scheduled wake-up (`ScheduleWakeup`, `CronCreate`) has a `command_lifecycle` with `state: "started"` and a `wakeup_source` before its `init`, and no `origin`. Finished work has had its `task_notification`. **[tested]** 2.1.348
+- When a task ends during a Turn, Claude can tell the model there: a replayed `user` message has `origin.kind: "task-notification"` and the `runId`. That task starts no Turn of its own. **[tested]** 2.1.348
+- When tasks finish while Claude starts the Turn for the first of them, the next Turn is for all the others together. Each of them has a `result`, all but the last empty: `num_turns: 0`, right after an `init`. **[tested]** 2.1.348
+- `stop_task` for a command or monitor starts no Turn: Claude tells the model with the next message. For a Subagent it starts one. **[tested]** 2.1.348. So does the model's own `TaskStop`: none for a command, one for a Subagent. **[tested]** 2.1.348, against a fake API
+- The end of a Subagent's own background command goes to the Subagent (`owned_by_subagent: true`) and starts no Turn. **[tested]** 2.1.348
+- A scheduled wake-up is in no list of running work, only in its own tool result. **[tested]** 2.1.348
+- The `command_lifecycle` of a scheduled wake-up says `completed` after the `result` of its Turn. **[tested]** 2.1.348, against a fake API
 - Unattended sessions stop background commands after 30 minutes, or up to 2 hours if the agent asks. **[docs]**
 
 ### Stored transcripts
@@ -111,15 +119,19 @@ All of these are **[docs]**.
 "Read in" a version means read in that published release's code, not run.
 
 - A rewind deletes nothing. What comes next gets the record that was rewound to as its parent, or none, so it is a sibling of what was taken back. It can be a caveat or an attachment ahead of the prompt. **[docs]** read in 2.1.100
+- `--resume <id> --resume-session-at <uuid>` accepts any chain record's `uuid` (assistant, user, or tool result) and cuts the loaded history after that record. It writes nothing to the transcript until a prompt starts a Turn: the new prompt is not yet on disk at `system/init`, is on disk with `parentUuid: <uuid>` by the time its `user` echo arrives, and an unknown `<uuid>` exits 1 with an `error_during_execution` `result` (`num_turns: 0`) naming the missing uuid. **[tested]** 2.1.348 and 2.1.353, against a fake API
+- The `rewind_conversation` control request takes `target_message_uuid` naming a user message and rewinds to before it, refusing assistant uuids with `reason: "target_not_found"`. **[tested]** 2.1.348 and 2.1.353, against a fake API
 - "Summarize from here" writes a `compact_boundary` whose `logicalParentUuid` is the last message before the chosen one. It looks like a rewind but takes nothing back. **[docs]** read in 2.1.100
 - Resuming after Claude died during a tool call drops the call, and the next prompt follows the message before it. **[docs]** read in 2.1.100
 - Older versions wrote no `compact_boundary`. A compacted conversation starts with its `isCompactSummary` record, which has no parent. **[docs]** read in 1.0.60; 1.0.110 has the boundary
 - No record ends a Turn. **[tested]** 2.1.348
+- A Turn that Claude starts for finished Background work follows the notification's record: a `user` record with `origin.kind: "task-notification"`, or a `queued_command` attachment when it arrived during the Turn before. A scheduled wake-up's prompt is a `user` record with `isMeta: true`, `promptSource: "system"` and no `origin`. **[tested]** 2.1.353, against a fake API
 - `/goal` stores its "Goal set" output, then an `isMeta` record ("A session-scoped Stop hook is now active…") that sets Claude to work in the same Turn. **[tested]** 2.1.353
 - A message sent while Claude works is stored under a new uuid. The one it was sent with is in `attachment.source_uuid`. **[tested]** 2.1.348
 - Messages joined for the next Turn are stored as one record with the last one's uuid. `mergedSendUuids` lists the others. Their blocks follow each other. When a message but the last ends in text, that text gets a newline, and when it ends in an image, nothing marks its end. If all were plain strings, so is the joined text. **[tested]** 2.1.353
 - `/branch` copies the records with their uuids and adds `forkedFrom`. **[docs]** read in 2.1.100. `--fork-session` records no origin. **[tested]** 2.1.348
-- `--fork-session` copies the whole history into the new file. 2.1.74 to 2.1.270 put their own `version` on the copies, so a record can be older than its version says. **[docs]** read in 2.1.72 to 2.1.270 and 2.1.300. Older and newer ones keep the version: **[docs]** read in 2.1.72 and 2.1.300, **[tested]** 2.1.353, against a fake API
+- `--resume <id> --fork-session [--resume-session-at <uuid>] [--session-id <new>]` writes no transcript file for the forked session until the first prompt starts a Turn (the file exists by `system/init`). In 2.1.348, 2.1.353 and 2.1.354 it copies the kept records with their original `uuid`s and no `forkedFrom`, whereas the Agent SDK's `forkSession` remaps every copied `uuid` and writes `forkedFrom: {sessionId, messageUuid}`. **[tested]** 2.1.348, 2.1.353 and 2.1.354, against a fake API; **[docs]** SDK 0.3.348 (`sdk.mjs`)
+- `--fork-session` copies the whole history into the new file when `--resume-session-at` is omitted. 2.1.74 to 2.1.270 put their own `version` on the copies, so a record can be older than its version says. **[docs]** read in 2.1.72 to 2.1.270 and 2.1.300. Older and newer ones keep the version: **[docs]** read in 2.1.72 and 2.1.300, **[tested]** 2.1.353, against a fake API
 - A `queued_command` attachment names what it holds in `commandMode`: `prompt` for the user's message or `task-notification`. **[docs]** read in 2.1.51 to 2.1.250; 2.1.50, which no longer joins notifications with typed text, has no `commandMode`. A message queued over the SDK has the mode `prompt` and no `origin`. **[tested]** 2.1.348. A queued `!` line has the mode `bash`. **[docs]** read in 2.1.112
 - Older versions kept a Subagent's records in the session's own transcript, as a chain with `isSidechain: true` and no first parent. **[docs]** read in 1.0.60 and 2.0.0
 - Later ones gave it a transcript of its own, first without `.meta.json` (2.0.58 to 2.1.62), then with one that lacks `toolUseId` (2.1.100, 2.1.121). The call's result names the Subagent in `toolUseResult.agentId`, unless the call failed. **[docs]** read in those releases; 2.1.200 has `toolUseId`

@@ -46,6 +46,8 @@ pub(super) enum Message {
     CommandLifecycle {
         command_uuid: String,
         state: LifecycleState,
+        /// Set on a scheduled prompt of Claude's own, such as `loop_wakeup`.
+        wakeup_source: Option<String>,
     },
     // Known, with no event yet.
     ActiveGoal,
@@ -65,7 +67,9 @@ pub(super) enum LifecycleState {
     /// Claude is done with it. For one that never started, it dropped it unread.
     #[serde(alias = "discarded", alias = "refused")]
     Cancelled,
-    /// Such as `queued` and `completed`.
+    /// Claude is done with it, after the `result` of the Turn that took it.
+    Completed,
+    /// Such as `queued`.
     #[serde(other)]
     Other,
 }
@@ -90,12 +94,15 @@ pub(super) enum System {
     },
     TaskStarted(TaskStarted),
     TaskNotification(TaskNotification),
+    /// All the work that runs in the background.
+    BackgroundTasksChanged {
+        tasks: Vec<BackgroundTask>,
+    },
     CompactBoundary {
         compact_metadata: Option<CompactMetadata>,
     },
     // Known, with no event yet.
     ApiRetry,
-    BackgroundTasksChanged,
     ControlRequestProgress,
     ElicitationComplete,
     FilesPersisted,
@@ -135,10 +142,30 @@ pub(super) struct TaskStarted {
     pub(super) prompt: Option<String>,
 }
 
+/// A task that runs in the background.
+#[derive(Deserialize)]
+pub(super) struct BackgroundTask {
+    pub(super) task_id: String,
+    #[serde(default)]
+    pub(super) task_type: String,
+    #[serde(default)]
+    pub(super) description: String,
+    /// Set on a task that Claude Code runs for itself.
+    #[serde(default)]
+    pub(super) ambient: bool,
+    /// In milliseconds since the Unix epoch. The SDK's types don't name it.
+    pub(super) start_time: Option<i64>,
+}
+
 /// A task ended.
 #[derive(Deserialize)]
 pub(super) struct TaskNotification {
     pub(super) task_id: String,
+    /// Names this run of the task, which can be started again.
+    pub(super) run_id: Option<String>,
+    /// Whether a Subagent started it, which then gets its notification.
+    #[serde(default)]
+    pub(super) owned_by_subagent: bool,
     /// `completed`, `failed` or `stopped`.
     pub(super) status: String,
     #[serde(default)]
@@ -164,6 +191,8 @@ pub(super) struct Init {
     pub(super) claude_code_version: Option<String>,
     #[serde(rename = "permissionMode")]
     pub(super) permission_mode: Option<String>,
+    /// The messages that the Turn takes. It is empty when Claude starts the Turn by itself.
+    pub(super) user_message_uuids: Vec<String>,
     /// The names of the commands that are skills.
     pub(super) skills: Vec<String>,
     /// The optional parts of the protocol that this Claude has.
@@ -192,6 +221,8 @@ pub(super) enum HostRequest {
 pub(super) struct CanUseTool {
     pub(super) tool_name: String,
     pub(super) tool_use_id: String,
+    /// The task id of the Subagent asking, if one is.
+    pub(super) agent_id: Option<String>,
     pub(super) input: Value,
     pub(super) title: Option<String>,
     pub(super) decision_reason: Option<String>,
@@ -257,6 +288,12 @@ impl User {
         self.is_replay && !self.is_synthetic && from_user && self.local_command_run.is_none()
     }
 
+    /// The run of Background work whose end this tells the model.
+    pub(super) fn ended_run(&self) -> Option<&str> {
+        let origin = self.origin.as_ref()?;
+        origin.run_id.as_deref().filter(|_| origin.is_task())
+    }
+
     /// The slash command this is the echo of, if Claude ran it itself.
     pub(super) fn slash_command(&self) -> Option<&str> {
         let text = self.message.content.as_str()?;
@@ -267,9 +304,20 @@ impl User {
     }
 }
 
+/// Where a message came from, or what started the Turn that a `result` ends.
 #[derive(Deserialize)]
-struct Origin {
+pub(super) struct Origin {
     kind: String,
+    /// The run of the Background work it is about.
+    #[serde(rename = "runId")]
+    run_id: Option<String>,
+}
+
+impl Origin {
+    /// Whether it is Background work.
+    fn is_task(&self) -> bool {
+        self.kind == "task-notification"
+    }
 }
 
 #[derive(Deserialize)]
@@ -390,7 +438,7 @@ pub(super) struct TurnResult {
     /// Can be set even when `subtype` is `success`, as for API errors.
     #[serde(default)]
     pub(super) is_error: bool,
-    pub(super) terminal_reason: Option<String>,
+    terminal_reason: Option<String>,
     pub(super) result: Option<String>,
     #[serde(default)]
     pub(super) errors: Vec<String>,
@@ -400,6 +448,40 @@ pub(super) struct TurnResult {
     pub(super) total_cost_usd: Option<f64>,
     #[serde(default, rename = "modelUsage")]
     pub(super) model_usage: BTreeMap<String, ModelUsage>,
+    /// How many times the model answered.
+    num_turns: Option<u64>,
+    origin: Option<Origin>,
+}
+
+impl TurnResult {
+    pub(super) fn is_interrupted(&self) -> bool {
+        matches!(
+            self.terminal_reason.as_deref(),
+            Some("aborted_streaming" | "aborted_tools")
+        )
+    }
+
+    /// Whether Claude says Background work started this Turn.
+    pub(super) fn is_from_task(&self) -> bool {
+        self.origin.as_ref().is_some_and(Origin::is_task)
+    }
+
+    /// Whether this only says that Claude tells the model about finished Background work together
+    /// with another one's, so that there was no Turn. One that failed or was interrupted before
+    /// the model answered still was.
+    pub(super) fn is_empty_task_result(&self) -> bool {
+        self.num_turns == Some(0)
+            && self.is_from_task()
+            && self.subtype == "success"
+            && !self.is_error
+            && !self.is_interrupted()
+    }
+
+    /// Whether Claude failed before starting any Turn (for example because `--resume-session-at`
+    /// named an anchor the session does not hold).
+    pub(super) fn is_unstarted_error(&self) -> bool {
+        self.is_error && self.num_turns == Some(0)
+    }
 }
 
 /// Token counts as the Messages API gives them.

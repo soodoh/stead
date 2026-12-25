@@ -9,7 +9,7 @@ use stead_harness::adapter::{
 };
 use stead_harness::capabilities::{Capabilities, Capability, HarnessVersion, TestedVersionRange};
 use stead_harness::command::{Command, CommandBody, ContentBlock};
-use stead_harness::event::{Event, EventKind, MessageId, NativeSessionId, TurnOutcome};
+use stead_harness::event::{Event, EventKind, MessageId, NativeSessionId, TurnCause, TurnOutcome};
 use stead_harness::launch::{HeadlessLaunchRequest, HeadlessSession, LaunchError, LaunchSpec};
 use stead_harness::request::{AnswerError, Question, QuestionAnswer, QuestionId, RequestId};
 
@@ -59,7 +59,9 @@ impl TestLineAdapter {
             if !self.active_turn {
                 self.active_turn = true;
                 self.pending
-                    .push_back(AdapterOutput::event(Event::new(EventKind::TurnStarted)));
+                    .push_back(AdapterOutput::event(Event::new(EventKind::TurnStarted {
+                        cause: TurnCause::Message,
+                    })));
             }
             self.pending.push_back(AdapterOutput::event(Event::new(
                 EventKind::AssistantTextDelta {

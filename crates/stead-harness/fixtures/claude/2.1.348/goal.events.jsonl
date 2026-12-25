@@ -1,4 +1,5 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000007"},"type":"assistant_message_started","message_id":"00000000-0000-4000-8000-000000000007"}

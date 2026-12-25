@@ -10,7 +10,9 @@
 //! Harness, so a replay of the transcript must write the same bytes. The format is
 //! described in `crates/stead-harness/tests/replay/mod.rs`.
 //!
-//! Recording Claude spends real tokens, on a cheap model, with the user's own login.
+//! Recording Claude spends real tokens, on a cheap model, with the user's own login. Its
+//! version must be in `ClaudeAdapter::tested_versions`; any other is refused before anything
+//! is recorded.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -20,10 +22,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, OutputStream};
-use stead_harness::capabilities::AccessLevel;
+use stead_harness::capabilities::{AccessLevel, TestedVersionRange, VersionCheck};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
-use stead_harness::event::{EventKind, NativeSessionId, SubagentScope, TurnOutcome};
+use stead_harness::event::{
+    BackgroundWork, BackgroundWorkReport, EventKind, NativeSessionId, SubagentScope, TurnOutcome,
+};
 use stead_harness::launch::HeadlessLaunchRequest;
 use stead_harness::request::{OptionId, QuestionAnswer, QuestionId, RequestId};
 use uuid::Uuid;
@@ -79,6 +83,18 @@ struct Turn {
     withdrawal: Option<Withdrawal>,
     /// The answers to what Claude asks, in order.
     answers: &'static [Answer],
+    /// What becomes of the Background work that the Turn starts.
+    background: Option<Background>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Background {
+    /// It finishes, and so do the Turns that Claude then starts.
+    Finish,
+    /// It goes on while the scenario does. If the Turn is interrupted, it runs by then.
+    Leave,
+    /// It is stopped once the Turn is over, and the Turn that Claude may then start finishes.
+    Stop,
 }
 
 enum Control {
@@ -138,6 +154,7 @@ const fn turn(prompt: &'static str) -> Turn {
         follow_up: None,
         withdrawal: None,
         answers: &[],
+        background: None,
     }
 }
 
@@ -174,6 +191,10 @@ const SLOW_SUBAGENT: &str = "Use the Agent tool once, in the foreground (run_in_
      false), with the description 'slow wait'. Tell the subagent to run the bash command \
      `sleep 25` and then reply with the word: done. When it returns, reply with the word: ok. If \
      it was stopped, don't start another one.";
+
+/// Asks for a command that is still running once the Turn is over.
+const SLOW_COMMAND: &str = "Run the bash command `sleep 60` with run_in_background true, with the \
+     description 'slow wait'. Then reply at once with the single word: started";
 
 const SCENARIOS: &[Scenario] = &[
     // Visible reasoning, a tool call and streamed text.
@@ -486,6 +507,129 @@ const SCENARIOS: &[Scenario] = &[
         ],
         ..BASIC
     },
+    // A command that outlives its Turn and starts one when it ends.
+    Scenario {
+        name: "background_command",
+        tools: "Bash",
+        processes: &[&[Turn {
+            background: Some(Background::Finish),
+            ..turn(
+                "Run the bash command `sleep 5` with run_in_background true, with the description \
+                 'short wait'. Then reply at once with the single word: started. When you are told \
+                 that it finished, reply with the single word: noticed",
+            )
+        }]],
+        ..BASIC
+    },
+    // Three commands that end while Claude starts the Turn for the first of them.
+    Scenario {
+        name: "background_several",
+        tools: "Bash",
+        processes: &[&[Turn {
+            background: Some(Background::Finish),
+            ..turn(
+                "In one message, make three Bash calls, each with run_in_background true: `sleep \
+                 7; echo a`, `sleep 7; echo b` and `sleep 7; echo c`, with the descriptions 'a', \
+                 'b' and 'c'. Then reply at once with the single word: started. When you are told \
+                 that they finished, reply with the single word: noticed",
+            )
+        }]],
+        ..BASIC
+    },
+    // An interrupted Turn whose command goes on, and starts a Turn when it ends.
+    Scenario {
+        name: "background_interrupt",
+        tools: "Bash",
+        processes: &[&[
+            Turn {
+                interrupt: true,
+                background: Some(Background::Leave),
+                ..turn(
+                    "Run the bash command `sleep 20` with run_in_background true, with the \
+                     description 'slow wait'. Don't wait for it: right after starting it, count \
+                     from 1 to 400 in words, one number per line, without using tools.",
+                )
+            },
+            Turn {
+                background: Some(Background::Finish),
+                ..turn("Never mind the counting. Reply with the single word: ok")
+            },
+        ]],
+        ..BASIC
+    },
+    // A command stopped between Turns, which starts none, and a Subagent, which does.
+    Scenario {
+        name: "background_stop",
+        tools: "Agent,Bash",
+        processes: &[&[
+            Turn {
+                background: Some(Background::Stop),
+                ..turn(SLOW_COMMAND)
+            },
+            Turn {
+                background: Some(Background::Stop),
+                ..turn(
+                    "Use the Agent tool once with run_in_background true and the description \
+                     'slow agent'. Tell the subagent to run the bash command `sleep 60` and then \
+                     reply with the word: done. After launching it, reply at once with the single \
+                     word: started. If it is stopped, don't start another one.",
+                )
+            },
+        ]],
+        ..BASIC
+    },
+    // A command that a Fresh session leaves running, and that can still be stopped there.
+    Scenario {
+        name: "background_clear",
+        tools: "Bash",
+        processes: &[&[
+            Turn {
+                background: Some(Background::Leave),
+                ..turn(SLOW_COMMAND)
+            },
+            Turn {
+                background: Some(Background::Leave),
+                ..command(Control::FreshSession)
+            },
+            Turn {
+                background: Some(Background::Stop),
+                ..turn("Reply with the single word: ok")
+            },
+        ]],
+        ..BASIC
+    },
+    // A background Subagent that asks for approval once its parent has replied.
+    Scenario {
+        name: "background_approval",
+        tools: "Agent,Bash",
+        access_level: AccessLevel::Supervised,
+        processes: &[&[Turn {
+            background: Some(Background::Finish),
+            answers: &[Answer::Approval("allow", None)],
+            ..turn(
+                "Use the Agent tool once with run_in_background true and the description 'make \
+                 file'. Tell the subagent to run the bash command `sleep 5`, then the bash command \
+                 `touch one.txt`, and then to reply with the word: done. After launching it, reply \
+                 at once with the single word: started. When you are told that it finished, reply \
+                 with the single word: noticed",
+            )
+        }]],
+        ..BASIC
+    },
+    // A monitor, which starts a Turn for what it sees and one when it ends.
+    Scenario {
+        name: "background_monitor",
+        tools: "Bash,Monitor",
+        processes: &[&[Turn {
+            background: Some(Background::Finish),
+            ..turn(
+                "Use the Monitor tool once to watch the command `sleep 4; echo tick; sleep 4`, not \
+                 persistent, with the description 'ticks'. Then reply at once with the single \
+                 word: watching. Reply to every notification with the single word: noticed",
+            )
+        }]],
+        ..BASIC
+    },
     // A goal, which Claude works towards in the same Turn.
     Scenario {
         name: "goal",
@@ -545,6 +689,9 @@ const CLAUDE_ARGS: &[&str] = &[
 /// for each whole Copilot process or answer.
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 
+/// How long Claude must be silent between Turns to show that it starts none by itself.
+const IDLE_LIMIT: Duration = Duration::from_secs(8);
+
 pub fn run(root: &Path, harness: &str, scenario: &str) -> Result<(), String> {
     match harness {
         "claude" => run_claude(root, scenario),
@@ -567,6 +714,8 @@ fn run_claude(root: &Path, scenario: &str) -> Result<(), String> {
             format!("unknown scenario {scenario:?}; known: {}", known.join(", "))
         })?;
     let version = claude_version()?;
+    let tested = ClaudeAdapter::new(NativeSessionId::new("unused")).tested_versions();
+    check_claude_version(&version, &tested, scenario.name)?;
 
     let scratch = std::env::temp_dir().join(format!("stead-record-{}", Uuid::new_v4().simple()));
     let work = scratch.join("work");
@@ -707,6 +856,34 @@ fn claude_version() -> Result<String, String> {
         .ok_or_else(|| format!("claude --version printed {printed:?}"))
 }
 
+/// Refuses to record with a Claude version outside `ClaudeAdapter`'s tested range.
+fn check_claude_version(
+    version: &str,
+    tested: &TestedVersionRange,
+    scenario: &str,
+) -> Result<(), String> {
+    if tested.check_str(version) == VersionCheck::Tested {
+        return Ok(());
+    }
+    let mut message =
+        format!("claude {version} is not in ClaudeAdapter's tested versions ({tested}).");
+    if let TestedVersionRange::Range { min, max } = tested {
+        let target = max.as_ref().unwrap_or(min);
+        message.push_str(&format!(
+            "\nRun with a tested version: \
+             PATH=\"$(mise where aqua:anthropics/claude-code@{target}):$PATH\" \
+             cargo xtask record-harness claude {scenario}\
+             \nIf it is missing, install it with: \
+             mise install aqua:anthropics/claude-code@{target}"
+        ));
+    }
+    message.push_str(
+        "\nTo move to a new version, update ClaudeAdapter::tested_versions \
+         and re-record every scenario.",
+    );
+    Err(message)
+}
+
 /// Runs the scenario's processes and returns the unscrubbed transcript.
 fn record(scenario: &Scenario, work: &Path) -> Result<String, String> {
     let mut session_id = NativeSessionId::new(Uuid::new_v4().to_string());
@@ -739,6 +916,8 @@ struct Recording<'a> {
     running: usize,
     /// A Subagent that has called a tool.
     working: Option<SubagentScope>,
+    /// What runs in the background.
+    background: Vec<BackgroundWork>,
 }
 
 impl<'a> Recording<'a> {
@@ -812,6 +991,7 @@ impl<'a> Recording<'a> {
             switched: None,
             running: 0,
             working: None,
+            background: Vec::new(),
         };
         recording.drain()?;
         Ok(recording)
@@ -867,6 +1047,9 @@ impl<'a> Recording<'a> {
                         EventKind::SessionSwitched { to, .. } => self.switched = Some(to.clone()),
                         EventKind::SubagentStarted { .. } => self.running += 1,
                         EventKind::SubagentFinished { .. } => self.running -= 1,
+                        EventKind::BackgroundWorkChanged {
+                            report: BackgroundWorkReport::Reported { entries },
+                        } => self.background.clone_from(entries),
                         EventKind::ToolCallStarted { .. } if event.scope.is_some() => {
                             self.working = event.scope;
                         }
@@ -891,13 +1074,48 @@ impl<'a> Recording<'a> {
 
     /// Feeds the next stdout line to the adapter, or returns `None` at the end of output.
     fn read(&mut self) -> Result<Option<Vec<EventKind>>, String> {
-        let line = match self.stdout.recv_timeout(SILENCE_LIMIT) {
-            Ok(line) => line.map_err(|err| format!("reading from claude: {err}"))?,
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(format!("claude was silent for {SILENCE_LIMIT:?}"));
+        let line = self.stdout.recv_timeout(SILENCE_LIMIT);
+        if let Err(RecvTimeoutError::Timeout) = line {
+            return Err(format!("claude was silent for {SILENCE_LIMIT:?}"));
+        }
+        self.feed(line)
+    }
+
+    /// Feeds what Claude writes until it has been idle for [`IDLE_LIMIT`], through the Turns it
+    /// starts by itself.
+    fn read_until_idle(&mut self) -> Result<(), String> {
+        let mut in_turn = false;
+        loop {
+            let events = if in_turn {
+                self.read()?
+            } else {
+                match self.stdout.recv_timeout(IDLE_LIMIT) {
+                    Err(RecvTimeoutError::Timeout) => return Ok(()),
+                    line => self.feed(line)?,
+                }
+            };
+            for event in events.ok_or("claude's output ended between Turns")? {
+                match event {
+                    EventKind::TurnStarted { .. } => in_turn = true,
+                    EventKind::TurnFinished {
+                        outcome: TurnOutcome::Completed,
+                    } => in_turn = false,
+                    EventKind::TurnFinished { outcome } => {
+                        return Err(format!("a Turn that claude started ended {outcome:?}"));
+                    }
+                    EventKind::Notice { text, .. } => return Err(format!("a notice: {text}")),
+                    _ => {}
+                }
             }
-        };
+        }
+    }
+
+    fn feed(
+        &mut self,
+        line: Result<std::io::Result<String>, RecvTimeoutError>,
+    ) -> Result<Option<Vec<EventKind>>, String> {
+        let Ok(line) = line else { return Ok(None) };
+        let line = line.map_err(|err| format!("reading from claude: {err}"))?;
         push(self.transcript, "stdout", &line);
         self.adapter
             .feed_output(OutputStream::Stdout, format!("{line}\n").as_bytes());
@@ -1002,7 +1220,11 @@ impl<'a> Recording<'a> {
                     _ => {}
                 }
                 match event {
-                    EventKind::AssistantTextDelta { .. } if turn.interrupt && !interrupted => {
+                    EventKind::AssistantTextDelta { .. }
+                        if turn.interrupt
+                            && !interrupted
+                            && (turn.background.is_none() || !self.background.is_empty()) =>
+                    {
                         interrupted = true;
                         self.send(Command::interrupt(next_id()))?;
                     }
@@ -1031,8 +1253,14 @@ impl<'a> Recording<'a> {
                         } else {
                             TurnOutcome::Completed
                         };
-                        // Claude starts another Turn when a Subagent left running reports.
-                        if self.running > 0 && outcome == expected {
+                        // Claude starts another Turn when a Subagent left running reports, or
+                        // when other Background work ends.
+                        let awaited = match turn.background {
+                            None => self.running > 0,
+                            Some(Background::Finish) => !self.background.is_empty(),
+                            Some(Background::Leave | Background::Stop) => false,
+                        };
+                        if awaited && outcome == expected {
                             continue;
                         }
                         if control.is_some() {
@@ -1045,15 +1273,42 @@ impl<'a> Recording<'a> {
                             return Err("the Turn ended before claude asked everything".to_owned());
                         }
                         // An error from the API could name the account, so it isn't kept.
-                        return if outcome == expected {
-                            Ok(())
-                        } else {
-                            Err(format!("the Turn ended {outcome:?}, not {expected:?}"))
-                        };
+                        if outcome != expected {
+                            return Err(format!("the Turn ended {outcome:?}, not {expected:?}"));
+                        }
+                        return self.settle_background(turn.background, &mut next_id);
                     }
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Does with the Background work what the scenario wants after a Turn.
+    fn settle_background(
+        &mut self,
+        background: Option<Background>,
+        next_id: &mut impl FnMut() -> CommandId,
+    ) -> Result<(), String> {
+        match background {
+            None => return Ok(()),
+            Some(Background::Finish) => {}
+            Some(_) if self.background.is_empty() => {
+                return Err("nothing ran in the background after the Turn".to_owned());
+            }
+            Some(Background::Leave) => return Ok(()),
+            Some(Background::Stop) => {
+                for work in self.background.clone() {
+                    let body = CommandBody::StopBackgroundWork { work: work.id };
+                    self.send(Command::new(next_id(), body))?;
+                }
+            }
+        }
+        self.read_until_idle()?;
+        if self.background.is_empty() {
+            Ok(())
+        } else {
+            Err("claude went idle with work in the background".to_owned())
         }
     }
 
@@ -1248,7 +1503,9 @@ pub fn pin_events(root: &Path, test: &str, name: &str, transcript: &str) -> Resu
 mod tests {
     use std::path::Path;
 
-    use super::literals;
+    use stead_harness::capabilities::{HarnessVersion, TestedVersionRange};
+
+    use super::{check_claude_version, literals};
     use crate::scrub::transcript;
 
     fn scrubbed(text: &str, environment: &[(&str, &str)]) -> String {
@@ -1296,5 +1553,35 @@ mod tests {
             scrubbed("assistant colemak-dh opaque-value", &environment),
             "assistant colemak-dh <secret>"
         );
+    }
+
+    #[test]
+    fn claude_version_outside_the_tested_range_is_refused() {
+        let tested =
+            TestedVersionRange::bounded(HarnessVersion::new(1, 0, 1), HarnessVersion::new(1, 0, 3))
+                .unwrap();
+
+        for inside in ["1.0.1", "1.0.2", "1.0.3"] {
+            assert_eq!(check_claude_version(inside, &tested, "streaming"), Ok(()));
+        }
+
+        for outside in ["1.0.0", "1.0.4"] {
+            let err = check_claude_version(outside, &tested, "streaming").unwrap_err();
+            assert!(err.contains(outside), "{err}");
+            assert!(err.contains("1.0.1 to 1.0.3"), "{err}");
+            assert!(
+                err.contains(
+                    "PATH=\"$(mise where aqua:anthropics/claude-code@1.0.3):$PATH\" \
+                     cargo xtask record-harness claude streaming"
+                ),
+                "{err}"
+            );
+            assert!(
+                err.contains("mise install aqua:anthropics/claude-code@1.0.3"),
+                "{err}"
+            );
+            assert!(err.contains("tested_versions"), "{err}");
+            assert!(err.contains("re-record every scenario"), "{err}");
+        }
     }
 }

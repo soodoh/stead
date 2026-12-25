@@ -1,4 +1,5 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Remember this word for later: heron. Reply with the single word: ok"}]}
@@ -26,7 +27,8 @@
 {"type":"turn_usage","input_tokens":2,"cache_read_tokens":1100,"cache_write_tokens":564,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":83700,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"title_changed","title":"Heron notes"}
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000022","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000022","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"45902f7a-34ab-538f-a4b4-6dcd43136cf8"},"type":"user_message","command_id":"cmd-5","content":[{"type":"text","text":"Reply with the single word: ok"}]}

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::capabilities::AccessLevel;
-use crate::event::{Anchor, SubagentScope};
+use crate::event::{Anchor, BackgroundWorkId, SubagentScope};
 use crate::id::string_id;
 use crate::request::{OptionId, QuestionAnswer, RequestId};
 
@@ -238,6 +238,13 @@ pub enum CommandBody {
     BackgroundSubagent {
         /// The scope that its events carry.
         subagent: SubagentScope,
+    },
+    /// Stops one entry of the Background work, as last
+    /// [reported](crate::event::EventKind::BackgroundWorkChanged). The Harness may start a Turn
+    /// because of it.
+    StopBackgroundWork {
+        /// The entry.
+        work: BackgroundWorkId,
     },
     /// Sends a message to a running Subagent.
     SteerSubagent {

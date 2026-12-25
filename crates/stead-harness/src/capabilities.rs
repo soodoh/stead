@@ -72,6 +72,8 @@ pub enum Capability {
     StopSubagent,
     /// Moves a Subagent to the background.
     BackgroundSubagent,
+    /// Stops a single entry of the Background work.
+    StopBackgroundWork,
     /// Takes a message for a running Subagent.
     SteerSubagent,
     /// Rewinds a session natively.

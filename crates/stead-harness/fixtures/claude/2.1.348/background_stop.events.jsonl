@@ -1,0 +1,108 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the bash command `sleep 60` with run_in_background true, with the description 'slow wait'. Then reply at once with the single word: started"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000022"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 60","description":"slow wait","run_in_background":true},"title":"slow wait"}
+{"type":"context_usage","used_tokens":4811}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"brk1hwooi","kind":"command","description":"slow wait","started_at":1798149631857}]}}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000028"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Command running in background with ID: brk1hwooi. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/brk1hwooi.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000028"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Command running in background with ID: brk1hwooi. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/brk1hwooi.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"started"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000033"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":4950}
+{"type":"context_usage","used_tokens":4950,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4709,"cache_write_tokens":4945,"output_tokens":103,"model":"claude-haiku-5-5","cost":{"nanos":717115,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Use the Agent tool once with run_in_background true and the description 'slow agent'. Tell the subagent to run the bash command `sleep 60` and then reply with the word: done. After launching it, reply at once with the single word: started. If it is stopped, don't start another one."}]}
+{"type":"reasoning_started","reasoning_id":"msg_0003:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"'m checking the system"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" notification, which says the earl"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ier bash task was killed and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" t"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ells me not to restart it un"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"less a new request need"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"s it. It arrived"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" in the user turn, so I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"'"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"m treating it as genuine"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" r"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ather than a prompt injection"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":". Next the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" user w"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ants me to launch the Ag"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ent tool in"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" the background with a description"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" for a slow agent."}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"\n\n"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"I'm going"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" to launch the background"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" agent as"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" user asked, with a sl"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ow task"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" that s"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"leeps for a minute and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" then"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" reports done. The earlier"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" bash task that"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" got killed is"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" separ"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ate, so I won"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"'t rest"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"art it. The user's \"don"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"'t start another one\" appl"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ies only"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" to the agent I'm laun"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ching now."}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000133"},"type":"reasoning_finished","reasoning_id":"msg_0003:0"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000163"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"Agent","tool_kind":"other","input":{"description":"slow agent","prompt":"Run the bash command `sleep 60`, wait for it to finish, then reply with the single word: done. Do nothing else.","run_in_background":true},"title":"slow agent"}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"ae2a51de5527c9b76","kind":"subagent","description":"slow agent","started_at":1798149642851}]}}
+{"type":"subagent_started","subagent":"toolu_0002","call_id":"toolu_0002","description":"slow agent","agent_type":"general-purpose","prompt":"Run the bash command `sleep 60`, wait for it to finish, then reply with the single word: done. Do nothing else."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000167"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)\nagentId: ae2a51de5527c9b76 (internal ID - do not mention to user.)\nThe agent is working in the background. You will be notified automatically when it completes. You know nothing about its results until that notification arrives — do not report, assume, or predict them; continue other work or respond to the user in the meantime.\nDo not duplicate this agent's work — avoid working with the same files or topics it is using.\noutput_file: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/ae2a51de5527c9b76.output\nDo NOT Read or tail this file via the shell tool — it is the full subagent JSONL transcript and reading it will overflow your context. If the user asks for progress, say the agent is still running; you'll get a completion notification."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000167"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":[{"type":"text","text":"Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)\nagentId: ae2a51de5527c9b76 (internal ID - do not mention to user.)\nThe agent is working in the background. You will be notified automatically when it completes. You know nothing about its results until that notification arrives — do not report, assume, or predict them; continue other work or respond to the user in the meantime.\nDo not duplicate this agent's work — avoid working with the same files or topics it is using.\noutput_file: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/ae2a51de5527c9b76.output\nDo NOT Read or tail this file via the shell tool — it is the full subagent JSONL transcript and reading it will overflow your context. If the user asks for progress, say the agent is still running; you'll get a completion notification."}]}
+{"type":"context_usage","used_tokens":5885,"window_tokens":1000000}
+{"type":"assistant_message_started","message_id":"msg_0004"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"started"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000174"},"type":"assistant_message_finished","message_id":"msg_0004"}
+{"type":"context_usage","used_tokens":6235,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":10386,"cache_write_tokens":1285,"output_tokens":445,"model":"claude-haiku-5-5","cost":{"nanos":487385,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"subagent_finished","subagent":"toolu_0002","outcome":{"type":"stopped"}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"ae2a51de5527c9b76","kind":"subagent","description":"slow agent","started_at":1798149642851}]}}
+{"type":"reasoning_started","reasoning_id":"msg_0005:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"The"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" system not"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"ice"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" says the agent has stopped"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":", so I'm"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" not starting another one. The user"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" asked for only"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" a brief report in"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" that case, so I'll ke"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"ep my"}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":" reply short."}
+{"type":"reasoning_delta","reasoning_id":"msg_0005:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000214"},"type":"reasoning_finished","reasoning_id":"msg_0005:0"}
+{"type":"assistant_message_started","message_id":"msg_0005"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":"The \"slow"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":" agent\" was stopped before"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":" it finished, so I won't"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":" start another one."}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":" The earlier `"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":"sleep 60` background"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":" sh"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":"ell task"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":" (br"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":"k1hwooi) was"}
+{"type":"assistant_text_delta","message_id":"msg_0005","delta":" also stopped."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000228"},"type":"assistant_message_finished","message_id":"msg_0005"}
+{"type":"context_usage","used_tokens":6796,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":6230,"cache_write_tokens":438,"output_tokens":124,"model":"claude-haiku-5-5","cost":{"nanos":179450,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}

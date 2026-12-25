@@ -1,7 +1,7 @@
 //! Reading the records of one transcript, forwards for events and discovery, and backwards for
 //! the growth check.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::capabilities::HarnessVersion;
+use crate::event::Anchor;
 use crate::jsonl;
 use crate::time::Timestamp;
 use crate::tool_output::output_text;
@@ -120,10 +121,7 @@ impl Record {
 /// The uuid an anchor names the record by. A message sent while Claude was working is stored
 /// under a new uuid, but its echo on the live wire has the one it was sent with.
 fn anchor(value: &Value) -> Option<&str> {
-    let sent = is_queued_prompt(value)
-        .then(|| value["attachment"]["source_uuid"].as_str())
-        .flatten();
-    sent.or_else(|| value["uuid"].as_str())
+    queued_source_uuid(value).or_else(|| value["uuid"].as_str())
 }
 
 /// The uuids that earlier messages in the record were sent with. Claude joins the messages that
@@ -176,12 +174,20 @@ fn separated(value: Value) -> Vec<Value> {
 pub(super) fn is_queued_prompt(value: &Value) -> bool {
     let attachment = &value["attachment"];
     attachment["type"] == "queued_command"
-        && !matches!(
-            attachment["commandMode"].as_str(),
-            Some("task-notification" | "bash")
-        )
+        && !is_notification(value)
+        && attachment["commandMode"] != "bash"
         && attachment["isMeta"] != true
-        && matches!(attachment["origin"]["kind"].as_str(), None | Some("human"))
+        && !has_other_origin(attachment)
+}
+
+/// Whether a queued command that is neither a notification nor a user prompt is a non-aside
+/// trigger from Claude or another origin (not a queued `!` bash line).
+pub(super) fn is_queued_harness_trigger(value: &Value) -> bool {
+    let attachment = &value["attachment"];
+    attachment["type"] == "queued_command"
+        && !is_notification(value)
+        && attachment["commandMode"] != "bash"
+        && (attachment["isMeta"] == true || has_other_origin(attachment))
 }
 
 /// Which records a rewind took back.
@@ -304,6 +310,153 @@ pub(super) fn endings(path: &Path, ids: &BTreeSet<&str>) -> io::Result<Vec<Recor
     Ok(endings)
 }
 
+/// How the lines begin that the user typed for something other than the conversation, and what
+/// they printed: a `!` line, and a `#` line for Claude's memory.
+const ASIDES: &[&str] = &["<bash-input>", "<bash-std", "<user-memory-input>"];
+
+/// What Claude Code writes when there is nothing to say.
+const NO_CONTENT: &str = "(no content)";
+
+/// Whether user text is an aside (`!` bash line or `#` memory line) or Claude's `(no content)`
+/// placeholder, which emits no conversation item unless sent over the SDK.
+pub(super) fn is_user_aside_or_empty(text: &str) -> bool {
+    text == NO_CONTENT || ASIDES.iter().any(|start| text.starts_with(start))
+}
+
+/// Whether a `queued_command` attachment emits a conversation item (a queued user prompt or a
+/// task notification, rather than a queued `!` bash aside or non-user trigger).
+pub(super) fn is_queued_item(value: &Value) -> bool {
+    is_queued_prompt(value) || is_notification(value)
+}
+
+/// Whether `value` is a conversation item that `ClaudeReader` can emit an anchored event for
+/// (tighter than [`holds_items`], which is a fast prefilter for the growth check).
+fn is_conversation_item(value: &Value) -> bool {
+    if !holds_items(value) {
+        return false;
+    }
+    match value["type"].as_str() {
+        Some("user") => {
+            if holds_tool_result(value) || is_notification(value) {
+                return true;
+            }
+            if has_other_origin(value) {
+                return false;
+            }
+            is_sent_over_sdk(value)
+                || !is_user_aside_or_empty(&output_text(&value["message"]["content"]))
+        }
+        Some("attachment") if value["attachment"]["type"] == "queued_command" => {
+            is_queued_item(value)
+        }
+        _ => true,
+    }
+}
+
+/// The `source_uuid` of a queued prompt, when present and non-empty.
+fn queued_source_uuid(value: &Value) -> Option<&str> {
+    is_queued_prompt(value)
+        .then(|| value["attachment"]["source_uuid"].as_str())
+        .flatten()
+        .filter(|uuid| !uuid.is_empty())
+}
+
+/// Whether any record in `records` carries `forkedFrom` pointing to `parent_session_id`.
+pub(super) fn has_forked_from(records: &[Record], parent_session_id: &str) -> bool {
+    records
+        .iter()
+        .any(|record| record.value["forkedFrom"]["sessionId"].as_str() == Some(parent_session_id))
+}
+
+/// Builds the anchor translation map from a forked transcript whose copied records carry
+/// `forkedFrom: { sessionId, messageUuid }` pointing to `parent_session_id`.
+pub(super) fn fork_map_from_metadata(
+    records: &[Record],
+    rewound: &[bool],
+    parent_session_id: &str,
+) -> BTreeMap<Anchor, Anchor> {
+    let mut map = BTreeMap::new();
+    for (record, _) in records
+        .iter()
+        .zip(rewound)
+        .filter(|(record, is_rewound)| !*is_rewound && is_conversation_item(&record.value))
+    {
+        if record.value["forkedFrom"]["sessionId"].as_str() != Some(parent_session_id) {
+            continue;
+        }
+        // A record separated from `mergedSendUuids` keeps the uuid it was sent with.
+        if joined(&record.value).any(|sent| sent == record.uuid) {
+            if !record.uuid.is_empty() {
+                map.insert(
+                    Anchor::claude_uuid(&record.uuid),
+                    Anchor::claude_uuid(&record.uuid),
+                );
+            }
+            continue;
+        }
+        // A queued prompt with `source_uuid` is anchored by `source_uuid` in both sessions.
+        if let Some(sent) = queued_source_uuid(&record.value) {
+            map.insert(Anchor::claude_uuid(sent), Anchor::claude_uuid(sent));
+            continue;
+        }
+        if let Some(old) = record.value["forkedFrom"]["messageUuid"]
+            .as_str()
+            .filter(|uuid| !uuid.is_empty())
+        {
+            let new = record.anchor();
+            if !new.is_empty() {
+                map.insert(Anchor::claude_uuid(old), Anchor::claude_uuid(new));
+            }
+        }
+        // Unsplit joined prompts still resolve each merged send uuid in the forked transcript.
+        for sent in joined(&record.value).filter(|uuid| !uuid.is_empty()) {
+            map.entry(Anchor::claude_uuid(sent))
+                .or_insert_with(|| Anchor::claude_uuid(sent));
+        }
+    }
+    map
+}
+
+/// Builds the identity anchor translation map for a CLI `--fork-session` transcript that copied
+/// records from `parent_records` with their original UUIDs and no matching `forkedFrom`.
+pub(super) fn fork_map_against_parent(
+    parent_records: &[Record],
+    fork_records: &[Record],
+    fork_rewound: &[bool],
+) -> BTreeMap<Anchor, Anchor> {
+    let mut parent_anchors: BTreeSet<&str> = BTreeSet::new();
+    for record in parent_records
+        .iter()
+        .filter(|r| is_conversation_item(&r.value))
+    {
+        let anchor = record.anchor();
+        if !anchor.is_empty() {
+            parent_anchors.insert(anchor);
+        }
+        for sent in joined(&record.value).filter(|uuid| !uuid.is_empty()) {
+            parent_anchors.insert(sent);
+        }
+    }
+    let mut map = BTreeMap::new();
+    for (record, _) in fork_records
+        .iter()
+        .zip(fork_rewound)
+        .filter(|(record, is_rewound)| !*is_rewound && is_conversation_item(&record.value))
+    {
+        let anchor = record.anchor();
+        if !anchor.is_empty() && parent_anchors.contains(anchor) {
+            map.insert(Anchor::claude_uuid(anchor), Anchor::claude_uuid(anchor));
+        }
+        for sent in
+            joined(&record.value).filter(|uuid| !uuid.is_empty() && parent_anchors.contains(*uuid))
+        {
+            map.entry(Anchor::claude_uuid(sent))
+                .or_insert_with(|| Anchor::claude_uuid(sent));
+        }
+    }
+    map
+}
+
 /// The last item that a Fork copied from the session it was forked from and still holds, as it
 /// is named there.
 pub(super) fn fork_point(path: &Path) -> io::Result<Option<String>> {
@@ -321,7 +474,7 @@ pub(super) fn fork_point(path: &Path) -> io::Result<Option<String>> {
                 value["type"].as_str(),
                 Some("user" | "assistant" | "attachment" | "system")
             )
-            && holds_items(value)
+            && is_conversation_item(value)
     });
     Ok(last.and_then(|record| {
         let copied = if is_queued_prompt(&record.value) {
@@ -504,6 +657,23 @@ pub(super) fn is_added_by_claude(value: &Value) -> bool {
     ]
     .iter()
     .any(|flag| value[*flag] == true)
+}
+
+/// Whether a non-human, non-notification origin (such as `"peer"`, `"channel"`, or
+/// `"coordinator"`) sent the record or attachment.
+pub(super) fn has_other_origin(value: &Value) -> bool {
+    value["origin"]["kind"]
+        .as_str()
+        .is_some_and(|origin| origin != "human" && origin != "task-notification")
+}
+
+/// Whether a record Claude Code added itself starts or resets what follows (a compaction summary,
+/// a non-notification system prompt such as a scheduled wake-up, or a message from another origin),
+/// rather than decorating the preceding record like a `<system-reminder>`.
+pub(super) fn is_own_prompt_or_summary(value: &Value) -> bool {
+    value["isCompactSummary"] == true
+        || (value["promptSource"] == "system" && !is_notification(value))
+        || has_other_origin(value)
 }
 
 /// Whether the record is a prompt that came over the SDK, stored as it was sent. A slash command

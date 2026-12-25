@@ -42,6 +42,11 @@ string_id!(
     ToolCallId
 );
 
+string_id!(
+    /// A Harness's identifier for one entry of its Background work.
+    BackgroundWorkId
+);
+
 /// Which Harness-native anchoring scheme an [`Anchor`] uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -133,6 +138,78 @@ pub enum TurnOutcome {
     },
     /// The Turn was interrupted before completion.
     Interrupted,
+}
+
+/// Why a Turn started.
+///
+/// Only the Claude adapter and session reader tell the causes apart so far. The others say
+/// [`Message`](Self::Message) for every Turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TurnCause {
+    /// Somebody sent a message.
+    #[default]
+    Message,
+    /// Background work ended, or had something to report while it runs, such as a monitor.
+    BackgroundWork {
+        /// The entries known to have ended. It is empty when the work goes on, or when the
+        /// adapter doesn't know which entry it was.
+        finished: Vec<BackgroundWork>,
+    },
+    /// The Harness started it for another reason, such as a wake-up it had scheduled.
+    Harness,
+}
+
+impl TurnCause {
+    fn is_message(&self) -> bool {
+        *self == Self::Message
+    }
+}
+
+/// One thing a Harness keeps running after the Turn that started it moved on or ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundWork {
+    /// Identifies the entry, also to
+    /// [stop it](crate::command::CommandBody::StopBackgroundWork).
+    pub id: BackgroundWorkId,
+    /// What sort of work it is.
+    pub kind: BackgroundWorkKind,
+    /// Short human-readable description.
+    pub description: String,
+    /// When it started, if the Harness says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+}
+
+/// What sort of [`BackgroundWork`] an entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BackgroundWorkKind {
+    /// A shell command.
+    Command,
+    /// Something that watches for events and reports them to the agent.
+    Monitor,
+    /// A Subagent.
+    Subagent,
+    /// Any other work.
+    Other,
+}
+
+/// What is known about a Harness's Background work.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BackgroundWorkReport {
+    /// The Harness doesn't say, so something may be running. This holds until an adapter reports
+    /// something else.
+    #[default]
+    NotReported,
+    /// The Harness says what is running.
+    Reported {
+        /// All of it. Empty means that nothing is running.
+        entries: Vec<BackgroundWork>,
+    },
 }
 
 /// Whether a steer was withdrawn in time.
@@ -379,7 +456,11 @@ pub enum EventKind {
         capabilities: Capabilities,
     },
     /// A Turn started.
-    TurnStarted,
+    TurnStarted {
+        /// Why it started. A message is left out when this is serialized.
+        #[serde(default, skip_serializing_if = "TurnCause::is_message")]
+        cause: TurnCause,
+    },
     /// A Turn finished.
     TurnFinished {
         /// How the Turn ended.
@@ -573,6 +654,13 @@ pub enum EventKind {
         /// What it reported back.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<String>,
+    },
+    /// The Harness's Background work changed.
+    ///
+    /// The work ends with the Harness's process at the latest, and no event says so then.
+    BackgroundWorkChanged {
+        /// What is known now, which replaces the previous report.
+        report: BackgroundWorkReport,
     },
     /// The conversation moved to another Harness session.
     SessionSwitched {

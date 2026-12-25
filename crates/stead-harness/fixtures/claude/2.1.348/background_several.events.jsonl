@@ -1,0 +1,84 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"In one message, make three Bash calls, each with run_in_background true: `sleep 7; echo a`, `sleep 7; echo b` and `sleep 7; echo c`, with the descriptions 'a', 'b' and 'c'. Then reply at once with the single word: started. When you are told that they finished, reply with the single word: noticed"}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000022"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 7; echo a","description":"a","run_in_background":true},"title":"a"}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"bb0l3mzrb","kind":"command","description":"a","started_at":1798149580087}]}}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000028"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Command running in background with ID: bb0l3mzrb. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/bb0l3mzrb.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000028"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Command running in background with ID: bb0l3mzrb. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/bb0l3mzrb.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000041"},"type":"tool_call_started","call_id":"toolu_0002","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 7; echo b","description":"b","run_in_background":true},"title":"b"}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"bb0l3mzrb","kind":"command","description":"a","started_at":1798149580087},{"id":"bh4sphndc","kind":"command","description":"b","started_at":1798149580342}]}}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"tool_output_delta","call_id":"toolu_0002","delta":"Command running in background with ID: bh4sphndc. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/bh4sphndc.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"tool_call_finished","call_id":"toolu_0002","status":"completed","result":"Command running in background with ID: bh4sphndc. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/bh4sphndc.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000060"},"type":"tool_call_started","call_id":"toolu_0003","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 7; echo c","description":"c","run_in_background":true},"title":"c"}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"bb0l3mzrb","kind":"command","description":"a","started_at":1798149580087},{"id":"bh4sphndc","kind":"command","description":"b","started_at":1798149580342},{"id":"b65ztu4na","kind":"command","description":"c","started_at":1798149580574}]}}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000064"},"type":"tool_output_delta","call_id":"toolu_0003","delta":"Command running in background with ID: b65ztu4na. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/b65ztu4na.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000064"},"type":"tool_call_finished","call_id":"toolu_0003","status":"completed","result":"Command running in background with ID: b65ztu4na. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/b65ztu4na.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"type":"context_usage","used_tokens":2798}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"started"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000071"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":3285}
+{"type":"context_usage","used_tokens":3285,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4293,"cache_write_tokens":1486,"output_tokens":300,"model":"claude-haiku-5-5","cost":{"nanos":379080,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"bh4sphndc","kind":"command","description":"b","started_at":1798149580342},{"id":"b65ztu4na","kind":"command","description":"c","started_at":1798149580574}]}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"b65ztu4na","kind":"command","description":"c","started_at":1798149580574}]}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"bb0l3mzrb","kind":"command","description":"a","started_at":1798149580087}]}}
+{"type":"reasoning_started","reasoning_id":"msg_0003:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"I"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"'m weighing whether to"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" reply \"noticed\" now"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":", since the user as"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ked for that"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" when"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" they're"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" told the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" tasks finished."}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" Only one of three background"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" tasks has completed so"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" far, and the inst"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ruction could"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" m"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ean all of"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" them, so this"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" is ambiguous."}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"\n\n"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"I'm still"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" weighing whether \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"noticed\" applies y"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"et, since the"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" user wants"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" it once"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" they're told all"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" the tasks finished."}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" Only \""}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"a\" has complet"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ed, so I'll"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" say that"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" plainly and"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" ke"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ep waiting for \"b\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" and \"c\""}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":" rather than repl"}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"ying with the single word early."}
+{"type":"reasoning_delta","reasoning_id":"msg_0003:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000166"},"type":"reasoning_finished","reasoning_id":"msg_0003:0"}
+{"type":"assistant_message_started","message_id":"msg_0003"}
+{"type":"assistant_text_delta","message_id":"msg_0003","delta":"Only \"a\" has finished"}
+{"type":"assistant_text_delta","message_id":"msg_0003","delta":" so far; waiting on"}
+{"type":"assistant_text_delta","message_id":"msg_0003","delta":" \"b\" and \"c\"."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000172"},"type":"assistant_message_finished","message_id":"msg_0003"}
+{"type":"context_usage","used_tokens":4128,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":3280,"cache_write_tokens":379,"output_tokens":465,"model":"claude-haiku-5-5","cost":{"nanos":313075,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"bh4sphndc","kind":"command","description":"b","started_at":1798149580342},{"id":"b65ztu4na","kind":"command","description":"c","started_at":1798149580574}]}}
+{"type":"assistant_message_started","message_id":"msg_0004"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"no"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"ticed"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000185"},"type":"assistant_message_finished","message_id":"msg_0004"}
+{"type":"context_usage","used_tokens":4880,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":3659,"cache_write_tokens":1212,"output_tokens":5,"model":"claude-haiku-5-5","cost":{"nanos":190990,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}

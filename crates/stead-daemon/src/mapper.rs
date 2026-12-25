@@ -18,7 +18,7 @@ use serde_json::Value;
 use stead_harness::{
     Anchor, Attachment, Capabilities, Command, CommandId, ContentBlock, Event, EventKind,
     MessageId, NativeSessionId, NoticeLevel, ReasoningId, SubagentScope, SwitchCause, ToolCallId,
-    ToolCallStatus, ToolKind, TurnOutcome,
+    ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
 use stead_protocol::Ulid;
 use stead_protocol::thread_log::limit::{TextBudget, cut_new_item};
@@ -253,7 +253,9 @@ pub fn process_ended(
     let mut mapper = Mapper {
         state,
         // The Turn boundaries it writes are the Thread's own, with no scope or anchor.
-        event: &Event::new(EventKind::TurnStarted),
+        event: &Event::new(EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }),
         new_id,
         entries: Vec::new(),
         session: None,
@@ -289,7 +291,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     capabilities: capabilities.clone(),
                 });
             }
-            EventKind::TurnStarted => self.start_turn(),
+            EventKind::TurnStarted { .. } => self.start_turn(),
             EventKind::TurnFinished { outcome } => {
                 let outcome = self.outcome(outcome);
                 // A request this Turn didn't use may still stop the one that is due.
@@ -416,6 +418,7 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
             kind @ (EventKind::ModeChanged { .. }
             | EventKind::ModelChanged { .. }
             | EventKind::CommandsChanged { .. }
+            | EventKind::BackgroundWorkChanged { .. }
             | EventKind::ContextUsage { .. }
             | EventKind::TurnUsage { .. }) => {
                 tracing::debug!(?kind, "left out a change to the Harness session");

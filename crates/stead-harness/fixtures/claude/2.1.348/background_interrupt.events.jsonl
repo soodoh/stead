@@ -1,0 +1,52 @@
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"mode_changed","access_level":"full_access","plan_mode":false}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Run the bash command `sleep 20` with run_in_background true, with the description 'slow wait'. Don't wait for it: right after starting it, count from 1 to 400 in words, one number per line, without using tools."}]}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000022"},"type":"tool_call_started","call_id":"toolu_0001","tool_name":"Bash","tool_kind":"command","input":{"command":"sleep 20","description":"slow wait","run_in_background":true},"title":"slow wait"}
+{"type":"context_usage","used_tokens":2559}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"bzg3lu360","kind":"command","description":"slow wait","started_at":1798149600619}]}}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000028"},"type":"tool_output_delta","call_id":"toolu_0001","delta":"Command running in background with ID: bzg3lu360. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/bzg3lu360.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000028"},"type":"tool_call_finished","call_id":"toolu_0001","status":"completed","result":"Command running in background with ID: bzg3lu360. Output is being written to: /tmp/claude-1000/-work/00000000-0000-4000-8000-000000000001/tasks/bzg3lu360.output. You will be notified when it completes. To check interim output, use Read on that file path."}
+{"type":"assistant_message_started","message_id":"msg_0002"}
+{"type":"assistant_text_delta","message_id":"msg_0002","delta":"1\n2\n3\n4"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000033"},"type":"assistant_message_finished","message_id":"msg_0002"}
+{"type":"context_usage","used_tokens":2706}
+{"type":"context_usage","used_tokens":2706,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1794,"cache_write_tokens":663,"output_tokens":100,"model":"claude-haiku-5-5","cost":{"nanos":209660,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"interrupted"}}
+{"type":"turn_started"}
+{"anchor":{"kind":"claude_uuid","value":"5e089a84-5682-5b32-a40a-d7047a923d6a"},"type":"user_message","command_id":"cmd-3","content":[{"type":"text","text":"Never mind the counting. Reply with the single word: ok"}]}
+{"type":"assistant_message_started","message_id":"msg_0003"}
+{"type":"assistant_text_delta","message_id":"msg_0003","delta":"ok"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"assistant_message_finished","message_id":"msg_0003"}
+{"type":"context_usage","used_tokens":2744,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2696,"cache_write_tokens":40,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":34360,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
+{"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"bzg3lu360","kind":"command","description":"slow wait","started_at":1798149600619}]}}
+{"type":"reasoning_started","reasoning_id":"msg_0004:0"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"The background task"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" has finished with"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" exit code 0, so there"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"'s nothing to act"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" on beyond acknowled"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"ging it. The"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" user's last instruction was just"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" to reply \"ok\", so"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" a"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" br"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"ief confirmation that the background"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" sleep completed successfully"}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":" is enough."}
+{"type":"reasoning_delta","reasoning_id":"msg_0004:0","delta":"\n\n"}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000090"},"type":"reasoning_finished","reasoning_id":"msg_0004:0"}
+{"type":"assistant_message_started","message_id":"msg_0004"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"The background `"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"sleep 20` task"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":" finished with exit code 0"}
+{"type":"assistant_text_delta","message_id":"msg_0004","delta":"."}
+{"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000097"},"type":"assistant_message_finished","message_id":"msg_0004"}
+{"type":"context_usage","used_tokens":3282,"window_tokens":1000000}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2736,"cache_write_tokens":381,"output_tokens":161,"model":"claude-haiku-5-5","cost":{"nanos":155885,"currency":"USD"}}
+{"type":"turn_finished","outcome":{"type":"completed"}}

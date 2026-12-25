@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::database::{Assistant, Body, Message, Part, Session, Shell, Tool, ToolState, V1End};
 use crate::event::{
     Anchor, Event, EventKind, MessageId, ReasoningId, SubagentOutcome, SubagentScope, ToolCallId,
-    ToolCallStatus, ToolKind, TurnOutcome,
+    ToolCallStatus, ToolKind, TurnCause, TurnOutcome,
 };
 use crate::reader::SessionEvent;
 use crate::time::Timestamp;
@@ -440,7 +440,9 @@ impl Teller<'_> {
                 last_text = None;
                 // A Subagent has no Turns.
                 if self.scope.is_none() {
-                    told.push(EventKind::TurnStarted);
+                    told.push(EventKind::TurnStarted {
+                        cause: TurnCause::Message,
+                    });
                 }
             }
             let next_step = messages[index + 1..]

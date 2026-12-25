@@ -1,4 +1,5 @@
-{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent"]}
+{"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork"]}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"mode_changed","access_level":"full_access","plan_mode":false}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"bd4ad887-f4e0-5b3f-87a4-43ff72d3095e"},"type":"user_message","command_id":"cmd-1","content":[{"type":"text","text":"Use the Agent tool once, in the foreground (run_in_background false), with the description 'count'. Tell the subagent to read notes.txt and reply with the sum of its numbers. Then reply with that sum only."}]}
@@ -43,6 +44,7 @@
 {"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Use SendMessage to tell that same agent to reply with the word: heron. Wait for its reply, then reply with it."}]}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000118"},"type":"tool_call_started","call_id":"toolu_0003","tool_name":"SendMessage","tool_kind":"other","input":{"to":"ab79833f326671a9a","message":"Reply with the word: heron","summary":"Ask agent to reply with heron","type":"message","recipient":"ab79833f326671a9a","recipient_kind":"agent","content":"Reply with the word: heron"},"title":"SendMessage"}
 {"type":"context_usage","used_tokens":6632,"window_tokens":1000000}
+{"type":"background_work_changed","report":{"type":"reported","entries":[{"id":"ab79833f326671a9a","kind":"subagent","description":"count","started_at":1798082205399}]}}
 {"type":"subagent_started","subagent":"toolu_0001","call_id":"toolu_0003","description":"count","agent_type":"general-purpose","prompt":"Reply with the word: heron"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000124"},"type":"tool_output_delta","call_id":"toolu_0003","delta":"{\"success\":true,\"message\":\"Resuming agent ab79833\",\"resumedAgentId\":\"ab79833f326671a9a\",\"pin\":{\"id\":\"ab79833f326671a9a\",\"name\":\"ab79833f326671a9a\",\"ref\":\"87cf3d\"}}"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000124"},"type":"tool_call_finished","call_id":"toolu_0003","status":"completed","result":[{"type":"text","text":"{\"success\":true,\"message\":\"Resuming agent ab79833\",\"resumedAgentId\":\"ab79833f326671a9a\",\"pin\":{\"id\":\"ab79833f326671a9a\",\"name\":\"ab79833f326671a9a\",\"ref\":\"87cf3d\"}}"}]}
@@ -53,6 +55,7 @@
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000129"},"type":"assistant_text_delta","message_id":"00000000-0000-4000-8000-000000000129","delta":"heron"}
 {"scope":"toolu_0001","anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000129"},"type":"assistant_message_finished","message_id":"00000000-0000-4000-8000-000000000129"}
 {"type":"subagent_finished","subagent":"toolu_0001","outcome":{"type":"completed"},"result":"heron"}
+{"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"reasoning_started","reasoning_id":"msg_0006:0"}
 {"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":"The message is"}
 {"type":"reasoning_delta","reasoning_id":"msg_0006:0","delta":" sent, and the reply will"}
@@ -96,7 +99,7 @@
 {"type":"context_usage","used_tokens":6903,"window_tokens":1000000}
 {"type":"turn_usage","input_tokens":6,"cache_read_tokens":12940,"cache_write_tokens":290,"output_tokens":299,"model":"claude-haiku-5-5","cost":{"nanos":473150,"currency":"USD"}}
 {"type":"turn_finished","outcome":{"type":"completed"}}
-{"type":"turn_started"}
+{"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"ab79833f326671a9a","kind":"subagent","description":"count","started_at":1798082205399}]}}
 {"type":"reasoning_started","reasoning_id":"msg_0008:0"}
 {"type":"reasoning_delta","reasoning_id":"msg_0008:0","delta":"I'm checking whether this"}
 {"type":"reasoning_delta","reasoning_id":"msg_0008:0","delta":" notice,"}
