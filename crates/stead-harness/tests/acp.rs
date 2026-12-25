@@ -4196,6 +4196,36 @@ fn a_cursor_beside_a_prompt_is_placed_however_late_its_message_comes() {
 }
 
 #[test]
+fn a_prompt_that_waits_for_the_next_turn_is_placed_there() {
+    let before_next = cursor(
+        "cur-2",
+        "before",
+        "user_message",
+        "user-2",
+        &json!({"rewind": {}}),
+    );
+    let mut adapter = ready(&v2_agent());
+    let first = prompt(&mut adapter, "cmd-1", "One");
+    let second = prompt(&mut adapter, "cmd-2", "Two");
+    let answer = |request: &Value, id: &str| result(request, &json!({"messageId": id}));
+    feed(
+        &mut adapter,
+        &[
+            state("running"),
+            answer(&first, "user-1"),
+            update(&whole_message("agent_message", "agent-1")),
+            idle("end_turn"),
+            update(&whole_message("user_message", "user-2")),
+            update(&before_next),
+            answer(&second, "user-2"),
+        ],
+    );
+    events(&mut adapter);
+    assert_eq!(rewinds_with(&mut adapter, "user-1"), None);
+    assert_eq!(rewinds_with(&mut adapter, "agent-1"), Some(json!("cur-2")));
+}
+
+#[test]
 fn a_rewind_to_an_unknown_cursor_leaves_nothing_to_rewind_to() {
     let rewind = json!({"rewind": {}});
     let mut adapter = ready(&v2_agent());

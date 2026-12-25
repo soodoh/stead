@@ -1560,7 +1560,8 @@ impl AcpAdapter {
                 self.report_background(background);
                 if !self.turn_active {
                     self.start_turn();
-                    for prompt in self.in_flight.iter().filter(|prompt| prompt.starts_turn) {
+                    // Any later one waits for a Turn of its own, or is added to this one.
+                    if let Some(prompt) = self.in_flight.iter().find(|prompt| prompt.starts_turn) {
                         let command_id = prompt.command_id.to_string();
                         self.cursors.saw(Entity::Prompt(command_id));
                     }
