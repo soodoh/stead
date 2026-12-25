@@ -735,8 +735,24 @@ fn convert_exit_status(status: std::process::ExitStatus) -> ExitStatus {
     }
 }
 
+/// Sets `stream`'s read timeout, ignoring macOS's `EINVAL` once the peer has closed the
+/// socket (even with unread bytes still buffered). Zero-duration timeouts and other I/O
+/// errors still fail.
+pub(crate) fn set_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignores macOS closed-socket EINVAL while propagating zero-duration and other errors"
+    )]
+    match stream.set_read_timeout(timeout) {
+        // macOS refuses socket options once the peer has closed the connection, even with
+        // messages still buffered. Reads can't block then, so no timeout is needed.
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
 fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
-    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = set_read_timeout(&stream, Some(HANDSHAKE_TIMEOUT));
     let mut decoder = Decoder::<ClientMessage>::new();
     let mut buf = [0u8; 8 * 1024];
 
@@ -787,7 +803,7 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<Shared>) {
         }
     };
 
-    let _ = stream.set_read_timeout(None);
+    let _ = set_read_timeout(&stream, None);
     if role == Role::LinkShim {
         serve_link(stream, decoder, &mut buf, shared);
     } else {
@@ -1194,5 +1210,27 @@ unsafe fn write_raw_all(fd: RawFd, mut bytes: &[u8]) {
             return;
         }
         bytes = &bytes[written as usize..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_read_timeout_rejects_zero_and_drains_a_closed_socket() {
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        let err = set_read_timeout(&stream, Some(Duration::ZERO)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.raw_os_error(), None);
+
+        peer.write_all(b"buffered").unwrap();
+        drop(peer);
+
+        set_read_timeout(&stream, Some(Duration::from_secs(10))).unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"buffered");
+        set_read_timeout(&stream, None).unwrap();
     }
 }

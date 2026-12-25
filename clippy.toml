@@ -1,0 +1,5 @@
+# Disallow raw UnixStream timeout calls so macOS closed-socket EINVAL is handled consistently.
+disallowed-methods = [
+    { path = "std::os::unix::net::UnixStream::set_read_timeout", reason = "on macOS, setsockopt(SO_RCVTIMEO) returns EINVAL once the peer closes the socket even while unread bytes remain buffered; use a helper that ignores OS EINVAL (while propagating zero-duration and other I/O errors) annotated with #[expect(clippy::disallowed_methods, reason = \"...\")]" },
+    { path = "std::os::unix::net::UnixStream::set_write_timeout", reason = "on macOS, setsockopt(SO_SNDTIMEO) returns EINVAL once the peer closes the socket; use a helper that ignores OS EINVAL (while propagating zero-duration and other I/O errors) annotated with #[expect(clippy::disallowed_methods, reason = \"...\")]" },
+]
