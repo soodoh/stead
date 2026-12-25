@@ -55,9 +55,12 @@
 //!   starts its own Turn. So it does if 1.x died before it recorded that the step ended, once a
 //!   later step is stored: nothing then tells it from a prompt sent after opencode died.
 //! - A step that opencode died in ends its Turn at the next prompt, unless 1.x wrote the step
-//!   after that prompt, as a shell command that reports its output does: the prompt then came while
-//!   opencode worked, and stays in the Turn. Rows that a fork, `opencode import` or pruning wrote
-//!   again don't show that, and nor do 2.x's, so there the prompt starts its own Turn.
+//!   after that prompt, as a shell command that reports its output does, or a running `task`
+//!   call's Subagent (or one nested under it) wrote messages belonging to that call after it: the
+//!   prompt then came while opencode worked, and stays in the Turn. Rows that a fork, `opencode
+//!   import` or pruning wrote again, a later `task` call continuing the same Subagent, and prompts
+//!   sent directly to the Subagent don't show that, and nor do 2.x's, so there the prompt starts
+//!   its own Turn.
 //! - In 1.x, a command that runs a Subagent, such as `/review`, is stored as a message that
 //!   holds only a `subtask` part. It is told with no user message, and otherwise counts as a
 //!   prompt, so one sent after opencode stopped starts a new Turn.
@@ -189,12 +192,8 @@ fn read(
         if is_taken_back(child, reverted_from) {
             continue;
         }
-        let messages = match database.messages(child) {
-            Ok(messages) => messages,
-            // It is flagged itself, and the session that started it still reads.
-            Err(ReaderError::Flagged(_)) => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        // A flagged child is flagged itself, and the session that started it still reads.
+        let messages = ok_unless_flagged(database.messages(child), Vec::new())?;
         subagents.push(SessionMessages {
             session: child,
             being_written: is_being_written(child, &messages, now),
@@ -202,7 +201,12 @@ fn read(
             copied_through: None,
         });
     }
-    let mut records = events::records(&own, &subagents, prompted);
+    let nested = if root.is_v1 && root.parent_id.is_none() {
+        nested_subagents(database, &children, root, &subagents)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut records = events::records(&own, &subagents, &nested, prompted);
 
     if let Some(anchor) = after {
         let lost = || ReaderError::AnchorNotFound(anchor.clone());
@@ -225,6 +229,51 @@ fn read(
         .into_iter()
         .flat_map(|Record { events, .. }| events)
         .collect())
+}
+
+fn ok_unless_flagged<T>(result: Result<T, ReaderError>, fallback: T) -> Result<T, ReaderError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(ReaderError::Flagged(_)) => Ok(fallback),
+        Err(error) => Err(error),
+    }
+}
+
+/// Loads the 1.x Subagents nested under `direct` (grandchildren and deeper), skipping any taken
+/// back by a staged revert on their parent and any that fail to decode.
+fn nested_subagents<'a>(
+    database: &Database,
+    children: &BTreeMap<&'a str, Vec<&'a Session>>,
+    root: &'a Session,
+    direct: &[SessionMessages<'a>],
+) -> Result<BTreeMap<&'a str, Vec<Message>>, ReaderError> {
+    let mut nested = BTreeMap::new();
+    let mut pending: Vec<&'a Session> = direct
+        .iter()
+        .filter(|child| child.session.is_v1 && !child.messages.is_empty())
+        .map(|child| child.session)
+        .collect();
+    let mut seen: BTreeSet<&'a str> = std::iter::once(root.id.as_str())
+        .chain(direct.iter().map(|child| child.session.id.as_str()))
+        .collect();
+    while let Some(parent) = pending.pop() {
+        // A flagged parent or child is flagged itself, and the session above it still reads.
+        let reverted_from = ok_unless_flagged(reverted_from(database, parent), None)?;
+        for &child in children.get(parent.id.as_str()).into_iter().flatten() {
+            if !child.is_v1
+                || is_taken_back(child, reverted_from)
+                || !seen.insert(child.id.as_str())
+            {
+                continue;
+            }
+            let messages = ok_unless_flagged(database.messages(child), Vec::new())?;
+            if !messages.is_empty() {
+                pending.push(child);
+            }
+            nested.insert(child.id.as_str(), messages);
+        }
+    }
+    Ok(nested)
 }
 
 /// Each session's Subagent sessions.
@@ -336,7 +385,7 @@ fn fork_point(
         being_written: false,
         copied_through: None,
     };
-    let told = events::records(&original, &[], None);
+    let told = events::records(&original, &[], &BTreeMap::new(), None);
     // opencode leaves what is still running out of a fork, even at its boundary. A copy keeps
     // its message's place.
     let copied = database.seqs_through(&session.id, copied_seq)?;
