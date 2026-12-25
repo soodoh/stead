@@ -1106,6 +1106,8 @@ fn ended_terminal_keeps_last_screen_and_restarts_cleanly() {
     let home = Home::new();
     let repo = home.paths().data.join("repo");
     init_git_repo(&repo);
+    // As the OS reports it: macOS's temporary directory is behind a symlink.
+    let repo = fs::canonicalize(&repo).unwrap();
     let run_file = home.paths().data.join("runs");
     let gate_file = home.paths().data.join("exit-run-1");
 
