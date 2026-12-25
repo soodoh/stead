@@ -1,0 +1,59 @@
+name: macOS cache
+
+# Saves main's Rust build cache for macOS when the dependencies change. CI saves caches only on main,
+# where it tests only Linux, and macos.yml runs once a night. Between those runs every PR's macOS job
+# would rebuild whatever changed since, often most of the dependencies, which takes about 4 minutes.
+on:
+  push:
+    branches:
+      - main
+    # What rust-cache's key is made from: the lockfile, the manifests, cargo's config and, in
+    # mise.toml, the Rust version.
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - .cargo/config.toml
+      - mise.toml
+      - .github/workflows/macos-cache.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A run in progress finishes, since the next one builds on its cache. Of the runs waiting behind it,
+# GitHub keeps only the newest.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Refresh Rust cache
+    # GitHub may have no macOS runner. The cache then stays old until the next run of this workflow or
+    # macos.yml.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5
+
+      - name: Cache Rust build
+        id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The id of the job that uses this cache, `test` in ci.yml and macos.yml: their keys hold it.
+          shared-key: test
+
+      # The Rust builds of `mise run check:test`. The doc tests need some dependencies built differently,
+      # and cargo can't build them without running them. Leave out neither: once a cache is saved
+      # under a key, rust-cache never adds to it.
+      - name: Build tests
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          cargo nextest run --workspace --locked --no-run
+          cargo test --doc --workspace --locked
