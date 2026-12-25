@@ -72,18 +72,21 @@ fn is_marker(line: &str) -> bool {
         || text.chars().all(|c| "#-*+_=`~:".contains(c))
 }
 
-/// `text` with what is open in its last paragraph closed: emphasis, code and the address of a link.
+/// `text` with what is open in its last paragraph closed: bold text and code. A single `*` or `_`
+/// is as often a part of the text, as in `*.rs`, so it waits for the one that closes it.
 pub(super) fn closed(mut text: String) -> String {
     let mut end = text.trim_end().len();
     if text[end..].matches('\n').count() > 1 {
         // The paragraph is complete, so its markers are only text.
         return text;
     }
-    let (markers, ends_in_text) = left_as_text(&text);
     let mut closing = String::new();
-    let mut in_code = false;
-    for at in markers {
+    for at in left_as_text(&text) {
         let marker = &text[at.clone()];
+        let is_code = marker.starts_with('`');
+        if !is_code && marker != "**" {
+            continue;
+        }
         if at.end == end {
             if end == text.len() {
                 // What it opens is still to come.
@@ -91,33 +94,25 @@ pub(super) fn closed(mut text: String) -> String {
             }
             break;
         }
-        in_code = marker.starts_with('`');
-        // As in `2 * 3`, `a_b` and `~5`.
-        let is_apart = text[at.end..].starts_with(char::is_whitespace)
-            || text[..at.start].ends_with(|c: char| c.is_ascii_alphanumeric())
-            || marker == "~";
-        if in_code || !is_apart {
+        // As in `2 ** 3`, `a**b` and `**/*.rs`.
+        let is_apart = text[at.end..].starts_with(|c: char| c.is_whitespace() || c == '/')
+            || text[..at.start].ends_with(|c: char| c.is_ascii_alphanumeric());
+        if is_code || !is_apart {
             closing.insert_str(0, marker);
         }
-        if in_code {
+        if is_code {
             break;
         }
-    }
-    let last_word = text[..end].rsplit(char::is_whitespace).next();
-    let address = last_word.and_then(|word| word.rsplit_once("]("));
-    if ends_in_text && !in_code && address.is_some_and(|(_, address)| !address.contains(')')) {
-        closing.insert(0, ')');
     }
     text.truncate(end);
     text + &closing
 }
 
 /// The runs of markers in the last paragraph of `text` that the parser takes for text, since
-/// nothing closes them, and whether `text` ends in text, as opposed to code.
-fn left_as_text(text: &str) -> (Vec<Range<usize>>, bool) {
+/// nothing closes them.
+fn left_as_text(text: &str) -> Vec<Range<usize>> {
     let mut markers: Vec<Range<usize>> = Vec::new();
     let mut is_code = false;
-    let mut ends_in_text = false;
     for (event, at) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(_)) => {
@@ -130,15 +125,10 @@ fn left_as_text(text: &str) -> (Vec<Range<usize>>, bool) {
             )
             | Event::End(TagEnd::Table)
             | Event::Rule => markers.clear(),
-            Event::Code(_) => ends_in_text = false,
-            Event::Text(_) => {
-                ends_in_text = !is_code;
-                if is_code {
-                    continue;
-                }
+            Event::Text(_) if !is_code => {
                 for (offset, c) in text[at.clone()].char_indices() {
                     let start = at.start + offset;
-                    if !"*_~`".contains(c) {
+                    if !"*`".contains(c) {
                         continue;
                     }
                     match markers.last_mut() {
@@ -153,5 +143,5 @@ fn left_as_text(text: &str) -> (Vec<Range<usize>>, bool) {
             _ => {}
         }
     }
-    (markers, ends_in_text)
+    markers
 }

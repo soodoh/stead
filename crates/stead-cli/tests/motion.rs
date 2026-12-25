@@ -508,23 +508,55 @@ fn an_idle_conversation_draws_nothing() {
 }
 
 #[test]
-fn a_subagent_that_goes_on_after_the_turn_still_moves() {
+fn a_subagent_that_goes_on_after_the_turn_moves_while_it_shows() {
     let steady = FakeSteady::new();
     let mut log = Log::new(&steady);
     let mut driver = open_turn(&steady, &mut log);
+    let subagent = id(0, 4);
     let started = json!({
         "type": "subagent_started", "subagent_id": "s1", "description": "Look around",
         "harness_ids": [], "status": "in_progress",
     });
-    log.stream(&mut driver, [create(&id(0, 4), started), completed("f1")]);
-    assert_hides(&driver, "Working");
+    let bodies = [
+        create(&subagent, started),
+        text("a1", "assistant_message", "It is looking."),
+        completed("f1"),
+    ];
+    log.stream(&mut driver, bodies);
+    assert_hides(&driver, "Look around");
     is_redrawn(&mut driver);
     driver.tick_at(66);
-    assert!(is_redrawn(&mut driver));
-    log.stream(&mut driver, [set_status(&id(0, 4), "completed")]);
-    is_redrawn(&mut driver);
-    driver.tick_at(200);
     assert!(!is_redrawn(&mut driver));
+
+    click_on(&mut driver, "Worked");
+    is_redrawn(&mut driver);
+    driver.tick_at(180);
+    assert_shows(&driver, "⠹ Look around");
+    assert!(is_redrawn(&mut driver));
+    log.stream(&mut driver, [set_status(&subagent, "completed")]);
+    is_redrawn(&mut driver);
+    driver.tick_at(300);
+    assert!(!is_redrawn(&mut driver));
+}
+
+#[test]
+fn the_cursor_on_the_last_block_goes_back_to_the_end() {
+    let steady = FakeSteady::new();
+    let mut log = Log::new(&steady);
+    let mut driver = open_turn(&steady, &mut log);
+    let replies = (0..12).map(|at| {
+        text(
+            &format!("a{at}"),
+            "assistant_message",
+            "One\n\nTwo\n\nThree",
+        )
+    });
+    log.stream(&mut driver, replies);
+    driver.key(KeyCode::Esc);
+    type_text(&mut driver, "kkkkkkkkkkkk");
+    assert_hides(&driver, "Working");
+    type_text(&mut driver, "jjjjjjjjjjjj");
+    assert_shows(&driver, "Working");
 }
 
 /// Counts what is written to it.

@@ -257,12 +257,7 @@ fn result(item: &Item) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Motion;
-
-    const STILL: Pulse = Pulse {
-        motion: Motion::Off,
-        millis: 0,
-    };
+    use crate::render::motion::STILL_PULSE;
 
     fn reviewer(activity: &str) -> Subagent {
         Subagent {
@@ -278,7 +273,7 @@ mod tests {
     /// Asserts what is on the row at this width, whatever the space before its right end.
     #[track_caller]
     fn assert_row(subagent: &Subagent, width: usize, expected: &str) {
-        let row = subagent.row(STILL, width).line;
+        let row = subagent.row(STILL_PULSE, width).line;
         assert_eq!(row.width(), width);
         let row = row.to_string();
         let parts = row.split("  ").map(str::trim).filter(|it| !it.is_empty());
@@ -310,7 +305,7 @@ mod tests {
     fn a_card_gives_up_the_model_before_the_name() {
         let subagent = reviewer("The change is right.");
         let card = |width| {
-            let rows = subagent.card(STILL, width).into_iter();
+            let rows = subagent.card(STILL_PULSE, width).into_iter();
             let rows = rows.map(|row| row.line.to_string());
             rows.collect::<Vec<_>>().join("\n")
         };

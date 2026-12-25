@@ -18,9 +18,9 @@ const SLOWEST: f64 = 40.0;
 /// How long it takes without more of a text for its last word to show, though it may not be whole.
 const QUIET: Duration = Duration::from_millis(400);
 
-/// The most bytes of a word that are held back until the rest of it is there. A web address can
-/// be longer.
-const LONGEST_WORD: usize = 40;
+/// The most bytes that are held back until the rest of the word is there. Most links are shorter,
+/// and text in a script that has no spaces between words is longer.
+const LONGEST_WORD: usize = 200;
 
 /// The texts that are streaming in, or that haven't shown in full yet. Any other shows in full.
 #[derive(Debug, Default)]

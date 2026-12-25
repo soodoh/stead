@@ -16,7 +16,7 @@ pub(crate) mod item_text;
 mod markdown;
 pub(crate) mod motion;
 pub mod outline;
-mod panel;
+mod output_box;
 mod popup;
 mod rows;
 mod sidebar;
@@ -178,7 +178,7 @@ impl ThreadAreas {
             .unwrap_or(u16::MAX)
             .min((area.height / 3).max(1));
         // The composer's border and the status line have a row each.
-        let output = panel::height(view, area.height.saturating_sub(composer + 2));
+        let output = output_box::height(view, area.height.saturating_sub(composer + 2));
         let [conversation, output, border, composer, status] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(output),
@@ -358,7 +358,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
 fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     let areas = ThreadAreas::new(view, area);
     draw_conversation(frame, view, &areas);
-    panel::draw(frame, view, areas.output);
+    output_box::draw(frame, view, areas.output);
     let has_focus = view.focus == Focus::Composer;
     frame.render_widget(horizontal(areas.border, has_focus), areas.border);
     // Says where what is written in a Subagent View goes.

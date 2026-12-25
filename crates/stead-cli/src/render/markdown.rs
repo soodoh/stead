@@ -937,10 +937,7 @@ mod tests {
             ("See **bold text", "See {bold}bold text"),
             ("See **bold ", "See {bold}bold"),
             ("See **bold\ntext\n", "See {bold}bold text"),
-            ("See **bold *both ", "See {bold}bold {bold italic}both"),
             ("**`a` and `b", "{yellow bold}a{bold} and {yellow bold}b"),
-            ("See _it", "See {italic}it"),
-            ("See ~~old", "See {struck}old"),
             ("# See **it", "{bold underlined}See it"),
             ("- **a**\n- **b", "{cyan}• {bold}a\n{cyan}• {bold}b"),
             ("Run `cargo test", "Run {yellow}cargo test"),
@@ -949,10 +946,6 @@ mod tests {
             (
                 "At https://a.dev/_x/y **it",
                 "At {blue underlined}https://a.dev/_x/y<https://a.dev/_x/y>{} {bold}it",
-            ),
-            (
-                "See [the docs](https://a.dev/gui",
-                "See {blue underlined}the docs<https://a.dev/gui>",
             ),
             // Nothing is in it yet.
             ("See **", "See"),
@@ -965,12 +958,14 @@ mod tests {
     #[test]
     fn a_marker_that_opens_nothing_stays_as_it_is() {
         for text in [
-            "2 * 3 is",
+            "2 ** 3 is",
             "2 *",
-            "a_b is",
-            r"\*a is",
-            "~5 is",
-            "- 2*3\n- b",
+            "a**b is",
+            "in *.rs files",
+            "a _private one",
+            "in **/*.rs files",
+            r"\**a is",
+            "- 2**3\n- b",
             "**a\n\nb",
         ] {
             assert_eq!(so_far(&format!("{text} ")), shown(text, 60), "{text:?}");

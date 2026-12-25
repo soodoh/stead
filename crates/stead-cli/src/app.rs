@@ -663,7 +663,15 @@ impl App {
                 ThreadStatus::Working | ThreadStatus::Interrupting
             ),
         };
-        runs || thread.lingers() || thread.pace.moves() || thread.has_running_subagent()
+        runs || thread.lingers() || thread.pace.moves() || self.shows_running_subagent()
+    }
+
+    /// Whether a Subagent shows that is running, which can go on after the Turn that started it.
+    fn shows_running_subagent(&self) -> bool {
+        let thread = self.thread.as_ref();
+        // Most of the time there is none, and then nothing has to be laid out.
+        thread.is_some_and(OpenThread::has_running_subagent)
+            && render::conversation::shows_running_subagent(&self.view())
     }
 
     /// Handles one input, and returns what to do about it, in order.
@@ -736,9 +744,7 @@ impl App {
     fn ages(&self, now: Timestamp) -> bool {
         let is_same =
             |then| render::age(Some(then), self.now) == render::age(Some(then), Some(now));
-        // An age is in minutes, so there is no hurry.
-        let second = |at: Timestamp| at.unix_millis() / 1000;
-        self.now.map(second) != Some(second(now)) && !self.index.times().all(is_same)
+        !self.index.times().all(is_same)
     }
 
     /// Lets time pass until `now`.
@@ -757,7 +763,7 @@ impl App {
         }
         let thread = self.thread.as_ref();
         if thread.is_some_and(|it| it.pace.moves() || it.lingers()) {
-            let smooth = self.motion() != Motion::Off;
+            let smooth = self.view().pulse().is_smooth();
             self.in_place(|app| {
                 if let Some(thread) = &mut app.thread {
                     thread.pace.pass(passed, smooth);

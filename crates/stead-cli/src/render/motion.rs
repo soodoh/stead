@@ -38,6 +38,11 @@ impl Pulse {
         }
     }
 
+    /// Whether text shows at a steady pace, however it arrives.
+    pub(crate) fn is_smooth(self) -> bool {
+        self.motion != Motion::Off
+    }
+
     /// What shows that something is running.
     pub(super) fn spinner(self) -> &'static str {
         fn frame<const N: usize>(
@@ -60,25 +65,20 @@ impl Pulse {
         if self.motion != Motion::Full {
             return row;
         }
-        let count: usize = row
-            .line
-            .spans
-            .iter()
-            .map(|it| it.content.chars().count())
-            .sum();
+        // One character on the screen can be several in the text.
+        let symbols: Vec<_> = row.line.styled_graphemes(Style::new()).collect();
         let at = self.millis as f64 / 1000.0 * SPEED;
-        let band = at.rem_euclid(count as f64 + PAUSE) - START;
-        let chars = row.line.spans.iter().flat_map(|it| it.content.chars());
+        let band = at.rem_euclid(symbols.len() as f64 + PAUSE) - START;
         let mut spans: Vec<Span<'static>> = Vec::new();
-        for (column, c) in chars.enumerate() {
+        for (column, symbol) in symbols.iter().enumerate() {
             let style = match (column as f64 - band).abs() {
                 ..1.5 => Style::new().bold(),
                 ..4.0 => Style::new(),
                 _ => Style::new().fg(Color::DarkGray),
             };
             match spans.last_mut() {
-                Some(last) if last.style == style => last.content.to_mut().push(c),
-                _ => spans.push(Span::styled(c.to_string(), style)),
+                Some(last) if last.style == style => last.content.to_mut().push_str(symbol.symbol),
+                _ => spans.push(Span::styled(symbol.symbol.to_owned(), style)),
             }
         }
         row.line.spans = spans;
@@ -90,6 +90,13 @@ impl Pulse {
         self.shimmer(Line::from(text.to_owned()).into())
     }
 }
+
+/// A moment without motion, for tests.
+#[cfg(test)]
+pub(super) const STILL_PULSE: Pulse = Pulse {
+    motion: Motion::Off,
+    millis: 0,
+};
 
 #[cfg(test)]
 mod tests {
@@ -114,8 +121,12 @@ mod tests {
     #[test]
     fn the_shimmer_leaves_the_text_as_it_is() {
         for millis in (0..2000).step_by(66) {
-            let row = at(Motion::Full, millis).shimmer_text("cargo tëst 日本");
-            assert_eq!(row.line.to_string(), "cargo tëst 日本");
+            // The accent is a character of its own.
+            let text = "cargo te\u{301}st 日本 👩‍💻";
+            let row = at(Motion::Full, millis).shimmer_text(text);
+            assert_eq!(row.line.to_string(), text);
+            let split = |it: &Span<'_>| it.content.starts_with(['\u{301}', '\u{200d}', '💻']);
+            assert!(!row.line.iter().any(split), "{millis}");
             for span in row.line.spans {
                 assert!(matches!(span.style.fg, None | Some(Color::DarkGray)));
                 assert_eq!((span.style.bg, span.style.underline_color), (None, None));

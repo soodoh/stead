@@ -24,9 +24,8 @@ pub(crate) const TAIL: u32 = 200;
 /// that moment. So a log that streams is marked no more often.
 const READ_AFTER: Duration = Duration::from_millis(500);
 
-/// How many milliseconds the output of a command stays once it has ended, so that it doesn't blink
-/// away.
-const LINGER: i64 = 700;
+/// How long the output of a command stays once it has ended, so that it doesn't blink away.
+const LINGER: Duration = Duration::from_millis(700);
 
 /// The Thread whose conversation shows.
 #[derive(Debug)]
@@ -247,8 +246,7 @@ impl OpenThread {
                 if !output.trim().is_empty()
         );
         let until = now.filter(|_| has_output);
-        let until = until.map(|now| now.unix_millis().saturating_add(LINGER));
-        let until = until.and_then(Timestamp::from_unix_millis);
+        let until = until.and_then(|now| after(now, LINGER));
         for reading in self.readings() {
             reading.folds.ended.insert(id.clone(), at);
             let until = until.map(|until| (id.clone(), until));
@@ -274,11 +272,16 @@ impl OpenThread {
         running_turn(items, self.older.possible).is_some() || is_message_waiting(items)
     }
 
-    /// Whether a Subagent is running, which can go on after the Turn that started it.
+    /// Whether a Subagent is running.
     pub(super) fn has_running_subagent(&self) -> bool {
         let mut items = self.items.as_slice().iter();
         items.any(|it| matches!(it.kind, ItemKind::SubagentStarted { .. }) && !is_done(it))
     }
+}
+
+fn after(time: Timestamp, passed: Duration) -> Option<Timestamp> {
+    let passed = i64::try_from(passed.as_millis()).ok()?;
+    Timestamp::from_unix_millis(time.unix_millis().checked_add(passed)?)
 }
 
 /// The text of an item that can stream in.

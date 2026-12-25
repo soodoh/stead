@@ -88,7 +88,7 @@ pub(crate) struct Folds {
 }
 
 impl Folds {
-    /// With nothing opened yet, what a View starts with that has seen these Subagents end.
+    /// With nothing opened yet, what a View starts with that has seen this work end.
     pub(crate) fn that_saw_end(ended: HashMap<ItemId, Timestamp>) -> Self {
         Self {
             ended,

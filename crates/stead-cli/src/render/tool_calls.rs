@@ -800,13 +800,7 @@ mod tests {
     use stead_protocol::thread_log::{ItemStatus, ToolKind};
 
     use super::{Call, Detail, Row, tool_call};
-    use crate::config::Motion;
-    use crate::render::motion::Pulse;
-
-    const STILL: Pulse = Pulse {
-        motion: Motion::Off,
-        millis: 0,
-    };
+    use crate::render::motion::STILL_PULSE;
 
     #[test]
     fn what_a_tool_is_given_links_as_a_whole() {
@@ -837,7 +831,14 @@ mod tests {
                 input,
                 title,
             };
-            let row = tool_call(call, "", ItemStatus::Completed, Detail::Row, STILL, 60);
+            let row = tool_call(
+                call,
+                "",
+                ItemStatus::Completed,
+                Detail::Row,
+                STILL_PULSE,
+                60,
+            );
             assert_eq!(links(&row), [url], "{tool_name} {title}");
             assert_eq!(links(&call.detail(60)), [url], "{tool_name} {title}");
         }
@@ -854,7 +855,7 @@ mod tests {
             said,
             ItemStatus::Completed,
             Detail::Output(1),
-            STILL,
+            STILL_PULSE,
             60,
         );
         assert_eq!(links(&rows), [url, "https://a.dev/x"]);

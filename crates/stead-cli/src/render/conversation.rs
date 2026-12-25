@@ -26,7 +26,7 @@ use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, cards, gutter, markdown};
 use crate::app::{Hit, ThreadStatus, ViewState};
-use crate::config::{CommandOutput, Conversation as Settings, Motion, ToolCalls};
+use crate::config::{CommandOutput, Conversation as Settings, ToolCalls};
 use crate::keymap::{Action, Context};
 use crate::text::{counted, duration, one_line, outcome_name};
 
@@ -345,6 +345,16 @@ pub(crate) fn unfinished(view: &ViewState<'_>) -> (HashSet<ItemId>, HashSet<Turn
     (items, turns)
 }
 
+/// Whether any block is a Subagent that is running.
+pub(crate) fn shows_running_subagent(view: &ViewState<'_>) -> bool {
+    let conversation = Conversation::new(view, Size::default());
+    let mut blocks = conversation.layout.blocks.iter();
+    blocks.any(|block| {
+        let is_subagent = matches!(block.kind, BlockKind::Subagent { .. });
+        is_subagent && !is_done(&conversation.items[block.at])
+    })
+}
+
 /// What the blocks are drawn from.
 struct Conversation<'a> {
     view: &'a ViewState<'a>,
@@ -408,7 +418,7 @@ impl<'a> Conversation<'a> {
         if all {
             return (text, false);
         }
-        let smooth = self.view.loaded.config.conversation.motion != Motion::Off;
+        let smooth = self.view.pulse().is_smooth();
         self.view.pace.so_far(&item.id, text, smooth)
     }
 

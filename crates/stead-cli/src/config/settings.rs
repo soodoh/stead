@@ -64,7 +64,7 @@ pub struct Conversation {
     pub tools: ToolCalls,
     /// A running command's output.
     pub output: CommandOutput,
-    /// How many lines of output show.
+    /// How many lines of output show, or fewer where the conversation is low.
     pub output_lines: u16,
     /// Subagents.
     pub subagents: Subagents,

@@ -330,12 +330,15 @@ fn the_shell_shows_the_project_around_its_newest_thread() {
 #[test]
 fn ages_go_on_while_nothing_else_happens() {
     let steady = a_busy_steady();
+    // Its age changes between two whole seconds.
+    let updated = json!({ "updated_at": "2026-12-24T11:58:00.450Z" });
+    add_thread(&steady, "new", "New", "11:58", updated);
     let mut driver = open(&steady);
     let mut drawn = driver.screen();
     driver.draw_changes(|_| {});
     let mut draws = 0;
-    for step in 0..240 {
-        driver.tick_at(step * 5000);
+    for step in 0..200 {
+        driver.tick_at(step * 300);
         let screen = driver.screen();
         let mut is_drawn = false;
         driver.draw_changes(|_| is_drawn = true);

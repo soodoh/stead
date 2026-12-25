@@ -205,7 +205,9 @@ impl App {
         };
         self.set_cursor(Some(next.id.clone()));
         let starts_at_top = next.start.saturating_sub(screen.height);
-        self.scroll_to(screen.scroll.min(next.end.max(starts_at_top)));
+        // What comes after the last one shows with it.
+        let end = if at == 1 { 0 } else { next.end };
+        self.scroll_to(screen.scroll.min(end.max(starts_at_top)));
     }
 
     /// Moves the cursor up. What doesn't fit on the screen scrolls first.
