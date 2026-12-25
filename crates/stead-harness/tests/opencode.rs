@@ -7947,6 +7947,14 @@ fn turns(events: &[SessionEvent]) -> String {
     turns.join(" | ")
 }
 
+fn listed_as(home: &Home, session: &NativeSessionId) -> Listed {
+    if is_listed_as_being_written(home, session) {
+        Listed::Written
+    } else {
+        Listed::Idle
+    }
+}
+
 #[test]
 fn turns_end_where_opencodes_runs_do() {
     let mut wrong = Vec::new();
@@ -7970,11 +7978,7 @@ fn turns_end_where_opencodes_runs_do() {
                 let events = check_session(&home.reader(), &main);
                 // What the recording holds comes before it.
                 let read = turns_from(&events, "first");
-                let read_listed = if is_listed_as_being_written(&home, &main) {
-                    Listed::Written
-                } else {
-                    Listed::Idle
-                };
+                let read_listed = listed_as(&home, &main);
                 if read != expected || read_listed != listed {
                     wrong.push(format!(
                         "{case}:\n  expected {expected} ({listed:?})\n  read     {read} ({read_listed:?})"
@@ -8027,27 +8031,6 @@ fn every_turn_boundary_is_in_the_table_or_impossible() {
     }
 }
 
-/// What an imported 1.x Turn held before 2.x ran a compaction of its own.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ImportedBefore2x {
-    /// The model answered.
-    Answered,
-    /// opencode died before making any step for the prompt.
-    NoStep,
-    /// It called a tool and ended, then opencode died before the next step.
-    CalledTool,
-    /// opencode died during its step before it recorded an end.
-    Died,
-    /// The model's API failed it.
-    Failed,
-    /// The user stopped it.
-    Aborted,
-    /// The user rejected its call.
-    Rejected,
-    /// It ended with neither a `finish` nor an error.
-    CutOff,
-}
-
 /// How the compaction that 2.x ran after the import ended, in its `idle` row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum V2Compaction {
@@ -8056,10 +8039,9 @@ enum V2Compaction {
     Failed,
 }
 
-/// Whether a table row is expected to match the reader today, or marks a known defect that must
-/// fail once fixed.
+/// Why the reader gets a table row wrong. The row's test fails once it reads right.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Defect {
+enum KnownDefect {
     /// Open GitHub issue.
     Issue(u32),
     /// Reproducible defect found by this table, not yet filed as an issue.
@@ -8071,55 +8053,56 @@ enum Defect {
 fn record_table_mismatch(
     wrong: &mut Vec<String>,
     case: &str,
-    defect: Option<Defect>,
+    defect: Option<KnownDefect>,
     is_right: bool,
     mismatch: impl FnOnce() -> String,
 ) {
     match defect {
         None if !is_right => wrong.push(format!("{case}:\n  {}", mismatch())),
-        Some(Defect::Issue(issue)) if is_right => wrong.push(format!(
+        Some(KnownDefect::Issue(issue)) if is_right => wrong.push(format!(
             "{case}:\n  reads right now, so it is no known defect of #{issue}"
         )),
-        Some(Defect::Unfiled(reason)) if is_right => wrong.push(format!(
+        Some(KnownDefect::Unfiled(reason)) if is_right => wrong.push(format!(
             "{case}:\n  reads right now, so it is no longer an unfiled defect ({reason})"
         )),
         _ => {}
     }
 }
 
-/// How an imported 1.x Turn reads once 2.x runs a compaction of its own (which adds a `compaction`
-/// row and an `idle` row, and no prompt or step). The `idle` row is from 2.x's compaction, not the
-/// imported Turn, so the Turn keeps its own outcome, anchor and time, and never tells the summary.
+/// How an imported 1.x Turn, which ended with the given step or got none, reads once 2.x runs a
+/// compaction of its own. That adds a `compaction` row and an `idle` row, and no prompt or step.
+/// The `idle` row says how the compaction ended, so the Turn keeps its own outcome, anchor and
+/// time, and never tells the summary.
 #[rustfmt::skip]
-const IMPORTED_THEN_2X_COMPACTION: &[(ImportedBefore2x, V2Compaction, &str, &str, Option<Defect>)] = {
-    use Defect::Issue;
-    use ImportedBefore2x::*;
+const IMPORTED_THEN_2X_COMPACTION: &[(Option<LastStep>, V2Compaction, &str, &str, Option<KnownDefect>)] = {
+    use KnownDefect::Issue;
+    use LastStep::*;
     use V2Compaction as Marker;
     &[
-        (Answered, Marker::Completed, "first: completed", "msg_last", None),
-        (Answered, Marker::Interrupted, "first: completed", "msg_last", None),
-        (Answered, Marker::Failed, "first: completed", "msg_last", None),
-        (NoStep, Marker::Completed, "first: interrupted", "msg_first", Some(Issue(602))),
-        (NoStep, Marker::Interrupted, "first: interrupted", "msg_first", Some(Issue(602))),
-        (NoStep, Marker::Failed, "first: interrupted", "msg_first", Some(Issue(602))),
-        (CalledTool, Marker::Completed, "first: interrupted", "msg_last", Some(Issue(602))),
-        (CalledTool, Marker::Interrupted, "first: interrupted", "msg_last", Some(Issue(602))),
-        (CalledTool, Marker::Failed, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Died, Marker::Completed, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Died, Marker::Interrupted, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Died, Marker::Failed, "first: interrupted", "msg_last", Some(Issue(602))),
-        (Failed, Marker::Completed, "first: failed", "msg_last", None),
-        (Failed, Marker::Interrupted, "first: failed", "msg_last", None),
-        (Failed, Marker::Failed, "first: failed", "msg_last", None),
-        (Aborted, Marker::Completed, "first: interrupted", "msg_last", None),
-        (Aborted, Marker::Interrupted, "first: interrupted", "msg_last", None),
-        (Aborted, Marker::Failed, "first: interrupted", "msg_last", None),
-        (Rejected, Marker::Completed, "first: interrupted", "msg_last", None),
-        (Rejected, Marker::Interrupted, "first: interrupted", "msg_last", None),
-        (Rejected, Marker::Failed, "first: interrupted", "msg_last", None),
-        (CutOff, Marker::Completed, "first: interrupted", "msg_last", None),
-        (CutOff, Marker::Interrupted, "first: interrupted", "msg_last", None),
-        (CutOff, Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(Answered), Marker::Completed, "first: completed", "msg_last", None),
+        (Some(Answered), Marker::Interrupted, "first: completed", "msg_last", None),
+        (Some(Answered), Marker::Failed, "first: completed", "msg_last", None),
+        (None, Marker::Completed, "first: interrupted", "msg_first", Some(Issue(602))),
+        (None, Marker::Interrupted, "first: interrupted", "msg_first", Some(Issue(602))),
+        (None, Marker::Failed, "first: interrupted", "msg_first", Some(Issue(602))),
+        (Some(CalledTool), Marker::Completed, "first: interrupted", "msg_last", Some(Issue(602))),
+        (Some(CalledTool), Marker::Interrupted, "first: interrupted", "msg_last", Some(Issue(602))),
+        (Some(CalledTool), Marker::Failed, "first: interrupted", "msg_last", Some(Issue(602))),
+        (Some(Died), Marker::Completed, "first: interrupted", "msg_last", Some(Issue(602))),
+        (Some(Died), Marker::Interrupted, "first: interrupted", "msg_last", Some(Issue(602))),
+        (Some(Died), Marker::Failed, "first: interrupted", "msg_last", Some(Issue(602))),
+        (Some(Failed), Marker::Completed, "first: failed", "msg_last", None),
+        (Some(Failed), Marker::Interrupted, "first: failed", "msg_last", None),
+        (Some(Failed), Marker::Failed, "first: failed", "msg_last", None),
+        (Some(Aborted), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(Aborted), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(Aborted), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(Rejected), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(Rejected), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(Rejected), Marker::Failed, "first: interrupted", "msg_last", None),
+        (Some(CutOff), Marker::Completed, "first: interrupted", "msg_last", None),
+        (Some(CutOff), Marker::Interrupted, "first: interrupted", "msg_last", None),
+        (Some(CutOff), Marker::Failed, "first: interrupted", "msg_last", None),
     ]
 };
 
@@ -8133,29 +8116,24 @@ fn a_2x_compaction_after_an_import_leaves_the_imported_turn_as_it_ended() {
         let case = format!("{before:?}, {compaction:?}, Imported");
         println!("{case}");
         let (home, main) = match before {
-            ImportedBefore2x::NoStep => {
+            Some(last) => stepped_home(last, Layout::Imported, time),
+            None => {
                 let (home, main) = imported_home();
                 say_in_both(&home, &main, "first", time);
                 (home, main)
             }
-            step => {
-                let last = match step {
-                    ImportedBefore2x::Answered => LastStep::Answered,
-                    ImportedBefore2x::CalledTool => LastStep::CalledTool,
-                    ImportedBefore2x::Died => LastStep::Died,
-                    ImportedBefore2x::Failed => LastStep::Failed,
-                    ImportedBefore2x::Aborted => LastStep::Aborted,
-                    ImportedBefore2x::Rejected => LastStep::Rejected,
-                    ImportedBefore2x::CutOff => LastStep::CutOff,
-                    ImportedBefore2x::NoStep => unreachable!(),
-                };
-                stepped_home(last, Layout::Imported, time)
-            }
         };
-        let compacted = json!({
-            "status": "completed", "reason": "manual", "summary": "SUMMARY",
+        let overloaded = json!({"type": "unknown", "message": "Overloaded"});
+        let mut compacted = json!({
+            "status": "failed", "reason": "manual", "error": overloaded,
             "time": {"created": time + 45},
         });
+        if compaction == V2Compaction::Completed {
+            compacted = json!({
+                "status": "completed", "reason": "manual", "summary": "SUMMARY",
+                "time": {"created": time + 45},
+            });
+        }
         add_to_2x(
             &home,
             &main,
@@ -8167,9 +8145,7 @@ fn a_2x_compaction_after_an_import_leaves_the_imported_turn_as_it_ended() {
         let marker = match compaction {
             V2Compaction::Completed => json!({"outcome": "succeeded"}),
             V2Compaction::Interrupted => json!({"outcome": "interrupted"}),
-            V2Compaction::Failed => {
-                json!({"outcome": "failed", "error": {"type": "unknown", "message": "Overloaded"}})
-            }
+            V2Compaction::Failed => json!({"outcome": "failed", "error": overloaded}),
         };
         add_to_2x(&home, &main, "idle", "idle", time + 100, &marker);
 
@@ -8183,11 +8159,8 @@ fn a_2x_compaction_after_an_import_leaves_the_imported_turn_as_it_ended() {
         let read_anchor = turn_ends(tail)
             .last()
             .and_then(|(anchor, _)| anchor.as_ref().map(|anchor| anchor.value.clone()));
-        let expected_time = Timestamp::from_unix_millis(if before == ImportedBefore2x::NoStep {
-            time
-        } else {
-            time + 1
-        });
+        let expected_time =
+            Timestamp::from_unix_millis(if before.is_none() { time } else { time + 1 });
         let read_time = tail
             .iter()
             .rfind(|told| matches!(told.event.kind, EventKind::TurnFinished { .. }))
@@ -8215,11 +8188,13 @@ fn a_2x_compaction_after_an_import_leaves_the_imported_turn_as_it_ended() {
 
 #[test]
 fn every_2x_compaction_after_an_import_is_in_the_table() {
-    use ImportedBefore2x::*;
+    use LastStep::*;
     use V2Compaction as Marker;
-    for before in [
-        Answered, NoStep, CalledTool, Died, Failed, Aborted, Rejected, CutOff,
-    ] {
+    // The import leaves no step running, and drops a command's.
+    let steps = [
+        Answered, CalledTool, Died, Failed, Aborted, Rejected, CutOff,
+    ];
+    for before in steps.map(Some).into_iter().chain([None]) {
         for compaction in [Marker::Completed, Marker::Interrupted, Marker::Failed] {
             let found = IMPORTED_THEN_2X_COMPACTION
                 .iter()
@@ -8257,7 +8232,8 @@ enum Requested {
     /// After the step ended. After an `Overflowed` one, the user's request comes while opencode's own
     /// compaction for that runs, which then writes its summary.
     After,
-    /// After a new prompt `second` arrived, before its first step.
+    /// After a new prompt `second` arrived, before its first step. After an `Overflowed` step,
+    /// opencode asks at once, so `second` came while the step ran.
     BeforeNextStep,
 }
 
@@ -8280,7 +8256,8 @@ enum SummaryEnd {
     Died,
 }
 
-/// What follows the compaction's summary step.
+/// What follows the compaction's summary step. No other message comes while one is done again:
+/// `a_1x_run_that_redid_a_compaction_goes_on_to_any_user_message_it_got_meanwhile` has those.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AfterCompaction {
     Nothing,
@@ -8295,23 +8272,25 @@ enum AfterCompaction {
     RedoneAnswered,
 }
 
-/// Expected reading of a `COMPACTION_BOUNDARIES` row in 1.x.
+/// The Turns of a `COMPACTION_BOUNDARIES` history in 1.x's layout, and whether the reader tells them.
 #[derive(Debug, Clone, Copy)]
 enum CompactionV1 {
-    Ok(&'static str, Listed),
-    Defect(&'static str, Listed, Defect),
+    Right(&'static str, Listed),
+    /// The Turns are these, and the reader tells others.
+    Wrong(&'static str, Listed, KnownDefect),
 }
 
-/// How a `COMPACTION_BOUNDARIES` row reads once 2.x has imported the history.
+/// How a `COMPACTION_BOUNDARIES` row reads once 2.x has imported the history, when its session is
+/// never listed as being written.
 #[derive(Debug, Clone, Copy)]
 enum CompactionImport {
-    /// Same Turns as 1.x, listed as `Idle`.
+    /// The Turns are those of the 1.x session.
     Same,
-    /// Reads these Turns (documented import difference), listed as `Idle`.
+    /// The Turns are these.
     Reads(&'static str),
-    /// Known defect on the imported layout; fails when it starts to match 1.x.
-    Defect(Defect),
-    /// No such imported history exists, for this reason.
+    /// The Turns are those of the 1.x session, and the reader tells others.
+    Wrong(KnownDefect),
+    /// There is no such import, for this reason.
     Impossible(&'static str),
 }
 
@@ -8324,14 +8303,13 @@ type CompactionCombination = (
 );
 
 const OPENCODE_AFTER_STEP: &str = "opencode starts an automatic compaction only after a step ends";
-const OVERFLOW_FIRST: &str = "opencode compacts right after a step that overflowed, and checks no earlier step's tokens before that has written its summary, nor a summary's after";
 const OVERFLOW_DROPS_REQUEST: &str = "opencode requests its own compaction for the overflow later, so it does that one, and drops the user's older request once the summary is written";
 const TOO_LARGE_NOT_REDONE: &str = "a compaction that overflowed has a finish, and 1.x does no request from before the last finish again";
 const WRITTEN_NOT_REDONE: &str =
     "a written summary finishes the compaction, so the next run doesn't do it again";
 const UNWRITTEN_REDONE: &str =
     "1.x keeps an unwritten compaction in its task list and does it again before answering";
-const USER_REDO_STOPS: &str = "after redoing a user-asked compaction, 1.x exits its run without answering unless another user message arrived meanwhile";
+const USER_REDO_STOPS: &str = "a run that does the user's compaction again ends there, unless another message comes meanwhile, which no `AfterCompaction` has";
 const ANSWER_COMPACTED: &str = "the run goes on past an answer that filled the context, but the Turn reads as completed before its next step";
 const ASKED_AFTER_TOOL_CALL: &str = "/compact asked at or after a tool-calls step ended leaves the Turn open and merges the next prompt";
 
@@ -8352,325 +8330,353 @@ const COMPACTION_BOUNDARIES: &[(
     use AfterCompaction as After;
     use AskedBy::*;
     use CompactedStep::*;
-    use CompactionImport::{Defect as ImpDefect, Impossible, Reads, Same};
-    use CompactionV1::{Defect as V1Defect, Ok};
-    use Defect::{Issue, Unfiled};
+    use CompactionImport::{Impossible, Reads, Same, Wrong as ImportWrong};
+    use CompactionV1::{Right, Wrong as V1Wrong};
+    use KnownDefect::{Issue, Unfiled};
     use Listed::Idle;
     use Requested::*;
     use SummaryEnd::*;
     &[
         // Answered + User + During: the answer already completed Turn 1.
-        (Answered, User, During, Written, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, During, Written, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, During, Written, After::Answered, Ok("first: completed | next: completed", Idle), Same),
-        (Answered, User, During, Aborted, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, During, Aborted, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, During, Aborted, After::RedoneOnly, Ok("first: completed | next: interrupted", Idle), Same),
-        (Answered, User, During, Failed, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, During, Failed, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, During, Failed, After::RedoneOnly, Ok("first: completed | next: interrupted", Idle), Same),
-        (Answered, User, During, TooLarge, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, During, TooLarge, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, During, TooLarge, After::Answered, Ok("first: completed | next: completed", Idle), Same),
-        (Answered, User, During, CutOff, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, During, CutOff, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, During, CutOff, After::RedoneOnly, Ok("first: completed | next: interrupted", Idle), Same),
-        (Answered, User, During, Running, After::Nothing, Ok("first: completed", Idle), Impossible(NOT_RUNNING)),
-        (Answered, User, During, Running, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Answered, User, During, Died, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, During, Died, After::Unanswered, Ok("first: completed | next: open", Idle), Same),
-        (Answered, User, During, Died, After::RedoneOnly, Ok("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, During, Written, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, Written, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, Written, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (Answered, User, During, Aborted, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, Aborted, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, Aborted, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, During, Failed, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, Failed, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, Failed, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, During, TooLarge, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, TooLarge, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, TooLarge, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (Answered, User, During, CutOff, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, CutOff, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, During, CutOff, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, During, Running, After::Nothing, Right("first: completed", Idle), Impossible(NOT_RUNNING)),
+        (Answered, User, During, Running, After::Unanswered, Right("first: completed | next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, User, During, Died, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, During, Died, After::Unanswered, Right("first: completed | next: open", Idle), Same),
+        (Answered, User, During, Died, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
 
         // Answered + User + After: idle compaction after an answer opens no Turn.
-        (Answered, User, After, Written, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, After, Written, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, After, Written, After::Answered, Ok("first: completed | next: completed", Idle), Same),
-        (Answered, User, After, Aborted, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, After, Aborted, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, After, Aborted, After::RedoneOnly, Ok("first: completed | next: interrupted", Idle), Same),
-        (Answered, User, After, Failed, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, After, Failed, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, After, Failed, After::RedoneOnly, Ok("first: completed | next: interrupted", Idle), Same),
-        (Answered, User, After, TooLarge, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, After, TooLarge, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, After, TooLarge, After::Answered, Ok("first: completed | next: completed", Idle), Same),
-        (Answered, User, After, CutOff, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, After, CutOff, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (Answered, User, After, CutOff, After::RedoneOnly, Ok("first: completed | next: interrupted", Idle), Same),
-        (Answered, User, After, Running, After::Nothing, Ok("first: completed", Idle), Impossible(NOT_RUNNING)),
-        (Answered, User, After, Running, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Answered, User, After, Died, After::Nothing, Ok("first: completed", Idle), Same),
-        (Answered, User, After, Died, After::Unanswered, Ok("first: completed | next: open", Idle), Same),
-        (Answered, User, After, Died, After::RedoneOnly, Ok("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, After, Written, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, Written, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, Written, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (Answered, User, After, Aborted, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, Aborted, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, Aborted, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, After, Failed, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, Failed, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, Failed, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, After, TooLarge, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, TooLarge, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, TooLarge, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (Answered, User, After, CutOff, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, CutOff, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (Answered, User, After, CutOff, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
+        (Answered, User, After, Running, After::Nothing, Right("first: completed", Idle), Impossible(NOT_RUNNING)),
+        (Answered, User, After, Running, After::Unanswered, Right("first: completed | next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, User, After, Died, After::Nothing, Right("first: completed", Idle), Same),
+        (Answered, User, After, Died, After::Unanswered, Right("first: completed | next: open", Idle), Same),
+        (Answered, User, After, Died, After::RedoneOnly, Right("first: completed | next: interrupted", Idle), Same),
 
         // Answered + User + BeforeNextStep: `/compact` sent after `second` before any step. The import
         // loses how the compaction ended for the same reason as when opencode asked for it (#612).
-        (Answered, User, BeforeNextStep, Written, After::Nothing, Ok("first: completed | second: interrupted", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Written, After::Unanswered, Ok("first: completed | second: interrupted | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Written, After::Answered, Ok("first: completed | second: interrupted | next: completed", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Aborted, After::Nothing, Ok("first: completed | second: interrupted", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Aborted, After::Unanswered, Ok("first: completed | second: interrupted | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Aborted, After::RedoneOnly, Ok("first: completed | second: interrupted | next: interrupted", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Failed, After::Nothing, Ok("first: completed | second: failed", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Failed, After::Unanswered, Ok("first: completed | second: failed | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Failed, After::RedoneOnly, Ok("first: completed | second: failed | next: interrupted", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, TooLarge, After::Nothing, Ok("first: completed | second: failed", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, TooLarge, After::Unanswered, Ok("first: completed | second: failed | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, TooLarge, After::Answered, Ok("first: completed | second: failed | next: completed", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, CutOff, After::Nothing, Ok("first: completed | second: interrupted", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, CutOff, After::Unanswered, Ok("first: completed | second: interrupted | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, CutOff, After::RedoneOnly, Ok("first: completed | second: interrupted | next: interrupted", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Running, After::Nothing, Ok("first: completed | second: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Answered, User, BeforeNextStep, Running, After::Unanswered, Ok("first: completed | second next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Answered, User, BeforeNextStep, Died, After::Nothing, Ok("first: completed | second: open", Idle), Same),
-        (Answered, User, BeforeNextStep, Died, After::Unanswered, Ok("first: completed | second: interrupted | next: open", Idle), ImpDefect(Issue(612))),
-        (Answered, User, BeforeNextStep, Died, After::RedoneOnly, Ok("first: completed | second: interrupted | next: interrupted", Idle), ImpDefect(Issue(612))),
+        (Answered, User, BeforeNextStep, Written, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Written, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Written, After::Answered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Aborted, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Aborted, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Aborted, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Failed, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Failed, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Failed, After::RedoneOnly, Right("first: completed | second: failed | next: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, TooLarge, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, TooLarge, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, TooLarge, After::Answered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, CutOff, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, CutOff, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, CutOff, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Running, After::Nothing, Right("first: completed | second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, User, BeforeNextStep, Running, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, User, BeforeNextStep, Died, After::Nothing, Right("first: completed | second: open", Idle), Same),
+        (Answered, User, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
+        (Answered, User, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: interrupted", Idle), ImportWrong(Issue(612))),
 
+        // #611 names only a failure, but the import loses every other unwritten ending the same way.
         // Answered + Opencode + After: answer's tokens overflowed, so opencode compacts in Turn 1.
         // opencode then tells the model to go on, and the same run answers that. Once opencode
         // has died, as it has by the time of the import, the answer still ends the Turn.
-        (Answered, Opencode, After, Written, After::Nothing, V1Defect("first: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), Reads("first: completed")),
-        (Answered, Opencode, After, Written, After::Unanswered, V1Defect("first next: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), ImpDefect(Unfiled(ANSWER_COMPACTED))),
-        (Answered, Opencode, After, Written, After::Answered, V1Defect("first next: completed", Idle, Unfiled(ANSWER_COMPACTED)), ImpDefect(Unfiled(ANSWER_COMPACTED))),
-        (Answered, Opencode, After, Aborted, After::Nothing, Ok("first: interrupted", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Aborted, After::Unanswered, Ok("first: interrupted | next: open", Listed::Written), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Aborted, After::RedoneOnly, Ok("first: interrupted | next: open", Listed::Written), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Aborted, After::RedoneAnswered, Ok("first: interrupted | next: completed", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Failed, After::Nothing, Ok("first: failed", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Failed, After::Unanswered, Ok("first: failed | next: open", Listed::Written), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Failed, After::RedoneOnly, Ok("first: failed | next: open", Listed::Written), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Failed, After::RedoneAnswered, Ok("first: failed | next: completed", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, TooLarge, After::Nothing, Ok("first: failed", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, TooLarge, After::Unanswered, Ok("first: failed | next: open", Listed::Written), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, TooLarge, After::Answered, Ok("first: failed | next: completed", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, CutOff, After::Nothing, Ok("first: interrupted", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, CutOff, After::Unanswered, Ok("first: interrupted | next: open", Listed::Written), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, CutOff, After::RedoneOnly, Ok("first: interrupted | next: open", Listed::Written), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, CutOff, After::RedoneAnswered, Ok("first: interrupted | next: completed", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Running, After::Nothing, Ok("first: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Answered, Opencode, After, Running, After::Unanswered, Ok("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Answered, Opencode, After, Died, After::Nothing, Ok("first: open", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Died, After::Unanswered, Ok("first: interrupted | next: open", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Died, After::RedoneOnly, Ok("first: interrupted | next: open", Idle), ImpDefect(Issue(611))),
-        (Answered, Opencode, After, Died, After::RedoneAnswered, Ok("first: interrupted | next: completed", Idle), ImpDefect(Issue(611))),
+        (Answered, Opencode, After, Written, After::Nothing, V1Wrong("first: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), Reads("first: completed")),
+        (Answered, Opencode, After, Written, After::Unanswered, V1Wrong("first next: open", Listed::Written, Unfiled(ANSWER_COMPACTED)), Reads("first: completed | next: open")),
+        (Answered, Opencode, After, Written, After::Answered, V1Wrong("first next: completed", Idle, Unfiled(ANSWER_COMPACTED)), ImportWrong(Unfiled(ANSWER_COMPACTED))),
+        (Answered, Opencode, After, Aborted, After::Nothing, Right("first: interrupted", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Aborted, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Aborted, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Failed, After::Nothing, Right("first: failed", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Failed, After::RedoneOnly, Right("first: failed | next: open", Listed::Written), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Failed, After::RedoneAnswered, Right("first: failed | next: completed", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, TooLarge, After::Nothing, Right("first: failed", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, CutOff, After::Nothing, Right("first: interrupted", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, CutOff, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, CutOff, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, Opencode, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, Opencode, After, Died, After::Nothing, Right("first: open", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Died, After::RedoneOnly, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(611))),
+        (Answered, Opencode, After, Died, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), ImportWrong(Issue(611))),
 
         // Answered + Opencode + BeforeNextStep: `second` triggers auto-compaction before its first step.
-        (Answered, Opencode, BeforeNextStep, Written, After::Nothing, Ok("first: completed | second: open", Listed::Written), Same),
-        (Answered, Opencode, BeforeNextStep, Written, After::Unanswered, Ok("first: completed | second next: open", Listed::Written), Same),
-        (Answered, Opencode, BeforeNextStep, Written, After::Answered, Ok("first: completed | second next: completed", Idle), Same),
-        (Answered, Opencode, BeforeNextStep, Aborted, After::Nothing, Ok("first: completed | second: interrupted", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Aborted, After::Unanswered, Ok("first: completed | second: interrupted | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Ok("first: completed | second: interrupted | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Ok("first: completed | second: interrupted | next: completed", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Failed, After::Nothing, Ok("first: completed | second: failed", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Failed, After::Unanswered, Ok("first: completed | second: failed | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Ok("first: completed | second: failed | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Ok("first: completed | second: failed | next: completed", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, TooLarge, After::Nothing, Ok("first: completed | second: failed", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Ok("first: completed | second: failed | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, TooLarge, After::Answered, Ok("first: completed | second: failed | next: completed", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, CutOff, After::Nothing, Ok("first: completed | second: interrupted", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, CutOff, After::Unanswered, Ok("first: completed | second: interrupted | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Ok("first: completed | second: interrupted | next: open", Listed::Written), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Ok("first: completed | second: interrupted | next: completed", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Running, After::Nothing, Ok("first: completed | second: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Answered, Opencode, BeforeNextStep, Running, After::Unanswered, Ok("first: completed | second next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Answered, Opencode, BeforeNextStep, Died, After::Nothing, Ok("first: completed | second: open", Idle), Same),
-        (Answered, Opencode, BeforeNextStep, Died, After::Unanswered, Ok("first: completed | second: interrupted | next: open", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Died, After::RedoneOnly, Ok("first: completed | second: interrupted | next: open", Idle), ImpDefect(Issue(612))),
-        (Answered, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Ok("first: completed | second: interrupted | next: completed", Idle), ImpDefect(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Written, After::Nothing, Right("first: completed | second: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, Written, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Same),
+        (Answered, Opencode, BeforeNextStep, Written, After::Answered, Right("first: completed | second next: completed", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Failed, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Failed, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Nothing, Right("first: completed | second: failed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Right("first: completed | second: failed | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, TooLarge, After::Answered, Right("first: completed | second: failed | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::Nothing, Right("first: completed | second: interrupted", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::Unanswered, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Listed::Written), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Running, After::Nothing, Right("first: completed | second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, Opencode, BeforeNextStep, Running, After::Unanswered, Right("first: completed | second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Answered, Opencode, BeforeNextStep, Died, After::Nothing, Right("first: completed | second: open", Idle), Same),
+        (Answered, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first: completed | second: interrupted | next: open", Idle), ImportWrong(Issue(612))),
+        (Answered, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first: completed | second: interrupted | next: completed", Idle), ImportWrong(Issue(612))),
 
         // CalledTool + User + During: `/compact` sent while tool call ran cuts short and ends Turn 1.
-        (CalledTool, User, During, Written, After::Nothing, Ok("first: completed", Idle), Same),
-        (CalledTool, User, During, Written, After::Unanswered, Ok("first: completed | next: open", Listed::Written), Same),
-        (CalledTool, User, During, Written, After::Answered, Ok("first: completed | next: completed", Idle), Same),
-        (CalledTool, User, During, Aborted, After::Nothing, Ok("first: interrupted", Idle), Same),
-        (CalledTool, User, During, Aborted, After::Unanswered, Ok("first: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, User, During, Aborted, After::RedoneOnly, Ok("first: interrupted | next: interrupted", Idle), Same),
-        (CalledTool, User, During, Failed, After::Nothing, Ok("first: failed", Idle), Same),
-        (CalledTool, User, During, Failed, After::Unanswered, Ok("first: failed | next: open", Listed::Written), Same),
-        (CalledTool, User, During, Failed, After::RedoneOnly, Ok("first: failed | next: interrupted", Idle), Same),
-        (CalledTool, User, During, TooLarge, After::Nothing, Ok("first: failed", Idle), Same),
-        (CalledTool, User, During, TooLarge, After::Unanswered, Ok("first: failed | next: open", Listed::Written), Same),
-        (CalledTool, User, During, TooLarge, After::Answered, Ok("first: failed | next: completed", Idle), Same),
-        (CalledTool, User, During, CutOff, After::Nothing, Ok("first: interrupted", Idle), Same),
-        (CalledTool, User, During, CutOff, After::Unanswered, Ok("first: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, User, During, CutOff, After::RedoneOnly, Ok("first: interrupted | next: interrupted", Idle), Same),
-        (CalledTool, User, During, Running, After::Nothing, Ok("first: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, User, During, Running, After::Unanswered, Ok("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, User, During, Died, After::Nothing, Ok("first: open", Idle), Same),
-        (CalledTool, User, During, Died, After::Unanswered, Ok("first: interrupted | next: open", Idle), ImpDefect(Issue(661))),
-        (CalledTool, User, During, Died, After::RedoneOnly, Ok("first: interrupted | next: interrupted", Idle), ImpDefect(Issue(661))),
+        (CalledTool, User, During, Written, After::Nothing, Right("first: completed", Idle), Same),
+        (CalledTool, User, During, Written, After::Unanswered, Right("first: completed | next: open", Listed::Written), Same),
+        (CalledTool, User, During, Written, After::Answered, Right("first: completed | next: completed", Idle), Same),
+        (CalledTool, User, During, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, User, During, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, During, Aborted, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, During, Failed, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, User, During, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, During, Failed, After::RedoneOnly, Right("first: failed | next: interrupted", Idle), Same),
+        (CalledTool, User, During, TooLarge, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, User, During, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, During, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), Same),
+        (CalledTool, User, During, CutOff, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, User, During, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, During, CutOff, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, During, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, During, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, During, Died, After::Nothing, Right("first: open", Idle), Same),
+        (CalledTool, User, During, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(661))),
+        (CalledTool, User, During, Died, After::RedoneOnly, Right("first: interrupted | next: interrupted", Idle), ImportWrong(Issue(661))),
 
         // CalledTool + User + After: `/compact` sent at or after the tool call ended while the run
         // goes on cuts short and ends Turn 1, matching `CalledTool + User + During`.
-        (CalledTool, User, After, Written, After::Nothing, V1Defect("first: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Written, After::Unanswered, V1Defect("first: completed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Written, After::Answered, V1Defect("first: completed | next: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Aborted, After::Nothing, V1Defect("first: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Aborted, After::Unanswered, V1Defect("first: interrupted | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Aborted, After::RedoneOnly, V1Defect("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Failed, After::Nothing, V1Defect("first: failed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Failed, After::Unanswered, V1Defect("first: failed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Failed, After::RedoneOnly, V1Defect("first: failed | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, TooLarge, After::Nothing, V1Defect("first: failed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, TooLarge, After::Unanswered, V1Defect("first: failed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, TooLarge, After::Answered, V1Defect("first: failed | next: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, CutOff, After::Nothing, V1Defect("first: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, CutOff, After::Unanswered, V1Defect("first: interrupted | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, CutOff, After::RedoneOnly, V1Defect("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Running, After::Nothing, Ok("first: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, User, After, Running, After::Unanswered, Ok("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, User, After, Died, After::Nothing, Ok("first: open", Idle), Same),
-        (CalledTool, User, After, Died, After::Unanswered, V1Defect("first: interrupted | next: open", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
-        (CalledTool, User, After, Died, After::RedoneOnly, V1Defect("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImpDefect(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Written, After::Nothing, V1Wrong("first: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Written, After::Unanswered, V1Wrong("first: completed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Written, After::Answered, V1Wrong("first: completed | next: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Aborted, After::Nothing, V1Wrong("first: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Aborted, After::Unanswered, V1Wrong("first: interrupted | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Aborted, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Failed, After::Nothing, V1Wrong("first: failed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Failed, After::Unanswered, V1Wrong("first: failed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Failed, After::RedoneOnly, V1Wrong("first: failed | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, TooLarge, After::Nothing, V1Wrong("first: failed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, TooLarge, After::Unanswered, V1Wrong("first: failed | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, TooLarge, After::Answered, V1Wrong("first: failed | next: completed", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, CutOff, After::Nothing, V1Wrong("first: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, CutOff, After::Unanswered, V1Wrong("first: interrupted | next: open", Listed::Written, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, CutOff, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, After, Died, After::Nothing, Right("first: open", Idle), Same),
+        (CalledTool, User, After, Died, After::Unanswered, V1Wrong("first: interrupted | next: open", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
+        (CalledTool, User, After, Died, After::RedoneOnly, V1Wrong("first: interrupted | next: interrupted", Idle, Unfiled(ASKED_AFTER_TOOL_CALL)), ImportWrong(Unfiled(ASKED_AFTER_TOOL_CALL))),
 
         // CalledTool + User + BeforeNextStep: `second` joined Turn 1, then `/compact` ended Turn 1.
-        (CalledTool, User, BeforeNextStep, Written, After::Nothing, Ok("first second: interrupted", Idle), Same),
-        (CalledTool, User, BeforeNextStep, Written, After::Unanswered, Ok("first second: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, User, BeforeNextStep, Written, After::Answered, Ok("first second: interrupted | next: completed", Idle), Same),
-        (CalledTool, User, BeforeNextStep, Aborted, After::Nothing, Ok("first second: interrupted", Idle), Same),
-        (CalledTool, User, BeforeNextStep, Aborted, After::Unanswered, Ok("first second: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, User, BeforeNextStep, Aborted, After::RedoneOnly, Ok("first second: interrupted | next: interrupted", Idle), Same),
-        (CalledTool, User, BeforeNextStep, Failed, After::Nothing, Ok("first second: failed", Idle), Same),
-        (CalledTool, User, BeforeNextStep, Failed, After::Unanswered, Ok("first second: failed | next: open", Listed::Written), Same),
-        (CalledTool, User, BeforeNextStep, Failed, After::RedoneOnly, Ok("first second: failed | next: interrupted", Idle), Same),
-        (CalledTool, User, BeforeNextStep, TooLarge, After::Nothing, Ok("first second: failed", Idle), Same),
-        (CalledTool, User, BeforeNextStep, TooLarge, After::Unanswered, Ok("first second: failed | next: open", Listed::Written), Same),
-        (CalledTool, User, BeforeNextStep, TooLarge, After::Answered, Ok("first second: failed | next: completed", Idle), Same),
-        (CalledTool, User, BeforeNextStep, CutOff, After::Nothing, Ok("first second: interrupted", Idle), Same),
-        (CalledTool, User, BeforeNextStep, CutOff, After::Unanswered, Ok("first second: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, User, BeforeNextStep, CutOff, After::RedoneOnly, Ok("first second: interrupted | next: interrupted", Idle), Same),
-        (CalledTool, User, BeforeNextStep, Running, After::Nothing, Ok("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, User, BeforeNextStep, Running, After::Unanswered, Ok("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, User, BeforeNextStep, Died, After::Nothing, Ok("first second: open", Idle), Same),
-        (CalledTool, User, BeforeNextStep, Died, After::Unanswered, Ok("first second: interrupted | next: open", Idle), ImpDefect(Issue(661))),
-        (CalledTool, User, BeforeNextStep, Died, After::RedoneOnly, Ok("first second: interrupted | next: interrupted", Idle), ImpDefect(Issue(661))),
+        (CalledTool, User, BeforeNextStep, Written, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Written, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, Written, After::Answered, Right("first second: interrupted | next: completed", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Aborted, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Aborted, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, Aborted, After::RedoneOnly, Right("first second: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Failed, After::Nothing, Right("first second: failed", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Failed, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, Failed, After::RedoneOnly, Right("first second: failed | next: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, TooLarge, After::Nothing, Right("first second: failed", Idle), Same),
+        (CalledTool, User, BeforeNextStep, TooLarge, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, TooLarge, After::Answered, Right("first second: failed | next: completed", Idle), Same),
+        (CalledTool, User, BeforeNextStep, CutOff, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, CutOff, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, User, BeforeNextStep, CutOff, After::RedoneOnly, Right("first second: interrupted | next: interrupted", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Running, After::Nothing, Right("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, BeforeNextStep, Running, After::Unanswered, Right("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, User, BeforeNextStep, Died, After::Nothing, Right("first second: open", Idle), Same),
+        (CalledTool, User, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), ImportWrong(Issue(661))),
+        (CalledTool, User, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next: interrupted", Idle), ImportWrong(Issue(661))),
 
         // CalledTool + Opencode + After: tool call filled context, opencode compacts and continues.
-        (CalledTool, Opencode, After, Written, After::Nothing, Ok("first: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, Written, After::Unanswered, Ok("first next: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, Written, After::Answered, Ok("first next: completed", Idle), Same),
-        (CalledTool, Opencode, After, Aborted, After::Nothing, Ok("first: interrupted", Idle), Same),
-        (CalledTool, Opencode, After, Aborted, After::Unanswered, Ok("first: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, Aborted, After::RedoneOnly, Ok("first: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, Aborted, After::RedoneAnswered, Ok("first: interrupted | next: completed", Idle), Same),
-        (CalledTool, Opencode, After, Failed, After::Nothing, Ok("first: failed", Idle), Same),
-        (CalledTool, Opencode, After, Failed, After::Unanswered, Ok("first: failed | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, Failed, After::RedoneOnly, Ok("first: failed | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, Failed, After::RedoneAnswered, Ok("first: failed | next: completed", Idle), Same),
-        (CalledTool, Opencode, After, TooLarge, After::Nothing, Ok("first: failed", Idle), Same),
-        (CalledTool, Opencode, After, TooLarge, After::Unanswered, Ok("first: failed | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, TooLarge, After::Answered, Ok("first: failed | next: completed", Idle), Same),
-        (CalledTool, Opencode, After, CutOff, After::Nothing, Ok("first: interrupted", Idle), Same),
-        (CalledTool, Opencode, After, CutOff, After::Unanswered, Ok("first: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, CutOff, After::RedoneOnly, Ok("first: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, After, CutOff, After::RedoneAnswered, Ok("first: interrupted | next: completed", Idle), Same),
-        (CalledTool, Opencode, After, Running, After::Nothing, Ok("first: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, Opencode, After, Running, After::Unanswered, Ok("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, Opencode, After, Died, After::Nothing, Ok("first: open", Idle), Same),
-        (CalledTool, Opencode, After, Died, After::Unanswered, Ok("first: interrupted | next: open", Idle), ImpDefect(Issue(610))),
-        (CalledTool, Opencode, After, Died, After::RedoneOnly, Ok("first: interrupted | next: open", Idle), ImpDefect(Issue(610))),
-        (CalledTool, Opencode, After, Died, After::RedoneAnswered, Ok("first: interrupted | next: completed", Idle), ImpDefect(Issue(610))),
+        (CalledTool, Opencode, After, Written, After::Nothing, Right("first: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Written, After::Unanswered, Right("first next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Written, After::Answered, Right("first next: completed", Idle), Same),
+        (CalledTool, Opencode, After, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, Opencode, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Aborted, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Aborted, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
+        (CalledTool, Opencode, After, Failed, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, Opencode, After, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Failed, After::RedoneOnly, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, Failed, After::RedoneAnswered, Right("first: failed | next: completed", Idle), Same),
+        (CalledTool, Opencode, After, TooLarge, After::Nothing, Right("first: failed", Idle), Same),
+        (CalledTool, Opencode, After, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), Same),
+        (CalledTool, Opencode, After, CutOff, After::Nothing, Right("first: interrupted", Idle), Same),
+        (CalledTool, Opencode, After, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, CutOff, After::RedoneOnly, Right("first: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, After, CutOff, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), Same),
+        (CalledTool, Opencode, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, Opencode, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, Opencode, After, Died, After::Nothing, Right("first: open", Idle), Same),
+        (CalledTool, Opencode, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(610))),
+        (CalledTool, Opencode, After, Died, After::RedoneOnly, Right("first: interrupted | next: open", Idle), ImportWrong(Issue(610))),
+        (CalledTool, Opencode, After, Died, After::RedoneAnswered, Right("first: interrupted | next: completed", Idle), ImportWrong(Issue(610))),
 
         // CalledTool + Opencode + BeforeNextStep: `second` joined Turn 1, then opencode compacts.
-        (CalledTool, Opencode, BeforeNextStep, Written, After::Nothing, Ok("first second: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, Written, After::Unanswered, Ok("first second next: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, Written, After::Answered, Ok("first second next: completed", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, Aborted, After::Nothing, Ok("first second: interrupted", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, Aborted, After::Unanswered, Ok("first second: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Ok("first second: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Ok("first second: interrupted | next: completed", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, Failed, After::Nothing, Ok("first second: failed", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, Failed, After::Unanswered, Ok("first second: failed | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Ok("first second: failed | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Ok("first second: failed | next: completed", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Nothing, Ok("first second: failed", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Ok("first second: failed | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Answered, Ok("first second: failed | next: completed", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, CutOff, After::Nothing, Ok("first second: interrupted", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, CutOff, After::Unanswered, Ok("first second: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Ok("first second: interrupted | next: open", Listed::Written), Same),
-        (CalledTool, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Ok("first second: interrupted | next: completed", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, Running, After::Nothing, Ok("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, Opencode, BeforeNextStep, Running, After::Unanswered, Ok("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (CalledTool, Opencode, BeforeNextStep, Died, After::Nothing, Ok("first second: open", Idle), Same),
-        (CalledTool, Opencode, BeforeNextStep, Died, After::Unanswered, Ok("first second: interrupted | next: open", Idle), ImpDefect(Issue(610))),
-        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneOnly, Ok("first second: interrupted | next: open", Idle), ImpDefect(Issue(610))),
-        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Ok("first second: interrupted | next: completed", Idle), ImpDefect(Issue(610))),
+        (CalledTool, Opencode, BeforeNextStep, Written, After::Nothing, Right("first second: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Written, After::Unanswered, Right("first second next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Written, After::Answered, Right("first second next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Aborted, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Aborted, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Right("first second: interrupted | next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Failed, After::Nothing, Right("first second: failed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Failed, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Right("first second: failed | next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Nothing, Right("first second: failed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, TooLarge, After::Answered, Right("first second: failed | next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, CutOff, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, CutOff, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (CalledTool, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Right("first second: interrupted | next: completed", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Running, After::Nothing, Right("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, Opencode, BeforeNextStep, Running, After::Unanswered, Right("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::Nothing, Right("first second: open", Idle), Same),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), ImportWrong(Issue(610))),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next: open", Idle), ImportWrong(Issue(610))),
+        (CalledTool, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first second: interrupted | next: completed", Idle), ImportWrong(Issue(610))),
 
         // Overflowed + Opencode + After: overflow compaction replays `first` once written (since an
         // earlier Turn exists in the session).
-        (Overflowed, Opencode, After, Written, After::Nothing, Ok("first replayed: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, Written, After::Unanswered, Ok("first replayed next: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, Written, After::Answered, Ok("first replayed next: completed", Idle), Same),
-        (Overflowed, Opencode, After, Aborted, After::Nothing, Ok("first: interrupted", Idle), Same),
-        (Overflowed, Opencode, After, Aborted, After::Unanswered, Ok("first: interrupted | next: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, Aborted, After::RedoneOnly, Ok("first: interrupted | next replayed: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, Aborted, After::RedoneAnswered, Ok("first: interrupted | next replayed: completed", Idle), Same),
-        (Overflowed, Opencode, After, Failed, After::Nothing, Ok("first: failed", Idle), Same),
-        (Overflowed, Opencode, After, Failed, After::Unanswered, Ok("first: failed | next: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, Failed, After::RedoneOnly, Ok("first: failed | next replayed: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, Failed, After::RedoneAnswered, Ok("first: failed | next replayed: completed", Idle), Same),
-        (Overflowed, Opencode, After, TooLarge, After::Nothing, Ok("first: failed", Idle), Same),
-        (Overflowed, Opencode, After, TooLarge, After::Unanswered, Ok("first: failed | next: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, TooLarge, After::Answered, Ok("first: failed | next: completed", Idle), Same),
-        (Overflowed, Opencode, After, CutOff, After::Nothing, Ok("first: interrupted", Idle), Same),
-        (Overflowed, Opencode, After, CutOff, After::Unanswered, Ok("first: interrupted | next: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, CutOff, After::RedoneOnly, Ok("first: interrupted | next replayed: open", Listed::Written), Same),
-        (Overflowed, Opencode, After, CutOff, After::RedoneAnswered, Ok("first: interrupted | next replayed: completed", Idle), Same),
-        (Overflowed, Opencode, After, Running, After::Nothing, Ok("first: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Overflowed, Opencode, After, Running, After::Unanswered, Ok("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, Opencode, After, Written, After::Nothing, Right("first replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Written, After::Unanswered, Right("first replayed next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Written, After::Answered, Right("first replayed next: completed", Idle), Same),
+        (Overflowed, Opencode, After, Aborted, After::Nothing, Right("first: interrupted", Idle), Same),
+        (Overflowed, Opencode, After, Aborted, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Aborted, After::RedoneOnly, Right("first: interrupted | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Aborted, After::RedoneAnswered, Right("first: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, After, Failed, After::Nothing, Right("first: failed", Idle), Same),
+        (Overflowed, Opencode, After, Failed, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Failed, After::RedoneOnly, Right("first: failed | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, Failed, After::RedoneAnswered, Right("first: failed | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, After, TooLarge, After::Nothing, Right("first: failed", Idle), Same),
+        (Overflowed, Opencode, After, TooLarge, After::Unanswered, Right("first: failed | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, TooLarge, After::Answered, Right("first: failed | next: completed", Idle), Same),
+        (Overflowed, Opencode, After, CutOff, After::Nothing, Right("first: interrupted", Idle), Same),
+        (Overflowed, Opencode, After, CutOff, After::Unanswered, Right("first: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, CutOff, After::RedoneOnly, Right("first: interrupted | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, After, CutOff, After::RedoneAnswered, Right("first: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, After, Running, After::Nothing, Right("first: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, Opencode, After, Running, After::Unanswered, Right("first next: open", Listed::Written), Impossible(NOT_RUNNING)),
         // Without a summary step that ended, the import has nothing to explain the overflowed step,
         // so the Turn ends where that step did.
-        (Overflowed, Opencode, After, Died, After::Nothing, Ok("first: open", Idle), Reads("first: interrupted")),
-        (Overflowed, Opencode, After, Died, After::Unanswered, Ok("first: interrupted | next: open", Idle), Same),
-        (Overflowed, Opencode, After, Died, After::RedoneOnly, Ok("first: interrupted | next replayed: open", Idle), Same),
-        (Overflowed, Opencode, After, Died, After::RedoneAnswered, Ok("first: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, After, Died, After::Nothing, Right("first: open", Idle), Reads("first: interrupted")),
+        (Overflowed, Opencode, After, Died, After::Unanswered, Right("first: interrupted | next: open", Idle), Same),
+        (Overflowed, Opencode, After, Died, After::RedoneOnly, Right("first: interrupted | next replayed: open", Idle), Same),
+        (Overflowed, Opencode, After, Died, After::RedoneAnswered, Right("first: interrupted | next replayed: completed", Idle), Same),
+
+        // Overflowed + Opencode + BeforeNextStep: `second` joined the step's run, so it is what
+        // opencode sends again.
+        (Overflowed, Opencode, BeforeNextStep, Written, After::Nothing, Right("first second replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Written, After::Unanswered, Right("first second replayed next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Written, After::Answered, Right("first second replayed next: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Aborted, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Aborted, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Aborted, After::RedoneOnly, Right("first second: interrupted | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Aborted, After::RedoneAnswered, Right("first second: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Failed, After::Nothing, Right("first second: failed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Failed, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Failed, After::RedoneOnly, Right("first second: failed | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, Failed, After::RedoneAnswered, Right("first second: failed | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, TooLarge, After::Nothing, Right("first second: failed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, TooLarge, After::Unanswered, Right("first second: failed | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, TooLarge, After::Answered, Right("first second: failed | next: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, CutOff, After::Nothing, Right("first second: interrupted", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, CutOff, After::Unanswered, Right("first second: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, CutOff, After::RedoneOnly, Right("first second: interrupted | next replayed: open", Listed::Written), Same),
+        (Overflowed, Opencode, BeforeNextStep, CutOff, After::RedoneAnswered, Right("first second: interrupted | next replayed: completed", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Running, After::Nothing, Right("first second: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, Opencode, BeforeNextStep, Running, After::Unanswered, Right("first second next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, Opencode, BeforeNextStep, Died, After::Nothing, Right("first second: open", Idle), Reads("first second: interrupted")),
+        (Overflowed, Opencode, BeforeNextStep, Died, After::Unanswered, Right("first second: interrupted | next: open", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Died, After::RedoneOnly, Right("first second: interrupted | next replayed: open", Idle), Same),
+        (Overflowed, Opencode, BeforeNextStep, Died, After::RedoneAnswered, Right("first second: interrupted | next replayed: completed", Idle), Same),
 
         // Overflowed + User: `/compact` sent while opencode's own compaction for the overflow ran.
         // That one wrote its summary and sent `first` again. The run then does the user's, and ends
         // without answering what it sent again.
-        (Overflowed, User, After, Written, After::Nothing, Ok("first replayed: interrupted", Idle), Same),
-        (Overflowed, User, After, Written, After::Unanswered, Ok("first replayed: interrupted | next: open", Listed::Written), Same),
-        (Overflowed, User, After, Written, After::Answered, Ok("first replayed: interrupted | next: completed", Idle), Same),
-        (Overflowed, User, After, Aborted, After::Nothing, Ok("first replayed: interrupted", Idle), Same),
-        (Overflowed, User, After, Aborted, After::Unanswered, Ok("first replayed: interrupted | next: open", Listed::Written), Same),
-        (Overflowed, User, After, Aborted, After::RedoneOnly, Ok("first replayed: interrupted | next: interrupted", Idle), Same),
-        (Overflowed, User, After, Failed, After::Nothing, Ok("first replayed: failed", Idle), Same),
-        (Overflowed, User, After, Failed, After::Unanswered, Ok("first replayed: failed | next: open", Listed::Written), Same),
-        (Overflowed, User, After, Failed, After::RedoneOnly, Ok("first replayed: failed | next: interrupted", Idle), Same),
-        (Overflowed, User, After, TooLarge, After::Nothing, Ok("first replayed: failed", Idle), Same),
-        (Overflowed, User, After, TooLarge, After::Unanswered, Ok("first replayed: failed | next: open", Listed::Written), Same),
-        (Overflowed, User, After, TooLarge, After::Answered, Ok("first replayed: failed | next: completed", Idle), Same),
-        (Overflowed, User, After, CutOff, After::Nothing, Ok("first replayed: interrupted", Idle), Same),
-        (Overflowed, User, After, CutOff, After::Unanswered, Ok("first replayed: interrupted | next: open", Listed::Written), Same),
-        (Overflowed, User, After, CutOff, After::RedoneOnly, Ok("first replayed: interrupted | next: interrupted", Idle), Same),
-        (Overflowed, User, After, Running, After::Nothing, Ok("first replayed: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Overflowed, User, After, Running, After::Unanswered, Ok("first replayed next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Overflowed, User, After, Died, After::Nothing, Ok("first replayed: open", Idle), Same),
-        (Overflowed, User, After, Died, After::Unanswered, Ok("first replayed: interrupted | next: open", Idle), Same),
-        (Overflowed, User, After, Died, After::RedoneOnly, Ok("first replayed: interrupted | next: interrupted", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Written, After::Nothing, Ok("first second replayed: interrupted", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Written, After::Unanswered, Ok("first second replayed: interrupted | next: open", Listed::Written), Same),
-        (Overflowed, User, BeforeNextStep, Written, After::Answered, Ok("first second replayed: interrupted | next: completed", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Aborted, After::Nothing, Ok("first second replayed: interrupted", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Aborted, After::Unanswered, Ok("first second replayed: interrupted | next: open", Listed::Written), Same),
-        (Overflowed, User, BeforeNextStep, Aborted, After::RedoneOnly, Ok("first second replayed: interrupted | next: interrupted", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Failed, After::Nothing, Ok("first second replayed: failed", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Failed, After::Unanswered, Ok("first second replayed: failed | next: open", Listed::Written), Same),
-        (Overflowed, User, BeforeNextStep, Failed, After::RedoneOnly, Ok("first second replayed: failed | next: interrupted", Idle), Same),
-        (Overflowed, User, BeforeNextStep, TooLarge, After::Nothing, Ok("first second replayed: failed", Idle), Same),
-        (Overflowed, User, BeforeNextStep, TooLarge, After::Unanswered, Ok("first second replayed: failed | next: open", Listed::Written), Same),
-        (Overflowed, User, BeforeNextStep, TooLarge, After::Answered, Ok("first second replayed: failed | next: completed", Idle), Same),
-        (Overflowed, User, BeforeNextStep, CutOff, After::Nothing, Ok("first second replayed: interrupted", Idle), Same),
-        (Overflowed, User, BeforeNextStep, CutOff, After::Unanswered, Ok("first second replayed: interrupted | next: open", Listed::Written), Same),
-        (Overflowed, User, BeforeNextStep, CutOff, After::RedoneOnly, Ok("first second replayed: interrupted | next: interrupted", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Running, After::Nothing, Ok("first second replayed: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Overflowed, User, BeforeNextStep, Running, After::Unanswered, Ok("first second replayed next: open", Listed::Written), Impossible(NOT_RUNNING)),
-        (Overflowed, User, BeforeNextStep, Died, After::Nothing, Ok("first second replayed: open", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Died, After::Unanswered, Ok("first second replayed: interrupted | next: open", Idle), Same),
-        (Overflowed, User, BeforeNextStep, Died, After::RedoneOnly, Ok("first second replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, After, Written, After::Nothing, Right("first replayed: interrupted", Idle), Same),
+        (Overflowed, User, After, Written, After::Unanswered, Right("first replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, After, Written, After::Answered, Right("first replayed: interrupted | next: completed", Idle), Same),
+        (Overflowed, User, After, Aborted, After::Nothing, Right("first replayed: interrupted", Idle), Same),
+        (Overflowed, User, After, Aborted, After::Unanswered, Right("first replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, After, Aborted, After::RedoneOnly, Right("first replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, After, Failed, After::Nothing, Right("first replayed: failed", Idle), Same),
+        (Overflowed, User, After, Failed, After::Unanswered, Right("first replayed: failed | next: open", Listed::Written), Same),
+        (Overflowed, User, After, Failed, After::RedoneOnly, Right("first replayed: failed | next: interrupted", Idle), Same),
+        (Overflowed, User, After, TooLarge, After::Nothing, Right("first replayed: failed", Idle), Same),
+        (Overflowed, User, After, TooLarge, After::Unanswered, Right("first replayed: failed | next: open", Listed::Written), Same),
+        (Overflowed, User, After, TooLarge, After::Answered, Right("first replayed: failed | next: completed", Idle), Same),
+        (Overflowed, User, After, CutOff, After::Nothing, Right("first replayed: interrupted", Idle), Same),
+        (Overflowed, User, After, CutOff, After::Unanswered, Right("first replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, After, CutOff, After::RedoneOnly, Right("first replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, After, Running, After::Nothing, Right("first replayed: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, User, After, Running, After::Unanswered, Right("first replayed next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, User, After, Died, After::Nothing, Right("first replayed: open", Idle), Same),
+        (Overflowed, User, After, Died, After::Unanswered, Right("first replayed: interrupted | next: open", Idle), Same),
+        (Overflowed, User, After, Died, After::RedoneOnly, Right("first replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Written, After::Nothing, Right("first second replayed: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Written, After::Unanswered, Right("first second replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, Written, After::Answered, Right("first second replayed: interrupted | next: completed", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Aborted, After::Nothing, Right("first second replayed: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Aborted, After::Unanswered, Right("first second replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, Aborted, After::RedoneOnly, Right("first second replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Failed, After::Nothing, Right("first second replayed: failed", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Failed, After::Unanswered, Right("first second replayed: failed | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, Failed, After::RedoneOnly, Right("first second replayed: failed | next: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, TooLarge, After::Nothing, Right("first second replayed: failed", Idle), Same),
+        (Overflowed, User, BeforeNextStep, TooLarge, After::Unanswered, Right("first second replayed: failed | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, TooLarge, After::Answered, Right("first second replayed: failed | next: completed", Idle), Same),
+        (Overflowed, User, BeforeNextStep, CutOff, After::Nothing, Right("first second replayed: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, CutOff, After::Unanswered, Right("first second replayed: interrupted | next: open", Listed::Written), Same),
+        (Overflowed, User, BeforeNextStep, CutOff, After::RedoneOnly, Right("first second replayed: interrupted | next: interrupted", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Running, After::Nothing, Right("first second replayed: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, User, BeforeNextStep, Running, After::Unanswered, Right("first second replayed next: open", Listed::Written), Impossible(NOT_RUNNING)),
+        (Overflowed, User, BeforeNextStep, Died, After::Nothing, Right("first second replayed: open", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Died, After::Unanswered, Right("first second replayed: interrupted | next: open", Idle), Same),
+        (Overflowed, User, BeforeNextStep, Died, After::RedoneOnly, Right("first second replayed: interrupted | next: interrupted", Idle), Same),
     ]
 };
 
@@ -8683,7 +8689,6 @@ fn compaction_impossible_reason(combination: CompactionCombination) -> Option<&'
     use SummaryEnd::*;
     match combination {
         (_, Opencode, During, _, _) => Some(OPENCODE_AFTER_STEP),
-        (Overflowed, Opencode, BeforeNextStep, _, _) => Some(OVERFLOW_FIRST),
         (Overflowed, User, During, _, _) => Some(OVERFLOW_DROPS_REQUEST),
         (_, _, _, Written, After::RedoneOnly | After::RedoneAnswered) => Some(WRITTEN_NOT_REDONE),
         (_, _, _, TooLarge, After::RedoneOnly | After::RedoneAnswered) => {
@@ -8874,32 +8879,30 @@ fn check_compactions(step: CompactedStep) {
             continue;
         }
         let (v1_turns, v1_listed, v1_defect) = match v1 {
-            CompactionV1::Ok(turns, listed) => (turns, listed, None),
-            CompactionV1::Defect(turns, listed, defect) => (turns, listed, Some(defect)),
+            CompactionV1::Right(turns, listed) => (turns, listed, None),
+            CompactionV1::Wrong(turns, listed, defect) => (turns, listed, Some(defect)),
         };
         for layout in [Layout::V1, Layout::Imported] {
             let (expected, listed, defect) = match (layout, import) {
                 (Layout::V1, _) => (v1_turns, v1_listed, v1_defect),
                 (Layout::Imported, CompactionImport::Same) => (v1_turns, Listed::Idle, None),
                 (Layout::Imported, CompactionImport::Reads(turns)) => (turns, Listed::Idle, None),
-                (Layout::Imported, CompactionImport::Defect(defect)) => {
+                (Layout::Imported, CompactionImport::Wrong(defect)) => {
                     (v1_turns, Listed::Idle, Some(defect))
                 }
                 (Layout::Imported, CompactionImport::Impossible(_)) => continue,
             };
-            let times: &[i64] = match when {
-                Requested::During => &[STEP_ENDED - 1],
+            let times: &[i64] = match (before, who, when) {
+                (_, _, Requested::During) => &[STEP_ENDED - 1],
                 // While opencode's own compaction runs.
-                Requested::After if before == CompactedStep::Overflowed && who == AskedBy::User => {
-                    &[5, 7]
+                (CompactedStep::Overflowed, AskedBy::User, Requested::After) => &[5, 7],
+                (CompactedStep::Overflowed, AskedBy::User, Requested::BeforeNextStep) => &[7],
+                // `second` comes 2 ms earlier, while the step ran.
+                (CompactedStep::Overflowed, AskedBy::Opencode, Requested::BeforeNextStep) => {
+                    &[STEP_ENDED + 1]
                 }
-                Requested::BeforeNextStep
-                    if before == CompactedStep::Overflowed && who == AskedBy::User =>
-                {
-                    &[7]
-                }
-                Requested::After => &[STEP_ENDED, STEP_ENDED + 7],
-                Requested::BeforeNextStep => &[STEP_ENDED + 7],
+                (_, _, Requested::After) => &[STEP_ENDED, STEP_ENDED + 7],
+                (_, _, Requested::BeforeNextStep) => &[STEP_ENDED + 7],
             };
             for &at in times {
                 let case = format!(
@@ -8910,11 +8913,7 @@ fn check_compactions(step: CompactedStep) {
                 let (home, main) = compaction_boundary_home(combination, at, layout);
                 let events = check_session(&home.reader(), &main);
                 let read = turns_from(&events, "first");
-                let read_listed = if is_listed_as_being_written(&home, &main) {
-                    Listed::Written
-                } else {
-                    Listed::Idle
-                };
+                let read_listed = listed_as(&home, &main);
                 let leaked: Vec<&str> = texts(&events)
                     .into_iter()
                     .filter(|text| matches!(*text, "SUMMARY" | "REDONE_SUMMARY"))
