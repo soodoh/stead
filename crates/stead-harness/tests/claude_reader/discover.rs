@@ -81,16 +81,20 @@ fn a_fork_records_the_session_and_item_it_was_forked_from() {
         record["forkedFrom"] = json!({"sessionId": SESSION, "messageUuid": uuid});
         record
     };
+    let mut peer = copied(prompt("p1", 1, "Peer sync"), "p1");
+    peer["origin"] = json!({"kind": "peer"});
     home.session(
         FORK,
         &[
             copied(prompt("u1", 0, "Hi"), "u1"),
             copied(text("a1", 1, "msg_1", "Hello"), "a1"),
-            // Copied too, but it is no item of the conversation.
+            // Copied too, but none of these are items of the conversation.
             copied(
                 json!({"type": "attachment", "uuid": "x1", "attachment": {"type": "date"}}),
                 "x1",
             ),
+            copied(prompt("b1", 1, "<bash-input>ls</bash-input>"), "b1"),
+            peer,
             prompt("u2", 5, "Another way"),
         ],
     );

@@ -38,6 +38,7 @@ mod migrations;
 pub mod outbox;
 pub mod thread_log;
 pub mod threads;
+pub mod untested_notices;
 
 use identity::{Identity, Progress};
 pub use migrations::MIGRATIONS;

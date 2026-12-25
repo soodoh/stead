@@ -43,7 +43,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
   {"permissions":{"allow":["Agent"],"defaultMode":"default"}}
   ```
 
-  In `default` mode an `Agent` call ran without the `allow` rule too. Without `defaultMode`, the TUI is in auto mode, where an `Agent` call stops at "Auto mode can't check actions in this session", allow rule or not: the safety check runs on the server. With `defaultMode` set, `hasSeenAutoDefaultNudge` keeps away a dialog that offers auto mode and takes the first keys typed. The fake server gets more than the request for what you typed: one that names the session, with no tools, can come first, and the last message can have role `system`. So pick each reply by what the request holds, not by its turn.
+  In `default` mode an `Agent` call ran without the `allow` rule too. Without `defaultMode`, the TUI is in auto mode, where an `Agent` call stops at "Auto mode can't check actions in this session", allow rule or not: the safety check runs on the server. With `defaultMode` set, `hasSeenAutoDefaultNudge` keeps away a dialog that offers auto mode and takes the first keys typed. The fake server gets more than the request for what you typed: one that names the session, with no tools, can come first, and the last message can have role `system`. So pick each reply by what the request holds, not by its turn. For headless `-p` or `stream-json` runs, `bun scripts/probe-claude.ts` (see `--help`) sets up that home, config and fake SSE server and outputs the captured wire and session files.
 
 ## pi
 
@@ -88,7 +88,7 @@ Some research that tickets cite is not on `main`. `git fetch origin <branch>`, t
 ## ACP
 
 - **Schema:** the `agent-client-protocol-schema` crate, in `~/.cargo/registry/src/*/agent-client-protocol-schema-<version>/`, under `src/v1/` and `src/v2/`. Read the version in `Cargo.lock`, since the registry can hold others.
-- **How each agent is launched:** the registry, <https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json>, has the arguments and environment of each agent listed there, under `distribution`. FreeHand isn't: its `freehand acp` comes from `06-harness-control-parity.md` on the research branch above. [`catalogue.rs`](../../crates/stead-harness/src/catalogue.rs) holds the ones Stead uses.
+- **How each agent is launched:** the registry, <https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json>, has the arguments and environment of each agent listed there, under `distribution`. FreeHand, fx, and omp aren't listed: FreeHand's `freehand acp` comes from `microsoft/FreeHand` `docs/acp.md` (and `06-harness-control-parity.md` on the research branch above), fx's `fx acp` and `FX_HOME` come from <https://fx.sh/docs/using-fx/acp.md> and <https://fx.sh/docs/configure-fx/configuration.md>, and omp's `omp acp` comes from `can1357/oh-my-pi`. [`catalogue.rs`](../../crates/stead-harness/src/catalogue.rs) holds the ones Stead uses.
 - **Docs:** [v2](https://agentclientprotocol.com/protocol/v2/overview), and an [index of every page](https://agentclientprotocol.com/llms.txt).
 
 ## libghostty-vt
