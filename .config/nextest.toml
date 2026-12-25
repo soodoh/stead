@@ -11,3 +11,6 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 # hide the other failures. The cap is for a change that breaks Steady itself: hundreds of end-to-end
 # tests could each wait out their deadline and use up the 30-minute CI job.
 fail-fast = { max-fail = 10 }
+# Because the run keeps going after a failure, the default "immediate" prints a panic once and lets
+# later PASS lines bury it. "immediate-final" prints it when it fails and repeats it after Summary.
+failure-output = "immediate-final"
