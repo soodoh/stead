@@ -487,11 +487,12 @@ impl Requests for SayAndSteady {
         principal: Principal,
         body: RequestBody,
         profiles: &Profiles,
+        repo: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         match body {
-            RequestBody::TestIncrement => self.0.apply(tx, principal, body, profiles, now),
-            _ => SteadyRequests.apply(tx, principal, body, profiles, now),
+            RequestBody::TestIncrement => self.0.apply(tx, principal, body, profiles, repo, now),
+            _ => SteadyRequests.apply(tx, principal, body, profiles, repo, now),
         }
     }
 }
@@ -586,6 +587,7 @@ impl Requests for WriteEntries {
         _: Principal,
         _: RequestBody,
         _: &Profiles,
+        _: Option<&str>,
         now: Timestamp,
     ) -> rusqlite::Result<Outcome> {
         create_thread(tx)?;

@@ -92,11 +92,29 @@ impl LiveSettings {
     }
 }
 
+/// What wakes the settings watcher thread.
+enum WatchCommand {
+    /// Re-load `steady.toml` even when its bytes didn't change (e.g., Projects changed).
+    Reload,
+    /// Stop watching.
+    Stop,
+}
+
+/// Triggers a settings reload on the [`Watcher`] when Steady's known Projects change.
+#[derive(Clone)]
+pub struct SettingsReloader(Sender<WatchCommand>);
+
+impl SettingsReloader {
+    /// Asks the watcher to re-load `steady.toml` so warnings and Project overrides refresh.
+    pub fn reload(&self) {
+        let _ = self.0.send(WatchCommand::Reload);
+    }
+}
+
 /// Follows a `steady.toml` until it is dropped.
 pub struct Watcher {
     settings: LiveSettings,
-    /// Dropped to stop the thread.
-    stop: Option<Sender<()>>,
+    commands: Option<Sender<WatchCommand>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -123,7 +141,7 @@ impl Watcher {
             report,
         };
         file.load();
-        let (stop, stopped) = mpsc::channel();
+        let (commands, inbox) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("steady-settings".to_owned())
             .spawn(move || {
@@ -133,16 +151,22 @@ impl Watcher {
                         Some(_) => SETTLE_TIME,
                         None => POLL_INTERVAL,
                     };
-                    match stopped.recv_timeout(wait) {
+                    match inbox.recv_timeout(wait) {
                         Err(RecvTimeoutError::Timeout) => {}
-                        Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(WatchCommand::Reload) => {
+                            file.seen = Contents::read(file.files.path());
+                            file.load();
+                            unsettled = None;
+                            continue;
+                        }
+                        Ok(WatchCommand::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                     }
                     unsettled = file.poll(unsettled);
                 }
             })?;
         Ok(Self {
             settings,
-            stop: Some(stop),
+            commands: Some(commands),
             thread: Some(thread),
         })
     }
@@ -151,11 +175,23 @@ impl Watcher {
     pub fn settings(&self) -> &LiveSettings {
         &self.settings
     }
+
+    /// A handle that triggers a reload when Steady's Projects change.
+    pub fn reloader(&self) -> SettingsReloader {
+        SettingsReloader(
+            self.commands
+                .as_ref()
+                .expect("the watcher is running")
+                .clone(),
+        )
+    }
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        drop(self.stop.take());
+        if let Some(commands) = self.commands.take() {
+            let _ = commands.send(WatchCommand::Stop);
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

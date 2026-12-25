@@ -11,6 +11,7 @@
 //! - [`session`]: what those sessions reach Steady through, and the requests it answers;
 //! - [`settings`]: `steady.toml`, its schema, its hot reload and its edits, and the secret store;
 //! - [`threads`]: the requests on Threads;
+//! - [`projects`]: Projects, git repository resolution and remote URLs;
 //! - [`profile`]: the Harness profiles;
 //! - [`harnesses`]: the running Harnesses, each a process in a holder;
 //! - [`handoff`]: starting a Harness session where another can't go on;
@@ -36,6 +37,7 @@ pub mod logging;
 pub mod mapper;
 pub mod paths;
 pub mod profile;
+pub mod projects;
 pub mod random;
 pub mod serve;
 pub mod session;

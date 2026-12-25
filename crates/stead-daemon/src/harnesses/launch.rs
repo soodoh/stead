@@ -71,7 +71,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         cursor: 0,
     };
     let database = &context.database;
-    database.write({
+    let launched = database.write({
         let thread_id = thread_id.clone();
         let session_process = SessionProcess {
             holder_id: holder_id.clone(),
@@ -79,6 +79,9 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             runs_with: Some(runs_with),
         };
         move |tx| {
+            if threads::get(tx, &thread_id)?.is_none() {
+                return Ok(false);
+            }
             holders::insert(tx, &holder)?;
             harness_sessions::start_process(
                 tx,
@@ -91,9 +94,12 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                 outbox::record_input(tx, &thread_id, input)?;
             }
             ingest::record_events(tx, &thread_id, &opening.events, opening.saves_session, now)?;
-            Ok(())
+            Ok(true)
         }
     })?;
+    if !launched {
+        return Ok(None);
+    }
 
     let steady = &context.steady_binary;
     let request = HolderSpawnRequest::new(steady, holder_id.clone(), paths, spawn);

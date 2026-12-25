@@ -272,6 +272,24 @@ pub const MIGRATIONS: &[&str] = &[
     -- keeps it for later.
     ALTER TABLE outbox ADD COLUMN given INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- Projects: git repositories on this Environment that Threads and Terminals belong to.
+    CREATE TABLE projects (
+        -- Counts up in the order the Projects were added in.
+        position INTEGER PRIMARY KEY,
+        id TEXT NOT NULL UNIQUE,
+        -- The canonical path of the repository's main working tree.
+        path TEXT NOT NULL UNIQUE,
+        title TEXT,
+        found_by_root INTEGER NOT NULL DEFAULT 0,
+        missing INTEGER NOT NULL DEFAULT 0,
+        remote_url TEXT
+    ) STRICT;
+
+    -- The Project a Thread belongs to, if its directory is in one.
+    ALTER TABLE threads ADD COLUMN project_id TEXT REFERENCES projects (id) ON DELETE SET NULL;
+    CREATE INDEX threads_by_project ON threads (project_id);
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after
