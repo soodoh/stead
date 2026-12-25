@@ -478,7 +478,6 @@ impl Mapper {
         }
         let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
         let mut answered = false;
-        let mut called = false;
         for (index, raw) in blocks.iter().enumerate() {
             let id = match index {
                 0 => at.uuid.clone(),
@@ -493,7 +492,6 @@ impl Mapper {
                     self.block(at, id, BlockKind::Thinking, thinking);
                 }
                 Ok(wire::AssistantBlock::ToolUse { id, name, input }) => {
-                    called = true;
                     self.start_call(at, ToolCallId::new(id), name, input);
                 }
                 Ok(wire::AssistantBlock::RedactedThinking) => {}
@@ -507,7 +505,7 @@ impl Mapper {
             let error = text_of(&message["content"]);
             return self.cut_off(at, TurnOutcome::Failed { error });
         }
-        let ends = !called
+        let ends = self.open_calls.is_empty()
             && matches!(
                 message["stop_reason"].as_str(),
                 Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
