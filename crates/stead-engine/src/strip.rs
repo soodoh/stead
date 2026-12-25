@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions, CodegenReturn};
-use oxc_parser::Source;
+use oxc_parser::{ParseOptions, Source};
 use oxc_semantic::SemanticBuilder;
 use oxc_sourcemap::SourceMap;
 use oxc_span::SourceType;
@@ -47,11 +47,13 @@ impl fmt::Display for StripError {
 
 impl std::error::Error for StripError {}
 
-/// JavaScript output and source map produced from stripping one TypeScript module.
+/// JavaScript output, source map, and static import specifiers from stripping one TypeScript module.
 #[derive(Debug, Clone)]
 pub(crate) struct StrippedModule {
     pub(crate) code: String,
     pub(crate) source_map: SourceMap<'static>,
+    /// Static module specifiers from the original TypeScript AST (including `import type`).
+    pub(crate) static_imports: Vec<String>,
 }
 
 /// Remapped stack trace string together with structured frames.
@@ -167,57 +169,60 @@ fn format_frame(frame: &StackFrame) -> String {
     }
 }
 
+fn check_diagnostics<I, D>(module_name: &str, diagnostics: I) -> Result<(), StripError>
+where
+    I: IntoIterator<Item = D>,
+    D: fmt::Display,
+{
+    let messages: Vec<String> = diagnostics.into_iter().map(|d| d.to_string()).collect();
+    if messages.is_empty() {
+        Ok(())
+    } else {
+        Err(StripError {
+            file: module_name.to_owned(),
+            diagnostics: messages,
+        })
+    }
+}
+
 /// Strip TypeScript syntax from `source`, retaining a source map pointing back to `module_name`.
 pub(crate) fn strip_typescript(
     module_name: &str,
     source: &str,
 ) -> Result<StrippedModule, StripError> {
     let allocator = Allocator::default();
-    let parser_ret = Source::from_str(source, SourceType::ts(), &allocator).parse();
-    if !parser_ret.diagnostics.is_empty() {
-        let diagnostics = parser_ret
-            .diagnostics
-            .into_iter()
-            .map(|d| d.to_string())
-            .collect();
-        return Err(StripError {
-            file: module_name.to_owned(),
-            diagnostics,
+    let parser_ret =
+        Source::from_str(source, SourceType::ts(), &allocator).parse_with_options(ParseOptions {
+            build_module_record: true,
+            ..ParseOptions::default()
         });
-    }
+    check_diagnostics(module_name, parser_ret.diagnostics)?;
+
+    let mut static_imports: Vec<String> = parser_ret
+        .module_record
+        .as_ref()
+        .map(|record| {
+            record
+                .requested_modules
+                .keys()
+                .map(|spec| spec.as_str().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    static_imports.sort();
 
     let mut program = parser_ret.program;
     let semantic_ret = SemanticBuilder::new()
         .with_excess_capacity(2.0)
         .with_enum_eval(true)
         .build(&program);
-    if !semantic_ret.diagnostics.is_empty() {
-        let diagnostics = semantic_ret
-            .diagnostics
-            .into_iter()
-            .map(|d| d.to_string())
-            .collect();
-        return Err(StripError {
-            file: module_name.to_owned(),
-            diagnostics,
-        });
-    }
+    check_diagnostics(module_name, semantic_ret.diagnostics)?;
 
     let scoping = semantic_ret.semantic.into_scoping();
     let transform_options = TransformOptions::default();
     let transform_ret = Transformer::new(&allocator, Path::new(module_name), &transform_options)
         .build_with_scoping(scoping, &mut program);
-    if !transform_ret.diagnostics.is_empty() {
-        let diagnostics = transform_ret
-            .diagnostics
-            .into_iter()
-            .map(|d| d.to_string())
-            .collect();
-        return Err(StripError {
-            file: module_name.to_owned(),
-            diagnostics,
-        });
-    }
+    check_diagnostics(module_name, transform_ret.diagnostics)?;
 
     let codegen_options = CodegenOptions {
         source_map_path: Some(PathBuf::from(module_name)),
@@ -227,7 +232,11 @@ pub(crate) fn strip_typescript(
         Codegen::new().with_options(codegen_options).build(&program);
     let source_map = map.map(SourceMap::into_owned).unwrap_or_default();
 
-    Ok(StrippedModule { code, source_map })
+    Ok(StrippedModule {
+        code,
+        source_map,
+        static_imports,
+    })
 }
 
 #[cfg(test)]
@@ -261,6 +270,7 @@ export function compute(p: Payload): ResultKind {
         assert!(!stripped.code.contains("interface Payload"));
         assert!(!stripped.code.contains("import type"));
         assert!(stripped.code.contains("throw new Error(\"boom\")"));
+        assert_eq!(stripped.static_imports, vec!["./types.ts"]);
 
         // Find the 1-based generated line containing the throw statement.
         let gen_line = stripped

@@ -1,14 +1,14 @@
 //! Loading a workflows folder into validated Workflow definitions and source-closure versions.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
 
 use crate::definition::{DefinitionError, WorkflowDefinition};
 use crate::js::{EngineError, JsEngine, JsError, ModuleHost, QuickJsEngine};
-use crate::modules::{FolderModules, ModuleError};
+use crate::modules::{FolderModules, ModuleError, STEAD_MODULE_NAME};
 use crate::strip::{MappedStack, SourceMapTable};
 use crate::version::VersionHash;
 
@@ -167,7 +167,10 @@ async fn load_folder_with_engine<E: JsEngine>(
                 },
             })?;
 
-        let sources = host.borrow_mut().take_closure();
+        let sources = host
+            .borrow_mut()
+            .finalize_closure()
+            .map_err(LoadError::Module)?;
         let version = VersionHash::compute(&entry_path, &sources);
 
         for def in &definitions {
@@ -203,7 +206,6 @@ struct EntryHost {
     folder: Rc<RefCell<FolderModules>>,
     closure: BTreeMap<String, String>,
     source_maps: SourceMapTable,
-    module_error: Option<ModuleError>,
 }
 
 impl EntryHost {
@@ -212,12 +214,38 @@ impl EntryHost {
             folder,
             closure: BTreeMap::new(),
             source_maps: SourceMapTable::default(),
-            module_error: None,
         }
     }
 
-    fn take_closure(&mut self) -> BTreeMap<String, String> {
-        std::mem::take(&mut self.closure)
+    /// Walks all static imports (including type-only imports erased before JS execution) starting
+    /// from the loaded modules so the returned closure covers the full TypeScript import graph.
+    fn finalize_closure(&mut self) -> Result<BTreeMap<String, String>, ModuleError> {
+        let mut queue: VecDeque<String> = self.closure.keys().cloned().collect();
+        let mut folder = self.folder.borrow_mut();
+
+        while let Some(module_name) = queue.pop_front() {
+            let static_imports = folder
+                .load_ts_module(&module_name)?
+                .stripped
+                .static_imports
+                .clone();
+
+            for specifier in static_imports {
+                let resolved = folder.resolve(&module_name, &specifier)?;
+                if resolved == STEAD_MODULE_NAME {
+                    continue;
+                }
+                if !self.closure.contains_key(&resolved) {
+                    let cached = folder.load_ts_module(&resolved)?;
+                    self.closure.insert(resolved.clone(), cached.raw.clone());
+                    self.source_maps
+                        .insert(resolved.clone(), cached.stripped.source_map.clone());
+                    queue.push_back(resolved);
+                }
+            }
+        }
+
+        Ok(std::mem::take(&mut self.closure))
     }
 }
 
@@ -228,23 +256,17 @@ impl ModuleHost for EntryHost {
 
     fn load(&mut self, canonical_name: &str) -> Result<String, ModuleError> {
         let mut folder = self.folder.borrow_mut();
-        let (raw, stripped) = folder.load_ts_module(canonical_name)?;
-        let code = stripped.code.clone();
+        let cached = folder.load_ts_module(canonical_name)?;
+        let code = cached.stripped.code.clone();
         if !self.closure.contains_key(canonical_name) {
             self.closure
-                .insert(canonical_name.to_owned(), raw.to_owned());
-            self.source_maps
-                .insert(canonical_name.to_owned(), stripped.source_map.clone());
+                .insert(canonical_name.to_owned(), cached.raw.clone());
+            self.source_maps.insert(
+                canonical_name.to_owned(),
+                cached.stripped.source_map.clone(),
+            );
         }
         Ok(code)
-    }
-
-    fn take_module_error(&mut self) -> Option<ModuleError> {
-        self.module_error.take()
-    }
-
-    fn record_module_error(&mut self, err: ModuleError) {
-        self.module_error = Some(err);
     }
 
     fn remap_stack(&self, raw_stack: &str) -> MappedStack {

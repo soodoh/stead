@@ -128,7 +128,7 @@ async fn loads_array_export_and_distinguishes_omitted_vs_empty_resume_after() {
         r#"
 import { workflow, daily } from "stead";
 
-const smoke = workflow("smoke", async () => "ok");
+const smoke = workflow("smoke", {}, async () => "ok");
 
 const holdImmediately = workflow(
     "hold-immediately",
@@ -251,6 +251,14 @@ export const SUFFIX: string = "v1";
     );
     write_file(
         dir.path(),
+        "_lib/nested/sub.ts",
+        r#"
+import { SUFFIX } from ".";
+export const NESTED_SUFFIX = SUFFIX;
+"#,
+    );
+    write_file(
+        dir.path(),
         "_lib/cycle_a.ts",
         r#"
 import { partB } from "./cycle_b.ts";
@@ -276,11 +284,11 @@ export function partB(): string {
         r#"
 import type { Ticket } from "./types.ts";
 import { Priority } from "./types.ts";
-import { SUFFIX } from "./nested";
+import { NESTED_SUFFIX } from "./nested/sub.ts";
 import { combined } from "./cycle_a.js";
 
 export function makeName(prefix: string, _p?: Priority, _t?: Ticket): string {
-    return `${prefix}:${combined()}:${SUFFIX}`;
+    return `${prefix}:${combined()}:${NESTED_SUFFIX}`;
 }
 "#,
     );
@@ -311,6 +319,8 @@ export default workflow(wfName, {}, async () => {});
     assert_eq!(wf.version, entry.version);
     assert!(entry.sources.contains_key("main.ts"));
     assert!(entry.sources.contains_key("_lib/helper.ts"));
+    assert!(entry.sources.contains_key("_lib/types.ts"));
+    assert!(entry.sources.contains_key("_lib/nested/sub.ts"));
     assert!(entry.sources.contains_key("_lib/nested/index.ts"));
     assert!(entry.sources.contains_key("_lib/cycle_a.ts"));
     assert!(entry.sources.contains_key("_lib/cycle_b.ts"));
@@ -340,25 +350,30 @@ export default workflow(String(fs), {}, async () => {});
         );
     }
 
-    // 2. Bare Node built-in.
+    // 2. Bare Node built-in with a long path (>255 bytes formatted error) still classifies as NodeBuiltin.
     {
         let dir = tempdir().unwrap();
+        let long_path = "_lib/very_long_directory_name_to_push_past_quickjs_255_byte_error_limit/helper_module_with_long_name.ts";
+        write_file(
+            dir.path(),
+            long_path,
+            r#"import path from "path"; export const p = path;"#,
+        );
         write_file(
             dir.path(),
             "bad.ts",
-            r#"
-import path from "path";
-import { workflow } from "stead";
-export default workflow(String(path), {}, async () => {});
-"#,
+            &format!(
+                "import {{ workflow }} from \"stead\";\nimport {{ p }} from \"./{long_path}\";\nexport default workflow(String(p), {{}}, async () => {{}});\n"
+            ),
         );
         let err = load_folder(dir.path()).await.unwrap_err();
         assert!(
             matches!(
                 err,
-                LoadError::Module(ModuleError::NodeBuiltin { ref specifier, .. }) if specifier == "path"
+                LoadError::Module(ModuleError::NodeBuiltin { ref importer, ref specifier })
+                if importer == long_path && specifier == "path"
             ),
-            "expected NodeBuiltin error, got: {err:?}"
+            "expected NodeBuiltin error even for long error strings, got: {err:?}"
         );
     }
 
@@ -390,7 +405,30 @@ export default workflow(String(schema), {}, async () => {});
         );
     }
 
-    // 4. Relative path escape outside the workflows folder.
+    // 4. Forbidden `import type` of an npm package or Node built-in is also rejected.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "type_ext.ts",
+            r#"
+import type { Stats } from "node:fs";
+import { workflow } from "stead";
+export default workflow("type-ext", {}, async (_p: Stats) => {});
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LoadError::Module(ModuleError::NodeBuiltin { ref specifier, .. })
+                if specifier == "node:fs"
+            ),
+            "expected NodeBuiltin error for `import type`, got: {err:?}"
+        );
+    }
+
+    // 5. Relative path escape outside the workflows folder.
     {
         let parent = tempdir().unwrap();
         let workflows = parent.path().join("workflows");
@@ -419,30 +457,32 @@ export default workflow(s, {}, async () => {});
 
 #[cfg(unix)]
 #[tokio::test]
-async fn rejects_symlink_escaping_workflows_folder() {
+async fn loads_dotfiles_symlinked_workflow_files() {
     use std::os::unix::fs::symlink;
 
     let parent = tempdir().unwrap();
+    let dotfiles = parent.path().join("dotfiles");
     let workflows = parent.path().join("workflows");
+    fs::create_dir_all(&dotfiles).unwrap();
     fs::create_dir_all(workflows.join("_lib")).unwrap();
-    let outside = parent.path().join("outside.ts");
-    fs::write(&outside, "export const x = 'outside';").unwrap();
-    symlink(&outside, workflows.join("_lib/link.ts")).unwrap();
+
+    write_file(&dotfiles, "helper.ts", "export const NAME = 'linked';\n");
     write_file(
-        &workflows,
+        &dotfiles,
         "entry.ts",
         r#"
 import { workflow } from "stead";
-import { x } from "./_lib/link.ts";
-export default workflow(x, {}, async () => {});
+import { NAME } from "./_lib/helper.ts";
+export default workflow(NAME, {}, async () => {});
 "#,
     );
+    symlink(dotfiles.join("helper.ts"), workflows.join("_lib/helper.ts")).unwrap();
+    symlink(dotfiles.join("entry.ts"), workflows.join("entry.ts")).unwrap();
 
-    let err = load_folder(&workflows).await.unwrap_err();
-    assert!(
-        matches!(err, LoadError::Module(ModuleError::EscapesRoot { .. })),
-        "expected EscapesRoot for escaping symlink, got: {err:?}"
-    );
+    let loaded = load_folder(&workflows)
+        .await
+        .expect("symlinked dotfiles workflows should load");
+    assert!(loaded.workflow("linked").is_some());
 }
 
 #[tokio::test]
@@ -507,7 +547,7 @@ export default [
 }
 
 #[tokio::test]
-async fn rejects_missing_or_invalid_default_exports_and_unknown_options() {
+async fn rejects_missing_invalid_or_forged_definitions_and_unknown_options() {
     // Missing export default.
     {
         let dir = tempdir().unwrap();
@@ -520,19 +560,49 @@ async fn rejects_missing_or_invalid_default_exports_and_unknown_options() {
         ));
     }
 
-    // Plain object not created by workflow().
+    // Plain object or Symbol.for forgery cannot bypass workflow().
     {
         let dir = tempdir().unwrap();
         write_file(
             dir.path(),
             "forged.ts",
-            r#"export default { name: "fake", options: {}, body: async () => {} };"#,
+            r#"
+export default {
+    [Symbol.for("stead.workflow")]: true,
+    name: "fake",
+    options: { asks: 123 },
+    body: async () => {},
+};
+"#,
         );
         let err = load_folder(dir.path()).await.unwrap_err();
         assert!(matches!(
             err,
             LoadError::Definition(DefinitionError::InvalidDefaultExport { ref entry, .. })
             if entry == "forged.ts"
+        ));
+    }
+
+    // Forged trigger object not created by every() or daily() is rejected.
+    {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "forged_trigger.ts",
+            r#"
+import { workflow } from "stead";
+export default workflow(
+    "bad-trigger",
+    { triggers: [{ kind: "every", interval: "1m" }] as any },
+    async () => {},
+);
+"#,
+        );
+        let err = load_folder(dir.path()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            LoadError::Script { ref error, .. }
+            if error.name.as_deref() == Some("TypeError") && error.message.contains("trigger")
         ));
     }
 
@@ -565,11 +635,12 @@ async fn version_hash_tracks_full_source_closure_deterministically() {
     let dir2 = tempdir().unwrap();
 
     for root in [dir1.path(), dir2.path()] {
+        write_file(root, "_lib/types.ts", "export interface Meta { v: 1 }\n");
         write_file(root, "_lib/deep.ts", "export const DEEP = 'v1';\n");
         write_file(
             root,
             "_lib/shared.ts",
-            "import { DEEP } from './deep.ts';\nexport const SHARED = `s:${DEEP}`;\n",
+            "import type { Meta } from './types.ts';\nimport { DEEP } from './deep.ts';\nexport const SHARED = `s:${DEEP}`;\nexport type SharedMeta = Meta;\n",
         );
         write_file(root, "_lib/unused.ts", "export const UNUSED = 1;\n");
         write_file(
@@ -637,13 +708,27 @@ export default workflow("standalone", {}, async () => {});
         v_standalone_initial
     );
 
-    // Changing a transitively imported file changes BOTH entry points that depend on it,
+    // Changing a type-only imported file changes the hash of entry points that import it.
+    write_file(
+        dir1.path(),
+        "_lib/types.ts",
+        "export interface Meta { v: 2 }\n",
+    );
+    let after_types = load_folder(dir1.path()).await.unwrap();
+    let v_uses_after_types = after_types.entry("uses_shared.ts").unwrap().version.clone();
+    assert_ne!(v_uses_after_types, v_uses_initial);
+    assert_eq!(
+        after_types.entry("standalone.ts").unwrap().version,
+        v_standalone_initial
+    );
+
+    // Changing a transitively imported value file changes BOTH entry points that depend on it,
     // and leaves the independent entry point untouched.
     write_file(dir1.path(), "_lib/deep.ts", "export const DEEP = 'v2';\n");
     let after_deep = load_folder(dir1.path()).await.unwrap();
     assert_ne!(
         after_deep.entry("uses_shared.ts").unwrap().version,
-        v_uses_initial
+        v_uses_after_types
     );
     assert_ne!(
         after_deep.entry("also_uses_shared.ts").unwrap().version,
@@ -931,27 +1016,27 @@ export default workflow(\"never\", {}, async () => {});
         }
     }
 
-    // Syntax error in an imported `_lib/` TypeScript file reports StripError for that file.
+    // Verbose (>256 byte) StripError in an imported `_lib/` file still reports ModuleError::Strip
+    // despite QuickJS's 255-byte error message truncation.
     {
         let dir = tempdir().unwrap();
-        write_file(dir.path(), "_lib/bad.ts", "export const broken: = ;");
+        let long_bad_path = format!("_lib/{}/bad.ts", "nested_segment_".repeat(16));
+        write_file(dir.path(), &long_bad_path, "export const broken: = ;");
         write_file(
             dir.path(),
             "entry.ts",
-            r#"
-import { workflow } from "stead";
-import { broken } from "./_lib/bad.ts";
-export default workflow(String(broken), {}, async () => {});
-"#,
+            &format!(
+                "import {{ workflow }} from \"stead\";\nimport {{ broken }} from \"./{long_bad_path}\";\nexport default workflow(String(broken), {{}}, async () => {{}});\n"
+            ),
         );
         let err = load_folder(dir.path()).await.unwrap_err();
         assert!(
             matches!(
                 err,
                 LoadError::Module(ModuleError::Strip(ref strip_err))
-                if strip_err.file == "_lib/bad.ts"
+                if strip_err.file == long_bad_path && strip_err.to_string().len() > 256
             ),
-            "expected StripError for _lib/bad.ts, got: {err:?}"
+            "expected StripError (>256 bytes) for {long_bad_path}, got: {err:?}"
         );
     }
 

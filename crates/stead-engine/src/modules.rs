@@ -1,6 +1,7 @@
 //! Workflow folder discovery and relative ES module resolution.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,11 +81,11 @@ pub enum ModuleError {
         /// Rejected import specifier.
         specifier: String,
     },
-    /// A relative import or symlink escaped the workflows folder root.
+    /// A relative import lexically escaped above the workflows folder root.
     EscapesRoot {
-        /// Canonical path of the importing module (or entry filename).
+        /// Canonical path of the importing module.
         importer: String,
-        /// Rejected specifier or path.
+        /// Rejected specifier.
         specifier: String,
     },
     /// A relative import did not match any TypeScript file in the workflows folder.
@@ -170,12 +171,18 @@ impl From<StripError> for ModuleError {
     }
 }
 
+/// Raw source and stripped output cached together for one TypeScript module.
+#[derive(Debug)]
+pub(crate) struct CachedModule {
+    pub(crate) raw: String,
+    pub(crate) stripped: StrippedModule,
+}
+
 /// Shared cache of raw and stripped TypeScript modules for one folder load.
 #[derive(Debug)]
 pub(crate) struct FolderModules {
-    canonical_root: PathBuf,
-    raw_sources: BTreeMap<String, String>,
-    stripped: BTreeMap<String, StrippedModule>,
+    root: PathBuf,
+    cache: BTreeMap<String, CachedModule>,
 }
 
 impl FolderModules {
@@ -190,27 +197,22 @@ impl FolderModules {
                 reason: "path is not a directory".to_owned(),
             });
         }
-        let canonical_root = fs::canonicalize(root).map_err(|err| ModuleError::Io {
-            path: root.to_path_buf(),
-            message: err.to_string(),
-        })?;
         Ok(Self {
-            canonical_root,
-            raw_sources: BTreeMap::new(),
-            stripped: BTreeMap::new(),
+            root: root.to_path_buf(),
+            cache: BTreeMap::new(),
         })
     }
 
     pub(crate) fn discover_entry_points(&self) -> Result<Vec<String>, ModuleError> {
         let mut entries = Vec::new();
-        let read_dir = fs::read_dir(&self.canonical_root).map_err(|err| ModuleError::Io {
-            path: self.canonical_root.clone(),
+        let read_dir = fs::read_dir(&self.root).map_err(|err| ModuleError::Io {
+            path: self.root.clone(),
             message: err.to_string(),
         })?;
 
         for item in read_dir {
             let entry = item.map_err(|err| ModuleError::Io {
-                path: self.canonical_root.clone(),
+                path: self.root.clone(),
                 message: err.to_string(),
             })?;
             let path = entry.path();
@@ -220,20 +222,9 @@ impl FolderModules {
             let Some(file_name) = entry.file_name().into_string().ok() else {
                 return Err(ModuleError::InvalidUtf8Path { path });
             };
-            if !is_entry_point_name(&file_name) {
-                continue;
+            if is_entry_point_name(&file_name) {
+                entries.push(file_name);
             }
-            let canonical_file = fs::canonicalize(&path).map_err(|err| ModuleError::Io {
-                path: path.clone(),
-                message: err.to_string(),
-            })?;
-            if !canonical_file.starts_with(&self.canonical_root) {
-                return Err(ModuleError::EscapesRoot {
-                    importer: file_name.clone(),
-                    specifier: file_name,
-                });
-            }
-            entries.push(file_name);
         }
 
         entries.sort();
@@ -250,7 +241,7 @@ impl FolderModules {
                 specifier: specifier.to_owned(),
             });
         }
-        if !specifier.starts_with("./") && !specifier.starts_with("../") {
+        if !is_relative_specifier(specifier) {
             return Err(ModuleError::ExternalImport {
                 importer: importer.to_owned(),
                 specifier: specifier.to_owned(),
@@ -258,19 +249,14 @@ impl FolderModules {
         }
 
         let normalized = normalize_relative(importer, specifier)?;
-        for candidate in candidate_paths(&normalized) {
-            let disk_path = self.canonical_root.join(&candidate);
-            if disk_path.is_file() {
-                let canonical = fs::canonicalize(&disk_path).map_err(|err| ModuleError::Io {
-                    path: disk_path,
-                    message: err.to_string(),
-                })?;
-                if !canonical.starts_with(&self.canonical_root) {
-                    return Err(ModuleError::EscapesRoot {
-                        importer: importer.to_owned(),
-                        specifier: specifier.to_owned(),
-                    });
-                }
+        let is_dir_specifier = specifier == "."
+            || specifier == ".."
+            || specifier.ends_with('/')
+            || specifier.ends_with("/.")
+            || specifier.ends_with("/..");
+
+        for candidate in candidate_paths(&normalized, is_dir_specifier) {
+            if self.root.join(&candidate).is_file() {
                 return Ok(candidate);
             }
         }
@@ -284,29 +270,31 @@ impl FolderModules {
     pub(crate) fn load_ts_module(
         &mut self,
         canonical_name: &str,
-    ) -> Result<(&str, &StrippedModule), ModuleError> {
-        if !self.stripped.contains_key(canonical_name) {
-            let disk_path = self.canonical_root.join(canonical_name);
-            let raw = fs::read_to_string(&disk_path).map_err(|err| ModuleError::Io {
-                path: disk_path,
-                message: err.to_string(),
-            })?;
-            let stripped = strip_typescript(canonical_name, &raw)?;
-            self.raw_sources.insert(canonical_name.to_owned(), raw);
-            self.stripped.insert(canonical_name.to_owned(), stripped);
+    ) -> Result<&CachedModule, ModuleError> {
+        match self.cache.entry(canonical_name.to_owned()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let disk_path = self.root.join(canonical_name);
+                let raw = fs::read_to_string(&disk_path).map_err(|err| ModuleError::Io {
+                    path: disk_path,
+                    message: err.to_string(),
+                })?;
+                let stripped = strip_typescript(canonical_name, &raw)?;
+                Ok(entry.insert(CachedModule { raw, stripped }))
+            }
         }
-        let raw = self
-            .raw_sources
-            .get(canonical_name)
-            .expect("inserted above")
-            .as_str();
-        let stripped = self.stripped.get(canonical_name).expect("inserted above");
-        Ok((raw, stripped))
     }
 }
 
 fn is_entry_point_name(name: &str) -> bool {
     name.ends_with(".ts") && !name.ends_with(".test.ts") && !name.ends_with(".d.ts")
+}
+
+fn is_relative_specifier(specifier: &str) -> bool {
+    specifier == "."
+        || specifier == ".."
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
 }
 
 fn is_node_builtin(specifier: &str) -> bool {
@@ -345,17 +333,16 @@ fn normalize_relative(importer: &str, specifier: &str) -> Result<String, ModuleE
         segments.push(part);
     }
 
-    if segments.is_empty() {
-        return Err(ModuleError::NotFound {
-            importer: importer.to_owned(),
-            specifier: specifier.to_owned(),
-        });
-    }
-
     Ok(segments.join("/"))
 }
 
-fn candidate_paths(normalized: &str) -> Vec<String> {
+fn candidate_paths(normalized: &str, is_dir_specifier: bool) -> Vec<String> {
+    if normalized.is_empty() {
+        return vec!["index.ts".to_owned()];
+    }
+    if is_dir_specifier {
+        return vec![format!("{normalized}/index.ts")];
+    }
     if normalized.ends_with(".ts") {
         vec![normalized.to_owned()]
     } else if let Some(stem) = normalized.strip_suffix(".js") {
@@ -398,7 +385,9 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join("_lib/nested")).unwrap();
         fs::write(dir.path().join("entry.ts"), "").unwrap();
+        fs::write(dir.path().join("_lib/index.ts"), "export const r = 0;").unwrap();
         fs::write(dir.path().join("_lib/helper.ts"), "export const x = 1;").unwrap();
+        fs::write(dir.path().join("_lib/nested.ts"), "export const f = 9;").unwrap();
         fs::write(
             dir.path().join("_lib/nested/index.ts"),
             "export const y = 2;",
@@ -413,7 +402,8 @@ mod tests {
             STEAD_MODULE_NAME
         );
 
-        // Explicit .ts, extensionless, .js->.ts convention, and directory index.ts.
+        // Explicit .ts, extensionless, .js->.ts convention, directory index.ts, bare `.`/`..`,
+        // and trailing slash preferring directory index over sibling file.
         assert_eq!(
             resolver.resolve("entry.ts", "./_lib/helper.ts").unwrap(),
             "_lib/helper.ts"
@@ -428,7 +418,19 @@ mod tests {
         );
         assert_eq!(
             resolver.resolve("entry.ts", "./_lib/nested").unwrap(),
+            "_lib/nested.ts"
+        );
+        assert_eq!(
+            resolver.resolve("entry.ts", "./_lib/nested/").unwrap(),
             "_lib/nested/index.ts"
+        );
+        assert_eq!(
+            resolver.resolve("_lib/nested/sub.ts", ".").unwrap(),
+            "_lib/nested/index.ts"
+        );
+        assert_eq!(
+            resolver.resolve("_lib/nested/sub.ts", "..").unwrap(),
+            "_lib/index.ts"
         );
         assert_eq!(
             resolver
@@ -466,6 +468,10 @@ mod tests {
         ));
 
         // Reject escaping root.
+        assert!(matches!(
+            resolver.resolve("entry.ts", ".."),
+            Err(ModuleError::EscapesRoot { .. })
+        ));
         assert!(matches!(
             resolver.resolve("entry.ts", "../outside.ts"),
             Err(ModuleError::EscapesRoot { .. })
