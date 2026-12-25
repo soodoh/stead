@@ -287,7 +287,13 @@ pub fn shape(items: &[Item]) -> Vec<String> {
     items
         .iter()
         .map(|item| match &item.kind {
-            ItemKind::TurnStarted => "started".to_owned(),
+            ItemKind::TurnStarted { cause } => match cause {
+                stead_protocol::thread_log::TurnCause::Message => "started".to_owned(),
+                stead_protocol::thread_log::TurnCause::BackgroundWork { finished } => {
+                    format!("started (background: {})", finished.len())
+                }
+                stead_protocol::thread_log::TurnCause::Harness => "started (harness)".to_owned(),
+            },
             ItemKind::TurnFinished { outcome } => match outcome {
                 TurnOutcome::Completed => "completed".to_owned(),
                 TurnOutcome::Failed => "failed".to_owned(),
@@ -302,6 +308,25 @@ pub fn shape(items: &[Item]) -> Vec<String> {
                 status,
                 ..
             } => format!("{tool_name}: {output} ({status:?})"),
+            ItemKind::ApprovalRequest {
+                request_id, title, ..
+            } => format!("approval({request_id}): {title}"),
+            ItemKind::Question {
+                request_id,
+                prompts,
+                ..
+            } => format!("question({request_id}): {}", prompts.len()),
+            ItemKind::SubagentStarted {
+                description,
+                status,
+                ..
+            } => format!("subagent: {description} ({status:?})"),
+            ItemKind::Plan { text } => format!("plan: {text}"),
+            ItemKind::TodoList { todos } => format!("todos: {}", todos.len()),
+            ItemKind::ContextUsage {
+                used_tokens,
+                window_tokens,
+            } => format!("context: {used_tokens}/{window_tokens:?}"),
             ItemKind::Unknown { name, .. } => format!("unknown: {name}"),
             ItemKind::Notice { text, .. } => format!("notice: {text}"),
             ItemKind::ProfileChanged {
@@ -310,7 +335,6 @@ pub fn shape(items: &[Item]) -> Vec<String> {
                 switch,
             } => format!("profile: {from_profile} to {to_profile} ({switch:?})"),
             ItemKind::FreshSession => "fresh session".to_owned(),
-            // Steady writes none of the other kinds yet.
             kind => format!("{kind:?}"),
         })
         .collect()

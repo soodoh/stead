@@ -49,6 +49,7 @@ fn a_message_starts_a_turn_that_streams_into_the_thread_log() {
             "started",
             "reasoning: Let me think.",
             "assistant: Hello, world",
+            "context: 10/None",
             "completed"
         ]
     );
@@ -82,8 +83,14 @@ fn one_process_runs_a_threads_turns() {
     thread.send("Second");
     let items = thread.wait_for_turns(2);
     assert_eq!(
-        shape(&items)[4..],
-        ["user: Second", "started", "assistant: Two", "completed"]
+        shape(&items)[5..],
+        [
+            "user: Second",
+            "started",
+            "assistant: Two",
+            "context: 10/None",
+            "completed"
+        ]
     );
     assert_eq!(claude.received(), ["initialize", "First", "Second"]);
     assert_eq!(claude.launches().len(), 1);
@@ -106,6 +113,7 @@ fn tool_calls_keep_their_input_output_and_status() {
         shape(&items)[2..],
         [
             "Bash: README.md (Completed)",
+            "context: 10/None",
             "Read: no such file (Failed)",
             "completed"
         ]
@@ -132,7 +140,7 @@ fn an_interrupt_ends_the_turn_and_the_next_message_starts_another() {
         reason: InterruptReason::User,
     };
     assert_eq!(outcomes(&thread.wait_for_turns(1)), [by_user]);
-    assert_eq!(thread.state(), ThreadState::Idle);
+    assert_eq!(thread.state(), ThreadState::Interrupted);
 
     thread.send("Again");
     let items = thread.wait_for_turns(2);
@@ -178,7 +186,13 @@ fn a_harness_that_exits_mid_turn_fails_it_and_is_resumed_by_the_next_message() {
     let items = thread.wait_for_turns(2);
     assert_eq!(
         shape(&items)[5..],
-        ["user: Again", "started", "assistant: Better", "completed"]
+        [
+            "user: Again",
+            "started",
+            "assistant: Better",
+            "context: 10/None",
+            "completed"
+        ]
     );
     let launches = claude.launches();
     assert_eq!(launches.len(), 2);
@@ -203,7 +217,7 @@ fn a_turn_the_harness_finished_before_it_exited_stays_finished() {
     for turn in 1..=8 {
         thread.send(&format!("Message {turn}"));
         let items = thread.wait_for_turns(turn);
-        assert_eq!(items.len(), turn * 4, "{:#?}", shape(&items));
+        assert_eq!(items.len(), turn * 5, "{:#?}", shape(&items));
         assert_eq!(outcomes(&items)[turn - 1], TurnOutcome::Completed);
     }
     let received = claude.received();
@@ -252,7 +266,13 @@ fn a_harness_that_cannot_be_started_fails_the_turn_until_it_can() {
     let items = thread.wait_for_turns(2);
     assert_eq!(
         shape(&items)[4..],
-        ["user: And now?", "started", "assistant: Here", "completed"]
+        [
+            "user: And now?",
+            "started",
+            "assistant: Here",
+            "context: 10/None",
+            "completed"
+        ]
     );
     assert_eq!(claude.received(), ["initialize", "And now?"]);
 }
@@ -316,7 +336,7 @@ fn a_lost_holder_interrupts_the_turn_and_the_next_message_resumes_the_session() 
         reason: InterruptReason::HolderLost,
     };
     assert_eq!(outcomes(&thread.wait_for_turns(1)), [lost]);
-    assert_eq!(thread.state(), ThreadState::Idle);
+    assert_eq!(thread.state(), ThreadState::Interrupted);
 
     claude.script(&Scenario::claude().with_turn(says("Back")));
     thread.send("Again");
@@ -353,10 +373,12 @@ fn a_restarted_steady_goes_on_with_the_process_the_last_one_left() {
             "user: First",
             "started",
             "assistant: One",
+            "context: 10/None",
             "completed",
             "user: Second",
             "started",
             "assistant: Two",
+            "context: 10/None",
             "completed"
         ]
     );
@@ -410,7 +432,11 @@ fn a_batch_that_fails_to_commit_is_read_again() {
     let items = thread.wait_for_turns(1);
     assert_eq!(
         shape(&items)[2..],
-        [format!("assistant: {}", burst(300)), "completed".to_owned()]
+        [
+            format!("assistant: {}", burst(300)),
+            "context: 10/None".to_owned(),
+            "completed".to_owned()
+        ]
     );
     assert_eq!(claude.received(), ["initialize", "Go"]);
 }
@@ -519,12 +545,24 @@ fn a_turn_that_finishes_while_no_steady_runs_is_in_the_log_before_clients_connec
     let said = format!("assistant: {}", burst(300));
     assert_eq!(
         shape(&thread.wait_for_turns(1)),
-        ["user: Go", "started", &said, "completed"]
+        [
+            "user: Go",
+            "started",
+            &said,
+            "context: 10/None",
+            "completed"
+        ]
     );
     thread.send("Again");
     assert_eq!(
-        shape(&thread.wait_for_turns(2))[4..],
-        ["user: Again", "started", "assistant: Two", "completed"]
+        shape(&thread.wait_for_turns(2))[5..],
+        [
+            "user: Again",
+            "started",
+            "assistant: Two",
+            "context: 10/None",
+            "completed"
+        ]
     );
     assert_eq!(claude.received(), ["initialize", "Go", "Again"]);
     assert_eq!(claude.launches().len(), 1);
@@ -556,8 +594,14 @@ fn a_command_whose_writing_was_never_committed_is_sent_again_and_written_once() 
     let (client, _) = home.connect();
     let thread = Follower::follow(client, thread_id);
     assert_eq!(
-        shape(&thread.wait_for_turns(2))[4..],
-        ["user: Second", "started", "assistant: Two", "completed"]
+        shape(&thread.wait_for_turns(2))[5..],
+        [
+            "user: Second",
+            "started",
+            "assistant: Two",
+            "context: 10/None",
+            "completed"
+        ]
     );
     assert_eq!(claude.received(), ["initialize", "First", "Second"]);
 }
@@ -601,7 +645,7 @@ fn a_holder_that_died_while_no_steady_ran_interrupts_its_turn() {
     assert_eq!(holder_states(&home), ["lost"]);
     let (client, _) = home.connect();
     let thread = Follower::follow(client, thread_id);
-    assert_eq!(thread.state(), ThreadState::Idle);
+    assert_eq!(thread.state(), ThreadState::Interrupted);
     assert_eq!(
         shape(&thread.wait_for_turns(1)),
         [
@@ -616,7 +660,13 @@ fn a_holder_that_died_while_no_steady_ran_interrupts_its_turn() {
     thread.send("Again");
     assert_eq!(
         shape(&thread.wait_for_turns(2))[4..],
-        ["user: Again", "started", "assistant: Back", "completed"]
+        [
+            "user: Again",
+            "started",
+            "assistant: Back",
+            "context: 10/None",
+            "completed"
+        ]
     );
 }
 
@@ -684,7 +734,13 @@ fn a_holder_that_came_up_after_its_steady_stopped_is_used_by_the_next_one() {
     let thread = Follower::follow(client, thread_id);
     assert_eq!(
         shape(&thread.wait_for_turns(1)),
-        ["user: Hi", "started", "assistant: Hello", "completed"]
+        [
+            "user: Hi",
+            "started",
+            "assistant: Hello",
+            "context: 10/None",
+            "completed"
+        ]
     );
     assert_eq!(claude.received(), ["initialize", "Hi"]);
     assert_eq!(claude.launches().len(), 1);
@@ -705,7 +761,13 @@ fn a_holder_that_never_came_up_has_no_effect_on_the_turn() {
     let thread = Follower::follow(client, thread_id);
     assert_eq!(
         shape(&thread.wait_for_turns(1)),
-        ["user: Hi", "started", "assistant: Hello", "completed"]
+        [
+            "user: Hi",
+            "started",
+            "assistant: Hello",
+            "context: 10/None",
+            "completed"
+        ]
     );
     assert_eq!(holder_states(&home), ["lost", "running"]);
     assert_eq!(claude.received(), ["initialize", "Hi"]);
@@ -737,8 +799,14 @@ fn a_stuck_holder_does_not_keep_clients_out() {
     let thread = Follower::follow(client, thread_id);
     thread.send("Second");
     assert_eq!(
-        shape(&thread.wait_for_turns(2))[4..],
-        ["user: Second", "started", "assistant: Two", "completed"]
+        shape(&thread.wait_for_turns(2))[5..],
+        [
+            "user: Second",
+            "started",
+            "assistant: Two",
+            "context: 10/None",
+            "completed"
+        ]
     );
     assert_eq!(claude.launches().len(), 1);
 }
@@ -791,7 +859,7 @@ fn threads_run_side_by_side() {
     // The others work on while one ends.
     threads[0].interrupt();
     threads[0].wait_for_turns(1);
-    assert_eq!(threads[0].state(), ThreadState::Idle);
+    assert_eq!(threads[0].state(), ThreadState::Interrupted);
     for thread in &threads[1..] {
         assert_eq!(thread.state(), ThreadState::Working);
     }

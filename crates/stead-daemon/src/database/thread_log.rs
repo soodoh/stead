@@ -198,6 +198,21 @@ pub fn session_anchors(
         .collect()
 }
 
+/// Whether a Thread's log already has at least one `user_message` or `turn_started` item.
+/// Used to distinguish empty Draft Threads from started Threads in the Environment index.
+pub fn has_conversation(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM thread_log
+                 WHERE thread_id = ?1
+                   AND entry ->> '$.body.type' = 'create'
+                   AND entry ->> '$.body.item.type' IN ('user_message', 'turn_started')
+             )",
+        )?
+        .query_row([thread_id.as_str()], |row| row.get(0))
+}
+
 /// Up to `limit` entries of a Thread's log after `seq`, in order.
 pub fn entries_after(
     connection: &Connection,
@@ -363,7 +378,17 @@ mod tests {
             assert!(!has_session_activity(tx, &thread_id, 0, false)?);
 
             // A Turn counts regardless of `include_messages`.
-            append(tx, &thread_id, item("turn-1", 0, ItemKind::TurnStarted))?;
+            append(
+                tx,
+                &thread_id,
+                item(
+                    "turn-1",
+                    0,
+                    ItemKind::TurnStarted {
+                        cause: stead_protocol::thread_log::TurnCause::Message,
+                    },
+                ),
+            )?;
             assert!(has_session_activity(tx, &thread_id, 0, false)?);
             assert!(!has_session_activity(tx, &thread_id, 1, true)?);
             Ok(())

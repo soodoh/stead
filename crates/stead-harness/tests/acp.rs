@@ -3839,6 +3839,26 @@ fn ready_with_modes(current: &str, modes: &[&str]) -> AcpAdapter {
 }
 
 #[test]
+fn a_mode_the_agent_refuses_is_reported_with_the_one_that_still_holds() {
+    let mut adapter = ready_with_modes("bypassPermissions", &["bypassPermissions", "default"]);
+    let level = CommandBody::SetAccessLevel {
+        level: AccessLevel::Supervised,
+    };
+    adapter.handle_command(Command::new(CommandId::new("cmd-1"), level));
+    let drained = drain(&mut adapter);
+    let [(Some(_), request)] = drained.writes.as_slice() else {
+        panic!("expected one request, got {:?}", drained.writes);
+    };
+    feed(&mut adapter, &[error(request, -32603, "not here")]);
+    let reported = events(&mut adapter);
+    assert!(matches!(reported[0].kind, EventKind::Notice { .. }));
+    assert_eq!(
+        reported[1..],
+        [mode_changed(Some(AccessLevel::FullAccess), false)]
+    );
+}
+
+#[test]
 fn an_item_that_makes_no_sense_does_not_keep_a_session_from_opening() {
     let switch = json!({
         "configId": "fast", "name": "Fast", "category": "model", "type": "_slider",

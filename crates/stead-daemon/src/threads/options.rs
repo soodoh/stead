@@ -13,7 +13,9 @@ use stead_protocol::request::{ErrorCode, Outcome, RequestError, ResponseBody};
 use stead_protocol::thread::{AccessLevel, MAX_OPTION_LEN, Thread, ThreadOptions, ThreadState};
 use stead_protocol::thread_log::{HandoffReason, ItemKind, ProfileSlug, ProfileSwitch, ThreadId};
 
-use super::{add_item, fresh_command_id, leave_session, next_message_session, unknown_thread};
+use super::{
+    add_item, fresh_command_id, index, leave_session, next_message_session, unknown_thread,
+};
 use crate::database::harness_sessions::{HarnessSession, SessionStart};
 use crate::database::{WriteTx, harness_sessions, outbox, thread_log, threads, untested_notices};
 use crate::harnesses::adapter::{self, HarnessAdapter};
@@ -148,6 +150,7 @@ pub fn set(
         switch_profile(tx, &before, &profile, &session, profiles, now)?;
     }
     tell_process(tx, &after, &profile, &session, now)?;
+    index::publish(tx, thread_id, profiles, now)?;
     Ok(Outcome::Result(ResponseBody::ThreadOptionsSet {
         thread: Box::new(after),
     }))
@@ -261,18 +264,17 @@ fn session_has_activity(
     before: &Thread,
     session: &HarnessSession,
 ) -> rusqlite::Result<bool> {
+    let busy = matches!(
+        before.state,
+        ThreadState::Working | ThreadState::WaitingOnUser
+    );
     if session.resumable
         || session.start == Some(SessionStart::Harness)
-        || (before.state == ThreadState::Working && session.process.is_some())
+        || (busy && session.process.is_some())
     {
         return Ok(true);
     }
-    thread_log::has_session_activity(
-        tx,
-        &before.id,
-        session.index,
-        before.state != ThreadState::Working,
-    )
+    thread_log::has_session_activity(tx, &before.id, session.index, !busy)
 }
 
 /// Whether `session`'s running process belongs to `profile` and its current Harness.
@@ -316,6 +318,11 @@ fn tell_process(
         runs_as_profile,
         &capabilities.unwrap_or_default(),
     );
+    harness_sessions::update_mapping(tx, &thread.id, |mapping| {
+        commands
+            .iter()
+            .for_each(|command| mapping.expect_change(command));
+    })?;
     for command in commands {
         let id = fresh_command_id(now)?;
         outbox::push(tx, &thread.id, &Command::new(id, command))?;
@@ -385,11 +392,23 @@ fn access_rank(level: AccessLevel) -> u8 {
     }
 }
 
-/// Gives the Harness profile `from` its new slug `to` on every Thread that runs under it.
-pub fn rename_profile(tx: &mut WriteTx<'_>, from: &str, to: &str) -> rusqlite::Result<()> {
+/// Gives the Harness profile `from` its new slug `to` on every Thread that runs under it, and
+/// republishes their Environment index records.
+pub fn rename_profile(
+    tx: &mut WriteTx<'_>,
+    from: &str,
+    to: &str,
+    profiles: &Profiles,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let affected = threads::ids_by_profile(tx, from)?;
     threads::rename_profile(tx, from, to)?;
     harness_sessions::rename_profile(tx, from, to)?;
-    untested_notices::rename_profile(tx, from, to)
+    untested_notices::rename_profile(tx, from, to)?;
+    for thread_id in &affected {
+        index::publish(tx, thread_id, profiles, now)?;
+    }
+    Ok(())
 }
 
 /// What a Harness can be set to.

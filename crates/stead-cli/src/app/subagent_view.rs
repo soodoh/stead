@@ -51,6 +51,7 @@ impl OpenSubagent<'_> {
             ItemStatus::InProgress => "running",
             ItemStatus::Completed => "done",
             ItemStatus::Failed => "failed",
+            ItemStatus::Stopped => "stopped",
         }
     }
 

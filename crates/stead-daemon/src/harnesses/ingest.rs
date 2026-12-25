@@ -1,22 +1,27 @@
 //! The ingest transaction. Everything a batch changed commits at once: the Thread log
-//! entries, the mapper's and the adapter's state, how far the spool has been read, and the
-//! outbox. So wherever Steady stops, the next one goes on from exactly there.
+//! entries, the mapper's and the adapter's state, open requests, live session state, the
+//! Thread's Environment index record, how far the spool has been read, and the outbox. So
+//! wherever Steady stops, the next one goes on from exactly there.
 
 use std::io;
 
 use stead_harness::{Anchor, CommandId, Event, EventKind, ExitRequest, StateBlob, SwitchCause};
 use stead_holder::paths::HolderId;
 use stead_holder::spool::Seq;
-use stead_protocol::thread::ThreadState;
 use stead_protocol::thread_log::{InterruptReason, ThreadId, TurnOutcome};
 use stead_protocol::{Timestamp, Ulid};
 
 use super::Context;
 use crate::database::holders::{self, HolderState};
+use crate::database::open_requests::{self, RequestStatus};
 use crate::database::outbox::{self, Input, Keep};
 use crate::database::thread_log::{self, NewEntry};
 use crate::database::{WriteTx, harness_sessions, threads};
-use crate::mapper::{self, MappedEntry, MappingState};
+use crate::mapper::{
+    self, MappedEntry, MappingState, ModeUpdate, ModelUpdate, RequestChange, StateUpdates,
+};
+use crate::profile::Profiles;
+use crate::threads::index;
 use crate::{handoff, random};
 
 /// How a batch changed a session's pending Claude Rewind cut.
@@ -80,6 +85,7 @@ pub fn apply(
     thread_id: &ThreadId,
     holder_id: &HolderId,
     batch: &Batch,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     for command_id in &batch.written {
@@ -92,7 +98,14 @@ pub fn apply(
     outbox::drop_ignored(tx, thread_id, &batch.held)?;
     holders::set_cursor(tx, holder_id, batch.cursor)?;
     harness_sessions::set_adapter_state(tx, thread_id, &batch.adapter_state)?;
-    record_events(tx, thread_id, &batch.events, batch.saves_session, now)?;
+    record_events(
+        tx,
+        thread_id,
+        &batch.events,
+        batch.saves_session,
+        profiles,
+        now,
+    )?;
     match &batch.pending_rewind {
         PendingRewindChange::Unchanged => {}
         PendingRewindChange::Set(cut) => {
@@ -103,33 +116,38 @@ pub fn apply(
         }
     }
     if let Some(end) = batch.end {
-        settle(tx, thread_id, Some(holder_id), end, None, now)?;
+        settle(tx, thread_id, Some(holder_id), end, None, profiles, now)?;
     }
     Ok(())
 }
 
 /// Appends what a batch's `events` map to, and records what they change on the current Harness
-/// session. `saves_session` tells whether a `TurnStarted` means the Harness has a session to
-/// resume.
+/// session, open requests, Thread metadata, and Environment index. `saves_session` tells
+/// whether a `TurnStarted` means the Harness has a session to resume.
 pub fn record_events(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     events: &[Event],
     saves_session: bool,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
     let mut state = harness_sessions::mapping(tx, thread_id)?;
+    let state_before = threads::state(tx, thread_id)?;
+    let mut is_record_changed = false;
     let mut ids = Ids::new(now);
     for event in events {
         let mapped = mapper::map_event(state, event, || ids.next());
         state = mapped.state;
         append(tx, thread_id, mapped.entries, now)?;
+        is_record_changed |= mapped.session.is_some() || !mapped.updates.is_empty();
         if let Some(update) = mapped.session {
             harness_sessions::report(tx, thread_id, &update)?;
         }
+        apply_updates(tx, thread_id, mapped.updates, now)?;
         match &event.kind {
             EventKind::TurnStarted { .. } if saves_session => {
                 harness_sessions::set_resumable(tx, thread_id)?;
@@ -146,7 +164,12 @@ pub fn record_events(
         }
     }
     ids.check()?;
-    save(tx, thread_id, &state)
+    save(tx, thread_id, &state)?;
+    // Most batches only stream text, which isn't in the record.
+    if is_record_changed || state_before != Some(state.thread_state()) {
+        index::publish(tx, thread_id, profiles, now)?;
+    }
+    Ok(())
 }
 
 /// Commits the end of a process that can't say so itself.
@@ -157,10 +180,11 @@ pub fn end_process(
     end: ProcessEnd,
 ) -> rusqlite::Result<()> {
     let now = (context.clock)();
+    let profiles = context.profiles.current();
     let thread_id = thread_id.clone();
     context
         .database
-        .write(move |tx| settle(tx, &thread_id, Some(&holder_id), end, None, now))
+        .write(move |tx| settle(tx, &thread_id, Some(&holder_id), end, None, &profiles, now))
 }
 
 /// Commits that a process couldn't be started, and tells the user what the `problem` is.
@@ -172,11 +196,146 @@ pub fn fail_launch(
     problem: String,
 ) -> rusqlite::Result<()> {
     let now = (context.clock)();
+    let profiles = context.profiles.current();
     let thread_id = thread_id.clone();
     context.database.write(move |tx| {
         let (holder_id, end) = (holder_id.as_ref(), ProcessEnd::NeverStarted);
-        settle(tx, &thread_id, holder_id, end, Some(&problem), now)
+        settle(
+            tx,
+            &thread_id,
+            holder_id,
+            end,
+            Some(&problem),
+            &profiles,
+            now,
+        )
     })
+}
+
+/// Applies non-log Thread and session updates produced by mapping one event.
+fn apply_updates(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    updates: StateUpdates,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    for change in &updates.requests {
+        match change {
+            RequestChange::Opened { request } => {
+                open_requests::record_open(tx, thread_id, request)?;
+            }
+            RequestChange::Withdrawn { request_id } | RequestChange::Cancelled { request_id } => {
+                let status = RequestStatus::Cancelled;
+                open_requests::resolve(tx, thread_id, request_id, status, None)?;
+            }
+        }
+    }
+    if let Some(title) = &updates.title {
+        threads::set_title_from_harness(tx, thread_id, title)?;
+    }
+    if let Some(mode) = &updates.mode {
+        apply_mode_update(tx, thread_id, mode)?;
+    }
+    if let Some(model) = &updates.model {
+        apply_model_update(tx, thread_id, model)?;
+    }
+    if let Some(commands) = &updates.commands {
+        harness_sessions::set_commands(tx, thread_id, commands)?;
+    }
+    if let Some(background_work) = &updates.background_work {
+        harness_sessions::set_background_work(tx, thread_id, background_work)?;
+    }
+    if let Some(usage_limit) = &updates.usage_limit {
+        threads::set_resets_at(tx, thread_id, usage_limit.resets_at)?;
+    }
+    if updates.owner_activity {
+        threads::touch_activity(tx, thread_id, now)?;
+    }
+    Ok(())
+}
+
+/// Copies a Harness-reported mode update onto the Thread and `RunsWith` in the same transaction,
+/// skipping what differs between the two because the process is to be replaced.
+fn apply_mode_update(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    mode: &ModeUpdate,
+) -> rusqlite::Result<()> {
+    let Some(mut thread) = threads::get(tx, thread_id)? else {
+        return Ok(());
+    };
+    let Some(session) = harness_sessions::current_optional(tx, thread_id)? else {
+        return Ok(());
+    };
+    let Some(mut runs_with) = session.process.and_then(|process| process.runs_with) else {
+        return Ok(());
+    };
+    if runs_with.profile != thread.profile {
+        return Ok(());
+    }
+    let mut changed = false;
+    if let Some(plan_mode) = mode.plan_mode
+        && runs_with.plan_mode == thread.plan_mode
+        && thread.plan_mode != plan_mode
+    {
+        thread.plan_mode = plan_mode;
+        runs_with.plan_mode = plan_mode;
+        changed = true;
+    }
+    if let Some(level) = mode.access_level
+        && runs_with.access_level == thread.access_level
+        && thread.access_level != level
+    {
+        thread.access_level = level;
+        runs_with.access_level = level;
+        changed = true;
+    }
+    if changed {
+        threads::set_options(tx, &thread)?;
+        harness_sessions::set_runs_with(tx, thread_id, &runs_with)?;
+    }
+    Ok(())
+}
+
+/// Copies the Harness's own change of model or effort onto the Thread and `RunsWith` in the same
+/// transaction, skipping what differs between the two because the process is to be replaced.
+fn apply_model_update(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    update: &ModelUpdate,
+) -> rusqlite::Result<()> {
+    let Some(mut thread) = threads::get(tx, thread_id)? else {
+        return Ok(());
+    };
+    let Some(session) = harness_sessions::current_optional(tx, thread_id)? else {
+        return Ok(());
+    };
+    let Some(mut runs_with) = session.process.and_then(|process| process.runs_with) else {
+        return Ok(());
+    };
+    if runs_with.profile != thread.profile {
+        return Ok(());
+    }
+    let mut changed = false;
+    if let Some(model) = &update.model
+        && runs_with.model == thread.model
+    {
+        thread.model = Some(model.clone());
+        runs_with.model = Some(model.clone());
+        changed = true;
+    }
+    if let Some(effort) = &update.effort
+        && runs_with.effort == thread.effort
+    {
+        thread.effort.clone_from(effort);
+        runs_with.effort.clone_from(effort);
+        changed = true;
+    }
+    if changed {
+        threads::set_options(tx, &thread)?;
+        harness_sessions::set_runs_with(tx, thread_id, &runs_with)?;
+    }
+    Ok(())
 }
 
 /// Settles everything that waited for a process that has ended.
@@ -186,6 +345,7 @@ fn settle(
     holder_id: Option<&HolderId>,
     end: ProcessEnd,
     problem: Option<&str>,
+    profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
     let lost = TurnOutcome::Interrupted {
@@ -208,8 +368,10 @@ fn settle(
     let mapped = mapper::process_ended(state, outcome, &kept, problem, || ids.next());
     ids.check()?;
     append(tx, thread_id, mapped.entries, now)?;
+    apply_updates(tx, thread_id, mapped.updates, now)?;
     save(tx, thread_id, &mapped.state)?;
-    handoff::start_next_session(tx, thread_id, now)
+    handoff::start_next_session(tx, thread_id, now)?;
+    index::publish(tx, thread_id, profiles, now)
 }
 
 fn append(
@@ -229,15 +391,15 @@ fn append(
     Ok(())
 }
 
-/// Saves the mapper's state, and what the Thread is doing by it.
+/// Saves the mapper's state, and the Thread's state that it implies.
 fn save(tx: &mut WriteTx<'_>, thread_id: &ThreadId, state: &MappingState) -> rusqlite::Result<()> {
     harness_sessions::set_mapping(tx, thread_id, state)?;
-    let state = if state.is_working() {
-        ThreadState::Working
-    } else {
-        ThreadState::Idle
-    };
-    threads::set_state(tx, thread_id, state)
+    threads::set_state(tx, thread_id, state.thread_state())?;
+    // The limit comes before the end of the Turn, which can be in a later batch.
+    if !state.is_usage_limited() {
+        threads::set_resets_at(tx, thread_id, None)?;
+    }
+    Ok(())
 }
 
 /// Fresh ids for the mapper, which can't take a failure to make one. The transaction checks
@@ -264,5 +426,361 @@ impl Ids {
             Some(error) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error))),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use stead_harness::request::{OptionId, Question, QuestionId, QuestionOption, RequestId};
+    use stead_harness::{
+        Capabilities, Capability, ClaudeAdapter, Command, CommandBody, NativeSessionId,
+        SubagentScope, TurnCause, TurnOutcome as HarnessOutcome,
+    };
+    use stead_holder::paths::HolderPaths;
+    use stead_protocol::request::Outcome;
+    use stead_protocol::request::{ErrorCode, ResponseBody};
+    use stead_protocol::server::Principal;
+    use stead_protocol::thread::{THREAD_RECORD_KIND, ThreadOptions, ThreadState};
+    use stead_protocol::thread_log::{
+        ChoiceId, HarnessRequestId, ItemKind, PromptAnswer, PromptId,
+    };
+
+    use super::*;
+    use crate::database::harness_sessions::SessionProcess;
+    use crate::database::holders::{Holder, HolderKind};
+    use crate::database::{Database, MIGRATIONS, environment_index};
+    use crate::harnesses::adapter::HarnessAdapter;
+    use crate::mapper::SessionUpdate;
+    use crate::profile::ProfileSource;
+    use crate::settings::files::SettingsFiles;
+    use crate::settings::registry;
+    use crate::settings::watch::Watcher;
+    use crate::threads as requests;
+
+    /// A Steady's database with one Thread, and no Harness.
+    struct Fixture {
+        dir: PathBuf,
+        database: Database,
+        profiles: ProfileSource,
+        _watcher: Watcher,
+        thread_id: ThreadId,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn at(millis: i64) -> Timestamp {
+        Timestamp::from_unix_millis(millis).unwrap()
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("stead-ingest-{}", random::uuid().unwrap()));
+            fs::create_dir_all(&dir).unwrap();
+            let (path, note) = (dir.join("steady.db"), dir.join("progress"));
+            let database = Database::open(&path, &note, MIGRATIONS, at(0), |_| ()).unwrap();
+            let files = Arc::new(SettingsFiles::new(
+                dir.join("steady.toml"),
+                dir.join("secrets.json"),
+                registry(),
+            ));
+            let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+            let profiles = ProfileSource {
+                settings: watcher.settings().clone(),
+                files,
+                variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+            };
+            let current = profiles.current();
+            let created = database
+                .write(move |tx| {
+                    let options = ThreadOptions::default();
+                    requests::create(tx, "/".to_owned(), None, options, None, &current, at(1_000))
+                })
+                .unwrap();
+            let Outcome::Result(ResponseBody::ThreadCreated { thread }) = created else {
+                panic!("the Thread wasn't created: {created:?}");
+            };
+            Self {
+                dir,
+                database,
+                profiles,
+                _watcher: watcher,
+                thread_id: thread.id,
+            }
+        }
+
+        /// Runs `change` in a transaction.
+        fn write<T: Send + 'static>(
+            &self,
+            change: impl FnOnce(&mut WriteTx<'_>, &ThreadId, &Profiles) -> rusqlite::Result<T>
+            + Send
+            + 'static,
+        ) -> T {
+            let (thread_id, profiles) = (self.thread_id.clone(), self.profiles.current());
+            let written = self
+                .database
+                .write(move |tx| change(tx, &thread_id, &profiles));
+            written.unwrap()
+        }
+
+        /// Takes in `events` as one batch.
+        fn record(&self, events: Vec<EventKind>) {
+            let events: Vec<Event> = events.into_iter().map(Event::new).collect();
+            self.write(move |tx, thread_id, profiles| {
+                record_events(tx, thread_id, &events, false, profiles, at(2_000))
+            });
+        }
+
+        fn end_process(&self) {
+            self.write(|tx, thread_id, profiles| {
+                let end = ProcessEnd::Exited;
+                settle(tx, thread_id, None, end, None, profiles, at(3_000))
+            });
+        }
+
+        fn answer(&self, request_id: &str, answer: PromptAnswer) -> Outcome {
+            let request_id = HarnessRequestId::new(request_id);
+            self.write(move |tx, thread_id, profiles| {
+                let (who, answers) = (Principal::Local, vec![answer]);
+                requests::answer_question(
+                    tx,
+                    who,
+                    thread_id,
+                    request_id,
+                    answers,
+                    profiles,
+                    at(2_500),
+                )
+            })
+        }
+
+        /// The Thread's record in the Environment index.
+        fn record_in_index(&self) -> serde_json::Value {
+            let (_, records) = self.database.read(environment_index::snapshot).unwrap();
+            let record = records.get(THREAD_RECORD_KIND, self.thread_id.as_str());
+            record.unwrap().clone()
+        }
+
+        fn queued(&self) -> Vec<CommandBody> {
+            let queued = |connection: &_| outbox::accepted(connection, &self.thread_id);
+            let queued = self.database.read(queued).unwrap();
+            queued.into_iter().map(|command| command.body).collect()
+        }
+    }
+
+    fn turn_started() -> EventKind {
+        EventKind::TurnStarted {
+            cause: TurnCause::Message,
+        }
+    }
+
+    fn turn_finished() -> EventKind {
+        EventKind::TurnFinished {
+            outcome: HarnessOutcome::Completed,
+        }
+    }
+
+    fn question(request_id: &str, blocking: bool) -> EventKind {
+        let option = |id: &str| QuestionOption {
+            id: OptionId::new(id),
+            label: id.to_uppercase(),
+            description: None,
+            preview: None,
+        };
+        EventKind::QuestionAsked {
+            request_id: RequestId::new(request_id),
+            call_id: None,
+            questions: vec![Question {
+                id: QuestionId::new("p"),
+                header: None,
+                text: "Pick two".to_owned(),
+                options: vec![option("a"), option("b")],
+                multi_select: true,
+                free_text: false,
+                required: true,
+                default: None,
+                min_selected: Some(2),
+                max_selected: Some(2),
+            }],
+            blocking,
+        }
+    }
+
+    fn picks(choices: &[&str], other: Option<&str>) -> PromptAnswer {
+        PromptAnswer {
+            prompt_id: PromptId::new("p"),
+            choices: choices.iter().map(|id| ChoiceId::new(*id)).collect(),
+            other: other.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn only_a_blocking_question_makes_the_thread_wait_on_the_user() {
+        let fixture = Fixture::new();
+        fixture.record(vec![turn_started(), question("q-1", false)]);
+        assert_eq!(fixture.record_in_index()["state"], "working");
+        fixture.record(vec![question("q-2", true)]);
+        assert_eq!(fixture.record_in_index()["state"], "waiting_on_user");
+    }
+
+    #[test]
+    fn an_answer_that_does_not_fit_its_question_leaves_it_open() {
+        let fixture = Fixture::new();
+        fixture.record(vec![turn_started(), question("q-1", true)]);
+        for bad in [
+            picks(&[], None),
+            picks(&["a"], None),
+            picks(&["a", "b"], Some("and more")),
+        ] {
+            let refused = fixture.answer("q-1", bad);
+            assert!(
+                matches!(&refused, Outcome::Error(error) if error.code == ErrorCode::InvalidAnswer),
+                "{refused:?}"
+            );
+            assert_eq!(fixture.record_in_index()["state"], "waiting_on_user");
+        }
+        let answered = Outcome::Result(ResponseBody::QuestionAnswered);
+        assert_eq!(fixture.answer("q-1", picks(&["a", "b"], None)), answered);
+        assert_eq!(fixture.record_in_index()["state"], "working");
+    }
+
+    #[test]
+    fn a_later_process_can_use_the_id_of_a_settled_request_again() {
+        let fixture = Fixture::new();
+        fixture.record(vec![turn_started(), question("q-1", true)]);
+        fixture.end_process();
+        let late = fixture.answer("q-1", picks(&["a", "b"], None));
+        assert!(
+            matches!(&late, Outcome::Error(error) if error.code == ErrorCode::AlreadyAnswered),
+            "{late:?}"
+        );
+
+        fixture.record(vec![turn_started(), question("q-1", true)]);
+        let answered = Outcome::Result(ResponseBody::QuestionAnswered);
+        assert_eq!(fixture.answer("q-1", picks(&["a", "b"], None)), answered);
+    }
+
+    #[test]
+    fn an_answer_does_not_outlive_the_process_that_asked() {
+        let fixture = Fixture::new();
+        fixture.record(vec![turn_started(), question("q-1", true)]);
+        fixture.answer("q-1", picks(&["a", "b"], None));
+        assert_eq!(fixture.queued().len(), 1);
+        // It would start another process, which never asked.
+        fixture.end_process();
+        assert_eq!(fixture.queued(), []);
+    }
+
+    #[test]
+    fn a_reset_time_outlasts_the_turn_that_hit_the_limit() {
+        let fixture = Fixture::new();
+        let limit = EventKind::UsageLimit {
+            limit: None,
+            resets_at: Some(stead_harness::Timestamp::from_unix_millis(
+                1_735_000_000_000,
+            )),
+        };
+        // The end of the Turn comes in a batch of its own.
+        fixture.record(vec![turn_started(), limit]);
+        assert_eq!(fixture.record_in_index()["state"], "working");
+        fixture.record(vec![turn_finished()]);
+        let record = fixture.record_in_index();
+        assert_eq!(record["state"], "waiting_for_reset");
+        assert_eq!(record["resets_at"], "2024-12-24T00:26:40.000Z");
+
+        fixture.record(vec![turn_started()]);
+        assert_eq!(fixture.record_in_index().get("resets_at"), None);
+    }
+
+    #[test]
+    fn a_subagent_can_be_steered_where_its_harness_supports_it() {
+        let fixture = Fixture::new();
+        let holder_id = HolderId::new("01JFQ0000000000000000000ST").unwrap();
+        let paths = HolderPaths::from_dirs(&fixture.dir, &fixture.dir, &holder_id);
+        fixture.write(move |tx, thread_id, profiles| {
+            let holder = Holder {
+                id: holder_id.clone(),
+                kind: HolderKind::Pipe,
+                thread_id: thread_id.clone(),
+                paths,
+                pid: None,
+                protocol_version: None,
+                state: HolderState::Running,
+                cursor: 0,
+            };
+            holders::insert(tx, &holder)?;
+            let session_id = NativeSessionId::new("s");
+            let adapter = ClaudeAdapter::new(session_id.clone());
+            let adapter = HarnessAdapter::Claude(Box::new(adapter));
+            let process = SessionProcess {
+                holder_id,
+                adapter_state: adapter.save_state().unwrap(),
+                runs_with: None,
+                stale: false,
+            };
+            let key = profiles.continuation_key(&profiles.find("claude").unwrap());
+            harness_sessions::start_process(tx, thread_id, Some(&session_id), &key, &process)?;
+            let mut capabilities = Capabilities::empty();
+            capabilities.insert(Capability::SteerSubagent);
+            let update = SessionUpdate {
+                native_session_id: session_id,
+                harness_version: None,
+                capabilities,
+            };
+            harness_sessions::report(tx, thread_id, &update)
+        });
+        fixture.record(vec![EventKind::SubagentStarted {
+            subagent: SubagentScope::new("sub"),
+            call_id: None,
+            description: "Helper".to_owned(),
+            agent_type: None,
+            prompt: None,
+        }]);
+        let steered = fixture.write(|tx, thread_id, profiles| {
+            let (_, items) = thread_log::snapshot(tx, thread_id)?.unwrap();
+            let ItemKind::SubagentStarted { subagent_id, .. } = &items.as_slice()[0].kind else {
+                panic!("expected a Subagent, got {items:?}");
+            };
+            let text = "Change approach".to_owned();
+            requests::steer_subagent(tx, thread_id, subagent_id, text, profiles, at(2_500))
+        });
+        assert_eq!(
+            steered,
+            Outcome::Result(ResponseBody::SubagentSteerRequested)
+        );
+        let queued = fixture.queued();
+        assert!(
+            matches!(&queued[..], [CommandBody::SteerSubagent { subagent, .. }] if subagent.as_str() == "sub"),
+            "{queued:?}"
+        );
+        // What was for that Subagent goes with its process, and a message stays.
+        fixture.write(|tx, thread_id, _| {
+            let message = Command::prompt_text(CommandId::new("m-1"), "Hi");
+            outbox::push(tx, thread_id, &message)
+        });
+        fixture.end_process();
+        let queued = fixture.queued();
+        assert!(
+            matches!(&queued[..], [CommandBody::Prompt { .. }]),
+            "{queued:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_setup_shows_in_the_index() {
+        let fixture = Fixture::new();
+        fixture.write(|tx, thread_id, profiles| {
+            threads::set_state(tx, thread_id, ThreadState::SetupFailed)?;
+            index::publish(tx, thread_id, profiles, at(2_000))
+        });
+        assert_eq!(fixture.record_in_index()["state"], "setup_failed");
     }
 }

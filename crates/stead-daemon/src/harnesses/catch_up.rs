@@ -155,6 +155,9 @@ pub fn check_thread(
             }
         }
         harness_sessions::set_mapping(tx, &thread_id, &mapped.state)?;
+        if has_entries {
+            crate::threads::index::publish(tx, &thread_id, &current_profiles, now)?;
+        }
         Ok(CatchUpOutcome::CaughtUp)
     })
 }
