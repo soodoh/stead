@@ -5,8 +5,11 @@
 //! agents that speak ACP can't continue each other's sessions.
 //!
 //! The arguments of the agents that speak ACP are the ones they have in the
-//! [ACP registry](https://agentclientprotocol.com/registry), as of 2026-12-24. FreeHand isn't in
-//! it; its arguments are the ones that the research for Stead found it to take.
+//! [ACP registry](https://agentclientprotocol.com/registry), as of 2026-12-24, verified against
+//! each agent's docs on 2026-12-25. FreeHand, fx, and omp aren't in the registry; their
+//! arguments come from their own docs (`microsoft/FreeHand` `docs/acp.md`,
+//! `https://fx.sh/docs/using-fx/acp.md`, and `can1357/oh-my-pi`). fx's `FX_HOME` comes from
+//! `https://fx.sh/docs/configure-fx/configuration.md`.
 
 /// How Stead talks to a Harness, which is the adapter that drives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,6 +122,13 @@ pub const HARNESSES: &[Harness] = &[
         ..acp("muse", "Muse", "muse", &["acp"])
     },
     acp("kiro", "Kiro", "kiro-cli", &["acp"]),
+    Harness {
+        home: Some(HomeDir {
+            variable: "FX_HOME",
+            default: ".fx",
+        }),
+        ..acp("fx", "fx", "fx", &["acp"])
+    },
     acp("devin", "Devin", "devin", &["acp"]),
     acp(
         "droid",
@@ -127,6 +137,7 @@ pub const HARNESSES: &[Harness] = &[
         &["exec", "--output-format", "acp-daemon"],
     ),
     acp("kimi", "Kimi CLI", "kimi", &["acp"]),
+    acp("omp", "omp", "omp", &["acp"]),
     Harness {
         binary: None,
         ..acp("acp", "the ACP Harness", "", &[])
