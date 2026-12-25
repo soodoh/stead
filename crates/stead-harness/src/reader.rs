@@ -246,6 +246,11 @@ pub enum FlagReason {
         /// What is wrong with it.
         detail: String,
     },
+    /// A version of the Harness that the reader doesn't support wrote it, or a part of it.
+    Unsupported {
+        /// What tells that, and which versions the reader supports.
+        detail: String,
+    },
 }
 
 impl fmt::Display for FlagReason {
@@ -254,6 +259,9 @@ impl fmt::Display for FlagReason {
             Self::MissingTranscript => f.write_str("it has no transcript"),
             Self::Undecodable { detail } => {
                 write!(f, "its transcript can't be decoded: {detail}")
+            }
+            Self::Unsupported { detail } => {
+                write!(f, "the version that wrote it isn't supported: {detail}")
             }
         }
     }

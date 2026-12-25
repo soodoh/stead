@@ -5,6 +5,9 @@
 #[path = "agy_reader/home.rs"]
 #[allow(dead_code)]
 mod agy_home;
+#[path = "claude_reader/home.rs"]
+#[allow(dead_code)]
+mod claude_home;
 mod codex_home;
 mod impl_scan;
 #[allow(dead_code)]
@@ -18,6 +21,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use stead_harness::NativeSessionId;
+use stead_harness::claude::ClaudeReader;
 use stead_harness::copilot::CopilotReader;
 use stead_harness::reader::{GrowthCheck, SessionReader};
 
@@ -27,10 +31,18 @@ use crate::session_checks::{check_growth, check_home};
 /// One entry per reader, which runs the checks on its pinned sessions. Add a new reader here,
 /// with [`check_reader_and_growth`] when it is a `GrowthCheck` and [`check_reader`] when it
 /// isn't.
-const READERS: &[fn() -> Checked] = &[agy, codex, copilot, opencode, pi];
+const READERS: &[fn() -> Checked] = &[agy, claude, codex, copilot, opencode, pi];
 
 fn agy() -> Checked {
     check_reader_and_growth(&agy_home::Home::pinned().reader())
+}
+
+fn claude() -> Checked {
+    let checked: Vec<Checked> = claude_home::recorded()
+        .into_iter()
+        .map(|version| check_reader_and_growth(&ClaudeReader::new(version.join("home"))))
+        .collect();
+    checked.into_iter().last().unwrap()
 }
 
 fn codex() -> Checked {
